@@ -237,8 +237,6 @@ The Linux behavior is proved end to end [with the shipped commands](../rtk-e2e/t
 
 ## Custodian on another machine
 
-**This version does not offer it.** `rtkd remote-custodian` and a `[custodian]` table in `daemon.toml` answer `capability-absent`, because the test from beginning to end has not passed ([what is open](../../docs/FOLLOWUPS.md#rtk-secrets)). The rest of this section is for a version that does.
-
 A custodian that runs on another machine is SC-1 (`custody::remote_host`, PRD §17.5, §7.11). It is the custody §25 F2 requires for a signing or decryption key unless its creator accepts custody on the same host, and on macOS and Windows the only one that may hold an S2 secret. It serves one daemon.
 
 ### Set it up
@@ -266,6 +264,8 @@ After every update of `rtkd` on the custodian's machine, give it the record of t
 - The release signers' [conformance record](../../docs/RELEASING.md#release-a-version) covers the custodian's build. If you build it yourself, [you sign the record](../rtk-e2e/README.md#proofs-in-a-guest) after your own proof.
 - Both sides find that they run on different machines. A virtual machine or container host that the daemon's machine controls passes this check and separates nothing, so do not use one.
 - The daemon has read the digest of the custodian's statement in its principal's KT entry, which takes a minute or two after the start.
+
+Keep the clocks of both machines right. The custodian counts what the daemon knows of revocations for five minutes by its own clock, and refuses it when it is dated more than a minute ahead. If the clocks are further apart than that, a use can answer `policy-input-stale`, and its reason then names the clocks.
 
 ### Put a secret into it
 

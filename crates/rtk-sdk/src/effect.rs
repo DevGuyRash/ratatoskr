@@ -3681,7 +3681,9 @@ pub(crate) fn receive_disclosure(
     bytes: &[u8],
 ) -> Result<()> {
     let intent: Signed<DisclosureIntent> = rtk_codec::from_slice(bytes)?;
-    if intent.statement.space != space || intent.statement.time > ctx.now {
+    if intent.statement.space != space
+        || intent.statement.time > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
+    {
         return Err(Outcome::PolicyDenied.into());
     }
     crate::facts::sent(ctx, sender, intent.statement.actor, &intent)?;

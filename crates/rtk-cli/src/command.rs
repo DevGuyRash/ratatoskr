@@ -5037,6 +5037,8 @@ where
     // A deposit is answered once its receiver took it, which may take most of a minute (§13.5).
     let least = match operation {
         OperationId::LinkPost => 70,
+        // A device whose clock is a little off waits up to a minute for the other's.
+        OperationId::Enroll => ENROLL_PATIENCE,
         OperationId::Up => rtkd_core::supervisor::START_PATIENCE.as_secs(),
         _ => 1,
     };
@@ -5340,6 +5342,10 @@ where
     exit_code
 }
 
+/// How many seconds a step of an enrollment may take: the way to the organization's authority and
+/// back, and the minute two clocks may differ.
+const ENROLL_PATIENCE: u64 = 180;
+
 /// Send a ticket's claim to the organization's identity authority through the broker this machine
 /// is connected to, so that nobody has to carry it. Where that is not possible now, the answer
 /// keeps the claim and says why.
@@ -5350,12 +5356,14 @@ async fn submit_claim(client: &SurfaceClient, value: &mut Value) {
         "display_name": "",
         "link": { "step": "submit-claim", "claim": claim },
     });
-    let answer = client
-        .call(
-            OperationId::Enroll.spec(),
-            request.to_string().as_bytes(),
-            Duration::from_secs(60),
-        )
+    let body = request.to_string();
+    let asked = client.call(
+        OperationId::Enroll.spec(),
+        body.as_bytes(),
+        Duration::from_secs(ENROLL_PATIENCE),
+    );
+    let what = "waiting for the organization to admit this machine, up to a minute where a clock is a little off";
+    let answer = crate::patiently(what, asked)
         .await
         .ok()
         .and_then(|body| serde_json::from_slice::<Value>(&body).ok());

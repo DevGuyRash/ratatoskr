@@ -919,7 +919,7 @@ pub(crate) async fn enroll_agent(
             .map_err(domain)?,
         None => redeem_remotely(owner, &claim).await?,
     };
-    agent.install_link(approval).await.map_err(domain)?;
+    install_link(agent, approval).await?;
     Ok(())
 }
 
@@ -931,7 +931,42 @@ pub(crate) async fn redeem_remotely(
     let step = EnrollLink::RedeemTicket {
         claim: artifact(claim, "ticket claim")?,
     };
-    approved_remotely(runtime, &step).await
+    let begun = tokio::time::Instant::now();
+    let mut told = false;
+    loop {
+        match approved_remotely(runtime, &step).await {
+            // The authority holds nothing meanwhile: the same claim is asked about again.
+            Err(Error::Explained { reason, .. })
+                if reason == rtk_sdk::DATED_AHEAD && begun.elapsed() < CLOCKS_AGREE =>
+            {
+                if !std::mem::replace(&mut told, true) {
+                    eprintln!(
+                        "rtkd: this machine's clock is a little ahead of the organization's; {WAITS}"
+                    );
+                }
+                tokio::time::sleep(ENROLLMENT_POLL).await;
+            }
+            answered => return answered,
+        }
+    }
+}
+
+/// How long a date another machine gave can take to come: the most two clocks may differ, and the
+/// way there and back.
+const CLOCKS_AGREE: Duration = Duration::from_secs(90);
+const WAITS: &str = "this goes on by itself within a minute";
+
+/// Take on the identity `approval` admits the device of `endpoint` to, once its clock has reached
+/// the credential's date.
+pub(crate) async fn install_link(
+    endpoint: &Endpoint,
+    approval: rtk_identity::LinkApproval,
+) -> Result<rtk_sdk::Identity> {
+    let begins = approval.credential.statement.issued_at;
+    if begins > endpoint.now() && !begins.is_ahead_of(endpoint.now()) {
+        eprintln!("rtkd: this machine's clock is a little behind the organization's; {WAITS}");
+    }
+    endpoint.install_link(approval).await.map_err(domain)
 }
 
 /// What a person is told once a recovery is in the journal: only then is the code they typed used up.
@@ -973,6 +1008,12 @@ async fn approved_remotely(
             .as_str()
             .and_then(|outcome| outcome.parse().ok())
             .unwrap_or(Outcome::Failed);
+        if let Some(reason) = about_clocks(reply["reason"].as_str()) {
+            return Err(Error::Explained {
+                outcome,
+                reason: reason.to_owned(),
+            });
+        }
         return Err(Error::refused(
             outcome,
             "the organization's identity authority did not accept this",
@@ -982,6 +1023,14 @@ async fn approved_remotely(
         .ok()
         .and_then(|approval| approval.decode().ok())
         .ok_or_else(|| Error::malformed("identity authority answer"))
+}
+
+/// `reason` where it is one of the two that name the clocks: what an authority may say to a device
+/// that has no identity yet, and what that device believes.
+fn about_clocks(reason: Option<&str>) -> Option<&'static str> {
+    [rtk_sdk::CLOCKS_APART, rtk_sdk::DATED_AHEAD]
+        .into_iter()
+        .find(|known| reason == Some(known))
 }
 
 /// Publish what `owner`'s org certifies of its agent `principal` in KT, when the log does not
@@ -1371,7 +1420,10 @@ async fn answer_enrollment(
         _ => Err(Error::malformed("relayed enrollment request")),
     };
     answer
-        .or_else(|error| reported(OperationId::Enroll, error.outcome(), None, error.context()))
+        .or_else(|error| {
+            let reason = about_clocks(error.reason()).or(error.context());
+            reported(OperationId::Enroll, error.outcome(), None, reason)
+        })
         .unwrap_or(Value::Null)
 }
 
@@ -1445,17 +1497,27 @@ async fn present(
     ticket: rtk_identity::EnrollmentTicket,
     first: FirstDevice,
 ) -> Result<TicketPresented> {
-    // Every member of a bridge's spaces sees who operates it (§17.6), so it takes no ticket that
-    // would make it an ordinary agent, or somebody else's service.
-    if matches!(runtime.enrolls_as(), crate::endpoint::EnrollAs::Bridge(_))
-        && !runtime
-            .enrolls_as()
-            .accepts(rtk_proto::PrincipalKind::Service, &ticket.custody)
-    {
-        return Err(Error::refused(
-            Outcome::NotAdmitted,
-            "a bridge enrolls with a ticket for a service of the operator its configuration names: `rtk enroll --issue-ticket --operated-by OPERATOR`",
-        ));
+    use crate::endpoint::EnrollAs;
+    match runtime.enrolls_as() {
+        // Every member of a bridge's spaces sees who operates it (§17.6), so it takes no ticket that
+        // would make it an ordinary agent, or somebody else's service.
+        bridge @ EnrollAs::Bridge(_) => {
+            if !bridge.accepts(rtk_proto::PrincipalKind::Service, &ticket.custody) {
+                return Err(Error::refused(
+                    Outcome::NotAdmitted,
+                    "a bridge enrolls with a ticket for a service of the operator its configuration names: `rtk enroll --issue-ticket --operated-by OPERATOR`",
+                ));
+            }
+        }
+        // As a service it would not start again: only a bridge's daemon opens such a state.
+        EnrollAs::Agent | EnrollAs::Person => {
+            if ticket.custody != rtk_types::KeyCustody::PrincipalHeld {
+                return Err(Error::refused(
+                    Outcome::NotAdmitted,
+                    "this ticket is for a service, and this daemon is none. Use it with the bridge's own daemon, which `rtk install --system` with `--bridge PLATFORM=FILE` sets up, or with the gateway it is for. For this device ask for a ticket without `--operated-by`",
+                ));
+            }
+        }
     }
     let confirmation = first
         .confirmation
@@ -1572,11 +1634,7 @@ async fn take_on(
     shutdown: &CancellationToken,
     approval: rtk_identity::LinkApproval,
 ) -> Result<Rce<Signed<rtk_proto::PrincipalCredential>>> {
-    let identity = runtime
-        .endpoint()
-        .install_link(approval)
-        .await
-        .map_err(domain)?;
+    let identity = install_link(runtime.endpoint(), approval).await?;
     // `rtk` tells by this record that a workspace belongs to this device, before the next start.
     runtime.save_bootstrap(identity.clone())?;
     // The running daemon was assembled around its first identity; it stops so that its

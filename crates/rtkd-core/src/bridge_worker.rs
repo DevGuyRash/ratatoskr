@@ -185,10 +185,12 @@ async fn keep(
     }
     let registration = Registration::open(store.clone(), id).await?;
     if !record.admitted {
-        // One call admits every bridge that has answered in the space.
-        attach::admit_offers(endpoint, client, kt, store, space).await?;
+        // One call admits every bridge that has answered in the space. A fault with another one's
+        // answer does not hold up this one.
+        let offers = attach::admit_offers(endpoint, client, kt, store, space).await;
         record.admitted = registration.admitted().await?;
         if !record.admitted {
+            offers?;
             return Ok(());
         }
     }

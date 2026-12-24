@@ -246,8 +246,10 @@ impl BurnFeed {
         Ok(effects)
     }
 
-    /// Only a fully applied, broker-signed head enables catch-up delivery. A future time,
-    /// regressing sequence, missing entries or another space never refreshes the gate.
+    /// Only a fully applied, broker-signed head enables catch-up delivery. A regressing sequence,
+    /// missing entries, another space, or a date ahead of `now` by more than clocks may differ
+    /// never refreshes the gate. The date says how fresh the head is; position and hash say which
+    /// one it is.
     pub fn finish_sync(
         &mut self,
         signed: &Signed<BurnFeedHead>,
@@ -258,7 +260,7 @@ impl BurnFeed {
         if head.space != self.space {
             return Err(Error::Invalid("burn head space mismatch"));
         }
-        if head.journal.position != self.head.position || head.at > now {
+        if head.journal.position != self.head.position || head.at.is_ahead_of(now) {
             return Err(Error::Unverifiable("incomplete burn sync or clock skew"));
         }
         require(head.journal.hash == self.head.hash.0, "burn head fork")?;
@@ -298,9 +300,7 @@ impl BurnFeed {
             .map_err(Error::Refused)?;
         let fresh = self.confirmed.as_ref().is_some_and(|head| {
             self.catch_up_ready()
-                && now
-                    .checked_since(head.at)
-                    .is_some_and(|age| age <= max_staleness)
+                && head.at.is_fresh(now, max_staleness)
                 && match action {
                     GatedAction::Quote { reply } => head.through >= reply,
                     _ => true,

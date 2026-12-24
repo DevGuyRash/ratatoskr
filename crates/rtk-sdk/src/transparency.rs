@@ -63,11 +63,9 @@ fn expect(ctx: &crate::endpoint::Ctx<'_>, expected: &KtEntry) -> Result<()> {
             MonitorAlert::UnexpectedRecoveryKey { key, .. } => !accepted.contains(key),
         });
         if status.state == MonitorState::Alert && status.alerts.is_empty() {
-            let fresh = crate::facts::marks(ctx.tx)?.kt_at.is_some_and(|at| {
-                ctx.now
-                    .checked_since(at)
-                    .is_some_and(|age| age <= rtk_types::defaults::KT_MAX_STALENESS)
-            });
+            let fresh = crate::facts::marks(ctx.tx)?
+                .kt_at
+                .is_some_and(|at| at.is_fresh(ctx.now, rtk_types::defaults::KT_MAX_STALENESS));
             status.state = if fresh {
                 MonitorState::Fresh
             } else {

@@ -80,7 +80,8 @@ pub(crate) async fn prepare_handoff(
             Err(error) => return Err(crate::endpoint::assembly(error, UNREAD)),
         }
     }
-    endpoint.prepare_recovery_handoff().await.map_err(domain)
+    let proposal = endpoint.prepare_recovery_handoff().await;
+    proposal.map_err(|error| crate::endpoint::assembly(error, "recovery proposal"))
 }
 /// What a person reads about a first code that counts and that nobody confirmed (§4.6).
 pub(crate) fn unconfirmed(code: &rtk_kt::MonitorAlert) -> String {
@@ -816,10 +817,7 @@ pub async fn finish(state: &Path) -> Result<()> {
     // A run that was cut off after this step finds the identity installed, and goes on.
     let identity = match endpoint.identity().await {
         Ok(identity) if identity.certificate == recovered.approval.certificate => identity,
-        _ => endpoint
-            .install_link(recovered.approval)
-            .await
-            .map_err(domain)?,
+        _ => crate::identity::install_link(endpoint, recovered.approval).await?,
     };
     runtime.save_bootstrap(identity)?;
     endpoint

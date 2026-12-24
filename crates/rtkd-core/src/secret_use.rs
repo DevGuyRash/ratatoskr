@@ -142,6 +142,7 @@ impl Asked {
             adapter, operation, ..
         } = &clause.form
         else {
+            crate::secret_state::require_bound(context.endpoint()?.enrolls_as(), false)?;
             return Err(Error::absent(
                 "a contained or veiled use runs a tool: use rtk run",
             ));
@@ -187,14 +188,6 @@ pub(crate) async fn use_secret(
     behalf: Option<Arc<Live>>,
 ) -> Result<Value> {
     let endpoint = context.endpoint()?;
-    let ceremony = |proposal, reason| {
-        crate::api::reported(
-            OperationId::SecretUse,
-            Outcome::CeremonyRequired,
-            proposal,
-            Some(reason),
-        )
-    };
     let classes = context.current_classes().await;
     let separate =
         classes.custodian != CustodianClass::Sc3 && classes.enforcement != EnforcementClass::X0;
@@ -260,14 +253,15 @@ pub(crate) async fn use_secret(
         )
         .map_err(|_| unknown("the use was performed, and its output does not fit an answer"))
     };
+    let custodian = Arc::new(custodian);
     let custody = SecretUse::within(
         context.clone(),
-        Arc::new(custodian),
+        custodian.clone(),
         context.lifecycle.bound_uses.clone(),
     )
     .on_behalf_of(behalf.clone());
     if begun && let Some(call) = &journaled {
-        let use_ = Journaled::new(&custody, handle, wanted, call);
+        let use_ = Journaled::new(&custody, &custodian, handle, wanted, call);
         let client = endpoint.sequencer().await.map_err(|_| {
             unknown("the use began, and no broker is attached to read how it ended")
         })?;
@@ -282,7 +276,12 @@ pub(crate) async fn use_secret(
         return Err(unsupported());
     }
     if record.payload.is_none() {
-        return ceremony(record.proposal, "secret activation");
+        return crate::api::reported(
+            OperationId::SecretUse,
+            Outcome::CeremonyRequired,
+            record.proposal,
+            Some("secret activation"),
+        );
     }
     if manifest
         .params
@@ -294,7 +293,7 @@ pub(crate) async fn use_secret(
         ));
     }
     if reveal_equivalent && record.grant(&clause.name).is_none() {
-        return ceremony(record.proposal, "creator pass-through grant");
+        return crate::custody::ungranted(OperationId::SecretUse, record.proposal);
     }
     if record.policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced {
         return Err(Error::absent(
@@ -327,13 +326,11 @@ pub(crate) async fn use_secret(
     let Some(call) = journaled else {
         return match custody.run(handle, wanted, None).await {
             Used::Done(output) => answer(output, None),
-            Used::Refused(outcome) => {
-                Err(Error::refused(outcome, "custodian refused the secret use"))
-            }
+            Used::Refused(outcome) => Err(custodian.refusal(outcome)),
             Used::Unknown => Err(unknown("the custodian's answer was lost")),
         };
     };
-    let use_ = Journaled::new(&custody, handle, wanted, &call);
+    let use_ = Journaled::new(&custody, &custodian, handle, wanted, &call);
     let outbox = match earlier {
         Some((outbox, _)) => outbox,
         None => {
@@ -469,12 +466,11 @@ async fn outcome(
     match ended {
         EffectOutcome::Done { response, .. } => serde_json::from_slice(&response.body)
             .map_err(|_| unknown("the use was performed, and its output cannot be read")),
-        EffectOutcome::FailedDefinite { response, .. } => Err(Error::refused(
+        EffectOutcome::FailedDefinite { response, .. } => Err(system.custodian.refusal(
             std::str::from_utf8(&response.body)
                 .ok()
                 .and_then(|text| text.parse().ok())
                 .unwrap_or(Outcome::Failed),
-            "custodian refused the secret use",
         )),
         EffectOutcome::OutcomeUnknown { reason } => Err(Error::refused(
             Outcome::OutcomeUnknown { reason },
@@ -490,6 +486,7 @@ async fn outcome(
 /// for us or answers a lookup, so every such use is at most once.
 struct Journaled<'a> {
     custody: &'a SecretUse<crate::custody::CustodianPeer>,
+    custodian: &'a crate::custody::CustodianPeer,
     handle: rtk_types::SecretHandleId,
     wanted: BoundUse,
     arguments: Vec<u8>,
@@ -499,12 +496,14 @@ struct Journaled<'a> {
 impl<'a> Journaled<'a> {
     fn new(
         custody: &'a SecretUse<crate::custody::CustodianPeer>,
+        custodian: &'a crate::custody::CustodianPeer,
         handle: rtk_types::SecretHandleId,
         wanted: BoundUse,
         call: &Call,
     ) -> Self {
         Self {
             custody,
+            custodian,
             handle,
             wanted,
             arguments: call.arguments.clone(),

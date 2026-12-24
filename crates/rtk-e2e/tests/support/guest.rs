@@ -253,7 +253,7 @@ pub fn boot_with_network(directory: &Path, limit: Duration, nic: &str) -> String
             .arg(initrd)
             .args([
                 "-append",
-                "console=ttyS0 loglevel=4 panic=-1 systemd.unit=rtk-proof.target systemd.firstboot=no systemd.log_color=0 systemd.show_status=0 systemd.mask=ldconfig.service",
+                "console=ttyS0 loglevel=4 panic=-1 net.ifnames=0 systemd.unit=rtk-proof.target systemd.firstboot=no systemd.log_color=0 systemd.show_status=0 systemd.mask=ldconfig.service",
                 "-virtfs",
                 "local,path=/usr,mount_tag=usr,security_model=none,readonly=on",
                 "-virtfs",

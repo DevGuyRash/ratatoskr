@@ -171,7 +171,7 @@ pub(crate) fn resume_in(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<()>
 }
 pub(crate) fn complete(ctx: &Ctx<'_>, space: SpaceId, since: Timestamp) -> Result<bool> {
     let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
-    Ok(proof.is_some_and(|head| head.at >= since && head.at <= ctx.now))
+    Ok(proof.is_some_and(|head| head.at >= since && !head.at.is_ahead_of(ctx.now)))
 }
 pub(crate) fn covers(
     ctx: &Ctx<'_>,
@@ -180,7 +180,9 @@ pub(crate) fn covers(
     claim: Generation,
 ) -> Result<bool> {
     let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
-    Ok(proof.is_some_and(|head| head.claims.get(&request) == Some(&claim) && head.at <= ctx.now))
+    Ok(proof.is_some_and(|head| {
+        head.claims.get(&request) == Some(&claim) && !head.at.is_ahead_of(ctx.now)
+    }))
 }
 /// A statement kept as evidence may use any key in its device's authenticated continuity
 /// chain (§4.5, §10.3). A later rotation neither invalidates the old evidence nor makes a new
@@ -301,9 +303,9 @@ impl Endpoint {
                     || cursor.position != value.head.position
                     || cursor.hash != value.head.hash
                     || cursor.generation > value.head.generation
-                    || value.at > ctx.now
-                    || ctx.now.saturating_since(value.at)
-                        > rtk_types::defaults::REVOCATION_FEED_FRESHNESS
+                    || !value
+                        .at
+                        .is_fresh(ctx.now, rtk_types::defaults::REVOCATION_FEED_FRESHNESS)
                 {
                     return Err(gap());
                 }

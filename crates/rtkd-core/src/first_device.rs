@@ -265,8 +265,8 @@ impl Invited {
 }
 
 async fn take_on(runtime: &EndpointRuntime, approval: rtk_identity::LinkApproval) -> Result<()> {
-    let identity = runtime.endpoint().install_link(approval).await;
-    runtime.save_bootstrap(identity.map_err(domain)?)
+    let identity = crate::identity::install_link(runtime.endpoint(), approval).await?;
+    runtime.save_bootstrap(identity)
 }
 
 /// What the creator of the link `redeemed` made of this device, once they compared its code.

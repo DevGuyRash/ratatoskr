@@ -536,6 +536,25 @@ pub(crate) fn credential(
     token(&record.policy, &issuer(keys, record)?, holder, now)
 }
 
+/// Refuse a use whose form is not `bound` where `who` is a bridge: a bridge uses its credentials
+/// "through the custodian's bound adapters" (§17.5, "Processes on an endpoint host"), and no
+/// confirmation of another use changes that. The form decides and not the class, since a bound use
+/// through an adapter no one reviewed is MRA-4 as well.
+///
+/// This daemon alone enforces it. Its custodian does not know whom it serves, and would serve such
+/// a use to a bridge that was taken over, so `secret.put` refuses the policy as well.
+pub(crate) fn require_bound(who: &crate::endpoint::EnrollAs, bound: bool) -> Result<()> {
+    if bound || !matches!(who, crate::endpoint::EnrollAs::Bridge(_)) {
+        return Ok(());
+    }
+    Err(Error::refused(
+        Outcome::SecretUseDenied {
+            reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
+        },
+        "a bridge uses a secret only through a bound adapter",
+    ))
+}
+
 /// A secret this endpoint may use through its custodian: one it created for itself, or one it
 /// received. Every use, by a tool's session or a worker, starts from this.
 pub(crate) struct Usable {

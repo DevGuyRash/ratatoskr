@@ -199,10 +199,14 @@ impl GatewayKeyConfigCache {
                 .ok_or(KtError::GatewayKeyConfigInvalid)?,
         );
         // Publication has only an upper time bound (A4-5). Freshness is required of the current
-        // read below (A4-6), not of the historical proof that the configuration was published.
+        // read below (A4-6), not of the historical proof that the configuration was published. That
+        // it was published before the day is an order, so the minute by which a cosignature may be
+        // ahead of a reader's clock is taken off again.
         if self.witnesses.count_independent(
             publication,
-            before_day,
+            before_day
+                .checked_sub(rtk_types::defaults::CLOCK_LEAD)
+                .ok_or(KtError::GatewayKeyConfigInvalid)?,
             DurationMs::from_millis(u64::MAX),
         ) < usize::from(self.witnesses.k)
         {
