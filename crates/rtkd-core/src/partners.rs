@@ -48,11 +48,42 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-/// Show the partners that `files` describe, sign them as the whole list of `org` once a person
-/// confirmed it, and write the list to `out`.
+/// Refuse `partner` where its handles would be those of the own organization, or of another of its
+/// `partners`: whoever writes to a name would reach whom the partner chooses (§13.9).
+pub(crate) fn require_own_domain<'a>(
+    partner: &Connection,
+    own: Option<&str>,
+    partners: impl IntoIterator<Item = &'a Connection>,
+) -> Result<()> {
+    let Some(domain) = partner.domain() else {
+        return Ok(());
+    };
+    if own.is_some_and(|own| own.eq_ignore_ascii_case(domain)) {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this connection file claims the domain of your own organization: do not trust it, and ask its operator why it does",
+        ));
+    }
+    if partners
+        .into_iter()
+        .filter(|other| other.broker.anchor.org != partner.broker.anchor.org)
+        .filter_map(Connection::domain)
+        .any(|other| other.eq_ignore_ascii_case(domain))
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "two different partners claim one domain, so nobody could say whom a name there means: find out whose it is and leave the other out",
+        ));
+    }
+    Ok(())
+}
+
+/// Show the partners that `files` describe, sign them as the whole list of `org`, whose handles are
+/// in the domain `own`, once a person confirmed it, and write the list to `out`.
 pub(crate) async fn sign(
     input: &mut DeviceInput,
     org: OrgId,
+    own: Option<&str>,
     root: &SigningKey,
     files: &[PathBuf],
     out: &Path,
@@ -61,6 +92,9 @@ pub(crate) async fn sign(
         .iter()
         .map(|file| crate::connection::read(file))
         .collect::<Result<Vec<_>>>()?;
+    for partner in &partners {
+        require_own_domain(partner, own, &partners)?;
+    }
     let list = PartnerList { org, partners };
     list.validate().map_err(domain)?;
     org_root::confirmed(input, rendered(&list)?).await?;
@@ -147,11 +181,14 @@ pub fn install(state: &Path, file: &Path) -> Result<()> {
     crate::connection::replace(state, FILE, &bytes)
 }
 
-/// The list installed in `state`.
-pub(crate) fn installed(state: &Path) -> Result<Option<Signed<PartnerList>>> {
-    read(&state.join(FILE))?
-        .map(|bytes| decode(&bytes))
-        .transpose()
+/// The list installed in `state`. One that cannot be read trusts nobody and is told in the log: the
+/// daemon has the own organization's work to do without it.
+pub(crate) fn installed(state: &Path) -> Option<Signed<PartnerList>> {
+    let list = read(&state.join(FILE)).and_then(|bytes| bytes.map(|b| decode(&b)).transpose());
+    list.unwrap_or_else(|error| {
+        tracing::warn!(target: "rtk_service", %error, "the installed list of partner organizations cannot be read, so nobody of another organization is trusted: install it again with `rtk install --partner-orgs`");
+        None
+    })
 }
 
 /// Have `endpoint` trust the partners of `list` and no others. A list that does not count leaves it

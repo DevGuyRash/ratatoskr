@@ -248,7 +248,12 @@ pub(super) async fn dispatch(
                 .endpoint()
                 .invite_member(input.space, principal, input.note)
                 .await
-                .map_err(domain)?;
+                .map_err(|error| match error.outcome() {
+                    Outcome::CapabilityAbsent => Error::absent(
+                        "a space holds people of at most two organizations in this version",
+                    ),
+                    _ => domain(error),
+                })?;
             let elsewhere = std::time::Duration::ZERO;
             let sent = context
                 .decided(&endpoint, principal, input.space, elsewhere)

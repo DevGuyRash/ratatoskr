@@ -127,7 +127,10 @@ pub async fn compromise(state: &Path, since: Timestamp) -> Result<()> {
 pub async fn partners(state: &Path, files: &[std::path::PathBuf], out: &Path) -> Result<()> {
     let (_runtime, root, anchor) = founder(state).await?;
     let mut input = DeviceInput::stdin();
-    crate::partners::sign(&mut input, anchor.org, &root, files, out).await
+    // The daemon's own anchor names no domain; what it pins of its organization's server does.
+    let pinned = crate::connection::pinned(state)?;
+    let own = pinned.as_ref().and_then(|pinned| pinned.domain());
+    crate::partners::sign(&mut input, anchor.org, own, &root, files, out).await
 }
 
 /// `name` as the handle domain of `org`, signed by its `root` of this `generation`.

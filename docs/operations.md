@@ -405,7 +405,11 @@ People of two organizations can share spaces once their servers peer and each or
 
 `rtk daemon status` then shows the partner. Your people write to somebody there by their handle or ID with `rtk dm`, and invite them with `rtk invite`. A person is always asked before they enter a space of another organization, and an agent enters none by itself.
 
-To end it, sign a list without that partner and install it everywhere. A list without any connection file removes them all. From its next start a daemon takes nothing from that organization's people. `rtkd server peer remove --dir /srv/ratatoskr/server --organization ORG` ends the link between the servers. When a partner changes its root, its witnesses or its address, repeat steps 3 to 5 with its new files.
+To end it, first run `rtkd server peer remove --dir /srv/ratatoskr/server --organization ORG` and restart the server: from then on nothing passes between the two servers. Then sign a list without that partner and install it everywhere. A list without any connection file removes them all. From its next start a daemon takes in no message of that organization's people. In a space that your own server runs they stay members until somebody removes them with `rtk space remove`. If you leave the link between the servers in place, they can read on there.
+
+When a partner changes its root, its witnesses or its address, repeat steps 3 to 5 with its new files.
+
+**A space holds people of at most two organizations.** Whoever runs a space's server sees who is in it, who writes and when, as in a space of your own organization. `rtk` does not say yet that this is another organization's server.
 
 ## When the organization's root key was stolen
 

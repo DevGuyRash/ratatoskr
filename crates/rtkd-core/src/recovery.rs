@@ -470,10 +470,13 @@ pub async fn change(sealed: Option<&Sealed>) -> Result<()> {
         ));
     }
     let next = fresh();
+    let backup_key = signer(&next)?
+        .bind_backup_key(request.principal)
+        .map_err(domain)?;
     written_down(&mut input, request.principal, &next).await?;
     let at = dated(request.not_before)?;
     let rotation = handed_over(&old, request.principal, &next, at)?;
-    print(&serde_json::json!({ "handover": text(&rotation)? }))
+    print(&serde_json::json!({ "handover": text(&rotation)?, "recovery_key": text(&backup_key)? }))
 }
 
 /// The date of what is signed now for a daemon that asks for none before `not_before`. The next change
