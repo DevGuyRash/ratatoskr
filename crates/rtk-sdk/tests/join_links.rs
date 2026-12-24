@@ -243,7 +243,10 @@ async fn a_single_use_link_is_held_by_one_redeemer_until_its_creator_decides() {
 /// guest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_approved_join_survives_a_restart_of_either_side_at_every_step() {
-    let mut world = world().await;
+    let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let mut world = connect_world(pki, alice).await;
     let (space, thread, bob, bob_client) = room(&world).await;
     let (mut carol, mut carol_client) = stranger(&world, 333).await;
     let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
@@ -253,6 +256,9 @@ async fn an_approved_join_survives_a_restart_of_either_side_at_every_step() {
     while status(&carol.endpoint, &redemption).await != JoinStatus::Admitted {
         steps += 1;
         assert!(steps < 40, "the join does not end");
+        // What a restart cut off while it was being sent goes again after five seconds at most, and
+        // the broker takes 30 sessions of a device in a minute.
+        clock.advance(DurationMs::from_secs(5));
         common::stopped(&carol_client).await;
         carol.reopen(&world.pki).await;
         carol_client = connect(&world, &carol);
@@ -281,6 +287,39 @@ async fn an_approved_join_survives_a_restart_of_either_side_at_every_step() {
     for client in [bob_client, carol_client] {
         client.stop().await.ok();
     }
+    shutdown(world).await;
+}
+
+/// A device whose sessions come too fast for the broker is told that, and gets the next one once its
+/// minute is over (§15.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_that_connects_too_often_is_told_so_and_comes_in_later() {
+    let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let world = connect_world(pki, alice).await;
+    let carol = Member::enroll(&world.pki, 334, PrincipalKind::Human).await;
+    session(&world, &carol).await.stop().await.ok();
+    let refused = tokio::time::timeout(WAIT, async {
+        loop {
+            let client = connect(&world, &carol);
+            let mut status = client.status();
+            let answered = status.wait_for(|status| {
+                use rtk_sdk::ClientStatus::{Connected, Disconnected};
+                matches!(status, Connected { .. } | Disconnected(Some(_)))
+            });
+            let answered = answered.await.unwrap().clone();
+            if let rtk_sdk::ClientStatus::Disconnected(Some(outcome)) = answered {
+                break (client, outcome);
+            }
+            common::stopped(&client).await;
+        }
+    });
+    let (client, outcome) = refused.await.expect("the broker's limit");
+    assert_eq!(outcome, Outcome::Overloaded);
+    clock.advance(DurationMs::from_mins(1));
+    client.connected(WAIT).await.unwrap();
+    client.stop().await.ok();
     shutdown(world).await;
 }
 
