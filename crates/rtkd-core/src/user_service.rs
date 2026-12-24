@@ -286,7 +286,7 @@ pub(crate) fn packaged_channel(line: &str) -> Result<Option<PathBuf>> {
 /// is there and still is the accepted release stays as it is; `update` brings a newer one.
 pub async fn install(state: &Path) -> Result<Vec<(&'static str, crate::release::Verified)>> {
     rtk_ipc::ensure_secure_socket_dir(state)?;
-    rtk_ipc::ensure_secure_socket_dir(&state.join("bin"))?;
+    rtk_ipc::ensure_secure_socket_dir(state.join("bin"))?;
     let mut verified = Vec::new();
     for line in lines(state) {
         if line.program.try_exists()? {
