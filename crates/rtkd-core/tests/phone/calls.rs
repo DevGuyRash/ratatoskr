@@ -701,8 +701,38 @@ async fn stopped() {
     line.let_go(&telephone, "hangup").await;
     line.close().await;
 
+    // The answer to the ringing is lost, somebody picks up, and the bridge dies before their audio
+    // arrives. It took the report of the answer, so it knows which leg to end when it comes back.
+    let mut line = Line::start().await;
+    let dialed = line.r.fake.dials("crashed", PHONE, seconds());
+    line.r.fake.fail_after(1, Fault::LostAnswer);
+    assert_eq!(line.r.delivers(&dialed).await, 200);
+    awaited("the telephone to ring", || async {
+        line.placed().len() == 1
+    })
+    .await;
+    let leg = line.placed()[0].id.clone();
+    let answered = line
+        .r
+        .fake
+        .reports_leg("crashed-answer", "call.answered", &leg, seconds());
+    assert_eq!(line.r.delivers(&answered).await, 200);
+    rtk_env::failpoints::set("phone.farewell", rtk_env::failpoints::Action::Error);
+    line.r.service.shutdown().await;
+    rtk_env::failpoints::remove("phone.farewell");
+    assert_eq!(line.r.fake.leg(&leg).ended, None);
+    line.r.service = BridgeServiceWorker::start(
+        line.r.bridge_daemon.context.clone(),
+        line.r.custody.gate(),
+        line.r.role.clone(),
+    )
+    .unwrap();
+    awaited("the leg to be ended after the restart", || async {
+        line.r.fake.leg(&leg).ended.as_deref() == Some("hangup")
+    })
+    .await;
+
     // The daemon stops in the middle of a call: the person is not left on a silent line.
-    let line = Line::start().await;
     let telephone = line.joins("stopping").await;
     line.talks(&telephone).await;
     let fake = &line.r.fake;

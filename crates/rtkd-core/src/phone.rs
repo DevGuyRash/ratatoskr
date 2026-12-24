@@ -112,6 +112,7 @@ type Line<G> = Bridge<Arc<Transport<G>>>;
 struct Judge {
     registration: IngestRegistration,
     pool: rtk_crypto::ComputePool,
+    store: rtk_bridges::store::BridgeStore,
 }
 /// What the listener and the worker share.
 struct Desk {
@@ -172,6 +173,12 @@ async fn report(
         Ok((id, event)) => {
             if event == Event::Other || desk.repeated(&id) {
                 return StatusCode::OK;
+            }
+            if let Event::Answered { leg } = &event
+                && let Err(error) = voice::answered(&judge.store, leg).await
+            {
+                tracing::warn!(outcome = %error.0, "an answered telephone is not on record");
+                return StatusCode::SERVICE_UNAVAILABLE;
             }
             if desk.events.try_send(event).is_err() {
                 return StatusCode::SERVICE_UNAVAILABLE;
@@ -481,33 +488,36 @@ async fn attend<G: Gate + 'static>(
                 std::num::NonZeroUsize::MIN.saturating_add(31),
             )
             .map_err(refused)?,
+            store: assembled.store.clone(),
         };
         *desk.judge.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(judge));
     }
     Ok((assembled, live))
 }
 
-/// Hang up the leg a call that is over left behind.
+/// Hang up the leg a call that is over left behind. One the provider never named stays on record: if
+/// somebody answers it, the provider's report names it.
 async fn settle<G: Gate + 'static>(assembled: &Assembled<G>) -> Result<()> {
     let bridge = &assembled.bridge;
     let Some(left) = bridge.placed().await.map_err(refused)? else {
         return Ok(());
     };
-    if let Some(leg) = left.leg {
-        let registration = bridge
-            .registration(left.registration)
-            .await
-            .map_err(refused)?;
-        let done = bridge
-            .phone(&registration, left.about, Phone::Hangup { leg })
-            .await
-            .map_err(refused)?;
-        if !matches!(done, Done::Taken { .. } | Done::Over) {
-            return Err(Error::refused(
-                Outcome::OutcomeUnknown { reason: None },
-                "telephone hangup",
-            ));
-        }
+    let Some(leg) = left.leg else {
+        return Ok(());
+    };
+    let registration = bridge
+        .registration(left.registration)
+        .await
+        .map_err(refused)?;
+    let done = bridge
+        .phone(&registration, left.about, Phone::Hangup { leg })
+        .await
+        .map_err(refused)?;
+    if !matches!(done, Done::Taken { .. } | Done::Over) {
+        return Err(Error::refused(
+            Outcome::OutcomeUnknown { reason: None },
+            "telephone hangup",
+        ));
     }
     bridge.place(None).await.map_err(refused)
 }
@@ -625,13 +635,17 @@ impl<G: Gate + 'static> Serving<G> {
             }
             // Somebody picked up a telephone this daemon rang and then forgot.
             Event::Answered { leg } => {
+                let known = matches!(bridge.placed().await, Ok(Some(held)) if held.leg.as_ref() == Some(&leg));
                 let left = Placed {
                     registration: registration.config().id,
                     about: nothing(registration.config().space),
                     leg: Some(leg),
                 };
                 // One leg is on record at a time, and an earlier one is ended first.
-                if settle(&self.assembled).await.is_ok() && bridge.place(Some(left)).await.is_ok() {
+                if settle(&self.assembled).await.is_ok()
+                    && !known
+                    && bridge.place(Some(left)).await.is_ok()
+                {
                     let _ = settle(&self.assembled).await;
                 }
             }
@@ -751,9 +765,12 @@ impl<G: Gate + 'static> Telephone<G> {
             tracing::warn!("this bridge does not hold call:join in its space");
             return Came::Nothing;
         }
-        // The last leg may still be up: its record is not given to another.
-        if let Ok(Some(left)) = self.bridge.placed().await {
-            self.hang_up(&left).await;
+        // The last leg may still be up: its record is not given to another. One without a name rang
+        // for no longer than the provider lets it.
+        match self.bridge.placed().await {
+            Ok(Some(left)) if left.leg.is_none() => self.forget().await,
+            Ok(Some(left)) => self.hang_up(&left).await,
+            Ok(None) | Err(_) => {}
         }
         if !matches!(self.bridge.placed().await, Ok(None)) {
             return Came::Nothing;
@@ -814,6 +831,9 @@ impl<G: Gate + 'static> Telephone<G> {
         let result = self.connected(&mut placed, &mut stream).await;
         // Nothing crosses from here on, whatever the provider and the space still have to be told.
         stream.close().await;
+        if rtk_env::failpoint!("phone.farewell").is_err() {
+            return result;
+        }
         let leave = async {
             if let Ok(driver) = self.driver().await {
                 let _ = driver
@@ -846,10 +866,11 @@ impl<G: Gate + 'static> Telephone<G> {
     async fn forget(&self) {
         let _ = self.bridge.place(None).await;
     }
-    /// End the leg. One the provider could not be told about stays on record and is told again.
+    /// End the leg. One the provider could not be told about stays on record and is told again, and
+    /// so does one that has no name yet ([`settle`]).
     async fn hang_up(&self, left: &Placed) {
         let Some(leg) = left.leg.clone() else {
-            return self.forget().await;
+            return;
         };
         match self
             .bridge

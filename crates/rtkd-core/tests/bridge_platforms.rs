@@ -159,6 +159,9 @@ struct Running {
     url: String,
     bridge_daemon: Daemon,
     service: BridgeServiceWorker,
+    /// What `service` was started with, to start it again.
+    #[allow(dead_code)]
+    role: Role,
     alice: Daemon,
     alice_worker: BridgeWorker,
     bob: Daemon,
@@ -301,15 +304,13 @@ impl Running {
             Some(keys),
         )
         .await;
-        let service = BridgeServiceWorker::start(
-            bridge_daemon.context.clone(),
-            custody.gate(),
-            Role {
-                platform: terms.role,
-                config,
-            },
-        )
-        .unwrap();
+        let role = Role {
+            platform: terms.role,
+            config,
+        };
+        let service =
+            BridgeServiceWorker::start(bridge_daemon.context.clone(), custody.gate(), role.clone())
+                .unwrap();
         let alice = Daemon::configured(&base, &base.alice, base.a.clone(), &calls).await;
         let alice_worker = BridgeWorker::start(alice.context.clone());
         #[cfg(target_os = "linux")]
@@ -395,6 +396,7 @@ impl Running {
             url,
             bridge_daemon,
             service,
+            role,
             alice,
             alice_worker,
             bob,
