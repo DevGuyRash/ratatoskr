@@ -1417,7 +1417,7 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
             drop(forwarder.accept().await);
         }
     });
-    for (port, pin) in [(closed, pin), (hangs_up, pin), (port, [23; 32])] {
+    for (port, pin) in [(closed, pin), (hangs_up, pin), (port, [24; 32])] {
         configure(port, pin);
         let daemon = Daemon::start_expecting(state.path(), &daemon_binary().await, false).await;
         let classes = classes(&daemon).await;
