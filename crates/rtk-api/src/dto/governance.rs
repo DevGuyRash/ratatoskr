@@ -557,6 +557,17 @@ pub enum EnrollLink {
         )]
         proof: Rce<rtk_identity::SettlementProof>,
     },
+    /// On a device of the principal: the text to carry to the person's recovery client
+    /// (`rtkd recovery change`), which hands over from the recovery code in force to a fresh one
+    /// (§4.6, §4.11).
+    AskCodeChange,
+    /// On that device: put the fresh code in force with what the recovery client signed.
+    ChangeCode {
+        #[schemars(
+            description = "Canonical RCE artifact: Signed<RecoveryKeyRotation> to the key of a fresh code. Its signature is checked against the recovery signer in force."
+        )]
+        rotation: Rce<rtk_proto::Signed<rtk_identity::RecoveryKeyRotation>>,
+    },
     /// On a new device, when every device of `principal` was lost (§4.6): the text to carry to the
     /// person's recovery client (`rtkd recovery use`), which certifies this device.
     RecoverDevice {

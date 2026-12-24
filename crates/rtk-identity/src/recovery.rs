@@ -88,6 +88,21 @@ impl RecoveryCode {
     }
 }
 
+/// What a device asks the person's recovery client for: to hand over from the code in force to a
+/// fresh one while the person still has their devices (§4.6, §4.11). None of it is secret, and none
+/// of it is trusted: what comes back is checked by its own signature.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeChangeRequest {
+    /// The principal.
+    pub principal: PrincipalId,
+    /// The device that asks and agrees to the change.
+    pub device: DeviceId,
+    /// The recovery signer in force, by which the client tells a code that no longer counts.
+    pub signer: VerifyingKey,
+    /// No change of the code dated before this can follow what the principal's devices changed last.
+    pub not_before: Timestamp,
+}
+
 /// A public identifier for a recovery signer; the signer secret is never represented here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RecoverySignerId(pub [u8; 32]);

@@ -3009,6 +3009,26 @@ fn the_deciding_device_settles_a_contested_recovery() {
         assert!(!took);
         assert_eq!(matches!(state, RecoveryState::Refused(_)), settles);
         assert_eq!(state == RecoveryState::Vetoed, !settles);
+        // Nor does a code count that a void one handed over to.
+        let agrees = &c.p.device;
+        let (rotation, device_signature) =
+            next_code(&c.p, &c.codes[0], &c.codes[1], agrees, 31 * HOUR);
+        devices
+            .rotate_recovery_key(rotation.clone(), device_signature, &agrees.verifying_key())
+            .unwrap();
+        entries.push((
+            31 * HOUR,
+            IdentityEvent::Record(IdentityRecord::DeviceSet(
+                DeviceSetChange::RecoveryRotated {
+                    rotation,
+                    device_signature,
+                    signer: agrees.verifying_key(),
+                },
+            )),
+        ));
+        let (took, state) = c.recovered_again(&devices, &c.codes[1], &entries);
+        assert!(!took);
+        assert_eq!(matches!(state, RecoveryState::Refused(_)), settles);
     }
 }
 

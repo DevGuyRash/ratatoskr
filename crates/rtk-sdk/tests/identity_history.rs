@@ -20,7 +20,9 @@ use rtk_proto::{
 use rtk_sdk::{
     BrokerClient, ChainEntry, Compose, DeviceSetNotice, IdentityNotice, PrincipalFacts, SpaceKind,
 };
-use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, PrincipalId, Timestamp};
+use rtk_types::{
+    ClientClass, DeviceId, DurationMs, HasOutcome, KeyCustody, Outcome, PrincipalId, Timestamp,
+};
 
 /// The recovery code of `member`, which its facts name from now on.
 async fn with_code(member: &mut Member) -> RecoveryCode {
@@ -295,4 +297,60 @@ async fn a_recovered_device_comes_in_with_its_announcement_alone() {
     assert_eq!(held.recovery_changes.len(), 1);
     a.close().await;
     b.close().await;
+}
+
+/// §4.6, §4.11: somebody who still has their device and their code replaces the code. The one they have
+/// has to agree, and nothing changes here before the journal of the principal holds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_code_hands_over_to_the_next_once_it_is_journaled() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let mut alice = Member::enroll(&pki, 9_521, PrincipalKind::Agent).await;
+    let principal = alice.principal;
+    let code = with_code(&mut alice).await;
+    let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let in_force = async || alice.endpoint.code_change_request().await.unwrap();
+    let fresh = |seed| RecoveryCode::generate(&mut SeededRng::from_u64(seed));
+    let (next, last) = (fresh(8), fresh(9));
+    let rotation = |to: &RecoveryCode, by: &RecoveryCode, rotated_at| {
+        let rotation = RecoveryKeyRotation {
+            principal,
+            new_key: to.verifying_key(),
+            rotated_at,
+        };
+        signed(rotation, by)
+    };
+
+    let asked = in_force().await;
+    assert_eq!(asked.signer, code.verifying_key());
+    let by_nobody = rotation(&next, &fresh(10), asked.not_before);
+    let refused = alice
+        .endpoint
+        .change_recovery_code(&client, by_nobody)
+        .await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::NotAdmitted);
+    assert_eq!(in_force().await.signer, code.verifying_key());
+
+    let change = rotation(&next, &code, asked.not_before);
+    // An answer that was lost is asked for again.
+    for _ in 0..2 {
+        let changed = alice.endpoint.change_recovery_code(&client, change.clone());
+        changed.await.unwrap();
+        assert_eq!(in_force().await.signer, next.verifying_key());
+    }
+    let facts = alice.endpoint.identity_facts(principal).await.unwrap();
+    assert_eq!(facts.recovery_changes.len(), 1);
+
+    // The code that was used up hands over to none.
+    let asked = in_force().await;
+    let again = rotation(&last, &code, asked.not_before);
+    let refused = alice.endpoint.change_recovery_code(&client, again).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::NotAdmitted);
+
+    client.close().await;
+    let unheard = rotation(&last, &next, asked.not_before);
+    let failed = alice.endpoint.change_recovery_code(&client, unheard).await;
+    assert!(failed.is_err());
+    assert_eq!(in_force().await.signer, next.verifying_key());
 }

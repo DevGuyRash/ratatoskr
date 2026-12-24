@@ -98,6 +98,16 @@ Whoever admits the new device announces the recovery to all of your devices and 
 
 This gives you a machine for your agents again, and no device that decides for you. For that, go on with the next section on the recovered machine, with the new code.
 
+## Changing your recovery code
+
+Do this when somebody may have seen the code, while you still have it and your devices (PRD §4.6, §4.11):
+
+1. On the daemon's machine, run `rtk enroll --change-code`. It prints a `handover`.
+2. On a device of your own that hosts no agent, run `rtkd recovery change` with that text on its input, and type the code you have. It shows the new one; write that down, confirm, and keep both.
+3. On the daemon's machine, run `rtk enroll --changed-code <handover>` with what it printed. Once that says that the new code counts, destroy the old one. If it was cut off, the same command goes on.
+
+It takes effect at once and nobody has to wait, because it needs the old code and a device of yours together. If a recovery with the old code was announced before, that one counts and this is refused: object to it. A member of an organization with an authority service of its own cannot change the code yet, because that service would go on asking for the old one.
+
 ## Replacing the device that decides for you
 
 Only your [second device](#second-device) confirms what a person has to decide. If it is lost, the recovery code puts another in its place (PRD §4.6, §12.9):
