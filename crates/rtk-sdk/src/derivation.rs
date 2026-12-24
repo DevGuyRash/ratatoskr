@@ -100,7 +100,14 @@ pub(crate) fn renewable_projection(
 /// Whether `next` is wider than the decision `held` of the same author. No device can publish that
 /// by itself (§12.9): either their controllers signed it, or its device had not read `held`.
 fn widens(next: &rtk_policy::ConsentProjection, held: &rtk_policy::ConsentProjection) -> bool {
-    breadth(next.value) > breadth(held.value)
+    breadth(next.value) > breadth(held.value) && !undecided(held)
+}
+
+/// Whether the value of `projection` is nobody's decision: a device that held none of its author's
+/// published it for a bridge they opted in to ([`Endpoint::sync_bridge_consent`]). An author who
+/// decides first names no bridge in it.
+fn undecided(projection: &rtk_policy::ConsentProjection) -> bool {
+    projection.cg == 1 && !projection.bridge_attachments.is_empty()
 }
 
 /// What a message of this endpoint's principal to `space` says about derivatives where its author
@@ -145,18 +152,22 @@ pub(crate) fn withdraws(ctx: &Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<b
         && (next.bridge_attachments != held.bridge_attachments || next.value != held.value))
 }
 
-/// This device's projection `lost` was sequenced after another projection of the same author
-/// took its generation, and was refused at every member (§12.9). A tightening must reach the
-/// export boundary within `consent-freshness` plus synchronization time, so what `lost` narrows
-/// is published again at the next generation: the narrower value of the two, and only the bridge
-/// attachments both name. A loosening is not carried forward; its author learns it lost
-/// (`cas-conflict`). Returns whether the tightening was published again.
+/// The projection `lost` of this principal, from this device or another of theirs, was sequenced
+/// after another took its generation, and was refused at every member that held that one (§12.9).
+/// A tightening must reach the export boundary within `consent-freshness` plus synchronization time,
+/// so what `lost` narrows is published again at the next generation: the narrower value of the two,
+/// and only the bridge attachments both name. A loosening is not carried forward; its author learns
+/// it lost (`cas-conflict`). Where several devices carry the same one, the first to be sequenced
+/// counts. Returns whether the tightening was published again.
 pub(crate) fn carry_lost_tightening(
     ctx: &mut Ctx<'_>,
     thread: ThreadId,
     lost: &[u8],
 ) -> Result<bool> {
     let lost: rtk_policy::ConsentProjection = rtk_codec::from_slice(lost)?;
+    if undecided(&lost) {
+        return Ok(false);
+    }
     let key = rtk_codec::to_vec(&(lost.space, lost.principal))?;
     let Some(held) = ctx.tx.get::<rtk_policy::ConsentProjection>(CONSENT, &key)? else {
         return Ok(false);
