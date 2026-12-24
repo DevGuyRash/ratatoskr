@@ -1,0 +1,418 @@
+//! The orgs an administrator trusts beside their own, and which org's root and log count for whom
+//! (PRD §18.1: "trust between orgs is explicit: pinned roots plus witnessed KT").
+//!
+//! A [`PartnerList`] names each partner by the connection file its operator hands out: its root,
+//! its broker's key, and its transparency log with that log's witnesses. The root of the own org
+//! signs the whole list, and an administrator installs it. The list an endpoint was last given at
+//! its start is the one that counts ([`Endpoint::trust_partners`]): a partner that is no longer in
+//! it is a stranger again, whatever was recorded of its people.
+//!
+//! Every org keeps its own log, so a proof is checked against the log of the org whose principal it
+//! is about ([`log_of`]), and a head of one log says nothing about another. What this endpoint
+//! remembers of each log is kept apart by org and not by the log's origin, which two brokers may
+//! share.
+
+use rtk_crypto::{KeyClass, StatementClass};
+use rtk_identity::OrgRoot;
+use rtk_proto::{Signed, Statement};
+use rtk_types::{OrgId, Outcome, PrincipalId, SpaceId};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+use crate::endpoint::{Ctx, TrustAnchors};
+use crate::provision::Connection;
+use crate::space::SpaceRecord;
+use crate::store::{Tx, kind};
+use crate::trust::SignedBy;
+use crate::{Endpoint, KtSource, KtTrust, Result, SdkError};
+
+/// The most partners one list names.
+pub const MAX_PARTNERS: usize = 32;
+
+/// The partner orgs of `org`, as its root signs them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartnerList {
+    /// The org whose people trust these partners.
+    pub org: OrgId,
+    pub partners: Vec<Connection>,
+}
+
+impl Statement for PartnerList {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.partner-orgs/1", KeyClass::OrgRoot)
+    }
+}
+
+impl PartnerList {
+    /// Check that every entry holds together and that no org is named twice, or is the own one.
+    /// Who signed the list is for its reader to check.
+    pub fn validate(&self) -> Result<()> {
+        if self.partners.len() > MAX_PARTNERS {
+            return Err(Outcome::Malformed.into());
+        }
+        let mut named = BTreeSet::from([self.org]);
+        for partner in &self.partners {
+            partner.validate()?;
+            partner.broker.anchor.org_root()?;
+            if !named.insert(partner.broker.anchor.org) {
+                return Err(Outcome::Malformed.into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The partner `org`, if the installed list names it.
+pub(crate) fn find(tx: &Tx<'_>, org: OrgId) -> Result<Option<Connection>> {
+    tx.get(kind::PARTNER_ORG, org.as_bytes())
+}
+
+/// The root of the partner `org` as the installed list pins it.
+pub(crate) fn root(tx: &Tx<'_>, org: OrgId) -> Result<Option<OrgRoot>> {
+    find(tx, org)?
+        .map(|partner| Ok(partner.broker.anchor.org_root()?))
+        .transpose()
+}
+
+/// The partners the installed list names.
+pub(crate) fn orgs(tx: &Tx<'_>) -> Result<Vec<OrgId>> {
+    Ok(tx
+        .scan::<Connection>(kind::PARTNER_ORG, &[])?
+        .into_iter()
+        .map(|(_, partner)| partner.broker.anchor.org)
+        .collect())
+}
+
+/// The transparency log of one org, as this endpoint pins it, and where it keeps what it saw of it.
+#[derive(Clone, Debug)]
+pub(crate) struct OrgLog {
+    pub kt: KtTrust,
+    /// `None` for the log of this endpoint's own org.
+    partner: Option<OrgId>,
+}
+
+impl OrgLog {
+    /// The log of this endpoint's own org.
+    pub(crate) fn own(trust: &TrustAnchors) -> Self {
+        Self {
+            kt: trust.kt.clone(),
+            partner: None,
+        }
+    }
+
+    /// The partner whose log it is; `None` for the own org's.
+    pub(crate) fn partner(&self) -> Option<OrgId> {
+        self.partner
+    }
+
+    /// Where a value kept once for each log is.
+    pub(crate) fn key(&self, name: &[u8]) -> Vec<u8> {
+        match &self.partner {
+            None => name.to_vec(),
+            Some(org) => [name, b"/", org.as_bytes()].concat(),
+        }
+    }
+
+    /// Two heads this log signed that cannot both be, if this endpoint ever held them.
+    pub(crate) fn conflict(
+        &self,
+        tx: &Tx<'_>,
+    ) -> Result<Option<(rtk_kt::CheckpointNote, rtk_kt::CheckpointNote)>> {
+        tx.get(kind::SINGLETON, &self.key(CONFLICT))
+    }
+}
+
+pub(crate) const CONFLICT: &[u8] = b"kt-contradiction";
+
+/// The log that `org` keeps its people in. `not-admitted` for an org this endpoint does not trust.
+/// Nothing new is taken from the log of a partner that contradicted itself; the own log's
+/// contradiction stops this endpoint's authority as a whole (`facts::fresh_authority_marks`).
+pub(crate) fn log_of(tx: &Tx<'_>, trust: &TrustAnchors, org: OrgId) -> Result<OrgLog> {
+    if trust.org_roots.iter().any(|root| root.org() == org) {
+        return Ok(OrgLog::own(trust));
+    }
+    let partner = find(tx, org)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let log = OrgLog {
+        kt: partner.kt,
+        partner: Some(org),
+    };
+    if log.conflict(tx)?.is_some() {
+        return Err(rtk_kt::KtError::Contradicted.into());
+    }
+    Ok(log)
+}
+
+/// The log that names `principal`'s devices: its org's, or the own one for somebody this endpoint
+/// holds nothing of, whom only a proof from there can introduce.
+pub(crate) fn log_of_principal(
+    tx: &Tx<'_>,
+    trust: &TrustAnchors,
+    principal: PrincipalId,
+) -> Result<OrgLog> {
+    match crate::facts::load(tx, principal)? {
+        Some(facts) => log_of(tx, trust, facts.credential.statement.org),
+        None => Ok(OrgLog::own(trust)),
+    }
+}
+
+/// How the log of `org` is judged for an admission to `record`'s space, and how many independent
+/// witnesses the space asks for (§7.6).
+///
+/// The number is the space's, and the witnesses belong to the log. A space also names witnesses:
+/// they are those of its creator's log, so they select among that log's and no other's. For the
+/// people of any other org the installed list decides who witnesses their log. An org whose log has
+/// fewer independent witnesses than the space asks for has nobody admitted; the number is never
+/// lowered for it.
+///
+/// Every member has to judge alike, or one keeps an epoch another refuses. So it is the creator's
+/// org, which the signed policy fixes, and not the reader's, that decides whether the space asks
+/// for witnesses at all: a space made where the log has none has no quorum to ask for. It is never
+/// host-confidential.
+pub(crate) fn admission_log(
+    tx: &Tx<'_>,
+    trust: &TrustAnchors,
+    record: &SpaceRecord,
+    org: OrgId,
+) -> Result<(KtTrust, usize)> {
+    // An org the list does not name yet is an input to wait for, like a root nobody told this
+    // endpoint of: the others may have taken the commit already.
+    let listed = |log: Result<OrgLog>| match log {
+        Err(SdkError::Outcome(Outcome::NotAdmitted)) => Err(Outcome::PolicyInputStale.into()),
+        log => log,
+    };
+    let log = listed(log_of(tx, trust, org))?;
+    let founding = listed(log_of_principal(tx, trust, record.policy.creator))?;
+    let mut kt = log.kt;
+    if founding.kt.witnesses.is_member_operated() {
+        return Ok((kt, 0));
+    }
+    let asked = u8::try_from(record.policy.witness_k)
+        .map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;
+    if log.partner == founding.partner {
+        if !record.group.witness_keys.is_empty() {
+            kt.witnesses.witnesses.retain(|witness| {
+                record
+                    .group
+                    .witness_keys
+                    .iter()
+                    .any(|key| key.to_bytes() == witness.public_key.to_bytes())
+            });
+        }
+    } else if kt.witnesses.is_member_operated() || kt.witnesses.witnesses.len() < usize::from(asked)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    kt.witnesses.k = asked;
+    Ok((kt, usize::from(asked)))
+}
+
+/// A partner org this endpoint trusts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PartnerOrg {
+    pub org: OrgId,
+    /// The domain of its handles, when its root signed one.
+    pub domain: Option<String>,
+    /// How many independent witnesses its log is pinned with. 0: only its operator watches it.
+    pub witnesses: usize,
+    /// Whether its log signed two heads that cannot both be. Nobody of it is admitted since.
+    pub contradicted: bool,
+}
+
+/// What came of the list an endpoint was given at its start, when it did not count.
+const REFUSED: &[u8] = b"partner-list-refused";
+
+impl Endpoint {
+    /// Trust the partners `list` names, and no others, from now on; none without a list. The root
+    /// of this endpoint's org has to have signed it: the present one, or one the org rotated away
+    /// from since. A list that is not this org's leaves the endpoint without partners.
+    pub async fn trust_partners(&self, list: Option<Signed<PartnerList>>) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let judged = match &list {
+                Some(list) => crate::receive::verdict(accept(ctx, list))?,
+                None => Ok(()),
+            };
+            for (key, _) in ctx.tx.scan::<Connection>(kind::PARTNER_ORG, &[])? {
+                ctx.tx.delete(kind::PARTNER_ORG, &key)?;
+            }
+            match judged {
+                Ok(()) => {
+                    for partner in list.iter().flat_map(|list| &list.statement.partners) {
+                        let org = partner.broker.anchor.org;
+                        ctx.tx.put(kind::PARTNER_ORG, org.as_bytes(), partner)?;
+                    }
+                    ctx.tx.delete(kind::SINGLETON, REFUSED)?;
+                }
+                Err(outcome) => ctx.tx.put(kind::SINGLETON, REFUSED, &outcome)?,
+            }
+            crate::receive::retry_waiting(ctx)?;
+            Ok(judged)
+        })
+        .await?
+        .map_err(SdkError::Outcome)
+    }
+
+    /// The partners this endpoint trusts, or why the list it was given at its start does not count.
+    pub async fn partners(&self) -> Result<std::result::Result<Vec<PartnerOrg>, Outcome>> {
+        self.run(|ctx| {
+            if let Some(outcome) = ctx.tx.get::<Outcome>(kind::SINGLETON, REFUSED)? {
+                return Ok(Err(outcome));
+            }
+            let mut partners = Vec::new();
+            for (_, partner) in ctx.tx.scan::<Connection>(kind::PARTNER_ORG, &[])? {
+                let org = partner.broker.anchor.org;
+                let domain = partner.domain().map(str::to_owned);
+                let log = OrgLog {
+                    kt: partner.kt,
+                    partner: Some(org),
+                };
+                partners.push(PartnerOrg {
+                    org,
+                    domain,
+                    contradicted: log.conflict(ctx.tx)?.is_some(),
+                    witnesses: match log.kt.witnesses.is_member_operated() {
+                        true => 0,
+                        false => log.kt.witnesses.witnesses.len(),
+                    },
+                });
+            }
+            Ok(Ok(partners))
+        })
+        .await
+    }
+
+    /// Where `principal`'s entry is read: at the log of the partner it belongs to, over that
+    /// partner's public surface, or else from `own`, where this endpoint reads its own org's log.
+    pub(crate) async fn log_source(
+        &self,
+        own: &KtSource,
+        principal: PrincipalId,
+    ) -> Result<KtSource> {
+        let partner = self
+            .run(move |ctx| {
+                match log_of_principal(ctx.tx, &ctx.inner.trust, principal)?.partner() {
+                    Some(org) => find(ctx.tx, org),
+                    None => Ok(None),
+                }
+            })
+            .await?;
+        match partner {
+            Some(partner) => self.partner_source(&partner),
+            None => Ok(own.clone()),
+        }
+    }
+
+    /// The partner whose people have names under `domain`, as its root signed it, and where its log
+    /// is read.
+    pub(crate) async fn partner_of_domain(
+        &self,
+        domain: String,
+    ) -> Result<Option<(OrgId, KtSource)>> {
+        let partner = self
+            .run(move |ctx| {
+                let listed = ctx.tx.scan::<Connection>(kind::PARTNER_ORG, &[])?;
+                Ok(listed
+                    .into_iter()
+                    .map(|(_, partner)| partner)
+                    .find(|partner| partner.domain() == Some(domain.as_str())))
+            })
+            .await?;
+        partner
+            .map(|partner| Ok((partner.broker.anchor.org, self.partner_source(&partner)?)))
+            .transpose()
+    }
+
+    /// The source of `partner`'s log. A network brings a resolver and a TLS client, so the one made
+    /// for a partner serves until its entry changes.
+    fn partner_source(&self, partner: &Connection) -> Result<KtSource> {
+        let org = partner.broker.anchor.org;
+        let mut held = self
+            .inner
+            .partner_sources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((made_for, source)) = held.get(&org)
+            && made_for == partner
+        {
+            return Ok(source.clone());
+        }
+        let source = partner.kt_source(self.clock())?;
+        held.insert(org, (partner.clone(), source.clone()));
+        Ok(source)
+    }
+
+    /// Read the logs of the partners whose people this endpoint shares a space with (§7.6, §7.7):
+    /// what a member of another org says it saw of its log is compared with what the log says here.
+    /// A partner that cannot be reached keeps what was last seen of it and holds nobody else up.
+    pub async fn refresh_partner_logs(&self) -> Result<()> {
+        use futures::{StreamExt, stream};
+        let partners = self
+            .run(|ctx| {
+                let mut met = BTreeSet::new();
+                for record in crate::space::all(ctx.tx)? {
+                    if record.is_operational() {
+                        met.extend(orgs_in(ctx, record.space)?);
+                    }
+                }
+                let mut partners = Vec::new();
+                for org in met {
+                    partners.extend(find(ctx.tx, org)?);
+                }
+                Ok(partners)
+            })
+            .await?;
+        stream::iter(partners)
+            .for_each_concurrent(4, |partner| async move {
+                let org = partner.broker.anchor.org;
+                let read = async {
+                    let source = self.partner_source(&partner)?;
+                    self.refresh_partner_log(org, &source).await
+                };
+                if let Err(error) = read.await {
+                    tracing::debug!(%org, outcome = %rtk_types::HasOutcome::outcome(&error), "a partner's log was not read");
+                }
+            })
+            .await;
+        Ok(())
+    }
+}
+
+/// Check that a list is this endpoint's org's own.
+fn accept(ctx: &Ctx<'_>, list: &Signed<PartnerList>) -> Result<()> {
+    list.statement.validate()?;
+    let trust = &ctx.inner.trust;
+    let org = list.statement.org;
+    let own = |org: OrgId| trust.org_roots.iter().any(|root| root.org() == org);
+    if !own(org) {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    let partners = &list.statement.partners;
+    if partners
+        .iter()
+        .any(|partner| own(partner.broker.anchor.org))
+    {
+        return Err(Outcome::Malformed.into());
+    }
+    // Whoever stole the root can sign a list too.
+    if crate::trust::root(ctx, org)?.is_compromised() {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    match crate::trust::signed_by(ctx.tx, trust, org, list)? {
+        SignedBy::Live | SignedBy::Earlier => Ok(()),
+        SignedBy::Replaced | SignedBy::Unknown => Err(Outcome::SignatureInvalid.into()),
+    }
+}
+
+/// The partner orgs that have a member in `space`.
+pub(crate) fn orgs_in(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<BTreeSet<OrgId>> {
+    let mut found = BTreeSet::new();
+    let partners: BTreeSet<_> = orgs(ctx.tx)?.into_iter().collect();
+    if partners.is_empty() {
+        return Ok(found);
+    }
+    for member in crate::space::roster(ctx, space)? {
+        if let Some(facts) = crate::facts::load(ctx.tx, member.principal)? {
+            found.extend(partners.get(&facts.credential.statement.org));
+        }
+    }
+    Ok(found)
+}

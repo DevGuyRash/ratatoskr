@@ -828,7 +828,7 @@ fn prepare(
         return Err(Outcome::TargetMismatch.into());
     }
     crate::recovery_evidence::require_ready(ctx)?;
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, source)?;
     let record = crate::space::load(ctx.tx, source)?;
     let dest = crate::space::load(ctx.tx, plan.destination)?;
     crate::space::require_sendable(&record)?;

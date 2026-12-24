@@ -1,6 +1,7 @@
 //! Authenticated startup comparisons (§4.6): restored MLS state is unusable until the broker
 //! answers a fresh challenge and the comparison includes available peer observations.
 use crate::endpoint::{Ctx, Endpoint, with_mls_read};
+use crate::sequencer::Partner;
 use crate::store::kind;
 use crate::{Result, SdkError, StartupState};
 use rtk_crypto::{KeyClass, StatementClass};
@@ -111,10 +112,14 @@ pub(crate) fn confirmed(tx: &crate::store::Tx<'_>, generation: u64) -> Result<()
 
 /// Read generation and epochs under the same endpoint transaction as their comparison
 /// (PRD §4.6). A concurrent normal write must not look like a database restore.
-fn local_state(ctx: &mut Ctx<'_>) -> Result<DeviceState> {
+///
+/// Only the epochs of the spaces `at` sequences are in it: a broker knows no others (§18.1).
+fn local_state(ctx: &mut Ctx<'_>, at: Option<&Partner>) -> Result<DeviceState> {
     let mut epochs = Vec::new();
     for space in crate::space::all(ctx.tx)? {
-        if space.state == crate::SpaceState::Active {
+        if space.state == crate::SpaceState::Active
+            && crate::sequencer::partner(ctx.tx, space.space)?.as_ref() == at
+        {
             let epoch = with_mls_read(ctx, |p, v| {
                 Ok(Group::from_space(space.space).info(p, v)?.epoch)
             })?;
@@ -132,8 +137,11 @@ impl Endpoint {
     /// Signed state for the broker's monotonic register. Service assembly registers it with
     /// every accepted send and commit; it contains no secret material.
     pub async fn device_state(&self) -> Result<Signed<DeviceState>> {
-        self.run(|ctx| Ok(Signed::sign(local_state(ctx)?, ctx.inner.keys().signing())?))
-            .await
+        self.run(|ctx| {
+            let state = local_state(ctx, None)?;
+            Ok(Signed::sign(state, ctx.inner.keys().signing())?)
+        })
+        .await
     }
 
     /// Obtain a new challenge after opening a database. Until its signed response verifies,
@@ -171,7 +179,7 @@ impl Endpoint {
         peers: Vec<Signed<PeerGeneration>>,
     ) -> Result<StartupState> {
         self.run_changed(move |ctx| {
-            let local = local_state(ctx)?;
+            let local = local_state(ctx, None)?;
             let value = evidence.verify(&ctx.inner.trust.broker)?;
             let nonce: [u8; 32] = ctx
                 .tx
@@ -309,6 +317,60 @@ impl Endpoint {
             ctx.startup_change.set(Some(state));
             ctx.tx.delete(kind::SINGLETON, CHALLENGE)?;
             Ok(state)
+        })
+        .await
+    }
+
+    /// What the broker of `partner` is asked about this device (§18.1). The nonce goes back into
+    /// [`Self::compare_with_partner`].
+    pub(crate) async fn partner_challenge(&self, partner: Partner) -> Result<StartupChallenge> {
+        self.run(move |ctx| {
+            let local = local_state(ctx, Some(&partner))?;
+            Ok(StartupChallenge {
+                nonce: ctx.random(),
+                local: Signed::sign(local, ctx.inner.keys().signing())?,
+            })
+        })
+        .await
+    }
+
+    /// Compare this device with what the broker of `partner` has seen of it, before anything goes on
+    /// in the spaces it sequences. The device registers with its home broker, which alone can tell
+    /// that it lost something. This broker knows only what the device sent there, so its record
+    /// proves one thing: where it is ahead, this database is an older copy (§4.6 step 1).
+    pub(crate) async fn compare_with_partner(
+        &self,
+        partner: Partner,
+        nonce: [u8; 32],
+        evidence: Signed<StartupEvidence>,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            require_ready(ctx)?;
+            let value = evidence.verify(&partner.key)?;
+            if value.device != ctx.inner.device
+                || value.nonce != nonce
+                || value.at > ctx.now
+                || ctx.now.saturating_since(value.at)
+                    > rtk_types::defaults::REVOCATION_FEED_FRESHNESS
+            {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            let local = local_state(ctx, Some(&partner))?;
+            let mut older = value.generation > local.generation;
+            for (space, epoch) in &local.epochs {
+                let seen = value
+                    .epochs
+                    .iter()
+                    .find(|seen| seen.space == *space)
+                    .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+                older |= seen.epoch.saturating_sub(*epoch) > seen.queued_handshakes;
+            }
+            if older {
+                crate::rejoin::restored_by_evidence(ctx)?;
+                crate::rejoin::go_on_above(ctx, value.generation)?;
+            }
+            crate::sequencer::compared(ctx, &partner);
+            Ok(())
         })
         .await
     }

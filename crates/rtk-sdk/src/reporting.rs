@@ -362,7 +362,7 @@ fn queue(ctx: &mut Ctx<'_>, space: SpaceId, name: &str, body: Vec<u8>) -> Result
     )
 }
 fn declare(ctx: &mut Ctx<'_>, policy: ReportingPolicy) -> Result<crate::OutboxId> {
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, policy.space)?;
     // Validate without publishing an unsequenced policy.
     let record = crate::space::load(ctx.tx, policy.space)?;
     if !record
@@ -476,7 +476,8 @@ pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<Verified
         },
     )]
     .into();
-    rtk_retention::report::verify_signed_report(&report, &roster, &ctx.inner.trust.broker)?;
+    let sequencer = crate::sequencer::key(ctx, header.statement.space)?;
+    rtk_retention::report::verify_signed_report(&report, &roster, &sequencer)?;
     let statement = &report.annotation().statement;
     // A report carries the bytes its sender committed to. A message's plaintext has them behind
     // their length.

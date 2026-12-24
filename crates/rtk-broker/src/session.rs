@@ -91,6 +91,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | wire::ops::INTRODUCTIONS
                 | wire::ops::INTRODUCTION_READ
                 | wire::ops::INTRODUCTION_CONTENT
+                | wire::ops::INTRODUCTION_ACROSS
                 | wire::ops::ACCEPTED
                 | wire::ops::PUSH_REGISTER
                 | wire::ops::SPACE_SEARCH
@@ -2101,6 +2102,21 @@ where
         ) => Ok(vec![
             crate::introduction::handle(shared, &caller, &frame).await?,
         ]),
+        (caps::SIGNATURE_BINDING, wire::ops::INTRODUCTION_ACROSS) => {
+            let across: wire::IntroductionAcross = frame.open()?;
+            if session.origin.is_some() {
+                let answer =
+                    crate::introduction::from_peer(shared, &caller, across.request).await?;
+                return Ok(vec![answer]);
+            }
+            let peer = shared
+                .federation
+                .as_ref()
+                .and_then(|federation| federation.home_of(across.org))
+                .ok_or_else(BrokerError::not_found)?;
+            let nowhere = crate::introduction::NO_SPACE;
+            forward(shared, peer, nowhere, session, frame, caller.probationary).await
+        }
         (caps::SIGNATURE_BINDING, wire::ops::BRIDGE_HANDOFF) => {
             let input: wire::BridgeHandoffSubmit = frame.open()?;
             let parts = [&input.invitation, &input.offer, &input.welcome];
@@ -2175,22 +2191,11 @@ where
         }
         (caps::SIGNATURE_BINDING, wire::ops::JOIN_CARD) => {
             let request: wire::JoinCardRead = frame.open()?;
-            let read = ask_session(session, retry, handle(shared, request.space), |reply| {
+            let accepted = ask_session(session, retry, handle(shared, request.space), |reply| {
                 Command::JoinCard { reply }
             })
-            .await;
-            match read {
-                Ok(accepted) => Ok(vec![Frame::wrap(0, &accepted)?]),
-                Err(error) => Err(at_a_peer(
-                    shared,
-                    session,
-                    request.space,
-                    frame,
-                    caller.probationary,
-                    error,
-                )
-                .await),
-            }
+            .await?;
+            Ok(vec![Frame::wrap(0, &accepted)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::PUSH_REGISTER) => {
             let register: wire::PushRegister = frame.open()?;
@@ -2880,43 +2885,6 @@ where
         .await
 }
 
-/// Why `error` answered a read of `space`'s join card. A peer may sequence the space, and show its
-/// card to whoever asks: then it is no secret that it exists, and the caller learns that this
-/// build does not join spaces across brokers (§18.1). A card the peer shows nobody stays as
-/// unknown here as one that never was (§13.9).
-async fn at_a_peer<P, J>(
-    shared: &Arc<Shared<P, J>>,
-    session: &Session,
-    space: SpaceId,
-    frame: Frame,
-    probationary: bool,
-    error: BrokerError,
-) -> BrokerError
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    if error.outcome() != Outcome::NotFound {
-        return error;
-    }
-    let Some(peer) = remote_space(shared, session, space).await else {
-        return error;
-    };
-    let shown = forward(shared, peer, space, session, frame, probationary)
-        .await
-        .is_ok_and(|frames| {
-            frames.iter().any(|frame| {
-                frame
-                    .open::<wire::Accepted>()
-                    .is_ok_and(|card| card.data.is_some())
-            })
-        });
-    match shown {
-        true => BrokerError::refused(Outcome::CapabilityAbsent),
-        false => error,
-    }
-}
-
 /// The peer through which this broker reaches `space`'s sequencer, when this broker does not
 /// sequence it and a peer reaches it (never for a proxied session: a forwarding broker relays
 /// below sessions).
@@ -2934,6 +2902,31 @@ where
         return None;
     }
     federation.locate(space).await
+}
+
+/// The one peer that reaches the sequencer of all of `spaces`, with the first of them. A question
+/// about spaces of several sequencers goes nowhere and is refused here, as is one about none.
+async fn remote_spaces<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    session: &Session,
+    spaces: &[SpaceId],
+) -> Option<(rtk_proto::BrokerId, SpaceId)>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let first = *spaces.first()?;
+    let peer = remote_space(shared, session, first).await?;
+    // As many as an endpoint may have. Each is looked for once and remembered.
+    if spaces.len() > 1024 {
+        return None;
+    }
+    for space in &spaces[1..] {
+        if remote_space(shared, session, *space).await != Some(peer) {
+            return None;
+        }
+    }
+    Some((peer, first))
 }
 
 /// The peer a single-space request goes to and its space, when a peer reaches the space's
@@ -2966,6 +2959,32 @@ where
         }
         (caps::SIGNATURE_BINDING, crate::read_claim::READ_CLAIM) => {
             crate::read_claim::target(frame)?.space
+        }
+        // What an endpoint asks about its spaces it asks each sequencer about its own (§18.1).
+        (caps::SIGNATURE_BINDING, "endpoint.startup") => {
+            let query: Signed<crate::endpoint_state::StartupQuery> =
+                wire::decode(&frame.body).ok()?;
+            let epochs = &query.statement.local.statement.epochs;
+            let spaces: Vec<_> = epochs.iter().map(|(space, _)| *space).collect();
+            return remote_spaces(shared, session, &spaces).await;
+        }
+        (caps::SIGNATURE_BINDING, "endpoint.feeds") => {
+            let query: Signed<crate::endpoint_feeds::FeedQuery> = wire::decode(&frame.body).ok()?;
+            return remote_spaces(shared, session, &query.statement.spaces).await;
+        }
+        (caps::SIGNATURE_BINDING, "endpoint.evidence") => {
+            let query: Signed<crate::endpoint_evidence::SyncRequest> =
+                wire::decode(&frame.body).ok()?;
+            query.statement.space
+        }
+        (caps::SIGNATURE_BINDING, crate::endpoint_evidence::EVIDENCE_GAP) => {
+            let query: Signed<crate::endpoint_evidence::GapRequest> =
+                wire::decode(&frame.body).ok()?;
+            query.statement.space
+        }
+        (caps::SIGNATURE_BINDING, "burn.sync") => {
+            let query: Signed<crate::burn_feed::Query> = wire::decode(&frame.body).ok()?;
+            query.statement.space
         }
         (caps::SIGNATURE_BINDING, wire::ops::APPROVED_BUDGET_SETTLE) => {
             frame
@@ -3027,6 +3046,9 @@ where
         }
         (caps::SIGNATURE_BINDING, wire::ops::JOIN_REQUEST) => {
             frame.open::<wire::JoinRequestSubmit>().ok()?.space
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::JOIN_CARD) => {
+            frame.open::<wire::JoinCardRead>().ok()?.space
         }
         (caps::SIGNATURE_BINDING, wire::ops::READMITTERS_READ) => {
             frame.open::<wire::ReadmittersRead>().ok()?.space

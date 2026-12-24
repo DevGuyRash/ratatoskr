@@ -38,6 +38,9 @@
 //!   the broker holds for the orgs the peer does not speak for.
 //! - **Handles.** A handle of a domain a peer hosts resolves through that peer's KT, by exact
 //!   match, and an unknown name gets the same not-found as any other (§18.1, §13.9).
+//! - **Introductions.** A sender's requests about an introduction to a principal of a peer's org go
+//!   to that peer, pinned for the org, which keeps the introduction under its recipient like any
+//!   other. They reach only a direct peer: no broker passes them on (§12.9, §18.1).
 //! - **Identity journals.** A member reads the identity journal of a principal of its space at
 //!   the space's sequencer (§4.6). When a peer homes the principal, the sequencer asks that peer,
 //!   pinned for the principal's org, for the page over the link, with what admitted the
@@ -2105,7 +2108,9 @@ where
                     Some(Some(frames)) => frames,
                     Some(None) => return,
                     None => {
-                        let frames = if crate::space::exists(&shared, space).await {
+                        let frames = if crate::introduction::crosses(&frame)
+                            || crate::space::exists(&shared, space).await
+                        {
                             serve_request(&shared, &federation, peer, session, &origin, frame).await
                         } else {
                             relay_request(

@@ -513,7 +513,9 @@ impl Endpoint {
                 })
                 .max_by_key(|proof| proof.lookup.head.size)
                 .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-            let trust = &ctx.inner.trust.kt;
+            let org = facts.credential.statement.org;
+            let log = crate::partner::log_of(ctx.tx, &ctx.inner.trust, org)?;
+            let trust = &log.kt;
             let freshness = rtk_kt::evaluate_freshness(
                 &proof.checkpoint,
                 None,
@@ -548,11 +550,16 @@ impl Endpoint {
         let handle = rtk_identity::normalize_handle(&raw)?;
         self.run(move |ctx| {
             for (_, facts) in ctx.tx.scan::<crate::PrincipalFacts>(crate::store::kind::PEER, &[])? {
-                let root = crate::trust::root(ctx, facts.credential.statement.org)?;
+                let org = facts.credential.statement.org;
+                // Somebody of an org that is trusted no longer, or whose log contradicted itself,
+                // stands in nobody else's way.
+                let trusted = crate::partner::log_of(ctx.tx, &ctx.inner.trust, org);
+                let Ok(log) = crate::receive::verdict(trusted)? else { continue; };
+                let root = crate::trust::root(ctx, org)?;
                 if root.namespace() != Some(handle.org.as_str()) { continue; }
                 let proof = facts.kt.iter().filter(|proof| matches!(&proof.lookup.identifier, rtk_kt::LookupIdentifier::Handle(name) if name == &handle.as_str())).max_by_key(|proof| proof.lookup.head.size);
                 let Some(proof) = proof else { continue; };
-                let trust = &ctx.inner.trust.kt;
+                let trust = &log.kt;
                 let freshness = rtk_kt::evaluate_freshness(&proof.checkpoint, None, &[], &trust.witnesses, ctx.now, rtk_types::defaults::KT_MAX_STALENESS, &trust.origin, &trust.log_key)?;
                 let verified = freshness.require_fresh(ctx.now)?;
                 if verified.head() != &proof.lookup.head { return Err(Outcome::PolicyInputStale.into()); }

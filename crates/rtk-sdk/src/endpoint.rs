@@ -50,9 +50,11 @@ pub struct EndpointConfig {
 /// Keys the endpoint trusts without asking anyone.
 #[derive(Clone, Debug)]
 pub struct TrustAnchors {
-    /// Pinned KT log and witness authority, shared by every admission.
+    /// The pinned log and witnesses of the orgs in `org_roots`. A partner org keeps its own
+    /// ([`Endpoint::trust_partners`]).
     pub kt: crate::facts::KtTrust,
-    /// Pinned org roots; credentials verify through their identity-authority certificates.
+    /// The pinned roots of this endpoint's own org, and of others whose people are in the same
+    /// log; credentials verify through their identity-authority certificates.
     pub org_roots: Vec<OrgRoot>,
     /// The home broker's key: it signs annotations, broker receipts and session challenges.
     pub broker: VerifyingKey,
@@ -132,6 +134,11 @@ pub(crate) struct Inner {
     pub quorum: Mutex<crate::quorum::QuorumClock>,
     /// The adopted WebAuthn verifier, when the deployment supplies one (§4.11).
     pub webauthn: std::sync::OnceLock<Arc<dyn rtk_identity::WebAuthnVerifier + Send + Sync>>,
+    /// Where the log of each partner org is read, with the entry it was made for (§18.1).
+    pub partner_sources:
+        Mutex<BTreeMap<rtk_types::OrgId, (crate::provision::Connection, crate::KtSource)>>,
+    /// The partners' brokers this process compared its state with (`crate::sequencer`).
+    pub partners_compared: Mutex<std::collections::BTreeSet<rtk_proto::BrokerId>>,
     /// Timers due before this instant were missed during downtime (§6.10).
     pub opened_at: Timestamp,
 }
@@ -606,6 +613,8 @@ impl Endpoint {
                 told_public: Default::default(),
                 quorum: Default::default(),
                 webauthn: std::sync::OnceLock::new(),
+                partner_sources: Default::default(),
+                partners_compared: Default::default(),
                 opened_at,
             }),
         }
@@ -849,6 +858,7 @@ impl Endpoint {
     /// chain from KT, with KT inclusion evidence for its devices). The chain is append-only: a
     /// shorter or diverging chain than the one recorded is refused.
     pub async fn record_principal(&self, facts: PrincipalFacts) -> Result<()> {
+        let org = facts.credential.statement.org;
         self.run_changed(
             move |ctx| match facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts) {
                 Ok(()) => {
@@ -856,11 +866,7 @@ impl Endpoint {
                     Ok(Ok(()))
                 }
                 Err(SdkError::Kt(rtk_kt::KtError::Contradicted)) => {
-                    let (left, right) = ctx
-                        .tx
-                        .get(kind::SINGLETON, b"kt-contradiction")?
-                        .ok_or(SdkError::Invalid("KT contradiction without evidence"))?;
-                    crate::transparency::record_conflict(ctx, left, right)?;
+                    crate::transparency::conflict_found(ctx, org)?;
                     Ok(Err(Outcome::PolicyDenied))
                 }
                 Err(error) => Err(error),
@@ -922,30 +928,13 @@ impl Endpoint {
         consistency: Vec<u8>,
     ) -> Result<()> {
         self.run_changed(move |ctx| {
-            let trust = &ctx.inner.trust.kt;
-            let previous = crate::verification::known_kt_head(ctx.tx)?;
-            if let Some((left, right)) =
-                crate::verification::kt_conflict(ctx.tx, trust, &checkpoint, ctx.now)?
-            {
-                crate::transparency::record_conflict(ctx, left, right)?;
-                return Ok(Err(Outcome::PolicyDenied));
-            }
+            let log = crate::partner::OrgLog::own(&ctx.inner.trust);
             let max_age = rtk_types::defaults::KT_MAX_STALENESS;
-            let verified = rtk_kt::evaluate_freshness(
-                &checkpoint,
-                previous.as_ref(),
-                &consistency,
-                &trust.witnesses,
-                ctx.now,
-                max_age,
-                &trust.origin,
-                &trust.log_key,
-            )?;
-            if let rtk_kt::KtFreshness::Contradicted { left, right } = &verified {
-                crate::transparency::record_conflict(ctx, left.clone(), right.clone())?;
+            let Some(head) =
+                crate::transparency::judge_checkpoint(ctx, &log, &checkpoint, &consistency)?
+            else {
                 return Ok(Err(Outcome::PolicyDenied));
-            }
-            let head = verified.require_fresh(ctx.now)?;
+            };
             let mut marks = facts::marks(ctx.tx)?;
             marks.kt = Some(rtk_proto::KtTreeHead {
                 tree_size: head.head().size,
@@ -958,9 +947,7 @@ impl Endpoint {
             ));
             marks.kt_witnesses = head.counted() as u64;
             facts::put_marks(ctx.tx, &marks)?;
-            ctx.tx
-                .put(kind::SINGLETON, b"verified-kt-checkpoint", &checkpoint)?;
-            crate::verification::keep_note(ctx.tx, &checkpoint)?;
+            crate::verification::keep_verified(ctx.tx, &log, &checkpoint)?;
             crate::verification::witnessed(ctx.tx, marks.kt_witnesses)?;
             crate::verification::judge_waiting(ctx)?;
             crate::receive::retry_waiting(ctx)?;

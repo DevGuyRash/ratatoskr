@@ -575,7 +575,7 @@ fn check_quote(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) -> Result<(
                         managed: &rtk_retention::derivatives::ManagedQuotes::default(),
                         max_staleness: rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
                         devices: &roster,
-                        broker_key: &ctx.inner.trust.broker,
+                        broker_key: &crate::sequencer::key(ctx, held.header.statement.space)?,
                     },
                     ctx.now,
                 )?;
@@ -828,7 +828,7 @@ pub(crate) fn operation_authority_constraints(
         )?;
     }
     let token = CapabilityToken::from_bytes(capability.0.clone())?;
-    let marks = facts::marks(ctx.tx)?;
+    let marks = facts::marks_in(ctx, record.space)?;
     let (_, mut revocation_as_of) = marks.revocation.ok_or(Outcome::PolicyInputStale)?;
     // What is known up to a later moment covers an earlier one: a device that was away has read the
     // feeds up to now before it reads what was sent meanwhile. A mark ahead of this device's own
@@ -1104,7 +1104,7 @@ enum Processed {
 /// applied, an item past a gap is held until the gap closes, and an item at or below the cursor
 /// was already applied. The cursor only ever names a prefix of the log this endpoint holds.
 pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
-    let statement = item.annotation().verify(&ctx.inner.trust.broker)?.clone();
+    let statement = crate::sequencer::verify_item(ctx, item.annotation())?.clone();
     let Some(record) = space::find(ctx.tx, statement.space)? else {
         return Err(SdkError::Outcome(Outcome::NotFound));
     };
@@ -1159,7 +1159,7 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
 /// whatever kind that was, with the time it had then: two broker-signed items at one position, or
 /// two times of one item, are sequencer equivocation, detected here, not prevented (§18.5, §7.7).
 pub(crate) fn again(ctx: &mut Ctx<'_>, annotation: &SignedAnnotation) -> Result<()> {
-    let statement = annotation.verify(&ctx.inner.trust.broker)?;
+    let statement = crate::sequencer::verify_item(ctx, annotation)?;
     if let Some(held) = shown(ctx.tx, statement.space, statement.seq)?
         && !held.statement.same_item(statement)
     {
@@ -1195,7 +1195,7 @@ pub(crate) fn burned_item(
     };
     if let Some((_, annotation)) = notice.burn_proof.as_deref()
         && annotation
-            .verify(&ctx.inner.trust.broker)
+            .verify(&crate::sequencer::key(ctx, burn.space)?)
             .is_ok_and(|statement| {
                 statement.message_ref() == named && !held.statement.same_item(statement)
             })
@@ -1265,7 +1265,7 @@ fn equivocation(
         return Ok(());
     }
     first
-        .verify(&ctx.inner.trust.broker)
+        .verify(&crate::sequencer::key(ctx, statement.space)?)
         .map_err(|_| crate::store::corrupt("sequenced annotation"))?;
     // Kept also where the space stopped for something else: on a broker that signed two histories
     // no other way out holds.
@@ -1368,10 +1368,9 @@ fn burned_ahead(
     let Some((tombstone, annotation)) = notice.burn_proof.as_deref() else {
         return Ok(Some(Err(Outcome::SignatureInvalid)));
     };
-    let (Ok(burned), Ok(annotated)) = (
-        tombstone.verify(&ctx.inner.trust.broker),
-        annotation.verify(&ctx.inner.trust.broker),
-    ) else {
+    let sequencer = crate::sequencer::key(ctx, space)?;
+    let (Ok(burned), Ok(annotated)) = (tombstone.verify(&sequencer), annotation.verify(&sequencer))
+    else {
         return Ok(Some(Err(Outcome::SignatureInvalid)));
     };
     let named = burned.message_ref()?;
@@ -2022,7 +2021,7 @@ fn settle_own(
     entry: outbox::OutboxEntry,
     annotation: SignedAnnotation,
 ) -> Result<()> {
-    let seq = annotation.verify(&ctx.inner.trust.broker)?.seq;
+    let seq = crate::sequencer::verify_item(ctx, &annotation)?.seq;
     ctx.tx.raw().execute_batch("SAVEPOINT rtk_settle")?;
     let refused = entry.clone();
     let sequenced = annotation.clone();
@@ -2104,7 +2103,7 @@ pub(crate) fn accept_entry(
     mut entry: outbox::OutboxEntry,
     annotation: SignedAnnotation,
 ) -> Result<()> {
-    let statement = annotation.verify(&ctx.inner.trust.broker)?.clone();
+    let statement = crate::sequencer::verify_item(ctx, &annotation)?.clone();
     let (header, generation) = match &entry.state {
         EntryState::Prepared {
             header, generation, ..
@@ -2465,7 +2464,7 @@ fn foreign_delivery(
     let mls = deliver.mls.clone();
     let unvalidated = UnvalidatedMessage::from(deliver);
     let opened = match unvalidated.open(
-        &ctx.inner.trust.broker,
+        &crate::sequencer::key(ctx, message.space)?,
         &sender.device_key,
         &aad,
         &plaintext,

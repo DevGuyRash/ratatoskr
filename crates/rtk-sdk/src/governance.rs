@@ -302,7 +302,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let principal = ctx.principal()?;
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            crate::facts::require_fresh_in(ctx, space)?;
             require_right(ctx, &record, principal, mutation.right())?;
             let prior = current_role(ctx, &record, &write.role)?;
             if prior.as_ref().map_or(Generation(0), |prior| prior.version) != write.expected {
@@ -394,7 +394,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let issuer = ctx.principal()?;
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            crate::facts::require_fresh_in(ctx, space)?;
             require_right(ctx, &record, issuer, "grant:issue")?;
             space::require_sendable(&record)?;
             match fence {

@@ -204,7 +204,7 @@ fn current(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<AdmissionPublicKey> {
 }
 /// Queue this device's receiving key for a space it holds `admit` or `invite` in.
 fn publish_receiver(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, space)?;
     let record = crate::space::load(ctx.tx, space)?;
     if !holds(ctx, &record, ctx.principal()?) {
         return Err(Outcome::PolicyDenied.into());
@@ -242,7 +242,7 @@ fn publish_receiver(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
 
 /// Queue a new admission key shared with exactly the current holders' devices.
 fn rotate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, space)?;
     let record = crate::space::load(ctx.tx, space)?;
     if !holds(ctx, &record, ctx.principal()?) {
         return Err(Outcome::PolicyDenied.into());
@@ -520,7 +520,7 @@ pub(crate) fn open_join_request_ctx(
     ctx: &mut Ctx<'_>,
     request: EncryptedJoinRequest,
 ) -> Result<JoinRequestData> {
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, request.key.space)?;
     let record = crate::space::load(ctx.tx, request.key.space)?;
     if !holds(ctx, &record, ctx.principal()?) {
         return Err(Outcome::NotAdmitted.into());

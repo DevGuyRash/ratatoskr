@@ -458,7 +458,7 @@ impl Endpoint {
     /// changed once bound.
     pub async fn register_bridge_route(&self, route: crate::IngestRoute) -> Result<()> {
         self.run(move |ctx| {
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            crate::facts::require_fresh_in(ctx, route.space)?;
             crate::recovery_evidence::require_ready(ctx)?;
             let record = crate::space::load(ctx.tx, route.space)?;
             crate::space::require_sendable(&record)?;

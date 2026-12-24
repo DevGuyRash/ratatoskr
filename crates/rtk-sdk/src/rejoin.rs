@@ -205,6 +205,7 @@ pub(crate) fn restored_by_evidence(ctx: &mut crate::endpoint::Ctx<'_>) -> Result
         return Ok(());
     }
     discard_restored_state(ctx.tx)?;
+    facts::forget_partner_marks(ctx.tx)?;
     let mut local: LocalDevice = ctx.tx.require(kind::SINGLETON, LOCAL, "device record")?;
     local.generation = local
         .generation
@@ -220,6 +221,17 @@ pub(crate) fn restored_by_evidence(ctx: &mut crate::endpoint::Ctx<'_>) -> Result
         },
     )?;
     ctx.startup_change.set(Some(StartupState::Restored));
+    Ok(())
+}
+
+/// Go on above `seen`, the highest generation another broker saw of this restored device: what it
+/// does from now on is not taken for the state that was lost.
+pub(crate) fn go_on_above(ctx: &mut crate::endpoint::Ctx<'_>, seen: u64) -> Result<()> {
+    let mut local: LocalDevice = ctx.tx.require(kind::SINGLETON, LOCAL, "device record")?;
+    if local.generation <= seen {
+        local.generation = seen.saturating_add(1);
+        ctx.tx.put(kind::SINGLETON, LOCAL, &local)?;
+    }
     Ok(())
 }
 
@@ -375,6 +387,12 @@ impl Endpoint {
             {
                 return Err(SdkError::Outcome(Outcome::PolicyInputStale));
             }
+            // A partner's marks were forgotten with the restore, so those there are read since.
+            for partner in crate::sequencer::partners(ctx)? {
+                if facts::partner_due(ctx.tx, ctx.now, &partner)? {
+                    return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+                }
+            }
             for space in space::all(ctx.tx)? {
                 if reads_feeds(ctx, &space)?
                     && ctx.tx.exists("burn-sync-error", space.space.as_bytes())?
@@ -456,7 +474,7 @@ impl Endpoint {
                     org: identity.credential.statement.org,
                     device: cert.device,
                     space,
-                    sequencer: rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker),
+                    sequencer: crate::sequencer::id(ctx, space)?,
                     expires: consent.statement.expiry,
                     consent: Some(consent.clone()),
                 },

@@ -53,7 +53,11 @@ impl crate::BrokerClient {
                 rtk_codec::from_slice(&frame.body)?;
             let proof: Signed<EvidenceHead> =
                 rtk_codec::from_slice(&rtk_codec::to_vec(&page.head)?)?;
-            let statement = proof.verify(&self.endpoint.inner.trust.broker)?;
+            let sequencer = self
+                .endpoint
+                .run(move |ctx| crate::sequencer::key(ctx, space))
+                .await?;
+            let statement = proof.verify(&sequencer)?;
             if statement.space != space || statement.nonce != nonce {
                 return Err(Outcome::SignatureInvalid.into());
             }
@@ -279,7 +283,8 @@ impl Endpoint {
     ) -> Result<()> {
         let value = self
             .run(move |ctx| {
-                let value = signed.verify(&ctx.inner.trust.broker)?;
+                let sequencer = crate::sequencer::key(ctx, signed.statement.space)?;
+                let value = signed.verify(&sequencer)?;
                 let nonce: Option<[u8; 32]> = ctx.tx.get(NONCE, value.space.as_bytes())?;
                 let cursor: JournalHead = ctx
                     .tx

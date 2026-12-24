@@ -147,8 +147,8 @@ impl crate::Endpoint {
         declaration: Declaration,
     ) -> Result<rtk_links::machine::ActionFacts> {
         self.run(move |ctx| {
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
-            let marks = crate::facts::marks(ctx.tx)?;
+            crate::facts::require_fresh_in(ctx, declaration.space)?;
+            let marks = crate::facts::marks_in(ctx, declaration.space)?;
             let active = crate::receive::verdict(crate::facts::device_key(
                 ctx.tx,
                 ctx.now,
@@ -182,8 +182,8 @@ impl crate::Endpoint {
         self.run_changed(move |ctx| {
             recipients.validate()?;
             let principal = ctx.principal()?;
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
-            let marks = crate::facts::marks(ctx.tx)?;
+            crate::facts::require_fresh_in(ctx, declaration.space)?;
+            let marks = crate::facts::marks_in(ctx, declaration.space)?;
             if declaration
                 .creator_revocation_ids
                 .iter()
@@ -475,7 +475,7 @@ fn record(
 /// makes on its own authority: a link's reader holds a credential of the link and no right.
 fn require_own_read(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()> {
     crate::recovery_evidence::require_ready(ctx)?;
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, operation.space.ok_or(Outcome::PolicyDenied)?)?;
     let record = crate::space::load(ctx.tx, operation.space.ok_or(Outcome::PolicyDenied)?)?;
     crate::space::require_sendable(&record)?;
     if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
@@ -654,7 +654,7 @@ impl crate::BrokerClient {
         let current: rtk_links::machine::LinkRecord = rtk_codec::from_slice(&frame.body)?;
         self.endpoint
             .run(move |ctx| {
-                crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+                crate::facts::require_fresh_in(ctx, creation.statement.record.declaration().space)?;
                 let d = creation.statement.record.declaration();
                 if current.declaration() != d {
                     return Err(Outcome::PolicyDenied.into());

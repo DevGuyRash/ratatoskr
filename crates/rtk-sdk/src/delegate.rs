@@ -332,7 +332,8 @@ pub(crate) fn require(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()>
         return Err(Outcome::PolicyDenied.into());
     }
     crate::recovery_evidence::require_ready(ctx)?;
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    let space = operation.space.ok_or(Outcome::PolicyDenied)?;
+    crate::facts::require_fresh_in(ctx, space)?;
     if ctx
         .tx
         .get::<bool>(REVOKED, delegate.principal.as_bytes())?
@@ -343,7 +344,7 @@ pub(crate) fn require(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()>
     if operation.wake_requested != WakeLevel::None {
         return Err(Outcome::UnsupportedForReachClass.into());
     }
-    let record = crate::space::load(ctx.tx, operation.space.ok_or(Outcome::PolicyDenied)?)?;
+    let record = crate::space::load(ctx.tx, space)?;
     crate::space::require_sendable(&record)?;
     let registry = authority_registry(ctx, &operation.op)?;
     if delegate.bearer
