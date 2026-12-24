@@ -773,6 +773,29 @@ async fn another_notice_in_the_place_of_the_last_one_stops_only_that_space() {
     w.stop().await;
 }
 
+/// PRD §7.7, §18.5: the broker comes back with the same item at the same position and another time
+/// for it. Members judge by that time, so it is another history, whether or not a loss was found.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_item_with_another_time_stops_only_that_space() {
+    for (seed, lost) in [(7601, false), (7603, true)] {
+        let mut w = TwoSpaces::new(seed).await;
+        let space = w.spaces[0];
+        let last = w.notices(settled(1)).await;
+        if lost {
+            w.loses_from(last).await;
+        } else {
+            w.stop().await;
+        }
+        let log = w.broker.log(space).await.len();
+        let redated = w.broker.notice_at(space, last, settled(1), None);
+        w.broker.tell_instead(space, last, Some(redated));
+        w.start();
+        w.only_the_first_stops().await;
+        assert_eq!(w.broker.log(space).await.len(), log, "nothing went out");
+        w.stop().await;
+    }
+}
+
 /// PRD §4.6, §19: all that a broker lost were notices, and others stand in their place now. The
 /// record is as long as before and another one, so nothing goes out on it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -800,6 +823,8 @@ enum LostMessage {
     LeftOut,
     /// Nothing, and the notice that another message burned at its position.
     AnotherBurned,
+    /// Nothing, and the notice that it burned, with another time for it than before.
+    BurnedRedated,
 }
 
 /// PRD §4.6, §8.6, §19: a loss is over when every position is what it was, and not before.
@@ -809,6 +834,7 @@ async fn a_loss_ends_only_when_every_position_is_accounted_for() {
         (7595, LostMessage::Burned),
         (7597, LostMessage::LeftOut),
         (7599, LostMessage::AnotherBurned),
+        (7605, LostMessage::BurnedRedated),
     ] {
         let mut w = TwoSpaces::new(seed).await;
         let space = w.spaces[0];
@@ -829,6 +855,13 @@ async fn a_loss_ends_only_when_every_position_is_accounted_for() {
                 find(later).header,
                 w.broker.annotated(space, target.seq, later.header_digest),
             )),
+            LostMessage::BurnedRedated => {
+                let mut annotation = find(target).annotation.statement;
+                annotation.delivered_at = annotation
+                    .delivered_at
+                    .saturating_add(DurationMs::from_mins(1));
+                Some((find(target).header, w.broker.signs(annotation)))
+            }
         };
         if let Some((header, annotation)) = burned {
             let request = w.alice.endpoint.request_burn(target).await.unwrap();
@@ -862,7 +895,7 @@ async fn a_loss_ends_only_when_every_position_is_accounted_for() {
                 assert_eq!(w.info(space).await.state, SpaceState::Active);
                 assert_eq!(w.broker.log(space).await.len(), log, "nothing went out");
             }
-            LostMessage::AnotherBurned => {
+            LostMessage::AnotherBurned | LostMessage::BurnedRedated => {
                 w.only_the_first_stops().await;
                 assert_eq!(w.broker.log(space).await.len(), log, "nothing went out");
             }

@@ -316,6 +316,40 @@ async fn two_items_held_ahead_for_one_position_are_kept_as_equivocation_case<P, 
     a.close().await;
 }
 
+/// PRD §7.7, §18.5: the broker signs another time for an item Bob holds ahead of his cursor, and for
+/// one he applied. Either way he keeps both signatures and names the broker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_time_for_a_held_or_applied_item_is_equivocation() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    for (seeds, sent_at) in [(533, 0), (535, 1)] {
+        let (_alice, bob, a, space, sent) = offline_texts(&pki, &broker, seeds, 2).await;
+        let item = logged(&broker, sent[sent_at]).await;
+        let mut annotation = item.annotation.statement.clone();
+        annotation.delivered_at = annotation
+            .delivered_at
+            .saturating_add(DurationMs::from_mins(1));
+        let redated = Deliver {
+            annotation: Signed::sign(annotation, &pki.broker).unwrap(),
+            ..item.clone()
+        };
+        // The same item twice is nothing.
+        for item in [item.clone(), item] {
+            bob.endpoint.process_delivery(item).await.unwrap();
+        }
+        let info = bob.endpoint.space_info(space).await.unwrap();
+        assert_eq!(info.state, SpaceState::Active);
+        assert_eq!(info.cursor >= sent[sent_at].seq, sent_at == 0);
+        bob.endpoint.process_delivery(redated).await.unwrap();
+        assert!(matches!(
+            bob.endpoint.fork_response(space).await.unwrap(),
+            rtk_sdk::ForkResponse::BrokerSuccession { broker, .. }
+                if broker == pki.broker.verifying_key()
+        ));
+        a.close().await;
+    }
+}
+
 async fn a_message_not_addressed_here_arrives_as_its_header_and_never_blocks_the_cursor_case<P, J>(
     pki: &Pki,
     broker: &common::TestBroker<P, J>,

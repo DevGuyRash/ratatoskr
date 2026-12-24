@@ -12,10 +12,10 @@
 //! 3. The proposer **completes**: with every agreement in hand the space is created and each
 //!    answer admitted as any join is. Each member gets a Welcome back, and **joins**.
 //!
-//! A member the proposer's evidence names stays out, and cannot be invited later, unless the
-//! proposer takes it along by name. Where the evidence names nobody the proposer says who goes on.
-//! A device whose own copy of the space was not stopped can answer, too: one that was misled stops
-//! alone.
+//! A member the proposer's evidence names stays out, and cannot be invited later. No device proposes
+//! or agrees to go on with a member its own evidence names. Where the evidence names nobody the
+//! proposer says who goes on. A device whose own copy of the space was not stopped can answer, too:
+//! one that was misled stops alone.
 //!
 //! Only messages from before the fork carry over, as history. No claim, approval, grant, role,
 //! effect key or ratchet does. When the broker equivocated no plan can be made here: the space
@@ -233,6 +233,15 @@ fn check(ctx: &mut Ctx<'_>, plan: &ReinitializationPlan) -> Result<Reinitializat
         }
         None => false,
     };
+    // Whom this device's own evidence names stays out for good. A plan names one member. Where it
+    // proves that it was another one, this one is only left out: two that conflicted could otherwise
+    // keep everybody else from going on.
+    if let Some(named) = found.named
+        && plan.excluded != Some(named)
+        && (!proven || plan.survivors.contains(&named))
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     let mut left_out: BTreeSet<_> = source.policy.rights.keys().copied().collect();
     left_out.retain(|member| Some(*member) != plan.excluded && !plan.survivors.contains(member));
     Ok(ReinitializationDecision {
@@ -325,8 +334,9 @@ fn member_key(space: SpaceId, principal: PrincipalId) -> Vec<u8> {
 impl Endpoint {
     /// Propose to go on from a contradicted space. `survivors` are the members to go on with. When
     /// they are not given it is everybody but the member the evidence names, so where it names
-    /// nobody they have to be. Nothing is created: the caller's own
-    /// decision waits for its ceremony, and each other member gets an invitation to answer.
+    /// nobody they have to be. A list with the named member in it is refused. Nothing is created:
+    /// the caller's own decision waits for its ceremony, and each other member gets an invitation to
+    /// answer.
     pub async fn propose_reinitialization(
         &self,
         source: SpaceId,
@@ -352,7 +362,7 @@ impl Endpoint {
                 }
                 (None, None) => return Err(Outcome::PolicyDenied.into()),
             };
-            let excluded = found.named.filter(|named| !survivors.contains(named));
+            let excluded = found.named;
             let position = found.before.min(record.cursor);
             let checkpoint = crate::verification::held_at(ctx, source, position)?
                 .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
