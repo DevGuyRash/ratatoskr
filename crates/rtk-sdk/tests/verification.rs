@@ -275,6 +275,8 @@ async fn a_member_that_missed_a_statement_checks_the_ones_it_is_handed() {
         })
         .await;
     }
+    // Carol came after Bob, whose human is shown that before he sends again.
+    common::confirm_growth(&bob, space).await;
     c.close().await;
     let read = carol.endpoint.space_info(space).await.unwrap().cursor;
     let signer = bob
