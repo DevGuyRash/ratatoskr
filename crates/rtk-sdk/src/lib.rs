@@ -378,6 +378,7 @@ pub use rtk_retention::report::REPORTING_LIMITS;
 pub use secret_consent::{OfferedSecret, SecretConsent, SecretRecipient};
 pub use secret_gate::SecretGateState;
 pub use secret_standing::{GivenSecret, SecretEnd, SecretGift, SecretStanding};
+pub use secret_word::SECRET_WORD_LASTS;
 pub use space::{
     AirlockItem, DirectSpace, IncomingDirect, Invitation, JoinDecision, JoinOffer,
     MembershipChanges, PendingAdmission, PolicyStatement, RegisterWriters, SpaceInfo, SpaceKind,

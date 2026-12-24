@@ -130,7 +130,7 @@ async fn an_end_left_out_of_the_journal_is_read_in_the_space() {
 
     creator
         .endpoint
-        .withdraw_secret(space, over.handle)
+        .withdraw_secret(space, over.handle, None)
         .await
         .unwrap();
     vouched(from).await;
@@ -141,7 +141,7 @@ async fn an_end_left_out_of_the_journal_is_read_in_the_space() {
     // A member who gave nothing says the same of somebody else's secret: nothing comes of it.
     agent
         .endpoint
-        .withdraw_secret(space, kept.handle)
+        .withdraw_secret(space, kept.handle, None)
         .await
         .unwrap();
     assert_eq!(vouched(to).await, 0, "it has no word to give");
@@ -167,7 +167,7 @@ async fn a_word_left_out_as_well_breaks_the_creators_chain() {
     agents.close().await;
     creator
         .endpoint
-        .withdraw_secret(space, gift.handle)
+        .withdraw_secret(space, gift.handle, None)
         .await
         .unwrap();
     vouched(from).await;
@@ -250,7 +250,7 @@ async fn a_creator_that_is_not_heard_any_more_lets_its_secrets_run_out() {
     creators.refresh_use_authority().await.unwrap();
     creator
         .endpoint
-        .withdraw_secret(space, gift.handle)
+        .withdraw_secret(space, gift.handle, None)
         .await
         .unwrap();
     vouched((&creator, &creators)).await;
@@ -274,6 +274,49 @@ async fn a_creator_that_is_not_heard_any_more_lets_its_secrets_run_out() {
         space,
     )
     .await;
+    assert_eq!(standing(&agent, gift).await, REVOKED);
+    for client in [creators, agents] {
+        client.close().await;
+    }
+}
+
+/// SEC-7.11-SILENT-BROKER: the maker's clock runs ten days ahead, and the broker dates its answers so
+/// that it does not notice. Its words, held back, would look new for as long. They vouch for nothing,
+/// and an end in one still counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_word_dated_after_its_delivery_vouches_for_nothing() {
+    let mut world = World::start();
+    let fast = ManualClock::new(world.clock.now());
+    let right = std::mem::replace(&mut world.pki.clock, Arc::new(fast.clone()));
+    let creator = Member::enroll(&world.pki, 7441, PrincipalKind::Human).await;
+    world.pki.clock = right;
+    world.broker.flatter(creator.device, fast.clone());
+    let agent = Member::enroll(&world.pki, 7442, PrincipalKind::Agent).await;
+    introduce(&creator, &agent).await;
+    let (creators, agents) = (world.client(&creator).await, world.client(&agent).await);
+    let space = world
+        .team((&creator, &creators), &[(&agent, &agents)])
+        .await;
+    let gift = world
+        .given((&creator, &creators), space, 1, (&agent, &agents))
+        .await;
+
+    agents.close().await;
+    creators.close().await;
+    fast.advance(DurationMs::from_days(14));
+    world.clock.advance(DurationMs::from_days(4));
+    let (creators, agents) = (world.client(&creator).await, world.client(&agent).await);
+    assert_eq!(vouched((&creator, &creators)).await, 1, "it gives its word");
+    read((&agent, &agents), cursor(&creator, space).await, space).await;
+    assert_eq!(standing(&agent, gift).await, SecretStanding::Unknown);
+
+    creator
+        .endpoint
+        .withdraw_secret(space, gift.handle, None)
+        .await
+        .unwrap();
+    vouched((&creator, &creators)).await;
+    read((&agent, &agents), cursor(&creator, space).await, space).await;
     assert_eq!(standing(&agent, gift).await, REVOKED);
     for client in [creators, agents] {
         client.close().await;
@@ -327,7 +370,7 @@ async fn an_end_from_another_device_of_the_creator_wins_over_the_makers_word() {
     .await;
     phone
         .endpoint
-        .withdraw_secret(space, gift.handle)
+        .withdraw_secret(space, gift.handle, None)
         .await
         .unwrap();
     vouched((&phone, &phones)).await;

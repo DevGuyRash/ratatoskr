@@ -5,24 +5,31 @@
 //! leaves an entry out signs that nothing is missing. So the device that made a secret says in the
 //! space itself which of its secrets stand and which are over: at once when that changes, and
 //! again every [`RENEWED`] while one stands. A holder uses somebody else's secret only on a word
-//! that names it and is no older than [`LASTS`].
+//! that names it and is no older than [`SECRET_WORD_LASTS`].
 //!
 //! * **An entry left out of the journal** changes nothing: the word says the same end, sealed.
 //! * **A word left out as well** breaks its sender's chain with the next message of that device
-//!   (§8.6). The space is `contradicted` then, and uses wait.
+//!   (§8.6). The space is `contradicted` then, and uses wait. One that arrives without its content
+//!   leaves the chain whole, so it takes the word before it along ([`unread`]).
 //! * **Everything of that device left out** lets its last word run out. The age counts from the
 //!   maker's own clock and never from later than the delivery, so holding a word back makes it older.
+//!   One dated well after its delivery vouches for nothing: its maker's clock is wrong.
 //!
 //! A word states what is, not what changed. One that a crash kept back, or that a holder could not
 //! read, is made good by the next.
 //!
-//! What it does not reach: an end that another device of the creator asked for, or a burn by
-//! somebody else, that the broker hides from the maker too. The maker goes on vouching then, until
-//! the secret expires. A person's own other devices apply the word and need none to go on using a
-//! secret, or a lost device would take the person's own secrets with it.
+//! Any device of the creator can end a secret. The one that does says so itself, and an end from any
+//! of them wins over the maker's word. The maker vouches only for what it has read lately itself, so
+//! silence towards the maker runs out as well. What is left: a broker that signs to the maker that
+//! nothing happened, and hides from the holders everything the ending device sends, keeps the secret
+//! in use until it expires. So does one that hides a burn by somebody else from everybody.
+//!
+//! A person's own other devices apply the word and need none to go on using a secret, or a lost device
+//! would take the person's own secrets with it.
 use crate::endpoint::Ctx;
 use crate::outbox::{self, EntryState};
 use crate::secret_standing::{self, GivenSecret, SecretEnd, SecretGift};
+use crate::space::SpaceRecord;
 use crate::store::Tx;
 use crate::{Compose, Endpoint, OutboxId, Result};
 use rtk_proto::{ControlPayload, Payload};
@@ -35,12 +42,14 @@ use std::collections::BTreeMap;
 pub(crate) const CONTROL: &str = "rtk-sdk.secret-word/1";
 /// How old a maker's word may be for a use of its secret: a computer that is off over a weekend
 /// takes nothing from whoever uses the secret meanwhile.
-const LASTS: DurationMs = DurationMs::from_days(3);
+pub const SECRET_WORD_LASTS: DurationMs = DurationMs::from_days(3);
 /// How often it is given again while a secret stands.
 const RENEWED: DurationMs = DurationMs::from_hours(4);
 
 /// The latest word on a secret by the device that made it: by space, handle and that device.
 const HEARD: &str = "secret-word-heard";
+/// By the same key: how far that device itself said the secret is over.
+const END_HEARD: &str = "secret-end-heard";
 /// The last word this device gave, by space.
 const GIVEN: &str = "secret-word-given";
 /// The secrets this device ended, whichever device of its principal made them.
@@ -62,8 +71,20 @@ struct Word {
 #[derive(Serialize, Deserialize)]
 struct Last {
     at: Timestamp,
+    /// When this state was said first.
+    since: Timestamp,
     state: State,
     sent: OutboxId,
+}
+
+/// What there is to say in a space now.
+enum Due {
+    Nothing,
+    /// The word is on its way.
+    Sent(OutboxId),
+    /// This device has not read the space's feed and log lately, so it does not know what stands.
+    Unread,
+    Now(State),
 }
 
 fn heard_key(space: SpaceId, handle: SecretHandleId, device: DeviceId) -> Vec<u8> {
@@ -81,6 +102,7 @@ fn ended_key(space: SpaceId, handle: SecretHandleId) -> Vec<u8> {
 /// This device came into the space, or founded it: no word of an earlier stay counts.
 pub(crate) fn joined(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     tx.delete_prefix(HEARD, space.as_bytes())?;
+    tx.delete_prefix(END_HEARD, space.as_bytes())?;
     tx.delete(GIVEN, space.as_bytes())
 }
 
@@ -97,7 +119,7 @@ pub(crate) fn vouched(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<bool> {
     Ok(heard.is_some_and(|(generation, at)| {
         generation == gift.generation
             && at <= ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
-            && ctx.now.saturating_since(at) <= LASTS
+            && ctx.now.saturating_since(at) <= SECRET_WORD_LASTS
     }))
 }
 
@@ -111,11 +133,14 @@ pub(crate) fn receive(
     bytes: &[u8],
 ) -> Result<()> {
     let Word { at, state } = rtk_codec::from_slice(bytes)?;
+    let ahead = at > delivered.saturating_add(crate::governance::CLOCK_SKEW);
     let at = at.min(delivered);
     let given = secret_standing::given_by(ctx, space, sender)?;
     for (handle, through) in state.ended {
         if given.contains_key(&handle) {
             secret_standing::revoked(ctx, space, handle, sender, through)?;
+            ctx.tx
+                .put(END_HEARD, &heard_key(space, handle, device), &through)?;
         }
     }
     for (handle, generation) in state.stands {
@@ -126,11 +151,26 @@ pub(crate) fn receive(
         if let Some(before) = generation.0.checked_sub(1).filter(|before| *before > 0) {
             secret_standing::revoked(ctx, space, handle, sender, Some(Generation(before)))?;
         }
+        if ahead {
+            continue;
+        }
         // One read from a bundle may be older than what is known.
         let key = heard_key(space, handle, device);
         let known: Option<(Generation, Timestamp)> = ctx.tx.get(HEARD, &key)?;
         if known.is_none_or(|known| known < (generation, at)) {
             ctx.tx.put(HEARD, &key, &(generation, at))?;
+        }
+    }
+    Ok(())
+}
+
+/// A control of `device` came without content that can be read. It may have been a word that ends what
+/// the last one vouched for, so that one counts no more.
+pub(crate) fn unread(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<()> {
+    let heard: Vec<(Vec<u8>, (Generation, Timestamp))> = ctx.tx.scan(HEARD, space.as_bytes())?;
+    for (key, _) in heard {
+        if key.ends_with(device.as_bytes()) {
+            ctx.tx.delete(HEARD, &key)?;
         }
     }
     Ok(())
@@ -175,19 +215,13 @@ fn state(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
     Ok(state)
 }
 
-/// Give this device's word in `space` where it changed or is due. Returns the one that is on its
-/// way. A word the space's rules refuse now is tried again with the next.
-pub(crate) fn give(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<OutboxId>> {
-    let Some(record) = crate::space::find(ctx.tx, space)?.filter(|record| record.is_operational())
-    else {
-        return Ok(None);
-    };
-    let state = state(ctx, space)?;
+fn due(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<Due> {
+    let state = state(ctx, record.space)?;
     if state == State::default() {
-        ctx.tx.delete(GIVEN, space.as_bytes())?;
-        return Ok(None);
+        return Ok(Due::Nothing);
     }
-    if let Some(last) = ctx.tx.get::<Last>(GIVEN, space.as_bytes())?
+    let last: Option<Last> = ctx.tx.get(GIVEN, record.space.as_bytes())?;
+    if let Some(last) = &last
         && last.state == state
     {
         let entry = outbox::load(ctx.tx, last.sent)?.map(|entry| entry.state);
@@ -195,18 +229,53 @@ pub(crate) fn give(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<OutboxId>
             entry,
             Some(EntryState::Queued | EntryState::Prepared { .. })
         ) {
-            return Ok(Some(last.sent));
+            return Ok(Due::Sent(last.sent));
         }
         // A time that has not come was this clock's while it ran ahead.
-        let recent = last.at <= ctx.clock && ctx.clock.saturating_since(last.at) < RENEWED;
-        if !matches!(entry, Some(EntryState::Failed(_))) && (recent || state.stands.is_empty()) {
-            return Ok(None);
+        let within = |from: Timestamp, long: DurationMs| {
+            from <= ctx.clock && ctx.clock.saturating_since(from) < long
+        };
+        // Once nothing stands, it is repeated for as long as an earlier word may still count.
+        let settled = state.stands.is_empty() && !within(last.since, SECRET_WORD_LASTS);
+        if !matches!(entry, Some(EntryState::Failed(_))) && (within(last.at, RENEWED) || settled) {
+            return Ok(Due::Nothing);
         }
     }
-    let word = Word {
-        at: ctx.clock,
-        state,
+    if state.stands.is_empty() || secret_standing::read_lately(ctx, record)? {
+        return Ok(Due::Now(state));
+    }
+    // An end waits for nothing.
+    let ends = State {
+        stands: BTreeMap::new(),
+        ended: state.ended,
     };
+    let said = last.map(|last| last.state.ended).unwrap_or_default();
+    Ok(if ends.ended == said {
+        Due::Unread
+    } else {
+        Due::Now(ends)
+    })
+}
+
+/// Give this device's word in `space` where it changed or is due. Returns the one that is on its
+/// way, and whether it is new. A word the space's rules refuse now is tried again with the next.
+pub(crate) fn give(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<(OutboxId, bool)>> {
+    let Some(record) = crate::space::find(ctx.tx, space)?.filter(SpaceRecord::is_operational)
+    else {
+        return Ok(None);
+    };
+    let state = match due(ctx, &record)? {
+        Due::Nothing | Due::Unread => return Ok(None),
+        Due::Sent(sent) => return Ok(Some((sent, false))),
+        Due::Now(state) => state,
+    };
+    let at = ctx.clock;
+    let since = ctx
+        .tx
+        .get::<Last>(GIVEN, space.as_bytes())?
+        .filter(|last| last.state == state && last.since <= at)
+        .map_or(at, |last| last.since);
+    let word = Word { at, state };
     let compose = Compose::new(
         space,
         record.main_thread,
@@ -217,10 +286,14 @@ pub(crate) fn give(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<OutboxId>
     );
     match crate::receive::verdict(outbox::queue(ctx, compose))? {
         Ok(sent) => {
-            let Word { at, state } = word;
-            ctx.tx
-                .put(GIVEN, space.as_bytes(), &Last { at, state, sent })?;
-            Ok(Some(sent))
+            let last = Last {
+                at,
+                since,
+                state: word.state,
+                sent,
+            };
+            ctx.tx.put(GIVEN, space.as_bytes(), &last)?;
+            Ok(Some((sent, true)))
         }
         Err(outcome) => {
             tracing::warn!(target: "rtk_sdk", outcome = %outcome, "the word on given secrets waits");
@@ -234,18 +307,57 @@ impl Endpoint {
     /// calls this periodically: without it, whoever uses one of them has to stop after a while.
     /// Returns the words that are on their way.
     pub async fn vouch_for_secrets(&self) -> Result<Vec<OutboxId>> {
-        let sent = self
+        let given = self
             .run(|ctx| {
-                let mut sent = Vec::new();
+                let mut given = Vec::new();
                 for space in secret_standing::spaces_given_in(ctx, ctx.principal()?)? {
-                    sent.extend(give(ctx, space)?);
+                    given.extend(give(ctx, space)?);
                 }
-                Ok(sent)
+                Ok(given)
             })
             .await?;
-        if !sent.is_empty() {
+        if given.iter().any(|(_, new)| *new) {
             self.notify();
         }
-        Ok(sent)
+        Ok(given.into_iter().map(|(word, _)| word).collect())
+    }
+
+    /// Whether [`vouch_for_secrets`](Self::vouch_for_secrets) has something to say only once this
+    /// device has read its spaces' feeds and logs again: it vouches for nothing it may have missed
+    /// the end of.
+    pub async fn vouching_waits(&self) -> Result<bool> {
+        self.run(|ctx| {
+            for space in secret_standing::spaces_given_in(ctx, ctx.principal()?)? {
+                if let Some(record) = crate::space::find(ctx.tx, space)?
+                    && record.is_operational()
+                    && matches!(due(ctx, &record)?, Due::Unread)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .await
+    }
+
+    /// Whether the device that made `gift`, this one or another, said itself that the secret is over
+    /// for good. Only then is it sure that it vouches for it no more, whatever the broker says.
+    pub async fn secret_end_confirmed(&self, gift: SecretGift) -> Result<bool> {
+        self.run(move |ctx| {
+            let key = heard_key(gift.space, gift.handle, gift.device);
+            Ok(gift.device == ctx.inner.device
+                || ctx.tx.get::<Option<Generation>>(END_HEARD, &key)? == Some(None))
+        })
+        .await
+    }
+
+    /// When the device that made `gift` said last that it stands, as far as this device heard.
+    pub async fn secret_last_vouched(&self, gift: SecretGift) -> Result<Option<Timestamp>> {
+        self.run(move |ctx| {
+            let key = heard_key(gift.space, gift.handle, gift.device);
+            let heard: Option<(Generation, Timestamp)> = ctx.tx.get(HEARD, &key)?;
+            Ok(heard.map(|(_, at)| at))
+        })
+        .await
     }
 }

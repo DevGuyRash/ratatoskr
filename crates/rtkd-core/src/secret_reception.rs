@@ -51,9 +51,6 @@ impl DispatchContext {
             // not only when something here is next used.
             if refreshed.is_none_or(|at| at.elapsed() >= ROUND) {
                 refreshed = Some(tokio::time::Instant::now());
-                if let Err(error) = endpoint.endpoint().vouch_for_secrets().await {
-                    tracing::warn!(target: "rtk_service", %error, "the word on given secrets waits");
-                }
                 if let Err(error) = refresh(&self, &endpoint).await {
                     tracing::info!(target: "rtk_service", %error, "the revocation feed waits");
                 }
@@ -63,6 +60,10 @@ impl DispatchContext {
                 crate::secret_ends::settle(&self, &endpoint, &custodian, &mut told).await
             {
                 tracing::warn!(target: "rtk_service", %error, "ended secrets wait");
+            }
+            // After that, so that it vouches for nothing this daemon knows to be over.
+            if let Err(error) = endpoint.endpoint().vouch_for_secrets().await {
+                tracing::warn!(target: "rtk_service", %error, "the word on given secrets waits");
             }
             tokio::select! {
                 () = stop.cancelled() => break,
@@ -436,11 +437,13 @@ pub(crate) fn at_first_use(
     creator == endpoint.principal() && matches!(custodian, CustodianPeer::Local(_))
 }
 
-/// Read the revocation feed, where a received secret still counts on it.
+/// Read the revocation feed, where a received secret still counts on it, or this device's word on one
+/// it gave.
 async fn refresh(context: &DispatchContext, endpoint: &EndpointRuntime) -> Result<()> {
     if secret_state::all_received(&context.state_dir)?
         .iter()
         .all(|received| received.payload.is_none())
+        && !endpoint.endpoint().vouching_waits().await.map_err(domain)?
     {
         return Ok(());
     }

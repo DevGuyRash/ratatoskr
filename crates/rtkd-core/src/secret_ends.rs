@@ -28,6 +28,8 @@ use std::time::Duration;
 
 /// How long a use waits for the space's log to reach the feed that was just read.
 const CATCH_UP: Duration = Duration::from_secs(5);
+/// How long a revocation waits to be confirmed by the device that made the secret.
+const CONFIRMATION: Duration = Duration::from_secs(10);
 /// How long a sent secret waits for its place in the space.
 const ACCEPTANCE: Duration = Duration::from_secs(30);
 
@@ -66,10 +68,31 @@ async fn standing(endpoint: &EndpointRuntime, gift: SecretGift) -> Result<Secret
 pub(crate) async fn require_standing(endpoint: &EndpointRuntime, gift: SecretGift) -> Result<()> {
     match standing(endpoint, gift).await? {
         SecretStanding::Stands { .. } => Ok(()),
-        SecretStanding::Unknown => Err(Error::refused(
-            Outcome::PolicyInputStale,
-            "the secret may have ended, so it waits: this device has not read everything in its space yet, or the device that gave it has not said for three days that it still stands; it goes on once that device is online",
-        )),
+        SecretStanding::Unknown => {
+            let last = endpoint
+                .endpoint()
+                .secret_last_vouched(gift)
+                .await
+                .map_err(domain)?;
+            let word = match last {
+                _ if gift.creator == endpoint.principal() => String::new(),
+                Some(at) => format!(
+                    " Device {}, which gave it, said last at {} that it stands. That counts for three days: if they are over, that device has to be online again, with its clock right.",
+                    gift.device,
+                    at.rfc3339()
+                ),
+                None => format!(
+                    " Device {}, which gave it, has to be online and say that it stands.",
+                    gift.device
+                ),
+            };
+            Err(Error::Explained {
+                outcome: Outcome::PolicyInputStale,
+                reason: format!(
+                    "The secret may have ended, so it waits until this device has read everything in its space.{word}"
+                ),
+            })
+        }
         SecretStanding::Ended(_) => Err(secret_state::over()),
     }
 }
@@ -97,10 +120,11 @@ pub(crate) async fn end(
     end.burned |= burned;
     secret_state::save_end(state, handle, &end)?;
     secret_state::remove_rotation(state, handle)?;
+    failpoint("secret.end.written")?;
     let withdrawn = match context.endpoint() {
         Ok(endpoint) => endpoint
             .endpoint()
-            .withdraw_secret(space, handle)
+            .withdraw_secret(space, handle, None)
             .await
             .map_err(domain),
         Err(error) => Err(error),
@@ -163,6 +187,28 @@ async fn publish(
     end.published = Some(published);
     secret_state::save_end(&context.state_dir, handle, end)?;
     Ok(published)
+}
+
+/// Whether the device that made `gift` said within a moment that the secret is over. Until it has,
+/// a broker that hides the end from it keeps it vouching for the secret.
+pub(crate) async fn confirmed_by_maker(
+    endpoint: &EndpointRuntime,
+    gift: SecretGift,
+) -> Result<bool> {
+    let sdk = endpoint.endpoint();
+    let mut changes = sdk.changes();
+    let deadline = tokio::time::Instant::now() + CONFIRMATION;
+    loop {
+        if sdk.secret_end_confirmed(gift).await.map_err(domain)? {
+            return Ok(true);
+        }
+        if !matches!(
+            tokio::time::timeout_at(deadline, changes.changed()).await,
+            Ok(Ok(()))
+        ) {
+            return Ok(false);
+        }
+    }
 }
 
 /// End everything this principal gave in `space`, before it leaves: afterwards nobody could ask
@@ -265,6 +311,11 @@ pub(crate) async fn deliver(
         if let Some(through) = record.replaces
             && !record.replaced
         {
+            // The space hears it whether or not the broker ever answers.
+            sdk.withdraw_secret(record.space, handle, Some(through))
+                .await
+                .map_err(domain)?;
+            failpoint("secret.replaced.before_publication")?;
             client
                 .revoke_secret(record.space, handle, Some(through))
                 .await
@@ -328,6 +379,8 @@ pub(crate) enum Word {
     },
     /// Its end, or its next generation, was offered to the broker.
     Asked,
+    /// The endpoint was told of its end, and says it in the space.
+    Withdrawn,
 }
 
 /// Bring every secret here in line with what is known of it: finish what this principal began to
@@ -417,6 +470,16 @@ async fn settle_end(
     known: &End,
     told: &mut Told,
 ) -> Result<()> {
+    // Also where the broker answered already: a stop right after the end was written leaves an
+    // endpoint that still vouches for the secret.
+    if told.insert((handle, Word::Withdrawn)) {
+        context
+            .endpoint()?
+            .endpoint()
+            .withdraw_secret(known.space, handle, None)
+            .await
+            .map_err(domain)?;
+    }
     drop_envelopes(context, handle).await?;
     // The custodian does not wait for the broker.
     let closed = close(custodian, handle, known.burned, told).await;

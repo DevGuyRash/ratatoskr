@@ -270,18 +270,22 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     let plan = replace(&desk, next, Some(stuck)).await.unwrap();
     staged(&plan, &fresh()).await;
     let cut = |step| failpoints::set(step, failpoints::Action::Error);
-    cut("secret.sent.before");
+    // First the journal never hears of it: the desk says in the space that the old value is over.
+    cut("secret.replaced.before_publication");
     let (_, reply) = confirm(&desk, &phone, plan.proposal.unwrap()).await;
     assert!(matches!(reply, Reply::Reported { .. }), "{reply:?}");
     eventually("the end of the old value", || async {
         !has(&laptop, stuck).await
     })
     .await;
+    assert_eq!(position().await, before + 1, "only this question's own");
+    cut("secret.sent.before");
+    failpoints::remove("secret.replaced.before_publication");
     tokio::time::sleep(Duration::from_secs(35)).await;
     assert_eq!(
         position().await,
-        before + 2,
-        "one entry for the rotation, and this question's own"
+        before + 3,
+        "one entry for the rotation, and one for each of these questions"
     );
     failpoints::remove("secret.sent.before");
     let generation = async |handle| {
@@ -323,7 +327,11 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
         .reply;
     assert!(matches!(refused, Reply::Reported { .. }), "{refused:?}");
     assert!(desk.endpoint().visible_message(message).await.is_ok());
-    assert!(has(&laptop, late).await, "nothing reached it yet");
+    // The journal has nothing of it, and the desk's own word in the space ends it all the same.
+    eventually("the end the desk says in the space", || async {
+        !has(&laptop, late).await
+    })
+    .await;
     failpoints::remove("secret.end.before_publication");
     burn_by_daemon(&desk, message).await;
     eventually("the burn on the laptop", || async {
@@ -346,6 +354,21 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
         matches!(revoke(&desk, last).await, Reply::Completed { .. })
     })
     .await;
+
+    // Stopped right after the end was written, and the journal never answers: the next round has
+    // the endpoint say it, which would otherwise go on vouching for the secret.
+    let written = given(&desk).await;
+    eventually("one more to stop at", || has(&laptop, written)).await;
+    cut("secret.end.written");
+    cut("secret.end.before_publication");
+    let reply = revoke(&desk, written).await;
+    assert!(matches!(reply, Reply::Reported { .. }), "{reply:?}");
+    eventually("the end said in the space", || async {
+        !has(&laptop, written).await
+    })
+    .await;
+    failpoints::remove("secret.end.written");
+    failpoints::remove("secret.end.before_publication");
 
     // ---- A device that is removed keeps nothing ----
     world

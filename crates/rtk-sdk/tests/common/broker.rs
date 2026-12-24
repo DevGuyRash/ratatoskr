@@ -122,6 +122,8 @@ struct Inner<P, J> {
     withhold_evidence: AtomicBool,
     /// Whether it answers for the authority feeds, and then as if nothing had ended.
     silent_feeds: AtomicBool,
+    /// The devices whose own clock dates what they are told of the feeds.
+    flattered: StdMutex<BTreeMap<DeviceId, rtk_env::ManualClock>>,
     /// Whether endpoints may replay the journal in their session, and the requests a restore
     /// marked `evidence-gap`.
     serve_evidence: AtomicBool,
@@ -225,6 +227,7 @@ where
                 unknown_next_acceptance: AtomicBool::new(false),
                 withhold_evidence: AtomicBool::new(false),
                 silent_feeds: AtomicBool::new(false),
+                flattered: StdMutex::default(),
                 serve_evidence: AtomicBool::new(false),
                 gaps: StdMutex::new(BTreeSet::new()),
                 shown_journal: StdMutex::new(None),
@@ -417,6 +420,12 @@ where
         self.inner.silent_feeds.store(true, Ordering::SeqCst);
     }
 
+    /// Date what `device` is told of the feeds by `clock`, its own wrong one, so that it notices
+    /// nothing.
+    pub fn flatter(&self, device: DeviceId, clock: rtk_env::ManualClock) {
+        self.inner.flattered.lock().unwrap().insert(device, clock);
+    }
+
     async fn silent_feeds(
         &self,
         query: &rtk_broker::endpoint_feeds::FeedQuery,
@@ -429,7 +438,12 @@ where
             position: 1,
             hash: [1; 32],
         };
-        let head = Some((head, self.inner.clock.now()));
+        let now = {
+            let flattered = self.inner.flattered.lock().unwrap();
+            let clock = flattered.get(&query.device);
+            clock.map_or_else(|| self.inner.clock.now(), |clock| clock.now())
+        };
+        let head = Some((head, now));
         let feeds = self.signs(rtk_broker::endpoint_feeds::AuthorityFeeds {
             revocation_head: head,
             revoked_tokens: Vec::new(),

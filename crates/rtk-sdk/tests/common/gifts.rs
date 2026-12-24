@@ -22,9 +22,16 @@ pub async fn post(
     from.0.endpoint.sent_ref(sent).await.unwrap()
 }
 
-/// `from` gives the word on its secrets that is due, and what is on its way is sequenced. Says how
-/// many words that took.
+/// `from` reads what it has to, gives the word on its secrets that is due, and what is on its way is
+/// sequenced. Says how many words that took.
 pub async fn vouched(from: (&Member, &BrokerClient)) -> usize {
+    super::eventually(&from.0.endpoint, || async {
+        if from.0.endpoint.vouching_waits().await.unwrap() {
+            from.1.refresh_use_authority().await.unwrap();
+        }
+        !from.0.endpoint.vouching_waits().await.unwrap()
+    })
+    .await;
     let words = from.0.endpoint.vouch_for_secrets().await.unwrap();
     for word in &words {
         from.1.wait_accepted(*word, WAIT).await.unwrap();

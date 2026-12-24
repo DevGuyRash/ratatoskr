@@ -234,6 +234,20 @@ pub(crate) fn read_through(ctx: &Ctx<'_>, space: SpaceId, at: Timestamp, head: S
     )
 }
 
+/// Whether `at` is no older than a revocation may be when it is acted on (§3.9).
+fn recent(ctx: &Ctx<'_>, at: Timestamp) -> bool {
+    at <= ctx.now && ctx.now.saturating_since(at) <= defaults::REVOCATION_FEED_FRESHNESS
+}
+
+/// Whether this device has read the feed and the log of `record`'s space lately.
+pub(crate) fn read_lately(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
+    let read: ReadThrough = ctx
+        .tx
+        .get(READ, record.space.as_bytes())?
+        .unwrap_or_default();
+    Ok(read.at(record.cursor).is_some_and(|at| recent(ctx, at)))
+}
+
 /// Record that `issuer` ended `handle` in `space`, whole or only its generations up to `through`.
 /// It counts only from the creator.
 pub(crate) fn revoked(
@@ -354,8 +368,7 @@ pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<SecretStandin
     };
     Ok(match read_at {
         Some(as_of)
-            if as_of <= ctx.now
-                && ctx.now.saturating_since(as_of) <= defaults::REVOCATION_FEED_FRESHNESS
+            if recent(ctx, as_of)
                 && (gift.creator == ctx.principal()?
                     || crate::secret_word::vouched(ctx, gift)?) =>
         {
@@ -451,12 +464,17 @@ impl Endpoint {
             .await
     }
 
-    /// This principal ends the secret `handle` it made in `space`: from now on it does not stand on
-    /// this device, and a message that would give it and still waits is not sent. Everybody else
+    /// This principal ends the secret `handle` it made in `space`, or only its generations up to
+    /// `through`: from now on it does not stand on this device, and a message that would give it and still waits is not sent. Everybody else
     /// learns it from the journal ([`crate::BrokerClient::revoke_secret`]) and from this device's
     /// word in the space, which is on its way when this returns.
-    pub async fn withdraw_secret(&self, space: SpaceId, handle: SecretHandleId) -> Result<()> {
-        self.run_changed(move |ctx| withdraw(ctx, space, handle, None))
+    pub async fn withdraw_secret(
+        &self,
+        space: SpaceId,
+        handle: SecretHandleId,
+        through: Option<Generation>,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| withdraw(ctx, space, handle, through))
             .await
     }
 
