@@ -168,7 +168,10 @@ fn trusting(a: &sdk::Pki, b: &sdk::Pki) -> Start {
 /// another org, whatever its manifest allows.
 async fn seated(world: &World) -> (Seat, Seat) {
     let alice = sdk::Member::enroll_org_managed(&world.a_pki, 9101).await;
-    let bob = sdk::Member::enroll(&world.b_pki, 9102, rtk_proto::PrincipalKind::Human).await;
+    // His device reads the heads of the log from his broker, which has a log of its own.
+    let kind = rtk_proto::PrincipalKind::Human;
+    let feeds = world.b_pki.feeds_without_kt(1);
+    let bob = sdk::Member::enroll_with_feeds(&world.b_pki, 9102, kind, feeds).await;
     let identity = bob.endpoint.identity().await.unwrap();
     world
         .bobs()
@@ -189,6 +192,7 @@ async fn seated(world: &World) -> (Seat, Seat) {
     let bob_client = client(&world.env, &world.b_pki, &bob, world.bobs().addr);
     alice_client.connected(sdk::WAIT).await.unwrap();
     bob_client.connected(sdk::WAIT).await.unwrap();
+    bob_client.refresh_authority().await.unwrap();
     (
         Seat {
             member: alice,
@@ -313,9 +317,12 @@ async fn texts(member: &sdk::Member, space: SpaceId) -> Vec<String> {
 async fn joins(alice: &Seat, bob: &Seat, space: SpaceId) {
     let (a, b) = (&alice.member.endpoint, &bob.member.endpoint);
     let invitation = a.invite(space, bob.member.principal).await.unwrap();
-    let held = b.consider_invitation(invitation).await.unwrap();
-    assert!(matches!(held, rtk_sdk::JoinDecision::Held { .. }));
-    let offer = sdk::accept_from_airlock(&bob.member, space).await;
+    // His manifest lets anybody add him to a group. An introduction to a direct space waits for him.
+    let offer = match b.consider_invitation(invitation).await.unwrap() {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        rtk_sdk::JoinDecision::Held { .. } => sdk::accept_from_airlock(&bob.member, space).await,
+        rtk_sdk::JoinDecision::Declined => panic!("his manifest allows it"),
+    };
     let pending = a.admit(offer).await.unwrap();
     a.bind_native_admission(pending).await.unwrap();
     alice.client.flush();
