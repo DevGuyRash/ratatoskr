@@ -386,6 +386,9 @@ pub fn credential(
     metadata
 }
 
+/// The length of the values the tests plant ([`rtk_testkit::canary::Canary::generate`]).
+pub const VALUE_LEN: usize = 64;
+
 /// The person puts a secret: its refusal, or the plan its value is streamed by.
 pub async fn put(person: &Party, metadata: Value) -> Result<SecretIngestPlan, Outcome> {
     replace(person, metadata, None).await
