@@ -769,6 +769,15 @@ pub(super) async fn apply_policy(
     {
         return Err(Error::refused(Outcome::PolicyDenied, GOES_PUBLIC));
     }
+    // `list` alone may change whether a space is listed, and its card (§13.9), which the SDK
+    // decides. Whoever may not make another change is told so, whether or not a broker answers.
+    if change.policy.is_none() && change.discoverability.is_none() && change.card.is_none() {
+        endpoint
+            .endpoint()
+            .check_space_administration(space)
+            .await
+            .map_err(domain)?;
+    }
     let client = endpoint.sequencer().await?;
     let (outbox, generation) = endpoint
         .endpoint()
