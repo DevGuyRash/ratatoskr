@@ -72,6 +72,7 @@
         "matrix": {
           "part": [
             "gates",
+            "installed",
             "lint-1-of-2",
             "lint-2-of-2",
             "programs-1-of-3",

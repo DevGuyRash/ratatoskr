@@ -51,7 +51,7 @@ Use GNU tar for release archives. Set `TAR` to its absolute executable path when
 
 `cargo xtask ci parts` lists the parts, which `src/ci.rs` defines. Each machine prepares itself with `.github/linux/setup.sh`, runs `cargo xtask ci PART` and uploads what the part left in `target/xtask-results`: whether it passed, and the result and output of each test program. The last job collects them and runs `cargo xtask ci verdict DIRECTORY`, the one result of the whole. It takes the list of test programs from the manifests, so it fails when a part did not finish or a program did not run, also for a program that was added without anybody thinking of the parts. It writes the table of all programs, `results.md`, which the run shows as its summary; the artifact `verdict` holds the table with every output beside it.
 
-`xtask/ci-seconds.toml` has the time each test program took, by which the machines share them out. To change the number of machines, change `shared` in `src/ci.rs` and the matrix in `ci.yml`; a test compares the two.
+`xtask/ci-seconds.toml` has the time each test program took, by which the machines share them out. `system_install` starts virtual machines inside others. It is the part `installed`, so that it can run on another machine than the rest; the verdict needs it all the same. To change the number of machines, change `shared` in `src/ci.rs` and the matrix in `ci.yml`; a test compares the two.
 
 The same workflow runs a few test programs of another commit, one machine for each list of `cargo test` arguments: `gh workflow run ci.yml -f commit=COMMIT -f tests='["-p rtk-sdk --features test-support --test newcomer"]'`. Such a run says nothing about the whole check. With `-f windows=true` it walks through the first use on Windows.
 
