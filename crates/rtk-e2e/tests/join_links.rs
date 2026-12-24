@@ -166,6 +166,10 @@ async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code
     assert_eq!(guest_of["creator"]["principal"], json!(people[0].principal));
     guest.restart().await;
     host.restart().await;
+    // Their configuration names no broker, so neither attaches to it by itself.
+    for daemon in [&host, &guest] {
+        rtk(daemon, &["up", "--broker", &remote]).await;
+    }
     let waiting = until("the redeemer reaches the creator", async || {
         let view = link_seen(&host, &link).await?;
         view["join"]["redeemers"].get(0).cloned()
@@ -334,6 +338,7 @@ async fn a_link_made_by_one_short_command_admits_one_and_is_ended_by_its_id() {
     .await;
 
     for (daemon, text) in [(&guest, "hello from outside"), (&host, "welcome in")] {
+        // Sequenced at once or queued: what counts is that it arrives, below.
         let (_, sent) = daemon
             .cli(&["send", "--space", &id, "--text", text], None)
             .await;
