@@ -4851,16 +4851,22 @@ where
             }
         };
     }
+    // What this client opens itself it checks against the log its installation trusts, which a
+    // socket names as well as `--state-dir` does.
+    let trusting = cli
+        .state_dir
+        .clone()
+        .or_else(|| daemon_state_for_socket(&socket, None, explicit_socket).ok());
     if let Some(deposit) = invocation.deposit.take()
         && let Err((outcome, reason)) =
-            seal_deposit(&mut invocation, deposit, cli.state_dir.as_deref()).await
+            seal_deposit(&mut invocation, deposit, trusting.as_deref()).await
     {
         let value = reported(operation, outcome, Some(&reason));
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
     }
     if let Some(native) = invocation.native_open.take() {
-        return match native_open(native, cli.state_dir.as_deref()).await {
+        return match native_open(native, trusting.as_deref()).await {
             Ok(opened) => emit_native_open(operation, opened, cli.json),
             Err((outcome, reason)) => {
                 let value = reported(operation, outcome, Some(&reason));

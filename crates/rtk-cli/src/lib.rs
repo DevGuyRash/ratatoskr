@@ -135,6 +135,10 @@ pub enum SurfaceError {
         "the daemon stopped before it answered. Your request may have been carried out, so look before you repeat it. What the daemon wrote last is in the terminal that runs `rtk daemon run`, or in the log of the service if you installed one (on Linux `journalctl --user`). Start it again with `rtk daemon run`"
     )]
     DaemonStopped,
+    #[error(
+        "no daemon answers at the socket this command uses (`--socket`, `RTK_API_SOCKET` or `--service`), so nothing was carried out. Start it with `rtk daemon run` in a second terminal, with the `--state-dir` of that installation if it has one of its own, or start its service if you installed one (`sudo systemctl start rtkd-run` for that of the whole machine). Then repeat the command"
+    )]
+    DaemonAway,
     #[error("the configured credential already names the agent this command acts as")]
     TwoAgents,
     #[error(
@@ -169,6 +173,7 @@ impl HasOutcome for SurfaceError {
                 parameter: *parameter,
             },
             Self::TargetUnavailable
+            | Self::DaemonAway
             | Self::Startup
             | Self::DaemonEnded
             | Self::Unanswered

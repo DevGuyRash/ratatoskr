@@ -139,13 +139,17 @@ pub(super) async fn dispatch(
             // resumed local sequencer acknowledge the message while it is still running. Whoever
             // asks to wake somebody waits as long for a remote one: only its answer says whether it
             // did (§11.2). A remote one that is reached answers any other message at once, and only
-            // what it did not answer is reported as still to go out.
-            let patience = match context.embedded_broker || input.wake != rtk_types::WakeLevel::None
-            {
+            // what it did not answer is reported as still to go out. One that is known to be away
+            // is not waited for.
+            let must_hear = context.embedded_broker || input.wake != rtk_types::WakeLevel::None;
+            let patience = match must_hear {
                 true => std::time::Duration::from_secs(10),
                 false => std::time::Duration::from_secs(2),
             };
+            let status = endpoint.broker_status().await;
+            let reached = status.is_some_and(|status| status.in_session());
             if let Ok(id) = &queued_send
+                && (must_hear || reached)
                 && let Ok(client) = endpoint.sequencer().await
             {
                 match client.wait_accepted(*id, patience).await {

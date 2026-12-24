@@ -1066,7 +1066,7 @@ async fn two_agents_of_one_daemon_share_its_activation_bound() {
     let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
         .await
         .unwrap();
-    let daemon = Daemon::start_binary(state, binary, None).await;
+    let mut daemon = Daemon::start_binary(state, binary, None).await;
     let up = UpRequest {
         broker: Some(fixture.address.clone()),
         display_name: None,
@@ -1142,4 +1142,19 @@ async fn two_agents_of_one_daemon_share_its_activation_bound() {
     );
     assert_eq!(own.agents.len(), 1);
     assert_eq!(own.agents[0].principal, second);
+    // `daemon.toml` names no broker. After a restart the second agent still brings the installation
+    // back to the one it was attached to, and starts none of its own.
+    daemon.restart().await;
+    let again = client
+        .call::<ops::Up>(
+            &UpRequest {
+                broker: None,
+                display_name: None,
+            },
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    assert!(!completed(again).embedded_broker);
+    assert!(!daemon.state.path().join("broker").exists());
 }

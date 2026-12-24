@@ -112,11 +112,6 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
         .await
         .unwrap();
     let sent = runtime.endpoint().sent_ref(id).await.unwrap();
-    runtime
-        .endpoint()
-        .publish_derivative_consent(space, rtk_proto::DerivativeValue::Allow)
-        .await
-        .unwrap();
     let expiry = runtime
         .endpoint()
         .now()
@@ -139,6 +134,25 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
         join: None,
         enroll: None,
     };
+    // Until its author decided that it may leave the space, they are told how to.
+    let undecided = api.call::<ops::LinkCreate>(&request).await;
+    assert!(
+        matches!(
+            &undecided.reply,
+            rtk_api::dto::Reply::Reported {
+                outcome: Outcome::PolicyStaleSyncRequired,
+                reason: Some(reason),
+                ..
+            } if reason.contains("rtk consent publish-derivatives")
+        ),
+        "{:?}",
+        undecided.reply
+    );
+    runtime
+        .endpoint()
+        .publish_derivative_consent(space, rtk_proto::DerivativeValue::Allow)
+        .await
+        .unwrap();
     // The author's published consent is applied when the broker's delivery reaches the endpoint.
     let mut created = None;
     for _ in 0..200 {
