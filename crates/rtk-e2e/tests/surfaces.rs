@@ -652,7 +652,9 @@ async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
         alice
             .told(
                 &["space", "invite"],
-                json!({ "space": next, "principal": mallory.principal }),
+                json!({
+                    "space": next, "target": { "kind": "id", "principal": mallory.principal },
+                }),
             )
             .await
             .0,
