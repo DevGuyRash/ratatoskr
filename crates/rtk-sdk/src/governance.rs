@@ -1051,8 +1051,38 @@ fn check_role_edit(
         require_released(ctx, record.space, edit.editor)?;
     }
     let conferred = conferred_by_role(ctx, record, edit);
+    require_delegated(ctx, record, edit.editor, &conferred)?;
     crate::authority::check_floor(ctx, record, roster, &conferred, postures)?;
     Ok(audit)
+}
+
+/// A role that somebody of another org than the space's creator issues reaches no further than
+/// what the space's policy gives that person (§18.6): whoever may write roles there still hands on
+/// only the rights they hold. The creator's org decides whose space it is, as for its witnesses
+/// ([`crate::partner::admission_log`]), so that every member judges alike.
+fn require_delegated(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    editor: PrincipalId,
+    conferred: &BTreeMap<PrincipalId, BTreeSet<Right>>,
+) -> Result<()> {
+    if editor == record.policy.creator || conferred.values().all(BTreeSet::is_empty) {
+        return Ok(());
+    }
+    let org = |principal| {
+        crate::facts::load(ctx.tx, principal)?
+            .map(|facts| facts.credential.statement.org)
+            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
+    };
+    if org(editor)? == org(record.policy.creator)?
+        || conferred
+            .values()
+            .flatten()
+            .all(|right| record.policy.holds_at(editor, right.as_str(), ctx.now))
+    {
+        return Ok(());
+    }
+    Err(Outcome::PolicyDenied.into())
 }
 
 /// An andon in force for `principal` is a mandatory restriction on what it may confer (§12.1,
