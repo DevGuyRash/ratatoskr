@@ -3263,6 +3263,16 @@ async fn hand_off(
     serde_json::from_slice(&answer).unwrap()
 }
 
+/// The key of the custody backup in `reply`, as the holder of the recovery code `written` unwraps it.
+#[cfg(target_os = "linux")]
+fn custody_key(reply: &serde_json::Value, written: &str) -> zeroize::Zeroizing<[u8; 32]> {
+    let backup: rtk_api::dto::Rce<rtk_proto::CustodyBackup> =
+        serde_json::from_value(reply["reply"]["result"]["backup"].clone()).unwrap();
+    let code = rtkd_core::recovery::typed(written).unwrap();
+    let code = rtk_identity::RecoveryCode::from_bytes(code.as_ref()).unwrap();
+    rtk_custodian::backup::unwrap_key(&backup.decode().unwrap(), &code.backup_key()).unwrap()
+}
+
 /// §7.11 "Backups": a restore replaces the custodian's whole store, so it goes only into a
 /// custodian that holds no secret, and nothing is accepted after that check. An upload through
 /// an import handoff the daemon issued before the restore is refused (`target-unavailable`), not
@@ -3290,16 +3300,8 @@ async fn restore_takes_no_secret_before_it_replaces_the_store(backend: common::B
         panic!("an import is handed off to the custodian: {issued:?}");
     };
     // The opted-in backup of the empty custodian, and the handoff of its restore.
-    let seed = [5u8; 32];
-    let arguments = serde_json::json!({
-        "recovery_key": data_encoding::HEXLOWER.encode(
-            &rtk_custodian::backup::recovery_key(&seed)
-                .public_key()
-                .to_bytes(),
-        ),
-        "declaration": rtk_custodian::keys::BACKUP_DECLARATION,
-    })
-    .to_string();
+    let arguments =
+        serde_json::json!({"declaration": rtk_custodian::keys::BACKUP_DECLARATION}).to_string();
     let (status, backup) = fixture
         .daemon
         .cli(&["secret", "backup", "--args", &arguments], None)
@@ -3317,7 +3319,8 @@ async fn restore_takes_no_secret_before_it_replaces_the_store(backend: common::B
             .await,
     );
     // The custodian, empty, takes the restore; then the import handoff carries a value at once.
-    let restored = hand_off(&restore, "restores", &seed).await;
+    let key = custody_key(&backup, fixture.phone.code());
+    let restored = hand_off(&restore, "restores", key.as_ref()).await;
     assert!(
         matches!(
             restored,
@@ -3424,19 +3427,25 @@ async fn custody_backup_restores_a_lost_custodian(backend: common::Backend) {
     let mut both = vec![kept, sliced];
     both.sort();
     assert_eq!(held, both);
-    let seed: [u8; 32] = rand_core::RngCore::next_u64(&mut rand_core::OsRng)
-        .to_be_bytes()
-        .repeat(4)
-        .try_into()
-        .unwrap();
-    let recovery = data_encoding::HEXLOWER.encode(
-        &rtk_custodian::backup::recovery_key(&seed)
-            .public_key()
-            .to_bytes(),
+    let backup = |declaration: &str| serde_json::json!({ "declaration": declaration }).to_string();
+    // Nobody can have it sealed to a recovery code of their own.
+    let thief = rtk_identity::RecoveryCode::generate(&mut rand_core::OsRng);
+    let forged = serde_json::json!({
+        "recovery_key": rtk_api::dto::Rce::new(
+            &thief.bind_backup_key(fixture.up.principal).unwrap()
+        )
+        .unwrap(),
+        "declaration": rtk_custodian::keys::BACKUP_DECLARATION,
+    })
+    .to_string();
+    let (_, refused) = fixture
+        .daemon
+        .cli(&["secret", "backup", "--args", &forged], None)
+        .await;
+    assert_eq!(
+        refused["reply"]["outcome"], "signature-invalid",
+        "{refused}"
     );
-    let backup = |declaration: &str| {
-        serde_json::json!({"recovery_key": recovery, "declaration": declaration}).to_string()
-    };
     // Without the opt-in declaration, word for word, nothing is backed up.
     let (_, refused) = fixture
         .daemon
@@ -3530,9 +3539,9 @@ async fn custody_backup_restores_a_lost_custodian(backend: common::Backend) {
         response["reply"]["result"]["backup"].as_str().unwrap(),
     )
     .unwrap();
-    let restore = |seed: &[u8; 32]| {
-        let key_file = files.path().join("recovery");
-        std::fs::write(&key_file, seed).unwrap();
+    let restore = |key: &[u8; 32]| {
+        let key_file = files.path().join("key");
+        std::fs::write(&key_file, key).unwrap();
         let fixture = &fixture;
         let backup_file = backup_file.clone();
         async move {
@@ -3544,7 +3553,7 @@ async fn custody_backup_restores_a_lost_custodian(backend: common::Backend) {
                         "restore",
                         "--backup",
                         backup_file.to_str().unwrap(),
-                        "--recovery-key-file",
+                        "--key-file",
                         key_file.to_str().unwrap(),
                     ],
                     None,
@@ -3553,10 +3562,11 @@ async fn custody_backup_restores_a_lost_custodian(backend: common::Backend) {
                 .1
         }
     };
-    // Another recovery key opens nothing.
+    // Another key opens nothing. The person's recovery code gives the right one.
     let wrong = restore(&[7; 32]).await;
     assert_eq!(wrong["reply"]["outcome"], "decrypt-failed", "{wrong}");
-    let restored = restore(&seed).await;
+    let key = custody_key(&response, fixture.phone.code());
+    let restored = restore(&key).await;
     assert_eq!(restored["reply"]["status"], "completed", "{restored}");
     assert!(restored["reply"]["result"]["restored_custodian"].is_string());
     // The custodian restarts with the restored identity and holds the backed-up secret only.
@@ -3583,7 +3593,7 @@ async fn custody_backup_restores_a_lost_custodian(backend: common::Backend) {
     use_once(&fixture, sliced).await;
     assert_eq!(listed(&fixture).await, Some(vec![kept]));
     // A custodian that holds a secret takes no restore.
-    let again = restore(&seed).await;
+    let again = restore(&key).await;
     assert_eq!(again["reply"]["outcome"], "policy-denied", "{again}");
     secret::scan_endpoint(
         &scanner,

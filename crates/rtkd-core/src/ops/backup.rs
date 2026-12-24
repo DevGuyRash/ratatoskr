@@ -144,7 +144,7 @@ pub(super) async fn recipient(
     Ok(match sdk.backup_recipient().await.map_err(domain)? {
         BackupRecipient::Code(key) => Ok(key),
         BackupRecipient::Unwritten => Err(Error::refused(
-            Outcome::CeremonyRequired,
+            Outcome::PolicyDenied,
             "nobody wrote down this identity's recovery code yet, so it would be lost with this device: link a device of your own, which shows it (`rtk enroll --add-device`), or give --passphrase-file FILE",
         )),
         BackupRecipient::Unknown => Err(Error::absent(
