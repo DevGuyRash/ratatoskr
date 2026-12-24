@@ -645,7 +645,14 @@ fn has_authority_veto(
     {
         return false;
     }
-    if certificate.verify(root, veto_at).is_err() {
+    // A later root certified the same key again, and one declared stolen since then still vouches
+    // for what came before the theft: neither takes back a veto that stopped the change.
+    let root = if root.statement_is_suspect(veto_at) {
+        root.clone()
+    } else {
+        root.clone().for_history()
+    };
+    if root.certified(certificate).verify(&root, veto_at).is_err() {
         return false;
     }
     signed.verify(&certificate.key).is_ok()
