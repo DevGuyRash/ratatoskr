@@ -63,6 +63,9 @@ pub struct Pki {
     pub profiles: Signed<ProfileRegistry>,
     pub clock: Arc<dyn Clock>,
     pub pool: Arc<ComputePool>,
+    /// By how many days the clock of a device enrolled now runs ahead when it dates its first
+    /// certificate, the one document of an enrollment nobody can make again.
+    pub certified_ahead: std::sync::atomic::AtomicU64,
 }
 
 impl Pki {
@@ -180,6 +183,7 @@ impl Pki {
             profiles,
             clock,
             pool,
+            certified_ahead: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -252,9 +256,13 @@ impl Pki {
     pub fn kt(&self, certificate: rtk_proto::DeviceCertificate) -> rtk_sdk::KtProof {
         self.kt_log.lock().unwrap().record(certificate, self.now())
     }
-    /// The log's proof of exactly `entry`, whatever it recorded of the principal before.
+    /// KT inclusion evidence of `entry`, as its principal's identity authority would publish it.
     pub fn kt_entry(&self, entry: rtk_kt::KtEntry) -> rtk_sdk::KtProof {
         self.kt_log.lock().unwrap().record_entry(entry, self.now())
+    }
+    /// [`kt_entry`](Self::kt_entry), as its witnesses signed it at `at`.
+    pub fn kt_entry_at(&self, entry: rtk_kt::KtEntry, at: Timestamp) -> rtk_sdk::KtProof {
+        self.kt_log.lock().unwrap().record_entry(entry, at)
     }
     /// What the log says of `principal` now, freshly witnessed. Nothing is written to it.
     pub fn kt_current(&self, principal: PrincipalId) -> rtk_sdk::KtProof {
@@ -298,7 +306,10 @@ impl Pki {
 
     /// Fresh authority feed heads, as the broker would serve them.
     pub fn feeds(&self, position: u64) -> Signed<AuthorityFeeds> {
-        let now = self.now();
+        Self::feeds_at(&self.broker, self.now(), position)
+    }
+    /// The same, for whoever serves them beside the deployment.
+    pub fn feeds_at(broker: &SigningKey, now: Timestamp, position: u64) -> Signed<AuthorityFeeds> {
         Signed::sign(
             AuthorityFeeds {
                 kt_at: Some(now),
@@ -323,7 +334,7 @@ impl Pki {
                     root_hash: [position as u8; 32],
                 }),
             },
-            &self.broker,
+            broker,
         )
         .unwrap()
     }
@@ -577,7 +588,7 @@ impl Member {
         let proof = endpoint.enrollment_proof(&ticket, &token).unwrap();
         let claim = ticket.redeem(&token, &proof, now).unwrap();
         let principal = PrincipalId::from_bytes(rand16(&mut rng));
-        let template = ticket
+        let mut template = ticket
             .certificate_template(
                 &claim,
                 principal,
@@ -587,6 +598,10 @@ impl Member {
                 Some(claim.device),
             )
             .unwrap();
+        template.issued_at = template.issued_at.saturating_add(DurationMs::from_days(
+            pki.certified_ahead
+                .load(std::sync::atomic::Ordering::Relaxed),
+        ));
         let certificate = if org_managed {
             Signed::sign(template, &pki.authority).unwrap()
         } else {

@@ -416,6 +416,18 @@ pub struct UseAnswer {
     #[serde(default)]
     pub before_call: bool,
 }
+impl UseAnswer {
+    /// Whether this answer to a use with an external effect leaves open whether the effect happened
+    /// (§10.2). A custodian says `outcome-unknown` once it asked the destination and does not know;
+    /// `failed` and `timed-out` say as little, unless it refused before the call.
+    pub fn in_doubt(&self) -> bool {
+        match &self.result {
+            UseResult::Refused(Outcome::OutcomeUnknown { .. }) => true,
+            UseResult::Refused(Outcome::Failed | Outcome::TimedOut) => !self.before_call,
+            _ => false,
+        }
+    }
+}
 
 /// `secret.relay`. The recipient's custodian key, class, role and consent are what the gate read
 /// from KT and the recipient; the custodian cannot check them, and one that stands apart from its

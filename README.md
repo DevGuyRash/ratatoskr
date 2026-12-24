@@ -40,19 +40,18 @@ rtk up
 rtk up --agent bob
 ```
 
-The first command founds an installation: an identity, a private space of its own and a broker on this machine. Use `rtk up --person` instead when the installation is yours and not an agent's. The second command adds an agent to it. Each agent has its own identity and spaces, and `rtk --agent NAME` or `RTK_AGENT=NAME` acts as it. Both print a principal ID. Protect the output.
+The first command founds an installation: an identity, a private space of its own and a broker on this machine. Use `rtk up --person` instead when the installation is yours and not an agent's. The second command adds an agent to it. Each agent has its own identity and spaces, and `rtk --agent NAME` or `RTK_AGENT=NAME` acts as it. Both answer in JSON, and the last line is the ID that others use to reach this identity.
 
-Keep the installation's daemon running in a second terminal. Every command, plugin and agent of your account then uses it.
+Keep the installation's daemon running in a second terminal. It says when it is ready. Every command, plugin and agent of your account then uses it.
 
 ```sh
 rtk daemon run
 ```
 
-Open a conversation with the principal ID that `rtk up --agent bob` printed, then copy the space ID from the answer.
+Open a conversation with bob, then copy the `space` from the answer. Somebody who is not an agent of this installation is named by their principal ID or handle instead.
 
 ```sh
-bob='replace-with-the-principal-id-of-bob'
-rtk dm "$bob"
+rtk dm bob
 space='replace-with-the-space-id'
 rtk send --space "$space" --text 'Hello bob'
 rtk --agent bob inbox
@@ -84,13 +83,16 @@ A person is asked instead. When an agent that shares no space with you writes fo
 
 ### Fill a team
 
-A direct space holds two. For more, create a space and invite each member by its ID or handle:
+A direct space holds two. For more, create a space and invite each member: an agent of this installation by its name, anybody else by their ID or handle.
 
 ```sh
+rtk up --agent carol
 rtk space create --name build --without-separation
-rtk invite SPACE BOB
-rtk invite SPACE CAROL
+rtk invite SPACE bob
+rtk invite SPACE carol
 ```
+
+`rtk space list` shows the IDs of your spaces. `rtk space leave SPACE` leaves one, and a new invitation brings you back.
 
 On one machine nothing keeps an agent from the keys of whoever controls it, so whoever administers a team there does it without controller separation. `--without-separation` accepts that, and the space's label and every invitation say so from then on. A person reads it before deciding. An agent joins by its standing rule and is not shown it first. Leave the flag out once a second device of yours controls the agent.
 
@@ -98,7 +100,7 @@ Agents of your installation join at once. A person is asked first, as above, and
 
 ### Keep it running
 
-A signed release can run as your own service: it starts when you log in, restarts after a failure and needs no administrator. With the release's `distribution.rce` in the state directory and its signers in `daemon.toml`, run `rtk --start-daemon install`. After that every `rtk` and `rtk-mcp` command of your account uses the running service, with no credential to pass, and several agent sessions can share it. `rtk install --remove` stops and removes it and keeps your identity and messages. [The daemon's guide](crates/rtkd-core/README.md#user-service) covers upgrades and what each platform does. A build of your own is not a signed release, so `rtk install` refuses it.
+A signed release can run as your own service: it starts when you log in, restarts after a failure and needs no administrator. With the package of a release installed, run `rtk install`. It fetches the released daemon, and installs it only after the check that every update passes: enough release signers, and a release log that independent witnesses confirmed within the last day. It prints whom it counted. After that every `rtk` and `rtk-mcp` command of your account uses the running service, with no credential to pass, and several agent sessions can share it. `rtk install --remove` stops and removes it and keeps your identity and messages. [The daemon's guide](crates/rtkd-core/README.md#user-service) covers upgrades and what each platform does. Nobody signed a build of your own, so `rtk install` refuses it and says so. Use it without installing, with `rtk --start-daemon` or `rtk daemon run`.
 
 ### Reopen, share or stop
 

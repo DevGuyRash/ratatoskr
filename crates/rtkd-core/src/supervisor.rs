@@ -4,6 +4,11 @@ use crate::process::ProcessRole;
 use rtk_types::{Outcome, Timestamp};
 use std::{path::PathBuf, time::Duration};
 
+/// How long a part of an installation may take to start, and an installation to be founded, while
+/// the process that does it is alive. One that ended is not waited for. A slow or busy computer
+/// needs minutes for what takes seconds elsewhere, and ending the work half way helps nobody.
+pub const START_PATIENCE: Duration = Duration::from_secs(600);
+
 #[derive(Clone, Debug)]
 pub struct RestartPolicy {
     pub max_restarts: u32,
@@ -301,6 +306,7 @@ mod local {
     }
     #[derive(Clone)]
     pub struct RoleHandle {
+        role: ProcessRole,
         state: watch::Receiver<RoleState>,
         guard: PeerRequired,
         calls: mpsc::Sender<Call>,
@@ -360,7 +366,7 @@ mod local {
                         return Ok(s);
                     }
                     RoleState::Failed(outcome) => {
-                        return Err(Error::refused(outcome, "child restart budget exhausted"));
+                        return Err(Error::refused(outcome, never_started(self.role)));
                     }
                     RoleState::Stopped => {
                         return Err(Error::refused(Outcome::TargetUnavailable, "child stopped"));
@@ -480,6 +486,7 @@ mod local {
                     (
                         spec.required,
                         RoleHandle {
+                            role: spec.role,
                             state,
                             guard: guard.clone(),
                             calls,
@@ -711,6 +718,14 @@ mod local {
             }
         }
     }
+    fn never_started(role: ProcessRole) -> &'static str {
+        match role {
+            ProcessRole::Custodian => "the custodian process does not start or keeps ending",
+            ProcessRole::Broker => "the broker process does not start or keeps ending",
+            ProcessRole::Authority => "the authority process does not start or keeps ending",
+            _ => "a process of the daemon does not start or keeps ending",
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     async fn role_loop(
         executable: PathBuf,
@@ -750,7 +765,12 @@ mod local {
             .await
             {
                 Ok(session) => (Some(session), Outcome::TargetUnavailable),
-                Err(error) => (None, rtk_types::HasOutcome::outcome(&error)),
+                Err(error) => {
+                    if !cancel.is_cancelled() {
+                        tracing::warn!(target: "rtk_service", role = %role.name(), %error, "a process of the daemon did not start");
+                    }
+                    (None, rtk_types::HasOutcome::outcome(&error))
+                }
             };
             if let Some(session) = incarnation.as_mut() {
                 let pid = session.child.0.id().unwrap_or(0);

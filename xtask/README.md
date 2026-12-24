@@ -1,6 +1,6 @@
 # Workspace gates
 
-`cargo xtask ci` is the CI entry point. Gate build trees, inventory and evidence use `CARGO_TARGET_DIR` (relative paths resolve from the workspace root), falling back to `target`. Individual gates fail with a nonzero exit status and name the offending input. Gates do not install system tools.
+`cargo xtask ci` is the CI entry point and the one definition of the check. It runs every part of it one after another; [GitHub's machines](#github-actions) run the same parts side by side. Gate build trees, inventory and evidence use `CARGO_TARGET_DIR` (relative paths resolve from the workspace root), falling back to `target`. Individual gates fail with a nonzero exit status and name the offending input. Gates do not install system tools.
 
 ## License and contribution intake
 
@@ -45,18 +45,18 @@ The notice set (PRD §25 B1) covers every locked external package on every platf
 
 Use GNU tar for release archives. Set `TAR` to its absolute executable path when the default `tar` is a different implementation. On Windows with Git for Windows installed, use `$env:TAR = "$env:ProgramFiles\Git\usr\bin\tar.exe"` in PowerShell. Choose a short local temporary directory without a comma for the PostgreSQL inventory socket.
 
-## GitHub Actions runner
+## GitHub Actions
 
-`.github/workflows/ci.yml` runs only for manual dispatch; automatic pull-request, push, and scheduled runs are disabled. It uses an ephemeral, unprivileged self-hosted Linux x64 runner with label `ratatoskr-ci-postgres18`, prepared with PostgreSQL 18, the pinned Rust toolchain, cargo-deny, cargo-auditable, cargo-audit with binary scanning, cargo-vet, and a current advisory database. The workflow verifies PostgreSQL 18, forbids skipped PostgreSQL tests, checks out the requested revision with complete history, runs `cargo xtask ci`, and retains evidence for seven days. The same-repository guard remains in place if pull-request triggering is explicitly re-enabled later. The job fetches the locked dependencies before offline gates and refreshes the cargo-deny and cargo-audit advisory databases. It installs no system tools. No matching runner is provisioned by this branch; registration needs repository-administrator access.
+`.github/workflows/ci.yml` runs the check on GitHub's standard Linux machines. It starts by hand (`gh workflow run ci.yml --ref BRANCH`) or by a push to a branch that the file names, never for a pull request. It may only read the repository, holds no secret, and pins every action by its hash. No runner of our own is registered: the repository is public, and a runner of ours would execute what strangers propose.
 
+`cargo xtask ci parts` lists the parts, which `src/ci.rs` defines. Each machine prepares itself with `.github/linux/setup.sh`, runs `cargo xtask ci PART` and uploads what the part left in `target/xtask-results`: whether it passed, and the result and output of each test program. The last job collects them and runs `cargo xtask ci verdict DIRECTORY`, the one result of the whole. It takes the list of test programs from the manifests, so it fails when a part did not finish or a program did not run, also for a program that was added without anybody thinking of the parts. It writes the table of all programs, `results.md`, which the run shows as its summary; the artifact `verdict` holds the table with every output beside it.
 
-Prepare and register the runner as follows:
+`xtask/ci-seconds.toml` has the time each test program took, by which the machines share them out. To change the number of machines, change `shared` in `src/ci.rs` and the matrix in `ci.yml`; a test compares the two.
 
-1. Provision an ephemeral Linux x64 machine under a dedicated unprivileged account with sufficient disk for workspace debug and release builds (at least 40 GB), Git, a C/C++ compiler, CMake, pkg-config, lld, GNU tar and PostgreSQL 18 client/server binaries. Keep it free of deployment credentials and host mounts; the job executes contribution build scripts and tests.
-2. Install the toolchain in `rust-toolchain.toml`, including rustfmt and clippy, before the job (`rustup toolchain install <pinned-channel> --component rustfmt --component clippy`). Install tools with `cargo install --locked cargo-deny`, `cargo install --locked cargo-auditable`, `cargo install --locked cargo-audit --features binary-scanning`, and `cargo install --locked cargo-vet --version 0.10.2`.
-3. In the repository's Settings → Actions → Runners → New self-hosted runner, use GitHub's displayed download and checksum instructions. Run the displayed `config.sh` command under the dedicated account with `--ephemeral --labels ratatoskr-ci-postgres18`, then `./run.sh`. Use the short-lived registration token only in that operator session. Replace the machine after its single job.
-4. Allow outbound access to the configured Cargo registries and GitHub. The workflow runs `cargo fetch --locked`, `cargo deny fetch db`, and clones or fast-forward refreshes `https://github.com/RustSec/advisory-db.git` at `${CARGO_HOME:-$HOME/.cargo}/advisory-db`. For local offline gates, run those same preparation steps first. A changed lockfile needs a fetch, not a rebuilt machine image.
+The same workflow runs a few test programs of another commit, one machine for each list of `cargo test` arguments: `gh workflow run ci.yml -f commit=COMMIT -f tests='["-p rtk-sdk --features test-support --test newcomer"]'`. Such a run says nothing about the whole check. With `-f windows=true` it walks through the first use on Windows.
 
-The release workflow uses the same preparation on six machines, one per platform, labeled `ratatoskr-release-<platform>`.
+To run the whole check on a machine of your own, install PostgreSQL 18, QEMU, bubblewrap, cpio, age, lld, a C compiler, the toolchain in `rust-toolchain.toml` with rustfmt and clippy, and the tools with `cargo install --locked cargo-deny cargo-auditable cargo-vet` and `cargo install --locked cargo-audit --features binary-scanning`. `/dev/kvm` and the running kernel's image must be readable, and user namespaces allowed. Fetch the dependencies and advisories first (`cargo fetch --locked`, `cargo deny fetch db`, and a clone of `https://github.com/RustSec/advisory-db.git` at `${CARGO_HOME:-$HOME/.cargo}/advisory-db`), because the gates work offline. Allow 40 GB.
+
+The release workflow needs six machines of its own, one per platform, prepared the same way and labeled `ratatoskr-release-<platform>`.
 
 [Make a release](../docs/RELEASING.md#what-the-owner-has-to-supply) lists what a first release still needs. SEC-24-T10 also remains open.

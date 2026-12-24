@@ -8,8 +8,14 @@
 #![cfg(target_os = "linux")]
 #[path = "support/moved_clock.rs"]
 mod moved_clock;
+#[path = "support/recovery_client.rs"]
+mod recovery_client;
+#[path = "support/second_device.rs"]
+mod second_device;
 
 use moved_clock::MovedClock;
+use recovery_client::Client;
+use second_device::SecondDevice;
 use serde_json::{Value, json};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
@@ -379,4 +385,277 @@ fn a_member_that_was_away_comes_back_to_the_same_space_as_the_others() {
 fn key_of(words: &str) -> [u8; 16] {
     let digest = rtk_crypto::sha256(words.as_bytes());
     std::array::from_fn(|index| digest[index])
+}
+
+/// A person with a daemon for their agents and a phone that decides for them. Everything they own
+/// lives under one clock.
+struct Person {
+    home: Machine,
+    rtkd: std::path::PathBuf,
+    place: tempfile::TempDir,
+    principal: String,
+    phone: SecondDevice,
+    phone_id: String,
+    /// The recovery code on their sheet of paper.
+    written: String,
+}
+
+/// A device that took a recovery code, and what came of it.
+struct Returned {
+    device: SecondDevice,
+    /// What the daemon is given to admit it.
+    admission: String,
+    /// The code that replaced the one typed.
+    written: String,
+    /// What the device said of itself while others could object.
+    waiting: Value,
+}
+
+impl Person {
+    fn new() -> Self {
+        let rtkd = rtk_testkit::bin_path("rtkd", "rtkd");
+        let mut home = Machine::new();
+        home.done(None, &["up"]);
+        home.start();
+        let up = home.done(None, &["up"]);
+        let principal = text(&up, "principal").to_owned();
+        let place = rtk_testkit::private_tempdir().unwrap();
+        let phone =
+            SecondDevice::new(&place.path().join("phone"), None).under(home.clock.starter());
+
+        let invitation = home.done(None, &["enroll", "--add-device"]);
+        let admit = phone.join(&rtkd, &invitation);
+        let admitted = home.done(None, &admit.each_ref().map(String::as_str));
+        let handover = text(&admitted, "handover");
+        // The phone shows the code it made until the person has it on paper, and never after that.
+        let finish = |confirm: bool| {
+            let state = phone.state.to_str().unwrap();
+            let mut client =
+                Client::start(phone.command(&rtkd, &["device", "finish", "--state-dir", state]));
+            client.say(handover);
+            let shown = client.next();
+            if confirm {
+                client.say(&format!("CONFIRM {}", text(&shown, "code")));
+            }
+            client.finished();
+            shown
+        };
+        let shown = finish(true);
+        assert_eq!(shown["controllers"].as_array().unwrap().len(), 2, "{shown}");
+        let written = text(&shown["recovery"], "code").to_owned();
+        assert!(finish(false)["recovery"].is_null());
+        let phone_id = text(&shown, "device").to_owned();
+        home.done(None, &["up"]);
+        Self {
+            home,
+            rtkd,
+            place,
+            principal,
+            phone,
+            phone_id,
+            written,
+        }
+    }
+
+    /// Their proposal `asked` as the daemon shows it.
+    fn shown(&self, asked: &Value) -> Value {
+        assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
+        let proposal = json!({"proposal": asked["proposal_id"]}).to_string();
+        self.home
+            .done(None, &["proposal", "get", "--args", &proposal])
+    }
+
+    /// What comes of it when `device` confirms that `daemon` belongs to them, which only the person
+    /// decides.
+    fn decided_by(&self, device: &SecondDevice, daemon: &Machine) -> Value {
+        let step = |link: Value| json!({"display_name": "", "link": link}).to_string();
+        let invite = step(json!({"step": "invite"}));
+        let invitation = self.home.done(None, &["enroll", "--args", &invite])["invitation"].take();
+        let offer = step(json!({"step": "offer", "invitation": invitation}));
+        let offer = daemon.done(None, &["--start-daemon", "enroll", "--args", &offer]);
+        let approve = step(json!({
+            "step": "approve", "invitation": invitation, "offer": offer["offer"],
+        }));
+        let asked = self.home.rtk(None, &["enroll", "--args", &approve]).0;
+        let proposal = self.shown(&asked);
+        let (_, confirmation) = device.confirm(&self.rtkd, "confirm", &proposal.to_string());
+        self.home.rtk(None, &["confirm", "--args", &confirmation]).0["outcome"].take()
+    }
+
+    /// `device` decides from now on, on another daemon that is theirs.
+    fn decides(&self, device: &SecondDevice) {
+        let daemon = Machine::at(self.home.clock.clone());
+        self.home.eventually("the device decides", || {
+            (self.decided_by(device, &daemon) == "durably-queued").then_some(())
+        });
+    }
+
+    fn does_not_decide(&self, device: &SecondDevice) {
+        let daemon = Machine::at(self.home.clock.clone());
+        assert_eq!(self.decided_by(device, &daemon), "separation-required");
+    }
+
+    /// Put another device in the phone's place with the code `written`.
+    fn recover(&self, name: &str, written: &str) -> Returned {
+        let ask = self.home.done(None, &["enroll", "--recover-device"]);
+        let device =
+            SecondDevice::new(&self.place.path().join(name), None).under(self.home.clock.starter());
+        let state = device.state.to_str().unwrap();
+        let mut client =
+            Client::start(device.command(&self.rtkd, &["recovery", "use", "--state-dir", state]));
+        client.say(text(&ask, "handover"));
+        let rendered = client.next();
+        assert!(
+            text(&rendered, "rendered").contains(&self.principal),
+            "{rendered}"
+        );
+        let (sheet, admission) = client.spend(written);
+        assert_ne!(text(&sheet, "code"), written, "a code works once");
+        let mut returned = Returned {
+            device,
+            admission: text(&admission, "handover").to_owned(),
+            written: text(&sheet, "code").to_owned(),
+            waiting: Value::Null,
+        };
+        let (admitted, waiting) = self.ask(&returned);
+        assert!(
+            text(&admitted, "note").contains("can object until"),
+            "{admitted}"
+        );
+        assert_eq!(waiting["controllers"], json!([]), "{waiting}");
+        assert!(waiting["objection_until"].is_string(), "{waiting}");
+        returned.waiting = waiting;
+        returned
+    }
+
+    /// What the daemon says of `returned`, and what the device makes of it.
+    fn ask(&self, returned: &Returned) -> (Value, Value) {
+        let admit = ["enroll", "--admit-recovery", returned.admission.as_str()];
+        let admitted = self.home.eventually("the recovery is admitted", || {
+            let (mut reply, _) = self.home.rtk(None, &admit);
+            (reply["status"] == "completed").then(|| reply["result"].take())
+        });
+        let finished = returned.device.run(
+            &self.rtkd,
+            ["recovery", "finish"],
+            text(&admitted, "handover"),
+        );
+        (admitted, finished)
+    }
+
+    /// Remove `device`, which needs no decision, once the transparency log carries the controllers in
+    /// force: the broker decides from there.
+    fn removes(&self, device: &str) {
+        let device = json!({"device": device}).to_string();
+        self.home.eventually("the device is removed", || {
+            self.home.rtk(None, &["up"]);
+            let (reply, _) = self
+                .home
+                .rtk(None, &["device", "revoke", "--args", &device]);
+            (reply["status"] == "completed").then_some(())
+        });
+    }
+}
+
+/// Somebody loses the device that decides for them, and no other of theirs may take its place by
+/// itself: the recovery code on a third one brings that back after the 72 hours in which a device
+/// they had before could have objected (PRD §4.6, §12.9, §20.1). Until then the lost one decides, and
+/// from then on it decides nothing.
+#[test]
+fn a_person_who_lost_the_device_that_decides_gets_another_with_their_code() {
+    let mut person = Person::new();
+    let bob = person.home.done(Some("bob"), &["up"]);
+    let write = ["dm", text(&bob, "principal")];
+    let next = person.recover("next", &person.written);
+    person.does_not_decide(&next.device);
+    person.decides(&person.phone);
+    // No device of theirs starts a conversation before that time is over, and they read when it is.
+    let (refused, _) = person.home.rtk(None, &write);
+    assert_eq!(refused["outcome"], "policy-denied", "{refused}");
+    let until = text(&next.waiting, "objection_until");
+    assert!(text(&refused, "reason").contains(until), "{refused}");
+
+    person.home.clock.pass(71 * HOUR);
+    person.does_not_decide(&next.device);
+    person.home.clock.pass(2 * HOUR);
+    person.decides(&next.device);
+    person.home.eventually("the conversation opens", || {
+        (person.home.rtk(None, &write).0["status"] == "completed").then_some(())
+    });
+    person.does_not_decide(&person.phone);
+    let (_, decides) = person.ask(&next);
+    assert_eq!(
+        decides["controllers"].as_array().unwrap().len(),
+        2,
+        "{decides}"
+    );
+    assert!(decides["objection_until"].is_null(), "{decides}");
+
+    // An agent on the daemon's machine cannot take the new device away: that is asked on it. The
+    // lost phone holds no controller any more, so nobody is asked on it.
+    let taken = json!({"device": decides["device"]}).to_string();
+    let (asked, _) = person
+        .home
+        .rtk(None, &["device", "revoke", "--args", &taken]);
+    assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
+    person.removes(&person.phone_id);
+    person.home.stop();
+}
+
+/// Somebody objects to a recovery, as whoever has the lost phone or an agent on the daemon's machine
+/// can. Waiting does not help the person then. Their daemon and their code together settle it: they
+/// remove the phone, which neither could alone, and the next recovery has its own 72 hours (§4.6,
+/// §4.11).
+#[test]
+fn a_person_settles_a_contested_recovery_with_their_daemon_and_their_code() {
+    let mut person = Person::new();
+    let next = person.recover("next", &person.written);
+    let of = json!({"principal": person.principal}).to_string();
+    let pending = person
+        .home
+        .done(None, &["controller", "get", "--args", &of])["pending"]
+        .take();
+    let object = json!({"proposal": pending[0], "recovery": null}).to_string();
+    let (objected, _) = person
+        .home
+        .rtk(None, &["controller", "object", "--args", &object]);
+    assert_eq!(objected["outcome"], "durably-queued", "{objected}");
+    let (admitted, _) = person.ask(&next);
+    assert!(text(&admitted, "note").contains("objected"), "{admitted}");
+    person.home.clock.pass(73 * HOUR);
+    person.does_not_decide(&next.device);
+
+    // The daemon alone does not remove the phone: that is asked on it.
+    let phone = json!({"device": person.phone_id}).to_string();
+    let (asked, _) = person
+        .home
+        .rtk(None, &["device", "revoke", "--args", &phone]);
+    assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
+    let ask = person
+        .home
+        .done(None, &["enroll", "--remove-with-code", &person.phone_id]);
+    let settle = |code: &str| {
+        let mut client = Client::start(next.device.command(&person.rtkd, &["recovery", "settle"]));
+        client.say(text(&ask, "handover"));
+        let rendered = client.next();
+        assert!(
+            text(&rendered, "rendered").contains(&person.phone_id),
+            "{rendered}"
+        );
+        let (sheet, proof) = client.spend(code);
+        let proof = text(&proof, "handover").to_owned();
+        let (reply, _) = person.home.rtk(None, &["enroll", "--settle", &proof]);
+        (reply, text(&sheet, "code").to_owned())
+    };
+    // The code that was used up says nothing any more.
+    let (refused, _) = settle(&person.written);
+    assert_ne!(refused["status"], "completed", "{refused}");
+    let (settled, written) = settle(&next.written);
+    assert_eq!(settled["status"], "completed", "{settled}");
+
+    let third = person.recover("third", &written);
+    person.home.clock.pass(73 * HOUR);
+    person.decides(&third.device);
+    person.does_not_decide(&next.device);
+    person.home.stop();
 }

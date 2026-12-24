@@ -757,7 +757,8 @@ async fn a_consent_replacement_outlives_every_renewal_in_its_window() {
     daemon.clock.advance(DurationMs::from_mins(1));
     let settled = round().await;
     assert!(!allows_contact(&settled), "the replacement was lost");
-    assert_eq!(settled.version, 3);
+    // A round may renew it on the same day; it says nothing else than what was decided.
+    assert!(settled.version >= 3);
     assert_eq!(settled.rules.len(), decided.rules.len() - 1);
     a.close().await;
     drop(daemon.runtime);
@@ -5769,6 +5770,16 @@ async fn two_daemons_of_one_principal_share_one_view() {
         .await
         .unwrap();
     phone.record_principal(facts).await.unwrap();
+    // The person's daemons accept the same.
+    let first = f.members[0].endpoint();
+    let manifest = first.consent_manifest(principal).await.unwrap().unwrap();
+    phone
+        .configure_consent(
+            Some(manifest.statement),
+            first.agent_policy().await.unwrap(),
+        )
+        .await
+        .unwrap();
     support::synchronize(
         phone,
         &f.broker_signer,
@@ -5936,18 +5947,21 @@ async fn an_evidence_gap_is_settled_only_by_a_confirmed_decision() {
         })
         .await,
     );
-    let reconcile = async || {
+    let reconcile = async |note: &str| {
         a.call::<ops::Reconcile>(&ReconcileRequest {
             request,
             attempt: None,
             resolution: rtk_proto::Resolution::Abandoned,
-            note: "the agent's words".into(),
+            note: note.into(),
         })
         .await
     };
-    let proposal = proposed(reconcile().await, Outcome::CeremonyRequired);
+    let proposal = proposed(
+        reconcile("the agent's words").await,
+        Outcome::CeremonyRequired,
+    );
     assert_eq!(
-        proposed(reconcile().await, Outcome::CeremonyRequired),
+        proposed(reconcile("other words").await, Outcome::CeremonyRequired),
         proposal,
         "asking again records nothing and asks for the same decision"
     );

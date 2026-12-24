@@ -70,6 +70,8 @@ pub(super) fn projections(
             sender: p(1),
             kind: rtk_types::Kind::Text,
             trust: Trust::MemberVerified,
+            on_behalf_of: None,
+            shared: None,
             host_readable: false,
             wake: true,
             flags: Default::default(),
@@ -80,6 +82,7 @@ pub(super) fn projections(
         unacknowledged: 0,
         active_notices: vec![quoted(format!("quote {text}"))],
         open_requests: vec![],
+        unreadable_requests: 0,
         followed_registers: vec![quoted(text.clone())],
         secret_handles: vec![SecretHandleInfo {
             handle: handle.clone(),

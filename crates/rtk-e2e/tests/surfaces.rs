@@ -726,7 +726,7 @@ async fn a_person_accepts_what_a_restored_broker_lost_and_work_goes_on() {
         open(&status, "space")
     })
     .await;
-    // Nothing goes out while the loss is open.
+    // Nothing goes out in this space while the loss is open.
     bob.say(space, "is this thing on?").await;
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     // Bob's human takes the loss as it is: of the space, and of the broker's record of the device
@@ -795,5 +795,99 @@ async fn a_person_accepts_what_a_restored_broker_lost_and_work_goes_on() {
         )
         .await;
     assert_eq!(outcome, Outcome::Fenced);
+    broker.stop().await;
+}
+
+/// PRD §4.6, §18.5, §19: the last thing Bob's device read was the notice of his own burn. The
+/// broker comes back from before it, and Alice, who was away, writes one message. The record is as
+/// long as before and another one, though Bob never held a message at that position.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_in_the_place_of_a_burn_notice_names_the_broker() {
+    let mut f = Fixture::with_humans(2, &[1]).await;
+    let space = f.space;
+    let address = f.address.clone();
+    for member in f.members.drain(..) {
+        stop(std::sync::Arc::into_inner(member).expect("nothing else holds the runtime")).await;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut broker = Broker {
+        directory: home.path().join("broker"),
+        address: f.broker.local_addr(),
+        running: None,
+    };
+    f.broker.shutdown().await;
+    copy(&f.dirs[0].path().join("broker"), &broker.directory);
+    broker.start().await;
+    let key = f.devices[1].clone();
+    let mut bob = Member::start(f.dirs.pop().unwrap(), key.clone(), &address).await;
+    let solo = bob.daemon.rtk(&["up", "--broker", &address]).await["solo"]["space"].clone();
+    bob.say(space, "said in haste").await;
+    let hasty = bob.hears(space, "said in haste").await;
+    broker.stop().await;
+    let backup = home.path().join("backup");
+    copy(&broker.directory, &backup);
+    broker.start().await;
+    team::until(async || {
+        let reply = bob.daemon.reply(&["burn"], json!({ "message": hasty }));
+        reply.await["status"] == "completed"
+    })
+    .await;
+    team::until(async || {
+        let read = bob
+            .daemon
+            .reply(&["message", "read"], json!({ "message": hasty }));
+        read.await["status"] == "reported"
+    })
+    .await;
+    drop(bob.daemon.process.take());
+    let state = std::mem::replace(&mut bob.daemon.state, tempfile::tempdir().unwrap());
+    let runtime = team::open_runtime(state.path()).await;
+    let last = runtime.endpoint().space_info(space).await.unwrap().cursor;
+    assert_eq!(last.0, hasty.seq.0 + 1, "the notice is the last item");
+    stop(runtime).await;
+
+    broker.stop().await;
+    std::fs::remove_dir_all(&broker.directory).unwrap();
+    copy(&backup, &broker.directory);
+    broker.start().await;
+    let alice = team::open_runtime(f.dirs[0].path()).await;
+    alice.start_remote_broker(&address).await.unwrap();
+    let endpoint = alice.endpoint();
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let said = endpoint
+        .send_text(space, thread, "what did I miss?".into())
+        .await
+        .unwrap();
+    let client = alice.sequencer().await.unwrap();
+    let said = client.wait_accepted(said, WAIT).await.unwrap();
+    assert!(said >= last, "the record is as long as before");
+    drop(client);
+    stop(alice).await;
+
+    let bob = Member::start(state, key, &address).await;
+    let mut status = Value::Null;
+    team::until(async || {
+        status = bob
+            .done(&["space", "recovery"], json!({ "space": space }))
+            .await;
+        !status["contradiction"].is_null()
+    })
+    .await;
+    assert_eq!(
+        status["contradiction"]["fault"]["party"], "broker",
+        "{status}"
+    );
+    // The broker's record of the device is older, too, which holds everything until a person
+    // takes that.
+    let lost = status["broker_regressions"].as_array().unwrap();
+    assert!(lost.iter().all(|of| of["scope"] == "device"), "{status}");
+    if !lost.is_empty() {
+        let step = json!({ "step": "acknowledge-regression" });
+        let (outcome, proposal, _) = bob.told(&["space", "recover"], step).await;
+        assert_eq!(outcome, Outcome::CeremonyRequired);
+        bob.confirm(&proposal).await;
+    }
+    bob.say(id(&solo), "my other space goes on").await;
+    bob.hears(id(&solo), "my other space goes on").await;
     broker.stop().await;
 }

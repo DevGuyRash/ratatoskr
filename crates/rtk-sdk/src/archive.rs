@@ -387,7 +387,7 @@ impl Endpoint {
                     return Err(Outcome::TargetMismatch.into());
                 }
                 if ctx.tx.exists(ERASED, &at)?
-                    || crate::facts::burn_notice(ctx.tx, source.space, source.seq)?.is_some()
+                    || crate::facts::withdrawn(ctx, source.space, source.seq)?
                 {
                     continue;
                 }

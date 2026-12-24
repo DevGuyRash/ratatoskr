@@ -178,33 +178,39 @@ async fn principal_wide_claim_on_postgresql() {
 async fn a_shared_view_is_not_counted_for_a_refusal_known_beforehand() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
-    let alice = Member::enroll(&pki, 4201, PrincipalKind::Agent).await;
+    let alice = Member::enroll(&pki, 4201, PrincipalKind::Human).await;
     let mut bob = Member::enroll(&pki, 4202, PrincipalKind::Agent).await;
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
     b.connected(WAIT).await.unwrap();
+    // A team space whose policy keeps what does not address an agent from prompting it.
+    let template = pki.template(rtk_policy::SpaceTemplate::Team);
+    let mut policy = template.policy.clone();
+    policy.respond_only_when_addressed = true;
     let space = alice
         .endpoint
-        .create_space(
-            pki.template(rtk_policy::SpaceTemplate::Swarm),
+        .create_named_space(
+            template,
             rtk_sdk::SpaceKind::Group,
+            rtk_sdk::space_management::CreationOptions {
+                name: "team".into(),
+                policy: Some(policy),
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                discoverability: rtk_types::Discoverability::Private,
+                retention: None,
+                group: rtk_mls::GroupPolicy::default(),
+                witness_k: None,
+                kt_max_staleness: None,
+                verified_within: None,
+            },
         )
         .await
         .unwrap();
     join(&pki, &alice, &a, &bob, space).await;
     let phone = bob.link_device(&pki, 4203).await;
-    alice
-        .endpoint
-        .record_principal(bob.facts.clone())
-        .await
-        .unwrap();
-    phone
-        .endpoint
-        .record_principal(alice.facts.clone())
-        .await
-        .unwrap();
+    introduce(&alice, &phone).await;
     let c = BrokerClient::start(phone.endpoint.clone(), broker.connector());
     c.connected(WAIT).await.unwrap();
     join(&pki, &alice, &a, &phone, space).await;

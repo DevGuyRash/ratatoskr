@@ -58,6 +58,17 @@ impl Statement for PostPermit {
         StatementClass::new("ratatoskr.gateway.post-permit/1", KeyClass::Broker)
     }
 }
+/// What the broker tells a gateway of its post once it was queued. An error in its place is a
+/// fault, or about the gateway itself, and never a verdict on the post.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PostAnswer {
+    /// It waits for its receiver; the gateway asks again.
+    Waiting,
+    /// The link was redeemed for it.
+    Redeemed(Signed<PostPermit>),
+    /// It was refused, its link ended, or nobody took it in time: nothing was or will be redeemed.
+    Gone,
+}
 pub struct GatewayStore {
     private: rtk_store::EndpointStore,
     row: LinkRecord,
@@ -89,41 +100,54 @@ impl GatewayStore {
             broker_key,
         })
     }
-    /// Authenticate an R1 post locally, then send the signed claim and encrypted deposit
-    /// to `LinkStore::deposit_gateway`. Keep `id` stable on retries; it is consumed once.
+    /// Whether `request` carries this link's credential. Asked before anything about the link that a
+    /// stranger could tell from the answer, and before a body is read.
+    pub fn authenticate(&self, request: &ServeRequest<'_>) -> Result<()> {
+        if request.link != self.row.declaration().link {
+            return Err(Error::hidden());
+        }
+        self.row
+            .authorize_header(request.authorization, Some(self.principal))
+    }
+    /// Whether whoever asks is told how to use the link, and nothing more (§13.5): a `GET` of a link
+    /// that is redeemed once, or of a drop box, which has nothing to read.
+    pub fn instructs(&self, method: Method) -> bool {
+        let d = self.row.declaration();
+        method == Method::Get
+            && (d.mode == crate::RetrievalMode::Once || d.verb == crate::LinkVerb::Post)
+    }
+    /// Authenticate an R1 post locally, seal its content to the box's receiver, and have
+    /// `authorize` send the signed claim and the deposit to the broker
+    /// ([`LinkStore::post_through_gateway`]). Keep `id` stable on retries: a repeated request is
+    /// the redemption it already had.
     #[allow(clippy::too_many_arguments)]
     pub async fn deposit<F, Fut>(
         &self,
         request: ServeRequest<'_>,
         id: rtk_types::RequestId,
-        deposit: &crate::dropbox::Deposit,
+        content: Zeroizing<Vec<u8>>,
         facts: impl std::future::Future<Output = Result<ActionFacts>>,
         clock: &dyn rtk_env::Clock,
         compute: &ComputePool,
         authorize: F,
     ) -> Result<u32>
     where
-        F: FnOnce(PostRequest) -> Fut,
+        F: FnOnce(PostRequest, crate::dropbox::Deposit) -> Fut,
         Fut: std::future::Future<Output = Result<Signed<PostPermit>>>,
     {
         uniform(async {
-            let facts = facts.await?;
             let d = self.row.declaration();
-            if request.link != d.link
-                || request.method != Method::Post
-                || d.verb != crate::LinkVerb::Post
-            {
+            if request.method != Method::Post || d.verb != crate::LinkVerb::Post {
                 return Err(Error::hidden());
             }
-            self.row.check(&facts, clock.now())?;
-            self.row
-                .authorize_header(request.authorization, Some(self.principal))?;
+            self.authenticate(&request)?;
+            self.row.check(&facts.await?, clock.now())?;
             let declaration = d.clone();
-            let deposit = deposit.clone();
-            let digest = compute
+            let (deposit, digest) = compute
                 .submit(move || {
-                    deposit.check(&declaration)?;
-                    deposit.digest()
+                    let deposit = crate::dropbox::Deposit::seal_external(&declaration, &content)?;
+                    let digest = deposit.digest()?;
+                    Ok::<_, Error>((deposit, digest))
                 })?
                 .await??;
             let claim = PostRequest {
@@ -134,20 +158,26 @@ impl GatewayStore {
                 expiry: d.expiry,
                 ip: request.ip,
             };
-            let permit = authorize(claim.clone()).await?;
+            let permit = authorize(claim.clone(), deposit).await?;
             let key = self.broker_key;
+            // The broker says that the link was redeemed. An answer that does not prove it is no
+            // refusal.
+            let unproven = || {
+                Error::new(
+                    rtk_types::Outcome::OutcomeUnknown { reason: None },
+                    "gateway deposit permit",
+                )
+            };
             compute
                 .submit(move || {
-                    let permit = permit.verify(&key)?;
-                    if permit.request != claim
-                        || permit.at >= claim.expiry
-                        || permit.redemption == 0
-                    {
-                        return Err(Error::hidden());
-                    }
-                    Ok(permit.redemption)
-                })?
-                .await?
+                    let permit = permit.verify(&key).ok()?;
+                    (permit.request == claim && permit.at < claim.expiry && permit.redemption != 0)
+                        .then_some(permit.redemption)
+                })
+                .map_err(|_| unproven())?
+                .await
+                .map_err(|_| unproven())?
+                .ok_or_else(unproven)
         })
         .await
     }
@@ -171,19 +201,14 @@ impl GatewayStore {
         ReadFuture: std::future::Future<Output = Result<GatewayRead>>,
     {
         let result = uniform(async {
-            let facts = facts.await?;
-            let now = clock.now();
-            if request.link != self.row.declaration().link {
-                return Err(Error::hidden());
-            }
-            self.row.check(&facts, now)?;
-            if request.method == Method::Get
-                && self.row.declaration().mode == crate::RetrievalMode::Once
-            {
+            if self.instructs(request.method) {
+                // Nobody has shown a credential, so a fault here looks like a link that is not there.
+                let facts = facts.await.map_err(|_| Error::hidden())?;
+                self.row.check(&facts, clock.now())?;
                 return Ok(instructions(&self.row, &facts));
             }
-            self.row
-                .authorize_header(request.authorization, Some(self.principal))?;
+            self.authenticate(&request)?;
+            self.row.check(&facts.await?, clock.now())?;
             let read = prepare_read().await?;
             if read.link != request.link
                 || read.space != self.row.declaration().space

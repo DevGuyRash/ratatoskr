@@ -500,8 +500,10 @@ impl SignedOrgRootRotation {
         self.complete()
     }
 
-    /// Verifies every signature the rotation needs by its own words: both roots', and those of
-    /// distinct signers up to their threshold.
+    /// Verifies every signature the rotation carries by its own words: both roots', and those of at
+    /// least the threshold of the signers it names. A signature that nobody named made, or that one
+    /// of them made twice, is refused with the whole: whoever passes a rotation on could otherwise
+    /// swell it until its readers refuse it.
     fn complete(&self) -> Result<(), IdentityError> {
         let rotation = &self.rotation;
         for (root, class, signature) in [
@@ -520,18 +522,15 @@ impl SignedOrgRootRotation {
                 .map_err(|_| IdentityError::SignatureInvalid)?;
         }
         let signers = &rotation.agreed_by;
-        let agreed: std::collections::BTreeSet<_> = self
-            .signer_signatures
-            .iter()
-            .take(64)
-            .filter(|(key, signature)| {
-                signers.keys.contains(key)
-                    && key
-                        .verify(ORG_ROOT_ROTATION_SIGNER, &self.rotation, signature)
-                        .is_ok()
-            })
-            .map(|(key, _)| key.to_bytes())
-            .collect();
+        let mut agreed = std::collections::BTreeSet::new();
+        for (key, signature) in &self.signer_signatures {
+            // The named keys are few, so this ends before a long list costs anything.
+            if !signers.keys.contains(key) || !agreed.insert(key.to_bytes()) {
+                return Err(IdentityError::PolicyDenied);
+            }
+            key.verify(ORG_ROOT_ROTATION_SIGNER, rotation, signature)
+                .map_err(|_| IdentityError::SignatureInvalid)?;
+        }
         if agreed.len() < usize::from(signers.threshold) {
             return Err(IdentityError::PolicyDenied);
         }

@@ -279,8 +279,10 @@ where
         serving_only: true,
         admission_key: None,
     };
-    delegate
-        .prepare_l3_read(declaration, recipients.clone())
+    let request = rtk_types::RequestId::from_bytes([83; 16]);
+    member
+        .endpoint
+        .prepare_l3_read(declaration.clone(), request, recipients.clone())
         .await
         .unwrap();
     assert_eq!(
@@ -383,15 +385,15 @@ where
             .outcome(),
         Outcome::NotVisible
     );
-    let note = "never for a model";
+    // This library's own client quotes nothing but text, so a quote of one comes only from a
+    // client that is not ours.
     let introduction = rtk_codec::to_vec(&rtk_proto::IntroductionPayload {
         subject: member.principal,
-        note: note.into(),
+        note: "never for a model".into(),
         proposed_space: space,
     })
     .unwrap();
     let introduction = post(Payload::Introduction(introduction), None).await;
-    let quoting = post(text("as they say"), Some((introduction, note))).await;
     assert_eq!(
         delegate
             .prepare_read(introduction, recipients.clone())
@@ -400,17 +402,6 @@ where
             .expect("a delegate reads no introduction")
             .outcome(),
         Outcome::NotVisible
-    );
-    let read = delegate
-        .prepare_read(quoting, recipients.clone())
-        .await
-        .unwrap();
-    assert_eq!(
-        read.view.reply.unwrap().quote.unwrap(),
-        rtk_api::dto::QuoteView::Hidden {
-            outcome: Outcome::NotVisible
-        },
-        "nor does a quote give it to them"
     );
     // An excerpt is the quoted author's: it needs that author's consent, not only the replier's.
     let allowed = post(text("you may show this"), None).await;
@@ -438,6 +429,32 @@ where
             Some(outcome) => assert_eq!(quote, rtk_api::dto::QuoteView::Hidden { outcome }),
         }
     }
+    // A link's reader has no right of its own to lose, so the gateway's decides, and the space has
+    // to be one that still takes part in anything.
+    let declaration = rtk_sdk::services::links::machine::Declaration {
+        scope: rtk_proto::ApprovalScope::Resolved(vec![(allowed.seq, allowed.header_digest)]),
+        ..declaration
+    };
+    let read = async |request| {
+        member
+            .endpoint
+            .prepare_l3_read(
+                declaration.clone(),
+                RequestId::from_bytes([request; 16]),
+                recipients.clone(),
+            )
+            .await
+            .map(drop)
+            .map_err(|error| error.outcome())
+    };
+    assert_eq!(read(84).await, Ok(()));
+    let closed = member.endpoint.close_space(space).await.unwrap();
+    client.wait_accepted(closed, WAIT).await.unwrap();
+    common::eventually(&member.endpoint, || async {
+        member.endpoint.space_info(space).await.unwrap().state == rtk_sdk::SpaceState::Closed
+    })
+    .await;
+    assert_eq!(read(85).await, Err(Outcome::PolicyDenied));
     client.close().await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

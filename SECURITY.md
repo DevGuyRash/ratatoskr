@@ -22,7 +22,7 @@ Only the newest release gets fixes. An installation refuses to go back to an old
 
 ## How advisories are noticed
 
-`cargo xtask ci` fails on any RustSec advisory for the locked dependencies and for the built programs. It runs before every release. Between releases the maintainer runs `cargo deny fetch db && cargo deny --locked check advisories` once a week, and enables GitHub's Dependabot alerts for the GHSA database. No scheduled workflow does this, because automatic workflow runs are disabled in this repository.
+`cargo xtask ci` fails on any RustSec advisory for the locked dependencies and for the built programs. It runs before every release. Between releases the maintainer runs `cargo deny fetch db && cargo deny --locked check advisories` once a week, and enables GitHub's Dependabot alerts for the GHSA database. No scheduled workflow does this: the check on GitHub starts by hand or by a push to a branch its workflow names.
 
 An advisory is never silenced to make a release pass. An exception needs an entry in `deny.toml` with the reason and the date it will be looked at again.
 

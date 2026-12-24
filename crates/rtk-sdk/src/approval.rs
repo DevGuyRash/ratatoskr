@@ -513,14 +513,7 @@ pub(crate) fn judge(
                         decision.at,
                     )? =>
             {
-                (
-                    true,
-                    match evidence.confirmation.statement.channel {
-                        CeremonyChannel::SeparateDevice => ControllerSeparation::Cc1,
-                        CeremonyChannel::HardwareAuthenticator => ControllerSeparation::Cc2,
-                        CeremonyChannel::SharedShell => ControllerSeparation::Cc3,
-                    },
-                )
+                (true, separation(&evidence))
             }
             _ => (false, ControllerSeparation::Cc3),
         };
@@ -570,12 +563,7 @@ fn ceremony_matches(
     else {
         return Ok(false);
     };
-    let Ok(ceremony::TypedDecision::HumanApproval(decided)) = ceremony::decision(&proposal) else {
-        return Ok(false);
-    };
-    Ok(decided.approval == approval.statement
-        && decided.schema == schema
-        && evidence.proposal.principal == approval.statement.approver_principal
+    Ok(decides(&proposal, approval, schema).is_some()
         && ceremony::complete(
             &proposal,
             &evidence.confirmation,
@@ -586,6 +574,58 @@ fn ceremony_matches(
             evidence.confirmation.statement.confirmed_at.min(now),
         )
         .is_ok())
+}
+
+/// The scope `proposal` is about, if it is the human decision to give exactly `approval`.
+fn decides(
+    proposal: &Proposal,
+    approval: &Signed<Approval>,
+    schema: &str,
+) -> Option<rtk_proto::ApprovalScope> {
+    let Ok(ceremony::TypedDecision::HumanApproval(decided)) = ceremony::decision(proposal) else {
+        return None;
+    };
+    (decided.approval == approval.statement
+        && decided.schema == schema
+        && proposal.principal == approval.statement.approver_principal)
+        .then_some(decided.scope)
+}
+
+fn separation(evidence: &CeremonyEvidence) -> ControllerSeparation {
+    match evidence.confirmation.statement.channel {
+        CeremonyChannel::SeparateDevice => ControllerSeparation::Cc1,
+        CeremonyChannel::HardwareAuthenticator => ControllerSeparation::Cc2,
+        CeremonyChannel::SharedShell => ControllerSeparation::Cc3,
+    }
+}
+
+/// What the evidence another member sent beside `approval` shows to every member alike: that one of
+/// the approver's own `devices` confirmed exactly that decision in time, on which channel, and the
+/// scope the decision was about. `None` where it shows something else. Evidence that does not decode
+/// is an error of whoever sent it.
+pub(crate) fn confirmed_by(
+    evidence: &CeremonyEvidence,
+    approval: &Signed<Approval>,
+    devices: &rtk_identity::DeviceSet,
+    schema: &str,
+    args: &[u8],
+    now: Timestamp,
+) -> Result<Option<(ControllerSeparation, rtk_proto::ApprovalScope)>> {
+    let Some(proposal) = ceremony::restore_received(&evidence.proposal, args)? else {
+        return Ok(None);
+    };
+    let Some(scope) = decides(&proposal, approval, schema) else {
+        return Ok(None);
+    };
+    let confirmed = &evidence.confirmation.statement;
+    let signed = devices
+        .device(confirmed.device)
+        .filter(|device| device.is_active())
+        .is_some_and(|device| evidence.confirmation.verify(&device.current_key()).is_ok());
+    let in_time = confirmed.confirmed_at.min(now);
+    let holds = signed
+        && ceremony::confirmed_in_form(&proposal, confirmed, Separation::Required, in_time).is_ok();
+    Ok(holds.then(|| (separation(evidence), scope)))
 }
 
 /// Mark approvals consumed: at the attempt's acknowledged journal append, or at an E1 commit.

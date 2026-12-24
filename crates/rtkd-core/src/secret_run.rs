@@ -558,9 +558,7 @@ mod implementation {
             };
             let result = match answer.result {
                 UseResult::Done { .. } => CallResult::Done(response),
-                UseResult::Refused(Outcome::OutcomeUnknown { .. } | Outcome::TimedOut) => {
-                    CallResult::Ambiguous(response)
-                }
+                _ if answer.in_doubt() => CallResult::Ambiguous(response),
                 _ => CallResult::Refused(response),
             };
             (result, Some(answer), started)

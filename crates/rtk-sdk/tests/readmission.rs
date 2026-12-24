@@ -411,6 +411,41 @@ async fn a_request_the_device_did_not_sign_or_without_an_old_leaf_changes_nothin
     close_broker_client(b).await;
 }
 
+/// Bob's restored device takes its place again. The invitation in its Welcome was a yes to that
+/// device alone: his other one does not come in by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_invitation_of_a_return_lets_no_other_device_in() {
+    let world = Deployment::start().await;
+    let alice = member(&world, 7171).await;
+    let mut bob = member(&world, 7172).await;
+    let phone = bob.link_device(&world.pki, 7173).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &phone).await;
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let space = space(&world, &alice, &a, &[(&bob, &b)], false).await;
+    let b = restore(&world, &mut bob, b, space).await;
+    let request = bob.endpoint.rejoin_request(space, alice.principal).await;
+    let pending = alice.endpoint.readmit(request.unwrap()).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    let kept = welcome.invitation.clone();
+    bob.endpoint.accept_welcome(welcome).await.unwrap();
+
+    let decided = phone.endpoint.consider_invitation(kept).await.unwrap();
+    let rtk_sdk::JoinDecision::Offer(offer) = decided else {
+        panic!("his manifest allows it");
+    };
+    let refused = alice.endpoint.admit(*offer).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::NotAdmitted);
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.devices, [alice.device, bob.device].into());
+    // Invited, it comes in.
+    world.join(&alice, &a, &phone, space).await;
+    close_broker_client(a).await;
+    close_broker_client(b).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_readmission_holds_up_no_other_and_waits_before_its_next_try() {
     let world = Deployment::start().await;

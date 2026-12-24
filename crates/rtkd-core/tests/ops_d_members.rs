@@ -1812,7 +1812,7 @@ async fn a_cross_post_into_a_transparent_space_is_declassified_and_marked_for_go
                 .contains(&team.bob.principal)
     })
     .await;
-    // The note that told them ends with the copy: its author burns that, and nobody can say any
+    // The note that told them ends with the copy, and the copy with its source: nobody can say any
     // more what it was made from.
     let notes = async || {
         let mut notes = Vec::new();
@@ -1832,11 +1832,15 @@ async fn a_cross_post_into_a_transparent_space_is_declassified_and_marked_for_go
     assert!(told[0].seq > copy.seq, "there is no note before the copy");
     completed(
         a.call::<ops::Burn>(&BurnRequest {
-            message: copy,
+            message: input.sources[0],
             preserve_for_report: None,
         })
         .await,
     );
+    // The copy's broker is asked as well: it would go on showing the words, and members who are
+    // not in the source's space would keep them.
+    assert_eq!(team.a.burn_copies().await.unwrap(), 1);
+    assert_eq!(team.a.burn_copies().await.unwrap(), 0);
     eventually(&team.bob.endpoint, || async {
         team.bob.endpoint.projection_manifest(copy).await.is_err()
     })

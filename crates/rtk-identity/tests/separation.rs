@@ -38,7 +38,7 @@ fn standing(
                         device,
                         key: key.verifying_key(),
                     },
-                    *key,
+                    key,
                 )
                 .unwrap()
             })
@@ -61,11 +61,7 @@ fn set(keys: &[&SigningKey]) -> ControllerSet {
 fn records(standings: Vec<DeviceStanding>) -> CustodyRecords {
     let mut records = CustodyRecords::default();
     for standing in standings {
-        records
-            .standings
-            .entry(standing.device)
-            .or_default()
-            .push(standing);
+        records.state(standing);
     }
     records
 }
@@ -152,6 +148,65 @@ fn a_key_is_as_separate_as_the_machines_and_devices_that_hold_it() {
     };
     assert_eq!(class(&apart), ControllerSeparation::Cc1);
     assert_eq!(class(&moved), ControllerSeparation::Cc3);
+}
+
+/// A further daemon that the person let in is still a place where agents run. Whoever can use its key
+/// can sign any statement for it, and none makes it decide in the person's name, or takes from the
+/// person's own device what was true of it.
+#[test]
+fn no_statement_makes_a_further_daemon_the_persons_device() {
+    let further = DeviceId::from_bytes([4; 16]);
+    let (a, b, other) = (key(1), key(2), key(3));
+    let set = set(&[&a, &b]);
+    let active: BTreeSet<_> = [AGENT, PHONE, further].into();
+    let phone = host("phone", "boot-2");
+    let joined = || {
+        vec![
+            standing(AGENT, host("server", "boot-1"), true, &[]),
+            standing(PHONE, phone, false, &[&a, &b]),
+        ]
+    };
+    let decide = |said: Vec<DeviceStanding>| {
+        let records = records(said);
+        assert!(records.had_separate_device());
+        [AGENT, PHONE, further].map(|device| records.decides(device, &set, &active))
+    };
+    let persons_alone = [false, true, false];
+    assert_eq!(decide(joined()), persons_alone);
+    for lie in [
+        // It serves no agent, on a machine of its own, with or without a key it made itself.
+        vec![standing(further, host("laptop", "boot-3"), false, &[])],
+        vec![standing(
+            further,
+            host("laptop", "boot-3"),
+            false,
+            &[&other],
+        )],
+        // It says so after it served agents.
+        vec![
+            standing(further, host("laptop", "boot-3"), true, &[]),
+            standing(further, host("laptop", "boot-3"), false, &[]),
+        ],
+        // The founding daemon says that agents have left it.
+        vec![standing(AGENT, host("server", "boot-1"), false, &[])],
+    ] {
+        assert_eq!(decide([joined(), lie].concat()), persons_alone);
+    }
+    // It claims to be the person's own machine. Then that is no safe place to decide, and still no
+    // other device decides, nor is there no separate device any more.
+    let claimed = [joined(), vec![standing(further, phone, true, &[])]].concat();
+    assert_eq!(decide(claimed.clone()), [false; 3]);
+    // It is still the one the controllers were given to, and removed as that.
+    let claimed = records(claimed);
+    assert!(claimed.holds_controllers(PHONE, &set));
+    assert!(!claimed.holds_controllers(AGENT, &set) && !claimed.holds_controllers(further, &set));
+    // A device on the machine where agents were known to run was never apart from them.
+    let beside = records(vec![
+        standing(AGENT, phone, true, &[]),
+        standing(PHONE, phone, false, &[&a, &b]),
+    ]);
+    assert!(!beside.had_separate_device());
+    assert!(!beside.decides(PHONE, &set, &active));
 }
 
 #[test]

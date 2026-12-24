@@ -46,6 +46,11 @@ pub(crate) fn load(tx: &Tx<'_>, target: MessageRef) -> Result<Option<Acknowledge
     tx.get(ACKNOWLEDGED, &seq_key(target.space, target.seq))
 }
 
+/// Whether what the sequencer published about `target` waits to be checked.
+pub(crate) fn waits(tx: &Tx<'_>, target: MessageRef) -> Result<bool> {
+    tx.exists(EVIDENCE, &seq_key(target.space, target.seq))
+}
+
 fn member_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
     [space.as_bytes().as_slice(), device.as_bytes()].concat()
 }

@@ -412,6 +412,9 @@ fn apply_event(
             {
                 match error.outcome() {
                     Outcome::NotAdmitted | Outcome::PolicyDenied => {
+                        // Whoever decided may not decide any more, but it was decided: a token
+                        // must not decide otherwise (§20.1).
+                        crate::effect::record_former_decision(ctx, space, &record)?;
                         tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a historical reconciliation");
                     }
                     _ => return Err(error),

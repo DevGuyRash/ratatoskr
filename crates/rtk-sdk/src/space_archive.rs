@@ -460,7 +460,10 @@ fn archive_new(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: DurationMs) -
         {
             continue;
         }
-        let (bytes, body) = receive::held_opened(ctx.tx, &held)?;
+        // One that no member could check, or that is gone, stays out and holds up no other.
+        let Ok((bytes, body)) = receive::verdict(receive::held_opened(ctx.tx, &held))? else {
+            continue;
+        };
         if !archive::eligible(header, &body, retention) {
             continue;
         }
@@ -652,7 +655,7 @@ fn build_page(
         let mut message = None;
         if let Some((epoch, entry)) = entry
             && entry.expires > ctx.now
-            && crate::facts::burn_notice(ctx.tx, space, seq)?.is_none()
+            && !crate::facts::withdrawn(ctx, space, seq)?
         {
             let body = archive::entry_bytes(archive, epoch, &entry)?.to_vec();
             if messages > 0 && (messages == PAGE_ITEMS || size + body.len() > PAGE_BYTES) {
@@ -1013,7 +1016,7 @@ fn import(
     if expires <= ctx.now
         || ctx.tx.exists(ENTRY, &at)?
         || ctx.tx.exists(ERASED, &at)?
-        || crate::facts::burn_notice(ctx.tx, source.space, source.seq)?.is_some()
+        || crate::facts::withdrawn(ctx, source.space, source.seq)?
     {
         return Ok(());
     }
@@ -1163,9 +1166,7 @@ impl Endpoint {
                     return Ok(false);
                 }
                 let message = entry.annotation.statement.message_ref();
-                if entry.expires <= ctx.now
-                    || crate::facts::burn_notice(ctx.tx, space, message.seq)?.is_some()
-                {
+                if entry.expires <= ctx.now || crate::facts::withdrawn(ctx, space, message.seq)? {
                     return Ok(true);
                 }
                 let header = &entry.header.statement;

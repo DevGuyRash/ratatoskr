@@ -528,6 +528,7 @@ impl WireSchema for rtk_proto::JoinMode {
 #[schemars(rename = "TemplatePolicy")]
 struct TemplatePolicySchema {
     pub notify_allowed: bool,
+    #[schemars(default)]
     pub webhooks_allowed: bool,
     pub discoverability: Via<Discoverability>,
     pub confidentiality: Via<Confidentiality>,

@@ -1,19 +1,56 @@
 //! Installation of the separate SDK-only gateway (PRD §25 B2), and its management over
 //! inherited, bounded IPC pipes.
 //!
-//! `<state>/gateway/` holds the gateway's release channel as the operator's installer delivered
-//! it (`channel.rce`), what the channel accepted (`release.db`) and the installed program. The
-//! gateway has its own version line, so none of it is shared with the daemon's own updates. The
-//! channel is read from there and never taken from a caller: whoever names the release signers
-//! chooses the program that runs.
+//! `<state>/gateway/` holds the gateway's release channel (`channel.rce`), what the channel
+//! accepted (`release.db`) and the installed program. The gateway has its own version line, so
+//! none of it is shared with the daemon's own updates. The channel comes from the package this
+//! daemon belongs to and never from a caller: whoever names the release signers chooses the
+//! program that runs.
 use super::*;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 const LIMIT: usize = rtk_api::dto::MAX_JSON_BYTES;
 
+/// The gateway's release line, which names its channel file in a package.
+const LINE: &str = "rtk-gateway";
+
 fn directory(state: &Path) -> std::path::PathBuf {
     state.join("gateway")
+}
+
+fn kept_channel(state: &Path) -> std::path::PathBuf {
+    directory(state).join("channel.rce")
+}
+
+/// Keep the channel of the package this program was started from for the daemon of a user
+/// install, which runs from the state directory and has no package around it. One that is there
+/// stays: the gateway may have been installed from it.
+pub(crate) fn keep_channel(state: &Path) -> Result<()> {
+    let kept = kept_channel(state);
+    if kept.try_exists()? {
+        return Ok(());
+    }
+    let Some(packaged) = crate::user_service::packaged_channel(LINE)? else {
+        return Ok(());
+    };
+    let directory = directory(state);
+    std::fs::create_dir_all(&directory)?;
+    let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+    std::io::Write::write_all(&mut file, &std::fs::read(packaged)?)?;
+    file.as_file().sync_all()?;
+    file.persist(&kept).map_err(|error| error.error)?;
+    rtk_crypto::private_fs::sync_directory(&directory)?;
+    Ok(())
+}
+
+/// Remove a kept channel that no gateway was installed from, so that a later installation can
+/// bring another trust.
+pub(crate) fn forget_unused_channel(state: &Path) -> Result<()> {
+    if directory(state).join("release.db").try_exists()? {
+        return Ok(());
+    }
+    crate::user_service::remove_file(&kept_channel(state))
 }
 
 fn program(state: &Path) -> std::path::PathBuf {
@@ -56,17 +93,23 @@ impl Manager {
             Some(process) => process.child.try_wait()?.is_none(),
             None => false,
         };
-        let channel = directory(state).join("channel.rce");
-        if !channel.try_exists()? {
-            return Err(Error::refused(
-                Outcome::TargetUnavailable,
-                "the gateway's release channel is not provisioned",
-            ));
-        }
+        let kept = kept_channel(state);
+        let channel = if kept.try_exists()? {
+            kept
+        } else {
+            crate::user_service::packaged_channel(LINE)?.ok_or_else(|| {
+                Error::refused(
+                    Outcome::TargetUnavailable,
+                    "this daemon came with no release channel for the gateway",
+                )
+            })?
+        };
         let before = crate::release::installed(&directory(state), &program(state))
             .await
             .ok();
-        let release = crate::release::refresh(&directory(state), &channel, &program(state)).await?;
+        let release = crate::release::refresh(&directory(state), &channel, &program(state))
+            .await?
+            .artifact;
         let restart_required = running && before.as_ref() != Some(&release);
         crate::api::completed(
             OperationId::GatewayInstall,

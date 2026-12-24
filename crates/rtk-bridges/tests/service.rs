@@ -69,7 +69,7 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
     assert_eq!(first.handoffs[0].1.as_ref().unwrap().answered, [s.id]);
     assert!(first.attachments.is_empty(), "nothing is adopted yet");
     // The attacher admits it; the next round joins the space.
-    rtk_bridges::attach::admit_offers(&s.alice.endpoint, &s.a, &s.attacher_store, s.space)
+    rtk_bridges::attach::admit_offers(&s.alice.endpoint, &s.a, None, &s.attacher_store, s.space)
         .await
         .unwrap();
     assert!(service.round().await.handoffs[0].1.as_ref().unwrap().joined);

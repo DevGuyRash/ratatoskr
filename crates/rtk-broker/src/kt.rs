@@ -19,14 +19,14 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use rtk_kt::{
     CheckpointNote, KtEntry, LogAppend, LogHead, LogUpdate, LookupIdentifier, LookupResult,
     SqliteStore, TransparencyLog, TransparencySigningKey, VrfKey,
 };
-use rtk_proto::Scope;
-use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
+use rtk_proto::{JournalEntry, Scope};
+use rtk_store::{ApplyTxn, JournalApplier, JournalStore, PrimaryStore, Qualification};
 use rtk_types::{OrgId, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -38,24 +38,109 @@ use crate::space::run_compute;
 use crate::wire::{decode, encode};
 
 /// One publication in the authority journal.
+///
+/// The journal's store may be somebody else's, and the hash chain takes no secret, so a record is
+/// believed only with this broker's MAC (§4.1). It is not the identity authority's signature:
+/// an operator's bootstrap entry and an enrollment carry none over the entry, and a signature of
+/// the past would have to be judged by the org root and certificates of its time.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct KtRecord {
     /// The log position it takes, which is also its position in its journal scope.
     kt_position: u64,
+    /// The log's root before it, so that a record settles everything the log held by then.
+    before: [u8; 32],
     update: LogUpdate,
+    mac: [u8; 32],
+}
+
+impl KtRecord {
+    fn covered(
+        scope: Scope,
+        kt_position: u64,
+        before: &[u8; 32],
+        update: &LogUpdate,
+    ) -> BrokerResult<Vec<u8>> {
+        encode(&(
+            "ratatoskr.broker.kt-record/1",
+            scope,
+            kt_position,
+            before,
+            update,
+        ))
+    }
+
+    fn seal(
+        keys: &BrokerKeys,
+        scope: Scope,
+        kt_position: u64,
+        before: [u8; 32],
+        update: LogUpdate,
+    ) -> BrokerResult<Self> {
+        let covered = Self::covered(scope, kt_position, &before, &update)?;
+        Ok(Self {
+            kt_position,
+            before,
+            update,
+            mac: rtk_crypto::hmac_sha256(keys.kt_journal(), &covered),
+        })
+    }
+
+    /// The record in `entry`, if this broker wrote it for that place.
+    fn open(keys: &BrokerKeys, entry: &JournalEntry) -> BrokerResult<Self> {
+        let record: Self = decode(entry.body())?;
+        let covered = Self::covered(
+            entry.scope(),
+            entry.position(),
+            &record.before,
+            &record.update,
+        )?;
+        if record.kt_position != entry.position()
+            || rtk_crypto::verify_hmac_sha256(keys.kt_journal(), &covered, &record.mac).is_err()
+        {
+            return Err(BrokerError::Failed(
+                "the journal holds a KT record that this broker did not write",
+            ));
+        }
+        Ok(record)
+    }
+}
+
+/// How far the log may be believed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// It may lack what its journal holds: nothing is served from it and nobody is admitted by it.
+    Incomplete,
+    /// Nothing can show whether it is the log that was served: the broker is fail-closed (§19
+    /// step 3), or it was restored with an authority journal of its own disk, which is then as old
+    /// as the log. The entries held decide who gets in, because there is nothing better; no head,
+    /// entry or proof is served, and nothing is published.
+    Unproven,
+    Complete,
 }
 
 /// The hosted log.
 pub struct KtLog {
     log: Mutex<TransparencyLog<SqliteStore>>,
     cosigned: Mutex<Option<CheckpointNote>>,
-    /// Whether the log holds everything its journal does, as far as this process knows.
-    complete: AtomicBool,
+    standing: RwLock<Standing>,
     /// Set from before a journal append until the log holds it.
     behind: AtomicBool,
     /// Whether this start loaded a backup.
     restored: bool,
+}
+
+/// The handles an entry binds to its principal, retired ones too.
+fn handles(entry: &KtEntry) -> impl Iterator<Item = &rtk_kt::HandleBinding> {
+    entry
+        .attributes
+        .iter()
+        .filter_map(|attribute| match attribute {
+            rtk_kt::KtAttribute::Handle(binding) if binding.principal == entry.principal => {
+                Some(binding)
+            }
+            _ => None,
+        })
 }
 
 impl KtLog {
@@ -65,7 +150,7 @@ impl KtLog {
         Ok(Self {
             log: Mutex::new(TransparencyLog::open(origin, vrf, storage)?),
             cosigned: Mutex::new(None),
-            complete: AtomicBool::new(false),
+            standing: RwLock::new(Standing::Incomplete),
             behind: AtomicBool::new(true),
             restored,
         })
@@ -79,9 +164,21 @@ impl KtLog {
         f(&mut log)
     }
 
+    fn standing(&self) -> Standing {
+        *self.standing.read().unwrap_or_else(|e| e.into_inner())
+    }
+    fn stand(&self, standing: Standing) {
+        *self.standing.write().unwrap_or_else(|e| e.into_inner()) = standing;
+    }
+
+    /// Whether another try at [`recover`] can still find the log whole.
+    pub(crate) fn incomplete(&self) -> bool {
+        self.standing() == Standing::Incomplete
+    }
+
     /// Refuse to answer from a log that is not known to be whole.
     pub(crate) fn require_complete(&self) -> BrokerResult<()> {
-        if self.complete.load(Ordering::Acquire) {
+        if self.standing() == Standing::Complete {
             Ok(())
         } else {
             Err(BrokerError::refused(Outcome::JournalUnavailable))
@@ -90,14 +187,38 @@ impl KtLog {
 
     /// An exact-match lookup.
     pub fn lookup(&self, identifier: LookupIdentifier) -> BrokerResult<LookupResult> {
+        rtk_env::failpoint!("kt.lookup")
+            .map_err(|_| BrokerError::refused(rtk_types::Outcome::TargetUnavailable))?;
         self.with(|log| Ok(log.lookup(identifier)?))
     }
 
-    /// The principal's current entry, if the log holds one.
-    pub fn entry(&self, principal: PrincipalId) -> Option<KtEntry> {
-        match self.lookup(LookupIdentifier::Principal(principal)) {
-            Ok(LookupResult::Found(found)) => Some(found.entry),
-            _ => None,
+    /// The handles of `entry` that the log does not hold under their own names as it says
+    /// (§13.9). One that ever was another principal's is refused: nobody gets it again.
+    fn unlisted_names(&self, entry: &KtEntry) -> BrokerResult<Vec<LookupIdentifier>> {
+        let mut unlisted = Vec::new();
+        for binding in handles(entry) {
+            let identifier = LookupIdentifier::Handle(binding.handle.clone());
+            match self.lookup(identifier.clone())? {
+                LookupResult::Found(found) if found.entry.principal != entry.principal => {
+                    return Err(BrokerError::refused(Outcome::HandleUnavailable));
+                }
+                LookupResult::Found(found) if handles(&found.entry).any(|held| held == binding) => {
+                }
+                _ => unlisted.push(identifier),
+            }
+        }
+        Ok(unlisted)
+    }
+
+    /// The principal's current entry, if there is one. A log that may lack a later entry answers
+    /// neither way: a device taken off it since would pass, and so would one that must be listed.
+    pub fn entry(&self, principal: PrincipalId) -> BrokerResult<Option<KtEntry>> {
+        if self.standing() == Standing::Incomplete {
+            return Err(BrokerError::refused(Outcome::JournalUnavailable));
+        }
+        match self.lookup(LookupIdentifier::Principal(principal))? {
+            LookupResult::Found(found) => Ok(Some(found.entry)),
+            LookupResult::NotFound => Ok(None),
         }
     }
 
@@ -156,7 +277,7 @@ where
     J: JournalStore + Clone + 'static,
 {
     let kt = shared.kt.clone();
-    run_compute(shared, move || Ok(kt.entry(principal))).await
+    run_compute(shared, move || kt.entry(principal)).await
 }
 
 /// Which entry a publication may replace.
@@ -192,12 +313,18 @@ where
             let lock = owner.scope_lock(scope);
             let _serial = lock.lock().await;
             owner.kt.require_complete()?;
+            // Until this server holds the scope's lease, another with the same seed may have
+            // published: one that a restored server replaces and that still runs.
+            if owner.leases.held(scope).is_none() {
+                owner.kt.behind.store(true, Ordering::Release);
+            }
+            crate::authority::scope_lease(&owner, scope).await?;
             catch_up(&owner, scope).await?;
             if let Replaces::Exactly(org, previous) = replaces {
                 let kt = owner.kt.clone();
                 let principal = entry.principal;
                 run_compute(&owner, move || {
-                    let current = kt.entry(principal);
+                    let current = kt.entry(principal)?;
                     let digest = current
                         .as_ref()
                         .map(crate::wire::kt_entry_digest)
@@ -217,15 +344,31 @@ where
                 })
                 .await?;
             }
-            let record = KtRecord {
-                kt_position: owner.kt.head().size + 1,
-                update: LogUpdate {
+            // Each record is sealed for the place it takes, so it is made when its turn comes.
+            let add = async |identifier, entry| {
+                let head = owner.kt.head();
+                let update = LogUpdate {
                     identifier,
                     entry,
                     recorded_at: at,
-                },
+                };
+                let record = KtRecord::seal(&owner.keys, scope, head.size + 1, head.root, update)?;
+                let published = commit(&owner, scope, record).await;
+                if published.is_err() {
+                    // Whatever the journal holds now is visible to the next attempt.
+                    let _ = catch_up(&owner, scope).await;
+                }
+                published
             };
-            commit(&owner, scope, record).await
+            if matches!(identifier, LookupIdentifier::Principal(_)) {
+                let (kt, named) = (owner.kt.clone(), entry.clone());
+                // The names go first: whoever repeats a publication that stopped in between
+                // still replaces the same entry.
+                for name in run_compute(&owner, move || kt.unlisted_names(&named)).await? {
+                    add(name, entry.clone()).await?;
+                }
+            }
+            add(identifier, entry).await
         })
         .await
         .map_err(|_| BrokerError::Failed("KT publication"))?
@@ -265,23 +408,23 @@ where
         record,
     )?);
     shared.kt.behind.store(true, Ordering::Release);
-    let outcome = shared
+    let position = record.kt_position;
+    shared
         .journals
-        .commit_authority_body(lease, scope, key, encode(record)?, |_| {
-            Box::pin(async { Ok(()) })
+        .commit_authority_body(lease, scope, key, encode(record)?, move |tx| {
+            // The commit has just applied the whole journal. A record that does not name the next
+            // place must not be written: it could never be removed, and no log could follow it.
+            let next = tx.head().position.checked_add(1);
+            Box::pin(async move {
+                if next == Some(position) {
+                    Ok(())
+                } else {
+                    Err(rtk_store::StoreError::Refused(Outcome::CasConflict))
+                }
+            })
         })
         .await?;
-    let position = match outcome {
-        rtk_store::AppendOutcome::Committed(head) => head.position,
-        rtk_store::AppendOutcome::Deduplicated(entry) => entry.position(),
-    };
-    if position == record.kt_position {
-        Ok(())
-    } else {
-        // The log and its journal no longer agree; nothing more may be served from it.
-        shared.kt.complete.store(false, Ordering::Release);
-        Err(BrokerError::refused(Outcome::JournalUnavailable))
-    }
+    Ok(())
 }
 
 async fn append<P, J>(shared: &Arc<Shared<P, J>>, record: KtRecord) -> BrokerResult<LogAppend>
@@ -293,8 +436,11 @@ where
     run_compute(shared, move || {
         let update = record.update.clone();
         kt.with(|log| {
-            if log.head().size + 1 != record.kt_position {
-                return Err(BrokerError::refused(Outcome::JournalUnavailable));
+            let head = log.head();
+            if head.size + 1 != record.kt_position || head.root != record.before {
+                return Err(BrokerError::Failed(
+                    "the KT log differs from what its journal continues",
+                ));
             }
             Ok(log.append(update.identifier, update.entry, update.recorded_at)?)
         })
@@ -321,11 +467,7 @@ where
             break;
         }
         for entry in entries {
-            let record: KtRecord = decode(entry.body())?;
-            if record.kt_position != entry.position() {
-                return Err(BrokerError::refused(Outcome::JournalUnavailable));
-            }
-            append(shared, record).await?;
+            append(shared, KtRecord::open(&shared.keys, &entry)?).await?;
         }
     }
     shared.kt.behind.store(false, Ordering::Release);
@@ -345,7 +487,7 @@ where
     J: JournalStore + Clone + 'static,
 {
     let recovered = async {
-        if shared.journals.mode() != ServingMode::Serving {
+        if shared.journals.mode() == ServingMode::FailClosed {
             return Err(BrokerError::refused(shared.journals.restore_refusal()));
         }
         let scope = scope(&shared.keys)?;
@@ -353,8 +495,8 @@ where
         let _serial = lock.lock().await;
         let journaled = shared.journals.authority.head(scope).await?.position;
         let held = shared.kt.head().size;
-        // Every earlier position is fixed by the journal's hash chain, and the log's by its
-        // tree: comparing the last one that both hold compares them all.
+        // A record names the log's root before it, so comparing the last position that both hold
+        // compares them all.
         let common = journaled.min(held);
         let kt = shared.kt.clone();
         let updates = run_compute(shared, move || {
@@ -370,11 +512,11 @@ where
                 .await?
                 .pop()
                 .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;
-            let record: KtRecord = decode(entry.body())?;
-            let (_, update) = updates
+            let record = KtRecord::open(&shared.keys, &entry)?;
+            let (_, held) = updates
                 .next()
                 .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;
-            if record.kt_position != common || record.update != update {
+            if (record.before, record.update) != held {
                 return Err(BrokerError::Failed("the KT log differs from its journal"));
             }
         }
@@ -383,26 +525,30 @@ where
                 "the KT log holds publications that its journal does not",
             ));
         }
-        for (kt_position, update) in updates {
-            journal(
-                shared,
-                scope,
-                &KtRecord {
-                    kt_position,
-                    update,
-                },
-            )
-            .await?;
+        for (position, (before, update)) in updates {
+            let record = KtRecord::seal(&shared.keys, scope, position, before, update)?;
+            journal(shared, scope, &record).await?;
         }
-        catch_up(shared, scope).await
+        shared.kt.behind.store(true, Ordering::Release);
+        catch_up(shared, scope).await?;
+        Ok(!shared.kt.restored
+            || shared.journals.authority.qualification() != Qualification::LocalOnly)
     }
     .await;
     match recovered {
-        Ok(()) => {
-            shared.kt.complete.store(true, Ordering::Release);
+        Ok(true) => {
+            shared.kt.stand(Standing::Complete);
             true
         }
+        Ok(false) => {
+            shared.kt.stand(Standing::Unproven);
+            tracing::warn!("the KT log was restored with its journal and is not served");
+            false
+        }
         Err(error) => {
+            if shared.journals.mode() == ServingMode::FailClosed {
+                shared.kt.stand(Standing::Unproven);
+            }
             tracing::error!(%error, "the KT log is not known to be complete and is not served");
             false
         }
