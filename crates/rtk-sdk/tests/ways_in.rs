@@ -468,6 +468,7 @@ async fn the_owner_and_the_givers_other_device_end_what_he_permitted() {
         let phone = bob.link_device(&world.pki, 313).await;
         let facts = bob.facts.clone();
         alice.record_principal(facts).await.unwrap();
+        common::introduce(&world.alice, &phone).await;
         let phone_client = second_session(&world, &bob, &phone).await;
         common::join(&world.pki, &world.alice, &world.client, &phone, space).await;
         let carol = Member::enroll(&world.pki, 314, PrincipalKind::Human).await;
