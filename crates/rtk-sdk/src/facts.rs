@@ -500,10 +500,6 @@ impl PrincipalFacts {
     /// histories that part are left for [`record`] to refuse.
     pub(crate) fn joined(self, held: &Self, now: Timestamp) -> Self {
         let (own, other) = (&self.credential.statement, &held.credential.statement);
-        // Two orgs that both claim somebody have no history in common ([`record_verified`]).
-        if own.org != other.org {
-            return self;
-        }
         // One that a clock ran ahead for was issued again with an earlier date.
         let later = own.issued_at > other.issued_at
             && own.issued_at <= now

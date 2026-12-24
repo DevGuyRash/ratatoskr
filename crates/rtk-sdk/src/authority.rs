@@ -715,6 +715,7 @@ impl Endpoint {
             for partner in crate::sequencer::partners(ctx)? {
                 if !crate::sequencer::is_compared(ctx, &partner)
                     || crate::facts::partner_due(ctx.tx, ctx.now, &partner)?
+                    || crate::sequencer::is_open(ctx, &partner)
                     || !crate::rejoin::held_with(ctx, &partner)?.is_empty()
                 {
                     return Ok(true);
