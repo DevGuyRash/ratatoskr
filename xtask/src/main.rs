@@ -72,7 +72,7 @@ fn main() -> ExitCode {
         (Some("dco"), Some(baseline)) if args.next().is_none() => check_dco(&baseline),
         (Some("sans-io"), None) => check_sans_io(),
         (Some("auditable"), None) => auditable(&package::programs()).map(|_| ()),
-        (Some("run-program"), Some(directory)) => run_program(directory.as_ref(), args),
+        (Some("run-program"), Some(names)) => run_program(names.as_ref(), args),
         (Some("vendor"), None) => supply::vendor(&workspace::root()),
         (Some("vet"), None) => supply::vet(&supply::cargo_path(), &workspace::root()),
         (Some("inventory"), None) => check_inventory(),
@@ -163,7 +163,17 @@ fn verdict(from: &std::path::Path) -> Step {
 
 fn run(part: Part, results: &std::path::Path) -> Step {
     match part {
-        Part::Gates => gates(),
+        Part::Gates => {
+            let outcome = gates();
+            // The inventory travels with the results, whatever became of the gates.
+            let inventory = "inventory.json";
+            let written = supply_dir().join(inventory);
+            if written.is_file() {
+                std::fs::copy(&written, results.join(inventory))
+                    .map_err(|e| format!("cannot keep {}: {e}", written.display()))?;
+            }
+            outcome
+        }
         Part::Lint(share) => lint(share),
         Part::Programs(share) => build_programs(share, results),
         Part::Tests(share) => run_tests(Features::Workspace, share, results),
@@ -411,12 +421,16 @@ fn auditable(programs: &[&package::Program]) -> Result<Vec<PathBuf>, String> {
     Ok(binaries)
 }
 
+fn supply_dir() -> PathBuf {
+    workspace::target_dir(&workspace::root()).join("xtask-supply")
+}
+
 fn check_inventory() -> Step {
     let inventory = inventory::collect(&workspace::root())?;
     if let Some(reason) = inventory.absent.get("INV-8") {
         println!("xtask inventory: {reason}");
     }
-    let dir = workspace::target_dir(&workspace::root()).join("xtask-supply");
+    let dir = supply_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::write(
         dir.join("inventory.json"),
@@ -451,10 +465,16 @@ fn check_secrets() -> Step {
 }
 
 /// Cargo's runner for the test programs of [`run_tests`].
-fn run_program(directory: &std::path::Path, mut arguments: impl Iterator<Item = String>) -> Step {
+fn run_program(names: &std::path::Path, mut arguments: impl Iterator<Item = String>) -> Step {
+    let directory = arguments.next().ok_or(USAGE)?;
     let program = arguments.next().ok_or(USAGE)?;
     let arguments: Vec<String> = arguments.collect();
-    std::process::exit(ci::run_program(directory, &program, &arguments)?)
+    std::process::exit(ci::run_program(
+        names,
+        directory.as_ref(),
+        &program,
+        &arguments,
+    )?)
 }
 
 fn check_minimal() -> Step {
