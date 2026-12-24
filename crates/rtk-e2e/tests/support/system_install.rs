@@ -1,9 +1,11 @@
 //! What happens inside the guest: the administrator, the operator, the agent under the
 //! operator's own user, another user, the service identities, and the platform.
-use crate::{common, installed_workers, support::Process};
+use crate::{common, support::Process};
 #[path = "authority.rs"]
 #[allow(dead_code)]
 mod authority;
+#[path = "installed_journey.rs"]
+mod installed_journey;
 #[path = "second_device.rs"]
 mod second_device;
 use crate::release_records::Desk;
@@ -205,40 +207,6 @@ pub fn impostor(socket: &Path) {
 }
 
 // ---- Steps taken under other accounts -------------------------------------------------------
-
-/// Stream a value to the custodian's ingest socket as the operator, as `rtk secret put` does.
-pub fn upload(request: &Path) {
-    let request: Value = serde_json::from_slice(&fs::read(request).unwrap()).unwrap();
-    let socket = PathBuf::from(request["socket"].as_str().unwrap());
-    let token = fs::read_to_string(socket.with_extension("token")).unwrap();
-    let value = data_encoding::HEXLOWER
-        .decode(request["value"].as_str().unwrap().as_bytes())
-        .unwrap();
-    let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
-    write!(
-        stream,
-        "PUT /v1/imports/{} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        request["request"].as_str().unwrap(),
-        value.len()
-    )
-    .unwrap();
-    stream.write_all(&value).unwrap();
-    let mut answer = Vec::new();
-    std::io::Read::read_to_end(&mut stream, &mut answer).unwrap();
-    let text = String::from_utf8_lossy(&answer);
-    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-    print!("{}", text.split_once("\r\n\r\n").unwrap().1);
-}
-
-pub fn journey(name: &str) {
-    large_runtime(async {
-        match name {
-            "notice" => Box::pin(installed_workers::notice()).await,
-            "mirror" => Box::pin(installed_workers::mirror()).await,
-            _ => panic!("no such journey"),
-        }
-    });
-}
 
 /// These debug-build futures nest deeper than a default stack allows.
 fn large_runtime<T: Send>(future: impl Future<Output = T> + Send) -> T {
@@ -652,9 +620,13 @@ pub fn guest() {
 
 /// The parts of the proof after [`base`]. Each starts in a guest of its own from what the base
 /// left, so that they can run beside one another and one's failure costs no other.
-pub const PARTS: [&str; 5] = ["custody", "upgrades", "organization", "workers", "removal"];
+pub const PARTS: [&str; 5] = ["custody", "upgrades", "organization", "removal", "journey"];
 
 async fn part(name: &str, report: &mut Report) {
+    // Everything in the journey is made by the people in it, from an empty machine on.
+    if name == "journey" {
+        return Box::pin(installed_journey::journey(report)).await;
+    }
     let world = World::restore().await;
     match name {
         "custody" => Box::pin(custody(&world, report)).await,
@@ -663,7 +635,6 @@ async fn part(name: &str, report: &mut Report) {
             Box::pin(organized_bridge(world.release.options(&world.rtkd, true))).await;
             report.step("a bridge that enrolls in an organization, through its device-code flow and under its authority, has its custodian published there and earns SC-2");
         }
-        "workers" => workers(&world, report),
         "removal" => Box::pin(removal(&world, report)).await,
         _ => panic!("no such part"),
     }
@@ -1181,12 +1152,9 @@ async fn custody(world: &World, report: &mut Report) {
     unusable("another account can change it");
     chown("/opt/ratatoskr/rtkd", Some(0), None).unwrap();
     usable();
-    veiled(api, value);
     report.step(
         "under each kind of damage the installation reports SC-3 with the reason and refuses the credential's use, until it is repaired; a missing file is repaired by the installer",
     );
-    report.step("a veiled use runs its program in a fresh KVM cell the installed custodian starts");
-
     // ---- A process that is not the custodian, on its socket ----
     systemctl(&["stop", "rtkd-custodian.service"]);
     // Started without its custodian the endpoint does not serve (§17.5: fail closed). Left alone,
@@ -1249,6 +1217,8 @@ async fn custody(world: &World, report: &mut Report) {
     earns_sc2("endpoint");
     use_once();
     report.step("a killed or restarted custodian comes back with its secrets, and SC-2 with it");
+    veiled(api, value);
+    report.step("a veiled use runs its program in a fresh KVM cell the installed custodian starts");
 }
 
 async fn upgrades(world: &World, report: &mut Report) {
@@ -1372,11 +1342,13 @@ async fn upgrades(world: &World, report: &mut Report) {
             b"",
         );
         refused(&asked, "target-unavailable");
+        // Once all of it is in place the receipt is whole, and only the service is not there.
         assert!(
-            asked["reply"]["reason"]
-                .as_str()
-                .unwrap()
-                .contains("run it again as root"),
+            point == "install.complete"
+                || asked["reply"]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("run it again as root"),
             "{asked}"
         );
     }
@@ -1404,26 +1376,6 @@ async fn upgrades(world: &World, report: &mut Report) {
     let answer = device.join(&env.path("rtkd-next"), &invitation);
     refused(&as_agent(&minted, &answer), "separation-required");
     report.step("the operator mints an agent its own credential, and another user cannot; the agent cannot admit a device of its own");
-}
-
-/// The worker code run by this test under each service's own user.
-fn workers(world: &World, report: &mut Report) {
-    let World { release, rtkd, .. } = world;
-    // ---- The workers, against the installed custodians ----
-    fs::create_dir_all(installed_workers::EXCHANGE).unwrap();
-    fs::set_permissions(
-        installed_workers::EXCHANGE,
-        fs::Permissions::from_mode(0o1777),
-    )
-    .unwrap();
-    systemctl(&["stop", "rtkd-run.service", "rtkd-bridge-slack.service"]);
-    for (journey, service) in [
-        ("notice", Service::Endpoint),
-        ("mirror", Service::parse("bridge-slack").unwrap()),
-    ] {
-        work(journey, service, release, rtkd);
-    }
-    report.step("a notify worker and a bridge worker reach the platform only through the installed custodian's credential");
 }
 
 async fn removal(world: &World, report: &mut Report) {
@@ -1722,16 +1674,16 @@ fn api_attacks(api: &CredentialApi, handle: &SecretHandleId, stranger: &Release)
     // Settings that would move the endpoint to another custodian, or trust another release.
     for settings in [
         format!(
-            "[custodian]\nendpoint = \"https://127.0.0.1:1\"\naddresses = [\"127.0.0.1\"]\nspki = [{mine:?}, {mine:?}]\ncustodian_key = {mine:?}\nstatement_key = {:?}\nclient_certificate = \"/tmp/c\"\nclient_key = \"/tmp/k\"\n",
+            "[custodian]\nendpoint = \"https://127.0.0.1:1\"\naddresses = [\"127.0.0.1\"]\nca = \"/tmp/ca\"\nspki = [{mine:?}, {mine:?}]\ncustodian_key = {mine:?}\nstatement_key = {:?}\nclient_certificate = \"/tmp/c\"\nclient_key = \"/tmp/k\"\n",
             hex(&stranger.desk.signers().unwrap()[0]
                 .verifying_key()
                 .to_bytes())
         ),
         format!(
             "[trust]\nrelease_signers = [{:?}]\n",
-            hex(&stranger.desk.signers().unwrap()[0]
+            stranger.desk.signers().unwrap()[0]
                 .verifying_key()
-                .to_bytes())
+                .to_bytes()
         ),
     ] {
         let set = ask(&[
@@ -1797,6 +1749,7 @@ fn api_attacks(api: &CredentialApi, handle: &SecretHandleId, stranger: &Release)
         .to_string(),
     ]);
     assert!(reveal["reply"]["result"]["sealed"].is_null(), "{reveal}");
+    assert_ne!(reveal["reply"]["outcome"], "malformed", "{reveal}");
     // Asking a role to stop ends only what systemd starts again.
     let _ = ask(&["daemon", "stop", "--role", "custodian"]);
     earns_sc2("endpoint");
@@ -2003,66 +1956,4 @@ fn refused_use(service: &str, api: &CredentialApi, handle: &SecretHandleId) {
     let reply = request(service, api, handle);
     assert_ne!(reply["reply"]["status"], "completed", "{reply}");
     assert_eq!(api.authorized(), before);
-}
-
-/// Run a worker journey as `service`'s own user with the seed systemd hands that service, and
-/// take the two steps that are the administrator's and the operator's.
-fn work(journey: &str, service: Service, release: &Release, rtkd: &Path) {
-    let exchange = Path::new(installed_workers::EXCHANGE);
-    let user = service.user();
-    let mut worker = Command::new("/usr/bin/systemd-run")
-        .args(["--wait", "--pipe", "--collect", "--quiet"])
-        .arg(format!("--uid={user}"))
-        .arg(format!("--gid={user}"))
-        .arg(format!(
-            "--property=LoadCredential=link:/etc/ratatoskr/credentials/{}.link",
-            service.name()
-        ))
-        .arg(program("program"))
-        .args(["journey", journey])
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap();
-    let answer = |step: &str, bytes: &[u8]| {
-        let pending = exchange.join("answer");
-        fs::write(&pending, bytes).unwrap();
-        fs::rename(pending, exchange.join(format!("{step}.done"))).unwrap();
-        chown(
-            exchange.join(format!("{step}.done")),
-            Some(uid(&user)),
-            None,
-        )
-        .unwrap();
-    };
-    loop {
-        if let Some(status) = worker.try_wait().unwrap() {
-            assert!(status.success(), "the {journey} journey: {status}");
-            return;
-        }
-        let network = exchange.join("network");
-        if network.exists() {
-            let mut options = release.options(rtkd, true);
-            options.extend([
-                "--network".into(),
-                format!("{}={}", service.name(), network.display()),
-            ]);
-            installed(&options);
-            systemctl(&["stop", service.unit().as_str()]);
-            systemctl(&["start", service.custodian_unit().as_str()]);
-            fs::remove_file(&network).unwrap();
-            answer("network", b"");
-        }
-        let upload = exchange.join("upload");
-        if upload.exists() {
-            fs::set_permissions(&upload, fs::Permissions::from_mode(0o644)).unwrap();
-            let accepted = must(
-                as_user(OPERATOR, program("program"))
-                    .arg("upload")
-                    .arg(&upload),
-            );
-            fs::remove_file(&upload).unwrap();
-            answer("upload", accepted.as_bytes());
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
 }
