@@ -61,6 +61,7 @@ pub(crate) fn queue_result(
             output,
         }),
     );
+    crate::derivation::narrow_to_decision(ctx, space, &mut compose.derivative_policy)?;
     compose.request = Some(RequestHeader {
         request_id: RequestId::from_bytes(ctx.random()),
         parent: Some((
@@ -1455,15 +1456,21 @@ impl Endpoint {
         thread: ThreadId,
         text: String,
     ) -> Result<OutboxId> {
-        self.send(Compose::new(
+        let mut compose = Compose::new(
             space,
             thread,
             Payload::Text(TextPayload {
                 text,
                 supersedes: None,
             }),
-        ))
-        .await
+        );
+        let compose = self
+            .run(move |ctx| {
+                crate::derivation::narrow_to_decision(ctx, space, &mut compose.derivative_policy)?;
+                Ok(compose)
+            })
+            .await?;
+        self.send(compose).await
     }
 
     /// Reply to a message in the same space (§6.7), quoting `excerpt` from it when given. The
@@ -1509,6 +1516,11 @@ impl Endpoint {
                     supersedes: None,
                 }),
             );
+            crate::derivation::narrow_to_decision(
+                ctx,
+                target.space,
+                &mut compose.derivative_policy,
+            )?;
             compose.reply_to = Some(target);
             compose.automatic = automatic;
             if let Some(excerpt) = excerpt {
@@ -1597,7 +1609,8 @@ impl Endpoint {
                 }),
             );
             // An edit changes what the message says. When it burns, who gets it and what may be
-            // made of it stay what its author chose.
+            // made of it stay what its author chose, unless they decided for less since: its words are
+            // new.
             let record = space::load(ctx.tx, target.space)?;
             let (mut burn, retention) = limits_of(ctx, &record, &held)?;
             let header = &held.header.statement;
@@ -1607,6 +1620,11 @@ impl Endpoint {
             compose.audience = header.audience.clone();
             let body = receive::held_body(ctx.tx, &held)?;
             compose.derivative_policy = body.derivative_policy;
+            crate::derivation::narrow_to_decision(
+                ctx,
+                target.space,
+                &mut compose.derivative_policy,
+            )?;
             compose.reply_to = body.reply_to;
             compose.automatic = automatic;
             match submission {
@@ -1793,6 +1811,7 @@ impl Endpoint {
                 }),
             );
             compose.mentions = sealed;
+            crate::derivation::narrow_to_decision(ctx, space, &mut compose.derivative_policy)?;
             Ok((outbox::queue(ctx, compose)?, results))
         })
         .await
@@ -2458,6 +2477,7 @@ impl Endpoint {
                 thread,
                 Payload::Progress(ProgressPayload { request, note }),
             );
+            crate::derivation::narrow_to_decision(ctx, space, &mut compose.derivative_policy)?;
             compose.state_change = Some((change, generation));
             compose.request = Some(RequestHeader {
                 request_id: request,
