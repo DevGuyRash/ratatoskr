@@ -277,14 +277,35 @@ async fn authorized_reads_checkpoint_and_missing_message_outcomes_use_the_sdk() 
     .decode()
     .unwrap();
     assert_eq!(checkpoint.statement.space, up.solo.space);
-    // Publishing the space sequences exactly one initial policy notice before user traffic.
-    assert_eq!(checkpoint.statement.position, rtk_types::Seq(1));
+    // Publishing the space sequences the initial policy notice. What `up` journals about this
+    // principal's device follows it, as every identity event does in each of its spaces (§12.9).
+    let position = checkpoint.statement.position;
+    assert!(position >= rtk_types::Seq(1));
     assert_eq!(checkpoint.statement.signer, up.device);
     assert_eq!(offline_checkpoint.statement.signer, up.device);
     daemon.stop();
     let sdk = rtkd_core::endpoint::EndpointRuntime::open(daemon.state.path())
         .await
         .unwrap();
+    let before: Vec<_> = sdk
+        .endpoint()
+        .history(space)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.message.seq <= position)
+        .collect();
+    assert_eq!(
+        u64::try_from(before.len()).unwrap() + 1,
+        position.0,
+        "the policy notice is the one position that is no message"
+    );
+    assert!(
+        before.iter().all(|entry| {
+            entry.kind == rtk_types::Kind::Control && entry.sender == up.principal
+        }),
+        "nothing refused or read above reached the space: {before:?}"
+    );
     checkpoint.verify(&sdk.endpoint().device_key()).unwrap();
     offline_checkpoint
         .verify(&sdk.endpoint().device_key())

@@ -337,7 +337,7 @@ impl Endpoint {
             if !space::load(ctx.tx, space)?.is_operational() {
                 return Ok(Vec::new());
             }
-            let roster = space::roster(ctx, space)?;
+            let roster = space::shown_roster(ctx, space)?;
             departures(ctx, &roster)
         })
         .await

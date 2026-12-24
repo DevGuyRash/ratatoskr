@@ -1724,7 +1724,7 @@ impl Endpoint {
             };
             let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
             while let Some(record) = open.pop() {
-                let mut theirs = roster(ctx, record.space)?
+                let mut theirs = shown_roster(ctx, record.space)?
                     .into_iter()
                     .filter(|member| member.principal == peer)
                     .peekable();
@@ -2208,7 +2208,15 @@ fn roster_devices(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<BTreeSet<DeviceId
 }
 
 pub(crate) fn roster(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<DeviceCertificate>> {
-    with_mls(ctx, |p, v| {
+    crate::recovery_evidence::require_ready(ctx)?;
+    shown_roster(ctx, space)
+}
+
+/// [`roster`] for what only shows the space. A device that was started again and has not reached its
+/// broker yet may read (§5.1), so this does not wait for the startup comparison. Nothing may be
+/// sent, signed or changed on it.
+pub(crate) fn shown_roster(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<DeviceCertificate>> {
+    crate::endpoint::with_mls_read(ctx, |p, v| {
         Ok(Group::from_space(space)
             .info(p, v)
             .map(|snapshot| snapshot.members)
