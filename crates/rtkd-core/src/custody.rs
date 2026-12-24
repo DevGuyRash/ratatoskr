@@ -1137,26 +1137,20 @@ pub struct RemoteCustodian {
 struct Standing {
     /// The digest of the statement that earns SC-1 from here, or why there is none.
     accepted: std::result::Result<[u8; 32], &'static str>,
+    /// The digest this device certified last for the principal's KT entry.
+    certified: Option<[u8; 32]>,
     /// The digest the principal's KT entry was last seen to publish.
     published: Option<[u8; 32]>,
 }
 #[cfg(feature = "remote-custodian")]
 impl RemoteCustodian {
-    /// Reach the custodian `config` names. One that does not answer now leaves the daemon without
-    /// S2 until it does. One that its pinned keys do not identify is refused.
+    /// Reach the custodian `config` names. One that does not answer now, or whose place somebody
+    /// without its keys took, leaves the daemon without S2 until it answers: no call is sent to
+    /// anybody else. Only a configuration that cannot be used is an error.
     pub async fn connect(config: &crate::config::RemoteCustodian) -> Result<Self> {
         let remote = Self::open(config)?;
-        match remote.describe().await {
-            Ok(_) => {}
-            Err(error)
-                if matches!(
-                    error.outcome(),
-                    Outcome::TargetUnavailable | Outcome::TimedOut | Outcome::OutcomeUnknown { .. }
-                ) =>
-            {
-                tracing::warn!(target: "rtk_service", %error, "the remote custodian does not answer");
-            }
-            Err(error) => return Err(error),
+        if let Err(error) = remote.describe().await {
+            tracing::warn!(target: "rtk_service", %error, "the remote custodian does not answer");
         }
         Ok(remote)
     }
@@ -1218,7 +1212,8 @@ impl RemoteCustodian {
             client,
             identity: expected,
             standing: std::sync::Mutex::new(Standing {
-                accepted: Err("the remote custodian has not answered yet"),
+                accepted: Err("the remote custodian has not answered with its own keys yet"),
+                certified: None,
                 published: None,
             }),
             vouched: false,
@@ -1316,21 +1311,29 @@ impl RemoteCustodian {
     async fn certify(&self, endpoint: &rtk_sdk::Endpoint) -> Result<()> {
         let info = self.describe().await?;
         let class = self.earned();
+        let digest = info.conformance.statement.digest().map_err(domain)?;
+        self.standing().certified = Some(digest);
         endpoint
             .certify_custodian(
                 info.identity.custodian_key,
                 info.identity.statement_key,
                 info.identity.earlier.clone(),
                 class,
-                info.conformance.statement.digest().map_err(domain)?,
+                digest,
             )
             .await
             .map_err(domain)
     }
     /// Record whether the principal's current KT entry carries what [`Self::certify`] certified.
-    pub fn publication(&self, published: bool) {
+    fn publication(&self, published: bool) {
         let mut standing = self.standing();
-        standing.published = standing.accepted.ok().filter(|_| published);
+        standing.published = standing.certified.filter(|_| published);
+    }
+    /// As if a maintenance round had certified the statement of the last exchange and read it back.
+    #[cfg(feature = "test-support")]
+    pub fn assume_published(&self) {
+        let mut standing = self.standing();
+        standing.published = standing.accepted.ok();
     }
     /// The custodian's identity and its verified statement. Veiled cells run beside a
     /// custodian on the agent's host; this daemon has none.

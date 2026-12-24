@@ -236,7 +236,7 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
     role.wait_running().await.unwrap();
     let (b_custodian, b_peer) = separate_custodian(homes[1].path(), true).await;
-    let (c_custodian, c_peer) = separate_custodian(homes[2].path(), true).await;
+    let (c_custodian, c_peer, mut c_serving) = served_custodian(homes[2].path(), true).await;
     let (_, d_peer) = separate_custodian(homes[3].path(), true).await;
     let apart = |remote: RemoteCustodian| CustodianPeer::Remote(Arc::new(remote.assume_vouched()));
     let person_peer = CustodianPeer::Local(role);
@@ -362,6 +362,23 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
         assert!(!held.burned && !held.revoked, "somebody else ended it");
     }
 
+    // ---- What arrives while a custodian's program is updated waits for its new statement ----
+    let c_custodian = c_serving.update().await;
+    let during = given(&person, &[(who(&c), 3)], None).await;
+    eventually("the new statement at the daemon", || async {
+        c.daemon.context.current_classes().await.custodian == CustodianClass::Sc3
+    })
+    .await;
+    assert_eq!(c.remaining(during).await, None, "SC-1 is not in force");
+    let Some(CustodianPeer::Remote(peer)) = &c.daemon.context.custodian else {
+        panic!("a remote custodian");
+    };
+    peer.assume_published();
+    eventually("the secret once the statement is published", || async {
+        c.remaining(during).await == Some(3)
+    })
+    .await;
+
     let before = backup(homes[2].path());
 
     // ---- A rotation ends the value for whoever it leaves out (§7.11 "rotate") ----
@@ -441,6 +458,7 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
 
     // ---- A custodian brought back from before all that is told again (§7.11 "Backups") ----
     let (c_custodian, c_peer) = separate_custodian(before.path(), true).await;
+    c_peer.assume_published();
     assert!(!ended(&c_custodian, revoked).await, "it knows of no end");
     let (member, state) = c.stop().await;
     let c = Party::resume(&world, member, state, Some(apart(c_peer))).await;

@@ -88,8 +88,10 @@ fn code<T: Serialize>(document: &T) -> Result<String> {
         .join("-"))
 }
 
-fn show<T: Serialize>(document: &T) -> Result<()> {
-    print(&serde_json::json!({ "handover": text(document)?, "code": code(document)? }))
+fn show<T: Serialize>(document: &T, next: &str) -> Result<()> {
+    print(&serde_json::json!({
+        "handover": text(document)?, "code": code(document)?, "next": next,
+    }))
 }
 
 /// The document a person carried here, if its code is the one they read on the other screen.
@@ -311,9 +313,12 @@ pub fn request(state: &Path) -> Result<()> {
         )?;
         write(&files.join(CLIENT), client.der())?;
     }
-    show(&Request {
-        certificate: std::fs::read(files.join(CLIENT))?,
-    })
+    show(
+        &Request {
+            certificate: std::fs::read(files.join(CLIENT))?,
+        },
+        "run `rtkd remote-custodian admit` with it on the custodian's machine",
+    )
 }
 
 /// On the custodian's machine: admit the daemon whose request is on standard input, in place of
@@ -324,7 +329,7 @@ pub async fn admit(state: &Path, typed: &str) -> Result<()> {
     let request: Request = carried(typed, "the daemon's request").await?;
     pin(&request.certificate)?;
     write(&files.join(CLIENT), &request.certificate)?;
-    show(&Grant {
+    let grant = Grant {
         url: host.url,
         addresses: host.addresses,
         authority: std::fs::read(files.join(AUTHORITY))?,
@@ -333,7 +338,11 @@ pub async fn admit(state: &Path, typed: &str) -> Result<()> {
             .map(|server| Ok(pin(&std::fs::read(files.join(format!("{server}.der")))?)?.0))
             .collect::<Result<_>>()?,
         identity: host.identity,
-    })
+    };
+    show(
+        &grant,
+        "start `rtkd remote-custodian serve`, again if it runs: until then a daemon admitted before keeps its access. Then run `rtkd remote-custodian connect` with this on the daemon's machine",
+    )
 }
 
 /// On the agent's machine: configure this daemon with the custodian whose answer is on standard
@@ -398,6 +407,7 @@ pub async fn connect(state: &Path, typed: &str) -> Result<()> {
             Ok(shortfall) => shortfall.map(str::to_owned),
             Err(error) => Some(error.to_string()),
         },
+        "next": "start the daemon again. The secrets of the custodian it ran itself are not moved: put them here anew",
     }))
 }
 
