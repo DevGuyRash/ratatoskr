@@ -971,6 +971,14 @@ mod implementation {
             endpoint.endpoint(),
         )
         .await?;
+        let (clauses, origin, parameters) = mount_clauses(&record.policy, &mount.destination)?;
+        // Before anybody is asked to confirm a use that stays refused.
+        crate::secret_state::require_bound(
+            endpoint.enrolls_as(),
+            clauses
+                .iter()
+                .all(|clause| matches!(clause.form, UseForm::Bound { .. })),
+        )?;
         let Some(payload) = record.payload.clone() else {
             return crate::api::reported(
                 OperationId::Run,
@@ -979,7 +987,6 @@ mod implementation {
                 Some("secret import activation"),
             );
         };
-        let (clauses, origin, parameters) = mount_clauses(&record.policy, &mount.destination)?;
         let pass_through = |clause: &&UseClause| clause.class == UseClass::Mediated(MraClass::Mra4);
         let policy_keys = endpoint.policy_keys(false).await?;
         if clauses
