@@ -205,6 +205,47 @@ async fn a_word_left_out_as_well_breaks_the_creators_chain() {
     }
 }
 
+/// SEC-7.11-SILENT-BROKER, §6.3: the broker sends the word that ends the secret as its header alone,
+/// which leaves the creator's chain whole. The word before it counts no more, so uses wait; the
+/// creator says the end again, and the secret is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_word_that_comes_without_its_content_takes_the_last_one_along() {
+    let world = World::start();
+    let creator = Member::enroll(&world.pki, 7451, PrincipalKind::Human).await;
+    let agent = Member::enroll(&world.pki, 7452, PrincipalKind::Agent).await;
+    introduce(&creator, &agent).await;
+    let (creators, agents) = (world.client(&creator).await, world.client(&agent).await);
+    let from = (&creator, &creators);
+    let space = world.team(from, &[(&agent, &agents)]).await;
+    let gift = world.given(from, space, 1, (&agent, &agents)).await;
+
+    agents.close().await;
+    creator
+        .endpoint
+        .withdraw_secret(space, gift.handle, None)
+        .await
+        .unwrap();
+    vouched(from).await;
+    let word = world.last_word(&creator, space).await;
+    world.broker.send_bare(space, word);
+    let agents = world.client(&agent).await;
+    read((&agent, &agents), word, space).await;
+    let state = agent.endpoint.space_info(space).await.unwrap().state;
+    assert_eq!(state, SpaceState::Active, "no link of the chain is missing");
+    assert_eq!(standing(&agent, gift).await, SecretStanding::Unknown);
+
+    agents.close().await;
+    creators.close().await;
+    world.clock.advance(DurationMs::from_hours(5));
+    let (creators, agents) = (world.client(&creator).await, world.client(&agent).await);
+    assert_eq!(vouched((&creator, &creators)).await, 1, "said again");
+    read((&agent, &agents), cursor(&creator, space).await, space).await;
+    assert_eq!(standing(&agent, gift).await, REVOKED);
+    for client in [creators, agents] {
+        client.close().await;
+    }
+}
+
 /// SEC-7.11-SILENT-BROKER: the broker shows nothing the creator's device sends any more. Its last
 /// word runs out, and uses wait. While its words arrive the secret goes on, however old it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

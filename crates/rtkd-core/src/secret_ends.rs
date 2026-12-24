@@ -367,8 +367,12 @@ pub(crate) async fn deliver(
     sdk.sent_ref(outbox).await.map_err(domain)
 }
 
-/// What this process told its custodian already, forgotten every round.
+/// What this process told its custodian and its endpoint already.
 pub(crate) type Told = BTreeSet<(SecretHandleId, Word)>;
+/// A new round: everything is said again, except to the endpoint, which keeps what it was told.
+pub(crate) fn next_round(told: &mut Told) {
+    told.retain(|(_, word)| *word == Word::Withdrawn);
+}
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Word {
     /// It was asked whether it holds this generation, and handed it where it did not.
@@ -472,13 +476,15 @@ async fn settle_end(
 ) -> Result<()> {
     // Also where the broker answered already: a stop right after the end was written leaves an
     // endpoint that still vouches for the secret.
-    if told.insert((handle, Word::Withdrawn)) {
+    let withdrawn = (handle, Word::Withdrawn);
+    if !told.contains(&withdrawn) {
         context
             .endpoint()?
             .endpoint()
             .withdraw_secret(known.space, handle, None)
             .await
             .map_err(domain)?;
+        told.insert(withdrawn);
     }
     drop_envelopes(context, handle).await?;
     // The custodian does not wait for the broker.

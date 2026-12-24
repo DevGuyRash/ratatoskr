@@ -54,7 +54,7 @@ impl DispatchContext {
                 if let Err(error) = refresh(&self, &endpoint).await {
                     tracing::info!(target: "rtk_service", %error, "the revocation feed waits");
                 }
-                told.clear();
+                crate::secret_ends::next_round(&mut told);
             }
             if let Err(error) =
                 crate::secret_ends::settle(&self, &endpoint, &custodian, &mut told).await
