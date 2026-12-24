@@ -657,6 +657,9 @@ fn restore_consent(
             b"consent-manifest",
             &restored,
         )?;
+        if let Err(outcome) = crate::receive::verdict(crate::identity_journal::settle(ctx))? {
+            tracing::warn!(target: "rtk_sdk", %outcome, "whether a restored block was lifted is decided later");
+        }
         crate::blocks::tell(ctx, None)?;
     }
     Ok(true)
