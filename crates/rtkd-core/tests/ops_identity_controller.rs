@@ -5927,6 +5927,20 @@ async fn an_evidence_gap_is_settled_only_by_a_confirmed_decision() {
     let f = Fixture::new().await;
     let endpoint = f.members[0].endpoint();
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    // An operation nobody declared acts outside the space, once at most (§10.2).
+    let client = f.members[0].sequencer().await.unwrap();
+    client.refresh_authority().await.unwrap();
+    let right = endpoint
+        .extend_authority(
+            &client,
+            f.space,
+            f.members[0].principal(),
+            ["pager.notify".parse().unwrap()].into(),
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(right, WAIT).await.unwrap();
+    drop(client);
     let request = rtk_types::RequestId::from_bytes([171; 16]);
     api::completed(
         a.call::<ops::RequestSubmit>(&RequestSubmitRequest {
@@ -5934,7 +5948,7 @@ async fn an_evidence_gap_is_settled_only_by_a_confirmed_decision() {
             space: f.space,
             thread: endpoint.space_info(f.space).await.unwrap().main_thread,
             request,
-            operation: "send".into(),
+            operation: "pager.notify".into(),
             args: serde_json::json!({"text": "work"}),
             capability_ref: None,
             parent_request: None,
@@ -5956,6 +5970,12 @@ async fn an_evidence_gap_is_settled_only_by_a_confirmed_decision() {
         })
         .await
     };
+    let asked = serde_json::to_value(reconcile("the agent's words").await.reply).unwrap();
+    let way_out = asked["reason"].as_str().unwrap();
+    assert!(
+        way_out.contains("rtk enroll --add-device") && way_out.contains("rtkd device confirm"),
+        "{way_out}"
+    );
     let proposal = proposed(
         reconcile("the agent's words").await,
         Outcome::CeremonyRequired,
