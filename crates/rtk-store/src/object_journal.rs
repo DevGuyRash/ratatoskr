@@ -100,9 +100,7 @@ struct Known {
     waypoints: BTreeMap<Scope, BTreeMap<u64, JournalHead>>,
     /// Scopes whose last head write may still land.
     unresolved: BTreeSet<Scope>,
-    /// By series of numbers, the newest version this process knows.
-    seen: BTreeMap<String, u64>,
-    /// By series, the newest version whose number is known to be in the store.
+    /// By series of numbers, the newest version whose number is known to be in the store.
     marked: BTreeMap<String, u64>,
 }
 /// A head write without a definite answer. Dropping it, with its caller or after a lost answer,
@@ -467,35 +465,27 @@ where
 
     /// Whether version `count` of the object with this series is the newest that the store ever
     /// acknowledged. If not, either a writer was faster than this read, or somebody put an older
-    /// version back: reading again tells which.
+    /// version back: reading again tells which. The store is asked every time, because another
+    /// writer may have gone on since this process last looked.
+    ///
+    /// The number of the version is there afterwards, before anything rests on it: the writer may
+    /// have died in between, and an answer given on what it wrote is an acknowledgment too. So the
+    /// numbers have no gap below the newest either.
     async fn latest(&self, series: &str, count: u64) -> StoreResult<bool> {
-        let seen = self.known().seen.get(series).copied();
-        if seen.is_some_and(|seen| seen > count) {
+        let next = count.saturating_add(1);
+        let successor = self
+            .request(Method::GET, &format!("{series}/{next}"), None, None)
+            .await?;
+        if successor.status.is_success() {
             return Ok(false);
         }
-        if seen != Some(count) {
-            let next = count.saturating_add(1);
-            let successor = self
-                .request(Method::GET, &format!("{series}/{next}"), None, None)
-                .await?;
-            if successor.status.is_success() {
-                return Ok(false);
-            }
-            if successor.status != StatusCode::NOT_FOUND {
-                return Err(StoreError::Unavailable);
-            }
-            self.saw(series, count);
+        if successor.status != StatusCode::NOT_FOUND {
+            return Err(StoreError::Unavailable);
         }
+        self.mark(series, count).await?;
         Ok(true)
     }
-    fn saw(&self, series: &str, count: u64) {
-        let mut known = self.known();
-        let seen = known.seen.entry(series.to_owned()).or_default();
-        *seen = count.max(*seen);
-    }
-    /// Leave the number of version `count` in the store, for good. The numbers must have no gap
-    /// below the newest: whoever writes a version first marks the one it replaces, which a writer
-    /// that died may not have done.
+    /// Leave the number of version `count` in the store, for good.
     async fn mark(&self, series: &str, count: u64) -> StoreResult<()> {
         let marked = self.known().marked.get(series).copied();
         if count == 0 || marked.is_some_and(|marked| marked >= count) {
@@ -513,7 +503,6 @@ where
             return Err(StoreError::Unavailable);
         }
         self.known().marked.insert(series.to_owned(), count);
-        self.saw(series, count);
         Ok(())
     }
     async fn load_head(&self, scope: Scope) -> StoreResult<(HeadDocument, Option<String>)> {
@@ -705,7 +694,6 @@ where
                 .ok_or_else(|| StoreError::Invalid("head revision overflow".into()))?,
         };
         let series = self.object(document.head.scope, "revision")?;
-        self.mark(&series, document.revision - 1).await?;
         let condition = tag
             .map(|t| ("if-match", t))
             .unwrap_or(("if-none-match", "*".into()));
@@ -761,7 +749,6 @@ where
         for _ in 0..16 {
             let (mut scopes, tag) = self.load_scopes().await?;
             let count = scopes.len() as u64;
-            self.mark(SCOPES_SERIES, count).await?;
             if !scopes.insert(scope) {
                 self.known().registered = scopes;
                 return Ok(());

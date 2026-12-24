@@ -476,6 +476,9 @@ async fn an_older_version_put_back_in_its_place_is_refused() {
         .unwrap();
     let head = append(first, rtk_proto::JournalHead::genesis(first)).await;
     let earlier = state.objects.lock().unwrap().clone();
+    let idle = open().await.unwrap();
+    assert_eq!(idle.head(first).await.unwrap(), head);
+    assert_eq!(idle.scopes().await.unwrap(), vec![first]);
     // The removal that somebody would rather conceal, and a scope of its own.
     let head = append(first, head).await;
     journal
@@ -499,12 +502,13 @@ async fn an_older_version_put_back_in_its_place_is_refused() {
         *state.objects.lock().unwrap() = objects;
     };
     put_back(&head_name);
-    for store in [&open().await.unwrap(), &sound] {
+    // `idle` last looked when the older version was the present one.
+    for store in [&open().await.unwrap(), &sound, &idle] {
         let refused = store.head(first).await;
         assert!(matches!(refused, Err(StoreError::Forged(name)) if name.ends_with("/head")));
     }
     put_back(&scopes_name);
-    for store in [&open().await.unwrap(), &sound] {
+    for store in [&open().await.unwrap(), &sound, &idle] {
         let refused = store.scopes().await;
         assert!(matches!(refused, Err(StoreError::Forged(name)) if name == "scopes"));
     }
@@ -524,6 +528,68 @@ async fn an_older_version_put_back_in_its_place_is_refused() {
         assert!(matches!(refused, Err(StoreError::Forged(_))));
         state.hidden.lock().unwrap().clear();
     }
+    task.abort();
+    let _ = task.await;
+}
+
+async fn first_entry(
+    journal: &impl JournalStore,
+    scope: Scope,
+    lease: rtk_store::SequencerLease,
+) -> AppendOutcome {
+    let key = DedupKey([1; 32]);
+    journal
+        .append_cas(scope, 1, lease, EntryHash::GENESIS, key, vec![1])
+        .await
+        .unwrap()
+}
+
+/// A writer can die after its head is in the store and before the head's number is. Whoever
+/// answers a repeat of that event from the head makes it an acknowledged one, so from then on an
+/// older head is refused.
+#[tokio::test]
+async fn a_head_whose_writer_died_is_numbered_before_it_is_acknowledged() {
+    let _serial = SERIAL.lock().await;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let open = || ObjectJournalStore::new(&endpoint, client.clone(), server::key());
+    let scope = Scope::Deployment;
+    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
+    let writer = open().await.unwrap();
+    writer
+        .advance_generation(scope, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let earlier = state.objects.lock().unwrap().clone();
+    assert!(matches!(
+        first_entry(&writer, scope, lease).await,
+        AppendOutcome::Committed(_)
+    ));
+    {
+        let mut objects = state.objects.lock().unwrap();
+        let number = objects
+            .keys()
+            .find(|name| name.contains("/revision/") && !earlier.contains_key(*name))
+            .unwrap()
+            .clone();
+        objects.remove(&number);
+    }
+
+    let next = open().await.unwrap();
+    assert!(matches!(
+        first_entry(&next, scope, lease).await,
+        AppendOutcome::Deduplicated(_)
+    ));
+    {
+        let mut objects = state.objects.lock().unwrap();
+        let head = objects
+            .keys()
+            .find(|name| name.ends_with("/head"))
+            .unwrap()
+            .clone();
+        objects.insert(head.clone(), earlier[&head].clone());
+    }
+    let refused = open().await.unwrap().head(scope).await;
+    assert!(matches!(refused, Err(StoreError::Forged(_))));
     task.abort();
     let _ = task.await;
 }
