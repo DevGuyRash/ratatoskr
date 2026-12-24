@@ -147,8 +147,7 @@ enum RecoveryStep {
     /// `rtk secret restore --key-file` takes. It is the code that was in force when the backup was
     /// made, and it may have been replaced since.
     OpenBackup {
-        /// What `rtk backup create` wrote, or a file with the `backup` that `rtk secret backup`
-        /// printed.
+        /// What `rtk backup create` wrote, or a file with what `rtk --json secret backup` printed.
         #[arg(long)]
         backup: PathBuf,
         /// Where the key goes: a new file.
