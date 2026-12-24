@@ -55,6 +55,8 @@ pub(crate) fn rejoin_state(tx: &Tx<'_>) -> Result<RejoinState> {
 
 /// When a space last came back from rejoining with a fresh leaf: the feeds and the execution
 /// evidence must be resynchronized after that before the hold on E2/E3 work ends (§4.6 step 5).
+/// The sequencer dates both, and its clock may be ahead of this device's. So this is later than
+/// every date held then, and what was read before cannot pass for what was read after.
 const READMITTED: &[u8] = b"rejoin-readmitted-at";
 
 /// Record, with the Welcome's acceptance, that a rejoining space was readmitted now. Its request
@@ -62,7 +64,22 @@ const READMITTED: &[u8] = b"rejoin-readmitted-at";
 pub(crate) fn readmitted(tx: &Tx<'_>, space: SpaceId, now: Timestamp) -> Result<()> {
     tx.delete(FLOW, space.as_bytes())?;
     tx.delete(READMITTERS, space.as_bytes())?;
-    tx.put(kind::SINGLETON, READMITTED, &now)
+    let marks = facts::marks(tx)?;
+    let mut held: Vec<_> = [marks.revocation, marks.burn]
+        .into_iter()
+        .flatten()
+        .map(|(_, at)| at)
+        .collect();
+    for space in resynced(tx)? {
+        held.extend(crate::evidence::completed_at(tx, space)?);
+    }
+    // A date further ahead is of a clock that was set right since, and is not fresh now.
+    let since = held
+        .into_iter()
+        .filter(|at| !at.is_ahead_of(now))
+        .map(|at| at.saturating_add(DurationMs::from_millis(1)))
+        .fold(now, Timestamp::max);
+    tx.put(kind::SINGLETON, READMITTED, &since)
 }
 
 /// Whether nobody is left to commit this device's fresh leaf: the restored state knows no other
@@ -461,7 +478,7 @@ impl Endpoint {
                         .unwrap_or(rtk_types::Timestamp::from_millis(0)),
                 );
             let fresh = |head: Option<(rtk_proto::FeedHead, Timestamp)>, bound: DurationMs| {
-                head.is_some_and(|(_, at)| at >= since && ctx.now.saturating_since(at) <= bound)
+                head.is_some_and(|(_, at)| at >= since && at.is_fresh(ctx.now, bound))
             };
             if !fresh(
                 marks.revocation,

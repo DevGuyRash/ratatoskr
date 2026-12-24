@@ -274,7 +274,7 @@ pub(crate) fn queue_denial(tx: &Tx<'_>, message: MessageRef, outcome: Outcome) -
 /// `Ok(Err(_))` is the verdict about the message; `Err(_)` is a fault of this endpoint's own
 /// storage or runtime, which says nothing about the message.
 pub(crate) fn validate_opened_execution(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     opened: Opened,
     sender: &DeviceCertificate,
@@ -287,7 +287,7 @@ pub(crate) fn validate_opened_execution(
 }
 
 pub(crate) fn validate_opened(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     opened: Opened,
     sender: &DeviceCertificate,
@@ -329,13 +329,16 @@ fn at_step(step: u8) -> impl Fn(SdkError) -> Rejection {
 /// Steps 2–5 for an opened message (§6.4), naming the step that refused. Each step's evidence
 /// is produced only by its check.
 fn validate_steps(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     opened: Opened,
     sender: &DeviceCertificate,
     boundary: Boundary,
 ) -> std::result::Result<ValidatedMessage, Rejection> {
-    let judged = judge_item(ctx, record, opened, sender, boundary)?;
+    let sequenced_at = opened.annotation().statement.delivered_at;
+    let judged = no_earlier_than(ctx, sequenced_at, |ctx| {
+        judge_item(ctx, record, opened, sender, boundary)
+    })?;
     apply_consent(ctx, record, sender, judged)
 }
 
@@ -2278,6 +2281,22 @@ fn at_time<T>(ctx: &mut Ctx<'_>, at: Timestamp, ask: impl FnOnce(&mut Ctx<'_>) -
     let result = ask(ctx);
     ctx.now = local_now;
     result
+}
+
+/// Run `ask`, which asks again about an item the sequencer took at `sequenced_at`, no earlier than
+/// then: that time has come, whatever a clock says that is up to a minute behind. What had begun by
+/// then has begun, and whatever ends, ends no later for it. A clock further behind stays as it is.
+pub(crate) fn no_earlier_than<T>(
+    ctx: &mut Ctx<'_>,
+    sequenced_at: Timestamp,
+    ask: impl FnOnce(&mut Ctx<'_>) -> T,
+) -> T {
+    let at = if sequenced_at.is_ahead_of(ctx.now) {
+        ctx.now
+    } else {
+        ctx.now.max(sequenced_at)
+    };
+    at_time(ctx, at, ask)
 }
 
 /// Run `apply` for a sequenced message, at its own time if that decides what it does.

@@ -40,7 +40,7 @@ fn commit_refusal<T>(result: Result<T>) -> Result<Result<T>> {
     }
 }
 
-fn verify(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<VerifiedRequest> {
+fn verify(ctx: &mut Ctx<'_>, space: SpaceId, request: RequestId) -> Result<VerifiedRequest> {
     crate::recovery_evidence::require_ready(ctx)?;
     crate::facts::require_fresh_in(ctx, space)?;
     let held = crate::request::require(ctx.tx, space, request)?;
@@ -63,15 +63,18 @@ fn verify(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<VerifiedR
     let sender = crate::receive::message(ctx.tx, space, message.seq)?
         .and_then(|held| held.sender_certificate)
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    crate::receive::authority(
-        ctx,
-        &record,
-        &validated.header().statement,
-        &sender,
-        &payload.op,
-        &payload.args,
-        rtk_policy::Boundary::ToolCall,
-    )?;
+    let sequenced_at = validated.annotation().statement.delivered_at;
+    crate::receive::no_earlier_than(ctx, sequenced_at, |ctx| {
+        crate::receive::authority(
+            ctx,
+            &record,
+            &validated.header().statement,
+            &sender,
+            &payload.op,
+            &payload.args,
+            rtk_policy::Boundary::ToolCall,
+        )
+    })?;
     crate::approval::plan(ctx, &record, &held, &payload.op, &payload.args)?;
     let descriptor = ctx.inner.registry.resolve(&payload.op);
     Ok(VerifiedRequest {

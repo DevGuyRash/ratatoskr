@@ -10,7 +10,7 @@ mod common;
 use common::{Member, WAIT, direct_space, eventually, introduce};
 use rtk_proto::{DispatchPayload, HeaderBurnClass, Payload, PrincipalKind, TextPayload};
 use rtk_sdk::{BrokerClient, Compose, InboxState, SdkError, SpaceKind, SpaceState, StartupState};
-use rtk_types::{BurnClass, BurnTrigger, HasOutcome, Outcome};
+use rtk_types::{BurnClass, BurnTrigger, DurationMs, HasOutcome, Outcome};
 
 /// PRD §4.6: a queued normal write must not mix an old local generation with a new
 /// hardware counter during startup comparison. The one-worker pool fixes the ordering.
@@ -957,4 +957,85 @@ async fn a_rejoin_snapshot_cannot_retract_observed_host_parties() {
     let pki = common::Pki::new(clock.clone());
     let broker = pki.sqlite_broker();
     restored_rejoin_case(&pki, &broker, false, Some(&clock), true).await;
+}
+
+/// What was read before a space came back does not end the hold on effects, though the server dated it
+/// later than the device's own clock says it came back (PRD §4.6 step 5, §3.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn news_from_before_a_readmission_ends_no_hold_though_the_servers_clock_is_ahead() {
+    for (seed, feeds_last) in [(191, false), (193, true)] {
+        read_before_the_second_return(seed, feeds_last).await;
+    }
+}
+
+/// Two spaces come back one after the other. Before the second one does, the device reads the feeds
+/// and the first one's journal, the feeds first or last.
+async fn read_before_the_second_return(seed: u64, feeds_last: bool) {
+    let mut pki = common::system_pki();
+    let ahead = std::sync::Arc::new(common::OffClock::new(50_000));
+    let right = std::mem::replace(&mut pki.clock, ahead);
+    let broker = pki.sqlite_broker();
+    let served = |pki: &common::Pki, position| {
+        let at = pki.now().saturating_add(DurationMs::from_secs(50));
+        common::Pki::feeds_at(&pki.broker, at, position)
+    };
+    pki.clock = right;
+    let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let mut spaces = Vec::new();
+    for _ in 0..2 {
+        let template = pki.template(rtk_policy::SpaceTemplate::Team);
+        let created = alice.endpoint.create_space(template, SpaceKind::Group);
+        let space = created.await.unwrap();
+        common::join(&pki, &alice, &a, &bob, space).await;
+        spaces.push(space);
+    }
+    let snapshot = bob.snapshot();
+    let thread = bob
+        .endpoint
+        .space_info(spaces[0])
+        .await
+        .unwrap()
+        .main_thread;
+    let sent = bob.endpoint.send_text(spaces[0], thread, "later".into());
+    b.wait_accepted(sent.await.unwrap(), WAIT).await.unwrap();
+    b.close().await;
+
+    bob.restore(&pki, &snapshot).await;
+    assert_eq!(bob.endpoint.startup_state(), StartupState::Restored);
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    for space in &spaces {
+        let request = bob.endpoint.rejoin_request(*space, alice.principal).await;
+        let pending = alice.endpoint.readmit(request.unwrap()).await.unwrap();
+        a.wait_accepted(pending.commit, WAIT).await.unwrap();
+        let welcome = alice.endpoint.welcome(pending).await.unwrap();
+        if *space == spaces[1] {
+            if feeds_last {
+                broker.replay_evidence(&bob.endpoint, spaces[0]).await;
+            }
+            bob.endpoint.apply_feeds(served(&pki, 2)).await.unwrap();
+            if !feeds_last {
+                broker.replay_evidence(&bob.endpoint, spaces[0]).await;
+            }
+        }
+        bob.endpoint.accept_welcome(welcome).await.unwrap();
+    }
+    broker.replay_evidence(&bob.endpoint, spaces[1]).await;
+    let early = bob.endpoint.complete_resync().await.unwrap_err();
+    assert_eq!(early.outcome(), Outcome::PolicyInputStale, "old feeds");
+    bob.endpoint.apply_feeds(served(&pki, 3)).await.unwrap();
+    let early = bob.endpoint.complete_resync().await.unwrap_err();
+    let gap = Some(rtk_types::UnknownReason::EvidenceGap);
+    let gap = Outcome::OutcomeUnknown { reason: gap };
+    assert_eq!(early.outcome(), gap, "an old journal");
+    broker.replay_evidence(&bob.endpoint, spaces[0]).await;
+    bob.endpoint.complete_resync().await.unwrap();
+    a.close().await;
+    b.close().await;
 }

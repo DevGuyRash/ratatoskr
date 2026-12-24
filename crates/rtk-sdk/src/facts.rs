@@ -1999,6 +1999,11 @@ fn feeds_fresh(marks: &Marks, now: Timestamp) -> bool {
     )
 }
 
+/// Whether what the own broker's feeds said when they were read just now is too old to act on already.
+pub(crate) fn read_too_old(ctx: &Ctx<'_>) -> Result<bool> {
+    Ok(!feeds_fresh(&marks(ctx.tx)?, ctx.now))
+}
+
 pub(crate) fn fresh_authority_marks(tx: &Tx<'_>, now: Timestamp) -> Result<Marks> {
     // An authenticated log fork is sticky evidence, not an ordinary stale/offline condition.
     // Every effect/secret boundary using this common gate stops with the affected spaces.

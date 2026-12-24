@@ -2121,11 +2121,7 @@ pub(crate) fn quote_consent(
         CONSENT,
         &rtk_codec::to_vec(&(reference.space, author))?,
     )? {
-        if ctx
-            .now
-            .checked_since(projection.published_at)
-            .is_none_or(|age| age > rtk_types::defaults::CONSENT_FRESHNESS)
-        {
+        if !projection.is_fresh(ctx.now, rtk_types::defaults::CONSENT_FRESHNESS) {
             return Err(Outcome::PolicyStaleSyncRequired.into());
         }
         if projection.value == DerivativeValue::Deny {

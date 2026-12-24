@@ -295,9 +295,7 @@ fn standing(
     Ok(ctx
         .tx
         .get::<SecretConsent>(CONSENT, &consent_key(space, device, secret))?
-        .filter(|held| {
-            held.at <= ctx.now && ctx.now.saturating_since(held.at) <= defaults::CONSENT_FRESHNESS
-        }))
+        .filter(|held| held.at.is_fresh(ctx.now, defaults::CONSENT_FRESHNESS)))
 }
 
 /// The custodians `entry` publishes with their statement keys, strongest class first and then the

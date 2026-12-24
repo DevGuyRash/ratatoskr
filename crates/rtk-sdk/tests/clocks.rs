@@ -9,8 +9,10 @@ use std::sync::Arc;
 use common::{Member, OffClock, Pki, SqliteBroker, WAIT, eventually, introduce, join};
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{ControlPayload, DerivativeValue, Payload, PrincipalKind, Signed};
-use rtk_sdk::{BrokerClient, Compose, SpaceKind};
-use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, SpaceId};
+use rtk_sdk::{BrokerClient, Compose, RequestSpec, SpaceKind};
+use rtk_types::{
+    DurationMs, Generation, HasOutcome, MessageRef, Outcome, RequestId, SpaceId, WakeLevel,
+};
 
 const FOUR: DurationMs = DurationMs::from_mins(4);
 const SIX: DurationMs = DurationMs::from_mins(6);
@@ -19,6 +21,8 @@ const SIX: DurationMs = DurationMs::from_mins(6);
 struct Room {
     pki: Pki,
     broker: SqliteBroker,
+    /// What everybody else's machine and the broker's take the time to be.
+    theirs: OffClock,
     /// What Bob's machine takes the time to be.
     his: OffClock,
     alice: Member,
@@ -30,7 +34,8 @@ struct Room {
 
 impl Room {
     async fn open(seed: u64) -> Self {
-        let mut pki = common::system_pki();
+        let theirs = OffClock::default();
+        let mut pki = Pki::new(Arc::new(theirs.clone()));
         let broker = pki.sqlite_broker();
         let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
         let carol = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
@@ -56,6 +61,7 @@ impl Room {
         let room = Self {
             pki,
             broker,
+            theirs,
             his,
             alice,
             bob,
@@ -107,7 +113,30 @@ impl Room {
         came_to.map(drop).map_err(|error| error.outcome())
     }
 
-    /// The number of Bob's decision about derivatives each member holds, and what it says.
+    /// Bob writes something, Alice reads it, and quotes it.
+    async fn quoted(&self) -> Result<(), Outcome> {
+        let thread = self.bob.endpoint.space_info(self.space).await.unwrap();
+        let text = |text: &str| {
+            let (text, supersedes) = (text.to_owned(), None);
+            let words = Payload::Text(rtk_proto::TextPayload { text, supersedes });
+            Compose::new(self.space, thread.main_thread, words)
+        };
+        let sent = self.bob.endpoint.send(text("the plan is ready")).await;
+        let sent = sent.unwrap();
+        self.clients[1].wait_accepted(sent, WAIT).await.unwrap();
+        self.level().await;
+        let excerpt = rtk_proto::Excerpt::Text("plan".into());
+        let mut reply = text("which one?");
+        reply.reply_to = Some(self.bob.endpoint.sent_ref(sent).await.unwrap());
+        reply.quote = Some(rtk_proto::Quote {
+            excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
+            excerpt,
+        });
+        let quoted = self.alice.endpoint.send(reply).await;
+        quoted.map(drop).map_err(|error| error.outcome())
+    }
+
+    /// The number of Bob's decision about derivatives each member goes by now, and what it says.
     async fn decided(&self) -> [Option<(u64, DerivativeValue)>; 3] {
         let bob = self.bob.principal;
         let mut held = [None; 3];
@@ -117,9 +146,9 @@ impl Room {
                 .consent_projections(self.space, [bob].into())
                 .await
                 .unwrap();
-            let later = member.endpoint.now().saturating_add(SIX);
+            let (now, hour) = (member.endpoint.now(), DurationMs::from_hours(1));
             *held = decisions
-                .fresh(bob, self.space, later, DurationMs::from_days(1))
+                .fresh(bob, self.space, now, hour)
                 .map(|decision| (decision.cg, decision.value));
         }
         held
@@ -132,6 +161,41 @@ impl Room {
         Signed::sign(statement, &key).unwrap()
     }
 
+    /// Alice asks Bob for work, under a capability token that lasts a minute, and Bob has read it.
+    async fn asks(&self) -> (MessageRef, RequestId) {
+        self.asks_under((&self.alice, &self.clients[0]), DurationMs::from_mins(1))
+            .await
+    }
+
+    /// `sender` asks Bob for work under a capability token that ends after `lasts`.
+    async fn asks_under(
+        &self,
+        (sender, client): (&Member, &BrokerClient),
+        lasts: DurationMs,
+    ) -> (MessageRef, RequestId) {
+        let sender = &sender.endpoint;
+        let capability = sender
+            .request_capability(self.space, "send".into(), lasts)
+            .await
+            .unwrap();
+        let spec = RequestSpec {
+            space: self.space,
+            thread: sender.space_info(self.space).await.unwrap().main_thread,
+            op: "send".into(),
+            args: Vec::new(),
+            capability,
+            deadline: self.pki.now().saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: rtk_proto::Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: [self.bob.principal].into(),
+        };
+        let (sent, request) = sender.request(spec).await.unwrap();
+        client.wait_accepted(sent, WAIT).await.unwrap();
+        self.level().await;
+        (sender.sent_ref(sent).await.unwrap(), request)
+    }
+
     async fn close(self) {
         for client in self.clients {
             client.close().await;
@@ -139,7 +203,8 @@ impl Room {
     }
 }
 
-/// Bob, whose clock is a little ahead, takes back what he allowed: it counts for everybody.
+/// Bob, whose clock is a little ahead, allows something and takes it back: each counts for everybody
+/// at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_withdrawal_counts_for_everybody_though_its_authors_clock_is_ahead() {
     for (seed, ahead) in [(8_401, DurationMs::from_secs(2)), (8_411, FOUR)] {
@@ -153,11 +218,13 @@ async fn a_withdrawal_counts_for_everybody_though_its_authors_clock_is_ahead() {
                 .unwrap();
             room.level().await;
         };
+        room.his.set(ahead.as_millis() as i64);
         publish(DerivativeValue::Allow).await;
         assert_eq!(room.decided().await, [Some((1, DerivativeValue::Allow)); 3]);
-        room.his.set(ahead.as_millis() as i64);
+        assert_eq!(room.quoted().await, Ok(()));
         publish(DerivativeValue::Deny).await;
         assert_eq!(room.decided().await, [Some((2, DerivativeValue::Deny)); 3]);
+        assert_eq!(room.quoted().await, Err(Outcome::QuoteDeniedByAuthor));
         room.close().await;
     }
 }
@@ -350,5 +417,63 @@ async fn a_role_counts_though_the_posture_shown_with_it_is_dated_ahead() {
         })
         .await;
     }
+    room.close().await;
+}
+
+/// Bob, whose clock is up to a minute behind, begins what he is asked at the first try, and so does
+/// an agent of his (PRD §3.9, §6.4, §12.1). A right ends for him when it ends for everybody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_begins_at_the_first_try_though_the_clock_is_behind() {
+    let room = Room::open(9_861).await;
+    let bob = &room.bob.endpoint;
+    for behind in [400, 50_000] {
+        room.his.set(-behind);
+        let (message, request) = room.asks().await;
+        bob.begin_handling(room.space, request).await.unwrap();
+        let used = bob.authorize_tool(message, "send".into(), Vec::new()).await;
+        used.unwrap();
+        // The same work a second time is refused by any clock: it has begun.
+        let again = bob.begin_handling(room.space, request).await.unwrap_err();
+        assert_eq!(again.outcome(), Outcome::PolicyDenied);
+
+        let (message, _) = room.asks().await;
+        let given = bob.next_dispatch().await.unwrap().expect("work to do");
+        assert_eq!(given.message, message);
+    }
+    // Three minutes later his clock is two minutes behind. That is wrong, and he goes by it.
+    room.theirs.set(180_000);
+    room.his.set(60_000);
+    let (message, request) = room.asks().await;
+    let early = bob.authorize_tool(message, "send".into(), Vec::new()).await;
+    assert_eq!(early.unwrap_err().outcome(), Outcome::PolicyDenied);
+    let early = bob.begin_handling(room.space, request).await.unwrap_err();
+    assert_eq!(early.outcome(), Outcome::PolicyDenied);
+    // By a clock that is right again he can begin it, until the token ends.
+    room.his.set(180_000 + 61_000);
+    let late = bob.begin_handling(room.space, request).await.unwrap_err();
+    assert_eq!(late.outcome(), Outcome::PolicyDenied);
+    room.his.set(180_000);
+    bob.begin_handling(room.space, request).await.unwrap();
+    room.close().await;
+}
+
+/// Bob's clock is behind, and by it the token he asks under is still good. When the server took his
+/// request it had ended. That counts for him too, as it does for everybody (PRD §3.9, §12.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_right_that_had_ended_when_the_server_took_the_request_starts_no_work() {
+    let room = Room::open(9_871).await;
+    room.his.set(-50_000);
+    let bob = (&room.bob, &room.clients[1]);
+    let (message, request) = room.asks_under(bob, DurationMs::from_secs(40)).await;
+    let bob = &room.bob.endpoint;
+    let begun = bob.begin_handling(room.space, request).await;
+    assert_eq!(begun.unwrap_err().outcome(), Outcome::PolicyDenied);
+    let used = bob.authorize_tool(message, "send".into(), Vec::new()).await;
+    assert_eq!(used.unwrap_err().outcome(), Outcome::PolicyDenied);
+    // Under one that lasts long enough he begins his own work at the first try.
+    let bob = (&room.bob, &room.clients[1]);
+    let (_, request) = room.asks_under(bob, DurationMs::from_mins(5)).await;
+    let begun = room.bob.endpoint.begin_handling(room.space, request).await;
+    begun.unwrap();
     room.close().await;
 }

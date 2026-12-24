@@ -1707,6 +1707,19 @@ pub struct ConsentProjection {
     pub published_at: Timestamp,
 }
 
+impl ConsentProjection {
+    /// Whether this decision, which the members took, still counts at `now` (§3.9, §12.9). It counts
+    /// from when it was taken. Its date may lie ahead by [`SIGNER_LEAD`](rtk_types::defaults::SIGNER_LEAD),
+    /// and the sequencer's clock, by which that was judged, ahead of the reader's by
+    /// [`CLOCK_LEAD`](rtk_types::defaults::CLOCK_LEAD).
+    pub fn is_fresh(&self, now: Timestamp, freshness: rtk_types::DurationMs) -> bool {
+        let latest = now
+            .saturating_add(rtk_types::defaults::SIGNER_LEAD)
+            .saturating_add(rtk_types::defaults::CLOCK_LEAD);
+        self.published_at <= latest && now.saturating_since(self.published_at) <= freshness
+    }
+}
+
 /// Highest-generation memory for projections at a deriving endpoint.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectionStore {
@@ -1737,10 +1750,9 @@ impl ProjectionStore {
         now: Timestamp,
         freshness: rtk_types::DurationMs,
     ) -> Option<&ConsentProjection> {
-        self.entries.get(&(principal, space)).filter(|projection| {
-            projection.published_at <= now
-                && now.saturating_since(projection.published_at) <= freshness
-        })
+        self.entries
+            .get(&(principal, space))
+            .filter(|projection| projection.is_fresh(now, freshness))
     }
 
     /// Highest generation seen for an author in a space.

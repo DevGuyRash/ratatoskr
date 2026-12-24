@@ -164,6 +164,15 @@ impl Machine {
         json!({"space": space, "request": id})
     }
 
+    /// Wait until `request` has arrived here. This only looks at it.
+    fn holds(&self, request: &Value) {
+        let named = request.to_string();
+        self.eventually("the request", || {
+            let (reply, _) = self.rtk(None, &["handling", "get", "--args", &named]);
+            (reply["status"] == "completed").then_some(())
+        });
+    }
+
     /// Begin work on `request`, or how that was refused.
     fn begins(&self, request: &Value) -> Result<(), Value> {
         let (reply, _) = self.rtk(None, &["handling", "begin", "--args", &request.to_string()]);
@@ -1050,8 +1059,9 @@ fn a_person_settles_a_contested_recovery_with_their_daemon_and_their_code() {
 }
 
 /// The clocks of two machines never agree exactly (§3.9). Whoever joins the server with one that is
-/// 400 ms behind or ahead is enrolled at the first try, lets somebody into a space and works on a
-/// request. Two minutes behind, the machine refuses to begin work and says why.
+/// 50 seconds behind or 400 ms ahead is enrolled at the first try, lets somebody into a space and
+/// begins what it is asked at the first try. Two minutes behind, or six ahead, the machine refuses
+/// to begin work and says why.
 #[test]
 fn a_member_whose_clock_is_a_little_off_does_everything_and_one_far_off_is_told() {
     let mut home = Machine::serving();
@@ -1061,7 +1071,7 @@ fn a_member_whose_clock_is_a_little_off_does_everything_and_one_far_off_is_told(
     home.review_consent(Some("bob"));
     let team = text(&home.done(None, &TEAM), "space").to_owned();
 
-    for (name, off) in [("behind", -400), ("ahead", 400)] {
+    for (name, off) in [("behind", -50_000), ("ahead", 400)] {
         let clock = Rc::new(MovedClock::new());
         clock.set_off(off);
         let mut member = Machine::joined_at(&home, clock);
@@ -1085,22 +1095,24 @@ fn a_member_whose_clock_is_a_little_off_does_everything_and_one_far_off_is_told(
         member.done(None, &["send", "--space", &team, "--text", name]);
         home.message(&team, name);
         let first = home.asks(&team, name, &who);
-        member.eventually("the request", || member.begins(&first).ok());
+        member.holds(&first);
+        member.begins(&first).unwrap();
         let mut claim = first.clone();
         claim["generation"] = Value::Null;
         claim["lease"] = json!(300_000);
         member.done(None, &["claim", "--args", &claim.to_string()]);
 
         let second = home.asks(&team, name, &who);
-        member.clock.set_off(-120_000);
-        let refused = member.begins(&second).unwrap_err();
-        assert_eq!(refused["outcome"], "policy-input-stale", "{refused}");
-        let why = text(&refused, "reason");
-        assert!(why.contains("clocks"), "{why}");
+        member.holds(&second);
+        for wrong in [-120_000, 360_000] {
+            member.clock.set_off(wrong);
+            let refused = member.begins(&second).unwrap_err();
+            assert_eq!(refused["outcome"], "policy-input-stale", "{refused}");
+            let why = text(&refused, "reason");
+            assert!(why.contains("clocks"), "{why}");
+        }
         member.clock.set_off(off);
-        member.eventually("work with the clock set right", || {
-            member.begins(&second).ok()
-        });
+        member.begins(&second).unwrap();
         member.stop();
     }
 }
