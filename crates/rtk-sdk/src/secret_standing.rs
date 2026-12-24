@@ -522,6 +522,26 @@ impl Endpoint {
         .await
     }
 
+    /// What `device` of this principal made and gave to any other device, and that is not over: what a
+    /// broker that hides the removal of `device` can keep in use.
+    pub async fn secrets_made_on(&self, device: DeviceId) -> Result<Vec<SecretGift>> {
+        self.run(move |ctx| {
+            let me = ctx.principal()?;
+            let mut made = Vec::new();
+            for space in spaces_given_in(ctx, me)? {
+                for given in current(ctx, space, me)? {
+                    if given.gift.device == device
+                        && given.recipients.iter().any(|to| *to != device)
+                    {
+                        made.push(given.gift);
+                    }
+                }
+            }
+            Ok(made)
+        })
+        .await
+    }
+
     /// How many secrets of `creator`'s went to somebody else in `space` and are not over, and those
     /// of `ending` that did: what ends for everybody when its creator is no longer there.
     pub async fn shared_secrets(

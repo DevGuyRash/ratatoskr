@@ -139,6 +139,7 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
             .await
             .unwrap();
     }
+    stated(&[&desk, &laptop]).await;
     confer(&desk, &desk, space, &["secret:create", "secret:use"]).await;
 
     // Each secret has a value of its own: a custodian takes one it knows for the secret it has.
@@ -245,6 +246,25 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     eventually("its end on the desk, which made it", || async {
         let next = credential(space, VALUE_LEN, &[(me, 5)], &[]);
         replace(&desk, next, Some(elsewhere)).await.is_err()
+    })
+    .await;
+
+    // While the desk is not heard, the laptop is told that its end is not certain yet.
+    let unheard = given(&desk).await;
+    eventually("another one on the laptop", || has(&laptop, unheard)).await;
+    desk.reception.abort();
+    let reply = revoke(&laptop, unheard).await;
+    assert!(
+        matches!(
+            &reply,
+            Reply::Reported { outcome: Outcome::DurablyQueued, reason: Some(reason), .. }
+                if reason.contains("has not confirmed its end")
+        ),
+        "{reply:?}"
+    );
+    desk.reception = tokio::spawn(desk.daemon.context.clone().run_secret_reception());
+    eventually("the desk's own word on it", || async {
+        matches!(revoke(&laptop, unheard).await, Reply::Completed { .. })
     })
     .await;
 

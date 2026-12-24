@@ -327,6 +327,23 @@ impl Party {
     }
 }
 
+/// Each device journals what it signed about its custodian, as its daemon does, and each reads it of
+/// the others.
+pub async fn stated(parties: &[&Party]) {
+    for party in parties {
+        let endpoint = party.endpoint();
+        endpoint.state_custodian(&party.client).await.unwrap();
+    }
+    for party in parties {
+        let endpoint = party.endpoint();
+        endpoint.sync_identity(&party.client).await.unwrap();
+        endpoint
+            .sync_member_identities(&party.client)
+            .await
+            .unwrap();
+    }
+}
+
 /// Publish what each party's device certified, as its identity authority would, and let every
 /// other party prove it.
 pub async fn publish(world: &deployment::Deployment, parties: &mut [&mut Party]) {
@@ -355,6 +372,8 @@ pub async fn publish(world: &deployment::Deployment, parties: &mut [&mut Party])
                 .unwrap();
         }
     }
+    let parties: Vec<&Party> = parties.iter().map(|party| &**party).collect();
+    stated(&parties).await;
 }
 
 /// A team space of `owner` with every one of `members` in it.

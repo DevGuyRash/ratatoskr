@@ -1,5 +1,5 @@
 //! Whom a new secret or a relay is sealed to, decided before anything is sealed (PRD §7.11,
-//! §7.6, §12.9, §25 F2): each recipient's custodian as KT proves it, whether its class and
+//! §7.6, §12.9, §25 F2): each recipient's custodian as KT proves it and its device signed it, whether its class and
 //! enforcement meet the policy, and whether the recipient's own endpoint takes such a secret.
 use super::*;
 use rtk_sdk::SecretRecipient;
@@ -23,13 +23,30 @@ pub(super) async fn custodians(
     }
     let source = endpoint.kt_reader().await.ok();
     let mut found = Vec::with_capacity(principals.len());
+    let sdk = endpoint.endpoint();
     for principal in principals {
-        let recipient = endpoint
-            .endpoint()
+        let mut recipient = sdk
             .secret_recipient(space, *principal, source.as_ref())
-            .await
-            .map_err(|error| Error::refused(error.outcome(), "secret recipient custodian"))?;
-        found.push(recipient);
+            .await;
+        // What the device signed about its custodian may not be read here yet.
+        if matches!(&recipient, Err(error) if error.outcome() == Outcome::PolicyInputStale) {
+            let client = endpoint.sequencer().await?;
+            let read = if *principal == endpoint.principal() {
+                sdk.sync_identity(&client).await.map(drop)
+            } else {
+                sdk.sync_member_identities(&client).await
+            };
+            read.map_err(domain)?;
+            recipient = sdk
+                .secret_recipient(space, *principal, source.as_ref())
+                .await;
+        }
+        found.push(recipient.map_err(|error| {
+            Error::refused(
+                error.outcome(),
+                "no custodian to seal to that the key log names and the recipient's own device signed for",
+            )
+        })?);
     }
     Ok(found)
 }
