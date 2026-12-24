@@ -276,3 +276,21 @@ async fn a_restored_device_that_was_removed_learns_which_space_holds_its_work() 
     drop((a, alice, bob, members));
     broker.shutdown().await;
 }
+
+/// Whoever starts a daemon in a directory that something else holds reads what is in its way.
+#[tokio::test]
+async fn an_installation_that_does_not_open_says_what_is_in_the_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = governance::keys(dir.path()).await;
+    let Err(error) = rtkd_core::endpoint::EndpointRuntime::open(dir.path()).await else {
+        panic!("opened with a key store that somebody else holds");
+    };
+    assert_eq!(
+        error.to_string(),
+        "failed: this installation's key store: key file is in use by another key store"
+    );
+    drop(held);
+    rtkd_core::endpoint::EndpointRuntime::open(dir.path())
+        .await
+        .unwrap();
+}
