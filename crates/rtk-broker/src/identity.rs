@@ -615,7 +615,7 @@ where
     use rtk_identity::{DeviceSetChange, IdentityRecord};
     shared.journals.require_not_fail_closed()?;
     let refused = || BrokerError::refused(Outcome::NotAdmitted);
-    let now = shared.now();
+    let expired = || BrokerError::refused(Outcome::PolicyInputStale);
     let principal = match &appeal {
         RecoveryAppeal::Read(read) => read.statement.principal,
         RecoveryAppeal::Object(veto) => veto.statement.principal,
@@ -629,7 +629,12 @@ where
     if revoked.is_some() || !journal_homed_here(shared, principal).await? {
         return Err(refused());
     }
+    // What is checked here still holds when it is journaled, also after waiting for others.
+    let lock = shared.scope_lock(scope);
+    let _serial = lock.lock().await;
+    let now = shared.now();
     let recoveries = recoveries(shared, principal).await?;
+    let mut until = None;
     let record = match appeal {
         RecoveryAppeal::Read(read) => {
             let window = shared.limits.replay_window_ms;
@@ -657,18 +662,21 @@ where
         }
         RecoveryAppeal::Object(veto) => {
             let of = |announced: &&Announced| {
-                now < announced.event.window_ends()
-                    && announced
-                        .event
-                        .digest()
-                        .is_ok_and(|digest| digest == veto.statement.change)
+                announced
+                    .event
+                    .digest()
+                    .is_ok_and(|digest| digest == veto.statement.change)
             };
-            recoveries
+            let announced = recoveries
                 .announced
                 .iter()
                 .find(of)
-                .and_then(|announced| announced.signer(&veto))
+                .filter(|announced| announced.signer(&veto).is_some())
                 .ok_or_else(refused)?;
+            if now >= announced.event.window_ends() {
+                return Err(expired());
+            }
+            until = Some(announced.event.window_ends());
             IdentityRecord::DeviceVeto(veto)
         }
         RecoveryAppeal::Remove(removal) => {
@@ -706,7 +714,11 @@ where
     let event = rtk_identity::IdentityEvent::Record(record)
         .to_authority()
         .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
-    let receipt = journal(shared, principal, &event).await?.receipt;
+    let receipt = journal_locked(shared, principal, &event).await?.receipt;
+    // Its readers go by the time it was journaled at.
+    if until.is_some_and(|until| receipt.statement.sequenced_at >= until) {
+        return Err(expired());
+    }
     Ok(vec![IdentityLogEntry { receipt, event }])
 }
 
@@ -836,12 +848,26 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    let lock = shared.scope_lock(Scope::Principal(principal));
+    let _serial = lock.lock().await;
+    journal_locked(shared, principal, event).await
+}
+
+/// [`journal`] for a caller that holds the lock of the principal's scope, because what it checked
+/// must still hold when the event is journaled.
+pub(crate) async fn journal_locked<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    principal: rtk_types::PrincipalId,
+    event: &AuthorityEvent,
+) -> BrokerResult<IdentityReceipt>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
     if encode(event)?.len() > MAX_EVENT_BYTES {
         return Err(BrokerError::refused(Outcome::Malformed));
     }
     let scope = Scope::Principal(principal);
-    let lock = shared.scope_lock(scope);
-    let _serial = lock.lock().await;
     // A revoked principal stays revoked: its credential is left to lapse (§4.1, §4.7). One that a
     // clock far ahead renewed is taken by nobody whose clock is right, so it is not journaled.
     if let Some(renewed) = renewed_credential(event)

@@ -747,7 +747,13 @@ async fn appealed(env: Env) {
         IdentityEvent, IdentityRecord, RecoveryAnnouncement, RecoveryEventKind, recovery_event,
     };
     use rtk_proto::{Admitter, ControllerSet, KeyMaterial, Signed};
-    let broker = env.start(Start::default()).await;
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
     let founder = env.org.identity();
     let principal = founder.principal;
     let device = |admitted_by, signer: &rtk_crypto::SigningKey| {
@@ -915,6 +921,14 @@ async fn appealed(env: Env) {
     assert!(appeal(remove(&further, &thief)).await.is_none());
     assert!(appeal(remove(&phone, &further)).await.is_none());
     assert_eq!(appeal(remove(&phone, &thief)).await.unwrap().len(), 1);
+
+    // Whoever objects too late is told so, and nobody else learns that there was anything.
+    clock.advance(rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW);
+    for (late, status) in [(&further, 410), (&stranger, 404)] {
+        let body = rtk_codec::to_vec(&object(late, digest)).unwrap();
+        let reply = https.request("POST", "/v1/recovery", body, &[]).await;
+        assert_eq!(reply.status, status);
+    }
 }
 
 /// The identity authority that certified a principal expels it (§4.1, §4.7), and nobody else does:
