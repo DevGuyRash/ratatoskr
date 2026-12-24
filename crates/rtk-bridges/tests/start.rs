@@ -61,6 +61,7 @@ struct Journey {
 impl Journey {
     async fn new() -> Self {
         let s = Scenario::new().await;
+        s.bridge_knows_handles().await;
         s.adopted().await;
         let events = Arc::new(Events::default());
         let service = Service {

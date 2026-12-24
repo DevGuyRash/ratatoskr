@@ -119,3 +119,176 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
     assert!(round.attachments.is_empty() || round.attachments[0].mirror.is_err());
     assert_eq!(s.fake.count(), 2);
 }
+
+/// Counts what an installed service shows its operator.
+#[derive(Clone, Default)]
+struct Shown(Arc<std::sync::atomic::AtomicUsize>);
+impl tracing::Subscriber for Shown {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "rtk_service" && *metadata.level() <= tracing::Level::WARN
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Whoever attached the bridge was told that it is attached. Why it does not join is in its log:
+/// once, however many rounds find the same invitation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bridge_says_once_why_it_does_not_answer_an_invitation() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
+    let shown = Shown::default();
+    let _guard = tracing::subscriber::set_default(shown.clone());
+    let lines = || shown.0.load(Ordering::SeqCst);
+    for (invitation, said) in [(vec![1], 1), (vec![2], 2)] {
+        let _: rtk_broker::wire::Accepted =
+            s.a.request(
+                &rtk_broker::wire::BridgeHandoffSubmit {
+                    space: s.space,
+                    registration: s.id,
+                    invitation: Some(invitation),
+                    offer: None,
+                    welcome: None,
+                    recipient: Some(s.member.principal),
+                },
+                sdk::WAIT,
+            )
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            let served = s.bridge.serve_handoffs(s.space).await.unwrap();
+            assert!(served.answered.is_empty());
+            assert_eq!(lines(), said);
+        }
+    }
+    // One it can read is answered all the same.
+    rtk_bridges::attach::invite(&s.alice.endpoint, &s.a, None, &s.attacher)
+        .await
+        .unwrap();
+    let served = s.bridge.serve_handoffs(s.space).await.unwrap();
+    assert_eq!(served.answered, [s.id]);
+    assert_eq!(lines(), 2);
+}
+
+/// What a bridge sends back in place of its own answer, or that answer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sent {
+    CardOfSomebodyElse,
+    /// A card without what the log shows proves none of its devices.
+    CardWithoutProof,
+    AnswerToAnotherAttachment,
+    Genuine,
+}
+
+/// The attacher learns who the bridge is from the bridge's own answer. An answer with another card,
+/// or to the invitation of another attachment, admits nobody and introduces nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_attacher_takes_only_the_answer_and_card_of_the_bridge_it_attached() {
+    let _serial = SERIAL.lock().await;
+    for sent in [
+        Sent::CardOfSomebodyElse,
+        Sent::CardWithoutProof,
+        Sent::AnswerToAnotherAttachment,
+        Sent::Genuine,
+    ] {
+        Box::pin(answered_with(sent)).await;
+    }
+}
+/// What the bridge says of its operator before it consents to join `space`.
+async fn declares_operator(s: &Scenario, space: rtk_types::SpaceId) {
+    use rtk_labels::inventory::{
+        Destination, DestinationId, DestinationKind, EgressDeclaration, Placement,
+    };
+    let mut destination = Destination {
+        id: DestinationId([0; 16]),
+        name: Platform::Slack.display_name().into(),
+        kind: DestinationKind::Bridge {
+            platform: Platform::Slack.name().into(),
+            mode: rtk_proto::BridgeMode::Mirror,
+        },
+        placement: Placement::Service {
+            operator: Some(world::OPERATOR.parse().unwrap()),
+            infrastructure: None,
+        },
+    };
+    destination.id = destination.expected_id().unwrap();
+    let bridge = &s.member.endpoint;
+    let declaration = EgressDeclaration {
+        space,
+        member: s.member.principal,
+        device: s.member.device,
+        policy_generation: rtk_types::Generation(0),
+        issued_at: bridge.now(),
+        refresh_interval: rtk_types::DurationMs::from_days(1),
+        destinations: vec![destination],
+        persists_plaintext_to_disk: true,
+        user_backup: false,
+        backup_includes_custodian_keys: false,
+        unmediated_paths: Vec::new(),
+        unknown_paths: Vec::new(),
+    };
+    bridge.prepare_join_egress(declaration).await.unwrap();
+}
+async fn answered_with(sent: Sent) {
+    let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
+    let (alice, bridge) = (&s.alice.endpoint, &s.member.endpoint);
+    let team = s.world.pki.template(rtk_policy::SpaceTemplate::Team);
+    let elsewhere = alice.create_space(team, rtk_sdk::SpaceKind::Group).await;
+    let elsewhere = elsewhere.unwrap();
+
+    // The broker keeps the first answer to an invitation, so this one is made beside it.
+    let read = rtk_broker::wire::BridgeHandoffRead { space: s.space };
+    let left: rtk_broker::wire::BridgeHandoffs = s.m.request(&read, sdk::WAIT).await.unwrap();
+    let mut handoff = rtk_codec::from_slice(&left.invitations[0].1).unwrap();
+    let mut space = s.space;
+    if sent == Sent::AnswerToAnotherAttachment {
+        let invited = alice.invite_handoff(None, elsewhere, s.member.principal);
+        (handoff, space) = (invited.await.unwrap(), elsewhere);
+    }
+    declares_operator(&s, space).await;
+    let offer = match bridge.consider_handoff(None, space, handoff).await.unwrap() {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        _ => sdk::accept_from_airlock(&s.member, space).await,
+    };
+    let whose = match sent {
+        Sent::CardOfSomebodyElse => &s.bob.endpoint,
+        _ => bridge,
+    };
+    let card = whose.own_card(None).await.unwrap();
+    let mut answer = serde_json::to_value(rtk_bridges::attach::Answer { offer, card }).unwrap();
+    if sent == Sent::CardWithoutProof {
+        answer["card"]["facts"]["kt"] = serde_json::json!([]);
+    }
+    let answer: rtk_bridges::attach::Answer = serde_json::from_value(answer).unwrap();
+    let submit = rtk_broker::wire::BridgeHandoffSubmit {
+        space: s.space,
+        registration: s.id,
+        invitation: None,
+        offer: Some(rtk_codec::to_vec(&answer).unwrap()),
+        welcome: None,
+        recipient: None,
+    };
+    let _: rtk_broker::wire::Accepted = s.m.request(&submit, sdk::WAIT).await.unwrap();
+
+    let admitted =
+        rtk_bridges::attach::admit_offers(alice, &s.a, None, &s.attacher_store, s.space).await;
+    if sent == Sent::Genuine {
+        assert_eq!(admitted.unwrap(), [s.id]);
+        return;
+    }
+    assert!(admitted.map_or(true, |admitted| admitted.is_empty()));
+    let met = alice.identity_facts(s.member.principal).await;
+    assert!(met.is_err(), "{sent:?} introduced the bridge");
+    for space in [s.space, elsewhere] {
+        let info = alice.space_info(space).await.unwrap();
+        assert!(!info.members.contains(&s.member.principal), "{sent:?}");
+    }
+}

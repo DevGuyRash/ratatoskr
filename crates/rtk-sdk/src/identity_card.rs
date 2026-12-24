@@ -41,6 +41,8 @@ const MAX_WELCOME: usize = 768 * 1024;
 pub(crate) const TREE: usize = 1024;
 /// The most a newcomer takes in of cards left at the broker.
 const MAX_STORED: u64 = 64 * 1024 * 1024;
+/// The most cards an invitation brings: one for each signer [`for_invitation`] names.
+const MAX_INVITATION: usize = 3;
 /// How long an exchange can take (§12.9), so how long a Welcome may wait for its reader.
 const EXCHANGE: DurationMs = DurationMs::from_days(14);
 /// How long cards stay at the broker: a Welcome of the first half of that time can name them.
@@ -479,6 +481,9 @@ impl Endpoint {
         invitation: &crate::Invitation,
         cards: Vec<IdentityCard>,
     ) -> Result<()> {
+        if cards.len() > MAX_INVITATION {
+            return Err(Outcome::Malformed.into());
+        }
         self.run_changed(move |ctx| cards.into_iter().try_for_each(|card| card.take(ctx)))
             .await?;
         let Some(kt) = kt else {
@@ -512,6 +517,68 @@ impl Endpoint {
             Ok(())
         })
         .await
+    }
+
+    /// This endpoint's own card, for somebody who may never have met it. `kt` is where it reads what
+    /// the log shows of itself; `policy-input-stale` until that is this device, because nobody would
+    /// believe the card before.
+    pub async fn own_card(&self, kt: Option<&KtSource>) -> Result<IdentityCard> {
+        if let Some(kt) = kt {
+            self.refresh_own_lookup(kt).await?;
+        }
+        self.run(move |ctx| {
+            if !IdentityCard::own_in_log(ctx)? {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            IdentityCard::own(ctx)
+        })
+        .await
+    }
+
+    /// Meet `invitee` by the card it sent with its answer. A card of anybody else introduces nobody.
+    pub async fn meet_invitee(&self, invitee: PrincipalId, card: IdentityCard) -> Result<()> {
+        if card.principal() != invitee {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        self.run_changed(move |ctx| card.learn(ctx)).await
+    }
+
+    /// Invite `invitee` to `space` by a way of the caller's own, with what a principal that never met
+    /// this one needs to check it ([`consider_handoff`](Self::consider_handoff)). It waits for the
+    /// log as [`own_card`](Self::own_card) does.
+    pub async fn invite_handoff(
+        &self,
+        kt: Option<&KtSource>,
+        space: SpaceId,
+        invitee: PrincipalId,
+    ) -> Result<crate::JoinHandoff> {
+        self.own_card(kt).await?;
+        self.run(move |ctx| {
+            let invitation = crate::space::invite(ctx, space, invitee, None)?;
+            let cards = for_invitation(ctx, &invitation.statement)?;
+            Ok(crate::JoinHandoff::Invitation(invitation, cards))
+        })
+        .await
+    }
+
+    /// Consider an invitation to `space` that [`invite_handoff`](Self::invite_handoff) made, from
+    /// somebody this endpoint may never have met. One to another space or for another principal
+    /// introduces nobody.
+    pub async fn consider_handoff(
+        &self,
+        kt: Option<&KtSource>,
+        space: SpaceId,
+        handoff: crate::JoinHandoff,
+    ) -> Result<crate::JoinDecision> {
+        let crate::JoinHandoff::Invitation(invitation, cards) = handoff else {
+            return Err(Outcome::Malformed.into());
+        };
+        let me = self.run(|ctx| ctx.principal()).await?;
+        if invitation.statement.space != space || invitation.statement.invitee != me {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        self.meet_inviter(kt, &invitation.statement, cards).await?;
+        self.consider_invitation(invitation).await
     }
 
     /// Get ready to admit `newcomer` to `space`: read from `kt` what the log has to show of it and

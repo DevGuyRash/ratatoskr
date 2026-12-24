@@ -167,6 +167,15 @@ impl Drop for Fresh {
     }
 }
 impl Base {
+    /// The bridge holds what the log says of Bob's and Carol's handles. It finds nobody by a handle it
+    /// has no such proof of, and no way of its own to get one (`docs/FOLLOWUPS.md`).
+    #[allow(dead_code)]
+    pub async fn bridge_knows_handles(&self) {
+        for member in [&self.bob, &self.carol] {
+            let facts = member.facts.clone();
+            self.member.endpoint.record_principal(facts).await.unwrap();
+        }
+    }
     /// A human who joins `space` only now and can read nothing said there before. Alice confirms
     /// that the audience grew.
     #[allow(dead_code)]
@@ -693,14 +702,8 @@ impl Base {
                 KeyCustody::OperatedBy(OPERATOR.parse().unwrap()),
             )
             .await;
-        for (x, y) in [
-            (&alice, &bob),
-            (&alice, &carol),
-            (&alice, &member),
-            (&bob, &carol),
-            (&bob, &member),
-            (&carol, &member),
-        ] {
+        // Nobody has met the bridge: whoever attaches it introduces it, as they have to anywhere.
+        for (x, y) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
             sdk::introduce(x, y).await;
         }
         let a = world.client(&alice).await;
@@ -953,7 +956,9 @@ impl Scenario {
         .unwrap();
         // The invitation and the bridge's consent cross the broker; the bridge is not yet a
         // member and the operator names the space it serves.
-        attach::invite(&alice.endpoint, a, &attacher).await.unwrap();
+        attach::invite(&alice.endpoint, a, None, &attacher)
+            .await
+            .unwrap();
         Box::new(Self {
             base: *base,
             id,

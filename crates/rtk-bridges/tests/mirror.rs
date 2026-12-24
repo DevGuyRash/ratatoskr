@@ -376,7 +376,12 @@ async fn a_bridge_detached_before_it_was_admitted_stays_out() {
     let read = rtk_broker::wire::BridgeHandoffRead { space: s.space };
     let held: rtk_broker::wire::BridgeHandoffs = s.a.request(&read, sdk::WAIT).await.unwrap();
     let (_, offer) = held.offers.into_iter().next().unwrap();
-    let offer: rtk_sdk::JoinOffer = rtk_codec::from_slice(&offer).unwrap();
+    let attach::Answer { offer, card } = rtk_codec::from_slice(&offer).unwrap();
+    s.alice
+        .endpoint
+        .meet_invitee(s.member.principal, card)
+        .await
+        .unwrap();
     attach::detach(&s.alice.endpoint, &s.a, &s.attacher)
         .await
         .unwrap();

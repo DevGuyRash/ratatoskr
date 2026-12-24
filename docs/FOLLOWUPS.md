@@ -466,6 +466,7 @@ The daemon creates, lists, opens, revokes and explains handles (L0), snapshots a
 - **No bridge has met a real provider.** The journeys (`rtkd-core/tests/bridge_platforms.rs`) run the shipped code inside the test against stand-ins for GitHub, Discord, SMS, Teams, Matrix and Telegram. [The milestones](../crates/rtkd-core/bridge-milestones.json) say what each was tested with.
 - **An ordinary install cannot run one,** because its custodian is SC-3. The journeys declare SC-2. On an installed service only Slack was tried, in the [system install](#linux-system-install)'s guest.
 - **The operator creates a bridge's credential in a space only the bridge belongs to** (PRD §17.3, §17.5): `up`, then `secret put` through the bridge's own API. Sealing it from a space of the operator's own has no journey.
+- **`talk name@org` finds nobody on a real bridge** (PRD §17.6; `counterpart` in `rtk-bridges/src/start.rs`). The bridge knows a handle only from the log's proof, and nothing fetches one for it. The tests hand it over.
 - **GitHub App tokens are not minted.** The operator creates a token.
 - **A Teams message is as sure as the connection that carried it** (PRD §17.3), because the token does not sign what comes with it.
 - **What a burn leaves on a platform.** GitHub's history keeps files, and Teams offers no request that removes them. The burn's result says so. The approval of such a bridge does not. On Slack and GitHub files go up before the text; if the answer is lost, a burn cannot name what that attempt left.
