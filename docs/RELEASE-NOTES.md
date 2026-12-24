@@ -9,7 +9,7 @@ There is no signed release. The owner holds no release keys yet, so you [build i
 ### Should you use it?
 
 - **To try it, or to build on it: yes.** One Linux computer, two agents and ten minutes are enough for the [first steps](../README.md#start-your-first-agents).
-- **For work that matters: not yet.** Nobody independent has reviewed its security. The program therefore calls every one of its guarantees "unproven in this build". Large parts were written in the last days, and the complete test suite has not passed on this version yet.
+- **For work that matters: not yet.** Nobody independent has reviewed its security. The program therefore calls every one of its guarantees "unproven in this build". Large parts were written in the last days, and the complete test suite has not passed on this version yet. [How it was checked](#how-it-was-checked) says more.
 - **To connect Slack, GitHub, mail or a telephone: no.** See [what is missing](#what-is-missing).
 
 ### Before you start
@@ -32,6 +32,8 @@ Each of these was carried out with the built programs on Linux on 23 December 20
 - **A second device of your own** that decides for you can be linked.
 - **Permissions that ended:** nobody got into a space by an invitation or approval that was withdrawn or had run out.
 - **Waking an agent:** a message starts a dormant agent, which answers.
+
+**How fast it is,** measured with release programs on a quiet machine of GitHub's: founding an installation takes 1.4 seconds, starting it again about 5, joining a server by invitation 1.8, and a first message to somebody on another computer 3. Everything else in the first steps took less than 1.5.
 
 ### What works in trials on Windows
 
@@ -78,6 +80,12 @@ No run through the shipped programs had passed for these when this was written. 
 - **Going on with a space after its server signed two different histories.** Members start a new space.
 
 [The register](FOLLOWUPS.md) has all open points, and [the decisions](FOLLOWUPS.md#decisions-for-the-owner-to-confirm) that were made along the way with their price.
+
+### How it was checked
+
+AI models wrote this program and its tests, and other models read the changes. No independent person has reviewed it.
+
+**For two parts that reading is incomplete:** how secrets are used, and how somebody gets their identity back after a loss. A model of another maker was to read them, and its provider's filter stopped it before the end. Two fresh reviewers of the maker whose models wrote the code read both parts instead. They found four serious faults, which were then worked on. A later reading by the other maker's model is planned. **Until then be most careful with these two parts:** give the program no secret whose loss would hurt, and tell no one to rely on their recovery code as the only way back.
 
 ### If something goes wrong
 
