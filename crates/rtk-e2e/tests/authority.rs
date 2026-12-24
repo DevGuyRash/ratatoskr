@@ -3,6 +3,8 @@
 #![cfg(unix)]
 #[path = "../../rtkd-core/tests/support/ops_l_api.rs"]
 mod api;
+#[path = "support/second_device.rs"]
+mod second_device;
 #[path = "support/authority.rs"]
 mod support;
 use rtk_authority::{EnrollmentBearer, IssueTicket};
@@ -3778,52 +3780,11 @@ fn ask(at: &Daemon, directory: &std::path::Path, args: &[&str]) -> serde_json::V
     value["reply"].clone()
 }
 
-/// The org's root declares that no agent runs where `principal` keeps its keys, on the machine of the
-/// stopped daemon in `state`. An org may classify its machines itself (§12.6); no shipped command
-/// brings such a declaration to one yet (`docs/FOLLOWUPS.md`).
-async fn declare_separated(org: &Org, state: &std::path::Path) {
-    let runtime = rtkd_core::endpoint::EndpointRuntime::open(state).await;
-    let runtime = runtime.unwrap();
-    let endpoint = runtime.endpoint();
-    let (identity, now) = (endpoint.identity().await.unwrap(), endpoint.now());
-    let device = identity.certificate.statement.device;
-    let held = endpoint.posture(device).await.unwrap();
-    let separation = rtk_types::ControllerSeparation::Cc2;
-    let credential = identity.credential.statement;
-    let posture = rtk_sdk::MemberPosture {
-        principal: credential.principal_id,
-        device,
-        generation: held.map_or(rtk_types::Generation(1), |held| {
-            rtk_types::Generation(held.statement.generation.0 + 1)
-        }),
-        at: now,
-        expires: now.saturating_add(DurationMs::from_days(1)),
-        declaration: rtk_policy::MemberDeclaration {
-            controller_separation: separation,
-            ..Default::default()
-        },
-        controllers: credential
-            .controller_set
-            .unwrap()
-            .keys()
-            .iter()
-            .cloned()
-            .map(|key| rtk_sdk::ControllerLocation {
-                key,
-                separation,
-                on_agent_host: false,
-            })
-            .collect(),
-        issued: None,
-    };
-    let posture = Signed::sign(posture, &org.root).unwrap();
-    endpoint.record_posture(posture).await.unwrap();
-}
-
 /// An org's operator hands the ticket for an agent the org manages over by link (§4.2, §13.5). The
-/// box behind the URL opens nothing by itself. Once the link's creator compared the code, on a
-/// machine its agents cannot drive (§20.1), the new machine gets what opens the ticket, takes it to
-/// the org's enrollment service, and is the agent, admitted by the org.
+/// box behind the URL opens nothing by itself. The link's creator compares the code on a device their
+/// agents cannot drive (§20.1), which they link for it and the org's authority declares (§12.9). Then
+/// the new machine gets what opens the ticket, takes it to the org's enrollment service, and is the
+/// agent, admitted by the org.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_enrollment_link_hands_an_orgs_ticket_to_the_machine_its_creator_compared() {
     use serde_json::json;
@@ -3841,6 +3802,7 @@ async fn an_enrollment_link_hands_an_orgs_ticket_to_the_machine_its_creator_comp
     };
     let (creator, agents) = (machine(), machine());
     let human = enroll_approver(&mut org, &service, creator.path()).await;
+    support::keep_controllers(creator.path(), &human);
     // Whoever this authority enrolls gets the word of its log with the identity. The new machine
     // believes the link's creator by that alone.
     let of = rtk_kt::LookupIdentifier::Principal(human.principal);
@@ -3967,42 +3929,56 @@ async fn an_enrollment_link_hands_an_orgs_ticket_to_the_machine_its_creator_comp
     let shown = result.proposal.decode().unwrap();
     let rendered = rtk_sdk::render_proposal(&shown).unwrap();
     assert!(rendered.text.contains(waiting["code"].as_str().unwrap()));
-    let confirm = |host: &Daemon| {
-        let confirmation = Signed::sign(
-            rtk_proto::CeremonyConfirmation {
-                proposal,
-                class: shown.class,
-                decision: rtk_proto::CeremonyDecision::Confirm,
-                rendered: rendered.digest,
-                channel: rtk_proto::CeremonyChannel::SeparateDevice,
-                device: human.device,
-                confirmed_at: SystemClock.now(),
-            },
-            &human.device_key,
-        )
-        .unwrap();
-        let confirm = rtk_api::dto::ConfirmRequest {
-            secret_grants: Vec::new(),
-            confirmation: Some(rtk_api::dto::Rce::new(&confirmation).unwrap()),
+    let confirmation = Signed::sign(
+        rtk_proto::CeremonyConfirmation {
             proposal,
-        };
-        let confirm = serde_json::to_string(&confirm).unwrap();
-        ask(host, creator.path(), &["confirm", "--args", &confirm])
+            class: shown.class,
+            decision: rtk_proto::CeremonyDecision::Confirm,
+            rendered: rendered.digest,
+            channel: rtk_proto::CeremonyChannel::SeparateDevice,
+            device: human.device,
+            confirmed_at: SystemClock.now(),
+        },
+        &human.device_key,
+    )
+    .unwrap();
+    let confirm = rtk_api::dto::ConfirmRequest {
+        secret_grants: Vec::new(),
+        confirmation: Some(rtk_api::dto::Rce::new(&confirmation).unwrap()),
+        proposal,
     };
+    let confirm = serde_json::to_string(&confirm).unwrap();
     // An agent could have given that answer, whatever the device says of its channel. The creator
     // is told what it takes, and the code can still be confirmed.
-    let refused = confirm(&host);
+    let refused = at(&["confirm", "--args", &confirm]);
     assert_eq!(refused["outcome"], "separation-required", "{refused}");
     let reason = refused["reason"].as_str().unwrap();
     assert!(reason.contains("rtkd device join"), "{reason}");
-    host.stop().await;
-    declare_separated(&org, creator.path()).await;
-    let host = Daemon::start(creator.path()).await;
-    let up = ["up", "--broker", &provision.endpoint];
-    let connected = ask(&host, creator.path(), &up);
-    assert_eq!(connected["status"], "completed", "{connected}");
-    let confirmed = confirm(&host);
-    assert_eq!(confirmed["outcome"], "durably-queued", "{confirmed}");
+
+    let rtkd = support::binary();
+    let pocket = tempfile::tempdir().unwrap();
+    let phone = second_device::SecondDevice::new(&pocket.path().join("phone"), None);
+    let done = |args: &[&str]| {
+        let mut reply = at(args);
+        assert_eq!(reply["status"], "completed", "{args:?}: {reply}");
+        reply["result"].take()
+    };
+    let admit = phone.join(&rtkd, &done(&["enroll", "--add-device"]));
+    phone.finish(&rtkd, &done(&admit.each_ref().map(String::as_str)));
+    assert_eq!(org.kt_devices(&service, human.principal).await.len(), 2);
+    let get = json!({ "proposal": waiting["proposal"] }).to_string();
+    let proposal = done(&["proposal", "get", "--args", &get]);
+    let (_, confirmation) = phone.confirm(&rtkd, "confirm", &proposal.to_string());
+    // It counts once the creator's daemon has read what the authority declares of the phone.
+    wait_for(|| async {
+        let confirmed = at(&["confirm", "--args", &confirmation]);
+        if confirmed["outcome"] != "durably-queued" {
+            assert_eq!(confirmed["outcome"], "separation-required", "{confirmed}");
+            return None;
+        }
+        Some(())
+    })
+    .await;
 
     let credential: rtk_api::dto::Rce<Signed<rtk_proto::PrincipalCredential>> =
         wait_for(|| async {
