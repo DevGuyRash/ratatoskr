@@ -641,7 +641,7 @@ async fn introduced(
             Outcome::NotFound,
             Some(proposal),
             Some(
-                "nobody with this identity takes introductions at your server; this version cannot invite people whose server is another organization's",
+                "nobody with this identity takes introductions at your server or at a partner organization's. If their server is another organization's, whoever runs yours can list it as a partner with `rtkd org-root partners`",
             ),
         );
     }

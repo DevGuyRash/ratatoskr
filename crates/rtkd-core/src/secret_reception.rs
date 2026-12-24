@@ -301,7 +301,7 @@ async fn accept(
     let facts = AcceptFacts {
         creator_root: rtk_policy::CapabilityRoot::from_bytes(stated.root),
         space: stated.space,
-        sequencer: Some(sdk.secret_sequencer_key()),
+        sequencer: Some(sdk.sequencer_key(stated.space).await.map_err(domain)?),
         twin_of: None,
         origin: stated.origin,
         relay_signers,

@@ -157,7 +157,7 @@ async fn deliver<G: Gate + 'static>(
         .config()
         .credential
         .ok_or_else(|| Error::refused(Outcome::CapabilityAbsent, "notify credential handle"))?;
-    let (profile, origin) = profile(&usable(context, handle)?, "notify")?;
+    let (profile, origin) = profile(&usable(context, handle).await?, "notify")?;
     let sender = Sender::new(
         runtime.endpoint().clone(),
         client,
@@ -339,7 +339,7 @@ impl<G: Gate> SecretUse<G> {
         for uses in due {
             let told = async {
                 let runtime = self.context.endpoint()?;
-                let record = usable(&self.context, uses.handle)?;
+                let record = usable(&self.context, uses.handle).await?;
                 crate::ops::secret::queue_rejections(runtime.endpoint(), record.space, &uses).await
             };
             if let Err(error) = told.await {
@@ -445,7 +445,7 @@ impl<G: Gate> SecretUse<G> {
         verdict: bool,
     ) -> Result<()> {
         let runtime = self.context.endpoint()?;
-        let record = usable(&self.context, ledger.statement.handle)?;
+        let record = usable(&self.context, ledger.statement.handle).await?;
         if verdict {
             return crate::ops::secret::queue_ledger(runtime.endpoint(), record.space, ledger)
                 .await

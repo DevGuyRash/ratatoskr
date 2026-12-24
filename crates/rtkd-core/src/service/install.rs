@@ -96,6 +96,8 @@ pub struct SystemInstaller {
     /// The key-transparency log of the organization a service enrolls in (`KtTrust`), when that
     /// is another than the one it makes for itself.
     pub kt_trust: BTreeMap<Service, PathBuf>,
+    /// The signed list of partner organizations a service trusts (`Signed<PartnerList>`, §18.1).
+    pub partner_orgs: BTreeMap<Service, PathBuf>,
 }
 
 /// A file to put in place, by absolute path.
@@ -268,13 +270,19 @@ fn decoded<T: serde::Serialize + for<'de> serde::Deserialize<'de>>(bytes: &[u8])
 /// The configuration an administrator gave earlier, which stays unless this run replaces it.
 fn configured(path: &Path) -> bool {
     path.parent() == Some(Path::new(CONFIGURATION))
-        && ["bridge-", "network-", "broker-", "kt-trust-"]
-            .iter()
-            .any(|kind| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with(kind))
-            })
+        && [
+            "bridge-",
+            "network-",
+            "broker-",
+            "kt-trust-",
+            "partner-orgs-",
+        ]
+        .iter()
+        .any(|kind| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(kind))
+        })
 }
 
 impl SystemInstaller {
@@ -426,6 +434,11 @@ impl SystemInstaller {
                 .map_err(|outcome| Error::refused(outcome, "key-transparency trust"))?;
             put(service.configured("kt-trust", "rce"), bytes, 0o644);
         }
+        for (service, path) in &self.partner_orgs {
+            let bytes = source(path, MAX_FILE)?;
+            crate::partners::decode(&bytes)?;
+            put(service.configured("partner-orgs", "rce"), bytes, 0o644);
+        }
         let generated = SystemInstall::generate(&SystemInstallRequest {
             executable: executable(),
             services: services.clone(),
@@ -488,6 +501,7 @@ impl SystemInstaller {
             .keys()
             .chain(self.brokers.keys())
             .chain(self.kt_trust.keys())
+            .chain(self.partner_orgs.keys())
             .any(|service| !services.contains(service))
         {
             return Err(Error::refused(Outcome::NotFound, "installed service"));

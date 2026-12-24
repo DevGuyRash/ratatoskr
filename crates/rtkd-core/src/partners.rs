@@ -1,0 +1,169 @@
+//! The partner organizations an administrator trusts beside their own (PRD §18.1: "trust between
+//! orgs is explicit: pinned roots plus witnessed KT"): signing the list, installing it, and giving
+//! it to every endpoint of an installation at its start.
+//!
+//! The list is one public file. The holder of the org's root signs it from the connection files
+//! the partners' operators handed out ([`crate::org_root::partners`],
+//! [`crate::founded_root::partners`]), and each machine of the org installs it ([`install`]). A new
+//! list replaces the whole earlier one, so an empty one removes every partner.
+use crate::{Error, Result, org_root, secret_confirmation::DeviceInput};
+use rtk_crypto::SigningKey;
+use rtk_proto::Signed;
+use rtk_sdk::{Endpoint, PartnerList, provision::Connection};
+use rtk_types::{HasOutcome, OrgId, Outcome};
+use std::path::{Path, PathBuf};
+
+/// The installed list in a state directory.
+pub const FILE: &str = "partner-orgs.rce";
+/// The largest list read: what a system installation keeps of one file.
+const MAX_LIST: usize = 1024 * 1024;
+
+fn domain(error: impl HasOutcome) -> Error {
+    Error::refused(error.outcome(), "list of partner organizations")
+}
+
+/// The list in `bytes`, whose parts hold together. Whether its signature counts is for an endpoint
+/// to say, which knows how the root of its org changed.
+pub(crate) fn decode(bytes: &[u8]) -> Result<Signed<PartnerList>> {
+    let list: Signed<PartnerList> = rtk_codec::from_slice(bytes)
+        .map_err(|_| Error::malformed("list of partner organizations"))?;
+    list.statement.validate().map_err(domain)?;
+    Ok(list)
+}
+
+fn read(path: &Path) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_LIST as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_LIST {
+        return Err(Error::malformed(
+            "size of the list of partner organizations",
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+/// Show the partners that `files` describe, sign them as the whole list of `org` once a person
+/// confirmed it, and write the list to `out`.
+pub(crate) async fn sign(
+    input: &mut DeviceInput,
+    org: OrgId,
+    root: &SigningKey,
+    files: &[PathBuf],
+    out: &Path,
+) -> Result<()> {
+    let partners = files
+        .iter()
+        .map(|file| crate::connection::read(file))
+        .collect::<Result<Vec<_>>>()?;
+    let list = PartnerList { org, partners };
+    list.validate().map_err(domain)?;
+    org_root::confirmed(input, rendered(&list)?).await?;
+    let shown = list
+        .partners
+        .iter()
+        .map(|partner| {
+            Ok(serde_json::json!({
+                "organization": partner.broker.anchor.org,
+                "domain": partner.domain(),
+                "fingerprint": partner.fingerprint().map_err(domain)?,
+            }))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let bytes = rtk_codec::to_vec(&Signed::sign(list, root).map_err(domain)?).map_err(domain)?;
+    if bytes.len() > MAX_LIST {
+        return Err(Error::malformed(
+            "size of the list of partner organizations",
+        ));
+    }
+    let out = std::path::absolute(out)?;
+    org_root::write(&out, &bytes)?;
+    org_root::print(&serde_json::json!({
+        "organization": org,
+        "partners": shown,
+        "list": out,
+        "steps": "On every machine of this organization, run `rtk install --partner-orgs <list>` and restart its daemon; for a system installation, run `rtkd install --system --partner-orgs <service>=<list>`. The partner's operator does the same with a list that names this organization, and the two servers have to peer.",
+    }))
+}
+
+fn rendered(list: &PartnerList) -> Result<String> {
+    if list.partners.is_empty() {
+        return Ok(format!(
+            "The organization {} trusts no partner organization any more. Its people cannot share spaces with anybody of another server.",
+            list.org
+        ));
+    }
+    let mut text = format!(
+        "The organization {} trusts these partner organizations, and no others. Compare each fingerprint with what its operator tells you in person or by phone.",
+        list.org
+    );
+    for partner in &list.partners {
+        text.push_str(&format!("\n{}", line(partner)?));
+    }
+    Ok(text)
+}
+
+fn line(partner: &Connection) -> Result<String> {
+    let watched = if partner.kt.witnesses.is_member_operated() {
+        "nobody but its operator watches its log".to_owned()
+    } else {
+        format!(
+            "{} witnesses watch its log",
+            partner.kt.witnesses.witnesses.len()
+        )
+    };
+    Ok(format!(
+        "{} ({}) at {}: {watched}. Fingerprint: {}",
+        partner.domain().unwrap_or("no domain"),
+        partner.broker.anchor.org,
+        partner.broker.endpoint,
+        partner.fingerprint().map_err(domain)?,
+    ))
+}
+
+/// Put the signed list in `file` in the place of the one in `state`. The daemon there takes it on
+/// at its next start.
+pub fn install(state: &Path, file: &Path) -> Result<()> {
+    let bytes = read(file)?
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "list of partner organizations"))?;
+    let list = decode(&bytes)?;
+    let org = crate::endpoint::own_org(state)?.ok_or_else(|| {
+        Error::refused(
+            Outcome::NotFound,
+            "this state directory belongs to no organization yet: connect it with `rtk connect`, or start it with `rtk up`, first",
+        )
+    })?;
+    if list.statement.org != org {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "another organization signed this list, so it says nothing about whom this one trusts",
+        ));
+    }
+    crate::connection::replace(state, FILE, &bytes)
+}
+
+/// The list installed in `state`.
+pub(crate) fn installed(state: &Path) -> Result<Option<Signed<PartnerList>>> {
+    read(&state.join(FILE))?
+        .map(|bytes| decode(&bytes))
+        .transpose()
+}
+
+/// Have `endpoint` trust the partners of `list` and no others. A list that does not count leaves it
+/// without partners, which `rtk daemon status` tells, and keeps nothing else from starting.
+pub(crate) async fn trust(endpoint: &Endpoint, list: Option<Signed<PartnerList>>) -> Result<()> {
+    let Err(error) = endpoint.trust_partners(list).await else {
+        return Ok(());
+    };
+    if endpoint.partners().await.map_err(domain)?.is_ok() {
+        // The list was not judged at all, so an earlier one could still count.
+        return Err(domain(error));
+    }
+    tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "the installed list of partner organizations does not count: nobody of another organization is trusted");
+    Ok(())
+}

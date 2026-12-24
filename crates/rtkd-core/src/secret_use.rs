@@ -110,12 +110,12 @@ struct Call {
     intent: [u8; 32],
 }
 impl Asked {
-    fn read(
+    async fn read(
         input: &SecretUseRequest,
         named: Result<Named>,
         context: &DispatchContext,
     ) -> Result<Self> {
-        let record = crate::bound_use::usable(context, input.handle)?;
+        let record = crate::bound_use::usable(context, input.handle).await?;
         if record.space != input.space {
             return Err(Error::refused(
                 Outcome::NotFound,
@@ -217,7 +217,7 @@ pub(crate) async fn use_secret(
             runner.standing(input.space, request).await,
             Ok(EffectStanding::NotDone)
         );
-    let asked = Asked::read(&input, named, &context);
+    let asked = Asked::read(&input, named, &context).await;
     if begun && !matches!(&asked, Ok(asked) if asked.journaled.is_some()) {
         return Err(recorded(&runner, input.space, request).await);
     }

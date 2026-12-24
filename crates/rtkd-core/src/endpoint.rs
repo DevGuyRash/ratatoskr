@@ -60,6 +60,8 @@ pub struct EndpointRuntime {
     root: rtk_crypto::VerifyingKey,
     /// What this endpoint pins, which the agents of its installation pin too.
     trust: Option<TrustAnchors>,
+    /// The partner orgs the administrator installed, which its agents trust too (§18.1).
+    partners: Option<Signed<rtk_sdk::PartnerList>>,
     /// The org's root and authority key, where they replaced those it was founded with (§18.6).
     replaced: Option<Arc<crate::org_root::Reissue>>,
     broker: Arc<Mutex<Option<BrokerSession>>>,
@@ -103,6 +105,8 @@ pub use rtk_sdk::provision::RemoteBrokerProvision;
 const AUTHORITY_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 /// How often an attached device asks its broker for changes of the org's root.
 const ORG_ROOT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often it reads the logs of the partner orgs it shares a space with.
+const PARTNER_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 /// How often it looks for messages that time alone made due.
 const REQUEST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -159,6 +163,8 @@ struct BrokerSession {
     /// The action-time checks of links and the screening of drop-box deposits (§13.8), which
     /// run for as long as the session does.
     _links: tokio_util::task::AbortOnDropHandle<()>,
+    /// Reads the logs of partner orgs (§18.1). A partner that answers slowly holds up nothing else.
+    _partners: tokio_util::task::AbortOnDropHandle<()>,
 }
 impl BrokerSession {
     fn new(
@@ -230,8 +236,20 @@ impl BrokerSession {
                 }
             }
         });
+        let follow = endpoint.clone();
+        let partners = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(PARTNER_LOG_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if let Err(error) = follow.refresh_partner_logs().await {
+                    tracing::debug!(outcome = %error.outcome(), "the partners' logs were not read");
+                }
+            }
+        });
         Self {
             _links: tokio_util::task::AbortOnDropHandle::new(links),
+            _partners: tokio_util::task::AbortOnDropHandle::new(partners),
             client,
             child,
             local,
@@ -400,6 +418,8 @@ impl EndpointRuntime {
                 }
             }
         }
+        let partners = crate::partners::installed(state_dir)?;
+        crate::partners::trust(&endpoint, partners.clone()).await?;
         // A device brings controller keys to its first enrollment. Afterwards it makes none: those
         // its principal's set names may be on another device (§12.9).
         if endpoint.identity().await.is_err() {
@@ -489,6 +509,7 @@ impl EndpointRuntime {
         runtime.keystore = Some(keystore);
         runtime.enrolls_as = who.clone();
         runtime.trust = Some(trust);
+        runtime.partners = partners;
         runtime.replaced = replaced.map(Arc::new);
         // What cannot be renewed leaves the daemon able to open and say so.
         if let Err(error) = crate::renewal::renew_own(&runtime).await {
@@ -572,6 +593,7 @@ impl EndpointRuntime {
             state_dir,
             root,
             trust: None,
+            partners: None,
             replaced: None,
             broker: Arc::new(Mutex::new(session)),
             keystore: None,
@@ -1445,11 +1467,13 @@ impl EndpointRuntime {
     ) -> Result<Self> {
         let directory = state_dir.to_owned();
         let release = self.release.clone();
+        crate::partners::trust(&endpoint, self.partners.clone()).await?;
         let mut runtime =
             Self::from_endpoint(endpoint, release, self.root, directory, None).await?;
         runtime.keystore = Some(keystore);
         runtime.installed = self.installed;
         runtime.trust = Some(self.agent_trust()?);
+        runtime.partners = self.partners.clone();
         runtime.save_bootstrap(runtime.endpoint.identity().await.map_err(domain)?)?;
         Ok(runtime)
     }
@@ -1959,6 +1983,18 @@ pub(crate) fn provisioned_network(
         Arc::new(PinnedDns { pinned, system }),
         tls,
     ))
+}
+
+/// The org the endpoint in `state` belongs to: the one whose broker it pins, or the one it founded.
+pub(crate) fn own_org(state: &Path) -> Result<Option<OrgId>> {
+    if let Some(provision) = load_remote_provision(state)? {
+        return Ok(Some(provision.anchor.org));
+    }
+    let founded = state.join(ORG_FILE);
+    if !founded.try_exists()? {
+        return Ok(None);
+    }
+    load_org(&founded).map(Some)
 }
 
 fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvision>> {

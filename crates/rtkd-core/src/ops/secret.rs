@@ -2529,6 +2529,8 @@ async fn confirm_reveal(
             "secret import activation",
         ));
     };
+    let sequencer = endpoint.endpoint().sequencer_key(record.space).await;
+    let sequencer = sequencer.map_err(domain)?;
     // The reveal credential is held by the confirming device the value is sealed to.
     let holder = key.to_bytes();
     let token = crate::secret_state::credential(
@@ -2545,7 +2547,7 @@ async fn confirm_reveal(
                 accept: rtk_custodian::protocol::AcceptFacts {
                     creator_root: record.creator.root,
                     space: record.space,
-                    sequencer: Some(endpoint.endpoint().secret_sequencer_key()),
+                    sequencer: Some(sequencer),
                     twin_of: None,
                     origin: rtk_proto::IngestOrigin::Import,
                     relay_signers: record.signers.clone(),

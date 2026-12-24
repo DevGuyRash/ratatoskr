@@ -337,8 +337,9 @@ async fn receiver<G: Gate + 'static>(
     if rtk_net::Destination::parse(&broker).is_ok_and(|broker| broker.host() == url.host()) {
         return Err(Error::denied("a bridge callback on the broker's host"));
     }
-    let verifying = |handle| -> Result<Transport<G>> {
-        let (profile, origin) = profile(&crate::bound_use::usable(context, handle)?, "verify")?;
+    let verifying = async |handle: SecretHandleId| -> Result<Transport<G>> {
+        let (profile, origin) =
+            profile(&crate::bound_use::usable(context, handle).await?, "verify")?;
         Ok(rtk_bridges::transport::CustodianPlatform::with_gate(
             uses.gate.clone(),
             origin,
@@ -393,7 +394,7 @@ async fn receiver<G: Gate + 'static>(
             let secret = inbound
                 .signing_secret
                 .ok_or_else(|| Error::malformed("GitHub webhook secret handle"))?;
-            mac = Secrets::Github(GithubSecret(verifying(secret)?));
+            mac = Secrets::Github(GithubSecret(verifying(secret).await?));
             Check::Signed(Verifier::Github {
                 registration: registration(
                     VerifiedProfile::github(source),
@@ -420,7 +421,7 @@ async fn receiver<G: Gate + 'static>(
             None => {
                 let credential = role.credential(context)?;
                 Check::Twilio {
-                    verify: verifying(credential)?,
+                    verify: verifying(credential).await?,
                     read,
                     credential,
                     url: inbound.url.clone(),
@@ -531,7 +532,7 @@ async fn round<G: Gate + 'static>(
     let runtime = context.endpoint()?;
     let client = runtime.sequencer().await?;
     let handle = role.credential(context)?;
-    let record = crate::bound_use::usable(context, handle)?;
+    let record = crate::bound_use::usable(context, handle).await?;
     let (profile, origin) = profile(&record, "send")?;
     let transport = Arc::new(CustodianPlatform::with_gate(
         uses.gate.clone(),

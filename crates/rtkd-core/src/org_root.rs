@@ -570,7 +570,26 @@ pub async fn cosign(directory: &Path) -> Result<()> {
 /// Declare the root in `directory` compromised since `since`.
 pub async fn compromise(directory: &Path, since: Timestamp) -> Result<()> {
     let mut input = DeviceInput::stdin();
-    let current: OrgTrust = carried(&mut input, "trust", "org trust").await?;
+    let (org, root) = present(&mut input, directory).await?;
+    let statement = RootCompromiseStatement {
+        org,
+        root: root.verifying_key(),
+        compromised_since: since,
+    };
+    declare(&mut input, statement, &root).await
+}
+
+/// Sign the list of the org's partners with the root in `directory` ([`crate::partners`]).
+#[cfg(any(unix, windows))]
+pub async fn partners(directory: &Path, files: &[std::path::PathBuf], out: &Path) -> Result<()> {
+    let mut input = DeviceInput::stdin();
+    let (org, root) = present(&mut input, directory).await?;
+    crate::partners::sign(&mut input, org, &root, files, out).await
+}
+
+/// The org whose trust a person hands in, and its present root from `directory`.
+async fn present(input: &mut DeviceInput, directory: &Path) -> Result<(OrgId, SigningKey)> {
+    let current: OrgTrust = carried(input, "trust", "org trust").await?;
     let root = held(key_store(directory)?.as_ref(), ROOT)?;
     if root.verifying_key() != current.anchor.root {
         return Err(Error::refused(
@@ -578,12 +597,7 @@ pub async fn compromise(directory: &Path, since: Timestamp) -> Result<()> {
             "the root in this directory is not the org's present root",
         ));
     }
-    let statement = RootCompromiseStatement {
-        org: current.anchor.org,
-        root: root.verifying_key(),
-        compromised_since: since,
-    };
-    declare(&mut input, statement, &root).await
+    Ok((current.anchor.org, root))
 }
 
 /// Sign and print that `root` is compromised, once a person confirmed it.

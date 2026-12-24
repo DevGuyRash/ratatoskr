@@ -942,8 +942,9 @@ mod implementation {
             &context.state_dir,
             mount.handle,
             principal,
-            endpoint.endpoint().secret_sequencer_key(),
-        )?;
+            endpoint.endpoint(),
+        )
+        .await?;
         let Some(payload) = record.payload.clone() else {
             return crate::api::reported(
                 OperationId::Run,
