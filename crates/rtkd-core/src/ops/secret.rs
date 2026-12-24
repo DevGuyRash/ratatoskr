@@ -468,6 +468,20 @@ async fn prepare_put(
     if metadata.origin == IngestOrigin::Import && !local {
         metadata.origin = IngestOrigin::ImportFromDevice;
     }
+    // Where the space asks for more than this device can give a use, its secret could never be used
+    // here (§6.15, §12.6).
+    if local {
+        endpoint
+            .endpoint()
+            .require_secret_enforcement(metadata.space)
+            .await
+            .map_err(|error| {
+                Error::refused(
+                    error.outcome(),
+                    "this space takes secrets only for members that confine what uses them, and this device cannot",
+                )
+            })?;
+    }
     let others: Vec<_> = metadata
         .recipients
         .iter()

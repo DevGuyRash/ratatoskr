@@ -299,7 +299,43 @@ pub struct SecretDeliveryConstraints {
     pub minimum_enforcement: Option<rtk_types::EnforcementClass>,
     pub contained_uses: Option<std::collections::BTreeSet<String>>,
 }
+impl SecretDeliveryConstraints {
+    /// Whether the use `name` of `class` may happen on a path of the enforcement class `path`
+    /// (§6.15, §12.6): `unsupported-for-recipient` below the space's minimum, `policy-denied` for
+    /// a contained use that it does not name.
+    pub fn admits(
+        &self,
+        path: rtk_types::EnforcementClass,
+        name: &str,
+        class: rtk_types::UseClass,
+    ) -> std::result::Result<(), Outcome> {
+        if self.minimum_enforcement.is_some_and(|least| path < least) {
+            return Err(Outcome::UnsupportedForRecipient);
+        }
+        if self.names(name, class) {
+            Ok(())
+        } else {
+            Err(Outcome::PolicyDenied)
+        }
+    }
+    fn names(&self, name: &str, class: rtk_types::UseClass) -> bool {
+        !crate::secret_consent::contained(class)
+            || self
+                .contained_uses
+                .as_ref()
+                .is_none_or(|named| named.contains(name))
+    }
+}
 impl Endpoint {
+    /// Refuse a space that takes S2 secrets only for members of an enforcement class this one
+    /// cannot give their uses.
+    pub async fn require_secret_enforcement(&self, space: rtk_types::SpaceId) -> Result<()> {
+        self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            check_minimum(ctx, record.policy.policy.min_s2_enforcement)
+        })
+        .await
+    }
     pub async fn secret_delivery_constraints(
         &self,
         space: rtk_types::SpaceId,
@@ -338,21 +374,33 @@ pub(crate) fn check_secret_constraints(
     uses: &[(String, rtk_types::UseClass)],
 ) -> Result<()> {
     let limits = constraints(ctx, record)?;
-    if let Some(minimum) = limits.minimum_enforcement {
-        let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
-            .ok_or(SdkError::Outcome(Outcome::UnsupportedForRecipient))?;
-        if posture.declaration.enforcement < minimum
-            || posture.declaration.custodian == rtk_types::CustodianClass::Sc3
-        {
-            return Err(Outcome::UnsupportedForRecipient.into());
-        }
-    }
-    if let Some(named) = limits.contained_uses
-        && uses
-            .iter()
-            .any(|(name, class)| crate::secret_consent::contained(*class) && !named.contains(name))
-    {
+    check_minimum(ctx, limits.minimum_enforcement)?;
+    if uses.iter().any(|(name, class)| !limits.names(name, *class)) {
         return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+/// Whether this member may hold S2 secrets where the space asks for `minimum`. The class counts on
+/// the path of use (§7.11): a member whose driver confines what uses a secret has X2 there, with
+/// the custody of the cell it runs in, whatever its agents reach by other paths.
+fn check_minimum(ctx: &Ctx<'_>, minimum: Option<rtk_types::EnforcementClass>) -> Result<()> {
+    let Some(minimum) = minimum else {
+        return Ok(());
+    };
+    if ctx
+        .inner
+        .confines_uses
+        .get()
+        .is_some_and(|confines| confines())
+    {
+        return Ok(());
+    }
+    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
+        .ok_or(SdkError::Outcome(Outcome::UnsupportedForRecipient))?;
+    if posture.declaration.enforcement < minimum
+        || posture.declaration.custodian == rtk_types::CustodianClass::Sc3
+    {
+        return Err(Outcome::UnsupportedForRecipient.into());
     }
     Ok(())
 }
