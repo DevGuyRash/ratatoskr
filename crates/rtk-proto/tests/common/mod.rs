@@ -751,6 +751,15 @@ pub fn controller_bodies() -> Vec<(&'static str, ControllerStatementBody)> {
             },
         ),
         (
+            "mention-pull",
+            ControllerStatementBody::MentionPull {
+                space: space(),
+                sender: principal(),
+                base: 2,
+                expiry: at(86_400_000),
+            },
+        ),
+        (
             "bridge-opt-in",
             ControllerStatementBody::BridgeOptIn {
                 target: BridgeTarget::Attachment(RegistrationId::from_bytes([36; 16])),

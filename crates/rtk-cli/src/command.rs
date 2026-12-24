@@ -1120,6 +1120,14 @@ pub enum ConsentCommand {
         #[arg(long)]
         code: Option<String>,
     },
+    /// Let mentions by a member of a space reach your agent (`--agent NAME`) in threads there that it
+    /// does not follow, for 30 days. It shows what that means; repeat it with the printed code.
+    AllowPull {
+        space: rtk_types::SpaceId,
+        principal: rtk_types::PrincipalId,
+        #[arg(long)]
+        code: Option<String>,
+    },
     #[command(flatten)]
     Operation(ConsentOperation),
 }
@@ -1141,7 +1149,7 @@ impl ConsentCommand {
         match self {
             Self::Review { .. } => OperationId::ConsentReplace,
             Self::Block { .. } => OperationId::ConsentNarrow,
-            Self::Widen { .. } => OperationId::ConsentLoosen,
+            Self::Widen { .. } | Self::AllowPull { .. } => OperationId::ConsentLoosen,
             Self::Operation(command) => command.request().0,
         }
     }
@@ -3433,6 +3441,18 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                 rtkd_core::consent::Step::Widen {
                     space,
                     value: to.into(),
+                    code,
+                },
+            ))),
+            ConsentCommand::AllowPull {
+                space,
+                principal,
+                code,
+            } => Ok(Some(consent_step(
+                operation,
+                rtkd_core::consent::Step::AllowPull {
+                    space,
+                    sender: principal,
                     code,
                 },
             ))),

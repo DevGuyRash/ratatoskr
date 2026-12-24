@@ -1912,9 +1912,11 @@ pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         ControllerStatementBody::BridgeOptIn { target, expiry, .. } => {
             crate::consent_review::bounded_opt_in(ctx, target, *expiry)?;
         }
-        // It is decided in the order of its space, not in the identity journal
-        // ([`Endpoint::widen_derivative_consent`]).
-        ControllerStatementBody::DerivativeLoosen { .. } => {
+        // The one is decided in the order of its space, the other at this endpoint alone, and neither
+        // in the identity journal ([`Endpoint::widen_derivative_consent`],
+        // [`Endpoint::accept_mention_pull`]).
+        ControllerStatementBody::DerivativeLoosen { .. }
+        | ControllerStatementBody::MentionPull { .. } => {
             return Err(Outcome::PolicyDenied.into());
         }
         _ => {}
@@ -1988,6 +1990,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         | ControllerStatementBody::Veto { .. }
         | ControllerStatementBody::AskAnswer { .. }
         | ControllerStatementBody::DerivativeLoosen { .. }
+        | ControllerStatementBody::MentionPull { .. }
         | ControllerStatementBody::Reveal { .. } => {}
     }
     Ok(())
