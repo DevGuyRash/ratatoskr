@@ -67,6 +67,18 @@ pub(crate) fn find(tx: &Tx<'_>, org: OrgId) -> Result<Option<Connection>> {
     tx.get(kind::PARTNER_ORG, org.as_bytes())
 }
 
+/// Whether `principal` is of an org this endpoint trusts no longer. Somebody it holds nothing of is
+/// judged elsewhere.
+pub(crate) fn parted(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<bool> {
+    match crate::facts::load(ctx.tx, principal)? {
+        Some(facts) => {
+            let org = facts.credential.statement.org;
+            Ok(!crate::trust::pins(ctx.tx, &ctx.inner.trust, org)?)
+        }
+        None => Ok(false),
+    }
+}
+
 /// The root of the partner `org` as the installed list pins it.
 pub(crate) fn root(tx: &Tx<'_>, org: OrgId) -> Result<Option<OrgRoot>> {
     find(tx, org)?

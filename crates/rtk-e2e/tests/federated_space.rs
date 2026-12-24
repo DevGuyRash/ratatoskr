@@ -427,6 +427,31 @@ async fn a_partner_taken_off_the_list_is_followed_no_longer() {
     world.close([alice, bob]).await;
 }
 
+/// The administrator of the space's own org ends the partnership. The space goes on, and what the
+/// former partner's person writes there is no longer taken in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_former_partners_person_is_a_stranger_in_a_space_at_home() {
+    logged();
+    let world = World::peered().await;
+    let (alice, bob, space) = together(&world, false).await;
+    talk(&alice, &bob, space).await;
+    let endpoint = &alice.member.endpoint;
+    endpoint.trust_partners(None).await.unwrap();
+    say(&bob.member, &bob.client, space, "still here?").await;
+    say(&alice.member, &alice.client, space, "good bye").await;
+    has(
+        &bob,
+        space,
+        &["from one org", "from the other", "still here?", "good bye"],
+    )
+    .await;
+    assert_eq!(
+        texts(&alice.member, space).await,
+        ["from one org", "from the other", "good bye"]
+    );
+    world.close([alice, bob]).await;
+}
+
 /// Without a list an endpoint refuses the invitation before its person is asked and before it signs
 /// anything (§18.1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
