@@ -28,6 +28,7 @@ on_both! {
     the_device_a_person_decides_on_is_removed_only_on_a_decision => decided_removal;
     a_device_a_recovery_removed_still_objects_to_it => appealed;
     a_recovered_device_objects_to_the_recovery_published_with_its_own => recovered_twice;
+    an_entry_that_no_reader_can_read_is_not_journaled => unreadable;
     an_unavailable_journal_refuses_e2_e3_and_refuses_a_start => journal_unavailable;
     a_journal_behind_its_witnessed_head_starts_fail_closed => behind_witness;
     a_lost_key_transparency_log_comes_back_from_its_journal => kt_log_lost;
@@ -1063,6 +1064,54 @@ async fn appealed(env: Env) {
         let reply = https.request("POST", "/v1/recovery", body, &[]).await;
         assert_eq!(reply.status, status);
     }
+}
+
+/// Journal `record` in `session`, and return where and when.
+async fn journaled(
+    session: &mut Client,
+    record: rtk_identity::IdentityRecord,
+) -> (u64, rtk_types::Timestamp) {
+    let event = rtk_identity::IdentityEvent::Record(record);
+    let submit = IdentitySubmit {
+        event: event.to_authority().unwrap(),
+        authority: None,
+    };
+    let reply = session.call(&submit).await;
+    let receipt = open_or_refusal::<IdentityReceipt>(&reply).unwrap().receipt;
+    (receipt.statement.position, receipt.statement.sequenced_at)
+}
+
+/// Every reader of a journal stops at an entry it cannot read, so the broker takes none: neither what
+/// is no record nor a record about somebody else (§4.6).
+async fn unreadable(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let founder = env.org.identity();
+    let stranger = env.org.identity();
+    let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
+    let veto = rtk_identity::DeviceControllerVeto {
+        principal: stranger.principal,
+        change: [7; 32],
+    };
+    let veto = rtk_proto::Signed::sign(veto, &founder.key).unwrap();
+    let elsewhere = rtk_identity::IdentityRecord::DeviceVeto(veto);
+    for record in [vec![0xff; 32], Vec::new(), elsewhere.encode().unwrap()] {
+        let submit = IdentitySubmit {
+            event: rtk_proto::AuthorityEvent::IdentityRecord {
+                principal: founder.principal,
+                record,
+            },
+            authority: None,
+        };
+        let reply = session.call(&submit).await;
+        assert_eq!(refused(&reply), Outcome::Malformed);
+    }
+    let own = rtk_identity::DeviceControllerVeto {
+        principal: founder.principal,
+        change: [7; 32],
+    };
+    let own = rtk_proto::Signed::sign(own, &founder.key).unwrap();
+    let own = rtk_identity::IdentityRecord::DeviceVeto(own);
+    journaled(&mut session, own).await;
 }
 
 /// Two recoveries are announced before the log names the device of either. The second one removes the

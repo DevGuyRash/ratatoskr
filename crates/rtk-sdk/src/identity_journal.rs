@@ -135,8 +135,17 @@ fn verify(ctx: &Ctx<'_>, notice: &IdentityNotice) -> Result<IdentityEvent> {
     notice
         .receipt
         .verify(&journal_key(ctx, notice.receipt.statement.principal)?)?;
-    let event = IdentityEvent::from_authority(&notice.event)?
-        .ok_or(SdkError::Outcome(Outcome::Malformed))?;
+    let Ok(Some(event)) = IdentityEvent::from_authority(&notice.event) else {
+        // The broker takes no such entry. Where one is there all the same, this device reads the
+        // journal no further than that, and says so.
+        tracing::error!(
+            target: "rtk_sdk",
+            principal = %notice.receipt.statement.principal,
+            position = notice.receipt.statement.position,
+            "the server's identity journal holds an entry that nobody can read; ask whoever runs the server"
+        );
+        return Err(Outcome::Malformed.into());
+    };
     if notice.receipt.statement.event != notice.event.dedup_key()?.0
         || event.principal() != notice.receipt.statement.principal
     {

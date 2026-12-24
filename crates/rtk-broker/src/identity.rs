@@ -1018,7 +1018,13 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    if encode(event)?.len() > MAX_EVENT_BYTES {
+    // An entry that its readers cannot read would stop every one of them there for good.
+    if encode(event)?.len() > MAX_EVENT_BYTES
+        || !matches!(
+            rtk_identity::IdentityEvent::from_authority(event),
+            Ok(Some(_))
+        )
+    {
         return Err(BrokerError::refused(Outcome::Malformed));
     }
     let scope = Scope::Principal(principal);
