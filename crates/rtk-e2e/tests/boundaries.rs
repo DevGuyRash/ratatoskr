@@ -3138,15 +3138,13 @@ async fn daemon_bootstrap_restarts_after_key_persistence() {
     bootstrap_boundary("endpoint.created_keys").await;
 }
 
-/// §7.11 "Three ways to carry a secret", S1: a carrier forwards an envelope sealed to the
-/// final user's custodian key unchanged; it opens nothing and calls no custodian.
-/// `secret.forward` puts the `secret` message, as it is, into another space, through the CLI,
-/// the API and the daemon; it needs `secret:share` where the message is. (rtk-sdk's
-/// `secret_carry` test follows the envelope to the final user's custodian.) The secret is a
-/// generated veiled one, whose put names its message; it needs T-CELL.
+/// §7.11 "Three ways to carry a secret", S1: this version hands no secret onward, and says so
+/// through the CLI, the API and the daemon, also to somebody who may share secrets where the
+/// message is. (rtk-sdk's `secret_carry` test follows a carried envelope to the final user's
+/// custodian.) The secret is a generated veiled one, whose put names its message; it needs T-CELL.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_carrier_forwards_a_sealed_secret_unchanged_sqlite() {
+async fn a_sealed_secret_is_forwarded_to_no_other_space_sqlite() {
     build_cell_init().await;
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
@@ -3174,7 +3172,7 @@ async fn a_carrier_forwards_a_sealed_secret_unchanged_sqlite() {
     .space;
     fixture.grant_own_rights(space, &["secret:create"]).await;
     let digest = provision_bash(&fixture);
-    let (handle, created) = fixture
+    let (_, created) = fixture
         .generate(
             serde_json::json!({"kind": "token", "bytes": 32}),
             None,
@@ -3203,33 +3201,19 @@ async fn a_carrier_forwards_a_sealed_secret_unchanged_sqlite() {
     assert_eq!(source.space, space);
     let target = fixture.up.solo.space;
     let forward = serde_json::json!({"message": source, "space": target}).to_string();
-    // Without `secret:share` where the message is, nothing moves.
-    let (_, refused) = fixture
-        .daemon
-        .cli(&["secret", "forward", "--args", &forward], None)
-        .await;
-    assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
-    fixture
-        .grant_own_rights(space, &["secret:create", "secret:share"])
-        .await;
-    let (status, response) = fixture
-        .daemon
-        .cli(&["secret", "forward", "--args", &forward], None)
-        .await;
-    assert!(status.success(), "forward: {response}");
-    let forwarded: SecretForwardResult =
-        serde_json::from_value(response["reply"]["result"].clone()).unwrap();
-    assert_eq!(forwarded.message.space, target);
-    // The forwarded message carries the same secret: its handle, never a value.
-    let read = completed(
-        fixture
+    for may_share in [false, true] {
+        if may_share {
+            fixture.grant_own_rights(space, &["secret:share"]).await;
+        }
+        let (_, refused) = fixture
             .daemon
-            .call::<ops::MessageRead>(&MessageRequest {
-                message: forwarded.message,
-            })
-            .await,
-    );
-    assert_eq!(read.secret.unwrap().decode().unwrap().id(), handle);
+            .cli(&["secret", "forward", "--args", &forward], None)
+            .await;
+        assert_eq!(
+            refused["reply"]["outcome"], "capability-absent",
+            "{refused}"
+        );
+    }
     fixture.stop().await;
 }
 
