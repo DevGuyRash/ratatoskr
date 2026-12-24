@@ -649,7 +649,9 @@ async fn part(name: &str, report: &mut Report) {
             report.cell_init = Some(hex(&rtk_crypto::sha256(
                 &fs::read(program("rtk-cell-init")).unwrap(),
             )));
-            report.step("a veiled use runs its program in a fresh KVM cell the installed custodian starts");
+            report.step(
+                "a veiled use runs its program in a fresh KVM cell the installed custodian starts",
+            );
         }
         _ => panic!("no such part"),
     }
