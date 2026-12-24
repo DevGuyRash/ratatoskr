@@ -42,8 +42,11 @@ impl Held {
     }
     /// The broker takes no commit that a device makes in a space.
     fn failing() -> Self {
-        failpoints::set(Self::UNTAKEN, failpoints::Action::Error);
-        Self(Self::UNTAKEN)
+        Self::failing_at(Self::UNTAKEN)
+    }
+    fn failing_at(place: &'static str) -> Self {
+        failpoints::set(place, failpoints::Action::Error);
+        Self(place)
     }
 }
 impl Drop for Held {
@@ -820,6 +823,40 @@ async fn a_change_that_is_finished_later_reaches_what_the_broker_shows() {
     until(async || {
         let _ = rtkd_core::identity::maintain(&f.members[0]).await;
         shown_as_decided(&f, 0, Private).await && shown_as_decided(&f, 1, Private).await
+    })
+    .await;
+    a.close().await;
+    f.close().await;
+}
+
+/// The members have Alice's change, and the broker fails to take it for its own policy. She is told
+/// both, and her daemon gives it to the broker later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_that_only_the_broker_does_not_have_is_said_to_be_made() {
+    use rtk_types::Discoverability::Unlisted;
+    let _serial = FAILPOINTS.lock().await;
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let alice = f.members[0].endpoint();
+    let generation = async || alice.space_info(f.space).await.unwrap().policy_generation;
+    let before = generation().await;
+    let failing = Held::failing_at("journal.before_append");
+    let update = listed_as(&f, before, "unlisted");
+    let answer = a.call::<ops::SpaceUpdate>(&update).await.reply;
+    drop(failing);
+    let Reply::Reported {
+        outcome: Outcome::OutcomeUnknown { .. },
+        reason: Some(reason),
+        ..
+    } = answer
+    else {
+        panic!("{answer:?}");
+    };
+    assert!(reason.contains("members have this change"), "{reason}");
+    assert!(generation().await > before);
+    until(async || {
+        let _ = rtkd_core::identity::maintain(&f.members[0]).await;
+        shown_as_decided(&f, 0, Unlisted).await
     })
     .await;
     a.close().await;

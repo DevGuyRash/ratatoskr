@@ -957,14 +957,7 @@ impl Endpoint {
                 continue;
             };
             let outcome = rtk_types::HasOutcome::outcome(&error);
-            let refused = matches!(
-                outcome,
-                Outcome::PolicyDenied
-                    | Outcome::NotAdmitted
-                    | Outcome::NotFound
-                    | Outcome::BudgetDenied
-                    | Outcome::Malformed
-            );
+            let refused = publication_refused(&outcome);
             tracing::warn!(target: "rtk_service", %space, %outcome, refused, "the broker was not given a changed space policy");
             match refused {
                 true => self.settle_publication(space, change).await?,
@@ -983,6 +976,19 @@ impl Endpoint {
         })
         .await
     }
+}
+
+/// Whether the broker answers `outcome` for good when it is given a changed space policy: this device
+/// does not give it that policy again.
+pub fn publication_refused(outcome: &Outcome) -> bool {
+    matches!(
+        outcome,
+        Outcome::PolicyDenied
+            | Outcome::NotAdmitted
+            | Outcome::NotFound
+            | Outcome::BudgetDenied
+            | Outcome::Malformed
+    )
 }
 
 /// The last change of `space` that this device made and after which the broker was given no policy, and

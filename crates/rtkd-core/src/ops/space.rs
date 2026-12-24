@@ -816,11 +816,22 @@ pub(super) async fn apply_policy(
         Ok(seq) => seq,
         Err(error) => return Err(not_done(sdk, outbox, error).await),
     };
-    endpoint
-        .endpoint()
-        .publish_managed_policy(&client, space)
-        .await
-        .map_err(domain)?;
+    // The members have the change. The broker decides by a policy of its own what it shows and to whom.
+    if let Err(error) = sdk.publish_managed_policy(&client, space).await {
+        let outcome = error.outcome();
+        return Err(
+            match rtk_sdk::space_management::publication_refused(&outcome) {
+                true => Error::refused(
+                    outcome,
+                    "the members have this change, but the broker refused to go by it in what it shows and to whom. Look at the space before you change it again",
+                ),
+                false => Error::refused(
+                    Outcome::OutcomeUnknown { reason: None },
+                    "the members have this change. The broker has not confirmed yet that it goes by it in what it shows and to whom, and this daemon sees to that by itself. You need not repeat the change",
+                ),
+            },
+        );
+    }
     Ok(rtk_api::dto::Committed { generation, seq })
 }
 /// Set or end a space's auto-admission (PRD §13.2). The label the rule produces is computed here
