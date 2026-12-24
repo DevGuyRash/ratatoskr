@@ -84,8 +84,8 @@ impl Parent {
                 &message(self.space, thread, text).to_string(),
             ])
             .await;
-        assert_eq!(sent.0["reply"]["status"], "completed", "{sent:?}");
-        serde_json::from_value(sent.0["reply"]["result"]["message"].clone()).unwrap()
+        assert_eq!(outcome(&sent.0), "durably-queued", "{sent:?}");
+        self.daemon.sequenced(self.space, text).await
     }
     fn command(&self, args: &[&str]) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"));
