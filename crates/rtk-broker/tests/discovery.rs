@@ -1528,7 +1528,8 @@ async fn join_cap(env: Env) {
 }
 
 /// A request lapses after 14 days (§13.9). Whoever was let in before that and was away finds the
-/// Welcome for 14 days more, and whoever was not finds nothing.
+/// Welcome for 14 days more. Whoever was not let in finds nothing, and neither does whoever was
+/// removed meanwhile.
 async fn welcome_is_kept(env: Env) {
     let now = rtk_env::Clock::now(&rtk_env::SystemClock);
     let clock = Arc::new(rtk_env::ManualClock::new(now));
@@ -1547,8 +1548,12 @@ async fn welcome_is_kept(env: Env) {
         .await;
     let owner_id = env.org.identity();
     let requester_id = env.org.identity();
+    let removed_id = env.org.identity();
+    let waiting_id = env.org.identity();
     let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
     let mut requester = Client::connect(broker.addr, &env.ca, &requester_id).await;
+    let mut removed = Client::connect(broker.addr, &env.ca, &removed_id).await;
+    let mut waiting = Client::connect(broker.addr, &env.ca, &waiting_id).await;
     let space = SpaceId::from_bytes(random16());
     let mut policy = SpacePolicy::new_private(owner_id.principal);
     policy.visibility = Discoverability::Listed;
@@ -1565,35 +1570,58 @@ async fn welcome_is_kept(env: Env) {
     )
     .unwrap();
     let step =
-        |n: u8, sealed: &[u8], answer: Option<(&[u8], rtk_types::PrincipalId)>| JoinRequestSubmit {
+        |n: u8, sealed: &[u8], answer: Option<(&str, rtk_types::PrincipalId)>| JoinRequestSubmit {
             space,
             request: rtk_types::RequestId::from_bytes([n; 16]),
             sealed: sealed.to_vec(),
-            response: answer.map(|(bytes, _)| bytes.to_vec()),
+            response: answer.map(|(said, _)| said.as_bytes().to_vec()),
             recipient: answer.map(|(_, to)| to),
         };
-    for n in [1, 2] {
-        open_or_refusal::<Accepted>(&requester.call(&step(n, &[n; 48], None)).await).unwrap();
-        let invitation = step(n, &[], Some((b"invitation", requester_id.principal)));
+    for (n, asks) in [(1, &mut requester), (2, &mut removed), (3, &mut waiting)] {
+        let to = asks.id.principal;
+        open_or_refusal::<Accepted>(&asks.call(&step(n, &[n; 48], None)).await).unwrap();
+        let invitation = step(n, &[], Some(("invitation", to)));
         open_or_refusal::<Accepted>(&owner.call(&invitation).await).unwrap();
+        if n != 3 {
+            let offer = step(n, &[], Some(("offer", owner_id.principal)));
+            open_or_refusal::<Accepted>(&asks.call(&offer).await).unwrap();
+        }
     }
-    let offer = step(1, &[], Some((b"offer", owner_id.principal)));
-    open_or_refusal::<Accepted>(&requester.call(&offer).await).unwrap();
-    let welcome = step(1, &[], Some((b"welcome", requester_id.principal)));
-    open_or_refusal::<Accepted>(&owner.call(&welcome).await).unwrap();
-    owner.close().await;
-    requester.close().await;
+    add_members(&mut owner, space, 0, &[&requester_id, &removed_id]).await;
+    for (n, to) in [(1, &requester_id), (2, &removed_id)] {
+        let welcome = step(n, &[], Some(("welcome", to.principal)));
+        open_or_refusal::<Accepted>(&owner.call(&welcome).await).unwrap();
+    }
+    let remove = commit(
+        &owner_id,
+        space,
+        1,
+        Generation(1),
+        &[],
+        &[removed_id.device],
+    );
+    open_or_refusal::<rtk_proto::SendAccepted>(&owner.call(&remove).await).unwrap();
+    for client in [owner, requester, removed, waiting] {
+        client.close().await;
+    }
 
     clock.advance(DurationMs::from_days(14));
+    // Making room for another request drops what lapsed, and not what is kept.
+    let other_id = env.org.identity();
+    let mut other = Client::connect(broker.addr, &env.ca, &other_id).await;
+    open_or_refusal::<Accepted>(&other.call(&step(4, &[4; 48], None)).await).unwrap();
+    other.close().await;
     let mut requester = Client::connect(broker.addr, &env.ca, &requester_id).await;
-    // Making room for another request drops what lapsed, and not this.
-    open_or_refusal::<Accepted>(&requester.call(&step(3, &[3; 48], None)).await).unwrap();
     let kept: Accepted =
         open_or_refusal(&requester.call(&step(1, &[], None)).await).expect("the Welcome is kept");
     assert_eq!(kept.data.as_deref(), Some(&b"welcome"[..]));
-    let unanswered = requester.call(&step(2, &[], None)).await;
-    assert_eq!(refused(&unanswered), Outcome::NotFound);
     requester.close().await;
+    for (n, id) in [(2, &removed_id), (3, &waiting_id)] {
+        let mut client = Client::connect(broker.addr, &env.ca, id).await;
+        let nothing = client.call(&step(n, &[], None)).await;
+        assert_eq!(refused(&nothing), Outcome::NotFound, "request {n}");
+        client.close().await;
+    }
 
     clock.advance(DurationMs::from_days(14));
     let mut requester = Client::connect(broker.addr, &env.ca, &requester_id).await;
