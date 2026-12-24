@@ -1256,6 +1256,30 @@ where
     Ok((evidence, proof_required))
 }
 
+/// Whether the log of this broker names `principal`, and not as one of `org`'s. A principal has one
+/// org for good (§4.1), and a first device that certified itself names none. So the authority of a
+/// peer's org could vouch for somebody of this one, and what it says of them counts for nothing.
+pub(crate) async fn of_another_org<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    principal: rtk_types::PrincipalId,
+    org: rtk_types::OrgId,
+) -> BrokerResult<bool>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let kt = shared.kt.clone();
+    crate::space::run_compute(shared, move || {
+        Ok(kt.entry(principal)?.is_some_and(|entry| {
+            !entry
+                .credentials
+                .iter()
+                .any(|credential| credential.org == org)
+        }))
+    })
+    .await
+}
+
 /// Whether this broker homes `principal`, and so holds its identity journal (§18.1). A broker
 /// without peers homes every principal it serves; with peers, one homes the principals its KT
 /// holds of the orgs no peer homes.

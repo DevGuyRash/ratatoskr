@@ -5,7 +5,9 @@
 mod common;
 
 use common::*;
-use rtk_custodian::protocol::{ExchangeSpec, IngestAnswer, TwinExchange, UseAnswer, UseCall};
+use rtk_custodian::protocol::{
+    AttemptReport, ExchangeEnd, ExchangeSpec, IngestAnswer, TwinExchange, UseAnswer, UseCall,
+};
 use rtk_custodian::{Custodian, LedgerEvent};
 use rtk_proto::{ExtKey, ExternalClass, IngestOrigin, UseEffect, UseResult};
 use rtk_secrets::policy::{Destination, Parameter, ParameterRule, UseClause, UsePolicy};
@@ -1615,6 +1617,7 @@ async fn exchange_pair(
         })),
         attempt_id: AttemptId::from_bytes(random16()),
         ext_key: ExtKey(random32()),
+        settlement_url: None,
     };
     let request = world
         .creator
@@ -2903,6 +2906,7 @@ async fn an_exchange_is_bound_before_the_issuer_is_called_and_never_redeemed_twi
         twin: None,
         attempt_id: AttemptId::from_bytes(random16()),
         ext_key: ExtKey(ext_key),
+        settlement_url: None,
     };
     let tokens = || fake.seen().iter().filter(|s| s.path == "/token").count();
     let first = random32();
@@ -2945,6 +2949,186 @@ async fn an_exchange_is_bound_before_the_issuer_is_called_and_never_redeemed_twi
         .await;
     assert!(matches!(answer, IngestAnswer::Sealed { .. }), "{answer:?}");
     assert_eq!(tokens(), 1);
+}
+
+/// §10.6, the secret creation row: the custodian says how an exchange ended without calling
+/// anybody. One it does not know the end of is closed at the issuer by its own key, on the
+/// issuer's plain word about that very key and on nothing less.
+#[tokio::test]
+async fn an_exchange_nobody_knows_the_end_of_is_closed_at_its_issuer() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    // What the issuer answers: at its token endpoint, and when it is asked to close a key.
+    let token = Arc::new(Mutex::new((500, json!({"error": "server_error"}))));
+    let closing = Arc::new(Mutex::new((200, json!({}))));
+    let fake = {
+        let (token, closing) = (token.clone(), closing.clone());
+        Fake::start(&ca, move |seen| {
+            let (status, body) = match seen.path.as_str() {
+                "/token" => token.lock().unwrap().clone(),
+                "/close" => closing.lock().unwrap().clone(),
+                path => panic!("an unexpected call to {path}"),
+            };
+            Reply::Json(status, body)
+        })
+        .await
+    };
+    let mut config = env.config();
+    config.reviewed_adapters.insert(reviewed("acme-http"));
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let principal = creator.context().principal;
+    let close_url = format!("{}/close", fake.origin);
+    let exchange = async |ext_key: ExtKey, settlement_url: Option<String>| {
+        let own = custodian.identity().custodian_key;
+        let policy = policy(
+            &creator,
+            own,
+            SecretKind::Token,
+            vec![get_order(fake.destination(), MraClass::Mra3, None)],
+            None,
+            env.now(),
+        );
+        custodian
+            .exchange(
+                &creator.context(),
+                creator.request(&policy, IngestOrigin::Exchange, own, 0, env.now()),
+                ExchangeSpec {
+                    token_url: format!("{}/token", fake.origin),
+                    client_id: "a client".into(),
+                    code: "c1".into(),
+                    redirect_uri: "https://localhost/callback".into(),
+                    code_verifier: None,
+                    twin: None,
+                    attempt_id: AttemptId::from_bytes(random16()),
+                    ext_key,
+                    settlement_url,
+                },
+            )
+            .await
+    };
+    let calls = |path: &str| fake.seen().iter().filter(|s| s.path == path).count();
+    let unknown = IngestAnswer::Refused(Outcome::OutcomeUnknown { reason: None });
+    let hex = |key: &ExtKey| data_encoding::HEXLOWER.encode(&key.0);
+
+    // The key goes to the issuer itself and to nobody else.
+    let elsewhere = Some("https://elsewhere.example/close".to_owned());
+    assert_eq!(
+        exchange(ExtKey(random32()), elsewhere).await,
+        IngestAnswer::Refused(Outcome::Malformed)
+    );
+    assert_eq!(calls("/token"), 0);
+
+    // A 500 does not say that nothing was issued.
+    let key = ExtKey(random32());
+    assert_eq!(exchange(key, Some(close_url.clone())).await, unknown);
+    assert_eq!(
+        fake.seen().last().unwrap().idempotency,
+        Some(hex(&key)),
+        "the issuer learns the key it may be asked to close"
+    );
+    assert_eq!(
+        custodian.attempt_report(principal, key).await.unwrap(),
+        AttemptReport::Unknown
+    );
+    let close = async |principal, key, url: &str| {
+        custodian
+            .close_exchange(principal, key, url, "a client")
+            .await
+            .unwrap()
+    };
+    // Whatever is not the issuer's word about this key settles nothing.
+    for answer in [
+        (200, json!({})),
+        (
+            404,
+            json!({"idempotency_key": hex(&key), "credential": "revoked"}),
+        ),
+        (
+            200,
+            json!({"idempotency_key": hex(&ExtKey(random32())), "credential": "revoked"}),
+        ),
+        (
+            200,
+            json!({"idempotency_key": hex(&key), "credential": "active"}),
+        ),
+    ] {
+        *closing.lock().unwrap() = answer.clone();
+        assert_eq!(
+            close(principal, key, &close_url).await,
+            ExchangeEnd::Unknown,
+            "{answer:?}"
+        );
+    }
+    for (word, end) in [
+        ("revoked", ExchangeEnd::Revoked),
+        ("never-issued", ExchangeEnd::NeverIssued),
+    ] {
+        *closing.lock().unwrap() = (
+            200,
+            json!({"idempotency_key": hex(&key), "credential": word}),
+        );
+        assert_eq!(close(principal, key, &close_url).await, end);
+    }
+    assert_eq!(
+        String::from_utf8(fake.seen().last().unwrap().body.clone()).unwrap(),
+        format!("idempotency_key={}&client_id=a%20client", hex(&key))
+    );
+    // Nobody else's exchange is closed, nor at another place than the exchange named.
+    let asked = calls("/close");
+    let other = rtk_types::PrincipalId::from_bytes([9; 16]);
+    assert_eq!(close(other, key, &close_url).await, ExchangeEnd::Unknown);
+    assert_eq!(
+        close(principal, key, &format!("{}/other", fake.origin)).await,
+        ExchangeEnd::Unknown
+    );
+
+    // An issuer that offers no such thing is never asked, and never sees the key.
+    let plain = ExtKey(random32());
+    assert_eq!(exchange(plain, None).await, unknown);
+    assert_eq!(fake.seen().last().unwrap().idempotency, None);
+    assert_eq!(
+        close(principal, plain, &close_url).await,
+        ExchangeEnd::Unknown
+    );
+
+    // A refusal and an issued credential are both known here. Neither is closed.
+    let refused = ExtKey(random32());
+    *token.lock().unwrap() = (400, json!({"error": "invalid_grant"}));
+    assert_eq!(
+        exchange(refused, Some(close_url.clone())).await,
+        IngestAnswer::Refused(Outcome::PolicyDenied)
+    );
+    assert_eq!(
+        custodian.attempt_report(principal, refused).await.unwrap(),
+        AttemptReport::Refused(Outcome::PolicyDenied)
+    );
+    let issued = ExtKey(random32());
+    let value = data_encoding::HEXLOWER.encode(&random32());
+    *token.lock().unwrap() = (200, json!({"access_token": value, "expires_in": 3600}));
+    let answer = exchange(issued, Some(close_url.clone())).await;
+    assert!(matches!(answer, IngestAnswer::Sealed { .. }), "{answer:?}");
+    let redeemed = calls("/token");
+    assert_eq!(
+        custodian.attempt_report(principal, issued).await.unwrap(),
+        AttemptReport::Done {
+            created: Some(Box::new(answer))
+        }
+    );
+    assert_eq!(
+        custodian.attempt_report(other, issued).await.unwrap(),
+        AttemptReport::Unknown,
+        "only whoever made the call is told"
+    );
+    for key in [refused, issued] {
+        assert_eq!(
+            close(principal, key, &close_url).await,
+            ExchangeEnd::Unknown
+        );
+    }
+    assert_eq!(calls("/close"), asked);
+    assert_eq!(calls("/token"), redeemed, "asking redeems nothing");
 }
 
 /// SEC-7.11-ADAPTER-REVIEW (reflection-declaration harness, AT-G8): run against a fake of the
@@ -3511,6 +3695,7 @@ async fn exchanged_credentials_and_unused_tokens_never_escape_the_issuer_decoder
                     twin: None,
                     attempt_id: AttemptId::from_bytes(random16()),
                     ext_key: ExtKey(random32()),
+                    settlement_url: None,
                 },
             )
             .await;

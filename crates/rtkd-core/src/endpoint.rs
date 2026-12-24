@@ -60,6 +60,8 @@ pub struct EndpointRuntime {
     root: rtk_crypto::VerifyingKey,
     /// What this endpoint pins, which the agents of its installation pin too.
     trust: Option<TrustAnchors>,
+    /// The partner orgs the administrator installed, which its agents trust too (§18.1).
+    partners: Option<Signed<rtk_sdk::PartnerList>>,
     /// The org's root and authority key, where they replaced those it was founded with (§18.6).
     replaced: Option<Arc<crate::org_root::Reissue>>,
     broker: Arc<Mutex<Option<BrokerSession>>>,
@@ -76,10 +78,11 @@ pub struct EndpointRuntime {
     policy_keys: Arc<Mutex<Option<Arc<FileKeyStore>>>>,
     /// Held while a bridge's own space is made or read ([`Self::own_space`]).
     own_space: Arc<Mutex<()>>,
-    /// The custodian a system install runs beside this endpoint, whose key and conformance the
+    /// The custodian that stands apart from this endpoint, in a system install or on another
+    /// machine, whose key and conformance the
     /// identity maintenance publishes (§4.1, §25 F2).
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    custodian: Arc<std::sync::OnceLock<Arc<crate::custody::ServicePeer>>>,
+    #[cfg(any(target_os = "linux", target_os = "macos", feature = "remote-custodian"))]
+    custodian: Arc<std::sync::OnceLock<crate::custody::Separated>>,
     /// Whether this runtime belongs to an installed service (§17.5): its own, or that of an agent
     /// the service made. Whoever calls it has a credential the operator's agents hold too.
     installed: bool,
@@ -103,6 +106,10 @@ pub use rtk_sdk::provision::RemoteBrokerProvision;
 const AUTHORITY_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 /// How often an attached device asks its broker for changes of the org's root.
 const ORG_ROOT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long after asking the partner orgs' servers they are asked again at the earliest.
+const PARTNER_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+/// How often it reads the logs of the partner orgs it shares a space with.
+const PARTNER_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 /// How often it looks for messages that time alone made due.
 const REQUEST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -135,6 +142,39 @@ impl RemoteRoute {
             .as_str()
             .replacen("wss://", "https://", 1))
     }
+
+    /// A network that reaches the broker at `origin` over its pinned trust, and no other.
+    fn network(self, origin: &rtk_net::Destination) -> Result<rtk_net::Network> {
+        pinned_network(origin, self.ca, self.addresses, self.identity.as_deref())
+    }
+}
+
+/// How the provisioned broker is reached now: at the operator's addresses, or where it is found on
+/// the LAN (§5.1).
+async fn provisioned_route(
+    provision: RemoteBrokerProvision,
+    lan: Option<&crate::lan::Lan>,
+) -> Result<RemoteRoute> {
+    let destination = rtk_net::Destination::parse(&provision.endpoint).map_err(domain)?;
+    let mut route = RemoteRoute {
+        endpoint: provision.endpoint,
+        ca: provision.ca,
+        addresses: provision.addresses,
+        identity: lan.and_then(crate::lan::Lan::identity),
+    };
+    // One found on the LAN is known by the operator's own authority alone.
+    if let Some(lan) = lan
+        && !route.ca.is_empty()
+    {
+        match lan.find(&destination, &route.ca).await {
+            Ok(Some(addresses)) => route.addresses = addresses,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(outcome = %error.outcome(), "LAN discovery failed; using the provisioned addresses");
+            }
+        }
+    }
+    Ok(route)
 }
 
 /// The broker of this installation: its directory and the loopback port it listens on.
@@ -159,6 +199,9 @@ struct BrokerSession {
     /// The action-time checks of links and the screening of drop-box deposits (§13.8), which
     /// run for as long as the session does.
     _links: tokio_util::task::AbortOnDropHandle<()>,
+    /// Follows the servers and the logs of partner orgs (§18.1). One that is slow or away holds up
+    /// its own spaces and nothing else.
+    _partners: tokio_util::task::AbortOnDropHandle<()>,
 }
 impl BrokerSession {
     fn new(
@@ -230,13 +273,59 @@ impl BrokerSession {
                 }
             }
         });
+        let partners = tokio::spawn(with_partners(endpoint.clone(), Arc::downgrade(&client)));
         Self {
             _links: tokio_util::task::AbortOnDropHandle::new(links),
+            _partners: tokio_util::task::AbortOnDropHandle::new(partners),
             client,
             child,
             local,
             remote,
         }
+    }
+}
+
+/// Follow the servers of the partner orgs whose spaces this endpoint is in, as soon as something of
+/// one is due, and read the logs of the orgs it shares spaces with, until `client` is gone.
+async fn with_partners(endpoint: Endpoint, client: std::sync::Weak<rtk_sdk::BrokerClient>) {
+    let servers = async {
+        let mut changes = endpoint.changes();
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut asked: Option<tokio::time::Instant> = None;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                result = changes.changed() => if result.is_err() { break; }
+            }
+            let Some(client) = client.upgrade() else {
+                break;
+            };
+            // The home server relays the questions.
+            if asked.is_none_or(|asked| asked.elapsed() >= PARTNER_RETRY)
+                && client.connected(std::time::Duration::ZERO).await.is_ok()
+                && endpoint.partners_due().await.unwrap_or(false)
+            {
+                if let Err(error) = client.follow_partners().await {
+                    tracing::debug!(outcome = %error.outcome(), "the partners' servers were not followed");
+                }
+                asked = Some(tokio::time::Instant::now());
+            }
+        }
+    };
+    let logs = async {
+        let mut tick = tokio::time::interval(PARTNER_LOG_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            if let Err(error) = endpoint.refresh_partner_logs().await {
+                tracing::debug!(outcome = %error.outcome(), "the partners' logs were not read");
+            }
+        }
+    };
+    tokio::select! {
+        () = servers => {}
+        () = logs => {}
     }
 }
 impl Drop for BrokerSession {
@@ -400,6 +489,8 @@ impl EndpointRuntime {
                 }
             }
         }
+        let partners = crate::partners::installed(state_dir);
+        crate::partners::trust(&endpoint, partners.clone()).await?;
         // A device brings controller keys to its first enrollment. Afterwards it makes none: those
         // its principal's set names may be on another device (§12.9).
         if endpoint.identity().await.is_err() {
@@ -489,6 +580,7 @@ impl EndpointRuntime {
         runtime.keystore = Some(keystore);
         runtime.enrolls_as = who.clone();
         runtime.trust = Some(trust);
+        runtime.partners = partners;
         runtime.replaced = replaced.map(Arc::new);
         // What cannot be renewed leaves the daemon able to open and say so.
         if let Err(error) = crate::renewal::renew_own(&runtime).await {
@@ -572,6 +664,7 @@ impl EndpointRuntime {
             state_dir,
             root,
             trust: None,
+            partners: None,
             replaced: None,
             broker: Arc::new(Mutex::new(session)),
             keystore: None,
@@ -581,7 +674,7 @@ impl EndpointRuntime {
             provisioned_operations: BTreeSet::new(),
             policy_keys: Default::default(),
             own_space: Default::default(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", feature = "remote-custodian"))]
             custodian: Default::default(),
             installed: false,
             monitor: Default::default(),
@@ -609,15 +702,29 @@ impl EndpointRuntime {
     }
 
     /// Publish `custodian` as this device's from now on.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub fn with_installed_custodian(mut self, custodian: Arc<crate::custody::ServicePeer>) -> Self {
+    #[cfg(any(target_os = "linux", target_os = "macos", feature = "remote-custodian"))]
+    pub fn with_custodian(self, custodian: crate::custody::Separated) -> Self {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let installed = matches!(custodian, crate::custody::Separated::Service(_));
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let installed = false;
         // A runtime has one custodian for its life.
         let _ = self.custodian.set(custodian);
-        self.installed = true;
-        self
+        Self {
+            installed: self.installed || installed,
+            ..self
+        }
     }
+    /// The custodian of the system install this daemon belongs to, if it does.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn installed_custodian(&self) -> Option<&Arc<crate::custody::ServicePeer>> {
+        match self.custodian.get() {
+            Some(crate::custody::Separated::Service(peer)) => Some(peer),
+            _ => None,
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", feature = "remote-custodian"))]
+    pub(crate) fn separated_custodian(&self) -> Option<&crate::custody::Separated> {
         self.custodian.get()
     }
     /// Whether this is a runtime of an installed service, where nobody's own word is worth more than
@@ -636,6 +743,13 @@ impl EndpointRuntime {
             return Ok(load_remote_provision(&self.state_dir)?.map(|provision| provision.endpoint));
         }
         Ok(None)
+    }
+
+    /// The remote broker that the present session goes to.
+    pub(crate) async fn attached_remote(&self) -> Option<String> {
+        let broker = self.broker.lock().await;
+        let route = broker.as_ref()?.remote.as_ref()?;
+        Some(route.endpoint.clone())
     }
 
     /// Attach an installed service to the remote broker its administrator provisioned, at every
@@ -1007,27 +1121,37 @@ impl EndpointRuntime {
     /// A network that reaches the attached broker's origin, over its pinned trust, and no other.
     pub(crate) async fn broker_network(&self) -> Result<rtk_net::Network> {
         let (origin, route) = self.broker_route().await?;
-        pinned_network(
-            &rtk_net::Destination::parse(&origin).map_err(domain)?,
-            route.ca,
-            route.addresses,
-            route.identity.as_deref(),
-        )
+        route.network(&rtk_net::Destination::parse(&origin).map_err(domain)?)
     }
 
-    /// A network that reaches a link's origin (§13.4): the attached broker's own origin over its
-    /// pinned certificate, any other `https` origin over the public roots. It reaches that origin
-    /// and no other.
+    /// A network that reaches a link's origin (§13.4): the origin of this device's own broker over
+    /// its pinned certificate, any other `https` origin over the public roots. It reaches that
+    /// origin and no other.
     pub(crate) async fn link_network(&self, origin: &str) -> Result<rtk_net::Network> {
         let destination = rtk_net::Destination::parse(origin).map_err(domain)?;
         if destination.protocol() != rtk_net::Protocol::Https {
             return Err(Error::malformed("link origin"));
         }
-        if self.broker_origin().await.is_ok_and(|broker| {
-            rtk_net::Destination::parse(&broker)
+        let serves = |broker: &str| {
+            rtk_net::Destination::parse(broker)
                 .is_ok_and(|broker| broker.origin() == destination.origin())
-        }) {
-            return self.broker_network().await;
+        };
+        let own = match self.broker_route().await {
+            Ok((origin, route)) => serves(&origin).then_some(route),
+            // A device that is still to be enrolled has no session. Its operator's files say how its
+            // broker is reached, and the link that enrolls it is there (§4.2, §13.5).
+            Err(_) => match load_remote_provision(&self.state_dir)? {
+                Some(provision)
+                    if serves(&provision.endpoint.replacen("wss://", "https://", 1)) =>
+                {
+                    let lan = crate::lan::Lan::load(&self.state_dir)?;
+                    Some(provisioned_route(provision, lan.as_ref()).await?)
+                }
+                _ => None,
+            },
+        };
+        if let Some(route) = own {
+            return route.network(&destination);
         }
         let mut policy = rtk_net::NetworkPolicy::default();
         policy.allowed_origins.insert(destination.origin().clone());
@@ -1445,11 +1569,13 @@ impl EndpointRuntime {
     ) -> Result<Self> {
         let directory = state_dir.to_owned();
         let release = self.release.clone();
+        crate::partners::trust(&endpoint, self.partners.clone()).await?;
         let mut runtime =
             Self::from_endpoint(endpoint, release, self.root, directory, None).await?;
         runtime.keystore = Some(keystore);
         runtime.installed = self.installed;
         runtime.trust = Some(self.agent_trust()?);
+        runtime.partners = self.partners.clone();
         runtime.save_bootstrap(runtime.endpoint.identity().await.map_err(domain)?)?;
         Ok(runtime)
     }
@@ -1565,25 +1691,7 @@ impl EndpointRuntime {
                 let _ = session.client.stop().await;
             }
         }
-        let destination = rtk_net::Destination::parse(endpoint).map_err(domain)?;
-        let mut route = RemoteRoute {
-            endpoint: endpoint.to_owned(),
-            ca: provision.ca,
-            addresses: provision.addresses,
-            identity: lan.as_ref().and_then(crate::lan::Lan::identity),
-        };
-        // One found on the LAN is known by the operator's own authority alone.
-        if let Some(lan) = &lan
-            && !route.ca.is_empty()
-        {
-            match lan.find(&destination, &route.ca).await {
-                Ok(Some(addresses)) => route.addresses = addresses,
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(outcome = %error.outcome(), "LAN discovery failed; using the provisioned addresses");
-                }
-            }
-        }
+        let route = provisioned_route(provision, lan.as_ref()).await?;
         // The broker refuses a lapsed credential, so a due one is asked for before.
         if let Err(error) = crate::renewal::ask(self).await {
             tracing::warn!(outcome = %error.outcome(), "the organization's authority gave no renewed credential");
@@ -1594,11 +1702,10 @@ impl EndpointRuntime {
             connector,
         ));
         if let Err(error) = client.connected(std::time::Duration::from_secs(15)).await {
+            let context = crate::renewal::unanswered(&client, "remote broker session");
             // Why it was refused is asked of the broker too, which takes this lock.
             drop(slot);
-            return Err(
-                crate::renewal::session_refusal(self, error, "remote broker session").await,
-            );
+            return Err(crate::renewal::session_refusal(self, error, context).await);
         }
         crate::renewal::catch_up(self, &client).await?;
         self.endpoint
@@ -1959,6 +2066,18 @@ pub(crate) fn provisioned_network(
         Arc::new(PinnedDns { pinned, system }),
         tls,
     ))
+}
+
+/// The org the endpoint in `state` belongs to: the one whose broker it pins, or the one it founded.
+pub(crate) fn own_org(state: &Path) -> Result<Option<OrgId>> {
+    if let Some(provision) = load_remote_provision(state)? {
+        return Ok(Some(provision.anchor.org));
+    }
+    let founded = state.join(ORG_FILE);
+    if !founded.try_exists()? {
+        return Ok(None);
+    }
+    load_org(&founded).map(Some)
 }
 
 fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvision>> {

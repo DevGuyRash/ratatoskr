@@ -28,7 +28,8 @@ enum DeviceStep {
     Enroll {
         #[arg(long)]
         state_dir: PathBuf,
-        /// A file holding the invitation. Whoever has it can use it once, so delete it afterwards.
+        /// A file holding the invitation, or the enrollment link you were sent. Whoever has it can
+        /// use it once, so delete it afterwards.
         #[arg(long)]
         invitation: PathBuf,
     },
@@ -122,6 +123,21 @@ enum RecoveryStep {
     Use {
         #[arg(long)]
         state_dir: Option<PathBuf>,
+        #[command(flatten)]
+        sealed: SealedCode,
+    },
+    /// Keep the code under a FIDO2 security key as well: asks the key for its PIN and its touch, then
+    /// for the code, and writes a file that only this key opens. Needs libfido2's programs.
+    Seal {
+        /// Whose code it is.
+        #[arg(long)]
+        principal: rtk_types::PrincipalId,
+        /// The file to write.
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+        /// The key, as `fido2-token -L` names it, where more than one is plugged in.
+        #[arg(long, value_name = "DEVICE")]
+        key_device: Option<String>,
     },
     /// On your own device: show who recovered with your code, and object once you confirmed that. It
     /// works within 72 hours, also after your daemon was removed.
@@ -133,15 +149,62 @@ enum RecoveryStep {
         #[arg(long)]
         remove: bool,
     },
+    /// Replace the code while you still have it and your devices: the text of `rtk enroll
+    /// --change-code` comes on the input, with the code typed after it. Shows the new one.
+    Change {
+        #[command(flatten)]
+        sealed: SealedCode,
+    },
     /// Agree with the code to the removal of a device: the text of `rtk enroll --remove-with-code`
     /// comes on the input, with the code typed after it. Shows the code that replaces it.
-    Settle,
+    Settle {
+        #[command(flatten)]
+        sealed: SealedCode,
+    },
+    /// Type the code to say what backups are sealed to, so that it opens them: `rtk backup create
+    /// --recovery-key` takes what this prints, once for each code.
+    BackupKey {
+        /// Your identity, as the sheet with the code names it.
+        #[arg(long)]
+        principal: rtk_types::PrincipalId,
+    },
+    /// Type the code to unwrap the key of one backup, which `rtk backup restore --key-file` or
+    /// `rtk secret restore --key-file` takes. It is the code that was in force when the backup was
+    /// made, and it may have been replaced since.
+    OpenBackup {
+        /// What `rtk backup create` wrote, or a file with what `rtk --json secret backup` printed.
+        #[arg(long)]
+        backup: PathBuf,
+        /// Where the key goes: a new file.
+        #[arg(long)]
+        key_file: PathBuf,
+    },
     /// On the device that takes the place of a lost one: take on what `rtk enroll
     /// --admit-recovery` printed. Repeat it with a newer answer to see whether it decides yet.
     Finish {
         #[arg(long)]
         state_dir: PathBuf,
     },
+}
+/// Take the code from a file instead of having it typed.
+#[cfg(any(unix, windows))]
+#[derive(clap::Args)]
+struct SealedCode {
+    /// A file that `rtkd recovery seal` wrote. Your security key opens it.
+    #[arg(long, value_name = "FILE")]
+    sealed: Option<PathBuf>,
+    /// The key, as `fido2-token -L` names it, where more than one is plugged in.
+    #[arg(long, value_name = "DEVICE", requires = "sealed")]
+    key_device: Option<String>,
+}
+#[cfg(any(unix, windows))]
+impl SealedCode {
+    fn kept(self) -> Option<rtkd_core::recovery_key::Sealed> {
+        Some(rtkd_core::recovery_key::Sealed {
+            file: self.sealed?,
+            device: self.key_device,
+        })
+    }
 }
 /// Every step reads the text an earlier step printed on its input and shows what it signs.
 #[cfg(any(unix, windows))]
@@ -213,6 +276,23 @@ enum OrgRootStep {
         #[arg(long)]
         anchor: Option<PathBuf>,
     },
+    /// Sign the whole list of partner organizations, whose people yours may share spaces with, from
+    /// the connection files their operators handed out. Without a file the list is empty and
+    /// removes every partner.
+    Partners {
+        /// The present root's directory. The org's trust is read from the input.
+        #[arg(long, required_unless_present = "state_dir")]
+        key_dir: Option<PathBuf>,
+        /// The state of the stopped daemon that founded the org and keeps its root.
+        #[arg(long, conflicts_with = "key_dir")]
+        state_dir: Option<PathBuf>,
+        /// Where to write the signed list, for `rtk install --partner-orgs`.
+        #[arg(long)]
+        out: PathBuf,
+        /// The partners' connection files.
+        #[arg(value_name = "CONNECTION")]
+        connections: Vec<PathBuf>,
+    },
     /// Pin another root on this stopped client, once its fingerprint is the one you were told.
     Repin {
         #[arg(long, required_unless_present = "provision")]
@@ -252,8 +332,86 @@ impl NextSigners {
             .collect()
     }
 }
+/// Each step reads what the other machine printed on its input, and prints what to carry back.
+#[cfg(feature = "remote-custodian")]
+#[derive(Subcommand)]
+enum RemoteStep {
+    /// On the custodian's machine: make the custodian. A machine the agent's machine controls,
+    /// such as a virtual machine it runs, is not a separate one.
+    Init {
+        /// A directory of its own for the custodian's keys and secrets.
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// Where the daemon reaches it, such as https://custodian.example:8443.
+        #[arg(long)]
+        url: String,
+        /// Each address that name has.
+        #[arg(long = "address", required = true)]
+        addresses: Vec<std::net::IpAddr>,
+        /// Where to listen, when not on every address at the URL's port.
+        #[arg(long)]
+        listen: Option<std::net::SocketAddr>,
+        /// The release trust to pin, and the release signers' conformance record for this build.
+        /// Without them the custodian states SC-3.
+        #[arg(long, requires = "conformance")]
+        release_trust: Option<PathBuf>,
+        #[arg(long, requires = "release_trust")]
+        conformance: Option<PathBuf>,
+    },
+    /// On the custodian's machine, after each update of this program: take the release signers'
+    /// conformance record for the new build. A running custodian states its class with it when it
+    /// restarts.
+    Records {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        conformance: PathBuf,
+        /// The release trust, where `init` had none or its signers changed.
+        #[arg(long)]
+        release_trust: Option<PathBuf>,
+    },
+    /// On the custodian's machine: show its keys and the class it states.
+    Status {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// On the agent's machine: print this daemon's request to the custodian.
+    Request {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// On the custodian's machine: admit the daemon whose request is on the input, in place of any
+    /// other. A running custodian takes it up when it restarts.
+    Admit {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// The code the request was printed with.
+        #[arg(long)]
+        code: String,
+    },
+    /// On the agent's machine: use the custodian whose answer is on the input, from the daemon's
+    /// next start.
+    Connect {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// The code the answer was printed with.
+        #[arg(long)]
+        code: String,
+    },
+    /// On the custodian's machine: serve the use API.
+    Serve {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+}
 #[derive(Subcommand)]
 enum Command {
+    /// Keep this daemon's secrets with a custodian on another machine (SC-1, §17.5).
+    #[cfg(feature = "remote-custodian")]
+    RemoteCustodian {
+        #[command(subcommand)]
+        step: RemoteStep,
+    },
     /// Your recovery code, on a device of your own that hosts no agent (PRD §4.6).
     #[cfg(any(unix, windows))]
     Recovery {
@@ -322,7 +480,7 @@ enum Command {
         /// Run as the installed endpoint service: its identity, state, credentials and
         /// custodian come from the system install (§17.5).
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        #[arg(long, conflicts_with_all = ["state_dir", "config", "token_stdin"])]
+        #[arg(long, conflicts_with_all = ["state_dir", "config", "token_stdin", "token_file"])]
         service: bool,
         #[arg(long)]
         config: Option<PathBuf>,
@@ -566,6 +724,13 @@ struct InstallArgs {
     /// The key-transparency trust of the organization a service enrolls in with `rtk enroll`.
     #[arg(long = "kt-trust", value_name = "SERVICE=FILE")]
     kt_trust: Vec<String>,
+    /// The partner organizations a service trusts, as `rtkd org-root partners` signed them.
+    #[arg(long = "partner-orgs", value_name = "SERVICE=FILE")]
+    partner_orgs: Vec<String>,
+    /// What `rtkd recovery backup-key` printed: the only key a service's custodian seals a backup of
+    /// its secrets to.
+    #[arg(long = "backup-key", value_name = "SERVICE=FILE")]
+    backup_keys: Vec<String>,
 }
 fn main() {
     // This MUST precede argument libraries, threads and every asynchronous runtime.
@@ -726,18 +891,51 @@ fn entry() -> Result<()> {
                 DeviceStep::Sign { state_dir } => second_device::sign_statement(&state_dir).await,
             }
         }),
+        #[cfg(feature = "remote-custodian")]
+        Command::RemoteCustodian { step } => {
+            rtkd_core::custody::remote_custodian_offered()?;
+            // Its keys and secrets are in no core dump, and no other process of its user reads them.
+            #[cfg(target_os = "linux")]
+            rtkd_core::process::prepare_service()?;
+            runtime()?.block_on(remote_custodian(step))
+        }
         #[cfg(any(unix, windows))]
         Command::Recovery { step } => runtime()?.block_on(async {
             match step {
                 RecoveryStep::Save { state_dir } => rtkd_core::recovery::save(&state_dir).await,
-                RecoveryStep::Use { state_dir: None } => rtkd_core::recovery::spend().await,
-                RecoveryStep::Use {
-                    state_dir: Some(state_dir),
-                } => rtkd_core::recovery::replace(&state_dir).await,
+                RecoveryStep::Use { state_dir, sealed } => {
+                    let sealed = sealed.kept();
+                    match state_dir {
+                        None => rtkd_core::recovery::spend(sealed.as_ref()).await,
+                        Some(state) => rtkd_core::recovery::replace(&state, sealed.as_ref()).await,
+                    }
+                }
+                RecoveryStep::Seal {
+                    principal,
+                    out,
+                    key_device,
+                } => {
+                    let kept = rtkd_core::recovery_key::Sealed {
+                        file: out,
+                        device: key_device,
+                    };
+                    rtkd_core::recovery_key::seal(principal, &kept).await
+                }
                 RecoveryStep::Object { state_dir, remove } => {
                     rtkd_core::appeal::object_here(&state_dir, remove).await
                 }
-                RecoveryStep::Settle => rtkd_core::recovery::settle().await,
+                RecoveryStep::Change { sealed } => {
+                    rtkd_core::recovery::change(sealed.kept().as_ref()).await
+                }
+                RecoveryStep::Settle { sealed } => {
+                    rtkd_core::recovery::settle(sealed.kept().as_ref()).await
+                }
+                RecoveryStep::BackupKey { principal } => {
+                    rtkd_core::recovery::backup_key(principal).await
+                }
+                RecoveryStep::OpenBackup { backup, key_file } => {
+                    rtkd_core::recovery::open_backup(&backup, &key_file).await
+                }
                 RecoveryStep::Finish { state_dir } => rtkd_core::recovery::finish(&state_dir).await,
             }
         }),
@@ -786,6 +984,18 @@ fn entry() -> Result<()> {
                 OrgRootStep::Install { state_dir, anchor } => {
                     org_root::install(state_dir.as_deref(), anchor.as_deref()).await
                 }
+                OrgRootStep::Partners {
+                    key_dir,
+                    state_dir,
+                    out,
+                    connections,
+                } => match (key_dir, state_dir) {
+                    (Some(keys), _) => org_root::partners(&keys, &connections, &out).await,
+                    (None, Some(state)) => {
+                        rtkd_core::founded_root::partners(&state, &connections, &out).await
+                    }
+                    (None, None) => Err(which("--key-dir or --state-dir")),
+                },
                 OrgRootStep::Repin {
                     state_dir,
                     provision,
@@ -822,7 +1032,10 @@ fn entry() -> Result<()> {
                         required: true,
                     }],
                 },
-                RestartPolicy::default(),
+                RestartPolicy {
+                    start_timeout: rtkd_core::supervisor::START_PATIENCE,
+                    ..Default::default()
+                },
                 Arc::new(rtk_env::SystemClock),
                 state_dir,
             )?;
@@ -1347,6 +1560,11 @@ fn run_service(service: Service, bridge: Option<BridgeRole>) -> Result<()> {
     rtkd_core::service::adopt(service, "broker", &state.join("remote-broker.rce"))?;
     rtkd_core::service::adopt(service, "network", &state.join("custodian-network.rce"))?;
     rtkd_core::service::adopt(service, "kt-trust", &state.join("kt-trust.rce"))?;
+    rtkd_core::service::adopt(
+        service,
+        "partner-orgs",
+        &state.join(rtkd_core::partners::FILE),
+    )?;
     let config = daemon_config(&state)?;
     let seed = rtkd_core::service::credential("api")?;
     let custodian = Arc::new(rtkd_core::custody::ServicePeer::open(service)?);
@@ -1436,6 +1654,8 @@ fn install(args: InstallArgs) -> Result<()> {
             networks: named(args.networks, Service::parse)?,
             brokers: named(args.brokers, Service::parse)?,
             kt_trust: named(args.kt_trust, Service::parse)?,
+            partner_orgs: named(args.partner_orgs, Service::parse)?,
+            backup_keys: named(args.backup_keys, Service::parse)?,
         }
         .apply()
     }
@@ -1444,6 +1664,45 @@ fn install(args: InstallArgs) -> Result<()> {
         Outcome::CapabilityAbsent,
         "system service installation on this platform",
     ))
+}
+#[cfg(feature = "remote-custodian")]
+async fn remote_custodian(step: RemoteStep) -> Result<()> {
+    use rtkd_core::custody::remote_host;
+    match step {
+        RemoteStep::Init {
+            state_dir,
+            url,
+            addresses,
+            listen,
+            release_trust,
+            conformance,
+        } => {
+            remote_host::init(
+                &state_dir,
+                &url,
+                addresses,
+                listen,
+                release_trust.as_deref(),
+                conformance.as_deref(),
+            )
+            .await
+        }
+        RemoteStep::Records {
+            state_dir,
+            conformance,
+            release_trust,
+        } => remote_host::records(&state_dir, release_trust.as_deref(), &conformance),
+        RemoteStep::Status { state_dir } => remote_host::status(&state_dir),
+        RemoteStep::Request { state_dir } => remote_host::request(&state_dir),
+        RemoteStep::Admit { state_dir, code } => remote_host::admit(&state_dir, &code).await,
+        RemoteStep::Connect { state_dir, code } => remote_host::connect(&state_dir, &code).await,
+        RemoteStep::Serve { state_dir } => {
+            remote_host::serve(&state_dir, async {
+                let _ = shutdown_signal().await;
+            })
+            .await
+        }
+    }
 }
 fn runtime() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
@@ -1685,7 +1944,10 @@ async fn run(
                 };
                 let peer = rtkd_core::custody::CustodianPeer::Service(peer.clone());
                 // Its unit started first; without it nothing here can serve (§17.5).
-                veiled_unavailable = peer.describe().await?.veiled_unavailable().is_some();
+                if let Some(reason) = peer.describe().await?.veiled_unavailable() {
+                    tracing::warn!(target: "rtk_service", %reason, "veiled use is unavailable");
+                    veiled_unavailable = true;
+                }
                 (peer, Vec::new())
             }
             None => {
@@ -1695,18 +1957,21 @@ async fn run(
                 // Veiled use is reported unavailable, with the custodian's reason, where this
                 // host constructs no T-CELL (§7.11).
                 if let Some(reason) = peer.describe().await?.veiled_unavailable() {
-                    tracing::warn!(%reason, "veiled use is unavailable");
+                    tracing::warn!(target: "rtk_service", %reason, "veiled use is unavailable");
                     veiled_unavailable = true;
                 }
                 (peer, vec![(ProcessRole::Custodian, custodian)])
             }
             #[cfg(feature = "remote-custodian")]
-            Some(remote) => (
-                rtkd_core::custody::CustodianPeer::Remote(Arc::new(
-                    rtkd_core::custody::RemoteCustodian::connect(remote).await?,
-                )),
-                Vec::new(),
-            ),
+            Some(remote) => {
+                rtkd_core::custody::remote_custodian_offered()?;
+                (
+                    rtkd_core::custody::CustodianPeer::Remote(Arc::new(
+                        rtkd_core::custody::RemoteCustodian::connect(remote).await?,
+                    )),
+                    Vec::new(),
+                )
+            }
             #[cfg(not(feature = "remote-custodian"))]
             Some(_) => {
                 return Err(Error::refused(
@@ -1722,7 +1987,9 @@ async fn run(
                 ..Default::default()
             },
         );
-        let classes = class_report(&report, veiled_unavailable)?;
+        // Without a separated custodian; `current_classes` adds what one earns now. No cell runs
+        // beside a remote one (§7.11 T-CELL).
+        let classes = class_report(&report, veiled_unavailable || remote.is_some())?;
         let (changes, _) = tokio::sync::watch::channel(0);
         let config_store = rtkd_core::config::ConfigStore::open(
             state_dir.join("daemon.toml"),
@@ -1751,9 +2018,14 @@ async fn run(
         };
         rtkd_core::second_device::require_not_second_device(&state_dir)?;
         let endpoint = rtkd_core::endpoint::EndpointRuntime::open_as(&state_dir, &enroll).await?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let endpoint = match (&installed, &remote) {
-            (Some((_, custodian)), None) => endpoint.with_installed_custodian(custodian.clone()),
+        #[cfg(any(target_os = "linux", target_os = "macos", feature = "remote-custodian"))]
+        let endpoint = match &custodian_peer {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            rtkd_core::custody::CustodianPeer::Service(peer) => endpoint
+                .with_custodian(rtkd_core::custody::Separated::Service(peer.clone())),
+            #[cfg(feature = "remote-custodian")]
+            rtkd_core::custody::CustodianPeer::Remote(remote) => endpoint
+                .with_custodian(rtkd_core::custody::Separated::Remote(remote.clone())),
             _ => endpoint,
         };
         endpoint

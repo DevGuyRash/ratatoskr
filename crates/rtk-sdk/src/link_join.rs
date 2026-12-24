@@ -346,24 +346,24 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let declaration = ticket.declaration;
             let link = declaration.link;
+            let target = rtk_links::ticket::target_space(&declaration);
+            let inside = space::find(ctx.tx, target)?
+                .is_some_and(|held| !matches!(held.state, crate::SpaceState::Removed));
             if let Some(held) = ctx.tx.get::<Redeemed>(REDEEMED, link.as_bytes())? {
                 let redemption = &held.redemption.statement;
                 let name = Some(held.space_name.clone());
                 let view = redemption_view(ctx, &held.declaration, redemption, None, name)?;
                 let progress = join_flow::progress(ctx, view.request)?.ok_or(Outcome::NotFound)?;
                 // A link somebody else held may be free again, and an approval nobody gave can be
-                // asked for again. Whether this device may is the broker's to say.
-                if matches!(
-                    progress.status,
-                    crate::JoinStatus::Pending | crate::JoinStatus::Admitted
-                ) {
+                // asked for again. Whether this device may is the broker's to say, and whether
+                // somebody who left may come back the creator's.
+                if progress.status == crate::JoinStatus::Pending
+                    || inside && progress.status == crate::JoinStatus::Admitted
+                {
                     return Ok((progress, view));
                 }
             }
-            let target = rtk_links::ticket::target_space(&declaration);
-            if space::find(ctx.tx, target)?
-                .is_some_and(|held| !matches!(held.state, crate::SpaceState::Removed))
-            {
+            if inside {
                 // A member does not become a guest.
                 return Err(Outcome::CasConflict.into());
             }
@@ -433,7 +433,8 @@ impl Endpoint {
         .await
     }
 
-    /// The creator compared codes and confirmed it on a separated channel: admit that device.
+    /// The creator of a link, or the approver of a join request, compared codes and confirmed it
+    /// on a separated channel: admit that device.
     /// A confirmation that says no refuses it.
     pub async fn confirm_redemption(
         &self,
@@ -442,10 +443,14 @@ impl Endpoint {
     ) -> Result<()> {
         self.run_changed(move |ctx| {
             let pending = crate::ceremony::pending(ctx.tx, proposal)?.ok_or(Outcome::NotFound)?;
-            let TypedDecision::Admission(AdmissionContext::Ticket { link, verb, .. }) =
-                crate::ceremony::decision(&pending)?
-            else {
-                return Err(Outcome::PolicyDenied.into());
+            let (link, verb) = match crate::ceremony::decision(&pending)? {
+                TypedDecision::Admission(AdmissionContext::Ticket { link, verb, .. }) => {
+                    (link, verb)
+                }
+                TypedDecision::Admission(AdmissionContext::Request { space, request, .. }) => {
+                    return join_flow::confirm(ctx, space, request, pending, confirmation);
+                }
+                _ => return Err(Outcome::PolicyDenied.into()),
             };
             if verb == LinkVerb::Enroll {
                 return crate::link_enroll::confirm(ctx, link, pending, confirmation).map(drop);
@@ -457,13 +462,8 @@ impl Endpoint {
                 .map(|(_, waiting)| waiting)
                 .find(|waiting| waiting.decision.is_none() && waiting.proposal == Some(proposal))
                 .ok_or(Outcome::NotFound)?;
-            match crate::ceremony::complete_own(ctx, &pending, &confirmation, Separation::Required)
-            {
-                Ok(_) => {}
-                Err(SdkError::Outcome(Outcome::DeclinedByRecipientPolicy)) => {
-                    return decide(ctx, waiting, Decision::Refuse).map(drop);
-                }
-                Err(error) => return Err(error),
+            if !confirmed(ctx, &pending, &confirmation)? {
+                return decide(ctx, waiting, Decision::Refuse).map(drop);
             }
             waiting.approval = Some(AdmissionApproval {
                 proposal: pending,
@@ -503,6 +503,20 @@ impl Endpoint {
             crate::link_enroll::decide(ctx, request, approve)
         })
         .await
+    }
+}
+
+/// Whether this device's human said on a separated channel that the codes `pending` shows are the
+/// same. `false` is a clear no.
+pub(crate) fn confirmed(
+    ctx: &Ctx<'_>,
+    pending: &rtk_proto::Proposal,
+    confirmation: &Signed<CeremonyConfirmation>,
+) -> Result<bool> {
+    match crate::ceremony::complete_own(ctx, pending, confirmation, Separation::Required) {
+        Ok(_) => Ok(true),
+        Err(SdkError::Outcome(Outcome::DeclinedByRecipientPolicy)) => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -546,6 +560,18 @@ pub(crate) fn answerable(ctx: &Ctx<'_>, proposal: ProposalId) -> Result<bool> {
     Ok(crate::ceremony::pending(ctx.tx, proposal)?.is_some_and(|held| ctx.now < held.expiry))
 }
 
+/// This device's join link `link` ended: whoever still waited for a decision is refused, and what
+/// its human was asked about them goes (§13.8). An admission that is under way ends by its own check
+/// ([`redeemed`]).
+pub(crate) fn ended(ctx: &mut Ctx<'_>, link: LinkId) -> Result<()> {
+    for (_, waiting) in ctx.tx.scan::<Waiting>(WAITING, link.as_bytes())? {
+        if waiting.decision.is_none() {
+            decide(ctx, waiting, Decision::Refuse)?;
+        }
+    }
+    Ok(())
+}
+
 /// Let go the redeemers whose ceremony lapsed without an answer.
 fn lapse_unanswered(ctx: &mut Ctx<'_>) -> Result<()> {
     for (_, waiting) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
@@ -559,27 +585,9 @@ fn lapse_unanswered(ctx: &mut Ctx<'_>) -> Result<()> {
     crate::link_enroll::lapse_unanswered(ctx)
 }
 
-/// Take up one reservation of a link this device created. `false` refuses the redeemer: what it
-/// presented does not hold, or it is a member already.
-fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Result<bool> {
-    let redemption = Redemption::verify(&task.redemption)
-        .map_err(mapped)?
-        .clone();
-    let link = declaration.link;
-    let key = waiting_key(link, redemption.exchange().map_err(mapped)?);
-    if ctx.tx.exists(WAITING, &key)? {
-        return Ok(true);
-    }
-    let target = rtk_links::ticket::target_space(&declaration);
-    let record = space::load(ctx.tx, target)?;
-    if redemption.link != link
-        || record.policy.rights.contains_key(&redemption.principal)
-        || record.policy.join_links.is_closed(link)
-        || !record.policy.stands(&declaration, ctx.now)
-    {
-        return Ok(false);
-    }
-    let presented = rtk_codec::from_slice::<IdentityCard>(&task.claim)
+/// Whether the card in `claim` proves the device that signed `redemption`.
+fn proven(ctx: &Ctx<'_>, redemption: &Redemption, claim: &[u8]) -> Result<bool> {
+    let presented = rtk_codec::from_slice::<IdentityCard>(claim)
         .map_err(SdkError::from)
         .and_then(|card| {
             if card.principal() != redemption.principal {
@@ -591,11 +599,41 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
         return Ok(false);
     }
     let certified = crate::links::certificate_of(ctx, redemption.principal, redemption.device);
-    if crate::receive::verdict(certified)?
-        .ok()
-        .is_none_or(|certificate| certificate.device_key != redemption.public_key)
-    {
+    Ok(crate::receive::verdict(certified)?
+        .is_ok_and(|certificate| certificate.device_key == redemption.public_key))
+}
+
+/// Take up one reservation of a link this device created. A device that proves who it is and may not
+/// come in is refused and told so. `false` refuses one that proves nothing at the broker alone:
+/// whoever found the URL can make up any number of those, so nothing is kept about them.
+fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Result<bool> {
+    let redemption = Redemption::verify(&task.redemption)
+        .map_err(mapped)?
+        .clone();
+    let link = declaration.link;
+    let key = waiting_key(link, redemption.exchange().map_err(mapped)?);
+    if ctx.tx.exists(WAITING, &key)? {
+        return Ok(true);
+    }
+    if redemption.link != link || !proven(ctx, &redemption, &task.claim)? {
         return Ok(false);
+    }
+    let target = rtk_links::ticket::target_space(&declaration);
+    let record = space::load(ctx.tx, target)?;
+    // A link admits a principal once: whoever was removed does not come back by itself through one
+    // that admits several, from this device or another of theirs (§13.8).
+    let mut admitted = false;
+    for (_, earlier) in ctx.tx.scan::<Waiting>(WAITING, link.as_bytes())? {
+        let redeemed = &earlier.redemption.statement;
+        if redeemed.principal == redemption.principal && earlier.decision == Some(Decision::Admit) {
+            let exchange = redeemed.exchange().map_err(mapped)?;
+            admitted |= join_flow::progress(ctx, exchange)?.is_some_and(|progress| {
+                matches!(
+                    progress.status,
+                    crate::JoinStatus::Pending | crate::JoinStatus::Admitted
+                )
+            });
+        }
     }
     let mut waiting = Waiting {
         declaration: declaration.clone(),
@@ -604,6 +642,14 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
         approval: None,
         decision: None,
     };
+    if admitted
+        || record.policy.rights.contains_key(&redemption.principal)
+        || record.policy.join_links.is_closed(link)
+        || !record.policy.stands(&declaration, ctx.now)
+    {
+        decide(ctx, waiting, Decision::Refuse)?;
+        return Ok(true);
+    }
     let confidential = ConfidentialityLabel::HostConfidential;
     if !declaration.approve_on_redeem
         && record.policy.label != confidential
@@ -756,7 +802,8 @@ impl BrokerClient {
                 let credential = std::str::from_utf8(&credential)
                     .map_err(|_| crate::store::corrupt("ticket credential"))?;
                 let credential = TicketCredential::parse(credential).map_err(mapped)?;
-                let claim = rtk_codec::to_vec(&IdentityCard::own(ctx)?)?;
+                // The creator judges this card once, and bars for good whom it does not prove.
+                let claim = rtk_codec::to_vec(&IdentityCard::own_proven(ctx)?)?;
                 Ok((
                     held.declaration.level,
                     TicketSubmission::new(&credential, held.redemption, claim),
@@ -836,7 +883,8 @@ const REMOVAL: &str = "join-link-removal";
 impl Endpoint {
     /// Remove the guests that came by `link` (§13.8). Its creator may, and an administrator. The
     /// removals are stored here and committed one after another by the join driver, so neither a
-    /// restart nor a lost race drops one. Returns how many guests are to go.
+    /// restart nor a lost race drops one. That begins once the link admits nobody any more, so
+    /// somebody whose admission was under way goes as well. Returns how many guests are here to go.
     pub async fn remove_link_guests(&self, space: SpaceId, link: LinkId) -> Result<usize> {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
@@ -857,7 +905,8 @@ impl Endpoint {
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            if !guests.is_empty() {
+            if !guests.is_empty() || administers || crate::links::creator_of(ctx, link)? == Some(me)
+            {
                 let key = [space.as_bytes().as_slice(), link.as_bytes()].concat();
                 ctx.tx.put(REMOVAL, &key, &(space, link))?;
             }
@@ -877,7 +926,11 @@ impl Endpoint {
                 let Some(record) = space::find(ctx.tx, space)? else {
                     return ctx.tx.delete(REMOVAL, &key);
                 };
-                if !record.is_operational() || record.pending_commit.is_some() {
+                let admits = record
+                    .policy
+                    .live_join_links(ctx.now)
+                    .any(|live| live.link == link);
+                if !record.is_operational() || record.pending_commit.is_some() || admits {
                     return Ok(());
                 }
                 let next = space::roster(ctx, space)?.into_iter().find(|member| {

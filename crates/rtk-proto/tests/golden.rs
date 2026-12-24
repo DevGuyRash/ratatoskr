@@ -507,6 +507,10 @@ fn all_vectors() -> Vectors {
         &rtk_proto::CustodyBackup {
             custodian: rtk_crypto::X25519Public::from_bytes([68; 32]),
             recovery_key: rtk_crypto::X25519Public::from_bytes([71; 32]),
+            backup_key: rtk_crypto::HpkeEnvelope {
+                enc: [76; 32],
+                ciphertext: vec![77; 48],
+            },
             declaration: "opted in".to_owned(),
             keys: rtk_crypto::HpkeEnvelope {
                 enc: [72; 32],

@@ -146,8 +146,32 @@ impl DelegatedEndpoint {
     pub async fn request(
         &self,
         id: RequestId,
-        mut spec: crate::RequestSpec,
+        spec: crate::RequestSpec,
     ) -> Result<(OutboxId, RequestId)> {
+        let (endpoint, spec) = self.asking(id, spec)?;
+        endpoint.request(spec).await
+    }
+
+    /// The same, where a repeated call is known by `intent`: it returns what the first one queued,
+    /// and another call under the same ID is `cas-conflict`.
+    pub async fn request_idempotent(
+        &self,
+        id: RequestId,
+        spec: crate::RequestSpec,
+        intent: [u8; 32],
+    ) -> Result<(OutboxId, RequestId)> {
+        let (endpoint, spec) = self.asking(id, spec)?;
+        endpoint
+            .request_with_id_idempotent(spec, Some(id), id, intent)
+            .await
+    }
+
+    /// This endpoint and `spec` as the delegate asks it, under the delegate's own capability.
+    fn asking(
+        &self,
+        id: RequestId,
+        mut spec: crate::RequestSpec,
+    ) -> Result<(Endpoint, crate::RequestSpec)> {
         let mut context = (**self
             .endpoint
             .delegate
@@ -158,7 +182,7 @@ impl DelegatedEndpoint {
         spec.capability = context.capability();
         let mut endpoint = self.endpoint.clone();
         endpoint.delegate = Some(Arc::new(context));
-        endpoint.request(spec).await
+        Ok((endpoint, spec))
     }
 
     pub async fn request_info(
@@ -167,24 +191,7 @@ impl DelegatedEndpoint {
         request: RequestId,
     ) -> Result<DelegateRequestInfo> {
         self.endpoint
-            .run(move |ctx| {
-                let held = crate::request::require(ctx.tx, space, request)?;
-                require(
-                    ctx,
-                    &OperationRequest {
-                        space: Some(space),
-                        thread: Some(held.header.statement.thread),
-                        ..OperationRequest::new("progress.send", Vec::new())
-                    },
-                )?;
-                Ok(DelegateRequestInfo {
-                    thread: held.header.statement.thread,
-                    deadline: held.deadline,
-                    claim: held.claim.map(|c| (c.generation, c.at)),
-                    claim_expires_at: held.claim.map(|c| c.expires()),
-                    result: held.result,
-                })
-            })
+            .run(move |ctx| request_info(ctx, &crate::request::require(ctx.tx, space, request)?))
             .await
     }
     pub async fn send_text(
@@ -332,7 +339,8 @@ pub(crate) fn require(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()>
         return Err(Outcome::PolicyDenied.into());
     }
     crate::recovery_evidence::require_ready(ctx)?;
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    let space = operation.space.ok_or(Outcome::PolicyDenied)?;
+    crate::facts::require_fresh_in(ctx, space)?;
     if ctx
         .tx
         .get::<bool>(REVOKED, delegate.principal.as_bytes())?
@@ -343,7 +351,7 @@ pub(crate) fn require(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()>
     if operation.wake_requested != WakeLevel::None {
         return Err(Outcome::UnsupportedForReachClass.into());
     }
-    let record = crate::space::load(ctx.tx, operation.space.ok_or(Outcome::PolicyDenied)?)?;
+    let record = crate::space::load(ctx.tx, space)?;
     crate::space::require_sendable(&record)?;
     let registry = authority_registry(ctx, &operation.op)?;
     if delegate.bearer
@@ -368,6 +376,28 @@ pub(crate) fn require(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()>
         return Err(Outcome::PolicyDenied.into());
     }
     Ok(())
+}
+
+/// What a delegate that may work in the thread of `held` is told of it.
+pub(crate) fn request_info(
+    ctx: &Ctx<'_>,
+    held: &crate::request::RequestRecord,
+) -> Result<DelegateRequestInfo> {
+    require(
+        ctx,
+        &OperationRequest {
+            space: Some(held.space),
+            thread: Some(held.header.statement.thread),
+            ..OperationRequest::new("progress.send", Vec::new())
+        },
+    )?;
+    Ok(DelegateRequestInfo {
+        thread: held.header.statement.thread,
+        deadline: held.deadline,
+        claim: held.claim.map(|c| (c.generation, c.at)),
+        claim_expires_at: held.claim.map(|c| c.expires()),
+        result: held.result.clone(),
+    })
 }
 
 fn operation(compose: &Compose) -> Result<OperationRequest> {
@@ -643,6 +673,62 @@ pub(crate) fn recorded_attribution(
             .map_err(|_| crate::store::corrupt("delegate attribution"))?;
     }
     Ok(signed)
+}
+/// What this endpoint holds about who wrote the message with `header`: its author's own statement
+/// that a delegate did, if it made one. None means that no such statement is held here.
+pub(crate) fn attribution_of(
+    ctx: &Ctx<'_>,
+    header: &rtk_proto::PublicHeader,
+) -> Result<Option<Signed<DelegateAttribution>>> {
+    recorded_attribution(
+        ctx,
+        header.space,
+        header.sender_device,
+        header.idempotency_key,
+    )
+}
+/// The delegate that wrote the message with `header` for its author, where this endpoint knows.
+pub(crate) fn writer(
+    ctx: &Ctx<'_>,
+    header: &rtk_proto::PublicHeader,
+) -> Result<Option<PrincipalId>> {
+    Ok(attribution_of(ctx, header)?.map(|signed| signed.statement.principal))
+}
+/// Take over the attribution that came with a copy of an old message (an archive's page, a
+/// backup). The author's signature says who wrote it, and nothing of whoever kept the copy does.
+/// A name this endpoint knows as somebody's own is left out, and the copy shows its author alone.
+pub(crate) fn keep_attribution(
+    ctx: &Ctx<'_>,
+    header: &rtk_proto::PublicHeader,
+    signed: &Signed<DelegateAttribution>,
+) -> Result<()> {
+    let a = &signed.statement;
+    if a.space != header.space
+        || a.device != header.sender_device
+        || a.message != header.idempotency_key
+        || header
+            .capability_ref
+            .as_ref()
+            .is_none_or(|token| rtk_crypto::sha256(&token.0) != a.capability_digest)
+        || crate::facts::principal_of(ctx.tx, a.device)? != Some(a.gateway)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    signed.verify(&crate::evidence::historical_signer(ctx, a.device, signed)?)?;
+    match attribution_of(ctx, header)? {
+        Some(held) if held == *signed => Ok(()),
+        // A delegate is no member, and must not pass for one.
+        None if crate::facts::load(ctx.tx, a.principal)?.is_some() => {
+            tracing::warn!(target: "rtk_sdk", delegate = %a.principal, "a delegate under a known name is not shown");
+            Ok(())
+        }
+        Some(_) => Err(Outcome::PolicyDenied.into()),
+        None => ctx.tx.put(
+            ATTRIBUTION,
+            &attribution_key(a.space, a.device, a.message)?,
+            signed,
+        ),
+    }
 }
 pub(crate) fn receive(
     ctx: &mut Ctx<'_>,

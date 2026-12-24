@@ -147,16 +147,7 @@ fn absent_credentials_and_deferred_platforms_are_exact_refusals() {
             Outcome::CapabilityAbsent
         );
     }
-    {
-        let p = Platform::Voice;
-        assert_eq!(
-            p.require(Some(rtk_types::SecretHandleId::from_bytes([7; 16])))
-                .unwrap_err()
-                .outcome(),
-            Outcome::CapabilityAbsent
-        );
-    }
-    for p in [Platform::Matrix, Platform::Telegram] {
+    for p in [Platform::Voice, Platform::Matrix, Platform::Telegram] {
         assert_eq!(
             p.require(Some(rtk_types::SecretHandleId::from_bytes([7; 16])))
                 .is_ok(),
@@ -240,6 +231,11 @@ fn milestone_streams_follow_e3_order_without_notify_waiting_for_ingest() {
             .record(record(p, Stage::IngestMirror))
             .unwrap();
     }
+    // A telephone call carries no notice, so voice ships its calls alone.
+    let mut calls = without_voice.clone();
+    calls
+        .record(record(Platform::Voice, Stage::IngestMirror))
+        .unwrap();
     for p in [Platform::Matrix, Platform::Telegram] {
         without_voice
             .record(record(p, Stage::NotifyEgress))

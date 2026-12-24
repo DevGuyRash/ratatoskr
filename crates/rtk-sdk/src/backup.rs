@@ -3,14 +3,14 @@
 //! hints pending fresh authority synchronization, never live authority or executable requests.
 use crate::store::seq_key;
 use crate::{
-    CallResult, Disclosure, EffectPermit, Endpoint, ExternalDeclaration, ExternalResponse,
-    ExternalSystem, LookupAnswer, Result, SdkError,
+    CallResult, DelegateAttribution, Disclosure, EffectPermit, Endpoint, ExternalDeclaration,
+    ExternalResponse, ExternalSystem, LookupAnswer, Result, SdkError,
 };
 use rtk_crypto::{
     AeadKey, AeadNonce, HpkeEnvelope, Passphrase, PassphraseWrapped, X25519Public, X25519Secret,
 };
 use rtk_proto::{
-    DisclosedObject, DisclosurePath, Payload, RecipientClass, SealedBody, SignedAnnotation,
+    DisclosedObject, DisclosurePath, Payload, RecipientClass, SealedBody, Signed, SignedAnnotation,
     SignedHeader,
 };
 use rtk_types::{DurationMs, Kind, MessageRef, Outcome, PrincipalId, SpaceId, ThreadId, Timestamp};
@@ -26,7 +26,8 @@ pub struct BackupPlan {
     pub space: SpaceId,
     /// Empty means metadata only. Only these explicitly opted-in messages are copied.
     pub history: Vec<MessageRef>,
-    /// The recovery key that opens it, where there is one; a passphrase opens it otherwise.
+    /// The key of the recovery code that opens it, where there is one; a passphrase opens it
+    /// otherwise.
     pub recovery: Option<X25519Public>,
     pub expires: Timestamp,
 }
@@ -101,8 +102,19 @@ struct BackedUpMessage {
     annotation: SignedAnnotation,
     /// When the ceiling it had in its space ends it (§8.3).
     until: Option<Timestamp>,
+    /// Its author's statement that a delegate wrote it (§12.5).
+    attribution: Option<Signed<DelegateAttribution>>,
     body: Zeroizing<Vec<u8>>,
 }
+
+/// What a backup says of a message beside its body. A message that a delegate wrote carries its
+/// author's statement of that as a fourth element; any other keeps the three it always had.
+type Described = (
+    SignedHeader,
+    SignedAnnotation,
+    Option<Timestamp>,
+    Signed<DelegateAttribution>,
+);
 
 /// What a backup may carry of one space's history: its plan travels in the request that journals
 /// the backup.
@@ -129,6 +141,8 @@ pub struct BackupRestored {
 pub struct RestoredMessage {
     pub message: MessageRef,
     pub sender: PrincipalId,
+    /// The sender's delegate that wrote it, where this endpoint knows of one (§12.5).
+    pub on_behalf_of: Option<PrincipalId>,
     pub thread: ThreadId,
     pub kind: Kind,
     pub at: Timestamp,
@@ -189,8 +203,16 @@ fn decode(
         if public.is_empty() {
             continue;
         }
-        let (header, annotation, until): (SignedHeader, SignedAnnotation, Option<Timestamp>) =
-            rtk_codec::from_slice(public)?;
+        let (header, annotation, until, attribution) =
+            match rtk_codec::from_slice::<Described>(public) {
+                Ok((header, annotation, until, signed)) => {
+                    (header, annotation, until, Some(signed))
+                }
+                Err(_) => {
+                    let (header, annotation, until) = rtk_codec::from_slice(public)?;
+                    (header, annotation, until, None)
+                }
+            };
         let body = Zeroizing::new(rtk_codec::read_bytes(&mut rest)?.to_vec());
         let decoded = SealedBody::from_plaintext(&body)?;
         if matches!(decoded.payload, Payload::Secret(_))
@@ -204,6 +226,7 @@ fn decode(
             header,
             annotation,
             until,
+            attribution,
             body,
         });
     }
@@ -217,8 +240,23 @@ fn decode(
     })
 }
 impl BackupEnvelope {
-    fn expires(&self) -> Timestamp {
+    pub fn expires(&self) -> Timestamp {
         self.plan.expires
+    }
+    /// This backup's own key, unwrapped with the key of the recovery code it was sealed to (§7.9).
+    /// It opens this backup and no other, so it is what goes to the machine that restores it.
+    /// Refused (`decrypt-failed`) with the key of any other code.
+    pub fn unwrap_key(&self, recovery: &X25519Secret) -> Result<Zeroizing<Vec<u8>>> {
+        let wrapped = self
+            .recovery_wrap
+            .as_ref()
+            .ok_or(SdkError::Outcome(Outcome::DecryptFailed))?;
+        Ok(rtk_crypto::hpke_open(
+            recovery,
+            b"ratatoskr.endpoint-backup",
+            &bound(self)?,
+            wrapped,
+        )?)
     }
 }
 pub struct BackupSystem {
@@ -360,20 +398,18 @@ impl Endpoint {
         envelope: BackupEnvelope,
         recovery: X25519Secret,
     ) -> Result<RestoredBackup> {
+        let key = envelope.unwrap_key(&recovery)?;
+        self.open_backup_with_key(envelope, key).await
+    }
+    /// Open a backup with its own key, as [`BackupEnvelope::unwrap_key`] gave it.
+    pub async fn open_backup_with_key(
+        &self,
+        envelope: BackupEnvelope,
+        key: Zeroizing<Vec<u8>>,
+    ) -> Result<RestoredBackup> {
         let now = self.now();
         self.pool
-            .submit(move || {
-                let key = rtk_crypto::hpke_open(
-                    &recovery,
-                    b"ratatoskr.endpoint-backup",
-                    &bound(&envelope)?,
-                    envelope
-                        .recovery_wrap
-                        .as_ref()
-                        .ok_or(SdkError::Outcome(Outcome::DecryptFailed))?,
-                )?;
-                decode(envelope, key, now)
-            })?
+            .submit(move || decode(envelope, key, now))?
             .await?
     }
     pub async fn open_backup_with_passphrase(
@@ -479,6 +515,7 @@ impl Endpoint {
                     message: annotation.statement.message_ref(),
                     sender: crate::facts::principal_of(ctx.tx, statement.sender_device)?
                         .ok_or_else(|| crate::store::missing("restored author"))?,
+                    on_behalf_of: crate::delegate::writer(ctx, statement)?,
                     thread: statement.thread,
                     kind: statement.kind.clone(),
                     at: annotation.statement.delivered_at,
@@ -595,7 +632,7 @@ fn restore_contacts(
 /// §12.9): somebody the controller had blocked stays blocked on a replacement device, whatever
 /// manifest that one started with. What the backup allowed is not restored. It is no evidence that
 /// an allowance still stands, or that the controller ever gave it: anyone who knows the public
-/// recovery key can make a backup.
+/// key of the recovery code can make a backup.
 fn restore_consent(
     ctx: &mut crate::endpoint::Ctx<'_>,
     manifest: Option<rtk_proto::ConsentManifest>,
@@ -657,6 +694,16 @@ fn restore_history(
             &held.body,
         ))? {
             tracing::warn!(target: "rtk_sdk", seq = source.seq.0, %outcome, "backed-up message refused");
+            continue;
+        }
+        if let Some(attribution) = &held.attribution
+            && let Err(outcome) = crate::receive::verdict(crate::delegate::keep_attribution(
+                ctx,
+                statement,
+                attribution,
+            ))?
+        {
+            tracing::warn!(target: "rtk_sdk", seq = source.seq.0, %outcome, "backed-up attribution refused");
             continue;
         }
         let key = seq_key(source.space, source.seq);
@@ -777,7 +824,12 @@ fn build(
                     &held.header.statement,
                 )?
                 .ceiling_at(sent)?;
-                let public = rtk_codec::to_vec(&(&held.header, &held.annotation, until))?;
+                let public = match crate::delegate::attribution_of(ctx, &held.header.statement)? {
+                    Some(signed) => {
+                        rtk_codec::to_vec(&(&held.header, &held.annotation, until, signed))?
+                    }
+                    None => rtk_codec::to_vec(&(&held.header, &held.annotation, until))?,
+                };
                 Some((public, body))
             }
             _ => None,

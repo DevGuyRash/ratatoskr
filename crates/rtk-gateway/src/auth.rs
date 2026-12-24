@@ -285,6 +285,17 @@ impl AuthStore {
                 "delegate provisioning authority refused",
             ));
         }
+        let mut takes_requests = false;
+        for thread in &registration.threads {
+            takes_requests |= delegated
+                .authorize(OperationRequest {
+                    space: Some(registration.space),
+                    thread: Some(*thread),
+                    ..OperationRequest::new("claim", Vec::new())
+                })
+                .await
+                .is_ok();
+        }
         let private = self.private.clone();
         let now = self.endpoint.now();
         let key = credential_key(&token.to_bytes());
@@ -341,6 +352,14 @@ impl AuthStore {
                 })
             })?
             .await??;
+        // An endpoint declines what others ask of it until its operator lists the operation
+        // (§12.9). Giving a delegate `claim` is that decision for ordinary requests for work: the
+        // gateway itself executes none of them.
+        if takes_requests {
+            self.endpoint
+                .allow_operations(["send".to_owned()].into())
+                .await?;
+        }
         Ok(())
     }
     pub async fn classification(&self, assistant: Assistant) -> Result<Classification> {

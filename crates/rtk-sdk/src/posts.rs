@@ -131,7 +131,7 @@ fn check(ctx: &Ctx<'_>, space: SpaceId, found: FoundPost) -> Result<Option<Post>
     };
     let header = &post.header;
     let statement = &header.statement;
-    let annotation = post.annotation.verify(&ctx.inner.trust.broker)?;
+    let annotation = crate::sequencer::verify_item(ctx, &post.annotation)?;
     let message = annotation.message_ref();
     if message.space != space
         || statement.space != space

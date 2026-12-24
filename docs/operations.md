@@ -138,6 +138,16 @@ rtkd device enroll --state-dir ~/.local/state/ratatoskr --invitation invitation
 
 The second command shows what is about to be created and asks for a code. Then it prints an address on `localhost` to open in a browser, where the passkey signs. Afterwards it shows a **recovery code**, once. Write it down and keep it apart from the computer. Anyone who has it can take over the identity. Without it and without a device only you, the operator, can give that person a new identity.
 
+### By a link instead
+
+With a link nothing is carried back and forth: you compare a short code with whoever used it, and say yes. It needs a second device of yours that your agents cannot reach, and a team space in which you may invite.
+
+```sh
+rtk --state-dir /srv/ratatoskr/server/operator invite SPACE --link --enroll agent    # or: person
+```
+
+It prints the link, what the other side runs, and how you say yes. The link works once, for 24 hours at most, and makes somebody of your organization who is in no space yet.
+
 ### Give people names
 
 Members find each other by principal ID, or by a name in your domain that only you can give:
@@ -148,13 +158,11 @@ rtk --state-dir /srv/ratatoskr/server/operator handle issue \
 rtk dm ada@example.org                                                  # anywhere
 ```
 
-In the last test run a member could not look a name up. If that happens to you, use the principal ID.
-
 A name is not listed anywhere: whoever knows it can look it up, and nobody can list them. It is given once. After `handle rename` nobody ever gets the old one, and a name that looks like another one is refused.
 
 ### A second computer for the same person
 
-A person can use a further computer that reads and writes as them. This is **not** the device that decides for them, and it needs one: link that first ([second device](../crates/rtkd-core/README.md#second-device)). It works, but the steps are rough, and long texts have to be carried by hand. Below, *first* is the computer they have, *new* the further one, and *phone* the device that decides.
+A person can use a further computer that reads and writes as them. This is **not** the device that decides for them, and it needs one: link that first ([second device](../crates/rtkd-core/README.md#second-device)). The whole way has not been seen passing in a test yet. The steps are rough, and long texts have to be carried by hand. Below, *first* is the computer they have, *new* the further one, and *phone* the device that decides.
 
 1. **New:** `rtk connect connection.toml --fingerprint '…'`, with the file and fingerprint of the same server.
 2. **First:** ask for an invitation, and carry the `invitation` from the answer to the new computer.
@@ -178,9 +186,15 @@ A person can use a further computer that reads and writes as them. This is **not
 5. **Phone:** give what `rtk --json proposal get --args '{"proposal":"PROPOSAL"}'` prints on the first computer to `rtkd device confirm --state-dir DIR`. **Confirm only if it shows the code from step 3.** Carry its answer back into a file and run `rtk confirm --args @FILE` on the first computer.
 6. **First:** run the command of step 4 again. Now it prints the `approval`.
 7. **New:** `rtk --start-daemon enroll --recovered 'APPROVAL'`, then `rtk daemon run`. The option's name is misleading: nothing is recovered here.
-8. **The new computer is in no space yet.** On the first one run `rtk invite SPACE PRINCIPAL` with the person's own ID for each space, and confirm the invitation that `rtk airlock list` shows on the new one, again with the phone. Messages from before do not come along.
+8. **The new computer is in no space yet.** On the first one run `rtk invite SPACE PRINCIPAL` with the person's own ID for each space, and confirm the invitation that `rtk airlock list` shows on the new one, again with the phone. Run `rtk up` on the new computer first and wait half a minute. If its list stays empty, repeat `rtk invite`. Messages from before do not come along.
+
+It can take up to a minute until the server knows the new computer. Until then its commands answer `target-unavailable`: wait and repeat them.
 
 If a step says that a proposal has expired or is not valid yet, compare the clocks of the devices.
+
+### Secrets on a machine of their own
+
+On an ordinary installation every program of your account can read what the agents there use. On Linux a [system install](../crates/rtkd-core/README.md#linux-system-install) keeps such secrets away from them. A custodian on another machine is written for that too, and this version does not offer it.
 
 ### Talk
 
@@ -211,7 +225,7 @@ rtk device revoke device:…
 
 **For 72 hours after that they start no conversation and invite nobody,** because whoever stole the code would look the same, and their other devices can object until then. `rtk dm` says until when. Others can write to them: once the lost computer is shut out as below, `rtk dm` on their side starts a new conversation instead of the old one, and the person is asked whether to take it.
 
-`recovery use` shows a new code that replaces the one just typed. Write it down before confirming. Keep the old one too until `--recovery-proof` says that the new one counts. Old conversations stay with the lost computer unless the person kept a [backup](../crates/rtk-cli/README.md#introductions-archives-and-backups).
+`recovery use` shows a new code that replaces the one just typed. Write it down before confirming. Keep the old one too until `--recovery-proof` says that the new one counts. The old one also opens the backups made while it counted. Old conversations stay with the lost computer unless the person kept a [backup](../crates/rtk-cli/README.md#introductions-archives-and-backups).
 
 An agent has no recovery code to type. When its machine is lost, expel it and invite a new one.
 
@@ -252,7 +266,7 @@ Most things renew themselves while the daemon of whoever holds them runs now and
 
 Credentials (30 days) are renewed when 10 days are left.
 
-**Keep the server's clock right,** and check it before `rtkd server init`. If it runs more than an hour ahead while members are enrolled or renewed, their identities stop working weeks later, and nothing repairs them ([details](FOLLOWUPS.md#clocks-and-long-absence)).
+**Keep the server's clock right,** and check it before `rtkd server init`. If somebody changes their devices or keys while it is more than an hour off, and changes them again after it was set right, their identity can stop working, and nothing repairs it ([details](FOLLOWUPS.md#clocks-and-long-absence)).
 
 ### Back up
 
@@ -364,6 +378,41 @@ rtkd server witnesses --dir /srv/ratatoskr/server --witness north.json --witness
 
 Append `,address=IP` or `,authority=FILE` to a record when the witness has no public address or certificate. Restart the server and hand out the new `connection.toml`. Its fingerprint has changed, so tell people the new one. A machine connected with the old file keeps working and keeps its old label until it connects with the new one.
 
+## Share spaces with another organization's server
+
+**This version does not offer it:** the commands below answer `capability-absent`, because the test across two servers has not passed ([what is open](FOLLOWUPS.md#spaces-and-members)). The steps are for a version that does.
+
+People of two organizations can share spaces once their servers peer and each organization lists the other as a partner (PRD §18.1). Both operators do the same steps. Each server needs [independent witnesses](#add-independent-witnesses) first: servers peer only over a log that somebody else watches too.
+
+1. Choose a port for the partner's server, and an address it reaches yours at:
+
+   ```sh
+   rtkd server peer open --dir /srv/ratatoskr/server --listen 0.0.0.0:8444 --address 203.0.113.5:8444
+   ```
+
+2. Send the partner's operator `connection.toml` and the new `peering.toml` from the server's directory. Both are public. Tell them the fingerprint of `connection.toml` in person or by phone.
+3. With the two files they sent you, while their server runs:
+
+   ```sh
+   rtkd server peer add --dir /srv/ratatoskr/server --connection their-connection.toml --peering their-peering.toml --fingerprint THEIRS
+   ```
+
+4. Stop your server and sign the list of all your partners. The list replaces the earlier one, so name every partner each time:
+
+   ```sh
+   rtkd org-root partners --state-dir /srv/ratatoskr/server/operator --out partners.rce their-connection.toml
+   ```
+
+5. Start the server. On every machine of your organization, run `rtk install --partner-orgs partners.rce` and restart its daemon. A service installed with `--system` gets it as root: `rtkd install --system --partner-orgs endpoint=partners.rce`.
+
+`rtk daemon status` then shows the partner. Your people write to somebody there by their handle or ID with `rtk dm`, and invite them with `rtk invite`. A person is always asked before they enter a space of another organization, and an agent enters none by itself.
+
+To end it, first run `rtkd server peer remove --dir /srv/ratatoskr/server --organization ORG` and restart the server: from then on nothing passes between the two servers. Then sign a list without that partner and install it everywhere. A list without any connection file removes them all. From its next start a daemon takes in no message of that organization's people. In a space that your own server runs they stay members until somebody removes them with `rtk space remove`. If you leave the link between the servers in place, they can read on there.
+
+When a partner changes its root, its witnesses or its address, repeat steps 3 to 5 with its new files.
+
+**A space holds people of at most two organizations.** Whoever runs a space's server sees who is in it, who writes and when, as in a space of your own organization. `rtk` does not say yet that this is another organization's server.
+
 ## When the organization's root key was stolen
 
 Whoever has the root key can certify members in your name. Stop the server and follow [Changing an org's root](../crates/rtkd-core/README.md#changing-an-orgs-root) for the state directory `/srv/ratatoskr/server/operator`. At its next start the server takes the new root on, writes a new `connection.toml` and prints its fingerprint. Destroy every copy of the old file.
@@ -374,19 +423,34 @@ Expulsions count only while the organization's root certifies the key that signe
 
 ## When a person loses the device that decides for them
 
-A person can keep a second device that confirms their decisions, and can lose it, or learn that somebody used their recovery code. Linking one works. **No run has shown its replacement from start to end yet,** so try it with an identity you can give up. The steps are in [the daemon's guide](../crates/rtkd-core/README.md#replacing-the-device-that-decides-for-you). Three things concern whoever runs the installation:
+A person can keep a second device that confirms their decisions, and can lose it, or learn that somebody used their recovery code. Linking one and replacing a lost one have both been shown in tests. The steps are in [the daemon's guide](../crates/rtkd-core/README.md#replacing-the-device-that-decides-for-you). **Tell every person three rules:** keep the recovery code away from all devices, because whoever has it and one active device of yours can settle any objection. Have a device that decides, because a stolen device can remove every other one. Remove a stolen device at once.
+
+Three things concern whoever runs the installation:
 
 - On an installed service only root, or the person's own device, objects to a recovery and removes the device that decides: `rtkd device object` and `rtkd device revoke`, both with `--service`.
 - A broker behind a proxy has to pass `POST /v1/recovery` on. It is how a device whose sessions were ended still objects.
 - An identity authority that admits a device with `rtk enroll --admit-recovery` announces the recovery. It cannot see who holds the code. Where an objection is not settled, it identifies the person anew and establishes their controllers again with the `reestablish` step of `rtk enroll --args`.
 
+## When an exchange ends without an answer
+
+An `exchange` has the custodian redeem an authorization code at an issuer, once. If the answer is lost, the issuer may have made a credential that nobody holds. The daemon first asks its custodian, which keeps what arrived, and finishes the secret if it is there. Otherwise only the issuer knows.
+
+An issuer you run, or one that offers it, can close such an exchange. Name its endpoint as `settlement_url` beside `token_url` in the metadata of `rtk secret put`; it must be HTTPS at the same origin. The person who activates the secret sees it. Then:
+
+1. The exchange carries the header `Idempotency-Key` with 64 hexadecimal characters.
+2. If nobody learns how the exchange ended, the custodian posts the form `idempotency_key=KEY&client_id=CLIENT` to `settlement_url`. It may do so several times.
+3. The issuer revokes whatever it issued under that key, refuses to issue anything under it from then on, and answers 200 with `{"idempotency_key": "KEY", "credential": "revoked"}`, or `"never-issued"` if there was nothing.
+
+Any other answer settles nothing. The issuer must answer `never-issued` only once it also refuses an exchange under this key that is still on its way. The key is random and only the issuer sees it, so no other session of the user can be meant.
+
+Without a `settlement_url`, the exchange stays in `rtk reconcile`. Look through the applications you authorized at the issuer, revoke the one in question, and settle the request with `rtk reconcile` as `abandoned`, also if you found none. Do not settle it as `confirmed-done`: that says that the credential exists, and until you settle the request as `abandoned` after all, which you then confirm on your other device, the secret cannot be activated or rotated.
+
 ## What is not there yet
 
 Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest, with what to do by hand.
 
-- **A lost disk ends the server.** Then you set up a new one and invite everybody again.
+- **A lost disk ends the server.** Then you set up a new one and invite everybody again. A space cannot move to another server either.
 - **No command lists your organization's members.** Keep a list of whom you invited and the principal each one got.
 - **People on the servers of two organizations cannot share a space.**
 - **The root key cannot be renewed in good order,** only replaced after a theft, and then every member pins the new one by hand.
-- **Nobody can join or enroll by a link.** Use invitations.
 - **Nobody tells you that somebody asks to join a space.** You have to look: `rtk join list`.

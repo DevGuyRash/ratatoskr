@@ -170,6 +170,8 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
     let unopened = json!({"message": unopened});
     let closed = curl.operation("message.read", &authorization, &unopened);
     assert_eq!(closed["outcome"], "not-found", "{closed}");
+    // The gateway takes in requests from now on, so it will hold this one.
+    let unopened_request = organization.request(space, work);
     // It does not hold up what else is there for the agent.
     let page = json!({"page": {"space": space, "cursor": null, "limit": 50},
                       "mentioned": false, "replied_to": false, "wait": 0});
@@ -204,6 +206,17 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
     // The gateway holds the earlier message by now, and still keeps it closed.
     let closed = curl.operation("message.read", &authorization, &unopened);
     assert_eq!(closed["outcome"], "not-found", "{closed}");
+    // It also holds the earlier request, because it took a later one of the same thread. An agent that
+    // was told its ID can neither take it nor answer it.
+    let claim = json!({"space": space, "request": unopened_request, "generation": null,
+                       "lease": 60_000});
+    let result = json!({"space": space, "generation": 1,
+                        "result": {"request": unopened_request, "status": "completed",
+                                   "output": {"summary": "Never asked"}}});
+    for (operation, arguments) in [("result", &result), ("claim", &claim)] {
+        let closed = curl.operation(operation, &authorization, arguments);
+        assert_eq!(closed["outcome"], "not-found", "{operation}: {closed}");
+    }
 
     // A crash and a restart lose neither the membership nor the delegate, and need no help.
     gateway.kill();
@@ -305,7 +318,6 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
 
 /// §13.5, §17.4 (R1): somebody who can send a header and a body, and nothing else, leaves a message
 /// in a drop box that the gateway serves for its creator.
-#[ignore = "a drop box served by a gateway does not work yet: the gateway refuses the link when it starts (`policy-denied`), whoever posts gets 404, and the cause is not known"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_header_only_client_leaves_a_message_in_a_drop_box_of_the_gateway() {
     let ca = rtk_testkit::TestCa::new();
@@ -474,6 +486,9 @@ async fn exercise(
             authorization,
             &json!({"space": space, "request": request, "generation": null, "lease": 60_000}),
         );
+        if claim["status"] != "completed" {
+            eprintln!("not claimed yet: {claim}");
+        }
         claim["status"] == "completed"
     })
     .await;

@@ -106,7 +106,8 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
             if !registration.is_live(self.bridge.clock.now()).await {
                 continue;
             }
-            let mirror = self.bridge.mirror_pass(&registration).await;
+            // Listen before speaking: a platform read from a position tells of nothing said before the
+            // bridge took one, and somebody may answer its first post at once.
             let inbound = if reader == Some(id) {
                 self.bridge
                     .inbound_pass(
@@ -119,6 +120,7 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
             } else {
                 Ok(InboundReport::default())
             };
+            let mirror = self.bridge.mirror_pass(&registration).await;
             let dialogue = self.bridge.serve_dialogue(&registration).await;
             // Platform users' requests to start talking were taken by the inbound pass; they are
             // answered once the attachment is ready, in order.

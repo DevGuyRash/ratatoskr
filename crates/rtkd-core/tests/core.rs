@@ -407,7 +407,7 @@ fn unavailable_reports_name_constructions_failed_layers_and_s2_guidance() {
         let report = classify(&host, ClassContext::default());
         let guidance = report.s2_guidance.unwrap();
         assert!(guidance.contains("rtk install --system"));
-        assert!(guidance.contains("no command sets up a custodian on another machine yet"));
+        assert!(guidance.contains("remote custodian (SC-1)"));
         assert!(guidance.contains("unavailable in this build"));
         assert_eq!(
             report.require_s2().unwrap_err().outcome(),
@@ -565,16 +565,23 @@ fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
             .is_err()
         );
     }
-    assert_eq!(
-        SystemInstall::generate(&SystemInstallRequest {
-            executable: "/usr/bin/true".into(),
-            services: [Service::Endpoint, Service::Bridge(BridgePlatform::Voice)].into(),
-            cells: false,
-        })
-        .unwrap_err()
-        .outcome(),
-        Outcome::CapabilityAbsent
-    );
+    // Telephones need call media, which not every build has (PRD §17.6).
+    let voice = SystemInstall::generate(&SystemInstallRequest {
+        executable: "/usr/bin/true".into(),
+        services: [Service::Endpoint, Service::Bridge(BridgePlatform::Voice)].into(),
+        cells: false,
+    });
+    if cfg!(feature = "voice") {
+        assert!(
+            voice
+                .unwrap()
+                .files
+                .iter()
+                .any(|file| file.text.contains("/usr/bin/true bridge voice --service"))
+        );
+    } else {
+        assert_eq!(voice.unwrap_err().outcome(), Outcome::CapabilityAbsent);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -594,6 +601,8 @@ fn a_system_installation_requires_root_before_mutation() {
         networks: Default::default(),
         brokers: Default::default(),
         kt_trust: Default::default(),
+        partner_orgs: Default::default(),
+        backup_keys: Default::default(),
     };
     for result in [
         installer.apply(),
@@ -607,7 +616,7 @@ fn a_system_installation_requires_root_before_mutation() {
 #[test]
 fn bridge_roles_are_limited_to_the_specified_platforms() {
     for platform in [
-        "email", "slack", "github", "discord", "sms", "teams", "voice",
+        "email", "slack", "github", "discord", "sms", "teams", "voice", "matrix", "telegram",
     ] {
         let role = ProcessRole::parse(&["bridge".into(), platform.into()]).unwrap();
         assert_eq!(role.name(), format!("bridge-{platform}"));
@@ -616,7 +625,7 @@ fn bridge_roles_are_limited_to_the_specified_platforms() {
             vec![std::ffi::OsString::from("bridge"), platform.into()]
         );
     }
-    for platform in ["matrix", "telegram"] {
+    for platform in ["xmpp", "irc"] {
         assert_eq!(
             ProcessRole::parse(&["bridge".into(), platform.into()])
                 .unwrap_err()

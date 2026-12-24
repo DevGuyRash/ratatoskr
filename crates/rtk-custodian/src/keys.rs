@@ -17,7 +17,8 @@
 //! opens the replaced recipient key afterwards.
 //!
 //! Custodian keys are excluded from every backup unless the user opts in with the exact
-//! declaration below, and then only wrapped (HPKE) under the user's recovery key. A backup never
+//! declaration below, and then only wrapped (HPKE) under a key of that backup's own, which the
+//! user's recovery key wraps. A backup never
 //! contains a partitioned slice or any other custodian state.
 use crate::error::{Error, Result};
 use rtk_crypto::{
@@ -152,14 +153,12 @@ pub struct WrappedSeeds {
     ciphertext: Vec<u8>,
 }
 
-/// A custodian key backup: the seeds HPKE-sealed to the user's recovery key (§7.9). It exists
-/// only after an explicit opt-in with [`BACKUP_DECLARATION`].
+/// A custodian key backup: the seeds HPKE-sealed to the backup's own key, which the user's recovery
+/// key wraps (§7.9). It exists only after an explicit opt-in with [`BACKUP_DECLARATION`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyBackup {
     /// The custodian whose keys these are.
     pub custodian: X25519Public,
-    /// The recovery key it is sealed to.
-    pub recovery_key: X25519Public,
     /// The declaration the user signed.
     pub declaration: String,
     /// The sealed seeds.
@@ -481,9 +480,9 @@ impl CustodianKeys {
         rtk_crypto::hmac_sha256(self.fingerprint.as_ref(), value)
     }
 
-    /// Back up the custodian keys, wrapped under the user's recovery key. Refused with
+    /// Back up the custodian keys, wrapped under `key`, the backup's own. Refused with
     /// `ceremony-required` unless the user's opt-in carries the exact declaration.
-    pub fn backup(&self, recovery_key: X25519Public, declaration: &str) -> Result<KeyBackup> {
+    pub fn backup(&self, key: X25519Public, declaration: &str) -> Result<KeyBackup> {
         if declaration != BACKUP_DECLARATION {
             return Err(Error::new(
                 Outcome::CeremonyRequired,
@@ -492,29 +491,28 @@ impl CustodianKeys {
         }
         let recipient = self.recipient();
         let envelope = rtk_crypto::hpke_seal(
-            &recovery_key,
+            &key,
             b"ratatoskr.custodian.key-backup",
             declaration.as_bytes(),
             &recipient.seeds,
         )?;
         Ok(KeyBackup {
             custodian: recipient.public,
-            recovery_key,
             declaration: declaration.to_owned(),
             envelope,
         })
     }
 
-    /// Restore keys from a backup opened with the recovery key on a new machine, and wrap them
+    /// Restore keys from a backup opened with its own key on a new machine, and wrap them
     /// under this machine's key store.
     pub fn restore_backup(
         backup: &KeyBackup,
-        recovery: &X25519Secret,
+        key: &X25519Secret,
         store: &dyn KeyStore,
         rng: &mut dyn Rng,
     ) -> Result<(Self, WrappedSeeds)> {
         let plain = rtk_crypto::hpke_open(
-            recovery,
+            key,
             b"ratatoskr.custodian.key-backup",
             backup.declaration.as_bytes(),
             &backup.envelope,
