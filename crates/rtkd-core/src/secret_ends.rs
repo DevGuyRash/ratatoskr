@@ -523,7 +523,7 @@ pub(crate) async fn burning(
     else {
         return Ok(None);
     };
-    let _write = secret_state::lock(gift.handle).await;
+    let write = secret_state::lock(gift.handle).await;
     // The next generation may be installed here and not sent yet.
     match secret_state::load(&context.state_dir, gift.handle) {
         Ok(record) if record.policy.generation > gift.generation => return Ok(None),
@@ -540,6 +540,8 @@ pub(crate) async fn burning(
                 "the secret is stopped on this device, but its end is not published yet and its message not burned; ask again once the broker is reachable",
             )
         })?;
+    // Waiting for the other device holds up nobody.
+    drop(write);
     Ok((!confirmed_by_maker(endpoint, gift).await?).then_some(gift))
 }
 

@@ -236,6 +236,20 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     assert!(!has(&laptop, late).await, "replaced before it was taken in");
     assert!(has(&laptop, kept).await, "the one nobody took back stands");
 
+    let reply = laptop
+        .daemon
+        .call::<ops::SecretGet>(&SecretRequest { handle: revoked })
+        .await
+        .reply;
+    assert!(
+        matches!(
+            &reply,
+            Reply::Reported { outcome: Outcome::SecretUseDenied { .. }, reason: Some(reason), .. }
+                if reason.contains("its creator revoked it")
+        ),
+        "{reply:?}"
+    );
+
     // ---- Any device of the person's takes back what another one made ----
     let elsewhere = given(&desk).await;
     eventually("one more on the laptop", || has(&laptop, elsewhere)).await;
