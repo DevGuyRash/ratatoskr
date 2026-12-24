@@ -1,7 +1,6 @@
 //! A person's secret on their own devices (PRD §7.11 "Import from another device", "Revoke and
 //! burn", "rotate", §4.7), through the devices' daemons, each with the custodian process it
-//! supervises, and a broker. A third device confirms what leaves. Nothing is opened for the test:
-//! this is what the version does.
+//! supervises, and a broker. A third device confirms what leaves.
 #![cfg(target_os = "linux")]
 #[path = "../../rtk-bridges/tests/support/deployment.rs"]
 mod deployment;
@@ -160,7 +159,7 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
         give(desk, &phone, plan, &fresh()).await
     };
 
-    // ---- Nobody else gets one (§7.11: closed in this version) ----
+    // ---- An agent without a custodian of its own gets none (§7.11) ----
     assert_eq!(
         put(
             &desk,
@@ -168,7 +167,7 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
         )
         .await
         .err(),
-        Some(Outcome::CapabilityAbsent)
+        Some(Outcome::UnsupportedForRecipient)
     );
 
     // ---- It arrives, whatever else was posted ----

@@ -7,9 +7,8 @@
 //! verifies every signature those keys made and opens the envelope; no value reaches this
 //! process. The recipient's own token issuer is made here and pinned with the acceptance.
 //!
-//! Only the creator's own message brings a secret in, while nothing is handed onward, and in this
-//! version only one to the creator's own devices ([`crate::secret_sharing`]). Whether it still
-//! stands is [`rtk_sdk::SecretStanding`]'s to say, here and at every use; how its end reaches the
+//! Only the creator's own message brings a secret in, while nothing is handed onward
+//! ([`crate::secret_sharing`]). Whether it still stands is [`rtk_sdk::SecretStanding`]'s to say, here and at every use; how its end reaches the
 //! custodian is in [`crate::secret_ends`]. The same round keeps this device's word on what it gave
 //! itself ([`rtk_sdk::Endpoint::vouch_for_secrets`]).
 use crate::custody::CustodianPeer;
@@ -136,19 +135,7 @@ async fn receive(
     custodian: &CustodianPeer,
 ) -> Result<()> {
     let sdk = endpoint.endpoint();
-    let mut waiting = Vec::new();
-    for given in sdk.received_secrets().await.map_err(domain)? {
-        if given.gift.creator == endpoint.principal()
-            || crate::secret_sharing::with_others().is_ok()
-        {
-            waiting.push(given);
-            continue;
-        }
-        secret_state::decline(&context.state_dir, given.gift.handle)?;
-        sdk.secret_handed_over(given.message)
-            .await
-            .map_err(domain)?;
-    }
+    let waiting = sdk.received_secrets().await.map_err(domain)?;
     // A custodian apart from this user withholds its class after a start until KT was seen to
     // carry its statement. Until then it refuses every S2 secret, which says nothing of the
     // secret: they wait.

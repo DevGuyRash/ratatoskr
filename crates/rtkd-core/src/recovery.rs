@@ -280,7 +280,10 @@ pub async fn backup_key(principal: PrincipalId) -> Result<()> {
     print(&serde_json::json!({
         "rendered": format!("Backups of principal {principal} will be sealed to your recovery code. Type the recovery code."),
     }))?;
-    print(&said_of_backups(principal, &signer(&typed_code(&mut input).await?)?)?)
+    print(&said_of_backups(
+        principal,
+        &signer(&typed_code(&mut input).await?)?,
+    )?)
 }
 
 /// The same for a code that `device finish` just showed.

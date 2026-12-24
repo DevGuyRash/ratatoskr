@@ -69,8 +69,6 @@ async fn find_refused(
 /// another machine; and that agent's daemon puts nothing into such a custodian's custody.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_credential_goes_to_no_recipient_whose_custody_does_not_allow_it() {
-    // What is built behind the gate that this version keeps closed.
-    rtkd_core::secret_sharing::open();
     let rtkd = support::binary("rtkd", "rtkd").await;
     let world = deployment::Deployment::start().await;
     let member = async |seed, kind| world.member(seed, kind, KeyCustody::PrincipalHeld).await;
@@ -206,8 +204,6 @@ async fn a_credential_goes_to_no_recipient_whose_custody_does_not_allow_it() {
 /// Leaving the space ends the rest, and the value is in nothing an endpoint or the broker stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back() {
-    // What is built behind the gate that this version keeps closed.
-    rtkd_core::secret_sharing::open();
     let rtkd = support::binary("rtkd", "rtkd").await;
     let world = deployment::Deployment::start().await;
     let agent = async |seed| {

@@ -496,9 +496,6 @@ async fn prepare_put(
             ));
         }
     };
-    if others.iter().any(|recipient| *recipient != principal) {
-        crate::secret_sharing::with_others()?;
-    }
     if !others.is_empty() {
         match metadata.origin {
             // It waits at this custodian until its creator confirms whom it goes to.
@@ -1558,7 +1555,6 @@ async fn explain(
                     noted_view(&context, &endpoint, &payload.handle).await?,
                 );
             }
-            crate::secret_state::require_not_declined(&context.state_dir, handle)?;
             return crate::api::reported(operation, Outcome::NotFound, None, None);
         }
         rtk_custodian::protocol::GateAnswer::Refused(outcome) => {
