@@ -1445,7 +1445,7 @@ impl Custodian {
                 }
                 Err(e) => Err(e),
             };
-            released_projection(scrubber, output, received, request.handle).map(|release| {
+            released_projection(scrubber, output, received, request).map(|release| {
                 match delivered {
                     Ok(()) => release,
                     // The destination took a journaled use: only its answer cannot enter the
@@ -1844,7 +1844,7 @@ impl Custodian {
                 )
                 .await
                 .map(|projection| projection.release(|_| true));
-            released_projection(scrubber, output, received, request.handle)
+            released_projection(scrubber, output, received, request)
         };
         let release = match run.await {
             // A rejected projection delivers nothing. Decide it below so its echo is still
@@ -2062,6 +2062,8 @@ pub(crate) struct Received {
     scanner: Option<Scrubber>,
     kept: std::sync::Mutex<Vec<Zeroizing<Vec<u8>>>>,
     echo: std::sync::atomic::AtomicBool,
+    /// A request was sent that may have taken effect: nothing received since proves otherwise.
+    taken: std::sync::atomic::AtomicBool,
 }
 
 impl Received {
@@ -2072,6 +2074,35 @@ impl Received {
             scanner: None,
             kept: Default::default(),
             echo: std::sync::atomic::AtomicBool::new(false),
+            taken: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Whether what was sent so far may have taken effect at the destination (§10.2).
+    pub(crate) fn taken(&self) -> bool {
+        self.taken.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A request is about to leave, and may take effect from now on. Returns what
+    /// [`Self::taken`] said before it, for [`Self::untaken`].
+    pub(crate) fn sending(&self) -> bool {
+        self.taken.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The last request provably did nothing: it never left, or the destination refused it. What
+    /// was sent before it stands as it did, `earlier`.
+    pub(crate) fn untaken(&self, earlier: bool) {
+        self.taken
+            .store(earlier, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The failure of a use whose effect is `effect`. Once a request may have taken effect, a
+    /// reply that the adapter rejects, or anything else that fails, is no proof that it did not:
+    /// a journaled effect is then `outcome-unknown` (§10.2, §10.3).
+    fn failure(&self, effect: &UseEffect, error: Error) -> Error {
+        match effect {
+            UseEffect::Journaled { .. } if self.taken() => Error::unknown(error.reason),
+            _ => error,
         }
     }
 
@@ -2178,9 +2209,10 @@ fn released_projection(
     scrubber: Scrubber,
     output: Result<Vec<u8>>,
     received: Received,
-    handle: rtk_types::SecretHandleId,
+    request: &UseRequest,
 ) -> Result<Release> {
-    let handle = handle.to_string();
+    let output = output.map_err(|error| received.failure(&request.effect, error));
+    let handle = request.handle.to_string();
     match received.check {
         Check::Scrub => {
             return Ok(match output {

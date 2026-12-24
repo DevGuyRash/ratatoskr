@@ -84,10 +84,11 @@ async fn whoever_changes_a_role_hears_where_the_change_stands() {
     }
 
     f.broker.shutdown().await;
-    let (outcome, reason) = stands(
-        a.call::<ops::RoleCreate>(&named("later", "send", &[]))
-            .await,
-    );
+    // The daemon waits for the broker for a while before it says so.
+    let later = named("later", "send", &[]);
+    let patient = a.another_client();
+    let answer = patient.call::<ops::RoleCreate>(&later, std::time::Duration::from_secs(60));
+    let (outcome, reason) = stands(answer.await.unwrap());
     assert_eq!(outcome, Outcome::DurablyQueued);
     assert!(
         reason.contains("nothing has changed until then"),

@@ -15,6 +15,7 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 rtk-sdk.workspace = true
 rtkd-core.workspace = true
 rtk-api.workspace = true
+rtk-env.workspace = true
 rtk-types.workspace = true
 rtk-store.workspace = true
 rtk-identity.workspace = true
@@ -28,7 +29,6 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 proptest.workspace = true
 tempfile.workspace = true
 rtk-crypto.workspace = true
-rtk-env.workspace = true
 rtk-codec.workspace = true
 rtk-delivery.workspace = true
 rtk-retention.workspace = true

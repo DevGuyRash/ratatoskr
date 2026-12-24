@@ -417,15 +417,14 @@ pub struct UseAnswer {
     pub before_call: bool,
 }
 impl UseAnswer {
-    /// Whether this answer to a use with an external effect leaves open whether the effect happened
-    /// (§10.2). A custodian says `outcome-unknown` once it asked the destination and does not know;
-    /// `failed` and `timed-out` say as little, unless it refused before the call.
+    /// Whether this answer leaves open whether the use's external effect happened (§10.2). The
+    /// custodian says `outcome-unknown` once a request may have taken effect; any other refusal
+    /// says that none did, which it has on its own record too.
     pub fn in_doubt(&self) -> bool {
-        match &self.result {
-            UseResult::Refused(Outcome::OutcomeUnknown { .. }) => true,
-            UseResult::Refused(Outcome::Failed | Outcome::TimedOut) => !self.before_call,
-            _ => false,
-        }
+        matches!(
+            self.result,
+            UseResult::Refused(Outcome::OutcomeUnknown { .. })
+        )
     }
 }
 

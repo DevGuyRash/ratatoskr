@@ -250,10 +250,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn definite_refusal(status: u16) -> bool {
-    matches!(status, 400 | 401 | 403 | 404 | 410 | 413 | 422)
-}
-
 impl ExternalSystem for HttpSystem {
     fn declaration(&self) -> ExternalDeclaration {
         self.target.declaration
@@ -291,7 +287,7 @@ impl ExternalSystem for HttpSystem {
                 };
                 if response.status.is_success() {
                     CallResult::Done(observed)
-                } else if definite_refusal(response.status.as_u16()) {
+                } else if rtk_delivery::definite_refusal(response.status.as_u16()) {
                     CallResult::Refused(observed)
                 } else {
                     CallResult::Ambiguous(observed)
@@ -1683,6 +1679,11 @@ impl EffectRunner {
         resolution: Resolution,
         note: String,
     ) -> Result<()> {
+        // What takes effect in the space itself is never unknown, so nobody is asked about it.
+        let held = self.request_record(space, request).await?;
+        if self.endpoint.inner.registry.resolve(&held.op).effect_class == EffectClass::E1 {
+            return Err(SdkError::Outcome(Outcome::CapabilityAbsent));
+        }
         let whole = client.evidence_is_whole(space, request).await;
         let _guard = self.lock(space, request).await;
         let attempt = self.latest_attempt(space, request).await?;
