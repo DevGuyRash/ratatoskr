@@ -3934,6 +3934,54 @@ async fn an_executors_result_does_not_hide_its_unknown_outcome_from_others() {
     t.c.close().await;
 }
 
+/// §§4.6, 20.1. A server signs a longer journal that never had an attempt it once showed. What this
+/// device remembers of the attempt does not make that journal a complete one: a person decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_longer_journal_without_an_attempt_leaves_its_effect_to_a_person() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4231, PrincipalKind::Agent).await;
+    t.broker.serve_evidence();
+    let (lost, _) = unknown_effect(&t, 16).await;
+    t.a.synchronize_evidence(t.space).await.unwrap();
+    let (kept, _) = unknown_effect(&t, 17).await;
+    unknown_effect(&t, 18).await;
+    t.broker.show_a_journal_without(t.space, lost).await;
+    t.a.synchronize_evidence(t.space)
+        .await
+        .expect("it is longer than the one this device knew");
+
+    let inbox = t.alice.endpoint.unknown_effects(None).await.unwrap();
+    let gap = |request| {
+        inbox
+            .effects
+            .iter()
+            .find(|effect| effect.request == request)
+            .map(|effect| effect.evidence_gap)
+    };
+    assert_eq!((gap(lost), gap(kept)), (Some(true), Some(false)));
+    let alice = EffectRunner::new(t.alice.endpoint.clone());
+    let by_token = async |request| {
+        alice
+            .reconcile(
+                &t.a,
+                t.space,
+                request,
+                Resolution::ConfirmedNotDone,
+                String::new(),
+            )
+            .await
+    };
+    let settled = by_token(lost).await;
+    assert!(
+        matches!(settled, Err(SdkError::CeremonyRequired(_))),
+        "{settled:?}"
+    );
+    by_token(kept).await.unwrap();
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
 /// §§10.2, 20.1. The executor's clock is set back between an attempt that was settled and the
 /// re-run it allowed. The journal says which came later, and the inbox names that one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
