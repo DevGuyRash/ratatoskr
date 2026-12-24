@@ -15,7 +15,8 @@ use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{
     AndonControl, Audience, ConsentAction, ConsentDecision, ConsentRule, ConsentScope,
-    ConsentSubject, HeaderBurnClass, Payload, PrincipalKind, ReceiptKind, TextPayload,
+    ConsentSubject, HeaderBurnClass, Issuer, Payload, PrincipalKind, Receipt, ReceiptKind,
+    ReceiptSubject, Signed, TextPayload,
 };
 use rtk_sdk::{
     ActivationEnd, AndonScope, BrokerClient, Compose, InboxState, RequestSpec, SpaceKind,
@@ -741,5 +742,43 @@ async fn followed_registers_follow_the_threads_the_agent_follows() {
     eventually(bob, || async { values().await == both }).await;
     bob.set_subscription(t.space, other, false).await.unwrap();
     assert_eq!(values().await, both[..1]);
+    t.close().await;
+}
+
+/// Bob was removed. What he signed of a message from before that still counts (§9.2). Of one that
+/// was sent after it nothing does, although the signature is his and the server passes it on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_former_member_answers_only_for_what_was_sent_before_it_left() {
+    let t = Pair::new(9190).await;
+    let alice = &t.alice.endpoint;
+    let before = t.sends(t.text("before", WakeLevel::None)).await;
+    let removal = alice.remove_device(t.space, t.bob.device).await.unwrap();
+    t.a.wait_accepted(removal, WAIT).await.unwrap();
+    let after = alice.send(t.text("after", WakeLevel::None)).await.unwrap();
+    t.a.wait_accepted(after, WAIT).await.unwrap();
+    let after = alice.sent_ref(after).await.unwrap();
+
+    let key = rtk_crypto::KeyStore::signing_key(&*t.bob.keystore, rtk_sdk::DEVICE_KEY);
+    let key = key.unwrap().unwrap();
+    let signed = |message| {
+        let receipt = Receipt::new(
+            ReceiptKind::ActedUpon,
+            ReceiptSubject::Message(message),
+            Issuer::Device(t.bob.device),
+            t.clock.now(),
+        );
+        Signed::sign(receipt.unwrap(), &key).unwrap()
+    };
+    // The later one first: once the earlier one is there, both were judged.
+    let receipts = vec![signed(after), signed(before)];
+    t.broker.hand_receipts(t.alice.device, receipts).await;
+    let acted = async |message| {
+        let receipts = alice.receipts(message).await.unwrap();
+        receipts
+            .iter()
+            .any(|receipt| receipt.kind() == ReceiptKind::ActedUpon)
+    };
+    eventually(alice, || async { acted(before).await }).await;
+    assert!(!acted(after).await);
     t.close().await;
 }

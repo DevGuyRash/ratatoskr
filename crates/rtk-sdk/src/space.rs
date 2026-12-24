@@ -5111,6 +5111,9 @@ pub(crate) fn commit_accepted(
             .into_iter()
             .filter(|member| !current.contains(&member.device) || replaced == Some(member.device))
             .collect();
+        for removed in &removes {
+            crate::removal::departed(ctx.tx, space, removed.device, seq)?;
+        }
         let at = annotation.statement.delivered_at;
         #[cfg(feature = "calls")]
         {
@@ -5311,6 +5314,9 @@ pub(crate) fn record_commit(
             // Its chain starts here (a re-added device continues its own).
             crate::chain::start(ctx.tx, space, added.certificate.device)?;
         }
+    }
+    for removed in &summary.removes {
+        crate::removal::departed(ctx.tx, space, removed.device, seq)?;
     }
     let me = ctx.inner.device;
     let mut ended_by = None;

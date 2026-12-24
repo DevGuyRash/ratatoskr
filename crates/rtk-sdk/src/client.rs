@@ -2483,6 +2483,7 @@ impl Endpoint {
     }
 
     /// The typed denial a recipient returned for one of this endpoint's messages.
+    /// It carries no signature: that a recipient returned it is the broker's word.
     pub async fn denial(&self, message: rtk_types::MessageRef) -> Result<Option<Outcome>> {
         self.run(move |ctx| denial(ctx.tx, message)).await
     }
