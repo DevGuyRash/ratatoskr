@@ -35,7 +35,7 @@ pub enum IdentityOutcome {
     /// This device is to be removed; the caller records it with the authority and the broker.
     RemovalDecided(DeviceId),
     /// This member is to be expelled; the caller, which holds the org's authority, does it.
-    ExpulsionDecided(PrincipalId),
+    ExpulsionDecided(rtk_types::PrincipalId),
     /// The lost devices were removed and the replacement announced; its objection window is
     /// open until the given time.
     Recovered {
