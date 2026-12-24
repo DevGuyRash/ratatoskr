@@ -186,7 +186,7 @@ A person can use a further computer that reads and writes as them. This is **not
 5. **Phone:** give what `rtk --json proposal get --args '{"proposal":"PROPOSAL"}'` prints on the first computer to `rtkd device confirm --state-dir DIR`. **Confirm only if it shows the code from step 3.** Carry its answer back into a file and run `rtk confirm --args @FILE` on the first computer.
 6. **First:** run the command of step 4 again. Now it prints the `approval`.
 7. **New:** `rtk --start-daemon enroll --recovered 'APPROVAL'`, then `rtk daemon run`. The option's name is misleading: nothing is recovered here.
-8. **The new computer is in no space yet.** On the first one run `rtk invite SPACE PRINCIPAL` with the person's own ID for each space, and confirm the invitation that `rtk airlock list` shows on the new one, again with the phone. Run `rtk up` on the new computer first and wait half a minute. If its list stays empty, repeat `rtk invite`. Messages from before do not come along.
+8. **The new computer is in no space yet.** On the first one run `rtk invite SPACE PRINCIPAL` with the person's own ID for each space, and confirm the invitation that `rtk airlock list` shows on the new one, again with the phone. Run `rtk up` on the new computer first and wait half a minute. If its list stays empty, repeat `rtk invite`. Messages from before do not come along. The space for the person's own notes cannot be shared this way in this version: the new computer refuses that invitation, although the first says that it was accepted.
 
 It can take up to a minute until the server knows the new computer. Until then its commands answer `target-unavailable`: wait and repeat them.
 
