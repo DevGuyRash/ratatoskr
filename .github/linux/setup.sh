@@ -18,11 +18,6 @@ ln -sf "$("$brew" --prefix openssl@3)/bin/openssl" "$RUNNER_TEMP/openssl/openssl
 printf '%s\n' "$RUNNER_TEMP/openssl" >> "$GITHUB_PATH"
 # Ubuntu keeps user namespaces from programs without an AppArmor profile; the sandbox tests make them.
 sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-# The discovery tests need a network that carries multicast between two programs here; the clouds' own does not.
-sudo ip link add rtk-lan type dummy
-sudo ip address add 10.77.0.1/24 dev rtk-lan
-sudo ip link set rtk-lan up multicast on
-ip -brief address
 # The cells and the guest boot this machine's kernel, and the guest its programs, all in /usr/bin and /usr/lib.
 # GitHub has machines of two clouds; a kernel without its 9p modules in the image has them in a package.
 kernel="$(uname -r)"
