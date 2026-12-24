@@ -473,9 +473,8 @@ impl Base {
         /// He missed nothing, so it is not his own ignorance that speaks.
         #[derive(Default, serde::Serialize)]
         struct Missed {
-            absent: BTreeSet<rtk_types::Seq>,
-            received: BTreeSet<rtk_types::Seq>,
-            older: Option<()>,
+            named: BTreeSet<rtk_types::Seq>,
+            more: bool,
         }
         let info = self.bob.endpoint.space_info(self.space).await.unwrap();
         let body = rtk_codec::to_vec(&Anchor {
