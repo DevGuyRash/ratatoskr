@@ -1836,8 +1836,9 @@ async fn leaving(env: Env) {
     let mut bob = Client::connect(broker.addr, &env.ca, bob_id).await;
     let mut carol = Client::connect(broker.addr, &env.ca, carol_id).await;
     let mut stranger = Client::connect(broker.addr, &env.ca, stranger_id).await;
-    let (space, _) = space_with(&mut owner, &mut [&mut bob, &mut carol]).await;
-    let leave = rtk_broker::wire::SpaceLeave { space };
+    let (space, read) = space_with(&mut owner, &mut [&mut bob, &mut carol]).await;
+    let read = Seq(read);
+    let leave = rtk_broker::wire::SpaceLeave { space, read };
     let takes_out = |by: &Identity, epoch, whom: &[DeviceId]| {
         commit(by, space, epoch, Generation(1), &[], whom)
     };
@@ -1874,13 +1875,18 @@ async fn leaving(env: Env) {
     open_or_refusal::<SendAccepted>(&owner.call(&back).await).unwrap();
     let again = bob.call(&takes_out(bob_id, 3, &[carol_id.device])).await;
     assert_eq!(refused(&again), Outcome::PolicyDenied);
+    // Nor does it count when it arrives only now.
+    let mut carol = Client::connect(broker.addr, &env.ca, carol_id).await;
+    assert_eq!(refused(&carol.call(&leave).await), Outcome::EpochStale);
+    let again = bob.call(&takes_out(bob_id, 3, &[carol_id.device])).await;
+    assert_eq!(refused(&again), Outcome::PolicyDenied);
 
     // The only administrator leaves the same way.
     open_or_refusal::<Accepted>(&owner.call(&leave).await).unwrap();
     let out = bob.call(&takes_out(bob_id, 3, &[owner_id.device])).await;
     open_or_refusal::<SendAccepted>(&out).unwrap();
     assert_eq!(refused(&owner.call(&leave).await), Outcome::NotFound);
-    for client in [owner, bob] {
+    for client in [owner, bob, carol] {
         client.close().await;
     }
     broker.stop().await;

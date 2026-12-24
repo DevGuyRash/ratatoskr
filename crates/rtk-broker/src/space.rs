@@ -214,6 +214,7 @@ pub(crate) enum Command {
     /// The calling device asks to be taken out of the space (§12.4).
     Leave {
         caller: Caller,
+        read: Seq,
         reply: oneshot::Sender<BrokerResult<Accepted>>,
     },
     /// A redeemed join ticket opens the exchange its redeemer and its creator use (§13.8).
@@ -1398,8 +1399,12 @@ where
             Command::Readmitters { caller, reply } => {
                 let _ = reply.send(self.readmitters(&caller));
             }
-            Command::Leave { caller, reply } => {
-                let result = self.leave(&caller).await;
+            Command::Leave {
+                caller,
+                read,
+                reply,
+            } => {
+                let result = self.leave(&caller, read).await;
                 let _ = reply.send(self.fenced(result).await);
             }
             Command::OpenJoinExchange {
@@ -2993,13 +2998,17 @@ where
         holders.iter().eq([&returning])
     }
 
-    /// Keep the caller's request to be taken out of the space until a commit does it (§12.4).
-    async fn leave(&mut self, caller: &Caller) -> BrokerResult<Accepted> {
+    /// Keep the caller's request to be taken out of the space until a commit does it (§12.4). It has
+    /// `read` the space so far.
+    async fn leave(&mut self, caller: &Caller, read: Seq) -> BrokerResult<Accepted> {
         self.member_write(caller).await?;
         let lease = self.writable().await?;
         let mut txn = self.begin(lease).await?;
         self.sync(&mut txn).await?;
         let joined_at = self.member(caller)?.joined_at;
+        if read < joined_at {
+            return Err(BrokerError::refused(Outcome::EpochStale));
+        }
         if !self.leaves(&mut txn, caller.device, joined_at).await? {
             let request = encode(&Leaving { joined_at })?;
             txn.put(StateTable::Registers, leaving_key(caller.device), request)

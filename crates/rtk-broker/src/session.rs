@@ -2145,7 +2145,11 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::LEAVE) => {
             let request: wire::SpaceLeave = frame.open()?;
             let accepted = ask_session(session, retry, handle(shared, request.space), |reply| {
-                Command::Leave { caller, reply }
+                Command::Leave {
+                    caller,
+                    read: request.read,
+                    reply,
+                }
             })
             .await?;
             Ok(vec![Frame::wrap(0, &accepted)?])

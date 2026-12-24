@@ -1673,12 +1673,12 @@ async fn ask_to_leave<T: FrameTransport>(
     let leaving = endpoint.run(crate::space_management::leaving_here).await?;
     inflight
         .leaving
-        .retain(|space, told| leaving.contains(space) && told.elapsed() < LEAVE_REPEAT);
+        .retain(|space, told| leaving.contains_key(space) && told.elapsed() < LEAVE_REPEAT);
     let mut frames = Vec::new();
-    for space in leaving {
+    for (space, read) in leaving {
         if let std::collections::btree_map::Entry::Vacant(untold) = inflight.leaving.entry(space) {
             untold.insert(tokio::time::Instant::now());
-            let leave = rtk_broker::wire::SpaceLeave { space };
+            let leave = rtk_broker::wire::SpaceLeave { space, read };
             frames.push(Frame::wrap(session.corr(), &leave)?);
         }
     }

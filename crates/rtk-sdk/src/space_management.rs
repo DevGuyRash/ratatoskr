@@ -8,7 +8,7 @@ use rtk_policy::{TemplateDocument, TemplatePolicy};
 use rtk_proto::{ControlPayload, HeaderBurnClass, Payload, Signed};
 use rtk_types::{
     BurnClass, BurnTrigger, DeviceId, DurationMs, Generation, Outcome, PrincipalId, RetentionClass,
-    SpaceId, ThreadId, Timestamp,
+    Seq, SpaceId, ThreadId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1520,36 +1520,51 @@ pub(crate) fn leaving(
         .collect())
 }
 
-/// The spaces this device is leaving, because its principal asked to and until it is out.
-pub(crate) fn leaving_here(ctx: &mut Ctx<'_>) -> Result<BTreeSet<SpaceId>> {
-    let mut spaces = BTreeSet::new();
+/// The spaces this device is leaving, because its principal asked to and until it is out, and how
+/// far it has read each: its stay there began before that.
+pub(crate) fn leaving_here(ctx: &mut Ctx<'_>) -> Result<BTreeMap<SpaceId, Seq>> {
+    let mut spaces = BTreeMap::new();
     for (key, request) in ctx.tx.scan::<LeaveRequest>(LEAVING, &[])? {
         if request.devices.contains(&ctx.inner.device) {
             let space = SpaceId::from_bytes(crate::store::exact(
                 key.get(..16).unwrap_or_default(),
                 "leave request",
             )?);
-            if space::load(ctx.tx, space)?.state == crate::SpaceState::Leaving {
-                spaces.insert(space);
+            let record = space::load(ctx.tx, space)?;
+            if record.state == crate::SpaceState::Leaving {
+                spaces.insert(space, record.cursor);
             }
         }
     }
     Ok(spaces)
 }
 
-/// Forget the requests to leave that commits carried out.
+/// Forget what a commit that `removes` devices and leaves `roster` carried out of the requests to
+/// leave: each device's with its own removal, so that one which comes back while another device of
+/// its principal still waits is not taken out again.
 pub(crate) fn drop_left(
     tx: &crate::store::Tx<'_>,
     space: SpaceId,
     roster: &[rtk_proto::DeviceCertificate],
+    removes: &[rtk_proto::DeviceCertificate],
 ) -> Result<()> {
-    for (principal, request) in leaving(tx, space)? {
-        if roster
-            .iter()
-            .all(|member| !request.devices.contains(&member.device))
-        {
-            tx.delete(LEAVING, &leave_key(space, principal))?;
-            tx.delete(LEAVING_REFUSED, &leave_key(space, principal))?;
+    let among = |devices: &[rtk_proto::DeviceCertificate], device: &DeviceId| {
+        devices.iter().any(|member| member.device == *device)
+    };
+    for (principal, mut request) in leaving(tx, space)? {
+        let asked = request.devices.len();
+        request
+            .devices
+            .retain(|device| among(roster, device) && !among(removes, device));
+        if request.devices.len() == asked {
+            continue;
+        }
+        let key = leave_key(space, principal);
+        tx.delete(LEAVING_REFUSED, &key)?;
+        if request.devices.is_empty() {
+            tx.delete(LEAVING, &key)?;
+        } else {
+            tx.put(LEAVING, &key, &request)?;
         }
     }
     Ok(())
