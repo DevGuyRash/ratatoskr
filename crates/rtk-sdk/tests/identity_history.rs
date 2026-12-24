@@ -1,0 +1,298 @@
+//! What one device of a person announces out of turn leaves the history of that person's devices
+//! readable for everybody else (PRD §4.3, §4.6).
+
+mod common;
+
+use std::sync::Arc;
+
+use common::{Member, Pki, WAIT, eventually, introduce, join};
+use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+use rtk_env::{Clock, ManualClock, SystemClock};
+use rtk_identity::{
+    DEVICE_SET_RECOVERY_KEY_ROTATION, DeviceControllerVeto, DeviceKeyRotation, DeviceSetChange,
+    IdentityEvent, IdentityRecord, RecoveryAnnouncement, RecoveryCode, RecoveryEventKind,
+    RecoveryKeyRotation, SpentCode, recovery_event,
+};
+use rtk_policy::SpaceTemplate;
+use rtk_proto::{
+    Admitter, ControlPayload, DeviceCertificate, Payload, PrincipalKind, Signed, Statement,
+};
+use rtk_sdk::{
+    BrokerClient, ChainEntry, Compose, DeviceSetNotice, IdentityNotice, PrincipalFacts, SpaceKind,
+};
+use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, PrincipalId, Timestamp};
+
+/// The recovery code of `member`, which its facts name from now on.
+async fn with_code(member: &mut Member) -> RecoveryCode {
+    member.endpoint.prepare_recovery_handoff().await.unwrap();
+    member.facts = member
+        .endpoint
+        .identity_facts(member.principal)
+        .await
+        .unwrap();
+    let code = member.endpoint.unsaved_recovery_code().await.unwrap();
+    RecoveryCode::from_bytes(&code.unwrap()).unwrap()
+}
+
+fn signed<T: Statement>(statement: T, code: &RecoveryCode) -> Signed<T> {
+    Signed {
+        signature: code.sign(&statement).unwrap(),
+        statement,
+    }
+}
+
+/// A device that runs no program of ours: its ID and its key.
+struct Device {
+    id: DeviceId,
+    key: SigningKey,
+}
+
+impl Device {
+    fn new(seed: u8) -> Self {
+        Self {
+            id: DeviceId::from_bytes([seed; 16]),
+            key: device_key(seed),
+        }
+    }
+
+    fn certificate(
+        &self,
+        principal: PrincipalId,
+        admitted_by: Admitter,
+        issued_at: Timestamp,
+    ) -> DeviceCertificate {
+        DeviceCertificate {
+            device: self.id,
+            principal,
+            device_key: self.key.verifying_key(),
+            client_class: ClientClass::Native,
+            key_custody: KeyCustody::PrincipalHeld,
+            admitted_by,
+            issued_at,
+        }
+    }
+
+    /// The certificate `code` signs for this device.
+    fn recovered(
+        &self,
+        principal: PrincipalId,
+        code: &RecoveryCode,
+        at: Timestamp,
+    ) -> Signed<DeviceCertificate> {
+        let admitted_by = Admitter::RecoverySigner(principal);
+        signed(self.certificate(principal, admitted_by, at), code)
+    }
+
+    /// What announces that recovery: the certificate and the change to the next code.
+    fn announcement(
+        &self,
+        certificate: &Signed<DeviceCertificate>,
+        code: &RecoveryCode,
+    ) -> IdentityRecord {
+        let recovered = &certificate.statement;
+        let next = RecoveryCode::generate(&mut SeededRng::from_u64(7));
+        let rotation = RecoveryKeyRotation {
+            principal: recovered.principal,
+            new_key: next.verifying_key(),
+            rotated_at: recovered.issued_at,
+        };
+        let device_signature = self
+            .key
+            .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+            .unwrap();
+        let announcement = RecoveryAnnouncement::recovered(recovered);
+        IdentityRecord::Recovery {
+            announcement: Signed::sign(announcement, &self.key).unwrap(),
+            authority: None,
+            certificate: Some(certificate.clone()),
+            controllers: None,
+            code: Some(SpentCode {
+                signer: code.verifying_key(),
+                rotation: signed(rotation, code),
+                device_signature,
+            }),
+        }
+    }
+}
+
+fn device_key(seed: u8) -> SigningKey {
+    SigningKey::generate(&mut SeededRng::from_u64(seed.into()), KeyClass::Device)
+}
+
+/// `record` as the broker journaled it at `position`.
+fn journaled(pki: &Pki, position: u64, at: Timestamp, record: IdentityRecord) -> IdentityNotice {
+    let principal = record.principal();
+    let event = IdentityEvent::Record(record).to_authority().unwrap();
+    IdentityNotice {
+        receipt: Signed::sign(
+            rtk_broker::wire::IdentitySequenced {
+                principal,
+                position,
+                event: event.dedup_key().unwrap().0,
+                sequenced_at: at,
+            },
+            &pki.broker,
+        )
+        .unwrap(),
+        event,
+    }
+}
+
+fn devices(facts: &PrincipalFacts) -> Vec<DeviceId> {
+    facts
+        .chain
+        .iter()
+        .map(|entry| entry.certificate.statement.device)
+        .collect()
+}
+
+/// §4.6: somebody recovers with a stolen code, and links a device, which changes its key and links
+/// another one. The objection stands before all that in the journal and is heard of last. It takes
+/// both devices out, and whoever reads the journal can go on.
+#[tokio::test]
+async fn an_objection_heard_of_after_a_change_of_key_still_counts() {
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let pki = Pki::new(clock.clone());
+    let mut alice = Member::enroll(&pki, 9_501, PrincipalKind::Human).await;
+    let principal = alice.principal;
+    let code = with_code(&mut alice).await;
+    let phone = alice.link_device(&pki, 9_502).await;
+    let facts = async || phone.endpoint.identity_facts(principal).await.unwrap();
+    let take = async |notices| phone.endpoint.take_identity_notices(notices).await;
+
+    clock.advance(DurationMs::from_mins(1));
+    let (thief, linked, further) = (Device::new(11), Device::new(12), Device::new(13));
+    let certificate = thief.recovered(principal, &code, pki.now());
+    let recovered_at = pki.now();
+    let recovery = thief.announcement(&certificate, &code);
+    take(vec![journaled(&pki, 1, recovered_at, recovery)])
+        .await
+        .unwrap();
+    assert_eq!(
+        devices(&facts().await),
+        [alice.device, phone.device, thief.id]
+    );
+
+    clock.advance(DurationMs::from_mins(1));
+    let event = recovery_event(
+        principal,
+        RecoveryEventKind::RecoveredWithRecoveryKey,
+        Some(thief.id),
+        None,
+        certificate.statement.issued_at,
+        recovered_at,
+        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+    )
+    .unwrap();
+    let signer = rtk_crypto::KeyStore::signing_key(&*alice.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let veto = DeviceControllerVeto {
+        principal,
+        change: event.digest().unwrap(),
+    };
+    let veto = IdentityRecord::DeviceVeto(Signed::sign(veto, &signer).unwrap());
+    let objection = journaled(&pki, 2, pki.now(), veto);
+
+    clock.advance(DurationMs::from_mins(1));
+    let admitted = DeviceSetChange::Admitted {
+        certificate: Signed::sign(
+            linked.certificate(principal, Admitter::Device(thief.id), pki.now()),
+            &thief.key,
+        )
+        .unwrap(),
+        signer: thief.key.verifying_key(),
+    };
+    let admitted = journaled(&pki, 3, pki.now(), IdentityRecord::DeviceSet(admitted));
+    clock.advance(DurationMs::from_mins(1));
+    let next = device_key(14);
+    let rotation =
+        DeviceKeyRotation::sign(linked.id, &linked.key, next.verifying_key(), pki.now()).unwrap();
+    let rotated = DeviceSetChange::KeyRotated {
+        principal,
+        rotation,
+    };
+    let rotated = journaled(&pki, 4, pki.now(), IdentityRecord::DeviceSet(rotated));
+    take(vec![admitted, rotated]).await.unwrap();
+    // The journal holds the last device too, but this reader heard of it from elsewhere.
+    clock.advance(DurationMs::from_mins(1));
+    let mut held = facts().await;
+    held.chain.push(ChainEntry {
+        certificate: Signed::sign(
+            further.certificate(principal, Admitter::Device(linked.id), pki.now()),
+            &next,
+        )
+        .unwrap(),
+        signer: next.verifying_key(),
+    });
+    phone.endpoint.record_principal(held).await.unwrap();
+    let held = facts().await;
+    assert_eq!((held.chain.len(), held.rotations.len()), (5, 1));
+
+    take(vec![objection]).await.unwrap();
+    let held = facts().await;
+    assert_eq!(devices(&held), [alice.device, phone.device, thief.id]);
+    assert!(held.rotations.is_empty());
+}
+
+/// §4.6: a device that the recovery code admitted is announced in a space like a linked one, before
+/// its recovery is announced. It comes in with the recovery alone, and the next code with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovered_device_comes_in_with_its_announcement_alone() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let mut alice = Member::enroll(&pki, 9_511, PrincipalKind::Agent).await;
+    let bob = Member::enroll(&pki, 9_512, PrincipalKind::Agent).await;
+    let code = with_code(&mut alice).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Swarm), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    for member in [&alice, &bob] {
+        member
+            .endpoint
+            .acknowledge_membership(space, None)
+            .await
+            .unwrap();
+    }
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let tell = async |name: &str, body: Vec<u8>| {
+        let control = ControlPayload::Domain {
+            name: name.into(),
+            body,
+        };
+        let notice = Compose::new(space, thread, Payload::Control(control));
+        let id = alice.endpoint.send(notice).await.unwrap();
+        let seq = a.wait_accepted(id, WAIT).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+        bob.endpoint.identity_facts(alice.principal).await.unwrap()
+    };
+
+    let new = Device::new(21);
+    let certificate = new.recovered(alice.principal, &code, pki.now());
+    let entry = ChainEntry {
+        certificate: certificate.clone(),
+        signer: code.verifying_key(),
+    };
+    let notice = rtk_codec::to_vec(&DeviceSetNotice { entry }).unwrap();
+    let held = tell("rtk-sdk.device-set", notice).await;
+    assert_eq!(devices(&held), [alice.device]);
+
+    let recovery = new.announcement(&certificate, &code);
+    let notice = rtk_codec::to_vec(&journaled(&pki, 1, pki.now(), recovery)).unwrap();
+    let held = tell("rtk-sdk.identity", notice).await;
+    assert_eq!(devices(&held), [alice.device, new.id]);
+    assert_eq!(held.recovery_changes.len(), 1);
+    a.close().await;
+    b.close().await;
+}

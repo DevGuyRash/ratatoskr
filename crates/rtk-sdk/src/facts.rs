@@ -537,7 +537,8 @@ impl PrincipalFacts {
         self
     }
 
-    /// Take `change` out of this history, where it is in it. What follows an admission moves up.
+    /// Take `change` out of this history, where it is in it. What follows an admission moves up, and
+    /// what cannot stand without the device goes with it: its keys, its removal and whom it admitted.
     pub(crate) fn forget(&mut self, change: &rtk_identity::DeviceSetChange) -> bool {
         use rtk_identity::DeviceSetChange;
         match change {
@@ -561,6 +562,23 @@ impl PrincipalFacts {
                     .filter(|after| **after > index)
                 {
                     *after -= 1;
+                }
+                let device = certificate.statement.device;
+                self.rotations.retain(|held| held.rotation.device != device);
+                self.removals
+                    .retain(|held| held.removal.statement.device != device);
+                let by = rtk_proto::Admitter::Device(device);
+                while let Some(admitted) = self
+                    .chain
+                    .iter()
+                    .skip(1)
+                    .find(|entry| entry.certificate.statement.admitted_by == by)
+                    .cloned()
+                {
+                    self.forget(&DeviceSetChange::Admitted {
+                        certificate: admitted.certificate,
+                        signer: admitted.signer,
+                    });
                 }
                 true
             }
