@@ -87,6 +87,18 @@ impl Team {
             space,
         }
     }
+    /// From here on it is about the note-to-self that `owner` makes.
+    async fn note_to_self(&mut self, owner: usize) -> SpaceId {
+        let member = &self.members[owner];
+        let template = self.world.pki.template(SpaceTemplate::Solo);
+        let made = member.endpoint.create_space(template, SpaceKind::Solo);
+        let space = made.await.unwrap();
+        self.world
+            .publish(member, &self.clients[owner], space)
+            .await;
+        self.space = space;
+        space
+    }
     async fn invite(&self, by: usize, whom: usize) {
         self.members[by]
             .endpoint
@@ -1247,6 +1259,95 @@ async fn ones_own_invitation_waits_for_a_device_that_was_just_linked() {
     }
     team.until("Alice's laptop", async || team.is_in(laptop).await)
         .await;
+    team.close().await;
+}
+
+/// A person's note-to-self is on every computer of theirs that they let into it (§6.11), also where
+/// that computer made one of its own before. The invitation counts as accepted once the computer is
+/// in, and as refused where it says no.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ones_own_second_computer_comes_into_the_note_to_self() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7451, 1).await;
+    let laptop = team.link(ALICE, 7458).await;
+    team.consult_log().await;
+    team.note_to_self(laptop).await;
+    let notes = team.note_to_self(ALICE).await;
+    let ask = ConsentAction::Admission;
+    team.answer(laptop, ask, ConsentDecision::Ask).await;
+
+    let computer = team.members[laptop].endpoint.clone();
+    let held = async || !computer.airlock().await.unwrap().is_empty();
+    team.invite(ALICE, ALICE).await;
+    let pending = Some(IntroductionStatus::Pending);
+    assert_eq!(team.status(ALICE, ALICE).await, pending);
+    team.until("the laptop's airlock", held).await;
+    assert_eq!(team.status(ALICE, ALICE).await, pending);
+    computer.decline_from_airlock(notes).await.unwrap();
+    assert_eq!(
+        team.settled(ALICE, ALICE).await,
+        IntroductionStatus::Ended(Outcome::DeclinedByRecipientPolicy)
+    );
+    assert!(!team.is_in(laptop).await);
+
+    team.invite(ALICE, ALICE).await;
+    team.until("the laptop's airlock", held).await;
+    assert_eq!(team.status(ALICE, ALICE).await, pending);
+    sdk::accept_from_airlock(&team.members[laptop], notes).await;
+    assert_eq!(
+        team.settled(ALICE, ALICE).await,
+        IntroductionStatus::Accepted
+    );
+    assert!(team.is_in(laptop).await);
+    team.until("two computers", async || {
+        team.size(ALICE).await == 2 && team.size(laptop).await == 2
+    })
+    .await;
+    team.say(ALICE, &[laptop]).await;
+    team.say(laptop, &[ALICE]).await;
+
+    // Everything of hers is in, so asking once more asks nobody.
+    team.invite(ALICE, ALICE).await;
+    assert_eq!(
+        team.settled(ALICE, ALICE).await,
+        IntroductionStatus::Accepted
+    );
+    team.close().await;
+}
+
+/// Nobody is let into another's note-to-self, and nobody is even asked whether they want to be: not
+/// another person, and not an agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_else_comes_into_a_note_to_self() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7461, 2).await;
+    let kind = PrincipalKind::Agent;
+    let agent = team.world.member(7465, kind, KeyCustody::PrincipalHeld);
+    let agent = agent.await;
+    let client = connect(&team.world, &agent).await;
+    let first = agent.endpoint.drive_introductions(&client, None).await;
+    first.unwrap();
+    team.members.push(agent);
+    team.clients.push(client);
+    team.note_to_self(ALICE).await;
+    for other in [BOB, 2] {
+        team.answer(other, ConsentAction::Admission, ConsentDecision::Ask)
+            .await;
+        let who = team.members[other].principal;
+        let alice = &team.members[ALICE].endpoint;
+        if alice.invite_member(team.space, who, None).await.is_ok() {
+            for _ in 0..5 {
+                let _ = team.pass(ALICE).await;
+                let _ = team.pass(other).await;
+            }
+            let status = team.status(ALICE, other).await;
+            assert_ne!(status, Some(IntroductionStatus::Accepted));
+        }
+        let asked = team.members[other].endpoint.airlock().await.unwrap();
+        assert!(asked.is_empty(), "{asked:?}");
+        assert!(!team.is_in(other).await);
+    }
+    assert_eq!(team.size(ALICE).await, 1);
     team.close().await;
 }
 
