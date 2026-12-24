@@ -353,7 +353,8 @@ async fn a_device_that_was_let_in_again_after_the_order_to_remove_it_stays() {
     until(async || has(bob, first.device()).await).await;
     let client = f.members[0].sequencer().await.unwrap();
 
-    let unheard = Held::until(Held::UNHEARD, 3000);
+    // Bob hears of two commits one after the other, and tries for five seconds.
+    let unheard = Held::until(Held::UNHEARD, 1500);
     let out = alice.queue_native_removal(f.space, first.device()).await;
     alice
         .commit_native_change(&client, out.unwrap())
