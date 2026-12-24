@@ -4064,6 +4064,73 @@ async fn restored_log(mut p: Pair) {
     p.b.close().await;
 }
 
+/// A sink that is booked in the space when something goes there.
+struct Sink(HttpSystem);
+impl rtk_sdk::ExternalSystem for Sink {
+    fn declaration(&self) -> ExternalDeclaration {
+        self.0.declaration()
+    }
+    fn target(&self) -> &str {
+        self.0.target()
+    }
+    fn disclosure(&self) -> Option<rtk_sdk::Disclosure> {
+        Some(rtk_sdk::Disclosure {
+            object: rtk_proto::DisclosedObject::Space,
+            path: rtk_proto::DisclosurePath::Webhook,
+            recipient_class: rtk_proto::RecipientClass::NamedSink,
+            host_operated: false,
+            expiry: None,
+        })
+    }
+    async fn call(
+        &self,
+        permit: &rtk_sdk::EffectPermit,
+        op: &str,
+        args: &[u8],
+    ) -> rtk_sdk::CallResult {
+        self.0.call(permit, op, args).await
+    }
+    async fn lookup(&self, permit: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
+        self.0.lookup(permit).await
+    }
+}
+
+/// Nobody takes a disclosure dated more than five minutes ahead (§7.10). A device whose clock is that
+/// far ahead makes none: it is refused before the effect and before it writes one down for itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_far_ahead_neither_acts_nor_books_a_disclosure_nobody_takes() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let theirs = common::OffClock::default();
+    pki.clock = Arc::new(theirs.clone());
+    let p = pair_at(pki, broker, NOTIFY_E3, 4225).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, p.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = Sink(HttpSystem::new(
+        network,
+        Limits::default(),
+        e3_target(&fake),
+    ));
+    let runner = EffectRunner::new(p.bob.endpoint.clone());
+    let booked = async || {
+        let books = p.bob.endpoint.disclosures(p.space, None, 10).await;
+        books.unwrap().len()
+    };
+    theirs.set(6 * 60_000);
+    let refused = runner.run(&p.b, p.space, p.request, &system).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::PolicyInputStale);
+    assert_eq!((fake.counts().requests, booked().await), (0, 0));
+
+    theirs.set(0);
+    let done = runner.run(&p.b, p.space, p.request, &system).await;
+    assert!(matches!(done.unwrap(), EffectOutcome::Done { .. }));
+    assert_eq!((fake.counts().requests, booked().await), (1, 1));
+    p.a.close().await;
+    p.b.close().await;
+}
+
 /// §§4.6, 10.2. What a restored device knows of an attempt is that the journal has it. Whether its
 /// backup lies before the append or behind it, the call may have been made since: it is not
 /// reported as not done, and it can be handed to a reconciler.

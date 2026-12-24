@@ -70,7 +70,7 @@ pub(crate) fn presented(
 ) -> Result<MemberPosture> {
     let posture = &value.statement;
     if (posture.principal, posture.device) != (principal, device)
-        || posture.at > at
+        || posture.at > at.saturating_add(crate::governance::CLOCK_SKEW)
         || at >= posture.expires
         || !crate::declaration::bases_match(posture)
     {
