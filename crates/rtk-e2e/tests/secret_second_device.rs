@@ -44,14 +44,14 @@ async fn link(device: &Daemon, step: Value) -> Value {
     rtk(device, &["enroll", "--args", &request.to_string()]).await
 }
 
-/// The person reads `proposal` on their phone and confirms it there.
-async fn confirmed(desk: &secret::Fixture, proposal: &Value) {
+/// The person reads `proposal` of `device` on their phone and confirms it there.
+async fn confirmed(desk: &secret::Fixture, device: &Daemon, proposal: &Value) {
     let ask = json!({ "proposal": proposal }).to_string();
-    let shown = done(&desk.daemon, &["proposal", "get", "--args", &ask]).await;
+    let shown = done(device, &["proposal", "get", "--args", &ask]).await;
     let (_, answer) = desk
         .phone
         .confirm(&desk.binary, "confirm", &shown.to_string());
-    let reply = rtk(&desk.daemon, &["confirm", "--args", &answer]).await;
+    let reply = rtk(device, &["confirm", "--args", &answer]).await;
     assert!(
         reply["status"] == "completed" || reply["outcome"] == "durably-queued",
         "{reply}"
@@ -106,7 +106,7 @@ async fn a_credential_put_on_a_second_device_is_used_there_and_ends_there_when_r
     let approve = json!({"step": "approve", "invitation": invitation, "offer": offer});
     let asked = link(&desk.daemon, approve.clone()).await;
     assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
-    confirmed(&desk, &asked["proposal_id"]).await;
+    confirmed(&desk, &desk.daemon, &asked["proposal_id"]).await;
     let approval = eventually("the approval", async || {
         let approved = link(&desk.daemon, approve.clone()).await;
         match &approved["result"]["approval"] {
@@ -137,13 +137,26 @@ async fn a_credential_put_on_a_second_device_is_used_there_and_ends_there_when_r
     })
     .to_string();
     done(&desk.daemon, &["space", "invite", "--args", &own]).await;
+    // A person's device joins no space unasked, not even at the person's own invitation.
+    let invitation = eventually("the invitation on the laptop", async || {
+        let held = done(&laptop, &["airlock", "list"]).await;
+        match &held["held"][0]["proposal"] {
+            proposal @ Value::String(_) => Ok(proposal.clone()),
+            _ => Err(json!([held, rtk(&desk.daemon, &["airlock", "list"]).await])),
+        }
+    })
+    .await;
+    confirmed(&desk, &laptop, &invitation).await;
     let ask = json!({"space": space}).to_string();
     eventually("the space on the laptop", async || {
         let reply = rtk(&laptop, &["space", "get", "--args", &ask]).await;
         if reply["status"] == "completed" {
             Ok(())
         } else {
-            Err(reply)
+            Err(json!([
+                reply,
+                rtk(&desk.daemon, &["airlock", "list"]).await
+            ]))
         }
     })
     .await;
