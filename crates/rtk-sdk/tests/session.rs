@@ -335,10 +335,13 @@ async fn an_endpoint_ahead_of_a_restored_broker_reports_broker_record_regressed(
     );
     a.close().await;
     let a = BrokerClient::start(alice.endpoint.clone(), restored.connector());
+    // What the other space lost holds work as well, so this one is asked for by itself.
     eventually(&alice.endpoint, || async {
-        alice.endpoint.broker_regressed()
+        let trouble = alice.endpoint.trouble(space).await.unwrap();
+        trouble.regressions.iter().any(|(_, known)| known.is_none())
     })
     .await;
+    assert!(alice.endpoint.broker_regressed());
     a.close().await;
 
     // Somebody whose only device is the one its agents run on can go on too: in its own shell, and it
@@ -362,7 +365,8 @@ async fn an_endpoint_ahead_of_a_restored_broker_reports_broker_record_regressed(
         label.unwrap(),
         rtk_sdk::CeremonyLabel::WithoutSeparatedConfirmation
     );
-    assert!(!alice.endpoint.broker_regressed());
+    let trouble = alice.endpoint.trouble(space).await.unwrap();
+    assert!(trouble.regressions.iter().all(|(_, known)| known.is_some()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
