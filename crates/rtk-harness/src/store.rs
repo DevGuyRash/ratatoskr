@@ -568,13 +568,14 @@ impl SqliteHarnessStore {
                 ))?;
             }
         }
-        self.runtime.block_on(rtk_store::mark_evidence_gaps(
-            &self.primary,
-            &MemoryJournal::new(self.evidence.clone()),
-            self.space()?,
-            input.witnessed_at,
-            input.evidence_witness,
-        ))?;
+        if matches!(&decision, RestoreDecision::FailClosed { evidence_gaps, .. } if !evidence_gaps.is_empty())
+        {
+            self.runtime.block_on(rtk_store::mark_evidence_gaps(
+                &self.primary,
+                self.space()?,
+                input.witnessed_at,
+            ))?;
+        }
         self.serving = decision == RestoreDecision::Serve;
         Ok(decision)
     }

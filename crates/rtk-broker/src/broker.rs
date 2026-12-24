@@ -353,7 +353,7 @@ where
                 self.witnessed.as_ref(),
                 self.clock.now(),
             )
-            .await;
+            .await?;
         for (kind, scope, failure) in &report.failures {
             tracing::warn!(?kind, ?scope, ?failure, "journal check failed");
         }

@@ -381,7 +381,7 @@ pub async fn protocol<P: JournalApplier, J: JournalStore>(
         Ok(AppendOutcome::Deduplicated(_))
     ));
     // AT-RST-2/6: losing the entire journal marks a real primary claim and blocks another E3 call.
-    let gaps = mark_evidence_gaps(primary, evidence, space, Timestamp::from_millis(0), None)
+    let gaps = mark_evidence_gaps(primary, space, Timestamp::from_millis(0))
         .await
         .unwrap();
     assert_eq!(gaps.len(), 1);
