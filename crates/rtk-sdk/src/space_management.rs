@@ -1645,6 +1645,12 @@ impl Endpoint {
         self.run_changed(move |ctx| leave(ctx, space)).await
     }
 }
+/// The entry with which this device asked to leave `space`, in this stay or an earlier one.
+pub(crate) fn own_leave(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<OutboxId>> {
+    let key = rtk_codec::to_vec(&(space, ctx.principal()?))?;
+    ctx.tx.get("outgoing-space-leave", &key)
+}
+
 /// [`Endpoint::request_space_leave`] inside a transaction.
 pub(crate) fn leave(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
     let mut record = space::load(ctx.tx, space)?;

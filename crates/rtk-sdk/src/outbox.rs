@@ -1875,6 +1875,9 @@ pub(crate) fn sendable(
         }
         ctx.tx.raw().execute_batch("RELEASE self_remove")?;
         erase(ctx, space.space)?;
+        if space.state == space::SpaceState::Leaving {
+            cancel_refused(ctx, space.space)?;
+        }
         if let Some(entry) = first_open(ctx, space.space)?
             && !crate::transmission::ready(ctx, entry.id)?
             && !missing(ctx, &entry, reading)?
@@ -1900,10 +1903,7 @@ pub(crate) fn sendable(
             continue;
         }
         if record.state == space::SpaceState::Leaving {
-            let leave = ctx.tx.get::<OutboxId>(
-                "outgoing-space-leave",
-                &rtk_codec::to_vec(&(space.space, ctx.principal()?))?,
-            )?;
+            let leave = crate::space_management::own_leave(ctx, space.space)?;
             // The leave, and before it what may have been sequenced when it was asked for.
             let goes = match &next {
                 Some(entry) if Some(entry.id) == leave => true,
@@ -1975,6 +1975,26 @@ pub(crate) fn cancel_unsent(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     for entry in entries(ctx.tx, space)?.into_iter().rev() {
         sent |= crate::transmission::attempted(ctx, entry.id)?;
         if !sent || matches!(entry.state, EntryState::Queued) {
+            cancel(ctx, entry)?;
+        }
+    }
+    Ok(())
+}
+
+/// Of what was sent before this device asked to leave `space`, cancel what turned out not to be
+/// sequenced: the leave waits behind it, and nothing else is said there any more.
+fn cancel_refused(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let Some(leave) = crate::space_management::own_leave(ctx, space)? else {
+        return Ok(());
+    };
+    let Some(leave) = load(ctx.tx, leave)? else {
+        return Ok(());
+    };
+    for entry in entries(ctx.tx, space)?.into_iter().rev() {
+        if entry.order < leave.order
+            && (matches!(entry.state, EntryState::Queued)
+                || !crate::transmission::attempted(ctx, entry.id)?)
+        {
             cancel(ctx, entry)?;
         }
     }
