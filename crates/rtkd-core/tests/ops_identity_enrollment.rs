@@ -1019,8 +1019,28 @@ async fn a_persons_second_daemon_is_let_into_a_space_by_the_first() {
     f.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_the_authority() {
+/// It runs the daemon's maintenance on its own thread, which gets the stack the daemon's threads
+/// have: that of a test thread is too small for it in a debug build.
+#[test]
+fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_the_authority() {
+    let test = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .thread_stack_size(rtk_env::STACK)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(enrolled_without_an_org_key());
+    };
+    std::thread::Builder::new()
+        .stack_size(rtk_env::STACK)
+        .spawn(test)
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn enrolled_without_an_org_key() {
     let f = Fixture::new().await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
 
