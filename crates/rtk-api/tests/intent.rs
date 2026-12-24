@@ -59,7 +59,8 @@ fn authored_intent_uses_json_objects_instead_of_rce() {
         "message.send",
         json!({"space":space,"thread":null,"text":"hello @member", "idempotency_key":request,"reply_to":message,
         "quote":{"excerpt":{"text":"hello"}}, "mentions":[{"target":{"principal":PrincipalId::from_bytes([4;16])},"start":6,"end":13}],
-        "refs":[],"attachments":[],"wake":"none","wake_targets":[],"retention":{"floor":0,"ceiling":1000},"burn":["view-once"],"derivative_policy":null}),
+        "refs":[],"attachments":[],"wake":"none","wake_targets":[],"retention":{"floor":0,"ceiling":1000},"burn":{"triggers":["view-once"],"hide_until_floor":true},"derivative_policy":null,
+        "automatic":null,"role_mentions":[]}),
     );
     assert_eq!(
         operation("state.write").unwrap().id,
@@ -456,7 +457,7 @@ fn explain_carries_attempt_stance_and_each_delegations_generations() {
         disclosure_ref: None,
         args_commitment: rtk_proto::ArgsCommitment([6; 32]),
     };
-    let result = json!({"target":{"kind":"request","id":attempt.request_id},"lifecycle":[],"wake":null,"denials":[],"budgets":[],
+    let result = json!({"target":{"kind":"request","id":attempt.request_id},"lifecycle":[],"wake":null,"receipts":[],"denials":[],"budgets":[],
         "attempts":[{"record":rtk_api::dto::Rce::new(&attempt).unwrap(),"stance":"at-most-once"}],"outcomes":[],"authority":[],"burns":[],
         "delegations":[{"request":RequestId::from_bytes([7;16]),"principal":PrincipalId::from_bytes([7;16]),"role_version":8,"generation":9},{"request":RequestId::from_bytes([8;16]),"principal":PrincipalId::from_bytes([8;16]),"role_version":10,"generation":11}],
         "generation":12,"role_version":13,"registration":null,"secret":null,"controller":null,"revocation":null,"key":null,"bounds":[],"mermaid":null});

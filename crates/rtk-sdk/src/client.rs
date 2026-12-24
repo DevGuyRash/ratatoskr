@@ -2042,6 +2042,7 @@ async fn refuse(endpoint: &Endpoint, id: OutboxId, outcome: Outcome) -> Result<b
                         outbox::unlink_refused(ctx, &entry)?;
                         if matches!(entry.kind, outbox::EntryKind::Commit(_)) {
                             space::commit_refused(ctx, &entry)?;
+                            crate::space_management::self_remove_refused(ctx, entry.space, id)?;
                         }
                         entry.state = EntryState::Failed(other);
                         outbox::store(ctx.tx, &entry)?;
