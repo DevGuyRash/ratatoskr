@@ -863,13 +863,14 @@ async fn an_unanswered_message_goes_again_into_a_later_epoch() {
     for member in [&stopped.alice, &stopped.bob] {
         common::introduce(member, &carol).await;
     }
+    // The broker answers again, Bob's commit included. Alice is still away.
+    stopped.broker.overload_sends(0, false);
     let b = stopped.connect(&stopped.bob);
     let c = stopped.connect(&carol);
     b.connected(WAIT).await.unwrap();
     c.connected(WAIT).await.unwrap();
     common::join(&stopped.pki, &stopped.bob, &b, &carol, stopped.space).await;
 
-    stopped.broker.overload_sends(0, false);
     let a = stopped.connect(&stopped.alice);
     stopped.arrives().await;
     let sequenced = stopped.sequenced().await;
