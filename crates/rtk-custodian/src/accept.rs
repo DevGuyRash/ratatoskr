@@ -542,8 +542,7 @@ impl Custodian {
                             }
                             if lineage == old.lineage {
                                 // R-CONT: a non-independent rotation keeps the lineage and its spend.
-                                if let Some(l) =
-                                    txn.registry_mut().ledgers_mut().get_mut(&lineage)
+                                if let Some(l) = txn.registry_mut().ledgers_mut().get_mut(&lineage)
                                 {
                                     l.register_non_independent(entropy)?;
                                 }

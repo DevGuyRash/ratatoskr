@@ -4358,15 +4358,6 @@ fn apply_ingest_answer(
                 )),
             );
         }
-        IngestAnswer::NeedsPolicy { lineage } => {
-            *value = reported(
-                OperationId::SecretPut,
-                Outcome::ImportedPendingActivation,
-                Some(&format!(
-                    "custodian requires a re-signed policy for lineage {lineage}"
-                )),
-            );
-        }
         IngestAnswer::Sealed {
             payload, exposure, ..
         } => {
@@ -5707,23 +5698,6 @@ mod tests {
         .unwrap();
         assert_eq!(value["reply"]["outcome"], "policy-denied");
         assert_eq!(response_exit_code(&value), 3);
-    }
-
-    #[test]
-    fn custodian_lineage_rejoin_requires_a_resigned_policy() {
-        let mut value = serde_json::json!({
-            "reply": {"status": "completed", "result": {}}
-        });
-        apply_ingest_answer(
-            OperationId::SecretPut,
-            &mut value,
-            IngestAnswer::NeedsPolicy {
-                lineage: rtk_types::LineageId::from_bytes([1; 16]),
-            },
-        )
-        .unwrap();
-        assert_eq!(value["reply"]["outcome"], "imported, pending-activation");
-        assert_eq!(response_exit_code(&value), 8);
     }
 
     #[test]

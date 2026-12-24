@@ -14,8 +14,8 @@ use rtk_proto::{
 use rtk_secrets::CellId;
 use rtk_secrets::policy::{ControllerGrant, UsePolicy};
 use rtk_types::{
-    ControllerSeparation, EnforcementClass, Generation, LineageId, Outcome, PrincipalId,
-    SecretHandle, SecretHandleId, Seq, Timestamp,
+    ControllerSeparation, EnforcementClass, Generation, Outcome, PrincipalId, SecretHandle,
+    SecretHandleId, Seq, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -255,16 +255,6 @@ pub enum IngestCall {
         /// The controller grants the confirming device rendered with the activation.
         grants: Vec<Signed<ControllerGrant>>,
     },
-    /// Re-sign an activated import whose lineage differs from the proposed one.
-    Finalize {
-        /// The creator.
-        creator: CreatorContext,
-        /// The pending secret.
-        handle: SecretHandleId,
-        /// The re-signed policy bundle (RCE `PolicyBundle`).
-        #[serde(with = "serde_bytes")]
-        policy: Vec<u8>,
-    },
 }
 
 /// Answers on the ingest socket.
@@ -286,11 +276,6 @@ pub enum IngestAnswer {
     PendingActivation {
         /// The exposure set for the path used.
         exposure: Vec<String>,
-    },
-    /// The import joined an existing lineage of its creator; re-sign the policy for it.
-    NeedsPolicy {
-        /// The lineage the policy must name.
-        lineage: LineageId,
     },
     /// A custody backup was opened with the recovery key (§7.9): the custodian adopts its
     /// identity and holds its secrets again when it next starts.

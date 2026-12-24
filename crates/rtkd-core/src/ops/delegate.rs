@@ -99,9 +99,7 @@ async fn create(input: dto::DelegateCreateRequest, context: Arc<DispatchContext>
     if !input.secrets.is_empty() {
         let endpoint = context.endpoint()?;
         if context.custodian.is_none() {
-            return Err(Error::absent(
-                "this agent has no custodian: the daemon's first identity uses secrets",
-            ));
+            return Err(Error::absent("this daemon has no custodian"));
         }
         for handle in &input.secrets {
             let record = crate::secret_state::Usable::load(

@@ -131,6 +131,16 @@ impl DispatchContext {
             ..self.clone()
         }
     }
+    /// This context as the installation's other agent `endpoint` acts in it, with its records in
+    /// `state_dir`. All agents of an installation share its custodian, which tells them apart by
+    /// the principal that each call, cell and policy names (§4.9, §7.11).
+    pub(crate) fn acting_as(&self, endpoint: Arc<EndpointRuntime>, state_dir: PathBuf) -> Self {
+        Self {
+            endpoint: Some(endpoint),
+            state_dir,
+            ..self.clone()
+        }
+    }
     pub async fn resume_joins(&self) {
         if let Ok(endpoint) = self.endpoint() {
             self.resume_joins_of(endpoint).await;
@@ -143,6 +153,11 @@ impl DispatchContext {
             return;
         }
         let device = endpoint.device();
+        // Whoever asks, the duties are those of `endpoint`, with its own records.
+        let duties = Arc::new(match self.agents.runtime_of(endpoint.principal()).await {
+            Some((agent, state_dir)) => self.for_owned_task().acting_as(agent, state_dir),
+            None => self.for_owned_task(),
+        });
         let driver = rtk_sdk::JoinDriver::start(endpoint.endpoint().clone(), move || {
             let endpoint = endpoint.clone();
             async move {
@@ -153,11 +168,10 @@ impl DispatchContext {
             }
         });
         let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-            crate::link_duties::run(Arc::new(self.for_owned_task())),
+            crate::link_duties::run(duties.clone()),
         ));
-        let reconciler = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-            crate::reconciler::run(Arc::new(self.for_owned_task())),
-        ));
+        let reconciler =
+            tokio_util::task::AbortOnDropHandle::new(tokio::spawn(crate::reconciler::run(duties)));
         drivers.insert(
             device,
             Drivers {
@@ -273,12 +287,10 @@ pub async fn dispatch_with_caller(
             activated = Some(run.endpoint.principal());
             scoped.endpoint = Some(run.endpoint);
             scoped.state_dir = run.state_dir;
-            scoped.custodian = None;
             scoped.classes.enforcement = run.class.enforcement;
         } else if let Some((endpoint, state_dir)) = context.agents.endpoint(caller.token).await {
             scoped.endpoint = Some(endpoint);
             scoped.state_dir = state_dir;
-            scoped.custodian = None;
         } else if context.agents.is_managed().await && !context.agents.is_owner(caller.token).await
         {
             return Err(Error::refused(

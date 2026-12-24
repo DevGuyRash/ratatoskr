@@ -242,10 +242,10 @@ pub(crate) async fn use_secret(
         asked => asked?,
     };
     let handle = record.policy.handle;
-    // An agent with an identity of its own here has no custodian of its own (§4.9).
-    let custodian = context.custodian.clone().ok_or_else(|| {
-        Error::absent("this agent has no custodian: the daemon's first identity uses secrets")
-    })?;
+    let custodian = context
+        .custodian
+        .clone()
+        .ok_or_else(|| Error::absent("this daemon has no custodian"))?;
     let reveal_equivalent = clause.class == UseClass::Mediated(MraClass::Mra4);
     let answer = |output, attempt| {
         crate::api::completed(
