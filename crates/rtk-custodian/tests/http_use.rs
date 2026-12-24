@@ -3932,6 +3932,7 @@ async fn an_effect_whose_answer_a_busy_cell_cannot_take_is_unknown() {
         None,
         env.now(),
     );
+    let free = custodian.explain(p.handle).await.unwrap().remaining_bits;
     // The release stays open for far longer than an answer waits to enter the cell.
     rtk_env::failpoints::set(
         "custodian.release.after_reserve",
@@ -3943,7 +3944,8 @@ async fn an_effect_whose_answer_a_busy_cell_cannot_take_is_unknown() {
     });
     // Bounded waits are hang guards only.
     tokio::time::timeout(Duration::from_secs(120), async {
-        while custodian.explain(p.handle).await.unwrap().spent_bits == 0.0 {
+        // An open release holds its charge in reserve; it is spent only when the release closes.
+        while custodian.explain(p.handle).await.unwrap().remaining_bits == free {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })

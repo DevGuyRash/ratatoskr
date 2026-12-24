@@ -1142,7 +1142,7 @@ async fn local_use() {
         };
         assert_eq!(result.output["valid"], valid, "{:?}", result.output);
         assert_eq!(result.attempt, None);
-        assert!(!result.reveal_equivalent);
+        assert!(result.reveal_equivalent, "no adapter here is reviewed");
     }
 
     // An external effect, once, whoever asks again.
