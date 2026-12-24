@@ -560,9 +560,9 @@ pub(crate) fn heard(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId, seq: Seq) -
         _ => Ok(()),
     }
 }
-/// The devices this one let into `space` that are in it, as far as it has read, and that nothing shows to have joined.
-/// `true` for one that signed that it did not, and is in the space by that same admission: only that
-/// is a reason to take it out.
+/// The devices this one let into `space` that are in it, as far as it has read, and that nothing shows
+/// to have joined. `true` for one that signed that it did not, and is in the space by that same
+/// admission: only that is a reason to take it out.
 fn unjoined(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<(DeviceId, Admitted, bool)>> {
     let admitted = ctx.tx.scan::<Admitted>(ADMITTED, space.as_bytes())?;
     if admitted.is_empty() || !is_member(ctx, space)? || is_closed(ctx, space)? {
