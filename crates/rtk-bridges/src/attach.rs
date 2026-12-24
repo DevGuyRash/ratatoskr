@@ -585,12 +585,7 @@ pub(crate) async fn begin_admission(
         .prepare_introductions(client, kt, space, candidate)
         .await
         .map_err(mapped)?;
-    let pending = endpoint.admit(offer).await.map_err(mapped)?;
-    endpoint
-        .bind_native_admission(pending)
-        .await
-        .map_err(mapped)?;
-    Ok(pending)
+    endpoint.admit_native(offer).await.map_err(mapped)
 }
 
 /// The second half. It can be repeated until the broker's answer is known.

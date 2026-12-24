@@ -273,13 +273,8 @@ pub struct DialogueReport {
     pub waiting: Vec<Outcome>,
 }
 
-/// The counterpart's consent to a bridged pair, kept until they are in or cannot get in any more.
-#[derive(Clone, Serialize, Deserialize)]
-struct PairConsent {
-    offer: rtk_sdk::JoinOffer,
-    /// The admission that was begun with it.
-    admission: Option<rtk_sdk::PendingAdmission>,
-}
+/// How long one pass tries at most to bring in those whose consents are kept.
+const TAKING: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Serialize, Deserialize)]
 struct LinkProgress {
@@ -370,8 +365,8 @@ impl<T: PlatformTransport> Bridge<T> {
 
     /// Keep the counterpart's consent to a bridged pair this bridge opened for
     /// [`take_consents`](Self::take_consents). Only the invitee is heard, about an invitation of
-    /// this bridge that is still open. The latest consent counts, unless they are being admitted by
-    /// an earlier one.
+    /// this bridge that is still open or was the last. The latest consent counts, unless they are
+    /// being admitted by an earlier one.
     async fn keep_consent(
         &self,
         via: &Registration,
@@ -381,28 +376,24 @@ impl<T: PlatformTransport> Bridge<T> {
         offer: rtk_sdk::JoinOffer,
     ) -> Result<()> {
         let held = Registration::open(self.store.clone(), pair).await?;
-        let done = key("pair-admitted", &pair)?;
         if !held.is_pair().await?
             || held.config().space != space
             || offer.invitation.statement.space != space
             || offer.invitation.statement.invitee != record.sender
-            || self.store.get::<bool>(done).await?.unwrap_or(false)
+            || self.is("pair-admitted", pair).await?
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        let open = self.endpoint.invitation_is_open(&offer.invitation).await;
-        if !open.map_err(mapped)? {
+        // One that comes too late for the last invitation is kept too: whoever waits for it is told.
+        if self.last_invitation(pair).await?.as_ref() != Some(&offer.invitation)
+            && !self.is_open(&offer.invitation).await?
+        {
             return Err(Outcome::NotAdmitted.into());
         }
-        let consent = key("pair-consent", &pair)?;
-        let before: Option<PairConsent> = self.store.get(consent.clone()).await?;
-        if before.is_some_and(|before| before.admission.is_some()) {
+        if self.under_way(pair).await?.is_some() {
             return Err(Outcome::CasConflict.into());
         }
-        let admission = None;
-        self.store
-            .put(consent, PairConsent { offer, admission })
-            .await?;
+        self.store.put(key("pair-consent", &pair)?, offer).await?;
         let waiting = key("pair-consents", &via.config().id)?;
         let mut pairs: BTreeSet<RegistrationId> =
             self.store.get(waiting.clone()).await?.unwrap_or_default();
@@ -410,22 +401,31 @@ impl<T: PlatformTransport> Bridge<T> {
         self.store.put(waiting, pairs).await
     }
 
-    /// Try to admit everybody whose consent is kept. One that cannot be taken yet is kept for the
-    /// next pass, as long as its invitation is open. Where it cannot be taken any more, the platform
-    /// user is told.
+    /// Try to admit everybody whose consent is kept, side by side and for at most [`TAKING`]. One
+    /// that cannot be taken yet is kept for the next pass, as long as it is good. Where it cannot be
+    /// taken any more, the platform user is told.
     async fn take_consents(&self, via: &Registration, report: &mut DialogueReport) -> Result<()> {
         let waiting = key("pair-consents", &via.config().id)?;
         let mut pairs: BTreeSet<RegistrationId> =
             self.store.get(waiting.clone()).await?.unwrap_or_default();
-        for pair in pairs.clone() {
+        let tried = pairs.clone().into_iter().map(async |pair| {
             // On the heap: it is by far the largest thing a dialogue pass waits for.
-            let taken = match Box::pin(self.take_consent(via, pair)).await {
-                Err(error) if !waits(&error.0) => match self.pair_unreachable(pair).await {
-                    Err(untold) if transient(&untold.0) => Err(untold),
-                    _ => Err(error),
-                },
-                taken => taken,
-            };
+            let taken = Box::pin(async {
+                match self.take_consent(via, pair).await {
+                    Err(error) if !waits(&error.0) => match self.pair_unreachable(pair).await {
+                        Err(untold) if waits(&untold.0) => Err(untold),
+                        _ => Err(error),
+                    },
+                    taken => taken,
+                }
+            });
+            let taken = tokio::time::timeout(TAKING, taken).await;
+            (
+                pair,
+                taken.unwrap_or_else(|_| Err(Outcome::DurablyQueued.into())),
+            )
+        });
+        for (pair, taken) in futures::future::join_all(tried).await {
             match taken {
                 Err(error) if waits(&error.0) => {
                     report.waiting.push(error.0);
@@ -434,9 +434,9 @@ impl<T: PlatformTransport> Bridge<T> {
                 Err(error) => report.refused.push(error.0),
                 Ok(()) => {}
             }
+            self.store.delete(key("pair-consent", &pair)?).await?;
             pairs.remove(&pair);
             self.store.put(waiting.clone(), pairs.clone()).await?;
-            self.store.delete(key("pair-consent", &pair)?).await?;
         }
         Ok(())
     }
@@ -444,25 +444,18 @@ impl<T: PlatformTransport> Bridge<T> {
     /// Admit the counterpart of `pair` by the consent kept for it, through the SDK's ordinary
     /// admission, and hand them the Welcome. An admission under way is finished, not begun again.
     async fn take_consent(&self, via: &Registration, pair: RegistrationId) -> Result<()> {
-        let kept = key("pair-consent", &pair)?;
         // They declined since.
-        let Some(mut consent) = self.store.get::<PairConsent>(kept.clone()).await? else {
+        let Some(offer) = self.consent(pair).await? else {
             return Ok(());
         };
         let (endpoint, client) = (&self.endpoint, &self.client);
-        let admission = match consent.admission {
-            Some(admission) if !self.has_failed(admission).await? => admission,
-            _ => {
-                let offer = consent.offer.clone();
-                let open = endpoint.invitation_is_open(&offer.invitation).await;
-                if !open.map_err(mapped)? {
+        let admission = match self.under_way(pair).await? {
+            Some(admission) => admission,
+            None => {
+                if !self.is_good(via, pair, &offer).await? {
                     return Err(Outcome::NotAdmitted.into());
                 }
-                let kt = self.kt.as_ref();
-                let begun = crate::attach::begin_admission(endpoint, client, kt, offer).await?;
-                consent.admission = Some(begun);
-                self.store.put(kept, consent).await?;
-                begun
+                crate::attach::begin_admission(endpoint, client, self.kt.as_ref(), offer).await?
             }
         };
         let welcome = match crate::attach::finish_admission(endpoint, client, admission).await {
@@ -485,6 +478,60 @@ impl<T: PlatformTransport> Bridge<T> {
         self.store.put(key("pair-admitted", &pair)?, true).await
     }
 
+    /// Whether the counterpart of `pair` can be admitted by `offer`: the invitation is open, the
+    /// consent has not run out, they did not decline since, and they are still in the space that
+    /// `via` serves, where they find their Welcome.
+    async fn is_good(
+        &self,
+        via: &Registration,
+        pair: RegistrationId,
+        offer: &rtk_sdk::JoinOffer,
+    ) -> Result<bool> {
+        let here = self.endpoint.space_info(via.config().space).await;
+        Ok(self.is_open(&offer.invitation).await?
+            && self.clock.now() < offer.consent.statement.expiry
+            && !self.is("pair-declined", pair).await?
+            && here
+                .map_err(mapped)?
+                .members
+                .contains(&offer.invitation.statement.invitee))
+    }
+
+    /// The consent kept for `pair`.
+    async fn consent(&self, pair: RegistrationId) -> Result<Option<rtk_sdk::JoinOffer>> {
+        self.store.get(key("pair-consent", &pair)?).await
+    }
+
+    /// The admission begun with the consent kept for `pair`, unless the broker refused it for good.
+    async fn under_way(&self, pair: RegistrationId) -> Result<Option<rtk_sdk::PendingAdmission>> {
+        let Some(offer) = self.consent(pair).await? else {
+            return Ok(None);
+        };
+        let begun = self.endpoint.native_admission(&offer.invitation).await;
+        Ok(match begun.map_err(mapped)? {
+            Some(admission) if !self.has_failed(admission).await? => Some(admission),
+            _ => None,
+        })
+    }
+
+    /// The last invitation sent to the counterpart of `pair`.
+    async fn last_invitation(
+        &self,
+        pair: RegistrationId,
+    ) -> Result<Option<Signed<rtk_sdk::Invitation>>> {
+        self.store.get(key("pair-invitation", &pair)?).await
+    }
+
+    async fn is_open(&self, invitation: &Signed<rtk_sdk::Invitation>) -> Result<bool> {
+        let open = self.endpoint.invitation_is_open(invitation).await;
+        open.map_err(mapped)
+    }
+
+    /// Whether `pair` is marked as `what`.
+    async fn is(&self, what: &str, pair: RegistrationId) -> Result<bool> {
+        Ok(self.store.get(key(what, &pair)?).await? == Some(true))
+    }
+
     /// Whether the broker refused the commit of `admission` for good.
     async fn has_failed(&self, admission: rtk_sdk::PendingAdmission) -> Result<bool> {
         let status = self.endpoint.outbox_status(admission.commit).await;
@@ -494,8 +541,8 @@ impl<T: PlatformTransport> Bridge<T> {
         ))
     }
 
-    /// Tell the platform user, once, that whom they wanted to talk to cannot be reached, in words
-    /// that say nothing of why.
+    /// Tell the platform user, once, that whom they wanted to talk to cannot be
+    /// reached, in words that say nothing of why.
     async fn pair_unreachable(&self, pair: RegistrationId) -> Result<()> {
         let held = Registration::open(self.store.clone(), pair).await?;
         let about = statement_about(held.config().space, &("pair-declined", pair))?;
@@ -510,7 +557,7 @@ impl<T: PlatformTransport> Bridge<T> {
 
     /// The counterpart's consent declined a pair this bridge opened: the platform user is told. Only
     /// the counterpart the pair names can decline it. A consent of theirs that was not acted on yet
-    /// goes with it.
+    /// goes with it. One that they are being admitted by is told of once that has failed.
     async fn pair_declined(
         &self,
         record: &ControlRecord,
@@ -528,11 +575,14 @@ impl<T: PlatformTransport> Bridge<T> {
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        let consent = key("pair-consent", &pair)?;
-        let kept: Option<PairConsent> = self.store.get(consent.clone()).await?;
-        if kept.is_some_and(|kept| kept.admission.is_none()) {
-            self.store.delete(consent).await?;
+        if self.is("pair-admitted", pair).await? {
+            return Ok(());
         }
+        self.store.put(key("pair-declined", &pair)?, true).await?;
+        if self.under_way(pair).await?.is_some() {
+            return Ok(());
+        }
+        self.store.delete(key("pair-consent", &pair)?).await?;
         self.pair_unreachable(pair).await
     }
 
@@ -904,23 +954,36 @@ impl<T: PlatformTransport> Bridge<T> {
         self.make_ready(&registration, registration.destination()?)
             .await?;
         self.store.put(once, (space, id)).await?;
-        send(
-            &self.endpoint,
-            &self.client,
-            config.space,
-            &Dialogue::PairInvitation {
-                registration: id,
-                space,
-                invitation,
-            },
-        )
-        .await?;
+        self.send_invitation(config.space, id, invitation).await?;
         Ok(Started {
             offer,
             space: Some(space),
             registration: Some(id),
             statement: said,
         })
+    }
+
+    /// Hand the counterpart of `pair` their invitation, in the space `via` that reaches them.
+    async fn send_invitation(
+        &self,
+        via: SpaceId,
+        pair: RegistrationId,
+        invitation: Signed<rtk_sdk::Invitation>,
+    ) -> Result<()> {
+        send(
+            &self.endpoint,
+            &self.client,
+            via,
+            &Dialogue::PairInvitation {
+                registration: pair,
+                space: invitation.statement.space,
+                invitation: invitation.clone(),
+            },
+        )
+        .await?;
+        self.store
+            .put(key("pair-invitation", &pair)?, invitation)
+            .await
     }
 
     /// What starting a conversation from `account` offers, and the words the bridge says about it

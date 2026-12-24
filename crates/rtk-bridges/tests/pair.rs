@@ -23,7 +23,7 @@ use rtk_bridges::{
 };
 use rtk_policy::SpaceTemplate;
 use rtk_types::{ConfidentialityLabel, HasOutcome as _, Outcome};
-use world::{NoFiles, SERIAL, Scenario, account_of, until};
+use world::{NoFiles, OffsetClock, SERIAL, Scenario, account_of, until};
 
 fn dan() -> Account {
     Account {
@@ -212,9 +212,10 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
     assert_eq!(to_dan["channel"], "U-dan");
 }
 
-/// A pair with Bob that Dan started.
+/// A pair with Bob that `user` started.
 async fn started(
     s: &Scenario,
+    user: Account,
 ) -> (
     rtk_types::RegistrationId,
     rtk_types::SpaceId,
@@ -223,8 +224,9 @@ async fn started(
     let registration = s.adopted().await;
     let bridge = s.member.principal;
     let template = s.world.pki.template(SpaceTemplate::Team);
-    s.bridge
-        .start_talking(&registration, dan(), s.bob.principal, template, false)
+    let started = s
+        .bridge
+        .start_talking(&registration, user, s.bob.principal, template, false)
         .await
         .unwrap();
     until(&s.bob.endpoint, || async {
@@ -232,9 +234,20 @@ async fn started(
             .await
             .unwrap()
             .into_iter()
-            .next()
+            .find(|(id, ..)| Some(*id) == started.registration)
     })
     .await
+}
+/// The members hear nothing more of what the broker sequences in `spaces`, or only from their own
+/// next commit there on.
+fn hold(s: &Scenario, spaces: &[rtk_types::SpaceId], from_commit: bool) {
+    s.world.held.send_replace(deployment::Held {
+        spaces: spaces.to_vec(),
+        from_commit,
+    });
+}
+fn let_go(s: &Scenario) {
+    s.world.held.send_replace(Default::default());
 }
 /// What a device of Bob's says to `invitation`.
 async fn consent(
@@ -303,7 +316,11 @@ async fn settles(s: &Scenario) -> Vec<Outcome> {
     let registration = s.bridge.registration(s.id).await.unwrap();
     let refused = std::sync::Mutex::new(Vec::new());
     until(&s.member.endpoint, || async {
-        let report = s.bridge.serve_dialogue(&registration).await.unwrap();
+        // After a leap of the clock the bridge connects anew first.
+        let report = match s.bridge.serve_dialogue(&registration).await {
+            Err(error) if rtk_bridges::bridge::transient(&error.0) => return None,
+            report => report.unwrap(),
+        };
         refused.lock().unwrap().extend(report.refused);
         report.waiting.is_empty().then_some(())
     })
@@ -323,7 +340,16 @@ async fn is_in(s: &Scenario, device: &sdk::Member, pair: rtk_types::SpaceId) {
     let members = device.endpoint.space_info(pair).await.unwrap().members;
     assert_eq!(members, [bridge, s.bob.principal].into());
 }
-/// How often Dan was told that Bob cannot be reached.
+/// Bob says that he does not want the pair.
+async fn declines(s: &Scenario, registration: rtk_types::RegistrationId, pair: rtk_types::SpaceId) {
+    let declined = Dialogue::PairDeclined {
+        registration,
+        space: pair,
+    };
+    let said = dialogue::send(&s.bob.endpoint, &s.b, s.space, &declined);
+    said.await.unwrap();
+}
+/// How often a platform user was told that Bob cannot be reached.
 fn told_unreachable(s: &Scenario) -> usize {
     let seen = s.fake.seen.lock().unwrap();
     seen.iter()
@@ -338,9 +364,9 @@ fn told_unreachable(s: &Scenario) -> usize {
 async fn a_counterparts_consent_waits_for_the_bridges_own_change_of_the_pair() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::new().await;
-    let (id, pair, invitation) = started(&s).await;
+    let (id, pair, invitation) = started(&s, dan()).await;
     // The bridge changes the pair's terms, and the change is on its way when the consent comes.
-    s.world.held.send_replace(Some(pair));
+    hold(&s, &[pair], false);
     let changed = s
         .member
         .endpoint
@@ -355,7 +381,7 @@ async fn a_counterparts_consent_waits_for_the_bridges_own_change_of_the_pair() {
         serves_carol(&s, request).await,
         (vec![], vec![Outcome::CasConflict])
     );
-    s.world.held.send_replace(None);
+    let_go(&s);
     s.m.wait_accepted(changed, sdk::WAIT).await.unwrap();
     assert_eq!(settles(&s).await, []);
     is_in(&s, &s.bob, pair).await;
@@ -372,10 +398,11 @@ async fn a_counterparts_consent_waits_for_the_bridges_own_change_of_the_pair() {
 async fn a_counterpart_is_in_after_a_late_answer_and_holds_up_nobody_until_then() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::new().await;
-    let (id, pair, invitation) = started(&s).await;
+    let (id, pair, invitation) = started(&s, dan()).await;
     let offer = consent(&s.bob, invitation).await;
     // The broker takes the admission, and the bridge does not hear of it in time.
-    s.world.held.send_replace(Some(pair));
+    let again = consent(&s.bob, offer.invitation.clone()).await;
+    hold(&s, &[pair], true);
     principal::send_pair_offer(&s.bob.endpoint, &s.b, s.space, id, pair, offer.clone())
         .await
         .unwrap();
@@ -392,7 +419,17 @@ async fn a_counterpart_is_in_after_a_late_answer_and_holds_up_nobody_until_then(
     let (refused, waiting) = serves_carol(&s, request).await;
     assert_eq!(refused, [Outcome::NotAdmitted], "the forged one");
     assert_eq!(waiting, [Outcome::DurablyQueued]);
-    s.world.held.send_replace(None);
+    // What Bob says meanwhile changes nothing: neither another consent nor a decline.
+    principal::send_pair_offer(&s.bob.endpoint, &s.b, s.space, id, pair, again)
+        .await
+        .unwrap();
+    declines(&s, id, pair).await;
+    let request = carol_asks(&s).await;
+    let (refused, waiting) = serves_carol(&s, request).await;
+    assert_eq!(refused, [Outcome::CasConflict], "the other consent");
+    assert_eq!(waiting, [Outcome::DurablyQueued]);
+    assert_eq!(told_unreachable(&s), 0);
+    let_go(&s);
     assert_eq!(settles(&s).await, []);
     is_in(&s, &s.bob, pair).await;
     assert_eq!(told_unreachable(&s), 0);
@@ -405,7 +442,7 @@ async fn a_consent_of_a_device_the_log_does_not_list_waits_and_holds_up_nobody()
     let _serial = SERIAL.lock().await;
     let mut s = Scenario::new().await;
     let second = unlisted(&mut s).await;
-    let (id, pair, invitation) = started(&s).await;
+    let (id, pair, invitation) = started(&s, dan()).await;
     let offer = consent(&second, invitation).await;
     principal::send_pair_offer(&s.bob.endpoint, &s.b, s.space, id, pair, offer)
         .await
@@ -433,15 +470,31 @@ async fn a_consent_of_a_device_the_log_does_not_list_waits_and_holds_up_nobody()
     assert_eq!(members, [bridge, s.bob.principal].into());
 }
 
-/// A kept consent ends with its invitation, and with a decline that follows it. Dan is told that Bob
-/// cannot be reached, once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_kept_consent_ends_with_its_invitation_or_a_decline() {
+/// What ends a consent that is kept.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    /// Its invitation does not stand any more.
+    Invitation,
+    /// The hour it is good for is over.
+    Hour,
+    /// Bob is out of the space where he would find his Welcome.
+    Removal,
+    Decline,
+}
+
+/// A kept consent that cannot bring Bob in any more ends, and Dan is told once that Bob cannot be
+/// reached.
+#[test]
+fn a_kept_consent_ends_with_what_it_rests_on() {
+    world::on_large_stack(a_kept_consent_ends_with_what_it_rests_on_world);
+}
+async fn a_kept_consent_ends_with_what_it_rests_on_world() {
     let _serial = SERIAL.lock().await;
-    for declines in [false, true] {
-        let mut s = Scenario::new().await;
+    for end in [End::Invitation, End::Hour, End::Removal, End::Decline] {
+        let clock = OffsetClock::default();
+        let mut s = Scenario::with_clock(std::sync::Arc::new(clock.clone())).await;
         let second = unlisted(&mut s).await;
-        let (id, pair, invitation) = started(&s).await;
+        let (id, pair, invitation) = started(&s, dan()).await;
         let offer = consent(&second, invitation).await;
         principal::send_pair_offer(&s.bob.endpoint, &s.b, s.space, id, pair, offer)
             .await
@@ -450,28 +503,160 @@ async fn a_kept_consent_ends_with_its_invitation_or_a_decline() {
         let (_, waiting) = serves_carol(&s, request).await;
         assert_eq!(waiting, [Outcome::PolicyInputStale]);
         assert_eq!(told_unreachable(&s), 0);
-        let ended = if declines {
-            let declined = Dialogue::PairDeclined {
-                registration: id,
-                space: pair,
-            };
-            let said = dialogue::send(&s.bob.endpoint, &s.b, s.space, &declined);
-            said.await.unwrap();
-            vec![]
-        } else {
-            let ended = s.member.endpoint.end_invitations(pair, s.bob.principal);
-            ended.await.unwrap();
-            vec![Outcome::NotAdmitted]
-        };
-        assert_eq!(settles(&s).await, ended);
-        assert_eq!(told_unreachable(&s), 1);
+        match end {
+            End::Invitation => {
+                let ended = s.member.endpoint.end_invitations(pair, s.bob.principal);
+                ended.await.unwrap();
+            }
+            End::Hour => {
+                s.pass_time(&clock, rtk_types::DurationMs::from_hours(2))
+                    .await
+            }
+            End::Removal => {
+                let bob = s.bob.endpoint.device();
+                s.world.remove((&s.alice, &s.a), s.space, bob).await;
+                until(&s.member.endpoint, || async {
+                    let here = s.member.endpoint.space_info(s.space).await.unwrap();
+                    (!here.members.contains(&s.bob.principal)).then_some(())
+                })
+                .await;
+            }
+            End::Decline => declines(&s, id, pair).await,
+        }
         // The device is listed now, and that changes nothing any more.
         lists(&s, &second).await;
-        assert_eq!(settles(&s).await, []);
+        let ended = match end {
+            End::Decline => vec![],
+            _ => vec![Outcome::NotAdmitted],
+        };
+        assert_eq!(settles(&s).await, ended, "{end:?}");
+        assert_eq!(settles(&s).await, [], "{end:?}");
         let members = s.member.endpoint.space_info(pair).await.unwrap().members;
-        assert_eq!(members, [s.member.principal].into());
-        assert_eq!(told_unreachable(&s), 1);
+        assert_eq!(members, [s.member.principal].into(), "{end:?}");
+        assert_eq!(told_unreachable(&s), 1, "{end:?}");
     }
+}
+
+/// The bridge stops right after it sealed the commit that brings Bob in. Whether or not that commit
+/// was sent since, the next pass goes on with it, and Bob gets his Welcome.
+#[test]
+fn an_admission_that_a_stop_cut_off_is_gone_on_with() {
+    world::on_large_stack(an_admission_that_a_stop_cut_off_is_gone_on_with_world);
+}
+async fn an_admission_that_a_stop_cut_off_is_gone_on_with_world() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let eve = account_of("U-eve");
+    let mut pairs = std::collections::BTreeSet::new();
+    for (user, sent) in [(dan(), false), (eve, true)] {
+        let (id, pair, invitation) = started(&s, user).await;
+        let offer = consent(&s.bob, invitation).await;
+        principal::send_pair_offer(&s.bob.endpoint, &s.b, s.space, id, pair, offer.clone())
+            .await
+            .unwrap();
+        let bridge = &s.member.endpoint;
+        let introduced = bridge.prepare_introductions(&s.m, None, pair, s.bob.principal);
+        introduced.await.unwrap();
+        let begun = bridge.admit_native(offer).await.unwrap();
+        if sent {
+            let through = bridge.commit_native_change(&s.m, begun.commit);
+            through.await.unwrap();
+        }
+        pairs.insert(pair);
+    }
+    let request = carol_asks(&s).await;
+    assert_eq!(serves_carol(&s, request).await, (vec![], vec![]));
+    let bridge = s.member.principal;
+    let joined = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    until(&s.bob.endpoint, || async {
+        let found = principal::accept_pair_welcomes(&s.bob.endpoint, s.space, bridge);
+        let found = found.await.unwrap();
+        let mut joined = joined.lock().unwrap();
+        joined.extend(found);
+        (*joined == pairs).then_some(())
+    })
+    .await;
+    assert_eq!(told_unreachable(&s), 0);
+}
+
+/// Admissions that the broker does not answer are waited for side by side, not one after another.
+#[test]
+fn unanswered_admissions_hold_up_a_pass_once() {
+    world::on_large_stack(unanswered_admissions_hold_up_a_pass_once_world);
+}
+async fn unanswered_admissions_hold_up_a_pass_once_world() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let mut pairs = Vec::new();
+    for user in [dan(), account_of("U-eve"), account_of("U-fay")] {
+        let (id, pair, invitation) = started(&s, user).await;
+        let offer = consent(&s.bob, invitation).await;
+        principal::send_pair_offer(&s.bob.endpoint, &s.b, s.space, id, pair, offer)
+            .await
+            .unwrap();
+        pairs.push(pair);
+    }
+    hold(&s, &pairs, true);
+    let request = carol_asks(&s).await;
+    let registration = s.bridge.registration(s.id).await.unwrap();
+    // The first passes may come before all three consents.
+    let mut waiting = Vec::new();
+    for _ in 0..6 {
+        let began = std::time::Instant::now();
+        waiting = s
+            .bridge
+            .serve_dialogue(&registration)
+            .await
+            .unwrap()
+            .waiting;
+        // One after another, three take a minute.
+        let took = began.elapsed();
+        assert!(took < std::time::Duration::from_secs(40), "{took:?}");
+        if waiting.len() == pairs.len() {
+            break;
+        }
+    }
+    assert_eq!(waiting, vec![Outcome::DurablyQueued; 3]);
+    let_go(&s);
+    assert_eq!(settles(&s).await, []);
+    serves_carol(&s, request).await;
+    assert_eq!(told_unreachable(&s), 0);
+}
+
+/// The consent runs out while the bridge does not know yet what became of the admission it began, and
+/// the broker refuses that for good. Dan is told once, and Bob, who said no meanwhile, is not brought
+/// in after all.
+#[test]
+fn an_admission_that_the_broker_refuses_ends() {
+    world::on_large_stack(an_admission_that_the_broker_refuses_ends_world);
+}
+async fn an_admission_that_the_broker_refuses_ends_world() {
+    let _serial = SERIAL.lock().await;
+    let clock = OffsetClock::default();
+    let s = Scenario::with_clock(std::sync::Arc::new(clock.clone())).await;
+    let (id, pair, invitation) = started(&s, dan()).await;
+    let offer = consent(&s.bob, invitation).await;
+    // What goes ahead of the commit is not answered, so the commit is not sent.
+    hold(&s, &[pair], false);
+    principal::send_pair_offer(&s.bob.endpoint, &s.b, s.space, id, pair, offer)
+        .await
+        .unwrap();
+    let request = carol_asks(&s).await;
+    let served = serves_carol(&s, request).await;
+    assert_eq!(served, (vec![], vec![Outcome::DurablyQueued]));
+    declines(&s, id, pair).await;
+    let request = carol_asks(&s).await;
+    let served = serves_carol(&s, request).await;
+    assert_eq!(served, (vec![], vec![Outcome::DurablyQueued]));
+    assert_eq!(told_unreachable(&s), 0);
+    s.pass_time(&clock, rtk_types::DurationMs::from_hours(2))
+        .await;
+    let_go(&s);
+    assert_eq!(settles(&s).await, [Outcome::EpochStale]);
+    assert_eq!(settles(&s).await, []);
+    assert_eq!(told_unreachable(&s), 1);
+    let members = s.member.endpoint.space_info(pair).await.unwrap().members;
+    assert_eq!(members, [s.member.principal].into());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
