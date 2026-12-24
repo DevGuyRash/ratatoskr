@@ -1390,10 +1390,11 @@ async fn run_session<T: FrameTransport>(
         Vec::new()
     };
     // A space whose record is still short is reported once this session has read it.
+    // Whoever sees the session must not take what the last one read for what this one has.
+    endpoint.read_to_end().clear();
     status.send_replace(ClientStatus::Connected {
         session: session.session,
     });
-    endpoint.read_to_end().clear();
     let mut inflight = Inflight {
         initial_spaces,
         ..Default::default()
