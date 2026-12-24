@@ -344,8 +344,14 @@ async fn publish_own(
         .announce_admitted(client, access, principal)
         .await
         .map_err(domain);
-    if let Err(error) = declare(endpoint, client, authority, principal, true).await {
+    let declared = declare(endpoint, client, authority, principal, true).await;
+    if let Err(error) = &declared {
         tracing::warn!(target: "rtk_service", %error, "this principal's devices have no current declaration");
+    }
+    // The log takes only an entry that reflects the whole journal, and what these wrote there is
+    // read back by nobody before the next round.
+    if !matches!((&announced, &declared), (Ok(false), Ok(false))) {
+        endpoint.sync_identity(client).await.map_err(domain)?;
     }
     let current: KtCurrent = client
         .request(&KtRead { principal }, REQUEST_TIMEOUT)

@@ -1937,6 +1937,7 @@ async fn an_organization_declares_a_member_whose_controllers_are_on_another_mach
     );
     // It says whose each key is, too, for a custodian that takes no key on this daemon's word
     // (§7.11, §17.5): the second device decides, and this one, where the agents are, does not.
+    f.list(&runtime).await;
     let runtime_endpoint = runtime.endpoint();
     let root = runtime_endpoint
         .org_root(issued.authority.org)
