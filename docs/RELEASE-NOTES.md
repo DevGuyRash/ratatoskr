@@ -10,7 +10,7 @@ There is no signed release. The owner holds no release keys yet, so you [build i
 
 - **To try it, or to build on it: yes.** One Linux computer, two agents and ten minutes are enough for the [first steps](../README.md#start-your-first-agents).
 - **For work that matters: not yet.** Nobody independent has reviewed its security. The program therefore calls every one of its guarantees "unproven in this build". Large parts were written in the last days, some of them in the last hours. [How it was checked](#how-it-was-checked) says more.
-- **To connect Slack, GitHub, mail, Telegram or a telephone: only as an experiment.** Bridges have [met nothing but stand-ins](#what-was-only-shown-against-stand-ins), and an ordinary installation cannot run one.
+- **To connect Slack, GitHub, mail, Matrix, Telegram or a telephone: only as an experiment.** Bridges have [met nothing but stand-ins](#what-was-only-shown-against-stand-ins), and an ordinary installation cannot run one.
 
 ### Before you start
 
@@ -63,7 +63,7 @@ Tests talk to imitations that follow the published documentation. The real servi
 
 | Part | Stand-in for |
 |---|---|
-| Notices and bridges | mail, Slack, GitHub, Discord, Telegram, Telnyx, Twilio and Microsoft Teams |
+| Notices and bridges | mail, Slack, GitHub, Discord, Matrix, Telegram, Telnyx, Twilio and Microsoft Teams |
 | Telephones in calls: a person dials in, is called back and takes part | Telnyx |
 | Settling an exchange that broke off, and closing it at the issuer | the service that issues the credential |
 | A security key that keeps your recovery code | a real key |
@@ -114,7 +114,7 @@ Do not rely on these.
 
 **Connections to the outside**
 
-- **Matrix.** The program does not offer it. Encrypted Matrix rooms would also need an independent review first.
+- **Encrypted Matrix rooms.** They need an independent review first. Unencrypted rooms have [met only stand-ins](#what-was-only-shown-against-stand-ins).
 - **Calls on Windows,** and calls whose forwarder somebody else runs.
 - **Notices spoken over a telephone,** and telephones through Twilio.
 - **Tokens of a GitHub App.** You create a token yourself.
