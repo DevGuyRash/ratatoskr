@@ -54,6 +54,9 @@ pub(crate) const CONTROLLER_KEYS: [&str; 2] =
 const MARKER: &str = "second-device";
 /// The answer this second device gave, beside it.
 const ANSWERED: &str = "second-device-answer.rce";
+/// How long an admission waits for the server to record the first recovery code. It ends before the
+/// command that asked for it gives up.
+const CODE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(15);
 /// The longest text one step carries.
 const MAX_TEXT: usize = 512 * 1024;
 
@@ -488,6 +491,9 @@ pub async fn admit_as_root(service: crate::service::Service, code: String) -> Re
         org: None,
         link: Some(rtk_api::dto::EnrollLink::AdmitDevice { answer, code }),
     };
+    eprintln!(
+        "rtkd: the server has to record this identity's recovery code before another device is let in; this waits for it"
+    );
     let result = asked_as_root::<rtk_api::ops::Enroll>(service, &request).await?;
     print(&serde_json::json!({ "handover": result.handover, "note": result.note }))
 }
@@ -542,6 +548,34 @@ pub async fn object_as_root(
     print(&serde_json::json!({ "objected": proposal }))
 }
 
+/// Only a device that is alone makes the first recovery code, and it counts only where the identity's
+/// journal has it before every further device (§4.6). So this comes before one is let in; without it
+/// the principal would have no code that everybody accepts, and could never get one.
+pub(crate) async fn code_before_device(runtime: &EndpointRuntime) -> Result<()> {
+    let endpoint = runtime.endpoint();
+    endpoint.prepare_recovery_handoff().await.map_err(domain)?;
+    crate::identity::register_recovery(runtime).await;
+    let journaled = async {
+        let client = runtime.sequencer().await?;
+        endpoint.journal_first_code(&client).await.map_err(domain)
+    };
+    let outcome = match tokio::time::timeout(CODE_PATIENCE, journaled).await {
+        Ok(Ok(true)) => return Ok(()),
+        Ok(Ok(false)) => {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "another recovery code than this device's stands first in the journal of this identity, so somebody else may have this device's key. No further device is let in. `rtk device alerts` says what you can do",
+            ));
+        }
+        Ok(Err(error)) => error.outcome(),
+        Err(_) => Outcome::TimedOut,
+    };
+    Err(Error::refused(
+        outcome,
+        "the server has not recorded the recovery code of this identity, and another device is let in only after that: whoever knows you already would never accept the code otherwise. Nothing was changed. See with `rtk daemon status` whether this device reaches its server, and repeat this command",
+    ))
+}
+
 /// How the admission of a second device left the principal's controllers.
 pub(crate) struct Admitted {
     /// The [`Handover`] to carry back.
@@ -580,10 +614,8 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
     }
     // Everything is checked before anything is journaled.
     answer.check(&endpoint.device_key())?;
-    // Only a device that is alone makes the first recovery code. The new one puts its own in that
-    // place below, so without this the principal would never have any.
-    endpoint.prepare_recovery_handoff().await.map_err(domain)?;
-    crate::identity::register_recovery(runtime).await;
+    // The new device puts its own code in the place of this one below.
+    code_before_device(runtime).await?;
     let proposal = endpoint
         .propose_link(
             answer.invitation.statement.link.clone(),

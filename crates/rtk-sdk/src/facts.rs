@@ -529,6 +529,25 @@ impl PrincipalFacts {
         }
     }
 
+    /// Who hears of a first recovery code learns it from the journal (`crate::first_code`), one member
+    /// after the other. So facts without one say nothing against the one held, and facts that name one
+    /// where none is held are taken without it. Where a device or a later code rests on it, they are
+    /// left as they are, for [`record`] to refuse until the journal is read.
+    fn keep_first_code(&mut self, held: &Self) {
+        let unnamed = self.recovery_key.is_none() && self.recovery_binding.is_none();
+        let rests_on_it = !self.recovery_changes.is_empty()
+            || self.chain.iter().any(|entry| {
+                matches!(
+                    entry.certificate.statement.admitted_by,
+                    rtk_proto::Admitter::RecoverySigner(_)
+                )
+            });
+        if unnamed || (held.recovery_key.is_none() && !rests_on_it) {
+            self.recovery_key = held.recovery_key;
+            self.recovery_binding = held.recovery_binding.clone();
+        }
+    }
+
     pub(crate) fn device_history(&self) -> DeviceHistory {
         DeviceHistory {
             chain: self.chain.clone(),
@@ -608,7 +627,7 @@ impl PrincipalFacts {
                     .retain(|held| held.rotation != *rotation);
                 self.recovery_changes.len() != before
             }
-            DeviceSetChange::KeyRotated { .. } => false,
+            DeviceSetChange::KeyRotated { .. } | DeviceSetChange::RecoveryBound { .. } => false,
         }
     }
 
@@ -1349,6 +1368,9 @@ fn record_verified(
         }
         old => old,
     };
+    if let Some(old) = &old {
+        facts.keep_first_code(old);
+    }
     for proof in &facts.kt {
         if proof.checkpoint.head().origin != log.kt.origin
             || proof.checkpoint.head() != &proof.lookup.head

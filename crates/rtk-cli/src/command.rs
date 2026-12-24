@@ -4057,6 +4057,12 @@ async fn warn_expiring(client: &SurfaceClient) {
             partner.org
         );
     }
+    for code in result.foreign_codes {
+        eprintln!(
+            "The identity journal of {} names a {}. To accept it: `rtk device accept-alerts --args '{{\"alerts\": [\"{}\"]}}'`.",
+            code.principal, code.description, code.alert
+        );
+    }
     let now = rtk_env::SystemClock.now();
     for item in result.expiring {
         let day = rtk_types::DurationMs::from_days(1).as_millis();
@@ -5048,12 +5054,26 @@ where
         Some(_) => crate::delegate::Interrupts::listen().ok(),
         None => None,
     };
+    let links_device = operation == OperationId::Enroll
+        && serde_json::from_slice::<EnrollRequest>(&invocation.arguments).is_ok_and(|request| {
+            matches!(
+                request.link,
+                Some(EnrollLink::AdmitDevice { .. } | EnrollLink::Approve { .. })
+            )
+        });
     let begun = std::time::Instant::now();
     let bodies = loop {
         let call = client.call(operation.spec(), &invocation.arguments, call_timeout);
         let call = async {
             match operation {
                 OperationId::Up => crate::patiently("The installation is being set up", call).await,
+                OperationId::Enroll if links_device => {
+                    crate::patiently(
+                        "The server has to record this identity's recovery code before another device is let in; this waits for it",
+                        call,
+                    )
+                    .await
+                }
                 _ => call.await,
             }
         };

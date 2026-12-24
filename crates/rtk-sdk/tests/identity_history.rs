@@ -486,3 +486,293 @@ async fn the_first_of_two_changes_of_a_code_counts_on_every_device() {
     a.close().await;
     b.close().await;
 }
+
+/// Alice and people who met her before she had a recovery code, each in a direct space with her, on a
+/// broker that keeps what her devices submit. What Alice submits by hand is what whoever has her
+/// device could submit.
+struct Met {
+    pki: Pki,
+    broker: common::SqliteBroker,
+    alice: Member,
+    a: BrokerClient,
+    others: Vec<(Member, BrokerClient)>,
+}
+
+impl Met {
+    async fn new<const N: usize>(seeds: [u64; N]) -> Self {
+        let pki = common::system_pki();
+        let broker = pki.sqlite_broker();
+        broker.serve_journal_pages(JournalPage::Kept);
+        let alice = Member::enroll(&pki, seeds[0], PrincipalKind::Human).await;
+        let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+        a.connected(WAIT).await.unwrap();
+        let mut others = Vec::new();
+        for seed in &seeds[1..] {
+            let other = Member::enroll(&pki, *seed, PrincipalKind::Human).await;
+            introduce(&alice, &other).await;
+            let client = BrokerClient::start(other.endpoint.clone(), broker.connector());
+            client.connected(WAIT).await.unwrap();
+            common::direct_space(&pki, &alice, &a, &other).await;
+            others.push((other, client));
+        }
+        Self {
+            pki,
+            broker,
+            alice,
+            a,
+            others,
+        }
+    }
+
+    async fn submit(&self, record: IdentityRecord) {
+        let journaled = self.alice.endpoint.submit_identity_record(&self.a, record);
+        journaled.await.unwrap();
+    }
+
+    /// A first code for Alice that `signer` signs and dates at `at`.
+    async fn bind(&self, code: &RecoveryCode, signer: &SigningKey, at: Timestamp) {
+        let binding = binding(self.alice.principal, code, signer, at);
+        let change = DeviceSetChange::RecoveryBound { binding };
+        self.submit(IdentityRecord::DeviceSet(change)).await;
+    }
+
+    /// `code` recovers Alice to `device`, and the journal says so.
+    async fn recover(&self, code: &RecoveryCode, device: &Device) {
+        let at = self.pki.now();
+        let certificate = device.recovered(self.alice.principal, code, at);
+        self.submit(device.announcement(&certificate, code)).await;
+    }
+
+    /// What the other of that number knows of Alice after reading her journal.
+    async fn read_by(&self, other: usize) -> PrincipalFacts {
+        let (member, client) = &self.others[other];
+        let read = member.endpoint.sync_member_identities(client);
+        read.await.unwrap();
+        let facts = member.endpoint.identity_facts(self.alice.principal);
+        facts.await.unwrap()
+    }
+
+    /// The alerts about recovery codes that Alice's device shows her: each key, and whether it counts.
+    async fn alerts(&self) -> Vec<(rtk_crypto::VerifyingKey, bool)> {
+        let status = self.alice.endpoint.transparency_status().await.unwrap();
+        let codes = status.alerts.into_iter().map(|alert| match alert {
+            rtk_kt::MonitorAlert::UnexpectedRecoveryKey { key, counts } => (key, counts),
+            other => panic!("{other:?}"),
+        });
+        codes.collect()
+    }
+
+    /// The key of Alice's first device, and when that became one.
+    fn first_device(&self) -> (SigningKey, Timestamp) {
+        let key = rtk_crypto::KeyStore::signing_key(&*self.alice.keystore, rtk_sdk::DEVICE_KEY);
+        let since = self.alice.facts.chain[0].certificate.statement.issued_at;
+        (key.unwrap().unwrap(), since)
+    }
+}
+
+fn binding(
+    principal: PrincipalId,
+    code: &RecoveryCode,
+    signer: &SigningKey,
+    at: Timestamp,
+) -> Signed<rtk_sdk::RecoveryBinding> {
+    let binding = rtk_sdk::RecoveryBinding {
+        principal,
+        key: code.verifying_key(),
+        bound_at: at,
+    };
+    Signed::sign(binding, signer).unwrap()
+}
+
+fn other_code(seed: u64) -> RecoveryCode {
+    RecoveryCode::generate(&mut SeededRng::from_u64(seed))
+}
+
+/// §4.6: whoever met a person before their first recovery code learns it from their journal, and
+/// accepts the device they recover with it. So does somebody who was away for all of that, and reads
+/// the code and the recovery together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_met_a_person_before_their_first_code_accepts_their_recovery() {
+    let mut met = Met::new([9_531, 9_532, 9_533]).await;
+    let (away, client) = met.others.pop().unwrap();
+    client.close().await;
+    let code = with_code(&mut met.alice).await;
+    assert_eq!(met.read_by(0).await.recovery_key, None);
+    let journaled = met.alice.endpoint.journal_first_code(&met.a).await;
+    assert!(journaled.unwrap());
+    assert_eq!(
+        met.read_by(0).await.recovery_key,
+        Some(code.verifying_key())
+    );
+
+    let new = Device::new(41);
+    met.recover(&code, &new).await;
+    let recovered = [met.alice.device, new.id];
+    assert_eq!(devices(&met.read_by(0).await), recovered);
+    let back = BrokerClient::start(away.endpoint.clone(), met.broker.connector());
+    back.connected(WAIT).await.unwrap();
+    let before = away.endpoint.identity_facts(met.alice.principal).await;
+    assert_eq!(before.unwrap().recovery_key, None);
+    met.others.push((away, back));
+    assert_eq!(devices(&met.read_by(1).await), recovered);
+    assert!(met.alerts().await.is_empty(), "she made the code herself");
+}
+
+/// §4.6: the first code in the journal is the one. Another that calls itself the first and is dated
+/// before it changes nothing, and Alice is shown it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_first_code_is_never_accepted() {
+    let mut met = Met::new([9_541, 9_542]).await;
+    let code = with_code(&mut met.alice).await;
+    let journaled = met.alice.endpoint.journal_first_code(&met.a).await;
+    assert!(journaled.unwrap());
+    let (key, since) = met.first_device();
+    let second = other_code(9_543);
+    met.bind(&second, &key, since).await;
+    assert_eq!(met.alerts().await, [(second.verifying_key(), false)]);
+
+    let (thief, new) = (Device::new(42), Device::new(43));
+    met.recover(&second, &thief).await;
+    let held = met.read_by(0).await;
+    assert_eq!(held.recovery_key, Some(code.verifying_key()));
+    assert_eq!(devices(&held), [met.alice.device]);
+    met.recover(&code, &new).await;
+    assert_eq!(devices(&met.read_by(0).await), [met.alice.device, new.id]);
+}
+
+/// §4.6: somebody was told another code than Alice's journal names, by whoever has her first device.
+/// The two differ, so that code recovers nobody there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_code_told_in_private_recovers_nobody_when_the_journal_names_another() {
+    let mut met = Met::new([9_551]).await;
+    let told = other_code(9_552);
+    let (key, since) = met.first_device();
+    let bob = Member::enroll(&met.pki, 9_553, PrincipalKind::Human).await;
+    let genuine = met.alice.facts.clone();
+    met.alice.facts.recovery_key = Some(told.verifying_key());
+    met.alice.facts.recovery_binding = Some(binding(met.alice.principal, &told, &key, since));
+    introduce(&met.alice, &bob).await;
+    met.alice.facts = genuine;
+    let b = BrokerClient::start(bob.endpoint.clone(), met.broker.connector());
+    b.connected(WAIT).await.unwrap();
+    common::direct_space(&met.pki, &met.alice, &met.a, &bob).await;
+    met.others.push((bob, b));
+
+    with_code(&mut met.alice).await;
+    let journaled = met.alice.endpoint.journal_first_code(&met.a).await;
+    assert!(journaled.unwrap());
+    met.recover(&told, &Device::new(44)).await;
+    let held = met.read_by(0).await;
+    assert_eq!(held.recovery_key, Some(told.verifying_key()));
+    assert_eq!(devices(&held), [met.alice.device]);
+}
+
+/// §4.6: a member who knows of no code of Alice's is shown her second device together with one. The
+/// device counts. The code waits for her journal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_device_is_known_before_the_code_that_was_shown_with_it() {
+    let mut met = Met::new([9_555, 9_556]).await;
+    with_code(&mut met.alice).await;
+    let phone = met.alice.link_device(&met.pki, 9_557).await;
+    assert!(met.alice.facts.recovery_key.is_some());
+    let bob = &met.others[0].0.endpoint;
+    let shown = bob.record_principal(met.alice.facts.clone()).await;
+    shown.unwrap();
+    let held = bob.identity_facts(met.alice.principal).await.unwrap();
+    assert_eq!(devices(&held), [met.alice.device, phone.device]);
+    assert_eq!(held.recovery_key, None);
+}
+
+/// §4.6: only the first device binds the first code. What another key signed is no first code, and
+/// does not take the place of Alice's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_code_signed_by_a_key_that_may_not_is_none() {
+    let mut met = Met::new([9_561, 9_562]).await;
+    let forged = other_code(9_563);
+    let since = met.first_device().1;
+    met.bind(&forged, &device_key(45), since).await;
+    assert_eq!(met.read_by(0).await.recovery_key, None);
+
+    let code = with_code(&mut met.alice).await;
+    let journaled = met.alice.endpoint.journal_first_code(&met.a).await;
+    assert!(journaled.unwrap());
+    met.recover(&forged, &Device::new(46)).await;
+    let held = met.read_by(0).await;
+    assert_eq!(held.recovery_key, Some(code.verifying_key()));
+    assert_eq!(devices(&held), [met.alice.device]);
+}
+
+/// §4.6: Alice's first device is stolen when she has a second one and never made a code. The thief
+/// signs a first code with it and dates it before the second device. It counts for nobody, whether it
+/// is journaled before the device is removed or after, for whoever was there and for whoever was not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_thiefs_late_code_is_refused_by_every_member() {
+    let mut met = Met::new([9_571, 9_572, 9_573]).await;
+    let (key, since) = met.first_device();
+    let phone = met.alice.link_device(&met.pki, 9_574).await;
+    let admitted = met.alice.facts.chain[1].clone();
+    met.submit(IdentityRecord::DeviceSet(DeviceSetChange::Admitted {
+        certificate: admitted.certificate,
+        signer: admitted.signer,
+    }))
+    .await;
+    let own = [met.alice.device, phone.device];
+    assert_eq!(devices(&met.read_by(0).await), own);
+
+    let (early, late) = (other_code(9_575), other_code(9_576));
+    met.bind(&early, &key, since).await;
+    assert_eq!(met.read_by(0).await.recovery_key, None);
+    let signer = rtk_crypto::KeyStore::signing_key(&*phone.keystore, rtk_sdk::DEVICE_KEY);
+    let removal = rtk_identity::DeviceSetRemoval {
+        principal: met.alice.principal,
+        device: met.alice.device,
+        removed_at: met.pki.now(),
+    };
+    met.submit(IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+        removal: Signed::sign(removal, &signer.unwrap().unwrap()).unwrap(),
+        signer: phone.endpoint.device_key(),
+    }))
+    .await;
+    met.bind(&late, &key, since).await;
+    met.recover(&early, &Device::new(47)).await;
+    met.recover(&late, &Device::new(48)).await;
+    for other in 0..2 {
+        let held = met.read_by(other).await;
+        assert_eq!(held.recovery_key, None);
+        assert_eq!(devices(&held), own);
+        assert_eq!(held.removals.len(), 1);
+    }
+}
+
+/// §4.6: a member hears of a first code before it read the journal as far. What stands before is not
+/// known then, a second device perhaps, so the code waits.
+#[tokio::test]
+async fn a_first_code_heard_of_out_of_turn_waits_for_the_journal() {
+    let pki = Pki::new(Arc::new(ManualClock::new(SystemClock.now())));
+    let alice = Member::enroll(&pki, 9_581, PrincipalKind::Human).await;
+    let key = rtk_crypto::KeyStore::signing_key(&*alice.keystore, rtk_sdk::DEVICE_KEY);
+    let code = other_code(9_582);
+    let binding = binding(alice.principal, &code, &key.unwrap().unwrap(), pki.now());
+    let bound = IdentityRecord::DeviceSet(DeviceSetChange::RecoveryBound { binding });
+    let notice = journaled(&pki, 5, pki.now(), bound);
+    let taken = alice.endpoint.take_identity_notices(vec![notice]).await;
+    taken.unwrap();
+    let held = alice.endpoint.identity_facts(alice.principal).await;
+    assert_eq!(held.unwrap().recovery_key, None);
+}
+
+/// §4.6, §7.6: somebody has the key of Alice's only device and journals a first code before hers. The
+/// others go by that one. She is shown it, hers never counts, and no further device is let in on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_code_that_somebody_else_made_is_shown_to_the_person() {
+    let mut met = Met::new([9_591, 9_592]).await;
+    let (key, since) = met.first_device();
+    with_code(&mut met.alice).await;
+    let foreign = other_code(9_593);
+    met.bind(&foreign, &key, since).await;
+    let journaled = met.alice.endpoint.journal_first_code(&met.a).await;
+    assert!(!journaled.unwrap());
+    assert_eq!(met.alerts().await, [(foreign.verifying_key(), true)]);
+    let held = met.read_by(0).await;
+    assert_eq!(held.recovery_key, Some(foreign.verifying_key()));
+}

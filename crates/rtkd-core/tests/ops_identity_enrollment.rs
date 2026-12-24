@@ -50,6 +50,8 @@ on_daemon_stack! {
     a_person_who_is_their_own_authority_recovers_with_their_code
     a_re_issuance_waits_out_its_window_and_a_surviving_device_vetoes_it
     a_persons_second_daemon_is_let_into_a_space_by_the_first
+    a_device_is_let_in_only_once_the_server_has_the_recovery_code
+    a_recovery_code_that_somebody_else_made_is_shown_to_the_person
     a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_the_authority
     controllers_on_the_agents_own_machine_are_refused_on_either_device
     an_organization_declares_a_member_whose_controllers_are_on_another_machine
@@ -1101,6 +1103,96 @@ async fn a_person_who_is_their_own_authority_recovers_with_their_code() {
         Some(recovered.device)
     );
     assert!(matches!(announced.state, RecoveryState::WindowOpen { .. }));
+    d.close().await;
+    a.close().await;
+    drop(d_runtime);
+    f.close().await;
+}
+
+/// What the first member's daemon says when it is asked to let in another device now.
+async fn refused_link(f: &Fixture, a: &api::Api, d: &api::Api) -> (Outcome, String) {
+    let invitation = api::completed(a.call::<ops::Enroll>(&enroll(EnrollLink::Invite)).await)
+        .invitation
+        .unwrap();
+    let offer = enroll(EnrollLink::Offer {
+        invitation: invitation.clone(),
+    });
+    let offer = api::completed(d.call::<ops::Enroll>(&offer).await);
+    let approve = enroll(EnrollLink::Approve {
+        invitation,
+        offer: offer.offer.unwrap(),
+    });
+    let answer = a.call::<ops::Enroll>(&approve).await;
+    let first = &f.members[0];
+    let facts = first.endpoint().identity_facts(first.principal()).await;
+    assert_eq!(facts.unwrap().chain.len(), 1);
+    match answer.reply {
+        Reply::Reported {
+            outcome,
+            reason: Some(reason),
+            proposal_id: None,
+            ..
+        } => (outcome, reason),
+        reply => panic!("expected a refusal with its reason: {reply:?}"),
+    }
+}
+
+/// A person's first recovery code counts only where the server recorded it before their second device
+/// (PRD §4.6). Without a connection the command that lets the device in says so and ends.
+async fn a_device_is_let_in_only_once_the_server_has_the_recovery_code() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let (d_dir, d_runtime) = new_device(&f).await;
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    let client = f.members[0].sequencer().await.unwrap();
+    let _ = client.stop().await;
+    let (_, reason) = refused_link(&f, &a, &d).await;
+    assert!(reason.contains("has not recorded the recovery code"));
+    d.close().await;
+    a.close().await;
+    drop(d_runtime);
+    f.close().await;
+}
+
+/// Somebody who has the key of a person's only device journals a first recovery code of their own
+/// (PRD §4.6, §7.6). The person reads that, with what they can do, among their alerts and in the
+/// daemon's status, which every `rtk` command shows.
+async fn a_recovery_code_that_somebody_else_made_is_shown_to_the_person() {
+    let f = Fixture::new().await;
+    let first = &f.members[0];
+    let a = api::Api::start(f.dirs[0].path(), first.clone()).await;
+    let (d_dir, d_runtime) = new_device(&f).await;
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    let binding = rtk_identity::RecoveryBinding {
+        principal: first.principal(),
+        key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
+        bound_at: first.endpoint().now(),
+    };
+    let binding = Signed::sign(binding, &f.devices[0]).unwrap();
+    let bound = rtk_identity::DeviceSetChange::RecoveryBound { binding };
+    let client = first.sequencer().await.unwrap();
+    first
+        .endpoint()
+        .submit_identity_record(&client, rtk_identity::IdentityRecord::DeviceSet(bound))
+        .await
+        .unwrap();
+    rtkd_core::identity::maintain(first).await.unwrap();
+
+    let alerts = api::completed(a.call::<ops::DeviceAlerts>(&Empty {}).await);
+    assert_eq!(alerts.state, SelfMonitorState::Alert);
+    let status = api::completed(a.call::<ops::DaemonStatus>(&Empty {}).await);
+    let [shown] = &status.foreign_codes[..] else {
+        panic!("{:?}", status.foreign_codes);
+    };
+    assert_eq!(shown.principal, first.principal());
+    assert!(shown.description.contains("object to every recovery"));
+    let listed =
+        |alert: &IdentityAlert| alert.id == shown.alert && alert.description == shown.description;
+    assert!(alerts.alerts.iter().any(listed));
+
+    // This daemon goes by the journal like everybody, so it makes no code of its own beside that one.
+    let made = first.endpoint().prepare_recovery_handoff().await.unwrap();
+    assert!(made.is_none());
     d.close().await;
     a.close().await;
     drop(d_runtime);

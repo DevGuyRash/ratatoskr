@@ -107,6 +107,7 @@ fn checked(
         || crate::identity_journal::state_of(ctx, facts.principal())?
             .void_codes
             .contains(&signer)
+        || crate::first_code::contradicted(ctx, facts)?
     {
         return Err(Outcome::NotAdmitted.into());
     }
@@ -151,7 +152,7 @@ fn checked(
 /// admitted in this endpoint's view of the principal's device set, checked against the
 /// recovery signer that view holds (§4.3: a device certificate is signed by a device in the set
 /// or by the recovery signer), and put the next code in force with it. A certificate or a change of
-/// the code that does not check is left out, and the other with it.
+/// the code that does not check is left out, and the other with it, and this device says why.
 pub(crate) fn learn(ctx: &Ctx<'_>, event: &rtk_proto::AuthorityEvent) -> Result<()> {
     let Ok(Some(rtk_identity::IdentityEvent::Record(IdentityRecord::Recovery {
         announcement,
@@ -163,8 +164,14 @@ pub(crate) fn learn(ctx: &Ctx<'_>, event: &rtk_proto::AuthorityEvent) -> Result<
     else {
         return Ok(());
     };
+    let (principal, device) = (
+        certificate.statement.principal,
+        certificate.statement.device,
+    );
+    let ignored = |why: &str| crate::first_code::ignored(ctx, principal, device, why);
     // One that announces something else opens no window, so it lets nobody in either.
     if code.check(&certificate).is_err()
+        || certificate.statement.admitted_by != Admitter::RecoverySigner(principal)
         || RecoveryAnnouncement::of_recovered(
             &announcement,
             &certificate.statement,
@@ -172,24 +179,27 @@ pub(crate) fn learn(ctx: &Ctx<'_>, event: &rtk_proto::AuthorityEvent) -> Result<
         )
         .is_err()
     {
+        return ignored("what it announces does not fit together");
+    }
+    let Some(mut facts) = crate::facts::load(ctx.tx, principal)? else {
+        return ignored("this device does not know that identity");
+    };
+    let set = match crate::receive::verdict(facts.device_set_with_trust(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+    ))? {
+        Ok(set) => set,
+        Err(_) => return ignored("the devices of that identity could not be checked here"),
+    };
+    if set.device(device).is_some() {
         return Ok(());
     }
-    let principal = certificate.statement.principal;
-    let Some(mut facts) = crate::facts::load(ctx.tx, principal)? else {
-        return Ok(());
+    let Some(signer) = set.recovery_key() else {
+        return ignored(crate::first_code::journaled(ctx, &facts)?.why_none());
     };
-    let Some(signer) =
-        crate::receive::verdict(facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust))?
-            .ok()
-            .and_then(|set| {
-                set.recovery_key()
-                    .filter(|_| set.device(certificate.statement.device).is_none())
-            })
-    else {
-        return Ok(());
-    };
-    if certificate.statement.admitted_by != Admitter::RecoverySigner(principal) {
-        return Ok(());
+    if crate::first_code::contradicted(ctx, &facts)? {
+        return ignored("its journal names another first recovery code than this device was told");
     }
     let device_key = certificate.statement.device_key;
     facts.chain.push(ChainEntry {
@@ -202,10 +212,17 @@ pub(crate) fn learn(ctx: &Ctx<'_>, event: &rtk_proto::AuthorityEvent) -> Result<
         rotation: code.rotation,
         device_signature: code.device_signature,
     });
-    if let Err(error) = crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts) {
-        tracing::info!(target: "rtk_sdk", %principal, %error, "a recovered device did not check against the recovery signer");
+    match crate::receive::verdict(crate::facts::record(
+        ctx.tx,
+        &ctx.inner.trust,
+        ctx.now,
+        facts,
+    ))? {
+        Ok(()) => Ok(()),
+        Err(outcome) => ignored(&format!(
+            "it does not check against the recovery code in force: {outcome}"
+        )),
     }
-    Ok(())
 }
 
 /// This principal's facts and its recovery code in force, where this device may agree to a change of

@@ -129,6 +129,22 @@ pub struct DaemonStatus {
     /// trusted. Absent while it counts, or none is installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partners_refused: Option<PartnersRefused>,
+    /// First recovery codes that the identity journal of an agent of this installation names and
+    /// that were not made here (PRD §4.6, §7.6). `device.alerts` lists them too. Absent while there
+    /// are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub foreign_codes: Vec<ForeignRecoveryCode>,
+}
+
+/// A first recovery code that this installation did not make for its identity `principal`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ForeignRecoveryCode {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    /// The name `device.accept-alerts` approves it by.
+    pub alert: String,
+    /// What it is and who can do what, in words for a person.
+    pub description: String,
 }
 
 /// An organization of another server that the administrator trusts (PRD §18.1).

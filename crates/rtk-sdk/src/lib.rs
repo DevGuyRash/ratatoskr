@@ -150,6 +150,7 @@ pub use join_link::{Guest, JoinLinks, MAX_JOIN_USES};
 pub use link_enroll::{EnrollSpec, LinkAnswer, LinkEnrollment};
 pub use link_join::{LinkParty, LinkRedemption, OpenedJoinTicket};
 mod facts;
+mod first_code;
 mod transparency;
 mod transparent;
 pub use consent_review::{ConsentReview, ConsentUnderReview};

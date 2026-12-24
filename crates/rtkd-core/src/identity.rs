@@ -1712,6 +1712,7 @@ pub(crate) async fn enroll_link(
                 .decode()
                 .map_err(|_| Error::malformed("link invitation"))?;
             let offer = offer.decode().map_err(|_| Error::malformed("link offer"))?;
+            crate::second_device::code_before_device(runtime).await?;
             match endpoint
                 .propose_link(invitation, offer)
                 .await

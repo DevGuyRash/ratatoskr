@@ -72,6 +72,11 @@ pub(crate) fn generate(ctx: &mut Ctx<'_>, principal: PrincipalId) -> Result<(Ver
     Ok((key, true))
 }
 
+/// The recovery signer this device made for `principal`.
+pub(crate) fn made_here(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<VerifyingKey>> {
+    ctx.tx.get(kind::SINGLETON, &marker(principal))
+}
+
 /// Whether the recovery code this device generated for `principal` was never handed over.
 pub(crate) fn unreleased(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<bool> {
     ctx.tx.exists("recovery-code", principal.as_bytes())

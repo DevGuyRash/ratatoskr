@@ -42,6 +42,14 @@ fn expected_entry(ctx: &crate::endpoint::Ctx<'_>) -> Result<KtEntry> {
 /// it answers.
 fn expect(ctx: &crate::endpoint::Ctx<'_>, expected: &KtEntry) -> Result<()> {
     if let Some(mut status) = ctx.tx.get::<TransparencyStatus>(kind::SINGLETON, STATUS)? {
+        let mut accepted = Vec::new();
+        for alert in &status.alerts {
+            if let MonitorAlert::UnexpectedRecoveryKey { key, .. } = alert
+                && crate::first_code::is_accepted(ctx, *key)?
+            {
+                accepted.push(*key);
+            }
+        }
         status.alerts.retain(|alert| match alert {
             MonitorAlert::UnexpectedDevice(device) => !expected.devices.contains(device),
             MonitorAlert::UnexpectedCustodianKey(key) => !expected.custodian_keys.contains(key),
@@ -52,6 +60,7 @@ fn expect(ctx: &crate::endpoint::Ctx<'_>, expected: &KtEntry) -> Result<()> {
             MonitorAlert::UnexpectedAttribute(attribute) => {
                 !expected.attributes.contains(attribute)
             }
+            MonitorAlert::UnexpectedRecoveryKey { key, .. } => !accepted.contains(key),
         });
         if status.state == MonitorState::Alert && status.alerts.is_empty() {
             let fresh = crate::facts::marks(ctx.tx)?.kt_at.is_some_and(|at| {
@@ -86,6 +95,7 @@ pub(crate) fn accept(ctx: &crate::endpoint::Ctx<'_>, alerts: &[MonitorAlert]) ->
                 expected.controller_set = controller_set;
             }
             MonitorAlert::UnexpectedAttribute(attribute) => expected.attributes.push(attribute),
+            MonitorAlert::UnexpectedRecoveryKey { key, .. } => crate::first_code::accept(ctx, key)?,
         }
     }
     expect(ctx, &expected)
@@ -108,13 +118,29 @@ pub(crate) fn raised(tx: &Tx<'_>) -> Result<Vec<MonitorAlert>> {
         .unwrap_or_default())
 }
 
+/// Raise an alert about a first recovery code, in the place of an earlier one about the same.
+pub(crate) fn raise(ctx: &crate::endpoint::Ctx<'_>, alert: MonitorAlert) -> Result<()> {
+    let code = |alert: &MonitorAlert| match alert {
+        MonitorAlert::UnexpectedRecoveryKey { key, .. } => Some(*key),
+        _ => None,
+    };
+    let mut status = status(ctx)?;
+    status.alerts.retain(|held| code(held) != code(&alert));
+    status.alerts.push(alert);
+    if status.state != MonitorState::Contradicted {
+        status.state = MonitorState::Alert;
+    }
+    ctx.tx.put(kind::SINGLETON, STATUS, &status)
+}
+
 /// The name an alert is approved by.
 pub fn alert_id(alert: &MonitorAlert) -> Result<String> {
     let digest = rtk_proto::tagged_digest("ratatoskr.kt-alert", alert)?;
     Ok(data_encoding::HEXLOWER.encode(&digest[..16]))
 }
 
-/// What an alert found in key transparency under this principal's name, for its owner.
+/// What an alert found in key transparency or the identity journal under this principal's name, for
+/// its owner.
 pub fn describe_alert(alert: &MonitorAlert) -> String {
     match alert {
         MonitorAlert::UnexpectedDevice(device) => format!(
@@ -134,6 +160,15 @@ pub fn describe_alert(alert: &MonitorAlert) -> String {
             ..
         } => format!("controller set {set:?}"),
         MonitorAlert::UnexpectedAttribute(attribute) => format!("attribute {attribute:?}"),
+        MonitorAlert::UnexpectedRecoveryKey { key, counts } => {
+            let key = data_encoding::HEXLOWER.encode(&key.to_bytes());
+            let then = if *counts {
+                "Whoever has it can recover this identity: that takes effect after 72 hours. If you made it, as before this device was restored from an older backup, accept this alert. If not, somebody else has the key of this identity's first device: object to every recovery that you did not begin, which `rtk` then tells you how to do, and ask whoever runs your organization to issue this identity anew"
+            } else {
+                "It counts for nobody, because another code or a further device stood in the journal before it. If you did not make it, somebody else has the key of this identity's first device: remove that device with `rtk device revoke` on another one of yours, and link another one first if you have none"
+            };
+            format!("recovery code with the key {key}, which was not made on this device. {then}")
+        }
     }
 }
 

@@ -18,6 +18,12 @@ pub enum MonitorAlert {
         controller_set: Option<rtk_proto::ControllerSet>,
     },
     UnexpectedAttribute(crate::KtAttribute),
+    /// A first recovery signer in the principal's identity journal that its endpoint did not make.
+    UnexpectedRecoveryKey {
+        key: rtk_crypto::VerifyingKey,
+        /// Whether readers go by it.
+        counts: bool,
+    },
 }
 
 pub fn monitor_principal(
