@@ -748,7 +748,8 @@ async fn an_agent_executes_its_own_request_and_not_its_delegates_unlisted_one() 
         rtk_types::PrincipalId::from_bytes([73; 16]),
         rtk_policy::CapabilityToken::from_bytes(capability.0.clone()).unwrap(),
         agent.endpoint.device_key(),
-        true,
+        // A local delegate: a bearer credential never carries an outside operation (§17.4).
+        false,
         RequestId::from_bytes([74; 16]),
     ));
     let (id, carried) = delegate
