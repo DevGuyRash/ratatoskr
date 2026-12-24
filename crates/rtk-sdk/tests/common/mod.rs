@@ -1357,3 +1357,27 @@ pub async fn exported_messages(
     }
     exported
 }
+
+/// A delegate of `parent` on its own machine that may read, write and ask in `thread` for half an
+/// hour from `now`.
+pub async fn local_delegate(
+    parent: &Endpoint,
+    space: SpaceId,
+    thread: rtk_types::ThreadId,
+    now: Timestamp,
+) -> PrincipalId {
+    let key = SigningKey::generate(&mut rtk_crypto::OsRng, KeyClass::Session);
+    let scope = rtk_sdk::DelegateScope {
+        space,
+        threads: [thread].into(),
+        rights: ["read", "send", "request:root"]
+            .map(|right| Right::new(right).unwrap())
+            .into(),
+        expires: now.saturating_add(DurationMs::from_mins(30)),
+    };
+    parent
+        .create_local_delegate(key.verifying_key(), rtk_types::DelegateClass::D2, scope)
+        .await
+        .unwrap()
+        .principal
+}

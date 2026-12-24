@@ -418,7 +418,7 @@ The daemon creates, lists, opens, revokes and explains handles (L0), snapshots a
 - **No hosted model for a confined delegate** (PRD §12.5, §17.5). Its only network peer is the daemon. An agent that calls a model runs as D2.
 - **Confined delegates on Linux only.** Elsewhere every delegate is D2, and `delegate.create` says why.
 - **A delegate gets no secret** until the journal and the custodian's ledger can name it, and the programs it may name for `run` are limited.
-- **Archive pages, backups and link snapshots do not name a delegate.** Their states `archived` and `link-snapshot` say that they do not tell.
+- **An archived, restored or shared copy names the delegate that wrote it only where whoever kept the copy knew of one** (PRD §12.5). The author's signed statement travels with a copy in an archive or a backup, and nobody can invent one. A custodian can leave it out, and then the message shows its author alone. In a link's snapshot the name is the word of the link's creator. An older version cannot read an archive page, a backup or a snapshot that carries such a name.
 - **Extensions with effects of class E2** (PRD §16.4) are refused (`rtkd-core/src/extension/catalog.rs`).
 
 <a id="integration-and-evidence"></a>

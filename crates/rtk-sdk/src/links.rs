@@ -755,10 +755,12 @@ fn source_consent(
     Ok(())
 }
 
-/// A message the snapshot includes: its reference, author, thread, delivery time and body.
+/// A message the snapshot includes: its reference, author, the author's delegate that wrote it,
+/// thread, delivery time and body.
 type Included = (
     MessageRef,
     PrincipalId,
+    Option<PrincipalId>,
     ThreadId,
     Timestamp,
     rtk_proto::SealedBody,
@@ -840,6 +842,7 @@ fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
             messages.push((
                 *reference,
                 held.sender,
+                crate::delegate::writer(ctx, &held.header.statement)?,
                 held.header.statement.thread,
                 held.annotation.statement.delivered_at,
                 body,
@@ -1757,17 +1760,11 @@ fn provenance(declaration: &Declaration) -> rtk_links::linkbox::Provenance {
 fn box_content(
     input: &LinkCreate,
     skipped: &[MessageRef],
-    messages: &[(
-        MessageRef,
-        PrincipalId,
-        ThreadId,
-        Timestamp,
-        rtk_proto::SealedBody,
-    )],
+    messages: &[Included],
     contents: &[Vec<Vec<u8>>],
 ) -> Result<Zeroizing<Vec<u8>>> {
     if input.paste {
-        let [(_, _, _, _, body)] = messages else {
+        let [(.., body)] = messages else {
             return Err(Outcome::PolicyDenied.into());
         };
         let [content] = contents else {
@@ -1783,13 +1780,14 @@ fn box_content(
         messages: Vec::new(),
         skipped: skipped.to_vec(),
     };
-    for ((message, author, thread, at, body), content) in messages.iter().zip(contents) {
+    for ((message, author, delegate, thread, at, body), content) in messages.iter().zip(contents) {
         if content.len() != body.attachments.len() {
             return Err(Outcome::Malformed.into());
         }
         snapshot.messages.push(SnapshotMessage {
             message: *message,
             author: *author,
+            on_behalf_of: *delegate,
             thread: *thread,
             at: *at,
             payload: body.payload.clone(),
