@@ -50,7 +50,11 @@ async fn pair_with(template: SpaceTemplate, seed: u64, kind: PrincipalKind) -> P
             ConsentDecision::Ask,
             None,
             ConsentScope::Global,
-            None,
+            // Within the allowance it replaces: a narrowing never outlives it.
+            Some(
+                pki.now()
+                    .saturating_add(rtk_types::DurationMs::from_days(29)),
+            ),
             false,
             None,
             None,
