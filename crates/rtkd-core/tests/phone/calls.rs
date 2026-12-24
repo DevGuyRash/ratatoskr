@@ -5,7 +5,7 @@
 use super::*;
 use rtk_api::dto::{
     CallAudioInput, CallMediaView, CallRecordRequest, CallRequest, CallStartRequest, CallView,
-    SpaceRequest,
+    EgressPublishRequest, SpaceRequest,
 };
 use rtk_testkit::provider::telephone::{Telephone, loudness, opens};
 use rtk_types::DeviceId;
@@ -232,14 +232,41 @@ impl Line {
         self.carried(true).await;
         telephone
     }
-    /// Bob records the call.
+    /// Bob records the call. A device that records says first what leaves it: a recording is one more
+    /// destination in a declaration the space already holds (PRD §7.5, §6.14).
     async fn records(&self) {
         let r = &self.r;
+        let bob = &r.base.bob;
+        let info = bob.endpoint.space_info(r.base.space).await.unwrap();
+        let declaration = rtk_labels::inventory::EgressDeclaration {
+            space: r.base.space,
+            member: bob.principal,
+            device: bob.device,
+            policy_generation: info.policy_generation,
+            issued_at: bob.endpoint.now(),
+            refresh_interval: rtk_types::DurationMs::from_days(1),
+            destinations: vec![],
+            persists_plaintext_to_disk: false,
+            user_backup: false,
+            backup_includes_custodian_keys: false,
+            unmediated_paths: vec![],
+            unknown_paths: vec![],
+        };
+        completed(
+            r.bob
+                .call::<ops::EgressPublish>(&EgressPublishRequest {
+                    space: r.base.space,
+                    declaration: Rce::new(&declaration).unwrap(),
+                    org_attestation: None,
+                })
+                .await
+                .reply,
+        );
         let proposal = completed(
             r.bob
                 .call::<ops::CallRecord>(&CallRecordRequest {
                     announcement: self.call.announcement,
-                    recorder: r.base.bob.principal,
+                    recorder: bob.principal,
                     transcribe: false,
                     approval: None,
                 })
@@ -249,7 +276,11 @@ impl Line {
         .proposal
         .decode()
         .unwrap();
-        confirm(&r.bob, &r.base.bob, proposal.id).await;
+        confirm(&r.bob, bob, proposal.id).await;
+        awaited("the call to show that Bob records", || async {
+            self.seen_by(&r.bob).await.recorders.contains(&bob.device)
+        })
+        .await;
     }
     /// Whatever rings goes on ringing until the provider gives up.
     async fn nobody_answers(&self) {
@@ -651,6 +682,7 @@ async fn faults() {
 
     // The call ends for everyone. The first hangup's answer is lost, and it is told again.
     let telephone = line.joins("ended").await;
+    line.told(&telephone.leg, "being recorded").await;
     r.fake.fail_next(Fault::RateLimited);
     completed(r.alice.call::<ops::CallEnd>(&line.call).await.reply);
     line.let_go(&telephone, "hangup").await;
