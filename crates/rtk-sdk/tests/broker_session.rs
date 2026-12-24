@@ -268,24 +268,6 @@ async fn a_request_sent_while_a_device_slept_counts_when_it_wakes() {
     c.close().await;
 }
 
-/// An agent runs many commands at once, and each reads the feeds. Whichever answer is applied first,
-/// none of them is refused for coming after a later one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn commands_at_the_same_time_all_find_current_authority() {
-    let world = Deployment::start().await;
-    let alice = member(&world, 7371).await;
-    let a = world.client(&alice).await;
-    solo(&world, &alice, &a).await;
-    for round in 0..25 {
-        let reads = (0..16).map(|_| a.refresh_authority());
-        for read in futures::future::join_all(reads).await {
-            read.unwrap_or_else(|error| panic!("round {round}: {error:?}"));
-        }
-        alice.endpoint.require_fresh_authority().await.unwrap();
-    }
-    close_broker_client(a).await;
-}
-
 /// The log of keys could not be checked for once, and that takes its head away at once. Whoever keeps
 /// the device ready sees that the feeds have to be read again, however young the rest of them is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

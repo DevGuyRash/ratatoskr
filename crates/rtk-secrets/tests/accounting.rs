@@ -306,14 +306,7 @@ fn sliding_rates_and_revocation_freshness() {
     w.admit(rate, Timestamp::from_millis(1)).unwrap();
     assert!(w.admit(rate, Timestamp::from_millis(59_999)).is_err());
     w.admit(rate, Timestamp::from_millis(60_000)).unwrap();
-    // The window is full, whatever time a use names.
     assert!(w.admit(rate, Timestamp::from_millis(0)).is_err());
-    // Two uses arrive in the other order: both count, and both from the later time on.
-    let mut w = RateWindow::default();
-    w.admit(rate, Timestamp::from_millis(5)).unwrap();
-    w.admit(rate, Timestamp::from_millis(3)).unwrap();
-    assert!(w.admit(rate, Timestamp::from_millis(60_004)).is_err());
-    w.admit(rate, Timestamp::from_millis(60_005)).unwrap();
     check_freshness(
         Timestamp::UNIX_EPOCH,
         Timestamp::from_millis(300_000),

@@ -162,6 +162,13 @@ pub(crate) fn apply_notice(
             }
             let outcome = error.outcome();
             if outcome == Outcome::PolicyInputStale
+                && matches!(notice.notice, rtk_broker::wire::Notice::Burn(_))
+                && let Some((tombstone, _)) = notice.burn_proof.as_deref()
+                && tombstone.statement.message_ref()?.space == annotation.space
+            {
+                crate::facts::keep_burners(ctx, tombstone)?;
+            }
+            if outcome == Outcome::PolicyInputStale
                 && matches!(
                     notice.notice,
                     rtk_broker::wire::Notice::JoinRequest { .. }
@@ -284,6 +291,15 @@ fn apply_notice_payload(
             }
             ctx.tx
                 .put("native-broker-policy", annotation.space.as_bytes(), policy)?;
+            let sealed = crate::space::load(ctx.tx, annotation.space)?
+                .policy
+                .generation;
+            crate::space::note_sealed_generation(
+                ctx.tx,
+                annotation.space,
+                policy.generation,
+                sealed,
+            )?;
         }
         rtk_broker::wire::Notice::Burn(burn) => {
             // The burned message must precede its notice in the ordered log (§8.5).
