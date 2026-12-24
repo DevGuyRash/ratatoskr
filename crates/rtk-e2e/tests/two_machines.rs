@@ -1613,7 +1613,6 @@ fn step(machine: &Machine, args: &[&str]) {
 /// the commands and the files they send each other. Then a person of one writes to a person of the
 /// other by their name there.
 #[test]
-#[ignore = "switched off (rtkd_core::partners::offered): the journey across two servers has not passed"]
 fn people_of_two_servers_talk_once_their_operators_peered() {
     let mut here = Server::set_up(rtk_testkit::free_port());
     let there = Machine::new();
@@ -1701,7 +1700,6 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
 /// Whoever sets up a server says which domain is theirs. An organization that says ours is refused
 /// as a partner, or `rtk dm` to a name of ours could lead to its people (§13.9, §18.1).
 #[test]
-#[ignore = "switched off (rtkd_core::partners::offered): the journey across two servers has not passed"]
 fn a_partner_that_claims_our_domain_is_refused() {
     let ours = Server::set_up(rtk_testkit::free_port());
     let theirs = Server::set_up(rtk_testkit::free_port());

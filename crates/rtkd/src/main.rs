@@ -893,7 +893,6 @@ fn entry() -> Result<()> {
         }),
         #[cfg(feature = "remote-custodian")]
         Command::RemoteCustodian { step } => {
-            rtkd_core::custody::remote_custodian_offered()?;
             // Its keys and secrets are in no core dump, and no other process of its user reads them.
             #[cfg(target_os = "linux")]
             rtkd_core::process::prepare_service()?;
@@ -1960,15 +1959,12 @@ async fn run(
                 (peer, vec![(ProcessRole::Custodian, custodian)])
             }
             #[cfg(feature = "remote-custodian")]
-            Some(remote) => {
-                rtkd_core::custody::remote_custodian_offered()?;
-                (
-                    rtkd_core::custody::CustodianPeer::Remote(Arc::new(
-                        rtkd_core::custody::RemoteCustodian::connect(remote).await?,
-                    )),
-                    Vec::new(),
-                )
-            }
+            Some(remote) => (
+                rtkd_core::custody::CustodianPeer::Remote(Arc::new(
+                    rtkd_core::custody::RemoteCustodian::connect(remote).await?,
+                )),
+                Vec::new(),
+            ),
             #[cfg(not(feature = "remote-custodian"))]
             Some(_) => {
                 return Err(Error::refused(
