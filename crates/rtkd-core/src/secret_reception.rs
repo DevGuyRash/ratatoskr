@@ -10,7 +10,8 @@
 //! Only the creator's own message brings a secret in, while nothing is handed onward, and in this
 //! version only one to the creator's own devices ([`crate::secret_sharing`]). Whether it still
 //! stands is [`rtk_sdk::SecretStanding`]'s to say, here and at every use; how its end reaches the
-//! custodian is in [`crate::secret_ends`].
+//! custodian is in [`crate::secret_ends`]. The same round keeps this device's word on what it gave
+//! itself ([`rtk_sdk::Endpoint::vouch_for_secrets`]).
 use crate::custody::CustodianPeer;
 use crate::endpoint::EndpointRuntime;
 use crate::ops::{DispatchContext, domain};
@@ -50,6 +51,9 @@ impl DispatchContext {
             // not only when something here is next used.
             if refreshed.is_none_or(|at| at.elapsed() >= ROUND) {
                 refreshed = Some(tokio::time::Instant::now());
+                if let Err(error) = endpoint.endpoint().vouch_for_secrets().await {
+                    tracing::warn!(target: "rtk_service", %error, "the word on given secrets waits");
+                }
                 if let Err(error) = refresh(&self, &endpoint).await {
                     tracing::info!(target: "rtk_service", %error, "the revocation feed waits");
                 }
@@ -236,6 +240,12 @@ async fn accept(
             "the creator's statement is of another secret",
         ));
     }
+    if !names_only(&policy.recipients, &own, endpoint.principal()) {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "the policy does not name this principal together with this device's custodian",
+        ));
+    }
     if payload.handle.uses().len() != policy.uses.len()
         || payload.handle.uses().iter().any(|shown| {
             !policy
@@ -344,6 +354,21 @@ async fn accept(
     Ok(handle)
 }
 
+/// Whether the policy gives the secret to the custodian that holds the keys `own`, and as the
+/// custodian of `me` alone (§7.6, §7.11). The custodian finds its row by its key, so a creator that
+/// put somebody else's name beside that key would have it take in what is not this principal's.
+fn names_only(
+    recipients: &[rtk_secrets::policy::Recipient],
+    own: &[rtk_crypto::X25519Public],
+    me: PrincipalId,
+) -> bool {
+    let mut rows = recipients
+        .iter()
+        .filter(|named| own.contains(&rtk_crypto::X25519Public::from_bytes(named.custodian.0)))
+        .peekable();
+    rows.peek().is_some() && rows.all(|named| named.principal == me)
+}
+
 /// The creator's activation and its pass-through grants to this principal, where the message
 /// carries them and the creator's identity bears them out (§25 D4, §20.1). A grant without that
 /// evidence is none: the use it names then asks for one.
@@ -425,4 +450,47 @@ async fn refresh(context: &DispatchContext, endpoint: &EndpointRuntime) -> Resul
         .refresh_authority()
         .await
         .map_err(domain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtk_secrets::{CustodianId, policy::Recipient};
+
+    /// SEC-7.11-RECIPIENT-PAIR: a key counts only beside the principal it belongs to, in one row.
+    #[test]
+    fn a_policy_names_this_custodian_only_together_with_its_principal() {
+        let [me, other] = [1, 2].map(|id| PrincipalId::from_bytes([id; 16]));
+        let [current, earlier, foreign] =
+            [3, 4, 5].map(|key| rtk_crypto::X25519Public::from_bytes([key; 32]));
+        let row = |principal, key: rtk_crypto::X25519Public| Recipient {
+            principal,
+            agent: false,
+            custodian: CustodianId::from(key),
+        };
+        let own = [current, earlier];
+        for (rows, takes, what) in [
+            (vec![row(me, current)], true, "its own row"),
+            (
+                vec![row(other, foreign), row(me, earlier)],
+                true,
+                "a key from before a rotation, beside somebody else's row",
+            ),
+            (vec![row(other, current)], false, "its key, another's name"),
+            (
+                vec![row(me, foreign), row(other, current)],
+                false,
+                "its name and its key in two rows",
+            ),
+            (
+                vec![row(me, earlier), row(other, current)],
+                false,
+                "a second row that gives its key away",
+            ),
+            (vec![row(me, foreign)], false, "its name, another key"),
+            (Vec::new(), false, "nobody"),
+        ] {
+            assert_eq!(names_only(&rows, &own, me), takes, "{what}");
+        }
+    }
 }

@@ -10,8 +10,11 @@
 //! |---|---|
 //! | [`GIVEN`]: which message gave which generation of a handle | for each `secret` message whose statement names its author, its sending device, its space and its handle, before this member's own rules judge it |
 //! | [`SINCE`]: at which position a device came into the space | with every change of the roster; on joining, everybody starts at the position of the join |
-//! | [`REVOKED`]: the handle, or its generations up to one, ended | from the authority feed, by who asked. Before a creator sends the next generation it has the one before ended there, so a holder learns of it also where it cannot read the message |
+//! | [`REVOKED`]: the handle, or its generations up to one, ended | from the authority feed, by who asked, and from the creator's own word in the space ([`crate::secret_word`]). Before a creator sends the next generation it has the one before ended in the journal, so a holder learns of it also where it cannot read the message |
 //! | [`READ`]: up to which time this device knows both the feed and the log | with every complete feed snapshot |
+//!
+//! The feed is only as complete as the broker says. So a secret that somebody else gave also needs
+//! the recent word of the device that made it ([`crate::secret_word::vouched`]).
 //!
 //! [`standing`] decides from them, for every acceptance, use, reveal, listing and clean-up, and its
 //! answer is never stored. Whatever ended stays ended: each of its conditions stays true once it
@@ -80,7 +83,8 @@ pub enum SecretStanding {
     Stands {
         as_of: Timestamp,
     },
-    /// This device cannot tell now: an end could have been missed, so the secret waits.
+    /// This device cannot tell now: an end could have been missed, or the device that made the
+    /// secret has not said for days that it stands. So the secret waits.
     Unknown,
     Ended(SecretEnd),
 }
@@ -209,6 +213,7 @@ pub(crate) fn joined(ctx: &mut Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> 
     })?;
     ctx.tx.delete_prefix(SINCE, space.as_bytes())?;
     ctx.tx.delete(READ, space.as_bytes())?;
+    crate::secret_word::joined(ctx.tx, space)?;
     roster_changed(ctx, space, seq, &members, &[])
 }
 
@@ -248,6 +253,18 @@ pub(crate) fn revoked(
     ctx.tx.put(REVOKED, &key, &through)
 }
 
+/// This device ends `handle` of its own principal's, whole or only up to `through`, and says so.
+fn withdraw(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    handle: SecretHandleId,
+    through: Option<Generation>,
+) -> Result<()> {
+    revoked(ctx, space, handle, ctx.principal()?, through)?;
+    crate::secret_word::ended_here(ctx, space, handle)?;
+    crate::secret_word::give(ctx, space).map(drop)
+}
+
 /// Whether `message` is burned, by what this device holds of it, its burn notice or the feed.
 fn burned(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
     let key = seq_key(message.space, message.seq);
@@ -268,7 +285,11 @@ fn gifts(ctx: &Ctx<'_>, space: SpaceId, handle: SecretHandleId) -> Result<Vec<Gi
 }
 
 /// Whether and why `gift` is over. `given` holds every gift of its handle.
-fn end(ctx: &Ctx<'_>, gift: &SecretGift, given: &[GivenSecret]) -> Result<Option<SecretEnd>> {
+pub(crate) fn end(
+    ctx: &Ctx<'_>,
+    gift: &SecretGift,
+    given: &[GivenSecret],
+) -> Result<Option<SecretEnd>> {
     let mut gone = false;
     for same in given
         .iter()
@@ -310,7 +331,7 @@ fn end(ctx: &Ctx<'_>, gift: &SecretGift, given: &[GivenSecret]) -> Result<Option
 }
 
 /// Whether `device` has been in `space` without a break since it had read the log up to `after`.
-fn stayed(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId, after: Seq) -> Result<bool> {
+pub(crate) fn stayed(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId, after: Seq) -> Result<bool> {
     let since: Option<Seq> = ctx.tx.get(SINCE, &device_key(space, device))?;
     Ok(since.is_some_and(|since| since <= after))
 }
@@ -334,7 +355,9 @@ pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<SecretStandin
     Ok(match read_at {
         Some(as_of)
             if as_of <= ctx.now
-                && ctx.now.saturating_since(as_of) <= defaults::REVOCATION_FEED_FRESHNESS =>
+                && ctx.now.saturating_since(as_of) <= defaults::REVOCATION_FEED_FRESHNESS
+                && (gift.creator == ctx.principal()?
+                    || crate::secret_word::vouched(ctx, gift)?) =>
         {
             SecretStanding::Stands { as_of }
         }
@@ -376,8 +399,12 @@ pub(crate) fn gift_in(ctx: &Ctx<'_>, message: MessageRef) -> Result<Option<Given
     Ok(given.filter(|given| given.message == message))
 }
 
-/// The newest gift of each handle `creator` made in `space` that is not over.
-fn current(ctx: &Ctx<'_>, space: SpaceId, creator: PrincipalId) -> Result<Vec<GivenSecret>> {
+/// Every gift `creator` made in `space`, by handle, each handle's oldest generation first.
+pub(crate) fn given_by(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    creator: PrincipalId,
+) -> Result<BTreeMap<SecretHandleId, Vec<GivenSecret>>> {
     let all: Vec<(Vec<u8>, GivenSecret)> = ctx.tx.scan(GIVEN, &[])?;
     let mut handles: BTreeMap<SecretHandleId, Vec<GivenSecret>> = BTreeMap::new();
     for (_, given) in all {
@@ -385,8 +412,23 @@ fn current(ctx: &Ctx<'_>, space: SpaceId, creator: PrincipalId) -> Result<Vec<Gi
             handles.entry(given.gift.handle).or_default().push(given);
         }
     }
+    Ok(handles)
+}
+
+/// The spaces `creator` gave a secret in.
+pub(crate) fn spaces_given_in(ctx: &Ctx<'_>, creator: PrincipalId) -> Result<BTreeSet<SpaceId>> {
+    let all: Vec<(Vec<u8>, GivenSecret)> = ctx.tx.scan(GIVEN, &[])?;
+    Ok(all
+        .into_iter()
+        .filter(|(_, given)| given.gift.creator == creator)
+        .map(|(_, given)| given.gift.space)
+        .collect())
+}
+
+/// The newest gift of each handle `creator` made in `space` that is not over.
+fn current(ctx: &Ctx<'_>, space: SpaceId, creator: PrincipalId) -> Result<Vec<GivenSecret>> {
     let mut current = Vec::new();
-    for mut given in handles.into_values() {
+    for mut given in given_by(ctx, space, creator)?.into_values() {
         if let Some(newest) = given.last().map(|newest| newest.gift)
             && end(ctx, &newest, &given)?.is_none()
         {
@@ -411,9 +453,10 @@ impl Endpoint {
 
     /// This principal ends the secret `handle` it made in `space`: from now on it does not stand on
     /// this device, and a message that would give it and still waits is not sent. Everybody else
-    /// learns it from the journal ([`crate::BrokerClient::revoke_secret`]).
+    /// learns it from the journal ([`crate::BrokerClient::revoke_secret`]) and from this device's
+    /// word in the space, which is on its way when this returns.
     pub async fn withdraw_secret(&self, space: SpaceId, handle: SecretHandleId) -> Result<()> {
-        self.run_changed(move |ctx| revoked(ctx, space, handle, ctx.principal()?, None))
+        self.run_changed(move |ctx| withdraw(ctx, space, handle, None))
             .await
     }
 
@@ -550,7 +593,7 @@ impl crate::BrokerClient {
             }
             SecretRevocationAck::Committed { .. } => {
                 self.endpoint
-                    .run_changed(move |ctx| revoked(ctx, space, handle, ctx.principal()?, through))
+                    .run_changed(move |ctx| withdraw(ctx, space, handle, through))
                     .await?;
             }
             SecretRevocationAck::NoneOfYours => {}

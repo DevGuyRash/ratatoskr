@@ -7,7 +7,9 @@
 //! - **The creator's end** is a file of its own ([`secret_state::End`]), written first under the
 //!   handle's lock. Then the custodian here stops, and the space's journal is asked to carry the
 //!   end until it answers with a position, or that nobody of this principal is in the space. What
-//!   this device believes about the space never settles it.
+//!   this device believes about the space never settles it. The space hears it from this device as
+//!   well, in a sealed word of the endpoint's own ([`rtk_sdk::Endpoint::vouch_for_secrets`]), so a
+//!   broker that leaves the entry out hides nothing.
 //! - **A rotation** ends the generation before it in the journal before the new one goes out
 //!   ([`deliver`]). A holder that is left out, or cannot read the new message, learns it there.
 //! - **The custodian** is brought into line every round ([`settle`]), so one restored from an
@@ -66,7 +68,7 @@ pub(crate) async fn require_standing(endpoint: &EndpointRuntime, gift: SecretGif
         SecretStanding::Stands { .. } => Ok(()),
         SecretStanding::Unknown => Err(Error::refused(
             Outcome::PolicyInputStale,
-            "this device has not read everything its space's broker has yet, so the secret may have ended; it waits until it has",
+            "the secret may have ended, so it waits: this device has not read everything in its space yet, or the device that gave it has not said for three days that it still stands; it goes on once that device is online",
         )),
         SecretStanding::Ended(_) => Err(secret_state::over()),
     }

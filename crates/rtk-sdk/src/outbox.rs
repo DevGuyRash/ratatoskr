@@ -602,6 +602,7 @@ fn carries_content(payload: &Payload) -> Result<bool> {
                     crate::withdrawal::CONTROL,
                     crate::approval::REVOKE_CONTROL,
                     crate::safety::CONTROL,
+                    crate::secret_word::CONTROL,
                     crate::admission_key::RECEIVER_CONTROL,
                     crate::admission_key::KEY_CONTROL,
                     crate::ops::LOCATOR_KEY_CONTROL,

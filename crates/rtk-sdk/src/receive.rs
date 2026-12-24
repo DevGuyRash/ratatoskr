@@ -2178,6 +2178,7 @@ pub(crate) fn accept_entry(
                 if let Payload::Secret(secret) = &body.payload {
                     let (me, device) = (identity.certificate.statement.principal, ctx.inner.device);
                     crate::secret_standing::given(ctx, message, me, device, secret)?;
+                    crate::secret_word::give(ctx, message.space)?;
                 }
                 let record = space::load(ctx.tx, entry.space)?;
                 let outcome = at_sequenced_time(ctx, &annotation, &body, |ctx| {
@@ -2496,9 +2497,24 @@ fn foreign_delivery(
         message,
     )?];
     // Before this member's own rules judge the message: a generation they refuse still ends the
-    // one before it.
-    if let Payload::Secret(secret) = &opened.body().payload {
-        crate::secret_standing::given(ctx, message, sender.principal, sender.device, secret)?;
+    // one before it, and a creator they refuse still takes its secret back.
+    match &opened.body().payload {
+        Payload::Secret(secret) => {
+            crate::secret_standing::given(ctx, message, sender.principal, sender.device, secret)?;
+        }
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
+            if name == crate::secret_word::CONTROL && sender.device != ctx.inner.device =>
+        {
+            let (from, at) = (
+                (sender.principal, sender.device),
+                annotation.statement.delivered_at,
+            );
+            let heard = crate::secret_word::receive(ctx, message.space, from, at, body);
+            if let Err(outcome) = verdict(heard)? {
+                tracing::info!(target: "rtk_sdk", outcome = %outcome, "ignored a word on secrets");
+            }
+        }
+        _ => {}
     }
     let deadline = match &opened.body().payload {
         Payload::Request(request) => Some(request.deadline),

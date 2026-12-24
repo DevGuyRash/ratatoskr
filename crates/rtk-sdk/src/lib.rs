@@ -253,6 +253,7 @@ mod secret_carry;
 mod secret_consent;
 pub mod secret_gate;
 mod secret_standing;
+mod secret_word;
 mod space;
 mod space_close;
 pub use space_close::SpaceClosure;
