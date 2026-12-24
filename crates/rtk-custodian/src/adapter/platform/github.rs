@@ -6,6 +6,24 @@ use super::*;
 #[cfg(feature = "adapter-platform-github")]
 use rtk_types::DurationMs;
 
+/// Whether a policy clause with these parameters makes a credential the key of a GitHub App. The
+/// secret of its webhooks (`verify`) is none.
+pub(in crate::adapter) fn is_app_key(
+    operation: &str,
+    parameters: &BTreeMap<String, rtk_secrets::policy::ParameterRule>,
+) -> bool {
+    let any = |name: &str, test: fn(&str) -> bool| {
+        matches!(
+            parameters.get(name),
+            Some(rtk_secrets::policy::ParameterRule::Enumeration(values))
+                if values.iter().any(|value| test(value))
+        )
+    };
+    operation != "verify"
+        && any("platform", |platform| platform == "github")
+        && any("account", |account| account.contains('#'))
+}
+
 /// The repository and, after a `#`, the client ID or number of the App that acts there.
 pub(super) fn account(account: &str) -> Result<(&str, Option<&str>)> {
     let Some((repository, app)) = account.split_once('#') else {
@@ -25,10 +43,34 @@ pub(super) fn account(account: &str) -> Result<(&str, Option<&str>)> {
 #[cfg(feature = "adapter-platform-github")]
 const TOKEN: DurationMs = DurationMs::from_mins(55);
 
+/// What the bridge does in a repository: comments, on pull requests too, and the files of messages.
+#[cfg(feature = "adapter-platform-github")]
+const NEEDED: [&str; 3] = ["contents", "issues", "pull_requests"];
+
+/// GitHub's names for what an App may do, each with `read`, `write` or `admin`.
+#[cfg(feature = "adapter-platform-github")]
+type Permissions = BTreeMap<String, String>;
+
+/// Whether an App with these permissions may be able to create keys, members or other authority
+/// that stays when its own key is revoked (§25 F2). Whoever holds its key could ask for all of
+/// them. What this build does not know counts.
+#[cfg(feature = "adapter-platform-github")]
+fn mints_lasting(permissions: &Permissions) -> bool {
+    permissions
+        .iter()
+        .any(|(name, level)| level != "read" && !NEEDED.contains(&name.as_str()))
+}
+
+#[cfg(feature = "adapter-platform-github")]
+#[derive(Deserialize)]
+struct Registration {
+    permissions: Permissions,
+}
 #[cfg(feature = "adapter-platform-github")]
 #[derive(Deserialize)]
 struct Installation {
     id: u64,
+    permissions: Permissions,
 }
 #[cfg(feature = "adapter-platform-github")]
 #[derive(Deserialize)]
@@ -56,11 +98,26 @@ impl Custodian {
         let repository = transfer::repo(&plan.account)?;
         let exchange = async {
             let assertion = self.app_assertion(app, value).await?;
+            let app: Registration = self.as_app(api, &assertion, received, "/app", None).await?;
             let path = format!("/repos/{repository}/installation");
-            let Installation { id } = self.as_app(api, &assertion, received, &path, None).await?;
+            let Installation {
+                id,
+                mut permissions,
+            } = self.as_app(api, &assertion, received, &path, None).await?;
+            if self.custody().class != rtk_types::CustodianClass::Sc1
+                && (mints_lasting(&app.permissions) || mints_lasting(&permissions))
+            {
+                return Err(Error::new(Outcome::UnsupportedForRecipient, BEYOND));
+            }
+            permissions.retain(|name, _| NEEDED.contains(&name.as_str()));
+            if permissions.is_empty() {
+                return Err(Error::denied(
+                    "the GitHub App has no permission for issues in this repository",
+                ));
+            }
             let (_, name) = repository.split_once('/').ok_or_else(outside)?;
             let path = format!("/app/installations/{id}/access_tokens");
-            let only = serde_json::json!({ "repositories": [name] });
+            let only = serde_json::json!({ "repositories": [name], "permissions": permissions });
             let Granted { token } = self
                 .as_app(api, &assertion, received, &path, Some(&only))
                 .await?;
@@ -166,6 +223,10 @@ impl Custodian {
         serde_json::from_slice(&response.body).map_err(|_| unanswered())
     }
 }
+
+#[cfg(feature = "adapter-platform-github")]
+const BEYOND: &str = "the GitHub App may do more than write issues, pull requests and contents: \
+     its key needs a custodian on another machine";
 
 #[cfg(feature = "adapter-platform-github")]
 fn unanswered() -> Error {

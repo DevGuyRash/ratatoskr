@@ -2,7 +2,7 @@
 //! public routing, data and credential handles. The existing use path owns policy checks,
 //! journal binding, custody, scrubbing and durable outcomes. Socket sessions own bounded
 //! heartbeat/event tasks; session retirement cancels them.
-mod github;
+pub(super) mod github;
 mod mail;
 mod matrix;
 mod socket;
