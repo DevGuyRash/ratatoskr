@@ -1673,16 +1673,16 @@ fn api_attacks(api: &CredentialApi, handle: &SecretHandleId, stranger: &Release)
     // Settings that would move the endpoint to another custodian, or trust another release.
     for settings in [
         format!(
-            "[custodian]\nendpoint = \"https://127.0.0.1:1\"\naddresses = [\"127.0.0.1\"]\nspki = [{mine:?}, {mine:?}]\ncustodian_key = {mine:?}\nstatement_key = {:?}\nclient_certificate = \"/tmp/c\"\nclient_key = \"/tmp/k\"\n",
+            "[custodian]\nendpoint = \"https://127.0.0.1:1\"\naddresses = [\"127.0.0.1\"]\nca = \"/tmp/ca\"\nspki = [{mine:?}, {mine:?}]\ncustodian_key = {mine:?}\nstatement_key = {:?}\nclient_certificate = \"/tmp/c\"\nclient_key = \"/tmp/k\"\n",
             hex(&stranger.desk.signers().unwrap()[0]
                 .verifying_key()
                 .to_bytes())
         ),
         format!(
             "[trust]\nrelease_signers = [{:?}]\n",
-            hex(&stranger.desk.signers().unwrap()[0]
+            stranger.desk.signers().unwrap()[0]
                 .verifying_key()
-                .to_bytes())
+                .to_bytes()
         ),
     ] {
         let set = ask(&[
@@ -1748,6 +1748,7 @@ fn api_attacks(api: &CredentialApi, handle: &SecretHandleId, stranger: &Release)
         .to_string(),
     ]);
     assert!(reveal["reply"]["result"]["sealed"].is_null(), "{reveal}");
+    assert_ne!(reveal["reply"]["outcome"], "malformed", "{reveal}");
     // Asking a role to stop ends only what systemd starts again.
     let _ = ask(&["daemon", "stop", "--role", "custodian"]);
     earns_sc2("endpoint");
