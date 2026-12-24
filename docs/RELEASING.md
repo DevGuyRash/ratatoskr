@@ -117,7 +117,7 @@ Two of three is the default of the PRD (§3.9). `rtkd release channel` refuses f
 
 ## Release a version
 
-1. Set the version in the root `Cargo.toml`.
+1. **Check that this version opens the data of the one before it.** This has to be prepared before the first update: [every stored type needs a version](FOLLOWUPS.md#compatibility). Then set the version in the root `Cargo.toml`.
 2. The log operator writes each line's channel file into `release/channels/PLATFORM/NAME.rce` with `rtkd release channel`. `--package-version` is the version as one number: 1.2.3 is 1002003. The package then accepts nothing older than itself. The files are public and are committed. There is one file for every name in `packages.json`: `ratatoskr`, `ratatoskr-broker`, `ratatoskr-gateway`, `ratatoskr-calls`, `rtkd`, `rtk-gateway` and, on Linux, `rtk-cell-init`. For Linux, the command for `rtkd` also writes `release-trust.rce` with `--trust-output`: the same trust without the download address, for system installs. The packages carry all of them. No trust file is made after the build.
 3. **Each signer reads every channel file** with `rtkd release show --channel FILE` and compares it, line by line, with the copy they kept from the last release. They read `release-trust.rce` with `rtkd release show --trust FILE`; it must be the first part of the text for `rtkd`. Only the line that names the version may differ. A channel file decides whom new installations trust, and the packages carry it, so a wrong one that everybody signs hands them over. For the first release, the signers compare the keys and witnesses by voice or in person with the parties they belong to.
 4. Commit everything, tag that commit, and tell the signers its full hash. Each checks that `git rev-parse HEAD` prints that hash and that it contains the files they read. A tag alone can be moved.
@@ -224,30 +224,29 @@ This is the one list of what needs a person, an account or a machine that this r
 
 ### Now, because the repository is public
 
-1. **Private vulnerability reports.** [SECURITY.md](../SECURITY.md) relies on them, and on 23 December 2026 they were switched off. On GitHub: Settings, Advanced Security, "Private vulnerability reporting". Then take the note about it out of SECURITY.md.
-2. **Dependabot alerts,** on the same page. They were off as well. SECURITY.md counts on them between releases.
-3. **The patch window.** Confirm the times that SECURITY.md promises: 3 days, 14 days, 90 days, and an answer to a report within three days.
+1. **Somebody who reads the reports.** Private vulnerability reports and Dependabot alerts are switched on since 23 December 2026. Both reach only whoever looks at them or has notifications on.
+2. **The patch window.** Confirm the times that [SECURITY.md](../SECURITY.md) promises: 3 days, 14 days, 90 days, and an answer to a report within three days.
 
 ### Before the first signed release
 
 The witnesses take longest, so start with them.
 
-4. **Three witness operators** that meet the §25 A2 terms: verified identity, no common control, a signed statement of jurisdiction, address retention and roles, and durable state that cannot be rolled back. Each must have co-signed this log for **30 days** before the first release. To start it, publish a private build to the log and keep that day's `release.rce`: its witnessed head is the evidence. Nothing checks these terms for you yet. `rtk-kt` can (`WitnessList::validate_genesis`), but no command collects the signed review it reads.
-5. **Release signers and their keys.** At least three people, each with their own machine, none of whom operates a broker for others or a witness. A threshold of two survives the loss of one.
-6. **A log operator** with the log key, a server for the packages, a domain for the origins, and the CA certificate of that server.
-7. **One official place for downloads, and a place of each signer's own** for the [SHA-256 that a first installation is compared with](#before-the-first-installation). Name the download place in README.md and in that section. The signers' places have to become known in some other way than through it.
-8. **A decision on two advisories.** RUSTSEC-2026-0387 and RUSTSEC-2026-0620 pass `cargo xtask ci` through reviewed exceptions in `deny.toml`. Accept those for a public release, or wait for the [upgrade that removes them](FOLLOWUPS.md#the-release-and-its-evidence).
-9. **Build machines** for the six platforms, registered as `ratatoskr-release-PLATFORM` and prepared as the [xtask README](../xtask/README.md#github-actions) describes. Register none before runs from outside contributors need your approval: a pull request from a fork can bring a workflow that asks for one of them. No reproducible build exists yet for any platform, and no complete test run for macOS, AArch64 or Windows.
-10. **Platform signatures.** An Apple Developer ID for an installer that macOS opens, an Authenticode certificate for Windows, and a signing key for the APT repository that serves the `.deb` files. The macOS and Windows installers themselves are not written: they can only be built and tried on those systems with those certificates.
-11. **Independent reviewers** (§22.4) of the designed protocols. Until then every release calls every capability "unproven in this build". [COMPONENTS.md](COMPONENTS.md#what-follows-from-it) suggests the order.
-12. **A maintainer contact** for the Debian packages. They name "Ratatoskr maintainers" without an address.
+3. **Three witness operators** that meet the §25 A2 terms: verified identity, no common control, a signed statement of jurisdiction, address retention and roles, and durable state that cannot be rolled back. Each must have co-signed this log for **30 days** before the first release. To start it, publish a private build to the log and keep that day's `release.rce`: its witnessed head is the evidence. Nothing checks these terms for you yet. `rtk-kt` can (`WitnessList::validate_genesis`), but no command collects the signed review it reads.
+4. **Release signers and their keys.** At least three people, each with their own machine, none of whom operates a broker for others or a witness. A threshold of two survives the loss of one.
+5. **A log operator** with the log key, a server for the packages, a domain for the origins, and the CA certificate of that server.
+6. **One official place for downloads, and a place of each signer's own** for the [SHA-256 that a first installation is compared with](#before-the-first-installation). Name the download place in README.md and in that section. The signers' places have to become known in some other way than through it.
+7. **A decision on two advisories.** RUSTSEC-2026-0387 and RUSTSEC-2026-0620 pass `cargo xtask ci` through reviewed exceptions in `deny.toml`. Accept those for a public release, or wait for the [upgrade that removes them](FOLLOWUPS.md#the-release-and-its-evidence).
+8. **Build machines** for the six platforms, registered as `ratatoskr-release-PLATFORM` and prepared as the [xtask README](../xtask/README.md#github-actions) describes. Register none before runs from outside contributors need your approval: a pull request from a fork can bring a workflow that asks for one of them. No reproducible build exists yet for any platform, and no complete test run for macOS, AArch64 or Windows.
+9. **Platform signatures.** An Apple Developer ID for an installer that macOS opens, an Authenticode certificate for Windows, and a signing key for the APT repository that serves the `.deb` files. The macOS and Windows installers themselves are not written: they can only be built and tried on those systems with those certificates.
+10. **Independent reviewers** (§22.4) of the designed protocols. Until then every release calls every capability "unproven in this build". [COMPONENTS.md](COMPONENTS.md#what-follows-from-it) suggests the order.
+11. **A maintainer contact** for the Debian packages. They name "Ratatoskr maintainers" without an address.
 
 ### To replace stand-ins by the real thing
 
 Until each of these is tried, the release notes say that it was only shown against a stand-in.
 
-13. **Live accounts at the providers,** each with a destination you may write to: a mailbox with SMTP and IMAP, Slack, GitHub, Discord, Telnyx or Twilio, and a Microsoft Teams tenant with a Bot Framework app. For push, a Firebase service account or an APNs key, and an app that obtains a device token. For the shortener, a shlink server. For the journals in an object store, a bucket with versioning, object lock and conditional writes. For assistants behind the gateway, an account at each.
-14. **An installation as root on a real machine,** with `rtk install --system`: install, upgrade and remove it on each supported distribution. Tests use a disposable virtual machine.
-15. **A real browser and passkey, and an ACME certificate** for a server at a public address.
-16. **A reference machine** for the speed targets (PRD §15.3): 8 vCPUs, 16 GiB of memory, NVMe storage, and nothing else running.
-17. **Hardware keys,** once recovery with them is built: an OpenPGP card, a PKCS#11 token with `CKM_EDDSA` and a roaming FIDO2 key.
+12. **Live accounts at the providers,** each with a destination you may write to: a mailbox with SMTP and IMAP, Slack, GitHub, Discord, Telnyx or Twilio, and a Microsoft Teams tenant with a Bot Framework app. For push, a Firebase service account or an APNs key, and an app that obtains a device token. For the shortener, a shlink server. For the journals in an object store, a bucket with versioning, object lock and conditional writes. For assistants behind the gateway, an account at each.
+13. **An installation as root on a real machine,** with `rtk install --system`: install, upgrade and remove it on each supported distribution. Tests use a disposable virtual machine.
+14. **A real browser and passkey, and an ACME certificate** for a server at a public address.
+15. **A reference machine** for the speed targets (PRD §15.3): 8 vCPUs, 16 GiB of memory, NVMe storage, and nothing else running.
+16. **Hardware keys,** once recovery with them is built: an OpenPGP card, a PKCS#11 token with `CKM_EDDSA` and a roaming FIDO2 key.
