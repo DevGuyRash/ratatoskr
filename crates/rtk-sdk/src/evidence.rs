@@ -169,6 +169,13 @@ pub(crate) fn resume_in(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<()>
     tx.delete(NONCE, space.as_bytes())?;
     tx.delete_prefix(PENDING, space.as_bytes())
 }
+/// The sequencer's date of the last completed replay of `space`.
+pub(crate) fn completed_at(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<Option<Timestamp>> {
+    let proof: Option<EvidenceHead> = tx.get(COMPLETE, space.as_bytes())?;
+    Ok(proof.map(|head| head.at))
+}
+/// Whether `space`'s journal was read to its end at `since` or later. `since` is later than what was
+/// held when it was taken ([`crate::rejoin::readmitted`]), so the sequencer's clock does not matter.
 pub(crate) fn complete(ctx: &Ctx<'_>, space: SpaceId, since: Timestamp) -> Result<bool> {
     let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
     Ok(proof.is_some_and(|head| head.at >= since && !head.at.is_ahead_of(ctx.now)))
