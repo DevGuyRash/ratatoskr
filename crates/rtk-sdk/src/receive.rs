@@ -1690,7 +1690,10 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             if ctx.unjudged.take() {
                 crate::newcomer::missed(ctx, message.space, message.seq)?;
             }
-            let outdated = report.denial == Some(Outcome::EpochStale);
+            let outdated = report
+                .denial
+                .as_ref()
+                .is_some_and(|denial| denial.outcome == Outcome::EpochStale);
             queue_report(ctx, &report)?;
             reports.push(report);
             follow_chain(ctx, &annotation, &header, before, outdated)?;

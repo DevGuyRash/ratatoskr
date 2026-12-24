@@ -329,7 +329,7 @@ pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
         entry.state,
         EntryState::Queued | EntryState::Prepared { .. }
     ) {
-        tx.put(kind::OUTBOX_OPEN, &key, &())
+        tx.put(kind::OUTBOX_OPEN, &key, &())?;
     } else {
         if matches!(entry.state, EntryState::Failed(_))
             && let Some(bytes) = body(tx, entry)?
