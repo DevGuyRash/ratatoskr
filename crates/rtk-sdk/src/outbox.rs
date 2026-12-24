@@ -575,6 +575,18 @@ pub(crate) fn signed_before_change(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Re
     Ok(true)
 }
 
+/// How often a message goes again while this device knows of no newer policy than it was signed
+/// under.
+const STALE_POLICY_TRIES: u32 = 8;
+
+/// The refusal of the message `entry` can overtake the broker's notice of the change that caused it.
+/// It waits for that notice through a few tries before the refusal is final.
+pub(crate) fn may_hear_of_change(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
+    Ok(matches!(entry.kind, EntryKind::Message)
+        && matches!(entry.state, EntryState::Prepared { .. })
+        && crate::transmission::refusals(ctx.tx, entry.id)? < STALE_POLICY_TRIES)
+}
+
 /// Take a sealed `entry` the broker does not have out of the chain, and every later one with it.
 fn queue_again(ctx: &mut Ctx<'_>, mut entry: OutboxEntry) -> Result<()> {
     unlink_refused(ctx, &entry)?;

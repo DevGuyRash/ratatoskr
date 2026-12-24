@@ -2358,7 +2358,8 @@ async fn refuse(endpoint: &Endpoint, id: OutboxId, outcome: Outcome) -> Result<b
                         outbox::load(ctx.tx, id)?.filter(outbox::OutboxEntry::waits)
                     {
                         if other == Outcome::PolicyInputStale
-                            && outbox::signed_before_change(ctx, &entry)?
+                            && (outbox::signed_before_change(ctx, &entry)?
+                                || outbox::may_hear_of_change(ctx, &entry)?)
                         {
                             return Ok(false);
                         }
