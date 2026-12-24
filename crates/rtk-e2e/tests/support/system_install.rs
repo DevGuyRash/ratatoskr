@@ -6,6 +6,9 @@ use crate::{common, support::Process};
 mod authority;
 #[path = "installed_journey.rs"]
 mod installed_journey;
+#[path = "installed_waking.rs"]
+mod installed_waking;
+pub use installed_waking::starter;
 #[path = "second_device.rs"]
 mod second_device;
 use crate::release_records::Desk;
@@ -17,7 +20,7 @@ use rtk_env::Clock;
 use rtk_sdk::installation::BuildConformance;
 use rtk_testkit::credential_api::CredentialApi;
 use rtk_types::{DurationMs, SecretHandleId};
-use rtkd_core::service::{CONSTRUCTION, Service};
+use rtkd_core::service::{CONSTRUCTION, STARTER_UNIT, Service};
 use second_device::SecondDevice;
 use serde_json::{Value, json};
 use std::{
@@ -623,7 +626,7 @@ pub const PARTS: [&str; 4] = ["custody", "upgrades", "organization", "removal"];
 
 /// What does not pass yet: the part that tries it, what it would show, and what is known. They run
 /// only when they are named, and the proof says that it does not cover them.
-pub const OPEN: [(&str, &str, &str); 2] = [
+pub const OPEN: [(&str, &str, &str); 3] = [
     (
         "veiled",
         "a veiled use runs its program in a fresh KVM cell the installed custodian starts",
@@ -633,6 +636,11 @@ pub const OPEN: [(&str, &str, &str); 2] = [
         "journey",
         "the installed `rtkd run` and `rtkd bridge slack` post by themselves",
         "two installed services join an organization and earn SC-2 there; nobody has seen a post yet",
+    ),
+    (
+        "waking",
+        "a message wakes an agent of the installed service in the operator's session",
+        "nobody has run it yet",
     ),
 ];
 
@@ -650,6 +658,7 @@ async fn part(name: &str, report: &mut Report) {
             report.step("a bridge that enrolls in an organization, through its device-code flow and under its authority, has its custodian published there and earns SC-2");
         }
         "removal" => Box::pin(removal(&world, report)).await,
+        "waking" => installed_waking::waking(report),
         "veiled" => {
             veiled(&world.api, &world.value);
             // Only now: whoever signs for this build names the cell init from here (§7.11).
@@ -1495,6 +1504,7 @@ async fn removal(world: &World, report: &mut Report) {
         "/etc/ratatoskr/operator",
         "/etc/systemd/system/rtkd-run.service",
         "/etc/systemd/system/rtkd-custodian.service",
+        "/etc/systemd/user/rtkd-starter.service",
         "/etc/sysusers.d/ratatoskr.conf",
         "/etc/tmpfiles.d/ratatoskr.conf",
     ] {

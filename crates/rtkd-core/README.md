@@ -64,6 +64,8 @@ The operator's token is also what their agents hold, so no local operation may w
 
 Veiled uses (PRD §7.11 T-CELL) are not proven on an installed service yet, so no release record names a cell init and the service answers `capability-absent` ([what is known](../../docs/FOLLOWUPS.md#linux-system-install)). They need `--cell-init`: the conformance record names the exact `rtk-cell-init` it was proved with, root installs it beside `rtkd`, and the custodians may then open `/dev/kvm` and read the kernel image. The administrator puts each program in `/opt/ratatoskr/veiled/SHA256/`. Without it, or on a host that cannot build the cell, veiled uses answer `capability-absent`.
 
+The service starts nothing in the operator's session, so an agent that a message wakes is started there by `rtkd agent-starter`, which the operator enables as the user unit `rtkd-starter.service` ([how](../rtk-cli/README.md#on-a-linux-system-install)). It connects to `/run/rtk-endpoint/starter.sock`, where the service admits the operator's account with the operator's own credential alone. The service sends the briefing and a credential for one run; the program comes from the operator's `agents.toml` and never from the service.
+
 ## Second device
 
 A principal whose controller keys are where its agents run (CC-3) is refused the high-authority rights of a multi-party space with `separation-required` (PRD §12.9, §25 F1). A person moves them to a machine of their own:

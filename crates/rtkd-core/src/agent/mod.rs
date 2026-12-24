@@ -8,10 +8,13 @@
 //! agent falls back to tier D or E.
 //!
 //! The SDK decides what is due and what a run's end means for its wakes. The keeper process
-//! owns the agent. This module connects the two and settles what an earlier daemon left.
+//! owns the agent. This module connects the two and settles what an earlier daemon left. On a
+//! system install the keeper runs in the operator's session, by way of the [`starter`].
 pub(crate) mod briefing;
 mod file_drop;
 pub mod keeper;
+#[cfg(target_os = "linux")]
+pub mod starter;
 
 use crate::api::RunBinding;
 use crate::config::AgentConfig;
@@ -19,7 +22,7 @@ use crate::endpoint::EndpointRuntime;
 use crate::ops::DispatchContext;
 use crate::{Error, Result};
 use rtk_adapters::activation::{
-    Activation, Environment, Recovered, Run, RunClass, RunEnd, RunSettings, recover,
+    Activation, Authorized, Environment, Recovered, Run, RunClass, RunEnd, RunSettings, recover,
 };
 use rtk_adapters::briefing::{Occasion, RUN_LIMIT};
 use rtk_api::dto;
@@ -101,12 +104,108 @@ fn unconfigured(principal: PrincipalId) -> dto::AdapterView {
     }
 }
 
+/// Where a daemon's agents run.
+#[derive(Clone)]
+pub enum Host {
+    /// Under the daemon's own account, started by it.
+    Here,
+    /// In the operator's session, started there for the installed service (§17.5).
+    #[cfg(target_os = "linux")]
+    Session(Arc<starter::Starter>),
+}
+
+/// A run's record: its state, and whether there is a record at all.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Found {
+    state: Recovered,
+    recorded: bool,
+}
+impl Found {
+    fn of(directory: &Path) -> Result<Self> {
+        Ok(Self {
+            state: recover(directory).map_err(domain)?,
+            recorded: directory.exists(),
+        })
+    }
+}
+
+impl Host {
+    fn is_here(&self) -> bool {
+        matches!(self, Self::Here)
+    }
+    /// What became of `run`, whose launcher may be gone.
+    async fn find(&self, state_dir: &Path, run: ActivationId) -> Result<Found> {
+        match self {
+            Self::Here => Found::of(&directory(state_dir, run)),
+            #[cfg(target_os = "linux")]
+            Self::Session(starter) => starter.find(run).await,
+        }
+    }
+    /// Wait until something can start agents again.
+    async fn connected(&self) {
+        #[cfg(target_os = "linux")]
+        if let Self::Session(starter) = self {
+            let _ = starter.connected().wait_for(|connected| *connected).await;
+        }
+    }
+    /// Forget a settled run.
+    async fn discard(&self, state_dir: &Path, run: ActivationId) {
+        match self {
+            Self::Here => discard(&directory(state_dir, run)),
+            #[cfg(target_os = "linux")]
+            Self::Session(starter) => {
+                if let Err(error) = starter.discard(run).await {
+                    tracing::warn!(%error, "an agent run's record was not removed");
+                }
+            }
+        }
+    }
+}
+
 /// One local agent and how the operator set it up.
 #[derive(Clone)]
 struct Agent {
     runtime: Arc<EndpointRuntime>,
     state_dir: PathBuf,
     config: AgentConfig,
+    host: Host,
+    /// What its user calls it; `None` is the installation's own agent.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    name: Option<String>,
+}
+impl Agent {
+    /// Show whether something can start the agent now, and say so.
+    fn startable(&self, adapters: &Adapters) -> bool {
+        match &self.host {
+            Host::Here => {
+                let _ = adapters;
+                true
+            }
+            #[cfg(target_os = "linux")]
+            Host::Session(starter) => {
+                let connected = *starter.connected().borrow();
+                adapters.update(self.runtime.principal(), |view| {
+                    (view.wake_tier, view.unavailable) = if connected {
+                        (WakeTier::D, no_tier_c(&self.config))
+                    } else {
+                        let absent = refusal(&self.config, starter::ABSENT.to_owned());
+                        (WakeTier::E, Some(absent))
+                    };
+                });
+                connected
+            }
+        }
+    }
+    /// Wait until something can start the agent; `false` when the daemon stops first.
+    async fn until_startable(&self, adapters: &Adapters, stop: &CancellationToken) -> bool {
+        while !self.startable(adapters) {
+            tokio::select! {
+                () = stop.cancelled() => return false,
+                () = self.host.connected() => {}
+            }
+        }
+        true
+    }
 }
 
 /// The tasks of every configured agent.
@@ -117,39 +216,43 @@ pub struct AgentWorker {
 
 impl AgentWorker {
     /// Start the adapters of `context`'s agents as its active configuration has them.
-    /// `serves_other_account` is the system install (§17.5): its local API answers the operator's
-    /// account alone, so an agent started under the service's own could never use it.
-    pub async fn start(context: Arc<DispatchContext>, serves_other_account: bool) -> Result<Self> {
+    pub async fn start(context: Arc<DispatchContext>, host: Host) -> Result<Self> {
         let config = context.config.active()?;
         let mut worker = Self {
             stop: CancellationToken::new(),
             tasks: JoinSet::new(),
         };
+        #[cfg(target_os = "linux")]
+        if let Host::Session(starter) = &host {
+            let listening = starter.clone().listen(context.clone(), worker.stop.clone());
+            worker.tasks.spawn(listening);
+        }
         let slots = Arc::new(Semaphore::new(config.activation_concurrency()));
         let mut local = vec![(
             context.endpoint()?,
             context.state_dir.clone(),
             config.agent().cloned(),
+            None,
         )];
         let mut configured = config.agents().clone();
         for (runtime, state_dir) in context.agents.bindings().await {
             let name = crate::api::agent_name(&state_dir);
             let agent = configured
                 .remove(&runtime.principal().to_string())
-                .or_else(|| configured.remove(&name?));
-            local.push((runtime, state_dir, agent));
+                .or_else(|| configured.remove(name.as_deref()?));
+            local.push((runtime, state_dir, agent, Some(name.unwrap_or_default())));
         }
         for agent in configured.keys() {
             tracing::warn!(%agent, "an agent is configured that does not exist here");
         }
         let confinement =
-            confinement(local.iter().filter_map(|(_, _, agent)| agent.as_ref())).await;
-        for (runtime, state_dir, config) in local {
+            confinement(local.iter().filter_map(|(_, _, agent, _)| agent.as_ref())).await;
+        for (runtime, state_dir, config, name) in local {
             // Whatever is configured now, a run an earlier daemon left has to be settled.
             let Some(config) = config else {
-                let stop = worker.stop.clone();
+                let (stop, host) = (worker.stop.clone(), host.clone());
                 worker.tasks.spawn(async move {
-                    settle_earlier(&runtime, &state_dir, &stop).await;
+                    settle_earlier(&runtime, &host, &state_dir, &stop).await;
                 });
                 continue;
             };
@@ -157,9 +260,14 @@ impl AgentWorker {
                 runtime,
                 state_dir,
                 config,
+                host: host.clone(),
+                name,
             };
-            let obstacle = if serves_other_account {
-                Some("the system install starts no agent under its service account".to_owned())
+            let obstacle = if !host.is_here() {
+                // This file can be written through the service's API, and by the service.
+                agent.config.command.is_some().then(|| {
+                    "on a system install its `command` and `workspace` belong in the operator's own agents.toml, and not in the service's configuration".to_owned()
+                })
             } else if !agent.config.confined {
                 None
             } else if agent
@@ -191,8 +299,12 @@ impl AgentWorker {
     ) {
         let endpoint = agent.runtime.endpoint();
         endpoint.set_wake_ceiling(agent.config.wake);
-        let (view, activates) = plan(agent.runtime.principal(), &agent.config, obstacle);
+        let named = agent.config.command.is_some() || !agent.host.is_here();
+        let (view, activates) = plan(agent.runtime.principal(), &agent.config, named, obstacle);
         context.lifecycle.adapters.set(view);
+        if activates {
+            agent.startable(&context.lifecycle.adapters);
+        }
         if agent.config.file_drop.is_some() {
             self.tasks.spawn(file_drop::run(
                 context.clone(),
@@ -203,7 +315,7 @@ impl AgentWorker {
         }
         let (context, slots, stop) = (context.clone(), slots.clone(), self.stop.clone());
         self.tasks.spawn(async move {
-            settle_earlier(&agent.runtime, &agent.state_dir, &stop).await;
+            settle_earlier(&agent.runtime, &agent.host, &agent.state_dir, &stop).await;
             if activates {
                 activate(context, agent, slots, stop).await;
             }
@@ -249,28 +361,42 @@ async fn confinement<'a>(
     Err("agent confinement is not built for this platform".into())
 }
 
-/// The tier an agent really has, and whether a wake starts its command. `obstacle` says why it
-/// cannot be started here.
-fn plan(
-    principal: PrincipalId,
-    config: &AgentConfig,
-    obstacle: Option<String>,
-) -> (dto::AdapterView, bool) {
-    let wanted = matches!(config.wake_tier, WakeTier::C | WakeTier::D) && config.command.is_some();
-    let activates = wanted && obstacle.is_none();
-    let reason = match obstacle {
-        Some(obstacle) if wanted => Some(format!("the agent is not started: {obstacle}")),
-        _ if config.wake_tier == WakeTier::C => Some(
-            "no signed release record lists a harness configuration for tier C in this build"
-                .to_owned(),
-        ),
-        _ => None,
-    };
-    let unavailable = reason.map(|reason| dto::AdapterRefusal {
+/// Why the tier in `config` is not the one in use.
+fn refusal(config: &AgentConfig, reason: String) -> dto::AdapterRefusal {
+    dto::AdapterRefusal {
         wake_tier: config.wake_tier,
         outcome: Outcome::CapabilityAbsent,
         reason,
-    });
+    }
+}
+
+fn no_tier_c(config: &AgentConfig) -> Option<dto::AdapterRefusal> {
+    (config.wake_tier == WakeTier::C).then(|| {
+        refusal(
+            config,
+            "no signed release record lists a harness configuration for tier C in this build"
+                .to_owned(),
+        )
+    })
+}
+
+/// The tier an agent really has, and whether a wake starts its command. `named` says that there is
+/// one to start, or that its host knows it; `obstacle` why it cannot be started.
+fn plan(
+    principal: PrincipalId,
+    config: &AgentConfig,
+    named: bool,
+    obstacle: Option<String>,
+) -> (dto::AdapterView, bool) {
+    let wanted = matches!(config.wake_tier, WakeTier::C | WakeTier::D) && named;
+    let activates = wanted && obstacle.is_none();
+    let unavailable = match obstacle {
+        Some(obstacle) if wanted => Some(refusal(
+            config,
+            format!("the agent is not started: {obstacle}"),
+        )),
+        _ => no_tier_c(config),
+    };
     let mut view = unconfigured(principal);
     view.wake = config.wake;
     view.wake_tier = match config.wake_tier {
@@ -293,17 +419,22 @@ fn directory(state_dir: &Path, run: ActivationId) -> PathBuf {
 
 /// Settle the run an earlier daemon left open. Until its keeper has ended the agent nothing
 /// else starts, so one wake never has two agents at once.
-async fn settle_earlier(runtime: &EndpointRuntime, state_dir: &Path, stop: &CancellationToken) {
+async fn settle_earlier(
+    runtime: &EndpointRuntime,
+    host: &Host,
+    state_dir: &Path,
+    stop: &CancellationToken,
+) {
     let endpoint = runtime.endpoint();
     loop {
         let settled = async {
             let Some(run) = endpoint.open_activation().await.map_err(domain)? else {
                 return Ok(true);
             };
-            let directory = directory(state_dir, run.id);
-            let end = match recover(&directory).map_err(domain)? {
+            let found = host.find(state_dir, run.id).await?;
+            let end = match found.state {
                 Recovered::Ending => return Ok(false),
-                Recovered::NotStarted if run.started && !directory.exists() => {
+                Recovered::NotStarted if run.started && !found.recorded => {
                     // The launch was authorized and its record is gone: the agent may have run.
                     ActivationEnd::Failed(Outcome::Failed)
                 }
@@ -315,7 +446,7 @@ async fn settle_earlier(runtime: &EndpointRuntime, state_dir: &Path, stop: &Canc
                 .finish_activation(run.id, end)
                 .await
                 .map_err(domain)?;
-            discard(&directory);
+            host.discard(state_dir, run.id).await;
             Ok::<_, Error>(true)
         }
         .await;
@@ -373,6 +504,10 @@ async fn activate(
     };
     let mut faults = 0;
     while !stop.is_cancelled() {
+        // Wakes wait in the inbox until something can start the agent.
+        if !agent.until_startable(&adapters, &stop).await {
+            return;
+        }
         let waiting = endpoint.dispatch_waiting().await.unwrap_or_else(|error| {
             tracing::warn!(outcome = %error.outcome(), "an agent's inbox is not readable");
             false
@@ -418,7 +553,8 @@ async fn activate(
             }
             Err(error) => {
                 tracing::warn!(outcome = %error.outcome(), context = error.context(), "agent activation failed");
-                settle_earlier(&agent.runtime, &agent.state_dir, &stop).await;
+                agent.startable(&adapters);
+                settle_earlier(&agent.runtime, &agent.host, &agent.state_dir, &stop).await;
                 faults += 1;
                 rest(&stop, faults).await;
             }
@@ -499,7 +635,7 @@ async fn run_once(
         .finish_activation(run, end.settlement)
         .await
         .map_err(domain)?;
-    discard(&directory(&agent.state_dir, run));
+    agent.host.discard(&agent.state_dir, run).await;
     if let Some(ended) = end.run {
         if let Some(outcome) = ended.failure() {
             tracing::warn!(%run, %outcome, detail = ended.describe(), "an agent run failed");
@@ -556,6 +692,73 @@ impl Ended {
     }
 }
 
+/// A run that is ready to start, for its host.
+enum Ready {
+    Here(Activation, std::process::Command),
+    #[cfg(target_os = "linux")]
+    Session(Arc<starter::Starter>, Box<starter::Order>),
+}
+impl Ready {
+    /// Start it. The inner error is why its host did not; the run's own record then decides
+    /// whether the agent can have run.
+    async fn launch(self) -> Result<std::result::Result<Process, String>> {
+        match self {
+            Self::Here(activation, keeper) => {
+                Ok(
+                    tokio::task::spawn_blocking(move || activation.launch(keeper))
+                        .await
+                        .map_err(|_| Error::refused(Outcome::Failed, "agent launch task"))?
+                        .map(Process::Here)
+                        .map_err(|error| format!("its keeper could not start: {error}")),
+                )
+            }
+            #[cfg(target_os = "linux")]
+            Self::Session(starter, order) => {
+                let run = order.run;
+                Ok(starter
+                    .start(order)
+                    .await?
+                    .map(|()| Process::Session(starter, run)))
+            }
+        }
+    }
+}
+
+/// A run in progress, wherever it is.
+enum Process {
+    Here(Run),
+    #[cfg(target_os = "linux")]
+    Session(Arc<starter::Starter>, ActivationId),
+}
+impl Process {
+    async fn poll(&mut self) -> Result<Recovered> {
+        match self {
+            Self::Here(run) => run.poll().map_err(domain),
+            #[cfg(target_os = "linux")]
+            Self::Session(starter, run) => Ok(starter.find(*run).await?.state),
+        }
+    }
+    /// The class its construction earns, where this daemon's own keeper built it. What another
+    /// account says of itself earns none.
+    fn class(&self) -> Option<RunClass> {
+        match self {
+            Self::Here(run) => run.class(),
+            #[cfg(target_os = "linux")]
+            Self::Session(..) => None,
+        }
+    }
+    async fn stop(&mut self) -> Result<()> {
+        match self {
+            Self::Here(run) => {
+                run.stop();
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            Self::Session(starter, run) => starter.stop(*run).await,
+        }
+    }
+}
+
 /// The briefing and the settings of a run, and the messages its briefing shows.
 async fn prepare(
     context: &Arc<DispatchContext>,
@@ -563,7 +766,7 @@ async fn prepare(
     run: ActivationId,
     wakes: &[WokenMessage],
     token: &rtk_ipc::ClientToken,
-) -> Result<(Activation, Vec<rtk_types::MessageRef>)> {
+) -> Result<(Ready, Vec<rtk_types::MessageRef>)> {
     let briefing = briefing::assemble(
         context,
         &agent.runtime,
@@ -573,15 +776,39 @@ async fn prepare(
         RUN_LIMIT,
     )
     .await?;
-    let activation = Activation::authorize(
+    let authorized = Authorized::by(
         agent.runtime.principal(),
         wakes.iter().map(|wake| &wake.evidence),
-        settings(context, agent, token).await?,
         &briefing,
-        directory(&agent.state_dir, run),
     )
     .map_err(domain)?;
-    Ok((activation, briefing.shown))
+    let ready = match &agent.host {
+        Host::Here => Ready::Here(
+            authorized.with(
+                settings(context, agent, token).await?,
+                directory(&agent.state_dir, run),
+            ),
+            keeper(&std::env::current_exe()?),
+        ),
+        #[cfg(target_os = "linux")]
+        Host::Session(starter) => {
+            // Once the run counts as started, a session that is gone counts against its wakes.
+            starter.pulse().await?;
+            Ready::Session(
+                starter.clone(),
+                Box::new(starter::Order {
+                    run,
+                    agent: agent.runtime.principal(),
+                    name: agent.name.clone(),
+                    authorized,
+                    credential: token.authorization_header().as_str().to_owned(),
+                    limit_ms: agent.config.run_limit.as_millis(),
+                    excluded_cores: excluded_cores(context).await?,
+                }),
+            )
+        }
+    };
+    Ok((ready, briefing.shown))
 }
 
 async fn launch_and_wait(
@@ -594,33 +821,30 @@ async fn launch_and_wait(
 ) -> Result<Ended> {
     let endpoint = agent.runtime.endpoint();
     let id = token.id();
-    let (activation, shown) = match prepare(context, agent, run, wakes, &token).await {
+    let (ready, shown) = match prepare(context, agent, run, wakes, &token).await {
         Ok(prepared) => prepared,
         // A message that cannot be read is named as that in the briefing, so what fails here is
         // the store, the custodian or the configuration.
         Err(error) => return Ok(Ended::fault(format!("it could not be prepared: {error}"))),
     };
     drop(token);
-    let keeper = keeper()?;
     rtk_env::failpoint!("agent.prepared").map_err(domain)?;
     endpoint
         .start_activation(run, shown)
         .await
         .map_err(domain)?;
     rtk_env::failpoint!("agent.authorized").map_err(domain)?;
-    let launched = tokio::task::spawn_blocking(move || activation.launch(keeper))
-        .await
-        .map_err(|_| Error::refused(Outcome::Failed, "agent launch task"))?;
-    let mut process: Run = match launched {
+    let mut process = match ready.launch().await? {
         Ok(process) => process,
-        Err(error) => {
+        Err(reason) => {
             // The run's own record decides whether the agent can have run.
-            return match recover(&directory(&agent.state_dir, run)).map_err(domain)? {
-                Recovered::NotStarted => {
-                    Ok(Ended::fault(format!("its keeper could not start: {error}")))
-                }
+            return match agent.host.find(&agent.state_dir, run).await?.state {
+                Recovered::NotStarted => Ok(Ended::fault(reason)),
                 Recovered::Ended(end) => Ok(Ended::of(end, None)),
-                Recovered::Ending => Err(domain(error)),
+                Recovered::Ending => Err(Error::Explained {
+                    outcome: Outcome::Failed,
+                    reason,
+                }),
             };
         }
     };
@@ -628,7 +852,7 @@ async fn launch_and_wait(
     let mut class = None;
     let mut stopping = None;
     loop {
-        match process.poll().map_err(domain)? {
+        match process.poll().await? {
             Recovered::Ended(end) => {
                 return Ok(Ended::of(end, class.or_else(|| process.class())));
             }
@@ -655,7 +879,7 @@ async fn launch_and_wait(
         match stopping {
             None => tokio::select! {
                 () = stop.cancelled() => {
-                    process.stop();
+                    process.stop().await?;
                     stopping = Some(tokio::time::Instant::now() + STOP);
                 }
                 () = tokio::time::sleep(POLL) => {}
@@ -668,15 +892,15 @@ async fn launch_and_wait(
     }
 }
 
-/// The keeper: this binary, re-executed. It inherits nothing it does not need.
-fn keeper() -> Result<std::process::Command> {
-    let mut keeper = std::process::Command::new(std::env::current_exe()?);
+/// The keeper: this `executable`, run again. It inherits nothing it does not need.
+fn keeper(executable: &Path) -> std::process::Command {
+    let mut keeper = std::process::Command::new(executable);
     keeper
         .arg("agent-keeper")
         .env_clear()
         .envs(crate::process::child_environment())
         .stderr(std::process::Stdio::inherit());
-    Ok(keeper)
+    keeper
 }
 
 async fn settings(
@@ -688,11 +912,39 @@ async fn settings(
     let (Some(command), Some(workspace)) = (&config.command, &config.workspace) else {
         return Err(Error::malformed("agent command"));
     };
-    let socket = context.config.active()?.api_socket(&context.state_dir);
+    Ok(RunSettings {
+        command: command.clone(),
+        workspace: workspace.clone(),
+        confined: config.confined,
+        limit_ms: config.run_limit.as_millis(),
+        environment: launch_environment(
+            &config.pass_environment,
+            &context.config.active()?.api_socket(&context.state_dir),
+            token.authorization_header().as_str(),
+        )?,
+        excluded_cores: if config.confined {
+            excluded_cores(context).await?
+        } else {
+            Vec::new()
+        },
+    })
+}
+
+/// The cores a confined agent may not run on (§7.11 T-CELL).
+async fn excluded_cores(context: &DispatchContext) -> Result<Vec<usize>> {
+    match &context.custodian {
+        Some(peer) => Ok(peer.describe().await?.cell_cores),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// An agent's whole environment: what every program needs of this process's own, what the
+/// operator names in `passed`, and the run's `credential` for the local API at `socket`.
+fn launch_environment(passed: &[String], socket: &Path, credential: &str) -> Result<Environment> {
     let mut environment = Vec::new();
     for name in ["PATH", "HOME", "USER", "LANG", "LC_ALL"]
         .into_iter()
-        .chain(config.pass_environment.iter().map(String::as_str))
+        .chain(passed.iter().map(String::as_str))
     {
         if let Ok(value) = std::env::var(name) {
             environment.push((name.to_owned(), value));
@@ -709,22 +961,8 @@ async fn settings(
             .ok_or_else(|| Error::malformed("local API socket path"))?
             .to_owned(),
     ));
-    environment.push((
-        "RTK_API_TOKEN".into(),
-        token.authorization_header().as_str().to_owned(),
-    ));
-    let excluded_cores = match (&context.custodian, config.confined) {
-        (Some(peer), true) => peer.describe().await?.cell_cores,
-        _ => Vec::new(),
-    };
-    Ok(RunSettings {
-        command: command.clone(),
-        workspace: workspace.clone(),
-        confined: config.confined,
-        limit_ms: config.run_limit.as_millis(),
-        environment: Environment(environment),
-        excluded_cores,
-    })
+    environment.push(("RTK_API_TOKEN".into(), credential.to_owned()));
+    Ok(Environment(environment))
 }
 
 fn domain(error: impl HasOutcome) -> Error {

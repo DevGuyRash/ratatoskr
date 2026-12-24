@@ -36,6 +36,9 @@ pub(crate) use installation::{cell_init, veiled_programs};
 pub const PREFIX: &str = "/opt/ratatoskr";
 /// Root-owned configuration, signed records and the installation receipt.
 pub const CONFIGURATION: &str = "/etc/ratatoskr";
+/// The user unit of the starter (§17.5). It runs in the session of an account that enables it, as
+/// that account, and never by the installation's own doing.
+pub const STARTER_UNIT: &str = "rtkd-starter.service";
 /// The dedicated system user of every custodian (§17.5).
 pub const CUSTODIAN_USER: &str = "rtk-custodian";
 /// The §17.5 row a system install's custodian constructs, as `rtk_labels::platform` names it.
@@ -91,6 +94,10 @@ impl Service {
     /// The local API socket its operator reaches it by.
     pub fn api_socket(self) -> PathBuf {
         Path::new("/run").join(self.user()).join("rtkd.sock")
+    }
+    /// The socket on which it takes in the starter its operator runs ([`crate::agent::starter`]).
+    pub fn starter_socket(self) -> PathBuf {
+        Path::new("/run").join(self.user()).join("starter.sock")
     }
     /// The state of the custodian that serves it, inside [`custody_root`].
     pub fn custodian_state(self) -> PathBuf {
@@ -279,6 +286,12 @@ impl SystemInstall {
                 .text(),
             });
         }
+        files.push(InstallFile {
+            relative_path: Path::new("systemd/user").join(STARTER_UNIT),
+            text: format!(
+                "[Unit]\nDescription=Ratatoskr starter of the agents that messages wake\nConditionPathExists={executable}\nStartLimitIntervalSec=0\n\n[Service]\nExecStart={executable} agent-starter\nRestart=always\nRestartSec=2s\nTimeoutStopSec=20s\n\n[Install]\nWantedBy=default.target\n"
+            ),
+        });
         files.push(InstallFile {
             relative_path: "sysusers.d/ratatoskr.conf".into(),
             text: users,
