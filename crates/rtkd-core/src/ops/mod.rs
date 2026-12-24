@@ -723,6 +723,44 @@ fn verification_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceVerificati
     }
 }
 
+/// What a server's word that it knows no such member is worth (PRD §4.6, §7.7).
+pub(crate) const ONLY_THE_SERVER_SAYS: &str = "The server answers that it knows no such space, or not this device in it. Only the server says so: this device has seen no removal that a member signed. Either the server lost its record, or you were removed and it does not show the proof, or it is lying. Ask a member of the space. Until this is settled this device still counts as a member, and nothing you write there goes out.";
+
+/// How this device was taken out of a space, with what of it is certain.
+pub(crate) fn removal_view(removal: &rtk_sdk::Removal) -> rtk_api::dto::SpaceRemoval {
+    use rtk_sdk::RemovalCause as Cause;
+    let rtk_sdk::Removal::Signed(signed) = removal else {
+        return rtk_api::dto::SpaceRemoval {
+            signed: false,
+            by: None,
+            at: None,
+            meaning: ONLY_THE_SERVER_SAYS.into(),
+        };
+    };
+    let what = match signed.cause {
+        Cause::Left => {
+            "You asked to leave this space, and a member's device signed the change that took you out."
+        }
+        Cause::Removed => {
+            "A member removed this device from the space and signed that. This device checked the signature, and that the member was allowed to."
+        }
+        Cause::OwnDevice => {
+            "Another of your devices removed this one from the space and signed that. If that was not you, check your devices."
+        }
+        Cause::Ended => {
+            "The other side left this conversation and signed that, which ends it for both."
+        }
+    };
+    rtk_api::dto::SpaceRemoval {
+        signed: true,
+        by: Some(signed.by),
+        at: Some(signed.at),
+        meaning: format!(
+            "{what} The time is the server's word. What this device received before stays readable here. To come back you need a new invitation."
+        ),
+    }
+}
+
 pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
     rtk_api::dto::SpaceView {
         label_text: info.label_text.clone(),
@@ -746,6 +784,7 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
         introductions_held: Vec::new(),
         size_buckets: info.size_buckets.clone(),
         removed: info.state == rtk_sdk::SpaceState::Removed,
+        removal: info.removal.as_ref().map(removal_view),
         closed: info.closed.map(|closed| rtk_api::dto::SpaceClosed {
             by: closed.closer,
             at: closed.at,

@@ -117,6 +117,10 @@ pub struct DaemonStatus {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(with = "Vec<Via<SpaceId>>")]
     pub rejoining: Vec<SpaceId>,
+    /// Spaces that this device was taken out of and learned so within the last week, and those whose
+    /// server says so without showing a member's signature. Absent while there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removals: Vec<RemovedFrom>,
     /// Organizations whose root is another at the server than here (PRD §18.6). Absent while they
     /// agree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -129,6 +133,15 @@ pub struct DaemonStatus {
     /// trusted. Absent while it counts, or none is installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partners_refused: Option<PartnersRefused>,
+}
+
+/// A space this device was taken out of, or whose server says so.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RemovedFrom {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub name: String,
+    pub removal: super::SpaceRemoval,
 }
 
 /// An organization of another server that the administrator trusts (PRD §18.1).

@@ -448,6 +448,13 @@ impl Endpoint {
                 .denials
                 .push(rtk_explain::explain::Denial::Outcome(outcome.clone()));
         }
+        if observed.entry.status == crate::HistoryStatus::Own
+            && let Some(outcome) = self.denial(reference).await?
+        {
+            trace
+                .denials
+                .push(rtk_explain::explain::Denial::Outcome(outcome));
+        }
         if observed.entry.status == crate::HistoryStatus::Burned {
             trace
                 .denials

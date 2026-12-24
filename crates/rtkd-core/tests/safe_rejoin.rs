@@ -203,6 +203,17 @@ async fn a_device_removed_while_its_daemon_was_off_attaches_and_learns_of_it() {
     let client = bob.sequencer().await.unwrap();
     eventually(async || client.refresh_authority().await.ok()).await;
     bob.endpoint().require_fresh_authority().await.unwrap();
+    // The daemon says so by itself, and who signed it.
+    let daemon = api::Api::start(&bob_dir, bob.clone()).await;
+    let status = daemon.call::<rtk_api::ops::DaemonStatus>(&rtk_api::dto::Empty {});
+    let removals = api::completed(status.await).removals;
+    let [removed] = &removals[..] else {
+        panic!("{removals:?}");
+    };
+    assert_eq!(removed.space, space);
+    assert!(removed.removal.signed);
+    assert_eq!(removed.removal.by, Some(alice.principal()));
+    daemon.close().await;
     drop((a, client, alice, bob, members));
     broker.shutdown().await;
 }

@@ -40,6 +40,7 @@ use crate::facts;
 use crate::keys::{SealedLocal, seal_local};
 use crate::outbox::{self, Compose, OutboxId};
 use crate::permission;
+use crate::removal::RemovalCause;
 use crate::store::{Tx, kind};
 
 /// What kind of space this is.
@@ -5026,26 +5027,17 @@ pub(crate) fn commit_accepted(
             });
         }
         CommitPurpose::Remove { device } => {
-            let leaving_direct = if matches!(record.group.membership, MembershipLock::Pair(..)) {
-                match facts::principal_of(ctx.tx, *device)? {
-                    Some(principal) => crate::space_management::self_remove_requested(
-                        ctx.tx, space, principal, *device,
-                    )?,
-                    None => false,
-                }
-            } else {
-                false
-            };
-            if *device == me.device || leaving_direct {
-                let removal = crate::removal::SignedRemoval {
-                    by: me.principal,
-                    cause: match *device == me.device {
-                        true => crate::removal::RemovalCause::Left,
-                        false => crate::removal::RemovalCause::Ended,
-                    },
-                    at,
-                };
-                crate::removal::note(ctx.tx, space, removal)?;
+            let mut removal = (*device == me.device).then_some((me.principal, RemovalCause::Left));
+            if matches!(record.group.membership, MembershipLock::Pair(..))
+                && let Some(principal) = facts::principal_of(ctx.tx, *device)?
+                && crate::space_management::self_remove_requested(
+                    ctx.tx, space, principal, *device,
+                )?
+            {
+                removal.get_or_insert((principal, RemovalCause::Ended));
+            }
+            if let Some((by, cause)) = removal {
+                crate::removal::note(ctx, space, by, cause, at)?;
                 record.state = SpaceState::Removed;
                 crate::links::left(ctx, space)?;
             }
@@ -5273,31 +5265,32 @@ pub(crate) fn record_commit(
         }
     }
     let me = ctx.inner.device;
-    let mut leaving_direct = false;
+    let mut ended_by = None;
     if matches!(record.group.membership, MembershipLock::Pair(..)) {
         for removed in &summary.removes {
             if let Some(principal) = facts::principal_of(ctx.tx, removed.device)? {
-                leaving_direct |= crate::space_management::self_remove_requested(
+                if crate::space_management::self_remove_requested(
                     ctx.tx,
                     space,
                     principal,
                     removed.device,
-                )?;
+                )? {
+                    ended_by = Some(principal);
+                }
             }
         }
     }
     let removed = summary.self_removed || summary.removes.iter().any(|r| r.device == me);
-    if removed || leaving_direct {
-        let removal = crate::removal::SignedRemoval {
-            by: summary.committer.principal,
-            cause: match (record.state, removed) {
-                (SpaceState::Leaving, _) => crate::removal::RemovalCause::Left,
-                (_, true) => crate::removal::RemovalCause::Removed,
-                (_, false) => crate::removal::RemovalCause::Ended,
-            },
-            at: admitted_at,
-        };
-        crate::removal::note(ctx.tx, space, removal)?;
+    let (own, committer) = (ctx.principal()?, summary.committer.principal);
+    let removal = match ended_by {
+        _ if removed && record.state == SpaceState::Leaving => Some((own, RemovalCause::Left)),
+        _ if removed && committer == own => Some((own, RemovalCause::OwnDevice)),
+        _ if removed => Some((committer, RemovalCause::Removed)),
+        Some(principal) => Some((principal, RemovalCause::Ended)),
+        None => None,
+    };
+    if let Some((by, cause)) = removal {
+        crate::removal::note(ctx, space, by, cause, admitted_at)?;
         record.state = SpaceState::Removed;
         crate::links::left(ctx, space)?;
     }

@@ -9,6 +9,7 @@
 use rtk_types::{PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
+use crate::endpoint::Ctx;
 use crate::space::{SpaceRecord, SpaceState};
 use crate::store::Tx;
 use crate::{Result, contradiction};
@@ -29,12 +30,14 @@ pub enum Removal {
 /// A removal that a member signed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedRemoval {
-    /// Who signed it.
+    /// Who removed this device, or who ended the space for both by leaving it.
     pub by: PrincipalId,
     /// What it carries out.
     pub cause: RemovalCause,
     /// When it was sequenced. The broker alone dates it.
     pub at: Timestamp,
+    /// When this device learned of it.
+    pub learned_at: Timestamp,
 }
 
 /// What a removal of this device carries out.
@@ -42,14 +45,29 @@ pub struct SignedRemoval {
 pub enum RemovalCause {
     /// This principal asked to leave.
     Left,
-    /// Somebody removed this device without its asking.
+    /// Another member removed this device.
     Removed,
+    /// Another device of this principal removed this one.
+    OwnDevice,
     /// The other side left a direct space, which ends it for both.
     Ended,
 }
 
-pub(crate) fn note(tx: &Tx<'_>, space: SpaceId, removal: SignedRemoval) -> Result<()> {
-    tx.put(REMOVAL, space.as_bytes(), &removal)
+/// A signed commit sequenced `at` that time takes this device out of `space`.
+pub(crate) fn note(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    by: PrincipalId,
+    cause: RemovalCause,
+    at: Timestamp,
+) -> Result<()> {
+    let removal = SignedRemoval {
+        by,
+        cause,
+        at,
+        learned_at: ctx.now,
+    };
+    ctx.tx.put(REMOVAL, space.as_bytes(), &removal)
 }
 
 /// This device is in `space` again, or gave it up by itself: an earlier removal is over.

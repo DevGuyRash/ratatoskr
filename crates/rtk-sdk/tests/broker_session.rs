@@ -155,6 +155,123 @@ async fn a_client_that_starts_sending_works_on_in_the_spaces_it_had() {
     close_broker_client(a).await;
 }
 
+/// Alice asks for something and goes away. Bob refuses it, Carol receives it and leaves the space
+/// after that. Alice hears of all three when she is back (PRD §6.4, §9.2), although neither of the
+/// others is connected then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sender_that_was_away_learns_of_refusals_and_receipts() {
+    let world = Deployment::start().await;
+    let alice = member(&world, 7381).await;
+    let bob = member(&world, 7382).await;
+    let carol = member(&world, 7383).await;
+    for (one, other) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
+        introduce(one, other).await;
+    }
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let c = world.client(&carol).await;
+    let space = world.team((&alice, &a), &[(&bob, &b), (&carol, &c)]).await;
+    close_broker_client(b).await;
+    close_broker_client(c).await;
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
+    let from_alice = ConsentRule::new(
+        ConsentSubject::Principal(alice.principal),
+        ConsentAction::Dispatch,
+        ConsentDecision::Deny,
+        None,
+        ConsentScope::Global,
+        None,
+        false,
+        None,
+        None,
+    );
+    let kept = [
+        ConsentAction::Contact,
+        ConsentAction::Admission,
+        ConsentAction::Dispatch,
+        ConsentAction::Wake,
+    ];
+    let narrowed = bob.narrow_consent(&world.pki, vec![from_alice.unwrap()], &kept);
+    narrowed.await;
+
+    let right = rtk_policy::Right::new("send").unwrap();
+    let hour = DurationMs::from_hours(1);
+    let key = alice.endpoint.device_key();
+    let capability = alice
+        .endpoint
+        .grant_capability(space, key, [right].into(), hour);
+    let request = rtk_sdk::RequestSpec {
+        space,
+        thread: alice.endpoint.space_info(space).await.unwrap().main_thread,
+        op: "send".into(),
+        args: Vec::new(),
+        capability: capability.await.unwrap(),
+        deadline: alice.endpoint.now().saturating_add(hour),
+        parent: None,
+        audience: rtk_proto::Audience::ThreadSubscribers,
+        wake: rtk_types::WakeLevel::None,
+        wake_targets: Default::default(),
+    };
+    let (id, _) = alice.endpoint.request(request).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let asked = alice.endpoint.sent_ref(id).await.unwrap();
+    close_broker_client(a).await;
+    assert_eq!(alice.endpoint.denial(asked).await.unwrap(), None);
+
+    let b = BrokerClient::start(bob.endpoint.clone(), world.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), world.connector());
+    for (member, status) in [
+        (
+            &bob,
+            rtk_sdk::HistoryStatus::Denied(Outcome::DeclinedByExecutor),
+        ),
+        (&carol, rtk_sdk::HistoryStatus::Validated),
+    ] {
+        eventually(&member.endpoint, || async {
+            let entry = member.endpoint.history_entry(asked).await.unwrap();
+            entry.is_some_and(|entry| entry.status == status)
+        })
+        .await;
+        let held = records(member);
+        eventually(&member.endpoint, || async {
+            count(&held, "receipt-out") + count(&held, "denial-out") == 0
+        })
+        .await;
+    }
+    carol.endpoint.request_space_leave(space).await.unwrap();
+    eventually(&carol.endpoint, || async {
+        let info = carol.endpoint.space_info(space).await.unwrap();
+        info.state == rtk_sdk::SpaceState::Removed
+    })
+    .await;
+    let left = carol.endpoint.space_info(space).await.unwrap().removal;
+    let Some(rtk_sdk::Removal::Signed(left)) = left else {
+        panic!("{left:?}");
+    };
+    assert_eq!(left.cause, rtk_sdk::RemovalCause::Left);
+    b.close().await;
+    c.close().await;
+
+    let a = BrokerClient::start(alice.endpoint.clone(), world.connector());
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.denial(asked).await.unwrap() == Some(Outcome::DeclinedByExecutor)
+    })
+    .await;
+    eventually(&alice.endpoint, || async {
+        let receipts = alice.endpoint.receipts(asked).await.unwrap();
+        [bob.device, carol.device].iter().all(|device| {
+            receipts.iter().any(|receipt| {
+                receipt.issuer() == rtk_proto::Issuer::Device(*device)
+                    && receipt.kind() == rtk_proto::ReceiptKind::DeliveredToEndpoint
+            })
+        })
+    })
+    .await;
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    assert!(!info.devices.contains(&carol.device), "she left before");
+    a.close().await;
+}
+
 /// Bob wrote something while he was away, and more happened than one read brings: at the end of it Alice
 /// took his right to write. What he wrote does not leave before he has read that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
