@@ -216,6 +216,11 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
         .await,
     )
     .unwrap();
+    let (bobs_old, bobs_lost) = (
+        env.org.device_of(bob_id.principal),
+        env.org.device_of(bob_id.principal),
+    );
+    open_or_refusal::<AuthorityAck>(&bob.call(&revoke(&bobs_old)).await).unwrap();
     // The log as the backup will hold it.
     let enrolled = kt_entry_of(
         laptop_id.principal,
@@ -288,7 +293,9 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     let seen = cosigned(&env, process.addr, grown_log.size).await;
     let mut laptop = Client::connect(process.addr, &env.ca, &laptop_id).await;
     let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
-    // A space nobody witnessed yet: the last heads were published before it existed.
+    // Nobody has witnessed what follows: another removal, and a new space.
+    let earlier = store.objects.lock().unwrap().clone();
+    open_or_refusal::<AuthorityAck>(&bob.call(&revoke(&bobs_lost)).await).unwrap();
     let (late, _) = space_with(&mut laptop, &mut [&mut bob]).await;
     let mut process = process;
     process.kill();
@@ -321,16 +328,55 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
 
     std::fs::remove_dir_all(&state).unwrap();
     copy_directory(&backup, &state);
-    std::fs::write(
-        &config,
-        witnessed.replace(
-            "[journal]\n",
-            &format!("[journal]\nwitnessed_heads = \"{}\"\n", heads.display()),
-        ),
-    )
-    .unwrap();
+    let with_heads = witnessed.replace(
+        "[journal]\n",
+        &format!("[journal]\nwitnessed_heads = \"{}\"\n", heads.display()),
+    );
+    std::fs::write(&config, &with_heads).unwrap();
+
+    // Whoever holds the bucket's write credential would conceal them: they put back the versions
+    // from before, which the broker once wrote for that very place (§19).
+    let whole = store.objects.lock().unwrap().clone();
+    let bobs = format!(
+        "{}/head",
+        scope_path(
+            "/bucket/journals",
+            rtk_proto::Scope::Principal(bob_id.principal)
+        )
+    );
+    for name in [bobs, "/bucket/journals/authority/scopes".to_owned()] {
+        store
+            .objects
+            .lock()
+            .unwrap()
+            .insert(name.clone(), earlier[&name].clone());
+        let concealed = Process::spawn(&config, None, true).await;
+        assert_eq!(concealed.mode, "FailClosed", "{name}");
+        let lines = concealed.lines.clone();
+        concealed.stop().await;
+        let object = name.strip_prefix("/bucket/journals/authority/").unwrap();
+        assert!(
+            lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.starts_with("journal-failure authority") && line.contains(object)),
+            "{name}: {lines:?}"
+        );
+        *store.objects.lock().unwrap() = whole.clone();
+        std::fs::remove_dir_all(&state).unwrap();
+        copy_directory(&backup, &state);
+        std::fs::write(&config, &with_heads).unwrap();
+    }
     let restored = Process::spawn(&config, None, true).await;
     assert_eq!(restored.mode, "Serving", "both journals are complete");
+    assert_eq!(
+        Client::establish(restored.addr, &env.ca, &bobs_lost, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::PolicyDenied),
+        "the removal that nobody had witnessed is in force"
+    );
     // The log is the one the witnesses and members saw, not the backup's.
     let current = checkpoint(&env, restored.addr).await;
     assert_eq!(current.head(), seen.head());

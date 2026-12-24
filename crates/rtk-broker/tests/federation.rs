@@ -2916,8 +2916,8 @@ async fn fail_closed_relay(env: Env) {
             .unwrap(),
         ])
         .await;
-    let recovered: rtk_broker::blob::BlobChunk = open_or_refusal(&frames[0]).unwrap();
-    assert_eq!(recovered.chunk, chunk);
+    // The broker between them relays cursor reads only until its own journals are complete.
+    assert_eq!(refused(&frames[0]), restore_refusal);
     alice.close().await;
     h.stop().await;
     r.stop().await;
