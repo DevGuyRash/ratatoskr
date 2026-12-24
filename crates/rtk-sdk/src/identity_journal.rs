@@ -1361,12 +1361,14 @@ enum Submission {
 impl Endpoint {
     /// Journal one of this principal's identity events at its sequencer, record the receipt
     /// and broadcast the event into every space it belongs to. The event must already be what
-    /// the caller means: the dry run refuses what the evaluators would refuse.
+    /// the caller means: the dry run refuses what the evaluators would refuse. `access` is this
+    /// device's as the principal's identity authority, for what no other device may journal.
     async fn submit_identity(
         &self,
         client: &BrokerClient,
         event: IdentityEvent,
         submission: Submission,
+        access: Option<AuthorityAccess>,
     ) -> Result<IdentityState> {
         let authority = event.to_authority()?;
         let check = event.clone();
@@ -1417,7 +1419,7 @@ impl Endpoint {
             .request(
                 &IdentitySubmit {
                     event: authority.clone(),
-                    authority: None,
+                    authority: access,
                 },
                 SUBMIT_TIMEOUT,
             )
@@ -1453,6 +1455,7 @@ impl Endpoint {
                     client,
                     IdentityEvent::ControllerVeto(statement),
                     Submission::Veto(target),
+                    None,
                 )
                 .await?;
                 Ok(ControllerWrite::Applied)
@@ -1477,6 +1480,7 @@ impl Endpoint {
                         client,
                         IdentityEvent::Statement(statement),
                         Submission::Statement(digest),
+                        None,
                     )
                     .await?;
                 write_of(&state, digest)
@@ -1493,6 +1497,7 @@ impl Endpoint {
             client,
             IdentityEvent::Record(IdentityRecord::DeviceVeto(veto)),
             Submission::Veto(target),
+            None,
         )
         .await?;
         Ok(())
@@ -1514,17 +1519,28 @@ impl Endpoint {
     }
 
     /// Journal an identity record signed elsewhere: a recovery-signer veto signed by the native
-    /// recovery client, an identity-authority veto, or a recovery announcement (§4.6, §12.9).
+    /// recovery client, an identity-authority veto, or a device's replacement (§4.6, §12.9). A
+    /// recovery by code goes through [`Self::authority_submit`]; from the recovered device the broker
+    /// takes again only what the authority journaled.
     pub async fn submit_identity_record(
         &self,
         client: &BrokerClient,
         record: IdentityRecord,
     ) -> Result<IdentityState> {
+        self.submit_record(client, record, None).await
+    }
+
+    async fn submit_record(
+        &self,
+        client: &BrokerClient,
+        record: IdentityRecord,
+        access: Option<AuthorityAccess>,
+    ) -> Result<IdentityState> {
         let submission = match record.target() {
             Some(target) => Submission::Veto(target),
             None => Submission::Record,
         };
-        self.submit_identity(client, IdentityEvent::Record(record), submission)
+        self.submit_identity(client, IdentityEvent::Record(record), submission, access)
             .await
     }
 
@@ -1997,8 +2013,9 @@ impl Endpoint {
     }
 
     /// As the org identity authority of `access`'s principal, journal its own `record` there:
-    /// a re-issuance or the re-establishment of a contested controller set it announces, or its
-    /// veto of a one-key set's change (§4.6, §12.9). Returns the journaled notice.
+    /// a re-issuance or the re-establishment of a contested controller set it announces, a recovery
+    /// by code it admitted, or its veto of a one-key set's change (§4.6, §12.9). Returns the
+    /// journaled notice.
     pub async fn authority_submit(
         &self,
         client: &BrokerClient,
@@ -2009,10 +2026,11 @@ impl Endpoint {
         if own.principal() != principal {
             return Err(Outcome::Malformed.into());
         }
-        // The authority's own principal journals it like any of its events.
+        // The authority's own principal journals it like any of its events, and the broker asks for
+        // the access where the authority alone may.
         if principal == self.run(|ctx| ctx.principal()).await? {
             let event = IdentityEvent::Record(own.clone()).to_authority()?;
-            self.submit_identity_record(client, own).await?;
+            self.submit_record(client, own, Some(access)).await?;
             return self
                 .run(move |ctx| {
                     entries_of(ctx.tx, principal, true)?
