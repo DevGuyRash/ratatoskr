@@ -68,6 +68,8 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | core_ops::DELIVER
                 | core_ops::RECEIPTS
                 | core_ops::DENIAL
+                | wire::ops::REPORTS_READ
+                | wire::ops::REPORTS_KEPT
                 | core_ops::CURSOR_READ
                 | core_ops::CURSOR_END
                 | wire::ops::SPACE_CREATE
@@ -1967,7 +1969,13 @@ where
         }
         (caps::SIGNATURE_BINDING, core_ops::DENIAL) => {
             let denial: Denial = frame.open()?;
-            forward_denial(shared, &caller, denial).await?;
+            let handle = handle(shared, denial.message.space);
+            ask_session(session, retry, handle, |reply| Command::Denied {
+                caller,
+                denial,
+                reply,
+            })
+            .await?;
             Ok(vec![Frame::wrap(
                 0,
                 &wire::Accepted {
@@ -1975,6 +1983,17 @@ where
                     data: None,
                 },
             )?])
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::REPORTS_READ) => {
+            let read: wire::ReportsRead = frame.open()?;
+            let handle = handle(shared, read.space);
+            let kept = ask_session(session, retry, handle, |reply| Command::Reports {
+                caller,
+                taken: read.taken,
+                reply,
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &kept)?])
         }
         (caps::SIGNATURE_BINDING, core_ops::CURSOR_READ) => {
             let read: CursorRead = frame.open()?;
@@ -3011,6 +3030,9 @@ where
             frame.open::<wire::PostModeration>().ok()?.post.space
         }
         (caps::SIGNATURE_BINDING, core_ops::DENIAL) => frame.open::<Denial>().ok()?.message.space,
+        (caps::SIGNATURE_BINDING, wire::ops::REPORTS_READ) => {
+            frame.open::<wire::ReportsRead>().ok()?.space
+        }
         (caps::SIGNATURE_BINDING, core_ops::CURSOR_READ) => frame.open::<CursorRead>().ok()?.space,
         (caps::SIGNATURE_BINDING, "retention.policy") => {
             crate::wire::decode::<Signed<crate::retention_policy::Change>>(&frame.body)
@@ -3444,43 +3466,6 @@ where
         },
     )?);
     Ok(frames)
-}
-
-/// Forward a recipient's typed denial to the message's sender (§6.4).
-async fn forward_denial<P, J>(
-    shared: &Arc<Shared<P, J>>,
-    caller: &Caller,
-    denial: Denial,
-) -> BrokerResult<()>
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
-    let caller_owned = caller.clone();
-    ask(retry, handle(shared, denial.message.space), |reply| {
-        Command::Member {
-            caller: caller_owned,
-            after: denial.message.seq,
-            reply,
-        }
-    })
-    .await?;
-    let items = shared
-        .journals
-        .primary
-        .read_space_from(denial.message.space, denial.message.seq, 1)
-        .await?;
-    let sender = items
-        .first()
-        .filter(|item| item.seq == denial.message.seq)
-        .map(|item| LogRecord::decode(&item.ciphertext))
-        .transpose()?
-        .filter(|record| record.digest().ok() == Some(denial.message.header_digest))
-        .and_then(|record| record.sender())
-        .ok_or_else(BrokerError::not_found)?;
-    shared.hub.send(sender, &Frame::wrap(0, &denial)?);
-    Ok(())
 }
 
 /// Decode the frame a WSS message or HTTPS body carries before a session exists.
