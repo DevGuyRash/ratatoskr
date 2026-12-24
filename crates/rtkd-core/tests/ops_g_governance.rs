@@ -2586,7 +2586,6 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
 /// whom it approved and invites nobody, and one that holds `space:admin` through a role removes
 /// a member. Whom it removed may ask again, with the device it had, and is a member again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "known fault: a commit refused because the server's policy generation rose a moment before (policy-input-stale) stays pending; the repair is being read (docs/FOLLOWUPS.md)"]
 async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administers() {
     let f = Fixture::community().await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
