@@ -426,7 +426,9 @@ async fn the_invitation_of_a_return_lets_no_other_device_in() {
     let space = space(&world, &alice, &a, &[(&bob, &b)], false).await;
     let b = restore(&world, &mut bob, b, space).await;
     let request = bob.endpoint.rejoin_request(space, alice.principal).await;
-    let pending = alice.endpoint.readmit(request.unwrap()).await.unwrap();
+    let request = request.unwrap();
+    submit(&b, 1, request.clone()).await.unwrap();
+    let pending = alice.endpoint.readmit(request).await.unwrap();
     a.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = alice.endpoint.welcome(pending).await.unwrap();
     let kept = welcome.invitation.clone();
