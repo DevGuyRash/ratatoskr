@@ -713,15 +713,6 @@ fn decode<T: for<'a> Deserialize<'a> + Serialize>(bytes: &[u8]) -> Result<T> {
     .map_err(domain)
 }
 
-/// A custodian on another machine (§17.5, SC-1) is not offered yet: nobody has seen a person set one up
-/// and use it from beginning to end (`docs/FOLLOWUPS.md`).
-#[cfg(feature = "remote-custodian")]
-pub fn remote_custodian_offered() -> Result<()> {
-    Err(Error::absent(
-        "a custodian on another machine is not in this version yet: its test from beginning to end has not passed",
-    ))
-}
-
 /// Non-value-bearing gate handle: the `rtkd custodian` child, or a remote custodian's use API.
 /// Liveness of the child is checked by the supervisor on every call and a lost response is never
 /// retried. Creator credentials have no Debug/Serialize implementation.

@@ -237,8 +237,6 @@ The Linux behavior is proved end to end [with the shipped commands](../rtk-e2e/t
 
 ## Custodian on another machine
 
-**This version does not offer it.** `rtkd remote-custodian` and a `[custodian]` table in `daemon.toml` answer `capability-absent`, because the test from beginning to end has not passed ([what is open](../../docs/FOLLOWUPS.md#rtk-secrets)). The rest of this section is for a version that does.
-
 A custodian that runs on another machine is SC-1 (`custody::remote_host`, PRD §17.5, §7.11). It is the custody §25 F2 requires for a signing or decryption key unless its creator accepts custody on the same host, and on macOS and Windows the only one that may hold an S2 secret. It serves one daemon.
 
 ### Set it up

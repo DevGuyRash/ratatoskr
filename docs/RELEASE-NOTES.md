@@ -34,9 +34,10 @@ Tests carry out each of these on Linux, most of them with the built programs. Th
 - **When something is lost:** a person whose computer is gone comes back with their recovery code, and a lost phone that decided for them can be replaced. If somebody else uses the code, the person can object within 72 hours. A server moves to another machine with a final backup, and starts again after its root key was replaced. An older copy of a server lets members read and accepts nothing.
 - **Changing your recovery code:** if somebody may have seen it, you replace it with the old code and a device of yours together. It takes effect at once.
 - **A backup that your recovery code opens.** It holds contacts, settings and, if you ask for them, messages. Keep the old code until you have made a backup with the new one.
-- **A second device of your own** that decides for you can be linked.
-- **Secrets:** a program uses a token or key and your agent never sees it. You can hand one to a helper that your agent starts; the record then names the helper.
+- **A second device of your own** that decides for you can be linked, and so can a second computer. It reads and writes as you in every space you bring it into; messages from before do not come along.
+- **Secrets:** a program uses a token or key and your agent never sees it. You can use one of your secrets on your second computer, and hand one to a helper that your agent starts; the record then names the helper.
 - **Giving a secret to somebody else,** where the recipient's secrets are kept apart from their agents, and taking it back. Most people cannot receive one yet ([what is missing](#what-is-missing)).
+- **A custodian on another machine,** which keeps secrets from your agents. A disposable virtual machine stood for the other machine. It makes a call with a secret itself and hands nothing out, so `rtk run` does not work with it ([its limits](../crates/rtkd-core/README.md#custodian-on-another-machine)).
 - **Clearing up after a call without an answer:** when a call with a secret broke off, the daemon asks those who can know how it ended, and settles it only if the answer is certain. Everything else waits for you in `rtk reconcile`.
 - **Allowing more than before:** if you had forbidden others to quote or pass on what you write in a space, you can allow it again with two of your controller keys. What you wrote until then stays closed.
 - **Permissions that ended:** nobody got into a space by an invitation or approval that was withdrawn or had run out.
@@ -68,7 +69,7 @@ Tests talk to imitations that follow the published documentation. The real servi
 | Journals in an object store | an S3 service with object lock |
 | Short links | a shlink server |
 | Release signatures, release log and witnesses | the people and machines of a real release |
-| Installation as a system service | a disposable virtual machine for a real computer |
+| Installation as a system service, and a custodian on another machine | a disposable virtual machine for a real computer |
 | Certificates by ACME, and passkeys | a public certificate authority, and a real browser |
 
 ### Written, but not shown to work
@@ -76,6 +77,7 @@ Tests talk to imitations that follow the published documentation. The real servi
 Do not rely on these.
 
 - **Showing yourself a secret's value on a system install,** and sealing a secret there for another device of yours. The custodian does this only for a key that the organization's identity authority named. Its parts passed their tests, and nobody has run the whole path inside an installed system.
+- **A custodian between two real machines,** and on macOS and Windows, where it is the only way to keep secrets from your agents.
 - **A bridge or notices that run by themselves on a system install,** the only kind of installation on Linux that can run them. In the tests against stand-ins the test ran them.
 - **Deciding on your second device what a bridge asks:** whether it is attached, whose account somebody's is, and whether a command from outside is run. The test of this fails, and the cause is not known.
 - **Running a program with a secret in a hardware cell on a system install** (a veiled use). The service refuses it.
@@ -91,7 +93,6 @@ Do not rely on these.
 **Secrets**
 
 - **Receiving a secret from somebody on an ordinary install.** Whoever receives one needs a custodian apart from their agents, today the system install on Linux. Two people with ordinary installs cannot share yet. When you take a shared secret back, the others stop within 5 minutes. A server that hides this from them on purpose can keep them going for up to 72 hours, or until the secret expires if you took it back on another device than the one you shared it from. To be certain, change the credential at the service that issued it.
-- **A custodian on another machine,** which would keep secrets from your agents without a system install. It is written and switched off, because its test from beginning to end has not passed.
 - **Passing on a secret that somebody else gave you.**
 - **Secrets for every agent of an installation.** Only its first agent can use them.
 - **`secret.use` for programs, language models and shared budgets.** Use `rtk run` for programs.
@@ -138,7 +139,7 @@ A state is merged into `main` only after the complete check passed on exactly th
 
 Of the features that came in last, each was read by a fresh Claude model that had not written it. A GPT model also read links, the comparison code, consent, spaces across servers and the telephone (both switched off), delegates and the clearing up after broken calls. The faults they found were repaired, or are named in the register.
 
-**GPT did not read these parts:** how secrets are used and shared, how somebody gets their identity back after a loss, personal backups, the custodian on another machine (switched off), and the check whose key a custodian seals to. GPT was to read secrets and recovery, and its provider's filter stopped it before the end. Claude models wrote these parts and only Claude models read them, so a mistake that both make alike would have gone unseen. In secrets and recovery two fresh readers found four serious faults. Those are repaired, and two readers then went through the new rule for getting an identity back. **Be most careful with these parts:** give the program no secret whose loss would hurt, do not keep your only copy of anything in its backups, and tell no one to rely on their recovery code as the only way back.
+**GPT did not read these parts:** how secrets are used and shared, how somebody gets their identity back after a loss, personal backups, the custodian on another machine, and the check whose key a custodian seals to. GPT was to read secrets and recovery, and its provider's filter stopped it before the end. Claude models wrote these parts and only Claude models read them, so a mistake that both make alike would have gone unseen. In secrets and recovery two fresh readers found four serious faults. Those are repaired, and two readers then went through the new rule for getting an identity back. **Be most careful with these parts:** give the program no secret whose loss would hurt, do not keep your only copy of anything in its backups, and tell no one to rely on their recovery code as the only way back.
 
 ### If something goes wrong
 

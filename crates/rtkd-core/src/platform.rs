@@ -417,7 +417,7 @@ pub fn classify(host: &HostProbe, context: ClassContext<'_>) -> PlatformReport {
     let s2_guidance = (install == InstallType::User
         && matches!(host.platform, Platform::MacOs | Platform::Windows | Platform::FreeBsd)
         && sc.class == CustodianClass::Sc3)
-        .then_some("rtk install --system (when supported) or a remote custodian (SC-1) provides S2. Both are unavailable in this build.");
+        .then_some("rtk install --system (when supported) or a remote custodian (SC-1) provides S2. System installation is unavailable in this build; set up a custodian on another machine with `rtkd remote-custodian`.");
     PlatformReport {
         platform: host.platform,
         install,
