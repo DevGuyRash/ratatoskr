@@ -866,6 +866,18 @@ pub(crate) fn broker_generation(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Ge
     Ok(policy.map(|p| p.generation).into_iter().chain(joined).max())
 }
 
+/// The sequencer's policy stands at `generation` where this device's part in `space` begins, under
+/// the `sealed` one. The sequencer's later changes come as notices.
+pub(crate) fn begin_broker_generation(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    generation: Generation,
+    sealed: Generation,
+) -> Result<()> {
+    tx.put(BROKER_GENERATION, space.as_bytes(), &generation)?;
+    note_sealed_generation(tx, space, generation, sealed)
+}
+
 /// Which sealed policy was in force at each generation of the sequencer's, whose number rises
 /// alone when only rights change. A ceiling burn names the sequencer's (PRD §8.3, §8.6).
 const SEALED_GENERATION: &str = "sealed-policy-generation";
@@ -4786,12 +4798,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
         if commit_header.policy_generation < minimum {
             return Err(Outcome::HeaderMismatch.into());
         }
-        ctx.tx.put(
-            BROKER_GENERATION,
-            space.as_bytes(),
-            &commit_header.policy_generation,
-        )?;
-        note_sealed_generation(
+        begin_broker_generation(
             ctx.tx,
             space,
             commit_header.policy_generation,
