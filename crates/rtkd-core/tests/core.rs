@@ -480,7 +480,14 @@ fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
     })
     .unwrap();
     let files = install.write(&target).unwrap();
-    assert_eq!(files.len(), 6);
+    assert_eq!(files.len(), 7);
+    // The starter is a unit of whoever enables it: it names no account and no service of its own.
+    let starter = std::fs::read_to_string(target.join("systemd/user").join(STARTER_UNIT)).unwrap();
+    assert!(
+        starter.contains("\nExecStart=/usr/bin/true agent-starter\n"),
+        "{starter}"
+    );
+    assert!(!starter.contains("User="), "{starter}");
     let users = std::fs::read_to_string(target.join("sysusers.d/ratatoskr.conf")).unwrap();
     for user in ["rtk-custodian", "rtk-endpoint", "rtk-bridge-email"] {
         assert!(users.contains(&format!("u {user} ")), "{users}");

@@ -791,18 +791,22 @@ async fn prepare(
             keeper(&std::env::current_exe()?),
         ),
         #[cfg(target_os = "linux")]
-        Host::Session(starter) => Ready::Session(
-            starter.clone(),
-            Box::new(starter::Order {
-                run,
-                agent: agent.runtime.principal(),
-                name: agent.name.clone(),
-                authorized,
-                credential: token.authorization_header().as_str().to_owned(),
-                limit_ms: agent.config.run_limit.as_millis(),
-                excluded_cores: excluded_cores(context).await?,
-            }),
-        ),
+        Host::Session(starter) => {
+            // Once the run counts as started, a session that is gone counts against its wakes.
+            starter.pulse().await?;
+            Ready::Session(
+                starter.clone(),
+                Box::new(starter::Order {
+                    run,
+                    agent: agent.runtime.principal(),
+                    name: agent.name.clone(),
+                    authorized,
+                    credential: token.authorization_header().as_str().to_owned(),
+                    limit_ms: agent.config.run_limit.as_millis(),
+                    excluded_cores: excluded_cores(context).await?,
+                }),
+            )
+        }
     };
     Ok((ready, briefing.shown))
 }

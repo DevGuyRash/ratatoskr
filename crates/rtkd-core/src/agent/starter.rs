@@ -35,8 +35,10 @@ use zeroize::Zeroizing;
 const GREETING: Duration = Duration::from_secs(5);
 /// How long the starter may take for one answer. Starting a keeper is the longest of them.
 const ANSWER: Duration = Duration::from_secs(30);
-/// How often an idle connection is checked, and how often a starter looks for its service.
-const PULSE: Duration = Duration::from_secs(2);
+/// How often an idle connection is checked: a starter that went away says nothing.
+const PULSE: Duration = Duration::from_secs(10);
+/// How long either end waits after a connection that failed.
+const AGAIN: Duration = Duration::from_secs(2);
 const MAX_CREDENTIAL: usize = 4096;
 
 /// Why no wake starts an agent of a system install, for `rtk adapter status`.
@@ -135,11 +137,10 @@ impl Starter {
                         }
                     }
                     Err(rtk_ipc::IpcError::PeerUidMismatch { .. } | rtk_ipc::IpcError::PeerCredentials(_)) => {}
-                    Err(_) => tokio::time::sleep(PULSE).await,
+                    Err(_) => tokio::time::sleep(AGAIN).await,
                 },
                 () = tokio::time::sleep(PULSE) => {
-                    // A starter that went away says nothing.
-                    let _ = self.ask(&Ask::Pulse).await;
+                    let _ = self.pulse().await;
                 }
             }
         }
@@ -156,7 +157,7 @@ impl Starter {
         };
         let refusal = if !owner {
             Some("only the operator's own credential may start agents")
-        } else if self.ask(&Ask::Pulse).await.is_ok() {
+        } else if self.pulse().await.is_ok() {
             Some("another agent starter is connected")
         } else {
             None
@@ -199,6 +200,10 @@ impl Starter {
         }
     }
 
+    /// Whether a starter answers.
+    pub(super) async fn pulse(&self) -> Result<()> {
+        self.done(&Ask::Pulse).await
+    }
     /// Start a run. `Err` in the answer is why the starter did not; its record then says whether
     /// anything can have run.
     pub(super) async fn start(&self, order: Box<Order>) -> Result<std::result::Result<(), String>> {
@@ -215,7 +220,6 @@ impl Starter {
         self.done(&Ask::Discard(run)).await
     }
     pub(super) async fn find(&self, run: ActivationId) -> Result<Found> {
-        // While its keeper has the run, the starter answers from there.
         match self.ask(&Ask::State(run)).await? {
             Answer::State(found) => Ok(found),
             Answer::Refused(reason) => Err(Error::Explained {
@@ -488,7 +492,7 @@ pub async fn run() -> Result<()> {
             Err(_) => {}
             Ok(()) => said = None,
         }
-        tokio::time::sleep(PULSE).await;
+        tokio::time::sleep(AGAIN).await;
     }
 }
 

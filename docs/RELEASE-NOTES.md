@@ -126,7 +126,6 @@ Do not rely on these.
 **Installing and running**
 
 - **Keeping your keys and secrets from your agents on macOS and Windows.** There is no system install there.
-- **Waking agents on a system install.** Only hooks and file drop work there.
 - **A server that survives the loss of its disk.** No command sets a server up to keep its journals elsewhere, so a lost disk ends it.
 - **A separate authority service with everything a server's own can do.** It learns of no second device, so their owners can save no recovery code. Somebody it revokes stays in their spaces. Its yearly certificate is renewed only by changing the root key.
 - **Changing the log key or a witness of the releases.** It takes a new installation by hand, and a system install cannot take on new release keys at all.
