@@ -92,10 +92,13 @@ async fn accept(f: &Fixture, member: usize, space: SpaceId) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stranger_joins_a_forum_knowing_who_reads_it_and_a_moderator_moderates() {
-    let f = Fixture::new().await;
+    // No agent's standing allowance covers a transparent space (Appendix F3): people join.
+    let f = Fixture::with_humans(3, &[1, 2]).await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
     let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
+    // Publishes the forum's card once its admission key is out.
+    let upkeep = tokio::spawn(a.context().run_admission());
     let forum = completed(
         a.call::<ops::SpaceCreate>(&SpaceCreateRequest {
             name: "Open Forum".into(),
@@ -229,7 +232,7 @@ async fn a_stranger_joins_a_forum_knowing_who_reads_it_and_a_moderator_moderates
     // Bob moderates once he holds `burn`, and nothing more.
     let burn = BurnRequest {
         message: spam,
-        preserve_for_report: None,
+        preserve_for_report: Some(false),
     };
     assert!(matches!(
         b.call::<ops::Burn>(&burn).await.reply,
@@ -295,6 +298,8 @@ async fn a_stranger_joins_a_forum_knowing_who_reads_it_and_a_moderator_moderates
             .await
             .is_empty()
     );
+    upkeep.abort();
+    upkeep.await.unwrap_err();
     a.close().await;
     b.close().await;
     c.close().await;
