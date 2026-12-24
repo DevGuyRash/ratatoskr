@@ -128,10 +128,9 @@ fn confirm(
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_member_attaches_uses_and_detaches_a_bridge_through_the_daemon() {
-    // The world, the daemon and the bridge's rounds are large futures; they live on the heap.
-    Box::pin(scenario()).await;
+#[test]
+fn a_member_attaches_uses_and_detaches_a_bridge_through_the_daemon() {
+    world::on_large_stack(scenario);
 }
 
 async fn scenario() {
@@ -630,14 +629,15 @@ impl rtk_bridges::inbound::InboundSource for Connection {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_platform_users_request_reaches_the_counterparts_daemon_and_is_answered_by_its_worker() {
-    Box::pin(start_talking()).await;
+#[test]
+fn a_platform_users_request_reaches_the_counterparts_daemon_and_is_answered_by_its_worker() {
+    world::on_large_stack(start_talking);
 }
 
 async fn start_talking() {
     let _serial = SERIAL.lock().await;
     let s = world::Scenario::new().await;
+    s.bridge_knows_handles().await;
     s.adopted().await;
     // Bob's daemon runs its worker as `rtkd run` does; the bridge runs its service rounds as
     // `rtkd bridge` does. Neither calls the other's helpers.
@@ -735,9 +735,9 @@ async fn held_by(member: &sdk::Member, space: rtk_types::SpaceId, expected: &[Re
 
 /// Bob let somebody in and Alice has not confirmed that yet, so nothing she says goes out. That she
 /// detached the bridge does, and whoever joins next is handed a space without it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_detach_reaches_the_space_while_growth_waits() {
-    Box::pin(detach_while_growth_waits()).await;
+#[test]
+fn a_detach_reaches_the_space_while_growth_waits() {
+    world::on_large_stack(detach_while_growth_waits);
 }
 async fn detach_while_growth_waits() {
     let _serial = SERIAL.lock().await;
@@ -773,9 +773,9 @@ async fn detach_while_growth_waits() {
 
 /// Alice's daemon stops right after the authority journal took the detach. Started again, it tells
 /// the space, once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_detach_the_space_was_not_told_of_is_said_after_a_restart() {
-    Box::pin(detach_after_restart()).await;
+#[test]
+fn a_detach_the_space_was_not_told_of_is_said_after_a_restart() {
+    world::on_large_stack(detach_after_restart);
 }
 async fn detach_after_restart() {
     let _serial = SERIAL.lock().await;
@@ -823,9 +823,9 @@ async fn detach_after_restart() {
 
 /// The members judged the announcement void, because its only approver left meanwhile. Alice's
 /// daemon takes the attachment out of the journal, so nobody is left who believes in it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_attachment_the_space_does_not_take_is_withdrawn() {
-    Box::pin(void_attachment()).await;
+#[test]
+fn an_attachment_the_space_does_not_take_is_withdrawn() {
+    world::on_large_stack(void_attachment);
 }
 async fn void_attachment() {
     let _serial = SERIAL.lock().await;
@@ -875,9 +875,9 @@ async fn void_attachment() {
 
 /// Carol administers the space and did not attach the bridge. Without that right she cannot detach
 /// it, and with it she does, for everybody.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_administrator_detaches_what_somebody_else_attached() {
-    Box::pin(administrator_detaches()).await;
+#[test]
+fn an_administrator_detaches_what_somebody_else_attached() {
+    world::on_large_stack(administrator_detaches);
 }
 async fn administrator_detaches() {
     let _serial = SERIAL.lock().await;
@@ -908,9 +908,9 @@ async fn administrator_detaches() {
 
 /// The expiry ends an attachment for everybody without a word: it is on no list, and what the
 /// bridge sealed before stays the bridge's.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_expired_attachment_is_not_listed() {
-    Box::pin(expired_attachment()).await;
+#[test]
+fn an_expired_attachment_is_not_listed() {
+    world::on_large_stack(expired_attachment);
 }
 async fn expired_attachment() {
     let _serial = SERIAL.lock().await;

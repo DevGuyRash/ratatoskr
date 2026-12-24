@@ -779,6 +779,10 @@ async fn plan_record(
     context: &Arc<DispatchContext>,
 ) -> Result<(crate::secret_state::Record, IngestRequest)> {
     let principal = endpoint.principal();
+    crate::secret_state::require_bound(
+        endpoint.enrolls_as(),
+        metadata.policy.contained_uses.is_empty() && metadata.policy.veiled_uses.is_empty(),
+    )?;
     let custodian = context
         .custodian
         .as_ref()

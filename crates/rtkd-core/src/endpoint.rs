@@ -369,12 +369,48 @@ impl EnrollAs {
     pub(crate) fn accepts(&self, kind: PrincipalKind, custody: &KeyCustody) -> bool {
         kind == self.kind() && (!matches!(self, Self::Bridge(_)) || *custody == self.key_custody())
     }
+    /// Who a daemon is whose state already belongs to `identity`, when it is started as `asked`, or
+    /// only opened. What a daemon may do follows from this (a bridge's secrets have bound uses alone,
+    /// §17.5), so the command that starts it does not decide it.
+    fn standing(asked: Option<&Self>, identity: &Identity) -> Result<Self> {
+        let kind = identity.credential.statement.kind;
+        let custody = &identity.certificate.statement.key_custody;
+        // Every service is one an operator holds the keys of.
+        let bridge = kind == PrincipalKind::Service;
+        match asked {
+            Some(Self::Agent | Self::Person) if bridge => Err(Error::denied(
+                "this state directory belongs to a bridge: start its installed service, or `head -c 32 /dev/urandom | rtkd bridge PLATFORM --state-dir DIRECTORY --config FILE --token-stdin`",
+            )),
+            Some(Self::Bridge(_)) if !bridge => Err(Error::denied(
+                "this state directory belongs to an endpoint that is no bridge: start it with `rtk daemon run`, and give the bridge a new state directory",
+            )),
+            Some(Self::Person) if kind != PrincipalKind::Human => Err(Error::denied(
+                "this installation already belongs to an agent: a person starts with a new state directory",
+            )),
+            Some(asked) => match (asked, custody) {
+                // Everybody in its spaces is told the certified name (§17.6).
+                (Self::Bridge(named), KeyCustody::OperatedBy(certified)) if named != certified => {
+                    Err(Error::Explained {
+                        outcome: Outcome::PolicyDenied,
+                        reason: format!(
+                            "this bridge is certified as operated by `{certified}`, and its configuration names the operator `{named}`: name `{certified}` there, or give the bridge of `{named}` a new state directory"
+                        ),
+                    })
+                }
+                _ => Ok(asked.clone()),
+            },
+            None => Ok(match custody {
+                KeyCustody::OperatedBy(operator) if bridge => Self::Bridge(operator.clone()),
+                _ => Self::Agent,
+            }),
+        }
+    }
 }
 
 impl EndpointRuntime {
-    /// Open or create the endpoint in `state_dir`, then ensure a local agent identity exists.
+    /// Open the endpoint in `state_dir` as whoever it belongs to, or create a local agent's.
     pub async fn open(state_dir: &Path) -> Result<Self> {
-        Self::open_as(state_dir, &EnrollAs::Agent).await
+        Self::open_or_enroll(state_dir, None, Arc::new(rtk_env::SystemClock)).await
     }
 
     /// As [`Self::open_at`], by the clock of this machine.
@@ -382,10 +418,19 @@ impl EndpointRuntime {
         Self::open_at(state_dir, who, Arc::new(rtk_env::SystemClock)).await
     }
 
-    /// As [`Self::open`], enrolling as `identity` on first use. An identity that already exists
+    /// As [`Self::open`], enrolling as `who` on first use. An identity that already exists
     /// is never changed by a later call, except that what certifies it is renewed when that is
-    /// due. `clock` tells the time to everything this endpoint decides.
+    /// due; one that `who` cannot be is refused. `clock` tells the time to everything this endpoint
+    /// decides.
     pub async fn open_at(state_dir: &Path, who: &EnrollAs, clock: Arc<dyn Clock>) -> Result<Self> {
+        Self::open_or_enroll(state_dir, Some(who), clock).await
+    }
+
+    async fn open_or_enroll(
+        state_dir: &Path,
+        asked: Option<&EnrollAs>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self> {
         #[cfg(any(unix, windows))]
         crate::server::require_original(state_dir)?;
         let monitoring = crate::monitoring::load(state_dir)?;
@@ -475,6 +520,14 @@ impl EndpointRuntime {
             clock,
         )
         .await?;
+        let who = match endpoint.identity().await {
+            Ok(identity) => EnrollAs::standing(asked, &identity)?,
+            // Nobody yet. Any other fault leaves open whose state this is.
+            Err(error) if error.outcome() == Outcome::NotAdmitted => {
+                asked.cloned().unwrap_or(EnrollAs::Agent)
+            }
+            Err(error) => return Err(Error::refused(error.outcome(), "endpoint identity")),
+        };
         // A root somebody replaced: the credentials signed again come with it.
         let reissued = match (&replaced, &remote) {
             (Some(replaced), _) => Some(replaced.clone()),
@@ -586,7 +639,7 @@ impl EndpointRuntime {
         )
         .await?;
         runtime.keystore = Some(keystore);
-        runtime.enrolls_as = who.clone();
+        runtime.enrolls_as = who;
         runtime.trust = Some(trust);
         runtime.partners = partners;
         runtime.replaced = replaced.map(Arc::new);
@@ -610,13 +663,6 @@ impl EndpointRuntime {
             )?));
         }
         if let Ok(identity) = runtime.endpoint.identity().await {
-            if *who == EnrollAs::Person
-                && identity.credential.statement.kind != PrincipalKind::Human
-            {
-                return Err(Error::denied(
-                    "this installation already belongs to an agent: a person starts with a new state directory",
-                ));
-            }
             runtime.save_bootstrap(identity)?;
         }
         // Only a daemon with another org's broker and log pinned enrolls there.

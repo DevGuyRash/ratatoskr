@@ -167,6 +167,15 @@ impl Drop for Fresh {
     }
 }
 impl Base {
+    /// The bridge holds what the log says of Bob's and Carol's handles. It finds nobody by a handle it
+    /// has no such proof of, and no way of its own to get one (`docs/FOLLOWUPS.md`).
+    #[allow(dead_code)]
+    pub async fn bridge_knows_handles(&self) {
+        for member in [&self.bob, &self.carol] {
+            let facts = member.facts.clone();
+            self.member.endpoint.record_principal(facts).await.unwrap();
+        }
+    }
     /// A human who joins `space` only now and can read nothing said there before. Alice confirms
     /// that the audience grew.
     #[allow(dead_code)]
@@ -342,30 +351,34 @@ impl Base {
         .map(|(_, client)| client)
         .expect("one of the world's humans")
     }
-    /// Time passes for every endpoint, the broker and the bridge alike, and the authority feeds
-    /// every endpoint depends on are delivered afresh, as a live deployment's would be.
+    /// Time passes for every endpoint, the broker and the bridge alike, and every member reads the
+    /// broker's authority feeds afresh, as its running daemon would.
     pub async fn pass_time(&self, clock: &OffsetClock, by: DurationMs) {
         clock.advance(by);
-        deployment::serve_feeds(&self.endpoints(), clock)
-            .await
-            .unwrap();
+        for client in self.clients() {
+            // The broker may end a session that got too old, and the next one takes a moment.
+            let deadline = tokio::time::Instant::now() + sdk::WAIT;
+            while let Err(error) = client.refresh_authority().await {
+                let late = tokio::time::Instant::now() >= deadline;
+                assert!(!late, "the broker's feeds were not read: {error}");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
     }
-    fn endpoints(&self) -> [rtk_sdk::Endpoint; 4] {
-        [&self.alice, &self.bob, &self.carol, &self.member].map(|member| member.endpoint.clone())
+    fn clients(&self) -> [Arc<BrokerClient>; 4] {
+        [&self.a, &self.b, &self.c, &self.m].map(Arc::clone)
     }
     /// Keep every member's authority fresh for as long as the returned guard lives. A journey on a
     /// busy machine takes longer than the five minutes a feed is good for (PRD §3.9).
     #[allow(dead_code)]
     pub fn stay_fresh(&self) -> Fresh {
-        let endpoints = self.endpoints();
-        let clock = self.world.pki.clock.clone();
+        let clients = self.clients();
         Fresh(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_mins(1)).await;
-                for endpoint in &endpoints {
-                    // One that is closing takes none, nor does one whose daemon read the broker's
-                    // own: it reads them again when they are due.
-                    let _ = deployment::serve_feeds(std::slice::from_ref(endpoint), &*clock).await;
+                for client in &clients {
+                    // One that is closing or cut off reads none, and costs the others nothing.
+                    let _ = client.refresh_authority().await;
                 }
             }
         }))
@@ -696,14 +709,8 @@ impl Base {
                 KeyCustody::OperatedBy(OPERATOR.parse().unwrap()),
             )
             .await;
-        for (x, y) in [
-            (&alice, &bob),
-            (&alice, &carol),
-            (&alice, &member),
-            (&bob, &carol),
-            (&bob, &member),
-            (&carol, &member),
-        ] {
+        // Nobody has met the bridge: whoever attaches it introduces it, as they have to anywhere.
+        for (x, y) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
             sdk::introduce(x, y).await;
         }
         let a = world.client(&alice).await;
@@ -956,7 +963,9 @@ impl Scenario {
         .unwrap();
         // The invitation and the bridge's consent cross the broker; the bridge is not yet a
         // member and the operator names the space it serves.
-        attach::invite(&alice.endpoint, a, &attacher).await.unwrap();
+        attach::invite(&alice.endpoint, a, None, &attacher)
+            .await
+            .unwrap();
         Box::new(Self {
             base: *base,
             id,

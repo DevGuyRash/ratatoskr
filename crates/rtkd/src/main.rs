@@ -1321,21 +1321,31 @@ fn entry() -> Result<()> {
                 }
             };
             let config = match config {
-                Some(path) => rtkd_core::config::DaemonConfig::load(path)?,
-                None => daemon_config(&state_dir)?,
+                Some(path) => rtkd_core::config::DaemonConfig::load(path),
+                None => daemon_config(&state_dir),
             };
             #[cfg(any(unix, windows))]
             {
-                runtime()?.block_on(run(
-                    state_dir,
-                    config,
-                    seed,
-                    resume_embedded,
-                    person,
-                    share_token,
-                    None,
-                    None,
-                ))
+                let ended = config.and_then(|config| {
+                    runtime()?.block_on(run(
+                        state_dir,
+                        config,
+                        seed,
+                        resume_embedded,
+                        person,
+                        share_token,
+                        None,
+                        None,
+                    ))
+                });
+                if let (Err(error), true) = (&ended, resume_embedded) {
+                    // The command that started it reads the reason here. It may be gone by now.
+                    let _ = std::io::Write::write_all(
+                        &mut std::io::stdout(),
+                        error.to_string().as_bytes(),
+                    );
+                }
+                ended
             }
             #[cfg(not(any(unix, windows)))]
             {

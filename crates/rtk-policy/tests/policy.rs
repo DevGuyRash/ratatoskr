@@ -899,6 +899,25 @@ fn f3_defaults_enforce_admission_secret_dispatch_and_posture_inputs() {
     ));
 }
 
+/// A service carries what is sealed to somebody else in a space it shares, and nothing more.
+#[test]
+fn a_service_carries_a_secret_it_cannot_open_and_takes_none() {
+    let decided = |kind, class: &str, shared_space| {
+        let world = ConsentWorld {
+            shared_space,
+            secret_class: Some(class.to_owned()),
+            ..Default::default()
+        };
+        default_consent(ConsentAction::Secrets, kind, &world, None).is_allow()
+    };
+    assert!(decided(PrincipalKind::Service, "S1", true));
+    assert!(!decided(PrincipalKind::Service, "S1", false));
+    for class in ["S2", "S3"] {
+        assert!(!decided(PrincipalKind::Service, class, true), "{class}");
+    }
+    assert!(!decided(PrincipalKind::Human, "S1", true));
+}
+
 #[test]
 fn broker_filter_is_opt_in_biscuit_and_rechecked_by_endpoint_engine() {
     let principal = rtk_types::PrincipalId::from_bytes([80; 16]);

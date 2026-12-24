@@ -146,10 +146,10 @@ pub struct SystemInstall {
     pub files: Vec<InstallFile>,
 }
 
-/// Directives every service shares. The endpoint and the bridges launch confined runs in
-/// unprivileged user namespaces, which mount their own `/proc` and bind `/usr`; the kernel refuses
-/// both while parts of the service's own are masked, so only the custodian also takes the
-/// directives that mask them.
+/// Directives every service shares. The endpoint and the bridges launch confined runs, a bridge
+/// only ones that mount a bound adapter, in unprivileged user namespaces, which mount their own
+/// `/proc` and bind `/usr`; the kernel refuses both while parts of the service's own are masked, so
+/// only the custodian also takes the directives that mask them.
 const HARDENING: &str = "UMask=0077\nRestartSec=2s\nKillMode=control-group\nTimeoutStartSec=120s\nTimeoutStopSec=20s\nLimitCORE=0\nNoNewPrivileges=true\nCapabilityBoundingSet=\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nRestrictSUIDSGID=true\nLockPersonality=true\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n";
 const CUSTODIAN_HARDENING: &str = "ProtectKernelTunables=true\nProtectKernelLogs=true\nProtectControlGroups=true\nProtectProc=invisible\nRestrictNamespaces=true\n";
 

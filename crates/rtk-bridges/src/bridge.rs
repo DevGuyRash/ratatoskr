@@ -58,6 +58,9 @@ pub struct Handoffs {
     pub joined: bool,
 }
 
+/// The reasons already said for each invitation or Welcome that waits, by registration and digest.
+type Refusals = std::collections::BTreeMap<RegistrationId, ([u8; 32], Vec<String>)>;
+
 /// What an attachment scan decided about one declaration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Adoption {
@@ -454,7 +457,8 @@ impl<T> Bridge<T> {
     /// Serve the admission handoffs of `space`, a space this bridge's operator serves: answer
     /// each waiting invitation with the bridge's own signed consent (PRD §4.1 join consent,
     /// §4.3), and join the space once the attacher has admitted it. The bridge's manifest
-    /// decides; an invitation it declines is left unanswered.
+    /// decides; an invitation it declines is left unanswered. An invitation or a Welcome that
+    /// fails never holds up the others: a fault that may clear is returned after the pass.
     pub async fn serve_handoffs(&self, space: SpaceId) -> Result<Handoffs> {
         let handoffs: rtk_broker::wire::BridgeHandoffs = self
             .client
@@ -462,60 +466,101 @@ impl<T> Bridge<T> {
             .await
             .map_err(mapped)?;
         let mut report = Handoffs::default();
+        let mut waits = None;
+        let listed = handoffs.invitations.iter().chain(&handoffs.welcomes);
+        self.forget_refusals(space, listed.map(|(id, _)| *id).collect())
+            .await?;
         for (registration, bytes) in handoffs.invitations {
-            let Ok(invitation) =
-                rtk_codec::from_slice::<rtk_proto::Signed<rtk_sdk::Invitation>>(&bytes)
-            else {
-                continue;
-            };
-            if invitation.statement.space != space {
-                continue;
-            }
-            self.declare_operator(space).await?;
-            let offer = match self.accept_invitation(invitation).await {
-                Ok(offer) => offer,
-                Err(error) if transient(&error.0) => return Err(error),
+            match self.answer(space, registration, &bytes).await {
+                Ok(()) => report.answered.push(registration),
                 Err(error) => {
-                    tracing::debug!(outcome = %error.0, "attachment invitation not accepted");
-                    continue;
+                    self.tell_refusal(space, registration, &bytes, &error.0)
+                        .await?;
+                    if transient(&error.0) {
+                        waits.get_or_insert(error);
+                    }
                 }
-            };
-            let _: rtk_broker::wire::Accepted = self
-                .client
-                .request(
-                    &rtk_broker::wire::BridgeHandoffSubmit {
-                        space,
-                        registration,
-                        invitation: None,
-                        offer: Some(rtk_codec::to_vec(&offer).map_err(crate::error::malformed)?),
-                        welcome: None,
-                        recipient: None,
-                    },
-                    WAIT,
-                )
-                .await
-                .map_err(mapped)?;
-            report.answered.push(registration);
+            }
         }
-        for (_, bytes) in handoffs.welcomes {
+        for (registration, bytes) in handoffs.welcomes {
             // A welcome is applied once: a bridge that is already in the space has it.
             if self.endpoint.space_info(space).await.is_ok() {
-                continue;
+                break;
             }
             let joined = match rtk_codec::from_slice::<rtk_sdk::Welcome>(&bytes) {
-                Ok(welcome) => self.accept_welcome(welcome).await,
+                Ok(welcome) => self.accept_welcome(space, welcome).await,
                 Err(_) => Err(crate::Error(Outcome::Malformed)),
             };
             match joined {
                 Ok(_) => report.joined = true,
-                // A stale or undecodable welcome never blocks the ones after it.
-                Err(error) if !transient(&error.0) => {
-                    tracing::debug!(outcome = %error.0, "bridge welcome refused");
+                Err(error) => {
+                    self.tell_refusal(space, registration, &bytes, &error.0)
+                        .await?;
+                    if transient(&error.0) {
+                        waits.get_or_insert(error);
+                    }
                 }
-                Err(error) => return Err(error),
             }
         }
-        Ok(report)
+        waits.map_or(Ok(report), Err)
+    }
+
+    /// Say why this bridge does not join a space it was invited to: to whoever attached it the
+    /// attachment looks made. Every round finds the invitation or the Welcome in `handed` again, so
+    /// each reason is said once.
+    async fn tell_refusal(
+        &self,
+        space: SpaceId,
+        registration: RegistrationId,
+        handed: &[u8],
+        outcome: &Outcome,
+    ) -> Result<()> {
+        let digest = rtk_crypto::sha256(handed);
+        let reason = outcome.to_string();
+        let said = reason.clone();
+        let anew = self
+            .store
+            .transaction(move |tx| {
+                let k = key("handoff-refusals", &space)?;
+                let mut told: Refusals = get(tx, &k)?.unwrap_or_default();
+                let held = told.entry(registration).or_default();
+                if held.0 != digest {
+                    *held = (digest, Vec::new());
+                }
+                if held.1.contains(&said) {
+                    return Ok(false);
+                }
+                held.1.push(said);
+                put(tx, &k, &told)?;
+                Ok(true)
+            })
+            .await?;
+        if anew {
+            tracing::warn!(target: "rtk_service", %space, %registration, outcome = %reason, "this bridge was attached to a space and has not joined it");
+        }
+        Ok(())
+    }
+
+    /// Forget what was said of attachments that no longer wait in `space`.
+    async fn forget_refusals(
+        &self,
+        space: SpaceId,
+        waiting: std::collections::BTreeSet<RegistrationId>,
+    ) -> Result<()> {
+        self.store
+            .transaction(move |tx| {
+                let k = key("handoff-refusals", &space)?;
+                let Some(mut told) = get::<Refusals>(tx, &k)? else {
+                    return Ok(());
+                };
+                let held = told.len();
+                told.retain(|registration, _| waiting.contains(registration));
+                if told.len() == held {
+                    return Ok(());
+                }
+                put(tx, &k, &told)
+            })
+            .await
     }
 
     /// Prepare what a space is told of this bridge before it is let in (PRD §3.4 path 4): who
@@ -570,29 +615,50 @@ impl<T> Bridge<T> {
             .map_err(mapped)
     }
 
-    /// The bridge's own acceptance of an invitation to a space it will serve: the signed
-    /// consent the attacher admits under (PRD §4.1 join consent).
-    pub async fn accept_invitation(
+    /// Answer the invitation to `space` in `bytes` with the signed consent the attacher admits under
+    /// (PRD §4.1 join consent), and leave the answer at the broker.
+    async fn answer(
         &self,
-        invitation: rtk_proto::Signed<rtk_sdk::Invitation>,
-    ) -> Result<rtk_sdk::JoinOffer> {
-        match self
-            .endpoint
-            .consider_invitation(invitation)
-            .await
-            .map_err(mapped)?
-        {
-            rtk_sdk::JoinDecision::Offer(offer) => Ok(*offer),
-            rtk_sdk::JoinDecision::Held { .. } => Err(Outcome::CeremonyRequired.into()),
-            rtk_sdk::JoinDecision::Declined => Err(Outcome::DeclinedByRecipientPolicy.into()),
-        }
+        space: SpaceId,
+        registration: RegistrationId,
+        bytes: &[u8],
+    ) -> Result<()> {
+        self.declare_operator(space).await?;
+        let handoff = rtk_codec::from_slice(bytes).map_err(crate::error::malformed)?;
+        let kt = self.kt.as_ref();
+        let card = self.endpoint.own_card(kt).await.map_err(mapped)?;
+        let considered = self.endpoint.consider_handoff(kt, space, handoff).await;
+        let offer = match considered.map_err(mapped)? {
+            rtk_sdk::JoinDecision::Offer(offer) => *offer,
+            rtk_sdk::JoinDecision::Held { .. } => return Err(Outcome::CeremonyRequired.into()),
+            rtk_sdk::JoinDecision::Declined => {
+                return Err(Outcome::DeclinedByRecipientPolicy.into());
+            }
+        };
+        let answer = crate::attach::Answer { offer, card };
+        let submit = rtk_broker::wire::BridgeHandoffSubmit {
+            space,
+            registration,
+            invitation: None,
+            offer: Some(rtk_codec::to_vec(&answer).map_err(crate::error::malformed)?),
+            welcome: None,
+            recipient: None,
+        };
+        let _: rtk_broker::wire::Accepted =
+            self.client.request(&submit, WAIT).await.map_err(mapped)?;
+        Ok(())
     }
-    pub async fn accept_welcome(&self, welcome: rtk_sdk::Welcome) -> Result<SpaceId> {
+
+    /// Join `space`, a space this bridge's operator serves, by the Welcome its attacher left.
+    async fn accept_welcome(&self, space: SpaceId, welcome: rtk_sdk::Welcome) -> Result<SpaceId> {
         self.endpoint
             .meet_members(&welcome, &*self.client, self.kt.as_ref())
             .await
             .map_err(mapped)?;
-        self.endpoint.accept_welcome(welcome).await.map_err(mapped)
+        self.endpoint
+            .accept_handoff(space, welcome)
+            .await
+            .map_err(mapped)
     }
 }
 
