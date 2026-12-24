@@ -396,7 +396,7 @@ pub(crate) fn request_info(
         deadline: held.deadline,
         claim: held.claim.map(|c| (c.generation, c.at)),
         claim_expires_at: held.claim.map(|c| c.expires()),
-        result: held.result,
+        result: held.result.clone(),
     })
 }
 
