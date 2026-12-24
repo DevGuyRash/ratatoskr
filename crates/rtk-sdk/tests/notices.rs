@@ -1553,17 +1553,18 @@ async fn only_a_matching_proof_carries_a_member_past_a_burned_position() {
         let burned = find(target);
         let genuine = tombstone(target.seq, burned.header.clone());
         let noticed = Seq(later.seq.0 + 1);
-        let with = |proof| {
-            let mut delivered: NoticeDeliver = notice(
-                &pki,
-                space,
-                noticed.0,
-                Notice::Burn(genuine.statement.notice().unwrap()),
-            )
-            .open()
-            .unwrap();
-            delivered.burn_proof = proof;
-            delivered
+        // One notice, signed once: another time for it would be another history.
+        let delivered: NoticeDeliver = notice(
+            &pki,
+            space,
+            noticed.0,
+            Notice::Burn(genuine.statement.notice().unwrap()),
+        )
+        .open()
+        .unwrap();
+        let with = |proof| NoticeDeliver {
+            burn_proof: proof,
+            ..delivered.clone()
         };
         // The broker has nothing to send for the burned position, only what follows it.
         bob.endpoint.process_delivery(find(later)).await.unwrap();
