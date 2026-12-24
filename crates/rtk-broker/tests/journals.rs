@@ -902,7 +902,7 @@ async fn appealed(env: Env) {
         code: Some(spent(&code, &thief).0),
     };
     let announced = IdentitySubmit {
-        authority: Some(env.org.authority_access(principal, clock.now())),
+        authority: Some(env.org.authority_access(principal, now())),
         ..submit(announced)
     };
     let reply = session.call(&announced).await;
