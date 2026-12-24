@@ -10,6 +10,11 @@ echo 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcl
 sudo apt-get install -y --no-install-recommends postgresql-18 qemu-system-x86 cpio bubblewrap age lld kmod
 # Ubuntu keeps user namespaces from programs without an AppArmor profile; the sandbox tests make them.
 sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+# The discovery tests need a network that carries multicast between two programs here; the clouds' own does not.
+sudo ip link add rtk-lan type dummy
+sudo ip address add 10.77.0.1/24 dev rtk-lan
+sudo ip link set rtk-lan up multicast on
+ip -brief address
 # The cells and the guest boot this machine's kernel, and the guest its programs, all in /usr/bin and /usr/lib.
 # GitHub has machines of two clouds; a kernel without its 9p modules in the image has them in a package.
 kernel="$(uname -r)"
