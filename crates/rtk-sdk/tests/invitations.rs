@@ -1335,13 +1335,11 @@ async fn nobody_else_comes_into_a_note_to_self() {
             .await;
         let who = team.members[other].principal;
         let alice = &team.members[ALICE].endpoint;
-        if alice.invite_member(team.space, who, None).await.is_ok() {
-            for _ in 0..5 {
-                let _ = team.pass(ALICE).await;
-                let _ = team.pass(other).await;
-            }
-            let status = team.status(ALICE, other).await;
-            assert_ne!(status, Some(IntroductionStatus::Accepted));
+        let refused = alice.invite_member(team.space, who, None).await;
+        assert_eq!(refused.unwrap_err().outcome(), Outcome::PolicyDenied);
+        for _ in 0..3 {
+            let _ = team.pass(ALICE).await;
+            let _ = team.pass(other).await;
         }
         let asked = team.members[other].endpoint.airlock().await.unwrap();
         assert!(asked.is_empty(), "{asked:?}");

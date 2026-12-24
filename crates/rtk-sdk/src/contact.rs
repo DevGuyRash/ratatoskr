@@ -1751,6 +1751,22 @@ enum Decided {
     Declined,
 }
 
+/// Whether an invitation from `sender` into a space with this `lock` is put before `me` at all. Into
+/// a note-to-self only its owner's own devices are asked, by another device of the owner's (§6.11)
+/// that is not `withheld` its rights for a recovery somebody objected to (§4.6).
+fn answerable(
+    lock: &rtk_mls::MembershipLock,
+    sender: PrincipalId,
+    me: PrincipalId,
+    withheld: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    Ok(match lock {
+        rtk_mls::MembershipLock::Pair(..) | rtk_mls::MembershipLock::Unlocked => true,
+        rtk_mls::MembershipLock::Solo(owner) => *owner == sender && *owner == me && !withheld()?,
+        rtk_mls::MembershipLock::BridgedPair { .. } => false,
+    })
+}
+
 /// Ask this principal's manifest about an invitation that `sender` sent it from the device `from`,
 /// whose introduction key comes with it (§12.9).
 fn decide(
@@ -1762,16 +1778,10 @@ fn decide(
 ) -> Result<Decided> {
     let (device, key) = from;
     let statement = &invitation.statement;
-    let open = match statement.group.membership {
-        rtk_mls::MembershipLock::Pair(..) | rtk_mls::MembershipLock::Unlocked => true,
-        // The note-to-self of this device's own person, from another device of theirs (§6.11).
-        rtk_mls::MembershipLock::Solo(owner) => {
-            owner == sender
-                && owner == ctx.principal()?
-                && !crate::identity_journal::withholds_high_risk(ctx, sender, device)?
-        }
-        rtk_mls::MembershipLock::BridgedPair { .. } => false,
-    };
+    let own = ctx.principal()?;
+    let open = answerable(&statement.group.membership, sender, own, || {
+        crate::identity_journal::withholds_high_risk(ctx, sender, device)
+    })?;
     if !open || statement.inviter != sender || statement.inviter_device != device {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -1902,4 +1912,29 @@ async fn read(
 ) -> Result<IntroductionContent> {
     let read = IntroductionRead { recipient, id };
     ask(client, org, read, AcrossRequest::Read).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtk_mls::MembershipLock;
+
+    /// Whoever passes a space of theirs off as somebody's note-to-self is refused before the person
+    /// is asked, and so is a device of the person's own whose recovery met an objection.
+    #[test]
+    fn only_an_owners_own_standing_device_invites_into_a_note_to_self() {
+        let [me, other] = [1, 2].map(|id| PrincipalId::from_bytes([id; 16]));
+        for (owner, sender, withheld, asks) in [
+            (me, me, false, true),
+            (me, me, true, false),
+            (me, other, false, false),
+            (other, other, false, false),
+            (other, me, false, false),
+        ] {
+            let lock = MembershipLock::Solo(owner);
+            let answer = answerable(&lock, sender, me, || Ok(withheld)).unwrap();
+            assert_eq!(answer, asks, "{owner:?} {sender:?} {withheld}");
+        }
+        assert!(answerable(&MembershipLock::Unlocked, other, me, || Ok(true)).unwrap());
+    }
 }
