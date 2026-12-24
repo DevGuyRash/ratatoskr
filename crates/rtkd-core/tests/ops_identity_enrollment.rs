@@ -1852,6 +1852,16 @@ async fn controllers_on_the_agents_own_machine_are_refused_on_either_device() {
         ),
         Outcome::SeparationRequired
     );
+    let named = runtime
+        .endpoint()
+        .posture(second.device())
+        .await
+        .unwrap()
+        .and_then(|posture| posture.statement.issued?.named)
+        .unwrap()
+        .statement;
+    assert_eq!(named.key, second.endpoint().device_key());
+    assert_eq!(named.controllers, [], "a custodian reveals nothing to it");
     let reason = refused("same machine").await;
     assert!(reason.contains(&second.device().to_string()), "{reason}");
 
@@ -1912,6 +1922,43 @@ async fn an_organization_declares_a_member_whose_controllers_are_on_another_mach
             2
         ]
     );
+    // It says whose each key is, too, for a custodian that takes no key on this daemon's word
+    // (§7.11, §17.5): the second device decides, and this one, where the agents are, does not.
+    let runtime_endpoint = runtime.endpoint();
+    let root = runtime_endpoint
+        .org_root(issued.authority.org)
+        .await
+        .unwrap();
+    for (device, key, decides) in [
+        (second.device(), second.endpoint().device_key(), true),
+        (runtime.device(), runtime_endpoint.device_key(), false),
+    ] {
+        let evidence = runtime_endpoint
+            .named_key(principal, device, None)
+            .await
+            .unwrap();
+        let named = rtk_identity::NamedDevice::verify(
+            &evidence.named,
+            &evidence.authority,
+            &root,
+            runtime_endpoint.now(),
+        )
+        .unwrap();
+        assert_eq!(
+            (named.principal, named.device, named.key),
+            (principal, device, key)
+        );
+        assert_eq!(named.controllers.len(), if decides { 2 } else { 0 });
+        assert!(
+            evidence
+                .proof
+                .lookup
+                .entry
+                .devices
+                .iter()
+                .any(|listed| listed.device == device && listed.device_key == key)
+        );
+    }
     let space = api::completed(d.call::<ops::SpaceCreate>(&team("separated")).await).space;
     assert!(
         runtime
