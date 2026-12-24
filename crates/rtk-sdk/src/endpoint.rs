@@ -174,7 +174,11 @@ pub struct Endpoint {
 pub(crate) struct Ctx<'a> {
     pub inner: &'a Inner,
     pub tx: &'a Tx<'a>,
+    /// The time to judge by: this device's own, or an item's while that is judged at the time the
+    /// sequencer gave it.
     pub now: Timestamp,
+    /// This device's own time, whatever `now` is.
+    pub clock: Timestamp,
     pub rng: &'a mut dyn Rng,
     /// Publish a startup transition only after its corresponding database transaction commits.
     pub startup_change: std::cell::Cell<Option<StartupState>>,
@@ -1041,6 +1045,7 @@ impl Inner {
                 inner: self,
                 tx,
                 now,
+                clock: now,
                 rng: &mut **rng,
                 startup_change: std::cell::Cell::new(None),
                 delegate: None,
