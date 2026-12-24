@@ -1155,15 +1155,17 @@ async fn local_use() {
         )
         .await
     };
-    let Reply::Completed { result: first } = deliver(2, body).await else {
-        panic!("the first delivery")
+    let answer = deliver(2, body).await;
+    let Reply::Completed { result: first } = answer else {
+        panic!("the first delivery: {answer:?}")
     };
     assert!(first.attempt.is_some());
     let delivered = r.sink.wait_for(1, PATIENCE).await.remove(0);
     assert_eq!(delivered.body.as_ref(), body);
     assert_eq!(header(&delivered, "webhook-id"), "event-3");
-    let Reply::Completed { result: again } = deliver(2, body).await else {
-        panic!("the same call again")
+    let answer = deliver(2, body).await;
+    let Reply::Completed { result: again } = answer else {
+        panic!("the same call again: {answer:?}")
     };
     assert_eq!(again.output, first.output);
     // What it returned is the caller's. Bob, another member, reads that the use was made and how it
