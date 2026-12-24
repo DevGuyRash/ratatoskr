@@ -40,7 +40,7 @@ use rtk_proto::{AuthorityEvent, ControllerStatementBody, Scope, Signed};
 use rtk_store::{
     AppendOutcome, ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, StateTable,
 };
-use rtk_types::Outcome;
+use rtk_types::{HasOutcome as _, Outcome};
 
 use crate::context::{Caller, Shared};
 use crate::error::{BrokerError, BrokerResult};
