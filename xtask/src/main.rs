@@ -8,8 +8,8 @@ use std::process::ExitCode;
 
 use xtask::ci::{ALL_FEATURES_PACKAGES, Features, Part, Share};
 use xtask::{
-    ci, claims, deps, evidence, forbid_unsafe, inventory, license, minimal, notices, package,
-    provenance, reproduce, results, sans_io, secrets, supply, tiers, workspace,
+    ci, claims, deps, evidence, forbid_unsafe, inventory, layouts, license, minimal, notices,
+    package, provenance, reproduce, results, sans_io, secrets, supply, tiers, workspace,
 };
 
 const USAGE: &str = "usage: cargo xtask <command>

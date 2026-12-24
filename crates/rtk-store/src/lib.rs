@@ -127,7 +127,7 @@ pub enum StoreError {
     #[error("invalid storage state: {0}")]
     Invalid(String),
     /// A record of a build newer than this one, which would misread it.
-    #[error("{0} {}", rtk_codec::WRITTEN_BY_NEWER)]
+    #[error("{0} {newer}", newer = rtk_codec::WRITTEN_BY_NEWER)]
     Newer(String),
     /// An object of the journal does not carry the MAC of this broker, or of its cluster, for the
     /// place it was read from.
