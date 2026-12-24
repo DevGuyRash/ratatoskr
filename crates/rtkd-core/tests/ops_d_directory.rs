@@ -29,20 +29,6 @@ async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_
     ));
     client.connected(WAIT).await.unwrap();
     let state = tempfile::tempdir().unwrap();
-    let runtime = Arc::new(
-        rtkd_core::endpoint::EndpointRuntime::from_endpoint(
-            bob.endpoint.clone(),
-            rtk_crypto::SigningKey::generate(
-                &mut rand_core::OsRng,
-                rtk_crypto::KeyClass::ReleaseSigner,
-            ),
-            pki.root.verifying_key(),
-            state.path().to_owned(),
-            Some(client.clone()),
-        )
-        .await
-        .unwrap(),
-    );
     let card = Card {
         subject: CardSubject::Principal(alice.principal),
         owner: alice.principal,
@@ -114,11 +100,21 @@ async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_
         }
         connections.shutdown().await;
     });
+    // As in a deployment, the daemon is provisioned for its broker before it starts.
+    let identity = bob.endpoint.identity().await.unwrap();
     let provision = rtkd_core::endpoint::RemoteBrokerProvision {
         endpoint: format!("wss://{address}/v1/ws"),
         ca: ca.cert_der().to_vec(),
         broker: pki.broker.verifying_key(),
-        anchor: runtime.broker_anchor().await.unwrap(),
+        anchor: rtk_sdk::local_broker::TrustAnchor {
+            org: identity.credential.statement.org,
+            root: pki.root.verifying_key(),
+            authorities: vec![identity.authority],
+            namespace: None,
+            probationary: false,
+            generation: 0,
+            signers: None,
+        },
         addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
     };
     std::fs::write(
@@ -126,6 +122,20 @@ async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_
         rtk_codec::to_vec(&provision).unwrap(),
     )
     .unwrap();
+    let runtime = Arc::new(
+        rtkd_core::endpoint::EndpointRuntime::from_endpoint(
+            bob.endpoint.clone(),
+            rtk_crypto::SigningKey::generate(
+                &mut rand_core::OsRng,
+                rtk_crypto::KeyClass::ReleaseSigner,
+            ),
+            pki.root.verifying_key(),
+            state.path().to_owned(),
+            Some(client.clone()),
+        )
+        .await
+        .unwrap(),
+    );
     let api = Api::start(state.path(), runtime.clone()).await;
     let search = DirectorySearchRequest {
         direct_fetch_disclosed: true,
