@@ -537,6 +537,8 @@ impl OrderedReceipts {
     /// Start `runtime`'s own broker. Its log is not the one [`static_kt`] pins, so each round in
     /// which the daemon asks it takes the freshness of the log away. It stops asking here, and the
     /// broker's key says once more where the pinned log stands.
+    // Used where `ops_identity_native_members` includes this file.
+    #[allow(dead_code)]
     pub(crate) async fn start_broker(&self, runtime: &EndpointRuntime) {
         runtime.start_embedded_broker().await.unwrap();
         runtime.stop_monitoring().await;

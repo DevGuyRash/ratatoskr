@@ -1562,9 +1562,10 @@ async fn only_a_matching_proof_carries_a_member_past_a_burned_position() {
         )
         .open()
         .unwrap();
-        let with = |proof| NoticeDeliver {
-            burn_proof: proof,
-            ..delivered.clone()
+        let with = |proof| {
+            let mut delivered = delivered.clone();
+            delivered.burn_proof = proof;
+            delivered
         };
         // The broker has nothing to send for the burned position, only what follows it.
         bob.endpoint.process_delivery(find(later)).await.unwrap();

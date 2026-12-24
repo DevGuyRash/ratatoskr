@@ -138,7 +138,7 @@ async fn directory_search_validates_before_the_first_direct_fetch() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn binary_opens_a_members_locator_against_the_real_daemon() {
     use rtk_api::dto::*;
-    use support::{Daemon, completed, outcome};
+    use support::{Daemon, completed};
     let mut daemon = Daemon::start().await;
     let up = daemon.up().await;
     assert!(matches!(
@@ -288,7 +288,7 @@ async fn bridged_dm_uses_the_source_lock_without_a_separate_target() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn binary_backs_up_restores_and_reads_history() {
     use rtk_api::dto::MessageSendRequest;
-    use support::{Daemon, outcome};
+    use support::Daemon;
     let mut daemon = Daemon::start().await;
     let up = daemon.up().await;
     assert!(matches!(
