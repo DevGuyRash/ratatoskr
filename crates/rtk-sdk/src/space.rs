@@ -1707,17 +1707,35 @@ impl Endpoint {
 
     /// The pair's most recent active direct space with `peer`, if one exists (`rtk dm` reuses
     /// it, §6.11), whichever of the two opened it. A re-issued principal is a different
-    /// principal, so its old space is never found.
+    /// principal, so its old space is never found. Nor is one that no device of `peer` reads any
+    /// more: they lost every device in it and came back with another (§4.6).
     pub async fn direct_space(&self, peer: PrincipalId) -> Result<Option<SpaceId>> {
         self.run(move |ctx| {
             let me = ctx.principal()?;
-            Ok(all(ctx.tx)?
+            let mut open: Vec<_> = all(ctx.tx)?
                 .into_iter()
                 .filter(|record| {
                     record.state == SpaceState::Active && direct_peer(record, me) == Some(peer)
                 })
-                .max_by_key(|record| (record.opened_at, record.space))
-                .map(|record| record.space))
+                .collect();
+            open.sort_by_key(|record| (record.opened_at, record.space));
+            let Some(facts) = facts::load(ctx.tx, peer)? else {
+                return Ok(open.pop().map(|record| record.space));
+            };
+            let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+            while let Some(record) = open.pop() {
+                let mut theirs = roster(ctx, record.space)?
+                    .into_iter()
+                    .filter(|member| member.principal == peer)
+                    .peekable();
+                // While they have not joined yet, nobody is missing.
+                if theirs.peek().is_none()
+                    || theirs.any(|member| set.active_devices().any(|id| id == member.device))
+                {
+                    return Ok(Some(record.space));
+                }
+            }
+            Ok(None)
         })
         .await
     }
