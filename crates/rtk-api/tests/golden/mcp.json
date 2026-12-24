@@ -4657,7 +4657,7 @@
   },
   {
     "name": "space_invite",
-    "description": "Invite a principal to a group space by ID or handle; it joins once its own consent allows it, and airlock.list says what became of it. While it is leaving the space the answer is leave-pending: invite it once it is out.",
+    "description": "Invite a principal to a group space by ID or handle; it joins once its own consent allows it, and airlock.list says what became of it.",
     "inputSchema": {
       "$defs": {
         "InviteRequest": {
