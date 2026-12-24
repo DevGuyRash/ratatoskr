@@ -17,6 +17,8 @@ use moved_clock::MovedClock;
 use recovery_client::Client;
 use second_device::SecondDevice;
 use serde_json::{Value, json};
+use std::fs::File;
+use std::io::{Read, Seek};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
@@ -33,6 +35,8 @@ struct Machine {
     server: Option<PathBuf>,
     clock: Rc<MovedClock>,
     daemon: Option<Child>,
+    /// What the daemon says, which a failed test shows.
+    log: File,
     sent: u32,
 }
 
@@ -50,6 +54,7 @@ impl Machine {
             server: None,
             clock,
             daemon: None,
+            log: tempfile::tempfile().unwrap(),
             sent: 0,
         }
     }
@@ -229,8 +234,9 @@ impl Machine {
             None => self.command(None, &["daemon", "run"]),
         };
         let child = command
+            .env("RUST_LOG", "info,rtk_sdk=debug,rtkd_core=debug")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(self.log.try_clone().unwrap())
             .spawn()
             .unwrap();
         self.daemon = Some(child);
@@ -280,6 +286,15 @@ impl Drop for Machine {
     fn drop(&mut self) {
         // After a failure too, nothing is left running.
         self.stop();
+        let mut log = String::new();
+        if std::thread::panicking()
+            && self.log.rewind().is_ok()
+            && self.log.read_to_string(&mut log).is_ok()
+        {
+            let lines: Vec<_> = log.lines().collect();
+            let last = &lines[lines.len().saturating_sub(80)..];
+            eprintln!("the daemon said last:\n{}", last.join("\n"));
+        }
     }
 }
 
@@ -356,7 +371,11 @@ fn a_daemon_left_alone_does_every_ordinary_thing_as_after_its_start() {
             let sent = machine.done(None, &["airlock", "list"])["sent"].take();
             let sent = sent.as_array().unwrap().iter();
             let mut sent = sent.filter(|sent| sent["space"] == *space && sent["recipient"] == *who);
-            sent.any(|sent| sent["accepted"] == true).then_some(())
+            sent.any(|sent| {
+                assert!(sent["outcome"].is_null(), "round {round}: {sent}");
+                sent["accepted"] == true
+            })
+            .then_some(())
         };
         // An invitation comes first, because it needs everything that can have run out.
         let name = format!("helper-{round}");
@@ -372,7 +391,11 @@ fn a_daemon_left_alone_does_every_ordinary_thing_as_after_its_start() {
         // Bob admits nobody, and he leaves and returns.
         let leave = json!({"space": team}).to_string();
         machine.rtk(Some("bob"), &["space", "leave", "--args", &leave]);
-        machine.done(None, &["invite", &team, &bob]);
+        // Until his leave is through, he cannot be invited again.
+        machine.eventually(&today("Bob is invited again"), || {
+            let (reply, _) = machine.rtk(None, &["invite", &team, &bob]);
+            (reply["status"] == "completed").then_some(())
+        });
         machine.eventually(&today("Bob returns"), || accepted(&team, &bob));
 
         // A first contact, a space of one's own, and a link to what is said there.
