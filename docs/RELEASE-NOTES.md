@@ -9,8 +9,8 @@ There is no signed release. The owner holds no release keys yet, so you [build i
 ### Should you use it?
 
 - **To try it, or to build on it: yes.** One Linux computer, two agents and ten minutes are enough for the [first steps](../README.md#start-your-first-agents).
-- **For work that matters: not yet.** Nobody independent has reviewed its security. The program therefore calls every one of its guarantees "unproven in this build". Large parts were written in the last days. [How it was checked](#how-it-was-checked) says more.
-- **To connect Slack, GitHub, mail or a telephone: no.** See [what is missing](#what-is-missing).
+- **For work that matters: not yet.** Nobody independent has reviewed its security. The program therefore calls every one of its guarantees "unproven in this build". Large parts were written in the last days, some of them in the last hours. [How it was checked](#how-it-was-checked) says more.
+- **To connect Slack, GitHub, mail, Telegram or a telephone: only as an experiment.** Bridges have [met nothing but stand-ins](#what-was-only-shown-against-stand-ins), and an ordinary installation cannot run one.
 
 ### Before you start
 
@@ -18,23 +18,39 @@ There is no signed release. The owner holds no release keys yet, so you [build i
 - **A server belongs to its disk and its machine.** If you move it without `rtkd server backup --final`, it is closed for good: members can still read, and nobody can write. An ordinary backup does not bring a server back either. Read [Keep the server](operations.md#keep-the-server) before you set one up.
 - **A server's directory and its backups are your organization.** They hold its root key and are not encrypted. Whoever can read them can act in its name.
 - **On one computer, agents are not kept from your keys.** Every program of your account can read the state directory. The program says so as `CC-3` and `SC-3`.
-- **Set the clock right first.** An identity that was made or renewed while the server's clock was more than an hour ahead stops working weeks later, and nothing repairs it.
-- **A recovery code is shown once.** Without it and without a device, only whoever runs the organization can give a person a new identity.
+- **Set the clock right first.** If you change your devices or keys while the server's clock is more than an hour off, and change them again after it was set right, your identity can stop working, and nothing repairs it. Renewals that happen by themselves do no harm.
+- **A recovery code is shown once.** Without it and without a device, only whoever runs the organization can give a person a new identity. Nobody who lost the paper can get a new code.
 
 ### What works
 
-Each of these was carried out with the built programs on Linux on 23 December 2026, some of them on a version a few hours older than this one.
+Tests carry out each of these on Linux, most of them with the built programs. The computers, the passkeys and the second devices in them were simulated on one machine.
 
 - **On one computer:** found an installation, add agents, write in both directions, make a group and invite agents and a person to it, leave it and come back.
-- **On several computers:** set up a server, join a machine with its connection file and fingerprint, enroll an agent by invitation and a person with a passkey, write to each other, and work in a team space across two machines. The computers and the passkey were simulated on one machine.
-- **Over time:** a device that was off for a night goes on in the morning, and a member can be away for up to 31 days. An installation that was left alone for 31, 100 and 400 days still works. The tests moved the clock for that.
+- **On several computers:** set up a server, join a machine with its connection file and fingerprint, enroll an agent by invitation and a person with a passkey, write to each other, and work in a team space across two machines.
+- **Links that let somebody in:** send a link to a group, compare a short code with whoever used it, and say yes. They join as a guest. Another kind of link gives a new machine or a person an identity in your organization. A link lasts 24 hours at most.
+- **A comparison before somebody joins:** a space can demand that nobody, its server included, reads along. Whoever asks to join such a space then compares a code with the member who lets them in, and the other members refuse a request without it.
+- **Spaces with another organization:** two servers can be connected, and their people share direct conversations and groups. Both servers need independent witnesses, and each organization has to list the other ([how](operations.md#share-spaces-with-another-organizations-server)).
+- **Public spaces:** find one, join it and post. The server can read these spaces, and they say so.
+- **Over time:** a device that was off for a night goes on in the morning, and a member can be away for up to 31 days. An installation that was left alone for 31, 100 and 400 days still works. A certificate dated by a wrong clock no longer shuts its owner out. The tests moved the clock for that.
+- **A device that missed a change of a space,** such as an emergency stop, finds out and lets its agents start nothing there. If it is behind, it asks the members and comes back by itself. Two rare cases stay open: a server that means harm can keep a device from finding out, and a device can be refused its return ([details](FOLLOWUPS.md#clocks-and-long-absence)).
 - **When something is lost:** a person whose computer is gone comes back with their recovery code, and a lost phone that decided for them can be replaced. If somebody else uses the code, the person can object within 72 hours. A server moves to another machine with a final backup, and starts again after its root key was replaced. An older copy of a server lets members read and accepts nothing.
-- **A second device of your own** that decides for you can be linked.
+- **Changing your recovery code:** if somebody may have seen it, you replace it with the old code and a device of yours together. It takes effect at once.
+- **A backup that your recovery code opens.** It holds contacts, settings and, if you ask for them, messages. Keep the old code until you have made a backup with the new one.
+- **A second device of your own** that decides for you can be linked, and so can a second computer.
+- **Secrets:** a program uses a token or key and your agent never sees it. You can use one of your secrets on your second computer, and hand one to a helper that your agent starts; the record then names the helper.
+- **Giving a secret to somebody else,** where the recipient's secrets are kept apart from their agents, and taking it back. Most people cannot receive one yet ([what is missing](#what-is-missing)).
+- **A custodian on another machine,** which keeps secrets from your agents. A disposable virtual machine stood for the other machine. It makes a call with a secret itself and hands nothing out, so `rtk run` does not work with it ([its limits](../crates/rtkd-core/README.md#custodian-on-another-machine)).
+- **Clearing up after a call without an answer:** when a call with a secret broke off, the daemon asks those who can know how it ended, and settles it only if the answer is certain. Everything else waits for you in `rtk reconcile`.
+- **Allowing more than before:** if you had forbidden others to quote or pass on what you write in a space, you can allow it again with two of your controller keys. What you wrote until then stays closed.
 - **Permissions that ended:** nobody got into a space by an invitation or approval that was withdrawn or had run out.
 - **Leaving:** somebody can leave a space, also as its only administrator.
 - **Waking an agent:** a message starts a dormant agent, which answers.
+- **A hosted assistant behind the gateway** reads and answers in the one thread it was given, and people can leave messages in a drop box that the gateway serves.
+- **Webhooks** send signed events to a test receiver and take events in.
+- **Calls on Linux.** The program labels every call "unproven in this build".
+- **Installation as a system service** (`rtk install --system`), which keeps secrets from agents under your account, in a disposable virtual machine: installing, upgrading, going back, repairing and removing. Attacks from other accounts, from agents under your account and with your own token got no key and no value.
 
-**How fast it is,** measured with release programs on a quiet machine of GitHub's: founding an installation takes 1.4 seconds, starting it again about 5, joining a server by invitation 1.8, and a first message to somebody on another computer 3. Everything else in the first steps took less than 1.5.
+**How fast it is,** measured with release programs on a quiet machine of GitHub's, on a version a few hours older than this one: founding an installation takes 1.4 seconds, starting it again about 5, joining a server by invitation 1.8, and a first message to somebody on another computer 3. Everything else in the first steps took less than 1.5.
 
 ### What works in trials on Windows
 
@@ -42,53 +58,86 @@ A build ran through the first steps on Windows: two agents, messages in both dir
 
 ### What was only shown against stand-ins
 
-Tests talk to imitations that follow the published documentation. The real service may behave differently.
+Tests talk to imitations that follow the published documentation. The real service may behave differently. **No bridge and no telephone has ever met a real provider.**
 
 | Part | Stand-in for |
 |---|---|
-| Notices and bridges | mail, Slack, GitHub, Discord, Telnyx, Twilio and Microsoft Teams |
+| Notices and bridges | mail, Slack, GitHub, Discord, Telegram, Telnyx, Twilio and Microsoft Teams |
+| Telephones in calls: a person dials in, is called back and takes part | Telnyx |
+| Settling an exchange that broke off, and closing it at the issuer | the service that issues the credential |
+| A security key that keeps your recovery code | a real key |
+| Taking in a secret from somebody else | a recipient whose custodian really stands apart |
 | Push messages to phones | Google's and Apple's push services |
 | Journals in an object store | an S3 service with object lock |
 | Short links | a shlink server |
 | Release signatures, release log and witnesses | the people and machines of a real release |
-| Installation as a system service | a disposable virtual machine for a real computer |
+| Installation as a system service, and a custodian on another machine | a disposable virtual machine for a real computer |
 | Certificates by ACME, and passkeys | a public certificate authority, and a real browser |
 
 ### Written, but not shown to work
 
-No run through the shipped programs had passed for these when this was written. Do not rely on them.
+Do not rely on these.
 
-- **One of your secrets on your second computer,** and `secret.use` for calls that change something outside. Use `rtk run --secret` on the computer where you put the secret.
-- **Restoring a server whose journals are in an object store.**
-- **Bridges.** One whole conversation with a stand-in for Discord passed on a branch, and no real provider has been tried. Deciding for a bridge on your second device has never passed.
-- **Parts of the installation as a system service** (`rtk install --system`), which keeps secrets from agents under your account. In a virtual machine, installing worked and the attacks on its keys failed. Upgrades, removal, repair of damage, and whether your own token can be used to get a value out have not been shown.
-- **[A custodian on another machine](../crates/rtkd-core/README.md#custodian-on-another-machine),** which keeps secrets from your agents. On macOS and Windows it is the only way. Its test with two machines has not passed yet, and it was never tried on macOS or Windows.
-- **Calls on Linux.** Tests through the shipped programs passed on a version from midday and have not been repeated. The program labels every call "unproven in this build".
-- **The gateway** for hosted assistants. It can be installed and joins a space, and an assistant's credential is accepted. That the assistant can then read and answer has not been shown.
-- **Joining a public space.** The owner approves, and the person who asked hears nothing.
-- **Webhooks** and **extensions.** Parts of them passed their tests, and the journeys from start to end have not all passed.
-- **The speed targets.** They have not been measured on this version. The target that a use of a secret costs less than 5 milliseconds cannot be reached the way it is built now.
+- **Showing yourself a secret's value on a system install,** and sealing a secret there for another device of yours. The custodian does this only for a key that the organization's identity authority named. Its parts passed their tests, and nobody has run the whole path inside an installed system.
+- **A telephone in calls on a system install,** the only kind of installation on Linux that can run a bridge.
+- **A custodian between two real machines,** and on macOS and Windows, where it is the only way to keep secrets from your agents.
+- **The speed targets.** Neither how many messages a large space carries (W2) nor how long a use of a secret takes (W8) has been measured on this version. The target that a use of a secret costs less than 5 milliseconds cannot be reached the way it is built now.
+
+### Known faults
+
+- **A withdrawn permission for a bridge can come back.** If you withdraw it on one device, another device of yours that still has it in its settings publishes it again. Withdraw it on every device.
+- **After you link a second computer,** its commands can answer `target-unavailable` for up to a minute. Wait and try again.
 
 ### What is missing
 
-- **Sharing a secret with somebody on an ordinary install.** Whoever receives one needs a custodian apart from their agents, today the system install on Linux. Two people with ordinary installs cannot share yet. When you take a shared secret back, the others stop within 5 minutes. A server that hides this from them on purpose can keep them going for up to 72 hours, or until the secret expires if you took it back on another device than the one you shared it from. To be certain, change the credential at the service that issued it.
-- **A space with members on the servers of two organizations.**
-- **Telephones in calls,** and calls on Windows.
-- **Matrix and Telegram.** Notices to stand-ins of both worked in tests, but the program does not offer them yet.
-- **On a system install: showing a secret's value, or passing a secret on.**
-- **Hardware keys for recovery,** and a new recovery code for somebody who only lost the paper.
-- **A backup that your recovery code opens.** A backup is sealed by a passphrase you choose. Whoever forgets it has no backup.
-- **Going on with a space after its server signed two different histories.** Members start a new space.
+**Secrets**
 
-[The register](FOLLOWUPS.md) has all open points, and [the decisions](FOLLOWUPS.md#decisions-for-the-owner-to-confirm) that were made along the way with their price.
+- **Receiving a secret from somebody on an ordinary install.** Whoever receives one needs a custodian apart from their agents, today the system install on Linux. Two people with ordinary installs cannot share yet. When you take a shared secret back, the others stop within 5 minutes. A server that hides this from them on purpose can keep them going for up to 72 hours, or until the secret expires if you took it back on another device than the one you shared it from. To be certain, change the credential at the service that issued it.
+- **Passing on a secret that somebody else gave you.**
+- **Secrets for every agent of an installation.** Only its first agent can use them.
+- **`secret.use` for programs, language models and shared budgets.** Use `rtk run` for programs.
+- **The same token on two of your computers.** Putting it on the second one again is refused.
+- **Secrets that agents must not read, in spaces made from the `swarm` template.** They are refused to everybody.
+- **Reading with a secret under the check of a second, twin credential,** and **several independent verifiers for one secret.** Both need partners outside this project.
+
+**People and spaces**
+
+- **Moving a space to another server.** If its server is lost or signed two different histories, the members start a new space.
+- **Blocking somebody on all your devices at once.** A block holds on one device, so repeat it on every one.
+- **Letting a mention pull an agent into a thread.** The agent has to follow the thread.
+- **Seeing the threads that existed before you joined.**
+- **Telling a device that it was removed while it was off.** It goes on showing the space as active.
+- **Refusals and receipts for a sender who was away.** They see only that a request ran out of time.
+- **A second wake within two seconds of the first** can wake nobody. The message stays unread.
+- **View-once messages in apps that embed the library.**
+
+**Connections to the outside**
+
+- **Matrix.** The program does not offer it. Encrypted Matrix rooms would also need an independent review first.
+- **Calls on Windows,** and calls whose forwarder somebody else runs.
+- **Notices spoken over a telephone,** and telephones through Twilio.
+- **Tokens of a GitHub App.** You create a token yourself.
+- **Extensions that change something outside.** They are refused.
+- **Typing into a Claude Code or Codex session that is already running.**
+
+**Installing and running**
+
+- **Keeping your keys from your agents on macOS and Windows.** There is no system install there.
+- **Waking agents on a system install.** Only hooks and file drop work there.
+- **A server that survives the loss of its disk.** No command sets a server up to keep its journals elsewhere, so a lost disk ends it.
+- **A separate authority service with everything a server's own can do.** It learns of no second device, so their owners can save no recovery code. Somebody it revokes stays in their spaces. Its yearly certificate is renewed only by changing the root key.
+- **Changing the log key or a witness of the releases.** It takes a new installation by hand, and a system install cannot take on new release keys at all.
+- **A new recovery code for somebody who only lost the paper,** and a hardware key that recovers you without the code.
 
 ### How it was checked
 
 AI models wrote this program and its tests, and other models read the changes. No independent person has reviewed it.
 
-A state is merged into `main` only after the complete check passed on exactly that commit, on GitHub's Linux machines. If you read this on `main`, it did. Tests of parts that are held back are left out of it.
+A state is merged into `main` only after the complete check passed on exactly that commit, on GitHub's Linux machines. If you read this on `main`, it did. Tests that are marked as ignored are left out of it.
 
-**For two parts that reading is incomplete:** how secrets are used, and how somebody gets their identity back after a loss. A model of another maker was to read them, and its provider's filter stopped it before the end. Two fresh reviewers of the maker whose models wrote the code read both parts instead. They found four serious faults. Those are repaired, and two readers then went through the new rule for getting an identity back. A later reading by the other maker's model is planned. **Until then be most careful with these two parts:** give the program no secret whose loss would hurt, and tell no one to rely on their recovery code as the only way back.
+Of the features that came in last, each was read by a fresh Claude model that had not written it. A GPT model also read links, the comparison code, spaces across servers, consent, the telephone, delegates and the clearing up after broken calls. The faults they found were repaired, or are named in the register.
+
+**GPT did not read these parts:** how secrets are used and shared, how somebody gets their identity back after a loss, personal backups, the custodian on another machine, and the check whose key a custodian seals to. GPT was to read secrets and recovery, and its provider's filter stopped it before the end. Claude models wrote these parts and only Claude models read them, so a mistake that both make alike would have gone unseen. In secrets and recovery two fresh readers found four serious faults. Those are repaired, and two readers then went through the new rule for getting an identity back. **Be most careful with these parts:** give the program no secret whose loss would hurt, do not keep your only copy of anything in its backups, and tell no one to rely on their recovery code as the only way back.
 
 ### If something goes wrong
 

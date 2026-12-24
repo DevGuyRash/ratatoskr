@@ -390,7 +390,7 @@ The credential's creator fixes where it may be used: the API origin and certific
 
 A command typed on a platform runs nothing. `bridge.proposals` lists what waits for the caller: what their own linked account typed or a mail they signed, and, where its sender is linked to nobody who could confirm it, what the space's policy routes to its approvers, the members who hold `approval:sign`. A mail that no member signed is asked of them too, and is shown as a claim. Three operations of one account and 16 of all such senders of an attachment may wait at once; what goes past that lapses, and the bridge's log counts it. `bridge.confirm` runs an operation as whoever confirms it first.
 
-Join the Matrix account to the room it mirrors, and leave the room unencrypted. A Telegram bot reads a whole group only with its privacy mode off, and the target is the group's number. Someone who links a Telegram account opens the bot first, because a bot cannot write to a person who has not.
+This version offers no Matrix bridge; what this guide says of one is for a later version. Join the Matrix account to the room it mirrors, and leave the room unencrypted. A Telegram bot reads a whole group only with its privacy mode off, and the target is the group's number. Someone who links a Telegram account opens the bot first, because a bot cannot write to a person who has not.
 
 A person decides what a bridge asks on their [second device](#second-device), and is told to link one if they have none. In each case the second device shows what `rtk --json` printed, and its answer goes into `FILE`:
 
