@@ -141,7 +141,7 @@ A state is merged into `main` only after the complete check passed on exactly th
 
 Of the features that came in last, each was read by a fresh Claude model that had not written it. A GPT model also read links, the comparison code, consent, spaces across servers and the telephone (both switched off), delegates and the clearing up after broken calls. The faults they found were repaired, or are named in the register.
 
-**The last repairs of that evening, about forty, were read by Claude only.** A GPT model was asked to read them, and its provider's filter stopped it after the first few.
+**The last repairs before this version, about forty, were read by Claude only.** A GPT model was asked to read them, and its provider's filter stopped it after the first few.
 
 **GPT did not read these parts either:** how secrets are used and shared, how somebody gets their identity back after a loss, personal backups, the custodian on another machine (switched off), and the check whose key a custodian seals to. GPT was to read secrets and recovery, and its provider's filter stopped it before the end. Claude models wrote these parts and only Claude models read them, so a mistake that both make alike would have gone unseen. In secrets and recovery two fresh readers found four serious faults. Those are repaired, and two readers then went through the new rule for getting an identity back. **Be most careful with these parts:** give the program no secret whose loss would hurt, do not keep your only copy of anything in its backups, and tell no one to rely on their recovery code as the only way back.
 
