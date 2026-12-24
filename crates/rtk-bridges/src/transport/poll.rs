@@ -34,6 +34,7 @@ const GAP_PAGES: usize = 40;
 
 impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
     /// Read on from `cursor`. What this read learns that later ones need is added to `known`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn poll(
         &self,
         handle: SecretHandleId,

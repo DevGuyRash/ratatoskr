@@ -492,11 +492,14 @@ async fn person() {
         .join(format!("{}.pcm", line.bridge()));
     let voiced = std::fs::read(recorded)
         .unwrap()
-        .chunks_exact(8 + 2 * 960)
+        .as_chunks::<{ 8 + 2 * 960 }>()
+        .0
+        .iter()
         .filter(|frame| {
-            frame[8..]
-                .chunks_exact(2)
-                .any(|sample| i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs() > 2_000)
+            let samples = frame[8..].as_chunks::<2>().0;
+            samples
+                .iter()
+                .any(|sample| i16::from_le_bytes(*sample).unsigned_abs() > 2_000)
         })
         .count();
     assert!(voiced < 50, "{voiced} frames of a voice that did not know");
