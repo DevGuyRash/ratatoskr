@@ -366,6 +366,15 @@ fn an_interrupted_move_is_finished_by_the_same_command() {
     let path = |name: &str| machine.disk.path().join(name);
     let (last, new) = (path("last"), path("new"));
 
+    // Cut off, a backup is none, whatever somebody calls it since.
+    let (plain, renamed) = (path("plain"), path("renamed"));
+    let to = ["--to", text(&plain)];
+    interrupted(machine, "backup", old, &to, "server.backup.copied");
+    std::fs::rename(path("plain.partial"), &renamed).unwrap();
+    let from = ["--from", text(&renamed)];
+    let (done, said) = step(machine, "restore", &path("early"), &from);
+    assert!(!done && said.contains("is not finished"), "{said}");
+
     let away = ["--final", "--to", text(&last)];
     interrupted(machine, "backup", old, &away, "server.backup.ready");
     interrupted(machine, "backup", old, &away, "server.backup.moved");
