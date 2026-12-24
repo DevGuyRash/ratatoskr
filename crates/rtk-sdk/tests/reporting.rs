@@ -6,8 +6,8 @@ use damage::{Damage, DamagedBody, DamagedCall};
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{Audience, Payload, PrincipalKind};
 use rtk_sdk::{
-    AuthorityRules, BrokerClient, ClientStatus, EffectOutcome, EffectRunner, EncryptedReport,
-    REPORT_OPERATION, ReportPlan, ReportingPolicy, RequestSpec, SdkError, SpaceKind,
+    AuthorityRules, BrokerClient, EffectOutcome, EffectRunner, EncryptedReport, REPORT_OPERATION,
+    ReportPlan, ReportingPolicy, RequestSpec, SdkError, SpaceKind,
 };
 use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, WakeLevel};
 use std::collections::BTreeSet;
@@ -20,7 +20,7 @@ where
     let alice = Member::enroll(pki, 6401, PrincipalKind::Human).await;
     let bob = Member::enroll(pki, 6402, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
-    let mut a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
     b.connected(WAIT).await.unwrap();
@@ -257,6 +257,19 @@ where
             "{what}: {error:?}"
         );
     }
+    // Each attempt sent its records into the space, and Alice's own copies of them come back to her
+    // and are stored again. The last one has to be in before her records are damaged: a later one
+    // would meet the damage, or undo it.
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "after the attempts".into())
+        .await
+        .unwrap();
+    let last = a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(space).await.unwrap().cursor >= last
+    })
+    .await;
     // The same signed baseline is used on resume, before the adapter is called.
     let damage = damage_attempt();
     let error = runner.run(&a, space, request, &system).await.unwrap_err();
@@ -332,30 +345,7 @@ where
         assert!(matches!(error, SdkError::Store(_)), "{what}: {error:?}");
         damage.lift();
     }
-    // Alice's session may have met the damage as well. Then her client holds, and does not connect
-    // again by itself (§10.1): she starts it once the storage reads. Without a session the attempt
-    // can't be journaled, so none was made, and it is asked for again.
-    let outcome = tokio::time::timeout(WAIT, async {
-        loop {
-            match runner.run(&a, space, request, &system).await {
-                Err(error) if error.outcome() == Outcome::JournalUnavailable => {
-                    let status = a.status().borrow().clone();
-                    if let ClientStatus::DeliveryHeld { outcome, .. }
-                    | ClientStatus::SendHeld { outcome, .. }
-                    | ClientStatus::SessionHeld { outcome, .. } = status
-                    {
-                        assert_eq!(outcome, Outcome::Failed, "a fault of the storage");
-                        let again = BrokerClient::start(alice.endpoint.clone(), broker.connector());
-                        std::mem::replace(&mut a, again).close().await;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-                outcome => break outcome.unwrap(),
-            }
-        }
-    })
-    .await
-    .expect("the session comes back");
+    let outcome = runner.run(&a, space, request, &system).await.unwrap();
     let EffectOutcome::Done { response, .. } = outcome else {
         panic!("preservation should complete")
     };
