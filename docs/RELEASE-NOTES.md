@@ -85,7 +85,6 @@ Do not rely on these.
 ### Known faults
 
 - **A withdrawn permission for a bridge can come back.** If you withdraw it on one device, another device of yours that still has it in its settings publishes it again. Withdraw it on every device.
-- **A person's second computer is not let into their own space by an invitation.** The first computer says that it was sent, and the second one never shows it. The cause is unknown ([more](FOLLOWUPS.md#not-proven-yet)).
 - **After you link a second computer,** its commands can answer `target-unavailable` for up to a minute. Wait and try again.
 
 ### What is missing

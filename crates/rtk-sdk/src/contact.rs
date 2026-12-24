@@ -1706,7 +1706,7 @@ impl Endpoint {
     }
 
     /// Whether `recipient` is this endpoint's own principal and has an active device that is not in
-    /// `space` and may come in.
+    /// `space`.
     async fn own_device_outside(&self, space: SpaceId, recipient: PrincipalId) -> Result<bool> {
         self.run(move |ctx| {
             if recipient != ctx.principal()? {
@@ -1717,10 +1717,7 @@ impl Endpoint {
             for entry in facts.iter().flat_map(|facts| &facts.chain) {
                 let device = entry.certificate.statement.device;
                 let key = facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, recipient, device);
-                if !members.contains(&device)
-                    && verdict(key)?.is_ok()
-                    && may_enter(ctx, space, recipient, device)?
-                {
+                if !members.contains(&device) && verdict(key)?.is_ok() {
                     return Ok(true);
                 }
             }
