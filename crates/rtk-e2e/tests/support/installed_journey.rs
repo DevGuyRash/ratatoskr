@@ -9,7 +9,7 @@
 use super::{first_device::Enrolling, *};
 use rtk_testkit::{
     TestCa,
-    provider::{Provider, ProviderFake, known},
+    provider::{ProviderFake, known},
 };
 
 /// The organization's server, run by an account of its own.
@@ -19,6 +19,8 @@ const FRIEND: u32 = 2005;
 /// The friend's second device.
 const FRIENDS_PHONE: u32 = 2006;
 const ADDRESS: &str = "127.0.0.1:8443";
+/// Where the platform fake has its socket, in turn. The credential's policy names neither.
+const SOCKETS: [&str; 2] = ["wss-primary.slack.com", "wss-backup.slack.com"];
 
 /// A conforming Slack on loopback origins, and the two tokens its operator got there.
 struct Slack {
@@ -28,7 +30,13 @@ struct Slack {
 }
 impl Slack {
     async fn start(ca: &TestCa) -> Self {
-        let fake = ProviderFake::start(ca, Provider::Slack).await;
+        // Both families: a name with only one is asked of a server, and there is none.
+        let mut hosts = fs::read_to_string("/etc/hosts").unwrap_or_default();
+        for name in SOCKETS {
+            hosts.push_str(&format!("\n127.0.0.1 {name}\n::1 {name}\n"));
+        }
+        fs::write("/etc/hosts", hosts).unwrap();
+        let fake = ProviderFake::slack_at(ca, &SOCKETS).await;
         let (bot, app) = (fake.credential(), fake.app_token());
         Self { fake, bot, app }
     }
@@ -45,18 +53,19 @@ impl Slack {
     }
     /// A credential of `service` that is the bot's token, for these operations and nothing else.
     fn bot_token(&self, service: &str, operations: &[&str]) -> SecretHandleId {
-        let files = (self.fake.url(), self.fake.spki());
-        self.token(service, &self.bot, files, operations)
+        let pin = hex(&self.fake.spki());
+        self.token(service, &self.bot, (&self.fake.url(), &pin), operations)
     }
     /// The bridge's credential that is the app-level token, which opens the socket.
     fn app_token(&self) -> SecretHandleId {
-        self.token("bridge-slack", &self.app, self.fake.gateway(), &["receive"])
+        let any = ("wss://*.slack.com", "public");
+        self.token("bridge-slack", &self.app, any, &["receive"])
     }
     fn token(
         &self,
         service: &str,
         token: &[u8],
-        (gateway, gateway_pin): (String, [u8; 32]),
+        (gateway, gateway_pin): (&str, &str),
         operations: &[&str],
     ) -> SecretHandleId {
         let up = result(rtk(OPERATOR, &["--service", service, "up"], b""));
@@ -77,8 +86,8 @@ impl Slack {
                             "parameters": {
                                 "platform": pin("slack"),
                                 "account": pin(known::TEAM),
-                                "gateway": pin(&gateway),
-                                "gateway_pin": pin(&hex(&gateway_pin)),
+                                "gateway": pin(gateway),
+                                "gateway_pin": pin(gateway_pin),
                             },
                             "charged": false,
                             "twin": null,
@@ -341,11 +350,12 @@ pub async fn journey(report: &mut Report) {
             ca: env.ca.cert_der().to_vec(),
             destinations: [
                 (platform.fake.url(), platform.fake.spki()),
-                platform.fake.gateway(),
+                (format!("wss://{}", SOCKETS[0]), [0; 32]),
+                (format!("wss://{}", SOCKETS[1]), [0; 32]),
             ]
             .map(|(origin, spki)| rtkd_core::custody::PinnedDestination {
                 origin,
-                addresses: vec!["127.0.0.1".parse().unwrap()],
+                addresses: ["127.0.0.1", "::1"].map(|ip| ip.parse().unwrap()).into(),
                 spki,
             })
             .into(),
@@ -633,6 +643,12 @@ pub async fn journey(report: &mut Report) {
         ),
         "{message}"
     );
+    // Slack ends a connection after some hours, and the next one is at another host.
+    platform.fake.disconnect(false);
+    let next = "hello over the next connection";
+    platform.fake.slack_says("U0ANN", next, false);
+    hears(next);
+    assert_eq!(platform.fake.sessions().0, 2);
     report.step("what somebody writes in the channel reaches the space as what its bridge asserts of them, once the operator configured the token that Slack's socket needs");
 
     // ---- Only root says which spaces the bridge serves ----

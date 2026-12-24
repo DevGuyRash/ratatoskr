@@ -37,6 +37,9 @@ pub const MAX_POST: usize = 17 * 256;
 /// Voice: the credential is a Telnyx API key, `account` the Call Control application's ID followed
 /// by the calling number (`<connection id>/+15550100`), and `gateway` the one `wss` origin a call's
 /// audio may be streamed to.
+///
+/// Slack names the host of its socket anew each time, so the `gateway` of its `receive` use may be
+/// [`SLACK_SOCKETS`](super::slack_sockets::SLACK_SOCKETS).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Profile {
     pub platform: String,

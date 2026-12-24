@@ -288,6 +288,7 @@ impl Custodian {
                     ));
                 }
             }
+            labels.extend(crate::adapter::slack_sockets::labels(&record.bundle.policy.uses));
             labels.push(crate::ingest::creation_label(record.origin, record.importer));
             if let OperatorGuarantee::Unavailable(_) = operator {
                 labels.push("T-ROOT: one operator-run V; rollback resistance and Q_L against the operator are not enforced".to_owned());
