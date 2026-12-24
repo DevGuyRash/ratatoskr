@@ -6,10 +6,10 @@ use rtk_types::{HasOutcome, Outcome};
 use rtkd_core::{Error, Result, process::ProcessRole, service::Service};
 use std::{io::Read, path::PathBuf, sync::Arc};
 
-#[cfg(all(any(unix, windows), feature = "broker"))]
-mod server;
 #[cfg(any(unix, windows))]
 mod release;
+#[cfg(all(any(unix, windows), feature = "broker"))]
+mod server;
 
 #[derive(Parser)]
 #[command(name = "rtkd", version)]
@@ -1898,6 +1898,8 @@ async fn run(
                             tracing::warn!(outcome = %error.outcome(), "operator statement refresh failed");
                         }
                         context.agents.refresh_operator_labels().await;
+                        operator_runtime.renew_derivative_consent().await;
+                        context.agents.renew_derivative_consent().await;
                     };
                     let stopped = async {
                         tokio::select! {

@@ -139,8 +139,7 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
     // One delegate, for one thread.
     let work = organization.thread(space, "work");
     let private = organization.thread(space, "not for the agent");
-    let task = organization.send(space, work, "Please summarise the release");
-    let hidden = organization.send(space, private, "Never shown to the agent");
+    let unopened = organization.send(space, work, "Said before anybody opened anything");
     let agent = PrincipalId::from_bytes(rand_id());
     let authorization = gateway.delegate(
         agent,
@@ -166,6 +165,20 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
     );
     assert_eq!(posing.unwrap_err().0, "policy-denied");
     let curl = Curl::new(&gateway, &ca);
+    // What a member writes leaves the space through a gateway only if they said so (§13.5). A
+    // message from before that stays closed.
+    let unopened = json!({"message": unopened});
+    let closed = curl.operation("message.read", &authorization, &unopened);
+    assert_eq!(closed["outcome"], "not-found", "{closed}");
+    let open = |space| {
+        organization.change(
+            "consent.publish-derivatives",
+            &json!({"space": space, "value": "allow"}),
+        );
+    };
+    open(space);
+    let task = organization.send(space, work, "Please summarise the release");
+    let hidden = organization.send(space, private, "Never shown to the agent either");
     exercise(
         &organization,
         &curl,
@@ -174,6 +187,9 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
         (&task, &hidden),
     )
     .await;
+    // The gateway holds the earlier message by now, and still keeps it closed.
+    let closed = curl.operation("message.read", &authorization, &unopened);
+    assert_eq!(closed["outcome"], "not-found", "{closed}");
 
     // A crash and a restart lose neither the membership nor the delegate, and need no help.
     gateway.kill();
@@ -223,6 +239,7 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
     let elsewhere = organization.space("another space of the same agent");
     join(&organization, &gateway, elsewhere).await;
     let errands = organization.thread(elsewhere, "errands");
+    open(elsewhere);
     let errand = organization.send(elsewhere, errands, "Still served");
     let there = gateway.delegate(
         second,
@@ -318,7 +335,11 @@ async fn exercise(
         .filter_map(|message| message["text"].as_str())
         .collect();
     assert!(texts.contains(&"Please summarise the release"), "{inbox}");
-    assert!(!texts.contains(&"Never shown to the agent"));
+    assert_eq!(
+        texts.len(),
+        1,
+        "one thread, and only what its author opened: {inbox}"
+    );
 
     // Reply, once however often it is sent; no other thread takes it.
     let reply = json!({"space": space, "thread": null, "text": "On it", "reply_to": task,

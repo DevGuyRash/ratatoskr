@@ -597,6 +597,12 @@ impl AgentDirectory {
         }
         Ok(())
     }
+    /// See [`EndpointRuntime::renew_derivative_consent`].
+    pub async fn renew_derivative_consent(&self) {
+        for endpoint in self.endpoints().await {
+            endpoint.renew_derivative_consent().await;
+        }
+    }
     pub async fn maintain_disclosure_details(&self) -> Result<()> {
         let endpoints = self.endpoints().await;
         let mut failure = None;
