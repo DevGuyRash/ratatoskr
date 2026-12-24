@@ -60,6 +60,7 @@ webauthn = ["dep:passkey-auth", "dep:data-encoding", "dep:url", "dep:ciborium"]
 nix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+windows-dpapi.workspace = true
 windows-sys.workspace = true
 windows-permissions.workspace = true
 windows-registry.workspace = true

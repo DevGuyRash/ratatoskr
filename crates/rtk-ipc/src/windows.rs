@@ -1,6 +1,10 @@
-//! PRD §§4.9 and 17.5. Per-user, local-only Windows named pipes.
+//! PRD §§4.9 and 17.5. Local-only Windows named pipes, each for one account.
 //! Windows checks the connecting token against the pipe's DACL. Before
 //! sending private frames we also check the owner and ACL on the open pipe.
+//!
+//! A pipe either stays within the account that made it, or, in a system install, admits exactly
+//! one other account. Which of several accounts a caller is follows from the pipe it could open:
+//! a listener for several has a pipe for each.
 use super::{IpcError, PeerCredentials};
 use interprocess::os::windows::{
     named_pipe::{
@@ -21,26 +25,110 @@ use std::{
     },
     path::{Component, Path, Prefix},
     pin::Pin,
+    sync::{Mutex, PoisonError},
     task::{Context, Poll},
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use widestring::U16CString;
 use windows_permissions::{
-    constants::{SeObjectType, SecurityInformation},
+    LocalBox, Sid,
+    constants::{SeObjectType, SecurityInformation, SidNameUse},
     utilities::current_process_sid,
-    wrappers::{ConvertSidToStringSid, GetSecurityInfo},
+    wrappers::{ConvertSidToStringSid, GetSecurityInfo, LookupAccountName},
 };
 use windows_sys::Win32::{
-    Foundation::ERROR_PIPE_BUSY,
+    Foundation::{ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE},
     Storage::FileSystem::{
-        FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OVERLAPPED, SECURITY_IDENTIFICATION,
+        FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_WRITE_ATTRIBUTES,
+        FILE_WRITE_DATA, FILE_WRITE_EA, SECURITY_IDENTIFICATION,
     },
 };
 
+/// What an admitted account may do with a pipe. `FILE_CREATE_PIPE_INSTANCE` is not in it: whoever
+/// had that could serve the pipe in its owner's place.
+const CLIENT_ACCESS: u32 =
+    FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA;
+
+/// The local number of the Administrators group. Only an elevated process has that group in
+/// force, so a caller admitted by it is what root is on Unix.
+pub const ADMINISTRATORS: u32 = u32::MAX;
+const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+
+/// The other accounts this process deals with, by full SID. An account's number is its place here
+/// plus one and means nothing outside this process.
+static ACCOUNTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn invalid() -> io::Error {
+    io::ErrorKind::InvalidData.into()
+}
+
+fn sid_text(sid: &Sid) -> io::Result<String> {
+    ConvertSidToStringSid(sid)?
+        .into_string()
+        .map_err(|_| invalid())
+}
+
+/// The full SID of the account this process runs as.
+pub fn current_account() -> io::Result<String> {
+    sid_text(&*current_process_sid()?)
+}
+
+/// The SID of the account named `name` on this computer, and whether it is a person's or a
+/// program's own account rather than a group.
+pub fn account_named(name: &str) -> io::Result<(String, bool)> {
+    if name.is_empty() || name.len() > 256 || name.contains('\0') {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let (sid, _, kind) = LookupAccountName(None::<&str>, name)?;
+    Ok((sid_text(&sid)?, kind == SidNameUse::SidTypeUser))
+}
+
+/// The number by which this process names the account with the SID `sid` in place of a Unix user
+/// ID: zero for its own, and the same one at every call for another.
+pub fn account_id(sid: &str) -> Result<u32, IpcError> {
+    let sid: LocalBox<Sid> = sid.parse()?;
+    if *sid == *current_process_sid()? {
+        return Ok(super::current_user_id());
+    }
+    let sid = sid_text(&sid)?;
+    if sid == ADMINISTRATORS_SID {
+        return Ok(ADMINISTRATORS);
+    }
+    let mut accounts = ACCOUNTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let place = match accounts.iter().position(|known| *known == sid) {
+        Some(place) => place,
+        None => {
+            accounts.push(sid);
+            accounts.len() - 1
+        }
+    };
+    u32::try_from(place + 1).map_err(|_| IpcError::Io(invalid()))
+}
+
+/// The full SID behind a number that [`account_id`] gave.
+pub fn account_sid(id: u32) -> Result<String, IpcError> {
+    if id == super::current_user_id() {
+        return Ok(current_account()?);
+    }
+    if id == ADMINISTRATORS {
+        return Ok(ADMINISTRATORS_SID.into());
+    }
+    let accounts = ACCOUNTS.lock().unwrap_or_else(PoisonError::into_inner);
+    (id as usize)
+        .checked_sub(1)
+        .and_then(|place| accounts.get(place))
+        .cloned()
+        .ok_or(IpcError::CapabilityAbsent)
+}
+
 /// Socket-like writes never wait on a detached FlushFileBuffers call. The
 /// enclosing protocol waits for the peer's response before declaring success.
-pub struct LocalStream(PipeStream<Bytes, Bytes>);
+pub struct LocalStream {
+    pipe: PipeStream<Bytes, Bytes>,
+    /// On the serving side of a pipe that admits another account: that account.
+    admitted: Option<u32>,
+}
 
 impl AsyncRead for LocalStream {
     fn poll_read(
@@ -48,7 +136,7 @@ impl AsyncRead for LocalStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
+        Pin::new(&mut self.pipe).poll_read(cx, buf)
     }
 }
 
@@ -58,7 +146,7 @@ impl AsyncWrite for LocalStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
+        Pin::new(&mut self.pipe).poll_write(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -72,12 +160,13 @@ impl AsyncWrite for LocalStream {
 
 impl Drop for LocalStream {
     fn drop(&mut self) {
-        self.0.assume_flushed();
+        self.pipe.assume_flushed();
     }
 }
 
 pub(super) struct Listener {
-    pipe: PipeListener<Bytes, Bytes>,
+    /// A pipe for each admitted account; `None` admits this process's own.
+    pipes: Vec<(PipeListener<Bytes, Bytes>, Option<u32>)>,
     // A crash releases the path and removes the ready marker along with the handle.
     _path: File,
 }
@@ -111,18 +200,29 @@ fn name(path: &Path) -> Result<String, IpcError> {
     ))
 }
 
-pub(super) async fn bind(path: impl AsRef<Path>, expected_uid: u32) -> Result<Listener, IpcError> {
-    if expected_uid != super::current_user_id() {
-        return Err(IpcError::CapabilityAbsent);
-    }
+/// The pipe of the listener at `name` that admits the account `sid`.
+fn name_for(name: &str, sid: &str) -> String {
+    format!("{name}-{sid}")
+}
+
+/// Serve `path` to each of `accounts`, by a pipe of its own that Windows opens to nobody else.
+pub(super) async fn bind(path: impl AsRef<Path>, accounts: &[u32]) -> Result<Listener, IpcError> {
     let path = path.as_ref();
     let name = name(path)?;
-    let sid = ConvertSidToStringSid(&*current_process_sid()?)?
-        .into_string()
-        .map_err(|_| IpcError::Io(io::ErrorKind::InvalidData.into()))?;
-    let sddl = U16CString::from_str(format!("O:{sid}D:P(A;;GA;;;{sid})"))
-        .map_err(|_| IpcError::Io(io::ErrorKind::InvalidData.into()))?;
-    let descriptor = SecurityDescriptor::deserialize(&sddl)?;
+    let own = current_account()?;
+    let mut policies = Vec::new();
+    for &account in accounts {
+        policies.push(if account == super::current_user_id() {
+            (name.clone(), format!("O:{own}D:P(A;;GA;;;{own})"), None)
+        } else {
+            let sid = account_sid(account)?;
+            (
+                name_for(&name, &sid),
+                format!("O:{own}D:P(A;;GA;;;{own})(A;;{CLIENT_ACCESS:#x};;;{sid})"),
+                Some(account),
+            )
+        });
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -132,19 +232,83 @@ pub(super) async fn bind(path: impl AsRef<Path>, expected_uid: u32) -> Result<Li
         .share_mode(0)
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
         .open(path)?;
-    let pipe = PipeListenerOptions::new()
-        .path(name.as_str())
-        .accept_remote(false)
-        .security_descriptor(Some(descriptor))
-        .create_tokio_duplex::<Bytes>()?;
+    let pipes = policies
+        .into_iter()
+        .map(|(name, policy, account)| {
+            let policy = U16CString::from_str(policy).map_err(|_| invalid())?;
+            let pipe = PipeListenerOptions::new()
+                .path(name.as_str())
+                .accept_remote(false)
+                .security_descriptor(Some(SecurityDescriptor::deserialize(&policy)?))
+                .create_tokio_duplex::<Bytes>()?;
+            Ok((pipe, account))
+        })
+        .collect::<io::Result<_>>()?;
     Ok(Listener {
-        pipe,
+        pipes,
         _path: marker,
     })
 }
 
 pub(super) async fn accept(listener: &Listener) -> Result<LocalStream, IpcError> {
-    Ok(LocalStream(listener.pipe.accept().await?))
+    // Accepting on one pipe can be dropped and begun again without losing a client.
+    let mut waiting: Vec<_> = listener
+        .pipes
+        .iter()
+        .map(|(pipe, account)| (Box::pin(pipe.accept()), *account))
+        .collect();
+    let (pipe, admitted) = std::future::poll_fn(|cx| {
+        waiting
+            .iter_mut()
+            .find_map(|(accept, account)| match accept.as_mut().poll(cx) {
+                Poll::Ready(accepted) => Some(Poll::Ready((accepted, *account))),
+                Poll::Pending => None,
+            })
+            .unwrap_or(Poll::Pending)
+    })
+    .await;
+    Ok(LocalStream {
+        pipe: pipe?,
+        admitted,
+    })
+}
+
+fn open(name: &str, access: u32) -> io::Result<LocalStream> {
+    let file = OpenOptions::new()
+        .access_mode(access)
+        .custom_flags(FILE_FLAG_OVERLAPPED)
+        .security_qos_flags(SECURITY_IDENTIFICATION)
+        .open(name)?;
+    let pipe = PipeStream::try_from(OwnedHandle::from(file))
+        .map_err(|e| e.cause.unwrap_or_else(invalid))?;
+    Ok(LocalStream {
+        pipe,
+        admitted: None,
+    })
+}
+
+/// The pipe at `name` that another account of an installation opened to this one, as an
+/// administrator where this process is elevated. Pipe names are free for all, so one that
+/// somebody else made in its place is passed over.
+fn open_admitted(name: &str) -> io::Result<Option<LocalStream>> {
+    // Nothing told this process of another account, so none can serve it.
+    if ACCOUNTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_empty()
+    {
+        return Ok(None);
+    }
+    for sid in [ADMINISTRATORS_SID.to_owned(), current_account()?] {
+        match open(&name_for(name, &sid), CLIENT_ACCESS) {
+            Ok(stream) if peer_credentials(&stream).is_ok() => return Ok(Some(stream)),
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                return Err(error);
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 
 /// Open the transport only. Callers must check peer credentials before sending a token.
@@ -152,26 +316,16 @@ pub async fn connect_stream(path: impl AsRef<Path>) -> Result<LocalStream, IpcEr
     let name = name(path.as_ref())?;
     tokio::time::timeout(super::HANDSHAKE_TIMEOUT, async {
         loop {
-            match OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(FILE_FLAG_OVERLAPPED)
-                .security_qos_flags(SECURITY_IDENTIFICATION)
-                .open(&name)
-            {
-                Ok(file) => {
-                    return PipeStream::try_from(OwnedHandle::from(file))
-                        .map(LocalStream)
-                        .map_err(|e| {
-                            IpcError::Io(
-                                e.cause.unwrap_or_else(|| io::ErrorKind::InvalidData.into()),
-                            )
-                        });
-                }
+            let opened = match open_admitted(&name) {
+                Ok(Some(stream)) => Ok(stream),
+                Ok(None) => open(&name, GENERIC_READ | GENERIC_WRITE),
+                Err(error) => Err(error),
+            };
+            match opened {
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                Err(error) => return Err(error.into()),
+                opened => return Ok(opened?),
             }
         }
     })
@@ -179,29 +333,53 @@ pub async fn connect_stream(path: impl AsRef<Path>) -> Result<LocalStream, IpcEr
     .map_err(|_| IpcError::HandshakeTimedOut)?
 }
 
-/// Check this instance, without a second name lookup. The listener restricts
-/// both ends to the full SID of the current user. Zero is a local selector,
-/// never a truncated SID or a claim about Windows administrator privileges.
+/// Check this instance, without a second name lookup. A pipe within one account has that account
+/// as its owner and names nobody else; a pipe between two is owned by its server and names the
+/// two. The number returned is the other end's ([`account_id`]), never a truncated SID.
 pub fn peer_credentials(stream: &LocalStream) -> Result<PeerCredentials, IpcError> {
-    let check = || -> io::Result<u32> {
+    let refused = || io::Error::from(io::ErrorKind::PermissionDenied);
+    let check = || -> io::Result<(u32, u32)> {
+        let pid = stream.pipe.peer_process_id()?;
+        // Windows let this client open the pipe that this process made for its account alone.
+        if let Some(admitted) = stream.admitted {
+            return Ok((admitted, pid));
+        }
         let user = current_process_sid()?;
         let descriptor = GetSecurityInfo(
-            &stream.0.as_handle(),
+            &stream.pipe.as_handle(),
             SeObjectType::SE_FILE_OBJECT,
             SecurityInformation::Owner | SecurityInformation::Dacl,
         )?;
-        let valid = descriptor.owner() == Some(&*user)
-            && descriptor.dacl().is_some_and(|dacl| {
-                dacl.len() == 1 && dacl.get_ace(0).and_then(|ace| ace.sid()) == Some(&*user)
-            });
-        if !valid {
-            return Err(io::ErrorKind::PermissionDenied.into());
+        let owner = descriptor.owner().ok_or_else(refused)?;
+        let admitted = descriptor.dacl().ok_or_else(refused)?;
+        let admits =
+            |place: u32, sid: &Sid| admitted.get_ace(place).and_then(|ace| ace.sid()) == Some(sid);
+        if *owner == *user {
+            return if admitted.len() == 1 && admits(0, &user) {
+                Ok((super::current_user_id(), pid))
+            } else {
+                Err(refused())
+            };
         }
-        stream.0.peer_process_id()
+        let owner_text = sid_text(owner)?;
+        let known = ACCOUNTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .position(|known| *known == owner_text)
+            .ok_or_else(refused)?;
+        let administrators: LocalBox<Sid> = ADMINISTRATORS_SID.parse()?;
+        if admitted.len() != 2
+            || !admits(0, owner)
+            || !(admits(1, &user) || admits(1, &administrators))
+        {
+            return Err(refused());
+        }
+        Ok((u32::try_from(known + 1).map_err(|_| invalid())?, pid))
     };
-    let pid = check().map_err(IpcError::PeerCredentials)?;
+    let (uid, pid) = check().map_err(IpcError::PeerCredentials)?;
     Ok(PeerCredentials {
-        uid: super::current_user_id(),
+        uid,
         gid: 0,
         pid: Some(pid),
     })
@@ -211,6 +389,20 @@ pub fn peer_credentials(stream: &LocalStream) -> Result<PeerCredentials, IpcErro
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn an_account_keeps_its_number_and_a_group_of_administrators_has_its_own() {
+        assert_eq!(
+            account_id(&current_account().unwrap()).unwrap(),
+            crate::current_user_id()
+        );
+        let other = account_id("S-1-5-80-1-2-3-4-5").unwrap();
+        assert_ne!(other, crate::current_user_id());
+        assert_eq!(account_id("S-1-5-80-1-2-3-4-5").unwrap(), other);
+        assert_eq!(account_sid(other).unwrap(), "S-1-5-80-1-2-3-4-5");
+        assert_eq!(account_id(ADMINISTRATORS_SID).unwrap(), ADMINISTRATORS);
+        assert!(account_id("nobody").is_err());
+    }
 
     #[tokio::test]
     async fn a_broader_pipe_acl_is_refused_before_token_transmission() {

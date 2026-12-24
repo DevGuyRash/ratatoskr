@@ -1,5 +1,5 @@
-//! The Linux system install (PRD §17.5, §20.1): one signed `rtkd` run by systemd under separate
-//! service identities, so that a custodian earns SC-2.
+//! The system install (PRD §17.5, §20.1): one signed `rtkd` run by systemd, or by the Windows
+//! service manager, under separate service identities, so that a custodian earns SC-2.
 //!
 //! This module owns the names and the unit text and stages them without privileges. `install`
 //! applies, upgrades and removes an installation as root; [`Installation`] is what a running
@@ -27,7 +27,24 @@ pub use installation::{
     Access, Installation, administered, adopt, credential, notify_ready, own_installer,
 };
 #[cfg(target_os = "linux")]
-pub(crate) use installation::{backup_key, key_pins};
+use installation::configuration;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) mod windows_acl;
+#[cfg(windows)]
+mod windows_install;
+#[cfg(windows)]
+use windows::configuration;
+#[cfg(windows)]
+pub(crate) use windows::leave_token;
+#[cfg(windows)]
+pub use windows::{
+    Access, Installation, administered, adopt, credential, log_file, notify_ready, open_token,
+    own_installer, run_as_service, stop_requested,
+};
+#[cfg(windows)]
+pub use windows_install::{SystemInstaller, uninstall};
 #[cfg(all(target_os = "linux", feature = "cell-hypervisor"))]
 pub(crate) use installation::{cell_init, veiled_programs};
 
@@ -36,10 +53,15 @@ pub(crate) use installation::{cell_init, veiled_programs};
 pub const PREFIX: &str = "/opt/ratatoskr";
 /// Root-owned configuration, signed records and the installation receipt.
 pub const CONFIGURATION: &str = "/etc/ratatoskr";
-/// The dedicated system user of every custodian (§17.5).
+/// The dedicated system user of every custodian (§17.5). On Windows each has an account of its own
+/// whose name begins with this.
 pub const CUSTODIAN_USER: &str = "rtk-custodian";
 /// The §17.5 row a system install's custodian constructs, as `rtk_labels::platform` names it.
-pub const CONSTRUCTION: &str = "linux-system-service-identity";
+pub const CONSTRUCTION: &str = if cfg!(windows) {
+    rtk_labels::platform::WINDOWS_SERVICE_ACCOUNT
+} else {
+    "linux-system-service-identity"
+};
 
 /// A service that runs an endpoint, and so has a custodian of its own: the member's endpoint, or
 /// a bridge, which is its own principal (§17.6). Each custodian admits one of these users.
@@ -85,18 +107,22 @@ impl Service {
         }
     }
     /// The service's private state.
+    #[cfg(not(windows))]
     pub fn state(self) -> PathBuf {
         Path::new("/var/lib").join(self.user())
     }
     /// The local API socket its operator reaches it by.
+    #[cfg(not(windows))]
     pub fn api_socket(self) -> PathBuf {
         Path::new("/run").join(self.user()).join("rtkd.sock")
     }
     /// The state of the custodian that serves it, inside [`custody_root`].
+    #[cfg(not(windows))]
     pub fn custodian_state(self) -> PathBuf {
         custody_root().join(self.name())
     }
     /// The one socket that custodian takes its client's calls on.
+    #[cfg(not(windows))]
     pub fn custodian_socket(self) -> PathBuf {
         Path::new("/run")
             .join(CUSTODIAN_USER)
@@ -114,6 +140,7 @@ impl Service {
             .find(|service| directory == service.state() || directory == service.custodian_state())
     }
     /// Its operator-provisioned files in [`CONFIGURATION`].
+    #[cfg(not(windows))]
     pub fn configured(self, kind: &str, extension: &str) -> PathBuf {
         Path::new(CONFIGURATION).join(format!("{kind}-{}.{extension}", self.name()))
     }
@@ -121,8 +148,64 @@ impl Service {
 
 /// The directory every custodian's keys are under: private to [`CUSTODIAN_USER`], and what a
 /// client observes to verify that they are (§17.5).
+#[cfg(not(windows))]
 pub fn custody_root() -> PathBuf {
     Path::new("/var/lib").join(CUSTODIAN_USER)
+}
+
+/// What the administrator pinned for the custodian of `service` to check a named key with (§7.6,
+/// §17.5): the root of its org, from the broker's connection, and the log, each as the installer
+/// put it there. `None` where the installation was given no such connection. One that runs its own
+/// broker is its own authority and log, and has nothing independent to pin.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn key_pins(service: Service) -> Result<Option<rtk_custodian::KeyPins>> {
+    let (Some(broker), Some(log)) = (
+        configuration(service, "broker")?,
+        configuration(service, "kt-trust")?,
+    ) else {
+        return Ok(None);
+    };
+    let broker: crate::endpoint::RemoteBrokerProvision =
+        rtk_codec::from_slice(&broker).map_err(|_| Error::malformed("remote broker"))?;
+    let root = broker
+        .anchor
+        .org_root()
+        .map_err(|_| Error::malformed("pinned org root"))?;
+    let log =
+        crate::decode_trust_bundle(&log).map_err(|outcome| Error::refused(outcome, "log trust"))?;
+    Ok(Some(rtk_custodian::KeyPins {
+        root,
+        origin: log.origin,
+        log_key: log.log_key,
+        vrf: log.vrf,
+        witnesses: log.witnesses,
+    }))
+}
+
+/// What the person's recovery code says their backups are sealed to, as the administrator gave it
+/// for `service` (§7.9). Nothing here knows the signer in force: the administrator vouches for it,
+/// and the daemon checks it.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn backup_key(
+    service: Service,
+) -> Result<Option<rtk_proto::Signed<rtk_identity::BackupKeyBinding>>> {
+    configuration(service, "backup-key")?
+        .map(|bytes| rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("backup key")))
+        .transpose()
+}
+
+/// What an installer keeps of the text `rtkd recovery backup-key` printed, after it told the
+/// administrator which code that is: an agent may have changed the file, and only the person can
+/// tell.
+#[cfg(any(target_os = "linux", windows))]
+fn given_backup_key(printed: &[u8]) -> Result<Vec<u8>> {
+    let binding = crate::recovery::printed_backup_key(printed)?;
+    eprintln!(
+        "rtkd: backups of principal {} will open with the recovery code that `rtkd recovery backup-key` showed as {}. If it showed another, run this again with the right file",
+        binding.statement.principal,
+        crate::recovery::backup_key_name(&binding.statement.key),
+    );
+    rtk_codec::to_vec(&binding).map_err(crate::ops::domain)
 }
 
 /// What generated units need to know.

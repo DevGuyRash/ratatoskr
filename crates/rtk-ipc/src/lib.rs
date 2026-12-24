@@ -43,9 +43,15 @@ use tokio::net::UnixListener as Listener;
 #[cfg(unix)]
 pub use tokio::net::UnixStream as LocalStream;
 #[cfg(windows)]
-use windows::{Listener, accept as accept_transport, bind as bind_transport};
+pub use windows::{
+    ADMINISTRATORS, LocalStream, account_id, account_named, account_sid, connect_stream,
+    current_account, peer_credentials,
+};
 #[cfg(windows)]
-pub use windows::{LocalStream, connect_stream, peer_credentials};
+use windows::{Listener, accept as accept_transport};
+/// Root, whom a caller is only by an elevation that no program of the operator can make alone.
+#[cfg(unix)]
+pub const ADMINISTRATORS: u32 = 0;
 #[cfg(unix)]
 pub use {
     AuthenticatedStream as AuthenticatedUnixStream, IpcListener as UnixIpcListener,
@@ -55,8 +61,8 @@ pub use {
 #[cfg(windows)]
 pub use {IpcListener as NamedPipeListener, connect_local as connect_named_pipe};
 
-/// The Unix effective UID or the Windows same-account selector. Windows
-/// authorization compares the full token SID at the OS boundary.
+/// The Unix effective UID, or zero on Windows, where `account_id` numbers the other accounts.
+/// Windows authorization compares the full token SID at the OS boundary.
 #[cfg(any(unix, windows))]
 pub fn current_user_id() -> u32 {
     #[cfg(unix)]
@@ -813,7 +819,7 @@ pub struct PeerListener {
 #[cfg(any(unix, windows))]
 impl PeerListener {
     /// Binds with the same path, stale-socket and permission checks as [`IpcListener::bind`].
-    /// On Windows the listener is restricted to the current SID.
+    /// On Windows only the account with that number can open the pipe.
     /// On Unix use the current effective UID for a 0700 directory and 0600 socket.
     /// A different Unix UID uses a 0711 parent directory and 0666 socket. Kernel peer
     /// credentials remain the authentication gate. A bare filename uses the current directory.
@@ -828,6 +834,15 @@ impl PeerListener {
     /// listens for its gate, another service identity, and for the local creator who streams a
     /// value to it (PRD §17.5). [`Self::accept`] names the peer, so the caller can still hold
     /// each user to its own requests.
+    #[cfg(windows)]
+    pub async fn bind_for(path: impl AsRef<Path>, expected_uids: &[u32]) -> Result<Self, IpcError> {
+        Ok(Self {
+            listener: windows::bind(path, expected_uids).await?,
+            expected_uids: expected_uids.to_vec(),
+        })
+    }
+    /// As [`Self::bind`], admitting any of `expected_uids`, each by a socket permission check and
+    /// the kernel's word.
     #[cfg(unix)]
     pub async fn bind_for(path: impl AsRef<Path>, expected_uids: &[u32]) -> Result<Self, IpcError> {
         let own = current_user_id();
@@ -862,7 +877,8 @@ impl PeerListener {
 
 #[cfg(any(unix, windows))]
 impl IpcListener {
-    /// On Windows the kernel checks the connecting token against the user-only pipe ACL.
+    /// On Windows the kernel checks the connecting token against the pipe's ACL, which names one
+    /// account beside the server's own at most.
     /// On Unix a same-user listener uses a 0700 directory and 0600 socket. A
     /// listener whose allowed peer UID differs from the server UID uses a 0711 directory and
     /// 0666 socket, with `SO_PEERCRED` and the per-client token remaining the authentication gate.
@@ -909,10 +925,6 @@ pub async fn connect_with_server_uid(
     token: &ClientToken,
     expected_server_uid: u32,
 ) -> Result<AuthenticatedStream, IpcError> {
-    #[cfg(windows)]
-    if expected_server_uid != current_user_id() {
-        return Err(IpcError::CapabilityAbsent);
-    }
     let stream = connect_stream(path).await?;
     let peer = peer_credentials(&stream)?;
     if peer.uid != expected_server_uid {
@@ -1039,6 +1051,11 @@ fn ensure_socket_dir(path: &Path, mode: u32) -> Result<(), IpcError> {
     }
     fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     Ok(())
+}
+
+#[cfg(windows)]
+async fn bind_transport(path: impl AsRef<Path>, expected_uid: u32) -> Result<Listener, IpcError> {
+    windows::bind(path, &[expected_uid]).await
 }
 
 #[cfg(unix)]
