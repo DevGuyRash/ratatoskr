@@ -11,7 +11,7 @@ use rtk_types::{LinkId, LinkLevel, SpaceId, ThreadId, Timestamp};
 
 /// Whether joining by link has been shown to work with the shipped programs. While it is not,
 /// `rtk invite SPACE --link` says so and makes nothing, and the README does not show it.
-const READY: bool = true;
+const READY: bool = false;
 
 /// The longest a join link works.
 const LONGEST: &str = "24h";

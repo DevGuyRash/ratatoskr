@@ -268,6 +268,7 @@ async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code
 
 /// The way a person takes it: one short command for the link, `rtk` for every step after, and the
 /// confirmation signed for the creator's human as their other device would.
+#[ignore = "joining by link is not ready: see invite_link.rs, READY"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_made_by_one_short_command_admits_one_and_is_ended_by_its_id() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
