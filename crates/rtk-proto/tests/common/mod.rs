@@ -1154,6 +1154,7 @@ pub fn use_request(keys: &Keys) -> UseRequest {
         nonce: [61; 32],
         cell_key: keys.session.verifying_key(),
         attestation: vec![62],
+        on_behalf_of: None,
     }
 }
 

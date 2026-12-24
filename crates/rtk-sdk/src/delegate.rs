@@ -146,8 +146,32 @@ impl DelegatedEndpoint {
     pub async fn request(
         &self,
         id: RequestId,
-        mut spec: crate::RequestSpec,
+        spec: crate::RequestSpec,
     ) -> Result<(OutboxId, RequestId)> {
+        let (endpoint, spec) = self.asking(id, spec)?;
+        endpoint.request(spec).await
+    }
+
+    /// The same, where a repeated call is known by `intent`: it returns what the first one queued,
+    /// and another call under the same ID is `cas-conflict`.
+    pub async fn request_idempotent(
+        &self,
+        id: RequestId,
+        spec: crate::RequestSpec,
+        intent: [u8; 32],
+    ) -> Result<(OutboxId, RequestId)> {
+        let (endpoint, spec) = self.asking(id, spec)?;
+        endpoint
+            .request_with_id_idempotent(spec, Some(id), id, intent)
+            .await
+    }
+
+    /// This endpoint and `spec` as the delegate asks it, under the delegate's own capability.
+    fn asking(
+        &self,
+        id: RequestId,
+        mut spec: crate::RequestSpec,
+    ) -> Result<(Endpoint, crate::RequestSpec)> {
         let mut context = (**self
             .endpoint
             .delegate
@@ -158,7 +182,7 @@ impl DelegatedEndpoint {
         spec.capability = context.capability();
         let mut endpoint = self.endpoint.clone();
         endpoint.delegate = Some(Arc::new(context));
-        endpoint.request(spec).await
+        Ok((endpoint, spec))
     }
 
     pub async fn request_info(

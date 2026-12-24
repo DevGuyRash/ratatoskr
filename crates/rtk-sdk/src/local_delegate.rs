@@ -7,10 +7,10 @@ use std::collections::BTreeSet;
 use rtk_crypto::VerifyingKey;
 use rtk_policy::{CapabilityToken, OperationRequest, Right};
 use rtk_types::{
-    DelegateClass, DurationMs, Kind, MessageRef, Outcome, PrincipalId, RequestId, Seq, SpaceId,
-    ThreadId, Timestamp, defaults,
+    DelegateClass, DurationMs, Kind, MessageRef, Outcome, PrincipalId, RequestId, SecretHandleId,
+    Seq, SpaceId, ThreadId, Timestamp, defaults,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::endpoint::Ctx;
 use crate::store::kind;
@@ -21,17 +21,49 @@ const RECORD: &str = "local-delegate";
 const KEPT: DurationMs = DurationMs::from_days(30);
 const MAX_THREADS: usize = 64;
 const MAX_RIGHTS: usize = 32;
+const MAX_SECRETS: usize = 32;
+/// What one use of a secret takes: the use, and the request that journals it.
+const SECRET_USE: [&str; 2] = ["secret:use", "request:root"];
 /// A delegate is short-lived, like every other authority that is handed on (§3.9). A longer-lived
 /// subagent is a member.
 const MAX_LIFE: DurationMs = DurationMs::from_hours(24);
 
-/// What a parent hands to a delegate: threads of one space and rights in them.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// What a parent hands to a delegate: threads of one space, rights in them, and secrets of that
+/// space it may have used.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DelegateScope {
     pub space: SpaceId,
     pub threads: BTreeSet<ThreadId>,
     pub rights: BTreeSet<Right>,
     pub expires: Timestamp,
+    /// Handles it may name. The parent's gate and custodian carry each use out, and the delegate
+    /// never gets a value (§12.5). Omitted where there are none, which keeps the encoding stored
+    /// scopes had before they could name one.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub secrets: BTreeSet<SecretHandleId>,
+}
+
+impl<'de> Deserialize<'de> for DelegateScope {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            space: SpaceId,
+            threads: BTreeSet<ThreadId>,
+            rights: BTreeSet<Right>,
+            expires: Timestamp,
+            #[serde(default)]
+            secrets: rtk_proto::compat::Newer<BTreeSet<SecretHandleId>>,
+        }
+        let fields: Fields = rtk_proto::compat::fields(deserializer)?;
+        Ok(Self {
+            space: fields.space,
+            threads: fields.threads,
+            rights: fields.rights,
+            expires: fields.expires,
+            secrets: fields.secrets.0,
+        })
+    }
 }
 
 /// Why a delegate can no longer act.
@@ -79,6 +111,7 @@ fn check_scope(ctx: &Ctx<'_>, scope: &DelegateScope) -> Result<()> {
         || scope.threads.len() > MAX_THREADS
         || scope.rights.is_empty()
         || scope.rights.len() > MAX_RIGHTS
+        || scope.secrets.len() > MAX_SECRETS
     {
         return Err(Outcome::Malformed.into());
     }
@@ -91,21 +124,25 @@ fn check_scope(ctx: &Ctx<'_>, scope: &DelegateScope) -> Result<()> {
         }
         .into());
     }
-    // A use of a secret names in its journal and ledger only the member that asks for it, so a
-    // delegate's use would pass for its parent's.
+    // A delegate gets single secrets by their handles, and never a right over the parent's others.
     if scope
         .rights
         .iter()
         .any(|right| right.as_str().starts_with("secret"))
     {
-        return Err(Outcome::CapabilityAbsent.into());
+        return Err(Outcome::PolicyDenied.into());
     }
     crate::recovery_evidence::require_ready(ctx)?;
     crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
     let record = crate::space::load(ctx.tx, scope.space)?;
     crate::space::require_sendable(&record)?;
     let me = ctx.principal()?;
-    for right in &scope.rights {
+    let using = if scope.secrets.is_empty() {
+        BTreeSet::new()
+    } else {
+        secret_use_rights()?
+    };
+    for right in scope.rights.union(&using) {
         if !crate::authority::may(ctx, &record, me, right)? {
             return Err(Outcome::PolicyDenied.into());
         }
@@ -123,8 +160,19 @@ fn check_scope(ctx: &Ctx<'_>, scope: &DelegateScope) -> Result<()> {
     Ok(())
 }
 
-/// A capability for exactly the delegate's scope, bound to its key and never outliving it.
-fn capability(ctx: &mut Ctx<'_>, delegate: &LocalDelegate) -> Result<CapabilityToken> {
+fn secret_use_rights() -> Result<BTreeSet<Right>> {
+    SECRET_USE
+        .into_iter()
+        .map(|right| Right::new(right).map_err(Into::into))
+        .collect()
+}
+
+/// A capability for `rights` in the delegate's threads, bound to its key and never outliving it.
+fn capability(
+    ctx: &mut Ctx<'_>,
+    delegate: &LocalDelegate,
+    rights: BTreeSet<Right>,
+) -> Result<CapabilityToken> {
     let scope = &delegate.scope;
     let record = crate::space::load(ctx.tx, scope.space)?;
     let constraints = crate::authority::constraints_on(&record, ctx.principal()?, ctx.now);
@@ -133,7 +181,7 @@ fn capability(ctx: &mut Ctx<'_>, delegate: &LocalDelegate) -> Result<CapabilityT
         &record,
         crate::capability::Mint {
             holder: delegate.holder,
-            rights: scope.rights.clone(),
+            rights,
             expires: scope
                 .expires
                 .min(ctx.now.saturating_add(defaults::CAPABILITY_TOKEN_LIFETIME)),
@@ -173,7 +221,7 @@ impl Endpoint {
                 return Err(Outcome::CasConflict.into());
             }
             // A member's first capability also certifies its issuing key to the space.
-            capability(ctx, &delegate)?;
+            capability(ctx, &delegate, delegate.scope.rights.clone())?;
             ctx.tx
                 .put(RECORD, delegate.principal.as_bytes(), &delegate)?;
             Ok(delegate)
@@ -230,13 +278,41 @@ impl Endpoint {
         principal: PrincipalId,
         request: RequestId,
     ) -> Result<DelegatedEndpoint> {
+        self.local_delegate_for(principal, None, request).await
+    }
+
+    /// This endpoint asking for one use of `secret` for a live delegate that was handed it. The
+    /// capability covers that use and its request, and nothing the delegate can do besides.
+    pub async fn as_local_delegate_using(
+        &self,
+        principal: PrincipalId,
+        secret: SecretHandleId,
+        request: RequestId,
+    ) -> Result<DelegatedEndpoint> {
+        self.local_delegate_for(principal, Some(secret), request)
+            .await
+    }
+
+    async fn local_delegate_for(
+        &self,
+        principal: PrincipalId,
+        secret: Option<SecretHandleId>,
+        request: RequestId,
+    ) -> Result<DelegatedEndpoint> {
         let context = self
             .run(move |ctx| {
                 let delegate = load(ctx, principal)?;
                 if delegate.ended.is_some() || delegate.scope.expires <= ctx.now {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                let token = capability(ctx, &delegate)?;
+                let rights = match secret {
+                    None => delegate.scope.rights.clone(),
+                    Some(secret) if delegate.scope.secrets.contains(&secret) => {
+                        secret_use_rights()?
+                    }
+                    Some(_) => return Err(Outcome::NotFound.into()),
+                };
+                let token = capability(ctx, &delegate, rights)?;
                 Ok(DelegateContext::new(
                     principal,
                     token,

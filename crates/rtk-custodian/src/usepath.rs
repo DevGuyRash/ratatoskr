@@ -242,6 +242,7 @@ impl Custodian {
                     .is_some_and(|c| c.class == UseClass::Mediated(MraClass::Mra4)),
                 echo_detected: false,
                 attempt: bound(request).map(|b| b.attempt),
+                on_behalf_of: request.on_behalf_of,
             };
             txn.record(&self.inner.keys, entry).map(Some)
         })
@@ -896,6 +897,7 @@ impl Custodian {
                                 == UseClass::Mediated(MraClass::Mra4),
                             echo_detected: false,
                             attempt: Some(bound.attempt),
+                            on_behalf_of: request.on_behalf_of,
                         },
                     )?;
                     return Ok(Admitted::Answer(
@@ -1115,6 +1117,7 @@ impl Custodian {
                         reveal_equivalent: false,
                         echo_detected: false,
                         attempt: bound(request).map(|b| b.attempt),
+                        on_behalf_of: request.on_behalf_of,
                     };
                     let signed = txn.record(keys, entry)?;
                     // A fresh admission refusal: no attempt was bound to this key, and
@@ -1717,6 +1720,7 @@ impl Custodian {
                         reveal_equivalent: admitted.reveal_equivalent(),
                         echo_detected: echo,
                         attempt: attempt.map(|a| a.attempt),
+                        on_behalf_of: request.on_behalf_of,
                     },
                 )?;
                 Ok((signed, output, echo))
@@ -1772,6 +1776,7 @@ impl Custodian {
                         reveal_equivalent: admitted.reveal_equivalent(),
                         echo_detected: false,
                         attempt: attempt.map(|a| a.attempt),
+                        on_behalf_of: request.on_behalf_of,
                     },
                 )
             })
@@ -1895,6 +1900,7 @@ impl Custodian {
                             == UseClass::Mediated(MraClass::Mra4),
                         echo_detected: echo,
                         attempt: Some(bound.attempt),
+                        on_behalf_of: request.on_behalf_of,
                     },
                 )?;
                 Ok((signed, output, echo))

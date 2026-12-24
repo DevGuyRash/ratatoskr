@@ -44,6 +44,7 @@ impl rtk_bridges::transport::BoundUseAuthorizer for Gate {
                     nonce: [6; 32],
                     cell_key: self.key.verifying_key(),
                     attestation: vec![],
+                    on_behalf_of: None,
                 },
                 &self.key,
             )

@@ -261,6 +261,7 @@ async fn a_members_own_delegates_keep_to_their_threads_and_their_claims() {
             .iter()
             .map(|right| Right::new(*right).unwrap())
             .collect(),
+        secrets: Default::default(),
         expires: pki.now().saturating_add(DurationMs::from_mins(minutes)),
     };
     let keys = [(); 2].map(|()| {

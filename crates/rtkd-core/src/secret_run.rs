@@ -1,16 +1,21 @@
 //! §7.11 handle-only execution. The sandbox owns confinement; the custodian owns credential
 //! placement; the SDK owns authority and journal-before-call. This assembler sees no value.
-use crate::{Result, ops::DispatchContext};
+use crate::{Result, delegates::Live, ops::DispatchContext};
 use rtk_api::{OperationId, dto::RunRequest};
 use rtk_types::Outcome;
 use serde_json::Value;
 use std::sync::Arc;
 
-pub(crate) async fn run(input: RunRequest, context: Arc<DispatchContext>) -> Result<Value> {
+/// Run a tool with a secret, for the caller itself or for its local delegate `behalf` (§12.5).
+pub(crate) async fn run(
+    input: RunRequest,
+    context: Arc<DispatchContext>,
+    behalf: Option<Arc<Live>>,
+) -> Result<Value> {
     #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
     {
         use rtk_types::HasOutcome;
-        match Box::pin(implementation::run(input, context)).await {
+        match Box::pin(implementation::run(input, context, behalf)).await {
             Ok(reply) => Ok(reply),
             Err(error) => {
                 crate::api::reported(OperationId::Run, error.outcome(), None, error.context())
@@ -19,7 +24,7 @@ pub(crate) async fn run(input: RunRequest, context: Arc<DispatchContext>) -> Res
     }
     #[cfg(not(all(target_os = "linux", feature = "egress-proxy")))]
     {
-        let _ = input;
+        let _ = (input, behalf);
         context.endpoint()?;
         crate::api::reported(
             OperationId::Run,
@@ -92,6 +97,8 @@ mod implementation {
         enforcement: EnforcementClass,
         /// The run's monetary ledger, for a provider adapter's calls (§14.3).
         budget: Option<rtk_delivery::BudgetId>,
+        /// The delegate the tool runs for.
+        behalf: Option<Arc<Live>>,
     }
     /// A provider call's reservation: the ledger and the durable reservation of its maximum.
     struct ProviderBudget {
@@ -125,6 +132,9 @@ mod implementation {
             model_reservation: Option<rtk_custodian::ModelReservation>,
         ) -> Result<UseCall> {
             let clause = self.clause(use_name)?;
+            if let Some(live) = &self.behalf {
+                live.require_active()?;
+            }
             // A withdrawn mechanism is refused at every use (§23.4).
             self.endpoint
                 .require_mechanisms(crate::ops::withdrawal::use_mechanisms(&clause.form)?)
@@ -162,6 +172,7 @@ mod implementation {
                     nonce,
                     cell_key: self.key.verifying_key(),
                     attestation: self.attestation.clone(),
+                    on_behalf_of: self.behalf.as_ref().map(|live| live.delegate.principal),
                 },
                 &self.key,
             )
@@ -799,39 +810,50 @@ mod implementation {
             .space_position(binding.record.space)
             .await
             .map_err(domain)?;
-        let deadline = binding
+        let mut deadline = binding
             .endpoint
             .now()
             .saturating_add(DurationMs::from_secs(30))
             .min(binding.record.policy.expires);
-        let capability = binding
-            .endpoint
-            .request_capability(
-                binding.record.space,
-                "secret.use".into(),
-                deadline.saturating_since(binding.endpoint.now()),
-            )
-            .await
-            .map_err(|error| Error::refused(error.outcome(), "secret effect capability"))?;
-        let (outbox, _) = binding
-            .endpoint
-            .request_with_id(
-                RequestSpec {
-                    space: binding.record.space,
-                    thread: position.main_thread,
-                    op: "secret.use".into(),
-                    args: content,
-                    capability,
-                    deadline,
-                    parent: None,
-                    audience: rtk_proto::Audience::Principals(BTreeSet::from([binding.principal])),
-                    wake: rtk_types::WakeLevel::None,
-                    wake_targets: BTreeSet::new(),
-                },
-                id,
-            )
-            .await
-            .map_err(|error| Error::refused(error.outcome(), "secret effect request"))?;
+        let mut thread = position.main_thread;
+        if let Some(live) = &binding.behalf {
+            deadline = deadline.min(live.delegate.scope.expires);
+            thread = live.journal_thread(thread);
+        }
+        let mut spec = RequestSpec {
+            space: binding.record.space,
+            thread,
+            op: "secret.use".into(),
+            args: content,
+            capability: rtk_proto::CapabilityRef(Vec::new()),
+            deadline,
+            parent: None,
+            audience: rtk_proto::Audience::Principals(BTreeSet::from([binding.principal])),
+            wake: rtk_types::WakeLevel::None,
+            wake_targets: BTreeSet::new(),
+        };
+        let submitted = match &binding.behalf {
+            Some(live) => {
+                crate::ops::delegate::using(live, binding.record.policy.handle, id)
+                    .await?
+                    .request(id, spec)
+                    .await
+            }
+            None => {
+                spec.capability = binding
+                    .endpoint
+                    .request_capability(
+                        binding.record.space,
+                        "secret.use".into(),
+                        deadline.saturating_since(binding.endpoint.now()),
+                    )
+                    .await
+                    .map_err(|error| Error::refused(error.outcome(), "secret effect capability"))?;
+                binding.endpoint.request_with_id(spec, id).await
+            }
+        };
+        let (outbox, _) =
+            submitted.map_err(|error| Error::refused(error.outcome(), "secret effect request"))?;
         client
             .wait_accepted(outbox, WAIT)
             .await
@@ -923,7 +945,11 @@ mod implementation {
         }
     }
 
-    pub(super) async fn run(input: RunRequest, context: Arc<DispatchContext>) -> Result<Value> {
+    pub(super) async fn run(
+        input: RunRequest,
+        context: Arc<DispatchContext>,
+        behalf: Option<Arc<Live>>,
+    ) -> Result<Value> {
         let endpoint = context.endpoint()?;
         if input.secrets.len() != 1 || input.command.is_empty() {
             return Err(Error::malformed(
@@ -992,6 +1018,9 @@ mod implementation {
             .await
             .and_then(|state| state.require())
             .map_err(domain)?;
+        if let Some(live) = &behalf {
+            crate::ops::delegate::using(live, mount.handle, random_id()).await?;
+        }
         crate::secret_ends::require_standing(&endpoint, record.gift).await?;
         let revoked = endpoint.revoked_among(record.sources.clone()).await?;
         let executable = if Path::new(&input.command[0]).is_absolute() {
@@ -1075,7 +1104,7 @@ mod implementation {
         let result = async {
             peer.accept_in_cell(payload, record.facts.clone(), cell).await?;
             crate::secret_state::note_held(&context.state_dir, mount.handle, record.policy.generation).await?;
-            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), policy_keys, principal, record, state_dir: context.state_dir.clone(), revoked, clauses, key, attestation, parameters, enforcement: report.x.class, budget };
+            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), policy_keys, principal, record, state_dir: context.state_dir.clone(), revoked, clauses, key, attestation, parameters, enforcement: report.x.class, budget, behalf };
             // D4: each mounted pass-through clause's grant is recorded before any use.
             for clause in binding.clauses.iter().filter(pass_through) {
                 let grant_call = binding.call(random_id(), UseEffect::Internal, &clause.name, None, None, None).await?;

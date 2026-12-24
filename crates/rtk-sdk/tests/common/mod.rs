@@ -1373,6 +1373,7 @@ pub async fn local_delegate(
         rights: ["read", "send", "request:root"]
             .map(|right| Right::new(right).unwrap())
             .into(),
+        secrets: Default::default(),
         expires: now.saturating_add(DurationMs::from_mins(30)),
     };
     parent

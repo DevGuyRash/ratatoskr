@@ -10,6 +10,7 @@
 //! never causes a second one. Contained and veiled uses run a tool, which `rtk run` does.
 use crate::{
     Error, Result,
+    delegates::Live,
     notify_worker::{BoundUse, Custody, SecretUse, Used},
     ops::{DispatchContext, domain},
 };
@@ -68,7 +69,9 @@ struct Named {
     intent: [u8; 32],
 }
 impl Named {
-    fn read(input: &SecretUseRequest) -> Result<Self> {
+    /// A delegate's call is never its parent's or another delegate's, whatever request ID it names:
+    /// what a use returned is for whoever asked.
+    fn read(input: &SecretUseRequest, behalf: Option<&Live>) -> Result<Self> {
         let arguments = Arguments::deserialize(&input.args)
             .map_err(|_| Error::malformed("secret use parameters"))?;
         let parameters =
@@ -83,10 +86,16 @@ impl Named {
         let arguments = rtk_codec::to_vec(&(input.handle, wanted.name(), wanted.parameters()))
             .map_err(domain)?;
         Ok(Self {
-            intent: rtk_proto::tagged_digest(
-                "ratatoskr.daemon.secret-use/1",
-                &(input.space, &arguments),
-            )
+            intent: match behalf {
+                None => rtk_proto::tagged_digest(
+                    "ratatoskr.daemon.secret-use/1",
+                    &(input.space, &arguments),
+                ),
+                Some(live) => rtk_proto::tagged_digest(
+                    "ratatoskr.daemon.delegate-secret-use/1",
+                    &(live.delegate.principal, input.space, &arguments),
+                ),
+            }
             .map_err(domain)?,
             wanted,
             document,
@@ -175,6 +184,7 @@ impl Asked {
 pub(crate) async fn use_secret(
     input: SecretUseRequest,
     context: Arc<DispatchContext>,
+    behalf: Option<Arc<Live>>,
 ) -> Result<Value> {
     let endpoint = context.endpoint()?;
     let ceremony = |proposal, reason| {
@@ -203,7 +213,7 @@ pub(crate) async fn use_secret(
     // The same call, once it may have reached the destination, reads how that ended: nothing that
     // changed since, the secret's policy and the call's deadline included, can make it one that
     // did not happen. Only this endpoint's own records can show that it did not.
-    let named = Named::read(&input);
+    let named = Named::read(&input, behalf.as_deref());
     let earlier = match &named {
         Ok(named) => endpoint
             .endpoint()
@@ -254,7 +264,8 @@ pub(crate) async fn use_secret(
         context.clone(),
         Arc::new(custodian),
         context.lifecycle.bound_uses.clone(),
-    );
+    )
+    .on_behalf_of(behalf.clone());
     if begun && let Some(call) = &journaled {
         let use_ = Journaled::new(&custody, handle, wanted, call);
         let client = endpoint.sequencer().await.map_err(|_| {
@@ -291,7 +302,10 @@ pub(crate) async fn use_secret(
         ));
     }
     let now = endpoint.endpoint().now();
-    let deadline = input.deadline.min(record.policy.expires);
+    let mut deadline = input.deadline.min(record.policy.expires);
+    if let Some(live) = &behalf {
+        deadline = deadline.min(live.delegate.scope.expires);
+    }
     if deadline <= now {
         return Err(Error::refused(Outcome::TimedOut, "secret use deadline"));
     }
@@ -305,6 +319,10 @@ pub(crate) async fn use_secret(
         .await
         .and_then(|state| state.require())
         .map_err(|error| Error::refused(error.outcome(), "secret use authority"))?;
+    let delegated = match &behalf {
+        Some(live) => Some(crate::ops::delegate::using(live, handle, request).await?),
+        None => None,
+    };
 
     let Some(call) = journaled else {
         return match custody.run(handle, wanted, None).await {
@@ -319,37 +337,53 @@ pub(crate) async fn use_secret(
     let outbox = match earlier {
         Some((outbox, _)) => outbox,
         None => {
-            let spec = RequestSpec {
+            let main = endpoint
+                .endpoint()
+                .space_position(record.space)
+                .await
+                .map_err(domain)?
+                .main_thread;
+            let mut spec = RequestSpec {
                 space: record.space,
-                thread: endpoint
-                    .endpoint()
-                    .space_position(record.space)
-                    .await
-                    .map_err(domain)?
-                    .main_thread,
+                thread: behalf
+                    .as_ref()
+                    .map_or(main, |live| live.journal_thread(main)),
                 op: OPERATION.into(),
                 args: call.arguments.clone(),
-                capability: endpoint
-                    .endpoint()
-                    .request_capability(
-                        record.space,
-                        OPERATION.into(),
-                        deadline
-                            .saturating_since(now)
-                            .min(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME),
-                    )
-                    .await
-                    .map_err(|error| Error::refused(error.outcome(), "secret effect capability"))?,
+                capability: rtk_proto::CapabilityRef(Vec::new()),
                 deadline,
                 parent: None,
                 audience: rtk_proto::Audience::Principals(BTreeSet::from([endpoint.principal()])),
                 wake: rtk_types::WakeLevel::None,
                 wake_targets: BTreeSet::new(),
             };
-            endpoint
-                .endpoint()
-                .request_with_id_idempotent(spec, Some(request), request, call.intent)
-                .await
+            let submitted = match delegated {
+                Some(delegated) => {
+                    delegated
+                        .request_idempotent(request, spec, call.intent)
+                        .await
+                }
+                None => {
+                    spec.capability = endpoint
+                        .endpoint()
+                        .request_capability(
+                            record.space,
+                            OPERATION.into(),
+                            deadline
+                                .saturating_since(now)
+                                .min(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME),
+                        )
+                        .await
+                        .map_err(|error| {
+                            Error::refused(error.outcome(), "secret effect capability")
+                        })?;
+                    endpoint
+                        .endpoint()
+                        .request_with_id_idempotent(spec, Some(request), request, call.intent)
+                        .await
+                }
+            };
+            submitted
                 .map_err(|error| Error::refused(error.outcome(), "secret effect request"))?
                 .0
         }

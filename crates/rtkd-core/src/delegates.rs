@@ -337,6 +337,26 @@ impl Live {
     pub fn active(&self) -> bool {
         !self.ended.is_cancelled() && self.now() < self.delegate.scope.expires
     }
+    /// Refuse what an ended delegate asked for while it still could.
+    #[cfg(any(feature = "notify", all(target_os = "linux", feature = "egress-proxy")))]
+    pub(crate) fn require_active(&self) -> Result<()> {
+        if self.active() {
+            Ok(())
+        } else {
+            Err(Error::denied("the delegate has ended"))
+        }
+    }
+    /// The thread its uses of secrets are journaled in: the space's `main` one if it is among its
+    /// own.
+    #[cfg(any(feature = "notify", all(target_os = "linux", feature = "egress-proxy")))]
+    pub(crate) fn journal_thread(&self, main: rtk_types::ThreadId) -> rtk_types::ThreadId {
+        let threads = &self.delegate.scope.threads;
+        if threads.contains(&main) {
+            main
+        } else {
+            threads.first().copied().unwrap_or(main)
+        }
+    }
     /// Changes at the parent's endpoint, a message that arrives among them.
     pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.endpoint.endpoint().changes()

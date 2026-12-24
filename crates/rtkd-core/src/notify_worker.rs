@@ -242,6 +242,7 @@ pub(crate) struct SecretUse<G> {
     context: Arc<DispatchContext>,
     pub(crate) gate: Arc<G>,
     uses: Arc<BoundUses>,
+    behalf: Option<Arc<crate::delegates::Live>>,
     rejected: std::sync::Mutex<BTreeMap<SecretHandleId, Rejections>>,
 }
 /// Verification uses that found no valid signature, since the space was last told of any. Anyone who
@@ -309,8 +310,13 @@ impl<G: Gate> SecretUse<G> {
             context,
             gate,
             uses,
+            behalf: None,
             rejected: Default::default(),
         }
+    }
+    /// The same for a local delegate of the endpoint, while it can act (§12.5).
+    pub(crate) fn on_behalf_of(self, behalf: Option<Arc<crate::delegates::Live>>) -> Self {
+        Self { behalf, ..self }
     }
 
     /// Tell the secret's space of the rejections that have waited long enough, or with `all`, of
@@ -384,6 +390,9 @@ impl<G: Gate> SecretUse<G> {
         effect: UseEffect,
         space: Option<(rtk_types::SpaceId, rtk_types::RequestId)>,
     ) -> Result<(UseCall, secret_state::Usable)> {
+        if let Some(live) = &self.behalf {
+            live.require_active()?;
+        }
         self.uses
             .call(
                 &self.context,
@@ -395,6 +404,7 @@ impl<G: Gate> SecretUse<G> {
                 wanted.content.clone(),
                 effect,
                 space,
+                self.behalf.as_ref().map(|live| live.delegate.principal),
             )
             .await
     }
