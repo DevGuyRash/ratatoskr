@@ -1224,6 +1224,8 @@ async fn custody(world: &World, report: &mut Report) {
     );
 
     // ---- Restarts ----
+    // The starts above came one after another, and systemd refuses a sixth within a minute.
+    systemctl(&["reset-failed", "rtkd-run.service"]);
     must(Command::new("/usr/bin/kill").args(["-KILL", &pid("rtkd-custodian.service")]));
     eventually("systemd to restart the custodian", || {
         let (status, state, _) =
