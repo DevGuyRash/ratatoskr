@@ -15,6 +15,7 @@
 //! made before these paths existed still decode.
 use super::*;
 use crate::custody::{CustodianPeer, ExchangeTarget};
+use crate::reconciler::Pass;
 use crate::secret_state::{self, Exchanging, Record};
 use rtk_custodian::protocol::{
     AttemptReport, CreatorContext, ExchangeEnd, GenerateSpec, IngestAnswer,
@@ -196,25 +197,28 @@ fn target_of(record: &Record) -> Result<ExchangeTarget> {
     }
 }
 
-/// Go on with the exchange `request` of the secret `handle` (§10.6), and say whether it is over:
-/// the secret is installed, or it is known that this exchange leaves no credential behind.
+/// Go on with the exchange `request` of the secret `handle` (§10.6). It is settled once the secret
+/// is installed, or it is known that this exchange leaves no credential behind. `ask_issuer` is
+/// whether the issuer may be asked too.
 pub(crate) async fn finish_exchange(
     handle: SecretHandleId,
     request: rtk_types::RequestId,
+    ask_issuer: bool,
     context: &Arc<DispatchContext>,
     endpoint: &Arc<crate::endpoint::EndpointRuntime>,
-) -> Result<bool> {
+) -> Result<Pass> {
     let _write = secret_state::lock(handle).await;
     let Some(mut record) = secret_state::load_exchanging(&context.state_dir, handle, request)?
     else {
         // The activation finished it meanwhile.
-        return Ok(true);
+        return Ok(Pass::Settled);
     };
     if record.creator.principal != endpoint.principal() {
-        return Ok(false);
+        return Ok(Pass::Open);
     }
-    let answer = match how_ended(&record, request, context, endpoint).await? {
-        Ended::Unknown => return Ok(false),
+    let answer = match how_ended(&record, request, ask_issuer, context, endpoint).await? {
+        Ended::Unknown { asked: true } => return Ok(Pass::Unanswered),
+        Ended::Unknown { asked: false } => return Ok(Pass::Open),
         Ended::Created(answer) => Some(*answer),
         Ended::Nothing => None,
     };
@@ -233,112 +237,145 @@ pub(crate) async fn finish_exchange(
         }
         _ => secret_state::save_waiting(&context.state_dir, &record)?,
     }
-    Ok(true)
+    Ok(Pass::Settled)
 }
 
 enum Ended {
     Created(Box<IngestAnswer>),
     /// It leaves no credential behind.
     Nothing,
-    Unknown,
+    /// Nobody knows, or a person knows of a credential that nothing here holds. `asked` is whether
+    /// the issuer was asked.
+    Unknown {
+        asked: bool,
+    },
 }
 
-/// How the exchange `request` of `record` ended, after asking whoever knows it.
+/// How the exchange `request` of `record` ended. What this endpoint or its custodian holds comes
+/// before anything a person or a reconciler decided about the attempt: a credential in custody is
+/// there, whatever was thought of the call that brought it.
 async fn how_ended(
     record: &Record,
     request: rtk_types::RequestId,
+    ask_issuer: bool,
     context: &DispatchContext,
     endpoint: &crate::endpoint::EndpointRuntime,
 ) -> Result<Ended> {
     let runner = EffectRunner::new(endpoint.endpoint().clone());
-    let client = endpoint.sequencer().await?;
+    let space = record.space;
+    if let Some(response) = runner.done_response(space, request).await.map_err(domain)?
+        && let Ok(answer @ IngestAnswer::Sealed { .. }) = read_answer(&response)
+    {
+        return Ok(Ended::Created(Box::new(answer)));
+    }
+    let mut asked = false;
     if let Some(permit) = runner
-        .open_question(&client, record.space, request)
+        .attempt_permit(space, request)
         .await
         .map_err(domain)?
-        && let Some(shown) = shown(&target_of(record)?, &permit, context, endpoint).await?
     {
-        runner
-            .settle_shown(&client, &permit, shown)
-            .await
-            .map_err(domain)?;
+        match crate::reconciler::custodian_report(context, &permit).await? {
+            AttemptReport::Done {
+                created: Some(answer),
+            } if matches!(*answer, IngestAnswer::Sealed { .. }) => {
+                let shown = crate::reconciler::answered(Some(ExternalResponse {
+                    status: None,
+                    body: rtk_codec::to_vec(&*answer).map_err(domain)?,
+                }));
+                // The secret does not wait for the journal, which a later pass of the reconciler
+                // settles from the same record.
+                recorded(&runner, endpoint, &permit, shown).await;
+                return Ok(Ended::Created(answer));
+            }
+            AttemptReport::Refused(_) => {
+                let shown = nothing_returned(
+                    Resolution::ConfirmedNotDone,
+                    "the custodian's record shows that the issuer refused the exchange",
+                );
+                return Ok(if recorded(&runner, endpoint, &permit, shown).await {
+                    Ended::Nothing
+                } else {
+                    Ended::Unknown { asked }
+                });
+            }
+            AttemptReport::Done { .. } | AttemptReport::Unknown => {}
+        }
+        let target = target_of(record)?;
+        if ask_issuer && let Some(url) = target.settlement_url {
+            asked = true;
+            let end = peer(context)?
+                .close_exchange(endpoint.principal(), permit.ext_key, url, target.client_id)
+                .await?;
+            let shown = match end {
+                ExchangeEnd::Revoked => Some(nothing_returned(
+                    Resolution::Abandoned,
+                    "the issuer had issued a credential that nobody holds, and revoked it",
+                )),
+                ExchangeEnd::NeverIssued => Some(nothing_returned(
+                    Resolution::ConfirmedNotDone,
+                    "the issuer issued nothing for this exchange and will not",
+                )),
+                ExchangeEnd::Unknown => None,
+            };
+            if let Some(shown) = shown {
+                // The issuer says the same again, should the journal not take it now.
+                return Ok(if recorded(&runner, endpoint, &permit, shown).await {
+                    Ended::Nothing
+                } else {
+                    Ended::Unknown { asked }
+                });
+            }
+        }
     }
     Ok(
-        match runner
-            .standing(record.space, request)
-            .await
-            .map_err(domain)?
-        {
-            EffectStanding::Done => match runner
-                .done_response(record.space, request)
-                .await
-                .map_err(domain)?
-                .map(|response| read_answer(&response))
-            {
-                Some(Ok(answer @ IngestAnswer::Sealed { .. })) => Ended::Created(Box::new(answer)),
-                // A person confirmed it, and nothing here holds what it created.
-                _ => Ended::Nothing,
-            },
+        match runner.standing(space, request).await.map_err(domain)? {
+            // No call was started, it failed for certain, or a person says that it left nothing.
             EffectStanding::NotDone | EffectStanding::Ended => Ended::Nothing,
-            EffectStanding::Started | EffectStanding::AwaitsReconciler => Ended::Unknown,
+            // Also where a person confirmed that the issuer issued: nothing here holds that.
+            EffectStanding::Done | EffectStanding::Started | EffectStanding::AwaitsReconciler => {
+                Ended::Unknown { asked }
+            }
         },
     )
 }
 
-/// What the custodian, and then the issuer, shows of the exchange of `permit`.
-async fn shown(
-    target: &ExchangeTarget,
-    permit: &EffectPermit,
-    context: &DispatchContext,
-    endpoint: &crate::endpoint::EndpointRuntime,
-) -> Result<Option<Shown>> {
-    let settled = |resolution, note: &str| {
-        Some(Shown {
-            resolution,
-            response: None,
-            note: note.into(),
-        })
-    };
-    match crate::reconciler::custodian_report(context, permit).await? {
-        AttemptReport::Done {
-            created: Some(answer),
-        } if matches!(*answer, IngestAnswer::Sealed { .. }) => {
-            return Ok(Some(crate::reconciler::answered(Some(ExternalResponse {
-                status: None,
-                body: rtk_codec::to_vec(&*answer).map_err(domain)?,
-            }))));
-        }
-        AttemptReport::Refused(_) => {
-            return Ok(settled(
-                Resolution::ConfirmedNotDone,
-                "the custodian's record shows that the issuer refused the exchange",
-            ));
-        }
-        AttemptReport::Done { .. } => return Ok(None),
-        AttemptReport::Unknown => {}
+fn nothing_returned(resolution: Resolution, note: &str) -> Shown {
+    Shown {
+        resolution,
+        response: None,
+        note: note.into(),
     }
-    let Some(url) = &target.settlement_url else {
-        return Ok(None);
-    };
-    let end = peer(context)?
-        .close_exchange(
-            endpoint.principal(),
-            permit.ext_key,
-            url.clone(),
-            target.client_id.clone(),
-        )
-        .await?;
-    Ok(match end {
-        ExchangeEnd::Revoked => settled(
-            Resolution::Abandoned,
-            "the issuer had issued a credential that nobody holds, and revoked it",
-        ),
-        ExchangeEnd::NeverIssued => settled(
-            Resolution::ConfirmedNotDone,
-            "the issuer issued nothing for this exchange and will not",
-        ),
-        ExchangeEnd::Unknown => None,
-    })
+}
+
+/// Settle the attempt in the journal. Says whether nothing is left for this endpoint to record: it
+/// is settled, or it waits for somebody else, because this principal does not hold `reconcile` or
+/// the evidence has a gap.
+async fn recorded(
+    runner: &EffectRunner,
+    endpoint: &crate::endpoint::EndpointRuntime,
+    permit: &EffectPermit,
+    shown: Shown,
+) -> bool {
+    let settled = async {
+        let client = endpoint.sequencer().await?;
+        runner
+            .settle_shown(&client, permit, shown)
+            .await
+            .map_err(domain)
+    }
+    .await;
+    if matches!(settled, Ok(true)) {
+        return true;
+    }
+    endpoint
+        .endpoint()
+        .unknown_effects(Some(permit.space))
+        .await
+        .is_ok_and(|inbox| {
+            !inbox.effects.iter().any(|effect| {
+                effect.request == permit.request && effect.may_reconcile && !effect.evidence_gap
+            })
+        })
 }
 
 /// `exchange` at activation (§10.6): an E3 at-most-once effect under the creator's
@@ -356,13 +393,13 @@ async fn exchange(
 ) -> Result<IngestAnswer> {
     let endpoint = context.endpoint()?;
     if let Some(earlier) = &record.exchanging {
-        match how_ended(record, earlier.request, context, &endpoint).await? {
+        match how_ended(record, earlier.request, true, context, &endpoint).await? {
             Ended::Created(answer) => return Ok(*answer),
             Ended::Nothing => {}
-            Ended::Unknown => {
+            Ended::Unknown { .. } => {
                 return Err(Error::refused(
                     Outcome::OutcomeUnknown { reason: None },
-                    "the issuer may have issued a credential",
+                    "the issuer may have issued a credential that nobody holds",
                 ));
             }
         }

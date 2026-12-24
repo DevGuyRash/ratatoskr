@@ -358,34 +358,46 @@ impl<U: ShlinkUse> Shortener<U> {
         Self { uses, origin }
     }
 
-    /// What shows how the call of `permit` ended: the custodian's own record, or else the
-    /// shortener itself, where the key's policy has the use `bound:shlink:lookup`. A short URL
-    /// that is there was made, and one that is gone was deleted. The other way round shows
-    /// nothing: the shortener may still be working on the request.
-    pub async fn ended(
+    /// What the call returned, or would have.
+    fn response(call: &OpenShortening, permit: &EffectPermit) -> Result<Option<ExternalResponse>> {
+        let body = if call.deletes.is_some() {
+            Vec::new()
+        } else {
+            ShortReleased {
+                short_url: call.short_url(permit).as_str().to_owned(),
+            }
+            .body()
+            .map_err(domain)?
+        };
+        Ok(Some(ExternalResponse {
+            status: Some(200),
+            body,
+        }))
+    }
+
+    /// What the custodian's own record shows of how the call of `permit` ended.
+    pub async fn recorded(
+        &self,
+        call: &OpenShortening,
+        permit: &EffectPermit,
+    ) -> Result<Option<Shown>> {
+        Ok(match self.uses.attempted(permit).await? {
+            AttemptReport::Done { .. } => {
+                Some(crate::reconciler::answered(Self::response(call, permit)?))
+            }
+            _ => None,
+        })
+    }
+
+    /// What the shortener itself shows, where the key's policy has the use `bound:shlink:lookup`.
+    /// A short URL that is there was made, and one that is gone was deleted. The other way round
+    /// shows nothing: the shortener may still be working on the request.
+    pub async fn looked_up(
         &self,
         call: &OpenShortening,
         permit: &EffectPermit,
     ) -> Result<Option<Shown>> {
         let short_url = call.short_url(permit).as_str().to_owned();
-        let response = || {
-            let body = if call.deletes.is_some() {
-                Vec::new()
-            } else {
-                ShortReleased {
-                    short_url: short_url.clone(),
-                }
-                .body()
-                .map_err(domain)?
-            };
-            Ok::<_, Error>(Some(ExternalResponse {
-                status: Some(200),
-                body,
-            }))
-        };
-        if let AttemptReport::Done { .. } = self.uses.attempted(permit).await? {
-            return Ok(Some(crate::reconciler::answered(response()?)));
-        }
         let text = Parameter::Text;
         let slug = short_url.rsplit('/').next().unwrap_or_default().to_owned();
         let parameters = BTreeMap::from([
@@ -413,7 +425,7 @@ impl<U: ShlinkUse> Shortener<U> {
         }
         Ok(Some(Shown {
             resolution: rtk_proto::Resolution::ConfirmedDone,
-            response: response()?,
+            response: Self::response(call, permit)?,
             note: if found {
                 "the shortener has the short URL this call asked for"
             } else {

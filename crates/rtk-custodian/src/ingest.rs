@@ -194,8 +194,19 @@ impl Custodian {
             return Err(Error::malformed("exchange settlement"));
         }
         // Whoever closes the key at the issuer does it only once this call is over.
-        let _in_flight = crate::settle::InFlight::hold(&self.inner, spec.ext_key.0)
-            .ok_or_else(|| Error::unknown("the exchange may be under way"))?;
+        let _in_flight = match crate::settle::InFlight::hold(&self.inner, spec.ext_key.0) {
+            Ok(held) => held,
+            Err(busy) => {
+                let bound = self
+                    .read(|state, _| Ok(state.attempts.contains_key(&spec.ext_key.0)))
+                    .await?;
+                return Err(match busy {
+                    // It never left, now or under this key before.
+                    crate::settle::Busy::Full if !bound => Error::from(Outcome::Overloaded),
+                    _ => Error::unknown("the exchange may be under way"),
+                });
+            }
+        };
         let handle = PolicyBundle::decode(&request.policy)?.policy.handle;
         let digest = rtk_crypto::sha256(&request.policy);
         // E3 at-most-once: bind the creation to the endpoint's journaled effect key first. A

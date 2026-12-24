@@ -41,7 +41,7 @@ impl BoundAdapter for Adapter {
             }
             shlink::Operation::Lookup(params) => {
                 let _ = params.hosting;
-                scope(input, &params.long_url, params.expiry_ms)?;
+                mapping(input, &params.long_url, params.expiry_ms)?;
                 check_slug(&params.slug)?;
                 (
                     Method::GET,
@@ -114,7 +114,7 @@ impl BoundAdapter for Adapter {
                 serde_json::json!({"short_url":url})
             }
             shlink::Operation::Lookup(params) => {
-                let expiry = scope(input, &params.long_url, params.expiry_ms)?;
+                let expiry = mapping(input, &params.long_url, params.expiry_ms)?;
                 check_slug(&params.slug)?;
                 if status == 404 {
                     serde_json::json!({"found":false,"short_url":""})
@@ -212,12 +212,22 @@ fn origin(input: &PlanInput<'_>) -> Result<Origin> {
 }
 
 fn scope(input: &PlanInput<'_>, long: &str, expiry_ms: i64) -> Result<Timestamp> {
+    let expiry = mapping(input, long, expiry_ms)?;
+    if expiry <= input.now {
+        return Err(outside());
+    }
+    Ok(expiry)
+}
+
+/// The expiry of a mapping as it was asked for. Whether its short URL is gone is asked after the
+/// link expired as well.
+fn mapping(input: &PlanInput<'_>, long: &str, expiry_ms: i64) -> Result<Timestamp> {
     let public = rtk_links::urls::PublicLinkUrl::parse(long).map_err(|_| outside())?;
     if !public.origin().as_str().starts_with("https://") {
         return Err(outside());
     }
     let expiry = Timestamp::from_millis(u64::try_from(expiry_ms).map_err(|_| outside())?);
-    if expiry <= input.now || expiry > input.expires {
+    if expiry > input.expires {
         return Err(outside());
     }
     Ok(expiry)

@@ -126,23 +126,56 @@ impl EffectRunner {
         if !open || !client.evidence_is_whole(space, request).await {
             return Ok(None);
         }
+        let for_a_person = self
+            .endpoint
+            .run(move |ctx| needs_person(ctx, space, request, Some(attempt)))
+            .await?;
+        if for_a_person {
+            return Ok(None);
+        }
+        self.permit_by_key(&log, attempt).await
+    }
+
+    /// The permit of this device's own latest attempt, whatever was recorded or decided about it,
+    /// to ask whoever made the call what they hold. None where no attempt was made here, or a burn
+    /// took the key.
+    pub async fn attempt_permit(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<Option<EffectPermit>> {
+        let Some(log) = self.held_log(space, request).await? else {
+            return Ok(None);
+        };
+        match &log.record {
+            Some(record) if record.statement.executor == self.endpoint.device() => {
+                let attempt = record.statement.attempt_id;
+                self.permit_by_key(&log, attempt).await
+            }
+            _ => Ok(None),
+        }
+    }
+
+    async fn permit_by_key(
+        &self,
+        log: &AttemptLog,
+        attempt: AttemptId,
+    ) -> Result<Option<EffectPermit>> {
+        let (space, request) = (log.space, log.request);
+        // Each `confirmed-not-done` before this attempt gave the effect a new key (§10.3). One
+        // about this attempt changes the key of the next.
         let epoch = self
             .endpoint
             .run(move |ctx| {
-                if needs_person(ctx, space, request, Some(attempt))? {
-                    return Ok(None);
-                }
-                Ok(Some(
-                    resolutions(ctx, space, request)?
-                        .iter()
-                        .filter(|record| record.resolution == Resolution::ConfirmedNotDone)
-                        .count() as u64,
-                ))
+                Ok(resolutions(ctx, space, request)?
+                    .iter()
+                    .filter(|record| {
+                        record.resolution == Resolution::ConfirmedNotDone
+                            && record.attempt_id != attempt
+                    })
+                    .count() as u64)
             })
             .await?;
-        let Some(epoch) = epoch else {
-            return Ok(None);
-        };
         let key = match self.effect_key(space, request).await {
             Ok(key) => key,
             // A burn took the key with the request's content: nobody can be asked by it.
@@ -150,6 +183,6 @@ impl EffectRunner {
             Err(error) => return Err(error),
         };
         let ext_key = ExtKey(rtk_crypto::ext_key(&key, &log.effect, epoch));
-        permit_of(&log, ext_key).map(Some)
+        permit_of(log, ext_key).map(Some)
     }
 }
