@@ -362,8 +362,11 @@ impl Base {
         Fresh(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_mins(1)).await;
-                // An endpoint that is closing takes none.
-                let _ = deployment::serve_feeds(&endpoints, &*clock).await;
+                for endpoint in &endpoints {
+                    // One that is closing takes none, nor does one whose daemon read the broker's
+                    // own: it reads them again when they are due.
+                    let _ = deployment::serve_feeds(std::slice::from_ref(endpoint), &*clock).await;
+                }
             }
         }))
     }

@@ -35,9 +35,12 @@ fn broker_signer(seed: &[u8; 32]) -> SigningKey {
 }
 const SEED: [u8; 32] = [61; 32];
 /// The position of the last feeds any endpoint was served; held while they are applied, so that
-/// none goes back.
+/// none goes back. It rises through all tests of a process, and [`sdk::Pki::feeds_at`] makes it the
+/// size of the transparency log as well, which no broker's own log here reaches: [`serve_feeds`]
+/// names the log every endpoint was enrolled with instead.
 static FEEDS: tokio::sync::Mutex<u64> = tokio::sync::Mutex::const_new(1);
-/// Serve fresh feed heads to `endpoints`, as a running broker does.
+/// Serve fresh feed heads to `endpoints`, as a running broker does. An endpoint that read its
+/// broker's own feeds takes none of these any more.
 #[allow(dead_code)]
 pub async fn serve_feeds(
     endpoints: &[rtk_sdk::Endpoint],
@@ -45,7 +48,12 @@ pub async fn serve_feeds(
 ) -> rtk_sdk::Result<()> {
     let mut position = FEEDS.lock().await;
     *position += 1;
-    let feeds = sdk::Pki::feeds_at(&broker_signer(&SEED), clock.now(), *position);
+    let broker = broker_signer(&SEED);
+    let mut feeds = sdk::Pki::feeds_at(&broker, clock.now(), *position).statement;
+    feeds.kt_head = sdk::Pki::feeds_at(&broker, clock.now(), 1)
+        .statement
+        .kt_head;
+    let feeds = rtk_proto::Signed::sign(feeds, &broker)?;
     for endpoint in endpoints {
         endpoint.apply_feeds(feeds.clone()).await?;
     }
