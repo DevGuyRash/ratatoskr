@@ -2318,6 +2318,10 @@ async fn notices(terms: &'static Terms) {
         Some(keys),
     )
     .await;
+    // The daemon publishes the space a notice's request goes through when it attaches to its broker.
+    let runtime = bob.context.endpoint().unwrap();
+    let (solo, _) = runtime.ensure_solo().await.unwrap();
+    runtime.publish_space(solo).await.unwrap();
     let target = match terms.provider {
         // A bot writes only to someone who has opened it.
         Provider::Telegram => {
