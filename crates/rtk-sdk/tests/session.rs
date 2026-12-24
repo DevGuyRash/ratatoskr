@@ -566,7 +566,36 @@ async fn a_copy_waits_until_its_source_space_was_read() {
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
     b.connected(WAIT).await.unwrap();
-    let source = direct_space(&pki, &alice, &a, &bob).await;
+    // Alice may copy out of the space, and Bob allows copies of messages from Bob.
+    let source = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    common::join(&pki, &alice, &a, &bob, source).await;
+    let mut rights = alice
+        .endpoint
+        .authority_view(source, alice.principal)
+        .await
+        .unwrap()
+        .rights;
+    rights.extend(["project", "declassify"].map(|right| rtk_policy::Right::new(right).unwrap()));
+    let rules = rtk_sdk::AuthorityRules {
+        rights: Some(rights),
+        ..Default::default()
+    };
+    let granted = alice
+        .endpoint
+        .publish_authority(source, alice.principal, rules)
+        .await
+        .unwrap();
+    a.wait_accepted(granted, WAIT).await.unwrap();
+    let allowed = bob
+        .endpoint
+        .publish_derivative_consent(source, rtk_proto::DerivativeValue::Allow)
+        .await
+        .unwrap();
+    b.wait_accepted(allowed, WAIT).await.unwrap();
     let solo = alice
         .endpoint
         .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
