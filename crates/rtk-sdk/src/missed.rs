@@ -72,14 +72,14 @@ struct Gap {
 }
 type Gaps = BTreeMap<Seq, Gap>;
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Search {
     /// How often this device asked since the latest gap, and when and about which epoch it last did.
     asked: u32,
     asked_at: Option<Timestamp>,
     asked_of: Option<u64>,
     /// Who stated another state since, where only gaps whose content came explain it.
-    differs: Option<PrincipalId>,
+    differs: BTreeSet<PrincipalId>,
 }
 
 /// What an anchor's sender went on without, before the cut it names.
@@ -304,6 +304,10 @@ pub(crate) fn differs(
             Difference::Conflict
         });
     }
+    // One that went on without something itself cannot say that the difference comes from these.
+    if compared.lacks {
+        return Ok(Difference::Open);
+    }
     for seq in &compared.read {
         if let Some(gap) = gaps.get_mut(seq) {
             gap.settled = false;
@@ -311,33 +315,29 @@ pub(crate) fn differs(
             put(ctx.tx, space, *seq, gap)?;
         }
     }
-    if compared.lacks {
-        return Ok(Difference::Open);
-    }
-    if compared.read.iter().any(|seq| !gaps[seq].received) {
-        stop(ctx, space, Some(sender))?;
-        return Ok(Difference::Open);
-    }
     let mut search = search(ctx.tx, space)?;
-    if search.differs.is_none() {
+    if search.differs.is_empty() {
         // The others are asked at once, and have their time from then on.
         search = Search {
-            differs: Some(sender),
             asked_of: search.asked_of,
             ..Default::default()
         };
-        ctx.tx.put(SEARCH, space.as_bytes(), &search)?;
+    }
+    search.differs.insert(sender);
+    ctx.tx.put(SEARCH, space.as_bytes(), &search)?;
+    if compared.read.iter().any(|seq| !gaps[seq].received) {
+        stop(ctx, space, &search.differs)?;
     }
     Ok(Difference::Open)
 }
 
 /// The space stops here. A person who decides whom to go on with is told who stated another state.
-fn stop(ctx: &mut Ctx<'_>, space: SpaceId, other: Option<PrincipalId>) -> Result<()> {
+fn stop(ctx: &mut Ctx<'_>, space: SpaceId, others: &BTreeSet<PrincipalId>) -> Result<()> {
     if space::load(ctx.tx, space)?.state != SpaceState::Active {
         return Ok(());
     }
-    if let Some(other) = other {
-        crate::contradiction::concerns(ctx, space, other)?;
+    for other in others {
+        crate::contradiction::concerns(ctx, space, *other)?;
     }
     space::contradict_with(ctx, space, BEHIND)
 }
@@ -377,10 +377,10 @@ pub(crate) fn due(
     }
     let mut search = search(ctx.tx, space)?;
     let asked_at = search.asked_at.filter(|at| *at <= ctx.now);
-    let unanswered = search.differs.is_some()
+    let unanswered = open.values().any(|gap| gap.contested)
         && asked_at.is_some_and(|at| ctx.now >= at.saturating_add(PATIENCE));
     if unanswered || ctx.now >= since.saturating_add(UNTIL) {
-        stop(ctx, space, search.differs)?;
+        stop(ctx, space, &search.differs)?;
         return Ok(None);
     }
     if asked_at.is_some_and(|at| ctx.now < at.saturating_add(patience(search.asked))) {
@@ -391,7 +391,7 @@ pub(crate) fn due(
     {
         // In a quiet space no epoch would begin for long. Whatever opens for nobody holds up every
         // member, and one of them is enough to begin one.
-        let turn = if search.differs.is_none() && open.values().all(|gap| gap.received) {
+        let turn = if search.differs.is_empty() && open.values().all(|gap| gap.received) {
             let turn = u64::from(ctx.inner.device.as_bytes()[15]);
             PATIENCE.saturating_add(DurationMs::from_secs(5 * turn))
         } else {
@@ -405,9 +405,10 @@ pub(crate) fn due(
         return Ok(None);
     }
     // Those asked first may be away. After a difference everybody is asked, before this device stops.
-    let circle = match search.differs {
-        Some(_) => u32::MAX,
-        None => ASKED_FIRST.saturating_mul(4u32.saturating_pow(search.asked)),
+    let circle = if search.differs.is_empty() {
+        ASKED_FIRST.saturating_mul(4u32.saturating_pow(search.asked))
+    } else {
+        u32::MAX
     };
     search.asked = search.asked.saturating_add(1);
     search.asked_at = Some(ctx.now);

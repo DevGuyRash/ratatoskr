@@ -461,7 +461,8 @@ fn signers(ctx: &Ctx<'_>, state: &State) -> Result<BTreeSet<PrincipalId>> {
 /// This device joined `space` through the Welcome of the Add at `commit`, committed by
 /// `committer`: verify the state it was handed and install it. The space's record is stored
 /// already, with the invitation's policy, which the handed one replaces. A device that returns
-/// because it missed a control brings what it `held` there: the state may not go back behind that.
+/// because it missed a control brings what it `held` there, and whether the committer is among those
+/// who stated another state before it stopped: the state may not go back behind that.
 pub(crate) fn accept(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
@@ -469,7 +470,7 @@ pub(crate) fn accept(
     committer: (DeviceId, PrincipalId),
     committer_key: &VerifyingKey,
     sealed: &[u8],
-    held: Option<&SpaceRecord>,
+    held: Option<(&SpaceRecord, bool)>,
 ) -> Result<Option<crate::LabelStateSnapshot>> {
     let me = ctx.inner.device;
     let (key, aad) = handoff_key(ctx, space, commit, me)?;
@@ -502,14 +503,24 @@ pub(crate) fn accept(
     check_documents(ctx, space, &state)?;
     crate::reporting::verify_held(space, &state.policy, &group.members)?;
     crate::bridge_approval::check_held(&state.policy, &state.bridges, &group.members, commit)?;
-    if let Some(held) = held
-        && !crate::governance::continues(
+    if let Some((held, disputed)) = held {
+        let continues = crate::governance::continues(
             ctx,
             (&held.policy, &held.policy_statement),
             (&state.policy, &state.statement),
-        )?
-    {
-        return Err(Outcome::HeaderMismatch.into());
+        )?;
+        // Nobody signs that a stop was lifted. Whoever may have made this device stop is not believed
+        // that; another member is.
+        let lifts = crate::andon::held(ctx.tx, space)?
+            .iter()
+            .any(|(scope, stop)| {
+                let kept = state.andons.get(scope).copied().unwrap_or_default();
+                stop.pause_dispatch && !kept.pause_dispatch
+                    || stop.stop_execution && !kept.stop_execution
+            });
+        if !continues || disputed && lifts {
+            return Err(Outcome::HeaderMismatch.into());
+        }
     }
 
     // Whatever this device kept from an earlier stay in the space is not the space's state now.
@@ -794,6 +805,11 @@ fn answer_gap(ctx: &mut Ctx<'_>, space: SpaceId, device: DeviceId, circle: u32) 
     let Some(asker) = roster.iter().find(|member| member.device == device) else {
         return Ok(());
     };
+    let circle = if holders.iter().any(|member| member.device == device) {
+        circle
+    } else {
+        circle.min(missed::ASKED_FIRST)
+    };
     // Nobody counts what a guest says.
     if !holders
         .iter()
@@ -945,6 +961,8 @@ const FALSIFIED: &str = "newcomer-falsified";
 pub struct FalseState {
     /// Role versions put in place of the held ones.
     pub roles: BTreeMap<String, Signed<crate::RoleEdit>>,
+    /// Whether the stops in force are left out.
+    pub without_stops: bool,
     /// A speaking policy put in place of the held one.
     #[cfg(feature = "calls")]
     pub speaking: Option<crate::calls::SpeakingPolicy>,
@@ -954,6 +972,9 @@ fn falsified(ctx: &Ctx<'_>, space: SpaceId, mut state: State) -> Result<State> {
     let Some(lie) = ctx.tx.get::<FalseState>(FALSIFIED, space.as_bytes())? else {
         return Ok(state);
     };
+    if lie.without_stops {
+        state.andons.clear();
+    }
     for (name, role) in lie.roles {
         state.audits.remove(&name);
         state.policy.roles.insert(name, role);
