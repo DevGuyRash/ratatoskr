@@ -9,8 +9,10 @@ use std::sync::Arc;
 use common::{Member, OffClock, Pki, SqliteBroker, WAIT, eventually, introduce, join};
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{ControlPayload, DerivativeValue, Payload, PrincipalKind, Signed};
-use rtk_sdk::{BrokerClient, Compose, SpaceKind};
-use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, SpaceId};
+use rtk_sdk::{BrokerClient, Compose, RequestSpec, SpaceKind};
+use rtk_types::{
+    DurationMs, Generation, HasOutcome, MessageRef, Outcome, RequestId, SpaceId, WakeLevel,
+};
 
 const FOUR: DurationMs = DurationMs::from_mins(4);
 const SIX: DurationMs = DurationMs::from_mins(6);
@@ -130,6 +132,41 @@ impl Room {
             .unwrap()
             .unwrap();
         Signed::sign(statement, &key).unwrap()
+    }
+
+    /// Alice asks Bob for work, under a capability token that lasts a minute, and Bob has read it.
+    async fn asks(&self) -> (MessageRef, RequestId) {
+        self.asks_under((&self.alice, &self.clients[0]), DurationMs::from_mins(1))
+            .await
+    }
+
+    /// `sender` asks Bob for work under a capability token that ends after `lasts`.
+    async fn asks_under(
+        &self,
+        (sender, client): (&Member, &BrokerClient),
+        lasts: DurationMs,
+    ) -> (MessageRef, RequestId) {
+        let sender = &sender.endpoint;
+        let capability = sender
+            .request_capability(self.space, "send".into(), lasts)
+            .await
+            .unwrap();
+        let spec = RequestSpec {
+            space: self.space,
+            thread: sender.space_info(self.space).await.unwrap().main_thread,
+            op: "send".into(),
+            args: Vec::new(),
+            capability,
+            deadline: self.pki.now().saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: rtk_proto::Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: [self.bob.principal].into(),
+        };
+        let (sent, request) = sender.request(spec).await.unwrap();
+        client.wait_accepted(sent, WAIT).await.unwrap();
+        self.level().await;
+        (sender.sent_ref(sent).await.unwrap(), request)
     }
 
     async fn close(self) {
@@ -350,5 +387,62 @@ async fn a_role_counts_though_the_posture_shown_with_it_is_dated_ahead() {
         })
         .await;
     }
+    room.close().await;
+}
+
+/// Bob, whose clock is up to a minute behind, begins what he is asked at the first try, and so does
+/// an agent of his (PRD §3.9, §6.4, §12.1). A right ends for him when it ends for everybody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_begins_at_the_first_try_though_the_clock_is_behind() {
+    let room = Room::open(9_861).await;
+    let bob = &room.bob.endpoint;
+    for behind in [400, 50_000] {
+        room.his.set(-behind);
+        let (message, request) = room.asks().await;
+        bob.begin_handling(room.space, request).await.unwrap();
+        let used = bob.authorize_tool(message, "send".into(), Vec::new()).await;
+        used.unwrap();
+        // The same work a second time is refused by any clock: it has begun.
+        let again = bob.begin_handling(room.space, request).await.unwrap_err();
+        assert_eq!(again.outcome(), Outcome::PolicyDenied);
+
+        let (message, _) = room.asks().await;
+        let given = bob.next_dispatch().await.unwrap().expect("work to do");
+        assert_eq!(given.message, message);
+    }
+    // Further behind than a minute, his clock is wrong.
+    room.his.set(-120_000);
+    let (message, request) = room.asks().await;
+    let early = bob.authorize_tool(message, "send".into(), Vec::new()).await;
+    assert_ne!(early.map_err(|error| error.outcome()), Ok(()));
+    let early = bob.begin_handling(room.space, request).await.unwrap_err();
+    assert_eq!(early.outcome(), Outcome::PolicyDenied);
+    // By a clock that is right again he can begin it, until the token ends.
+    room.his.set(61_000);
+    let late = bob.begin_handling(room.space, request).await.unwrap_err();
+    assert_eq!(late.outcome(), Outcome::PolicyDenied);
+    room.his.set(0);
+    bob.begin_handling(room.space, request).await.unwrap();
+    room.close().await;
+}
+
+/// Bob's clock is behind, and by it the token he asks under is still good. When the server took his
+/// request it had ended. That counts for him too, as it does for everybody (PRD §3.9, §12.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_right_that_had_ended_when_the_server_took_the_request_starts_no_work() {
+    let room = Room::open(9_871).await;
+    room.his.set(-50_000);
+    let bob = (&room.bob, &room.clients[1]);
+    let (message, request) = room.asks_under(bob, DurationMs::from_secs(40)).await;
+    let bob = &room.bob.endpoint;
+    let begun = bob.begin_handling(room.space, request).await;
+    assert_eq!(begun.unwrap_err().outcome(), Outcome::PolicyDenied);
+    let used = bob.authorize_tool(message, "send".into(), Vec::new()).await;
+    assert_eq!(used.unwrap_err().outcome(), Outcome::PolicyDenied);
+    // Under one that lasts long enough he begins his own work at the first try.
+    let bob = (&room.bob, &room.clients[1]);
+    let (_, request) = room.asks_under(bob, DurationMs::from_mins(5)).await;
+    let begun = room.bob.endpoint.begin_handling(room.space, request).await;
+    begun.unwrap();
     room.close().await;
 }

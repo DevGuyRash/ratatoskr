@@ -489,14 +489,14 @@ pub(crate) fn content_gone(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
 /// A held copy that no longer opens is such a fault: this endpoint opened, verified and stored
 /// it, so what fails now is its own storage, not what the sender sent.
 pub(crate) fn revalidated(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     message: MessageRef,
 ) -> Result<std::result::Result<ValidatedMessage, Outcome>> {
     revalidate_at(ctx, record, message, false)
 }
 pub(crate) fn revalidate_execution(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     message: MessageRef,
 ) -> Result<std::result::Result<ValidatedMessage, Outcome>> {
@@ -510,7 +510,7 @@ pub(crate) fn revalidate_execution(
     revalidate_at(ctx, record, message, true)
 }
 fn revalidate_at(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     message: MessageRef,
     executing: bool,
@@ -1455,15 +1455,18 @@ impl Endpoint {
             let sender = held
                 .sender_certificate
                 .ok_or_else(|| crate::store::undecodable("held message"))?;
-            match receive::authority(
-                ctx,
-                &record,
-                &validated.header().statement,
-                &sender,
-                &op,
-                &args,
-                rtk_policy::Boundary::ToolCall,
-            ) {
+            let sequenced_at = validated.annotation().statement.delivered_at;
+            match receive::no_earlier_than(ctx, sequenced_at, |ctx| {
+                receive::authority(
+                    ctx,
+                    &record,
+                    &validated.header().statement,
+                    &sender,
+                    &op,
+                    &args,
+                    rtk_policy::Boundary::ToolCall,
+                )
+            }) {
                 Ok(()) => {}
                 Err(error) if receive::item_error(&error) => return Ok(Err(error.outcome())),
                 Err(error) => return Err(error),
