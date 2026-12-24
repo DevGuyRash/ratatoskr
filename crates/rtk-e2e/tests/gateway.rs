@@ -333,12 +333,7 @@ async fn exercise(
         "not-found"
     );
     until("members read the reply", || {
-        organization
-            .texts(space, work)
-            .iter()
-            .filter(|text| *text == "On it")
-            .count()
-            == 1
+        organization.said(space, work, "On it") == 1
     })
     .await;
 

@@ -220,35 +220,42 @@ impl Organization {
             answer["reply"]["status"] == "completed" || outcome == "durably-queued",
             "{answer}"
         );
+        if answer["reply"]["status"] == "completed" {
+            return answer["reply"]["result"]["message"].clone();
+        }
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
             if let Some(message) = self
-                .messages(space)
+                .found(space, text)
                 .into_iter()
                 .find(|message| message["text"] == text)
             {
                 return message["message"].clone();
             }
-            assert!(std::time::Instant::now() < deadline, "{text} is sequenced");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{text} is sequenced: {answer}"
+            );
             std::thread::sleep(Duration::from_millis(200));
         }
     }
 
-    fn messages(&self, space: SpaceId) -> Vec<Value> {
+    /// The messages of `space` that hold the words of `text`.
+    fn found(&self, space: SpaceId, text: &str) -> Vec<Value> {
         let page = self.operation(
             "message.search",
-            &json!({"space": space, "query": "",
+            &json!({"space": space, "query": text,
                     "page": {"space": space, "cursor": null, "limit": 100}}),
         );
         page["items"].as_array().unwrap().clone()
     }
 
-    pub fn texts(&self, space: SpaceId, thread: ThreadId) -> Vec<String> {
-        self.messages(space)
+    /// How often the members read exactly `text` in `thread`.
+    pub fn said(&self, space: SpaceId, thread: ThreadId, text: &str) -> usize {
+        self.found(space, text)
             .iter()
-            .filter(|message| message["thread"] == json!(thread))
-            .filter_map(|message| message["text"].as_str().map(str::to_owned))
-            .collect()
+            .filter(|message| message["thread"] == json!(thread) && message["text"] == text)
+            .count()
     }
 
     /// Who receives plaintext in `space`, as each of its members declares it.
