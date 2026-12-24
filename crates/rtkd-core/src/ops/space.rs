@@ -958,12 +958,7 @@ async fn remove(
                 },
             );
         }
-        if endpoint
-            .endpoint()
-            .awaits_return(space)
-            .await
-            .map_err(domain)?
-        {
+        if info.state == rtk_sdk::SpaceState::Rejoining {
             // Nothing can be signed into the space without a fresh leaf (PRD §4.6). The ends of what
             // this device knows it gave are written now, and the daemon goes on publishing them.
             let published = crate::secret_ends::end_all_in(context, endpoint, space)
@@ -984,15 +979,9 @@ async fn remove(
                     operation,
                     Outcome::LeavePending,
                     None,
-                    Some(&if info.state == rtk_sdk::SpaceState::Contradicted {
-                        format!(
-                            "This device gave the space up. It had stopped there because it missed a change, and cannot sign a leave. If it still has a place there, that stays until a member removes it. {ended_secrets} secrets it shared {known}."
-                        )
-                    } else {
-                        format!(
-                            "This device gave the space up. It was restored from a backup, so its old place there, if it still has one, stays until a member removes it. {ended_secrets} secrets it knows it shared {known}. What it shared after the backup it does not know: that can be used until it expires, or until this device is removed or revoked."
-                        )
-                    }),
+                    Some(&format!(
+                        "This device gave the space up. It was restored from a backup, so its old place there, if it still has one, stays until a member removes it. {ended_secrets} secrets it knows it shared {known}. What it shared after the backup it does not know: that can be used until it expires, or until this device is removed or revoked."
+                    )),
                 );
             }
             return crate::api::completed(

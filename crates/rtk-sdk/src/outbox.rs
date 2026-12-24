@@ -1139,10 +1139,8 @@ pub(crate) fn commit_rests_on(
     ctx.tx.put(COMMIT_BASIS, &id.0, &basis)
 }
 /// A commit under `right` is about to be made: refuse it while a change of this device's own that takes
-/// the right away is on its way ahead of it. The sequencer leaves that one to its author. It is
-/// refused too while this device may have lost the right without hearing of it.
+/// the right away is on its way ahead of it. The sequencer leaves that one to its author.
 pub(crate) fn require_lasting(ctx: &Ctx<'_>, record: &SpaceRecord, right: &str) -> Result<()> {
-    crate::missed::require_none_absent(ctx.tx, record.space)?;
     let me = ctx.principal()?;
     let mut policy = record.policy.clone();
     for payload in open_changes(ctx.tx, record.space)? {
