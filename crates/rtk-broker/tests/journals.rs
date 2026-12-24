@@ -887,7 +887,8 @@ async fn appealed(env: Env) {
     };
     let reply = session.call(&submit(announced)).await;
     let receipt = open_or_refusal::<IdentityReceipt>(&reply).unwrap().receipt;
-    // Two devices rotate their keys after that. In the log each then is its own admitter (§4.5).
+    // Two devices rotate their keys after that, one of them twice. In the log each then is its own
+    // admitter (§4.5).
     let mut position = receipt.statement.position;
     let mut rotated = async |device: &Identity| {
         let mut later = env.org.device_of(principal);
@@ -914,7 +915,8 @@ async fn appealed(env: Env) {
         position = receipt.statement.position;
         later
     };
-    let further = rotated(&further).await;
+    let between = rotated(&further).await;
+    let further = rotated(&between).await;
     let thief = rotated(&thief).await;
     let (publish, _) = publication(
         &[&founder, &phone, &further, &thief],
@@ -951,7 +953,7 @@ async fn appealed(env: Env) {
     }
     // With the recovery comes every other change of the device set.
     let entries = appeal(read(&founder)).await.unwrap();
-    assert_eq!(entries.len(), 3);
+    assert_eq!(entries.len(), 4);
     assert_eq!(entries[0].receipt, receipt);
 
     let event = recovery_event(
@@ -980,6 +982,14 @@ async fn appealed(env: Env) {
         }
     };
     let digest = event.digest().unwrap();
+    // What the recovered device itself journals against its recovery is no objection.
+    let own = DeviceControllerVeto {
+        principal,
+        change: digest,
+    };
+    let own = IdentityRecord::DeviceVeto(Signed::sign(own, &thief.key).unwrap());
+    let reply = stolen.call(&submit(own)).await;
+    open_or_refusal::<IdentityReceipt>(&reply).unwrap();
     for refused in [
         object(&earlier, digest),
         object(&thief, digest),
@@ -990,7 +1000,7 @@ async fn appealed(env: Env) {
     ] {
         assert!(appeal(refused).await.is_none());
     }
-    for device in [&founder, &further] {
+    for device in [&founder, &between, &further] {
         assert_eq!(appeal(object(device, digest)).await.unwrap().len(), 1);
     }
 
