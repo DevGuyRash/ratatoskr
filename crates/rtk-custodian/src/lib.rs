@@ -99,6 +99,7 @@ mod rotation;
 pub mod routing;
 pub mod scrub;
 pub mod serve;
+pub mod settle;
 #[cfg(feature = "egress-proxy")]
 pub mod sidecar;
 mod state;

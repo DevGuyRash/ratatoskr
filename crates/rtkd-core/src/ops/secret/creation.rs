@@ -6,15 +6,23 @@
 //! the E3 creation and the custodian redeems the code at the issuer under that attempt's key, so
 //! the issuer and the custodian alone see the credential.
 //!
+//! An exchange nobody knows the end of is not begun again. [`finish_exchange`] asks the custodian,
+//! which keeps how it ended, and then the issuer, if that offers to close the exchange's key. It
+//! then installs the secret as the person activated it, or lets the activation go.
+//!
 //! An import's activation proposal carries the bare policy (CI-3′). Any other path's carries a
 //! [`CreationDecision`], so the confirming device renders what will be created and proposals
 //! made before these paths existed still decode.
 use super::*;
 use crate::custody::{CustodianPeer, ExchangeTarget};
-use rtk_custodian::protocol::{CreatorContext, GenerateSpec, IngestAnswer};
+use crate::secret_state::{self, Exchanging, Record};
+use rtk_custodian::protocol::{
+    AttemptReport, CreatorContext, ExchangeEnd, GenerateSpec, IngestAnswer,
+};
+use rtk_proto::Resolution;
 use rtk_sdk::{
-    CallResult, EffectOutcome, EffectPermit, EffectRunner, ExternalDeclaration, ExternalResponse,
-    ExternalSystem, LookupAnswer, RequestSpec,
+    CallResult, EffectOutcome, EffectPermit, EffectRunner, EffectStanding, ExternalDeclaration,
+    ExternalResponse, ExternalSystem, LookupAnswer, RequestSpec, Shown,
 };
 use serde::{Deserialize, Serialize};
 
@@ -57,10 +65,18 @@ impl Creation {
                     GenerateSpec::MacKey => "a random 32-byte MAC key".to_owned(),
                 }
             ),
-            Self::Exchange(target) => format!(
-                "The custodian redeems the uploaded authorization code at {} for client {:?}, once; the issuer and the custodian alone see the credential.",
-                target.token_url, target.client_id
-            ),
+            Self::Exchange(target) => {
+                let mut text = format!(
+                    "The custodian redeems the uploaded authorization code at {} for client {:?}, once; the issuer and the custodian alone see the credential.",
+                    target.token_url, target.client_id
+                );
+                if let Some(url) = &target.settlement_url {
+                    text.push_str(&format!(
+                        " If nobody learns how that ended, {url} is asked to revoke what it issued for this exchange."
+                    ));
+                }
+                text
+            }
         }
     }
 }
@@ -107,6 +123,10 @@ pub(super) fn exchange_target(input: &rtk_api::dto::SecretExchangeInput) -> Resu
         || input.client_id.len() > 256
         || input.redirect_uri.is_empty()
         || input.redirect_uri.len() > 2048
+        || input
+            .settlement_url
+            .as_ref()
+            .is_some_and(|url| !rtk_custodian::settle::closes_at_issuer(url, &input.token_url))
     {
         return Err(Error::malformed("secret exchange issuer"));
     }
@@ -114,15 +134,19 @@ pub(super) fn exchange_target(input: &rtk_api::dto::SecretExchangeInput) -> Resu
         token_url: input.token_url.clone(),
         client_id: input.client_id.clone(),
         redirect_uri: input.redirect_uri.clone(),
+        settlement_url: input.settlement_url.clone(),
     })
 }
 
 /// Create the value of an activated proposal in the creator's custodian, sealed under the
 /// creator's signed policy to the recipient custodians it names.
+///
+/// `activation` is the person's; only a generated value may need none.
 pub(super) async fn create(
-    record: &crate::secret_state::Record,
+    record: &Record,
     decision: CreationDecision,
     context: &Arc<DispatchContext>,
+    activation: Option<&Activation>,
 ) -> Result<IngestAnswer> {
     let endpoint = context.endpoint()?;
     let custodian = peer(context)?;
@@ -149,20 +173,200 @@ pub(super) async fn create(
                 .generate(record.creator.clone(), request, spec)
                 .await
         }
-        Creation::Exchange(target) => exchange(record, request, target, context).await,
+        Creation::Exchange(target) => {
+            let activation = activation
+                .ok_or_else(|| Error::refused(Outcome::CeremonyRequired, "secret exchange"))?;
+            exchange(record, request, target, context, activation).await
+        }
     }
+}
+
+fn read_answer(response: &ExternalResponse) -> Result<IngestAnswer> {
+    rtk_codec::from_slice(&response.body).map_err(|_| Error::malformed("secret exchange answer"))
+}
+
+/// The issuer an exchange of `record` goes to.
+fn target_of(record: &Record) -> Result<ExchangeTarget> {
+    match activation_decision(&record.proposal.decision)?.1 {
+        Some(CreationDecision {
+            creation: Creation::Exchange(target),
+            ..
+        }) => Ok(target),
+        _ => Err(Error::malformed("secret exchange decision")),
+    }
+}
+
+/// Go on with the exchange `request` of the secret `handle` (§10.6), and say whether it is over:
+/// the secret is installed, or it is known that this exchange leaves no credential behind.
+pub(crate) async fn finish_exchange(
+    handle: SecretHandleId,
+    request: rtk_types::RequestId,
+    context: &Arc<DispatchContext>,
+    endpoint: &Arc<crate::endpoint::EndpointRuntime>,
+) -> Result<bool> {
+    let _write = secret_state::lock(handle).await;
+    let Some(mut record) = secret_state::load_exchanging(&context.state_dir, handle, request)?
+    else {
+        // The activation finished it meanwhile.
+        return Ok(true);
+    };
+    if record.creator.principal != endpoint.principal() {
+        return Ok(false);
+    }
+    let answer = match how_ended(&record, request, context, endpoint).await? {
+        Ended::Unknown => return Ok(false),
+        Ended::Created(answer) => Some(*answer),
+        Ended::Nothing => None,
+    };
+    let over = secret_state::load_end(&context.state_dir, handle)?.is_some();
+    match (answer, record.exchanging.take()) {
+        (Some(answer), Some(exchanging)) if !over => {
+            crate::secret_ends::require_givable(context, endpoint, &record).await?;
+            install(
+                context,
+                endpoint,
+                record,
+                answer,
+                Some(exchanging.activation),
+            )
+            .await?;
+        }
+        _ => secret_state::save_waiting(&context.state_dir, &record)?,
+    }
+    Ok(true)
+}
+
+enum Ended {
+    Created(Box<IngestAnswer>),
+    /// It leaves no credential behind.
+    Nothing,
+    Unknown,
+}
+
+/// How the exchange `request` of `record` ended, after asking whoever knows it.
+async fn how_ended(
+    record: &Record,
+    request: rtk_types::RequestId,
+    context: &DispatchContext,
+    endpoint: &crate::endpoint::EndpointRuntime,
+) -> Result<Ended> {
+    let runner = EffectRunner::new(endpoint.endpoint().clone());
+    let client = endpoint.sequencer().await?;
+    if let Some(permit) = runner
+        .open_question(&client, record.space, request)
+        .await
+        .map_err(domain)?
+        && let Some(shown) = shown(&target_of(record)?, &permit, context, endpoint).await?
+    {
+        runner
+            .settle_shown(&client, &permit, shown)
+            .await
+            .map_err(domain)?;
+    }
+    Ok(
+        match runner
+            .standing(record.space, request)
+            .await
+            .map_err(domain)?
+        {
+            EffectStanding::Done => match runner
+                .done_response(record.space, request)
+                .await
+                .map_err(domain)?
+                .map(|response| read_answer(&response))
+            {
+                Some(Ok(answer @ IngestAnswer::Sealed { .. })) => Ended::Created(Box::new(answer)),
+                // A person confirmed it, and nothing here holds what it created.
+                _ => Ended::Nothing,
+            },
+            EffectStanding::NotDone | EffectStanding::Ended => Ended::Nothing,
+            EffectStanding::Started | EffectStanding::AwaitsReconciler => Ended::Unknown,
+        },
+    )
+}
+
+/// What the custodian, and then the issuer, shows of the exchange of `permit`.
+async fn shown(
+    target: &ExchangeTarget,
+    permit: &EffectPermit,
+    context: &DispatchContext,
+    endpoint: &crate::endpoint::EndpointRuntime,
+) -> Result<Option<Shown>> {
+    let settled = |resolution, note: &str| {
+        Some(Shown {
+            resolution,
+            response: None,
+            note: note.into(),
+        })
+    };
+    match crate::reconciler::custodian_report(context, permit).await? {
+        AttemptReport::Done {
+            created: Some(answer),
+        } if matches!(*answer, IngestAnswer::Sealed { .. }) => {
+            return Ok(Some(crate::reconciler::answered(Some(ExternalResponse {
+                status: None,
+                body: rtk_codec::to_vec(&*answer).map_err(domain)?,
+            }))));
+        }
+        AttemptReport::Refused(_) => {
+            return Ok(settled(
+                Resolution::ConfirmedNotDone,
+                "the custodian's record shows that the issuer refused the exchange",
+            ));
+        }
+        AttemptReport::Done { .. } => return Ok(None),
+        AttemptReport::Unknown => {}
+    }
+    let Some(url) = &target.settlement_url else {
+        return Ok(None);
+    };
+    let end = peer(context)?
+        .close_exchange(
+            endpoint.principal(),
+            permit.ext_key,
+            url.clone(),
+            target.client_id.clone(),
+        )
+        .await?;
+    Ok(match end {
+        ExchangeEnd::Revoked => settled(
+            Resolution::Abandoned,
+            "the issuer had issued a credential that nobody holds, and revoked it",
+        ),
+        ExchangeEnd::NeverIssued => settled(
+            Resolution::ConfirmedNotDone,
+            "the issuer issued nothing for this exchange and will not",
+        ),
+        ExchangeEnd::Unknown => None,
+    })
 }
 
 /// `exchange` at activation (§10.6): an E3 at-most-once effect under the creator's
 /// `secret:create` right. The attempt is journaled before the custodian is asked to redeem the
 /// code, and an ambiguous redemption is `outcome-unknown`, never redeemed again.
+///
+/// Activated again, it goes on with the exchange that is under way and begins another one only
+/// once that one is known to have left nothing behind.
 async fn exchange(
-    record: &crate::secret_state::Record,
+    record: &Record,
     request: IngestRequest,
     target: ExchangeTarget,
     context: &Arc<DispatchContext>,
+    activation: &Activation,
 ) -> Result<IngestAnswer> {
     let endpoint = context.endpoint()?;
+    if let Some(earlier) = &record.exchanging {
+        match how_ended(record, earlier.request, context, &endpoint).await? {
+            Ended::Created(answer) => return Ok(*answer),
+            Ended::Nothing => {}
+            Ended::Unknown => {
+                return Err(Error::refused(
+                    Outcome::OutcomeUnknown { reason: None },
+                    "the issuer may have issued a credential",
+                ));
+            }
+        }
+    }
     let client = endpoint.sequencer().await?;
     client
         .refresh_authority()
@@ -195,6 +399,17 @@ async fn exchange(
     ))
     .map_err(domain)?;
     let id = rtk_types::RequestId::from_bytes(random());
+    // Before anything leaves: a crash from here on leaves an exchange that is found again.
+    secret_state::save_waiting(
+        &context.state_dir,
+        &Record {
+            exchanging: Some(Exchanging {
+                request: id,
+                activation: activation.clone(),
+            }),
+            ..record.clone()
+        },
+    )?;
     let (outbox, _) = sdk
         .request_with_id(
             RequestSpec {
@@ -230,16 +445,12 @@ async fn exchange(
         request,
         target,
     };
-    let answer = |response: &ExternalResponse| {
-        rtk_codec::from_slice::<IngestAnswer>(&response.body)
-            .map_err(|_| Error::malformed("secret exchange answer"))
-    };
     match Box::pin(runner.run(&client, record.space, id, &system))
         .await
         .map_err(|error| Error::refused(error.outcome(), "secret exchange effect"))?
     {
-        EffectOutcome::Done { response, .. } => answer(&response),
-        EffectOutcome::FailedDefinite { response, .. } => match answer(&response)? {
+        EffectOutcome::Done { response, .. } => read_answer(&response),
+        EffectOutcome::FailedDefinite { response, .. } => match read_answer(&response)? {
             IngestAnswer::Refused(outcome) => Err(Error::refused(
                 outcome,
                 "the custodian's exchange was refused",

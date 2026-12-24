@@ -84,6 +84,28 @@ pub(crate) struct Record {
     /// This device's custodian took this generation in once.
     #[serde(default)]
     pub held: bool,
+    /// The exchange its activation started, until the secret is installed or the exchange is known
+    /// to have created none (§10.6).
+    #[serde(default)]
+    pub exchanging: Option<Exchanging>,
+}
+
+/// An activated exchange: its journaled request, and what the person confirmed, which finishes the
+/// secret once it is known what the issuer did.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Exchanging {
+    pub request: rtk_types::RequestId,
+    pub activation: Activation,
+}
+
+/// A person's activation of a secret, as this endpoint checked it.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Activation {
+    pub confirmation: Signed<CeremonyConfirmation>,
+    /// The controllers' grants it was confirmed with.
+    pub signed: Vec<Signed<rtk_secrets::policy::ControllerGrant>>,
+    /// Those to this principal, with their evidence.
+    pub own: Vec<GrantFacts>,
 }
 
 impl Record {
@@ -294,6 +316,47 @@ fn handles(state: &Path, directory: &str) -> Result<Vec<SecretHandleId>> {
         }
     }
     Ok(handles)
+}
+/// The secrets with an exchange nobody has finished, and its request.
+pub(crate) fn all_exchanging(state: &Path) -> Result<Vec<(SecretHandleId, rtk_types::RequestId)>> {
+    let mut all = Vec::new();
+    for directory in [RECORDS, ROTATIONS] {
+        for handle in handles(state, directory)? {
+            all.extend(
+                load_from::<Record>(state, directory, handle)?
+                    .and_then(|record| record.exchanging)
+                    .map(|exchanging| (handle, exchanging.request)),
+            );
+        }
+    }
+    Ok(all)
+}
+/// The record of `handle` whose exchange is `request`, active or a rotation.
+pub(crate) fn load_exchanging(
+    state: &Path,
+    handle: SecretHandleId,
+    request: rtk_types::RequestId,
+) -> Result<Option<Record>> {
+    for directory in [RECORDS, ROTATIONS] {
+        if let Some(record) = load_from::<Record>(state, directory, handle)?
+            && record
+                .exchanging
+                .as_ref()
+                .is_some_and(|exchanging| exchanging.request == request)
+        {
+            return Ok(Some(record));
+        }
+    }
+    Ok(None)
+}
+/// Save a record that waits for its activation where it is: in place, or as the rotation it is.
+pub(crate) fn save_waiting(state: &Path, record: &Record) -> Result<()> {
+    match load_rotation(state, record.policy.handle)? {
+        Some(rotation) if rotation.proposal.id == record.proposal.id => {
+            save_rotation(state, record)
+        }
+        _ => save(state, record),
+    }
 }
 /// The first active record, then rotation, that `matches`.
 pub(crate) fn find(state: &Path, matches: impl Fn(&Record) -> bool) -> Result<Option<Record>> {

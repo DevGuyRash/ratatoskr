@@ -825,9 +825,18 @@ mod shortening {
         origin: String,
         caller: rtk_types::PrincipalId,
         now: rtk_types::Timestamp,
+        /// The answer of every call that changes something is lost, after it took effect.
+        loses_answers: bool,
     }
 
     impl ShlinkUse for FakeCustody {
+        async fn attempted(
+            &self,
+            _: &EffectPermit,
+        ) -> rtkd_core::Result<rtk_custodian::protocol::AttemptReport> {
+            Ok(rtk_custodian::protocol::AttemptReport::Unknown)
+        }
+
         async fn perform(
             &self,
             operation: &'static str,
@@ -899,6 +908,12 @@ mod shortening {
             else {
                 panic!("a projected output");
             };
+            if self.loses_answers && operation != "lookup" {
+                return Ok(ShlinkAnswer {
+                    result: rtk_proto::UseResult::Refused(Outcome::OutcomeUnknown { reason: None }),
+                    before_call: false,
+                });
+            }
             Ok(ShlinkAnswer {
                 result: rtk_proto::UseResult::Done {
                     output: projection.release(|_| true),
@@ -943,43 +958,48 @@ mod shortening {
             origin: origin.clone(),
             caller: runtime.principal(),
             now,
+            loses_answers: false,
         };
         let client = runtime.sequencer().await.unwrap();
         let broker = format!("https://127.0.0.1:{}", server.local_addr().port());
-        let prepared = runtime
-            .endpoint()
-            .prepare_link(
-                LinkCreate {
-                    space,
-                    level: LinkLevel::L1,
-                    verb: rtk_policy::LinkVerb::Post,
-                    mode: rtk_policy::RetrievalMode::Repeatable,
-                    messages: vec![],
-                    expiry: now.saturating_add(rtk_types::DurationMs::from_hours(2)),
-                    rights: Default::default(),
-                    paste: false,
-                    drop: Some(DropSpec {
-                        uses: 1,
-                        secret_receiver: None,
-                    }),
-                    shortener: Some(ShortenSpec {
-                        origin: origin.clone(),
-                        credential: SecretHandleId::from_bytes([5; 16]),
-                        max_visits: 5,
-                        tags: vec!["ratatoskr".into()],
-                    }),
-                    join: None,
-                    enroll: None,
-                },
-                broker,
-                None,
-            )
-            .await
-            .unwrap();
-        client.create_link(prepared.link).await.unwrap();
+        let create = || async {
+            let prepared = runtime
+                .endpoint()
+                .prepare_link(
+                    LinkCreate {
+                        space,
+                        level: LinkLevel::L1,
+                        verb: rtk_policy::LinkVerb::Post,
+                        mode: rtk_policy::RetrievalMode::Repeatable,
+                        messages: vec![],
+                        expiry: now.saturating_add(rtk_types::DurationMs::from_hours(2)),
+                        rights: Default::default(),
+                        paste: false,
+                        drop: Some(DropSpec {
+                            uses: 1,
+                            secret_receiver: None,
+                        }),
+                        shortener: Some(ShortenSpec {
+                            origin: origin.clone(),
+                            credential: SecretHandleId::from_bytes([5; 16]),
+                            max_visits: 5,
+                            tags: vec!["ratatoskr".into()],
+                        }),
+                        join: None,
+                        enroll: None,
+                    },
+                    broker.clone(),
+                    None,
+                )
+                .await
+                .unwrap();
+            client.create_link(prepared.link).await.unwrap();
+            prepared.link
+        };
+        let link = create().await;
 
         let system = Shortener::new(custody(), origin.clone());
-        let short = client.shorten_link(prepared.link, &system).await.unwrap();
+        let short = client.shorten_link(link, &system).await.unwrap();
         assert!(short.as_str().starts_with(&format!("{origin}/")));
         // The shortener now redirects under that name; the network follows no redirect.
         let visit = || async {
@@ -999,13 +1019,110 @@ mod shortening {
             visit().await.err().and_then(|error| error.response_status),
             Some(302)
         );
-        client.revoke_link(space, prepared.link).await.unwrap();
+        client.revoke_link(space, link).await.unwrap();
         assert_eq!(
             runtime.endpoint().links_to_unshorten().await.unwrap(),
-            vec![prepared.link]
+            vec![link]
         );
-        client.unshorten_link(prepared.link, &system).await.unwrap();
+        client.unshorten_link(link, &system).await.unwrap();
         assert_eq!(visit().await.unwrap().status, http::StatusCode::NOT_FOUND);
+
+        // §10.6: the shortener acts and its answer is lost. The daemon looks for the name derived
+        // from the call's own key, and what is there or gone settles the call. It is not repeated.
+        let link = create().await;
+        let losing = Shortener::new(
+            FakeCustody {
+                loses_answers: true,
+                ..custody()
+            },
+            origin.clone(),
+        );
+        let runner = rtk_sdk::EffectRunner::new(runtime.endpoint().clone());
+        let lost = client.shorten_link(link, &losing).await.unwrap_err();
+        assert!(matches!(
+            rtk_types::HasOutcome::outcome(&lost),
+            Outcome::OutcomeUnknown { .. }
+        ));
+        assert!(
+            runtime
+                .endpoint()
+                .link_short_url(link)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let settle = || async {
+            let open = runtime.endpoint().open_shortenings().await.unwrap();
+            let [call] = open.as_slice() else {
+                panic!("one open call: {open:?}");
+            };
+            let permit = runner
+                .open_question(&client, call.space, call.request)
+                .await
+                .unwrap()
+                .expect("the owner's daemon may settle it");
+            let shown = losing
+                .ended(call, &permit)
+                .await
+                .unwrap()
+                .expect("the shortener shows how it ended");
+            assert!(runner.settle_shown(&client, &permit, shown).await.unwrap());
+            assert!(
+                runtime
+                    .endpoint()
+                    .keep_settled_shortening(call)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                runtime
+                    .endpoint()
+                    .open_shortenings()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        };
+        settle().await;
+        let short = runtime
+            .endpoint()
+            .link_short_url(link)
+            .await
+            .unwrap()
+            .expect("the short URL is known now");
+        let redirects = |url: String| {
+            let network = network.clone();
+            async move {
+                match network
+                    .send(
+                        HttpRequest::new(
+                            http::Method::GET,
+                            Destination::parse(&url).unwrap(),
+                            zeroize::Zeroizing::new(Vec::new()),
+                        ),
+                        Limits::default(),
+                        SendProgress::default(),
+                    )
+                    .await
+                {
+                    Ok(answer) => answer.status.as_u16(),
+                    Err(error) => error.response_status.unwrap(),
+                }
+            }
+        };
+        assert_eq!(redirects(short.as_str().to_owned()).await, 302);
+        client.revoke_link(space, link).await.unwrap();
+        client.unshorten_link(link, &losing).await.unwrap_err();
+        assert_eq!(redirects(short.as_str().to_owned()).await, 404);
+        settle().await;
+        assert!(
+            runtime
+                .endpoint()
+                .links_to_unshorten()
+                .await
+                .unwrap()
+                .is_empty()
+        );
         server.shutdown().await;
     }
 }

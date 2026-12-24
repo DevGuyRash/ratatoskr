@@ -9,9 +9,13 @@ use crate::{
     ops::{DispatchContext, secret},
 };
 use rtk_api::dto::SecretMetadataInput;
-use rtk_custodian::protocol::{GateAnswer, GateCall, IngestAnswer};
-use rtk_sdk::links::{DepositRef, SecretDeposit, ShortReleased, ShortenArgs, UnshortenArgs};
-use rtk_sdk::{CallResult, EffectPermit, ExternalDeclaration, ExternalResponse, LookupAnswer};
+use rtk_custodian::protocol::{AttemptReport, GateAnswer, GateCall, IngestAnswer};
+use rtk_sdk::links::{
+    DepositRef, OpenShortening, SecretDeposit, ShortReleased, ShortenArgs, UnshortenArgs,
+};
+use rtk_sdk::{
+    CallResult, EffectPermit, ExternalDeclaration, ExternalResponse, LookupAnswer, Shown,
+};
 use rtk_secrets::policy::Parameter;
 use rtk_types::{DurationMs, HasOutcome, LinkId, Outcome, SecretHandleId};
 use serde::{Deserialize, Serialize};
@@ -259,9 +263,18 @@ async fn clear_intakes(
     Ok(())
 }
 
+/// The adapter's one operation without an effect: whether a short URL is there.
+const LOOKUP: &str = "lookup";
+
 /// One bound use of the creator's shlink key: the custodian performs the adapter's `operation`
-/// with `parameters` under the journaled `permit`.
+/// with `parameters` under the journaled `permit`, which a lookup only names.
 pub trait ShlinkUse: Send + Sync {
+    /// How the custodian says the call of `permit` ended.
+    fn attempted(
+        &self,
+        permit: &EffectPermit,
+    ) -> impl Future<Output = Result<AttemptReport>> + Send;
+
     fn perform(
         &self,
         operation: &'static str,
@@ -285,6 +298,10 @@ pub(crate) struct Custody<'a> {
 }
 
 impl ShlinkUse for Custody<'_> {
+    async fn attempted(&self, permit: &EffectPermit) -> Result<AttemptReport> {
+        crate::reconciler::custodian_report(self.context, permit).await
+    }
+
     async fn perform(
         &self,
         operation: &'static str,
@@ -292,6 +309,15 @@ impl ShlinkUse for Custody<'_> {
         permit: &EffectPermit,
     ) -> Result<ShlinkAnswer> {
         let custodian = custodian(self.context)?;
+        // Every other operation changes something at the shortener and is journaled.
+        let (effect, request) = if operation == LOOKUP {
+            (rtk_proto::UseEffect::Internal, None)
+        } else {
+            (
+                permit.custodian_effect(),
+                Some((permit.space, permit.request)),
+            )
+        };
         let (call, record) = self
             .uses
             .call(
@@ -301,8 +327,8 @@ impl ShlinkUse for Custody<'_> {
                 &format!("bound:shlink:{operation}"),
                 rtk_codec::to_vec(&parameters).map_err(domain)?,
                 None,
-                permit.custodian_effect(),
-                Some((permit.space, permit.request)),
+                effect,
+                request,
             )
             .await?;
         let GateAnswer::Use(answer) = custodian.gate(GateCall::Use(Box::new(call))).await? else {
@@ -331,6 +357,71 @@ impl<U: ShlinkUse> Shortener<U> {
         Self { uses, origin }
     }
 
+    /// What shows how the call of `permit` ended: the custodian's own record, or else the
+    /// shortener itself, where the key's policy has the use `bound:shlink:lookup`. A short URL
+    /// that is there was made, and one that is gone was deleted. The other way round shows
+    /// nothing: the shortener may still be working on the request.
+    pub async fn ended(
+        &self,
+        call: &OpenShortening,
+        permit: &EffectPermit,
+    ) -> Result<Option<Shown>> {
+        let short_url = call.short_url(permit).as_str().to_owned();
+        let response = || {
+            let body = if call.deletes.is_some() {
+                Vec::new()
+            } else {
+                ShortReleased {
+                    short_url: short_url.clone(),
+                }
+                .body()
+                .map_err(domain)?
+            };
+            Ok::<_, Error>(Some(ExternalResponse {
+                status: Some(200),
+                body,
+            }))
+        };
+        if let AttemptReport::Done { .. } = self.uses.attempted(permit).await? {
+            return Ok(Some(crate::reconciler::answered(response()?)));
+        }
+        let text = Parameter::Text;
+        let slug = short_url.rsplit('/').next().unwrap_or_default().to_owned();
+        let parameters = BTreeMap::from([
+            ("hosting".into(), text("principal-own-instance".into())),
+            ("slug".into(), text(slug)),
+            ("long_url".into(), text(call.args.long_url.clone())),
+            ("expiry_ms".into(), milliseconds(call.args.expiry)?),
+            (
+                "max_visits".into(),
+                Parameter::Integer(i64::from(call.args.max_visits)),
+            ),
+        ]);
+        let answer = self.uses.perform(LOOKUP, parameters, permit).await?;
+        let rtk_proto::UseResult::Done { output, .. } = answer.result else {
+            return Ok(None);
+        };
+        #[derive(Deserialize)]
+        struct Projected {
+            found: bool,
+        }
+        let Projected { found } = serde_json::from_slice(&output)
+            .map_err(|_| Error::malformed("shortener lookup answer"))?;
+        if found == call.deletes.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(Shown {
+            resolution: rtk_proto::Resolution::ConfirmedDone,
+            response: response()?,
+            note: if found {
+                "the shortener has the short URL this call asked for"
+            } else {
+                "the shortener no longer has the short URL"
+            }
+            .into(),
+        }))
+    }
+
     async fn perform(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> Result<CallResult> {
         let text = Parameter::Text;
         let mut parameters =
@@ -339,13 +430,7 @@ impl<U: ShlinkUse> Shortener<U> {
         if create {
             let args: ShortenArgs = rtk_codec::from_slice(args).map_err(domain)?;
             parameters.insert("long_url".into(), text(args.long_url));
-            parameters.insert(
-                "expiry_ms".into(),
-                Parameter::Integer(
-                    i64::try_from(args.expiry.as_millis())
-                        .map_err(|_| Error::malformed("link expiry"))?,
-                ),
-            );
+            parameters.insert("expiry_ms".into(), milliseconds(args.expiry)?);
             parameters.insert(
                 "max_visits".into(),
                 Parameter::Integer(i64::from(args.max_visits)),
@@ -400,6 +485,12 @@ impl<U: ShlinkUse> Shortener<U> {
     }
 }
 
+fn milliseconds(at: rtk_types::Timestamp) -> Result<Parameter> {
+    i64::try_from(at.as_millis())
+        .map(Parameter::Integer)
+        .map_err(|_| Error::malformed("link expiry"))
+}
+
 impl<U: ShlinkUse> rtk_sdk::ExternalSystem for Shortener<U> {
     fn declaration(&self) -> ExternalDeclaration {
         ExternalDeclaration {
@@ -437,13 +528,30 @@ pub(crate) fn shortener<'a>(
     uses: &'a BoundUses,
     spec: &rtk_sdk::links::ShortenSpec,
 ) -> Shortener<Custody<'a>> {
+    shortener_at(
+        context,
+        endpoint,
+        uses,
+        spec.credential,
+        spec.origin.clone(),
+    )
+}
+
+/// The shortener at `origin`, used with the key `credential`.
+pub(crate) fn shortener_at<'a>(
+    context: &'a Arc<DispatchContext>,
+    endpoint: &'a Arc<EndpointRuntime>,
+    uses: &'a BoundUses,
+    credential: SecretHandleId,
+    origin: String,
+) -> Shortener<Custody<'a>> {
     Shortener::new(
         Custody {
             context,
             endpoint,
             uses,
-            credential: spec.credential,
+            credential,
         },
-        spec.origin.clone(),
+        origin,
     )
 }

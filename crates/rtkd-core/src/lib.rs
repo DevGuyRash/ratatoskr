@@ -68,6 +68,8 @@ mod phone;
 pub mod platform;
 pub mod process;
 #[cfg(any(unix, windows))]
+pub(crate) mod reconciler;
+#[cfg(any(unix, windows))]
 pub mod recovery;
 #[cfg(any(unix, windows))]
 pub mod recovery_key;

@@ -2082,6 +2082,154 @@ async fn an_exchange_redeems_its_code_once_in_custody_after_activation_postgres(
     exchanged_credential(common::Backend::Postgres).await;
 }
 
+/// What the daemon's reconciliation inbox lists.
+#[cfg(target_os = "linux")]
+async fn unknown_effects(daemon: &Daemon) -> Vec<rtk_labels::ux::UnknownEffect> {
+    let answer = completed(
+        daemon
+            .call::<ops::SecurityAnswer>(&rtk_labels::ux::SecurityQuestion::OutcomeUnknown {
+                space: None,
+            })
+            .await,
+    );
+    match answer.answer() {
+        rtk_labels::TypedAnswer::OutcomeUnknown(inbox) => inbox.effects.clone(),
+        other => panic!("the reconciliation inbox: {other:?}"),
+    }
+}
+
+/// Wait until the daemon has settled every unknown outcome by itself. It looks every twenty
+/// seconds and asks again after thirty at first.
+#[cfg(target_os = "linux")]
+async fn settled(daemon: &Daemon) {
+    tokio::time::timeout(std::time::Duration::from_secs(150), async {
+        while !unknown_effects(daemon).await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("the reconciler settles what the custodian or the issuer knows");
+}
+
+/// §10.6, the secret creation row, through the shipped programs. The daemon dies when the
+/// credential is in custody and before it recorded that. After its restart it asks the custodian by
+/// the exchange's own key and finishes the secret the person had activated. The code is redeemed
+/// once.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exchange_whose_answer_was_lost_is_finished_from_custody_after_a_restart() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    fixture.restart(Some("executor.pb3=crash")).await;
+    let (handle, proposal) = fixture
+        .exchange(rtk_testkit::credential_api::AUTHORIZATION_CODE.as_bytes())
+        .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    let crashed = fixture
+        .daemon
+        .client
+        .call::<ops::Confirm>(&confirmation, support::WAIT)
+        .await;
+    assert!(
+        crashed.is_err(),
+        "the daemon died with the answer: {:?}",
+        crashed.map(|response| response.reply)
+    );
+    assert_eq!(fixture.api.redeemed(), 1);
+    fixture.restart(None).await;
+    settled(&fixture.daemon).await;
+    // Installing follows the settlement in the same pass.
+    let response = tokio::time::timeout(support::WAIT, async {
+        loop {
+            let response = use_once(&fixture, handle).await;
+            if ran(&response) {
+                return response;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("the secret works without another activation");
+    assert!(ran(&response));
+    assert_eq!(fixture.api.redeemed(), 1, "and nothing was redeemed again");
+    fixture.stop().await;
+}
+
+/// §10.6, the secret creation row: the issuer issues, and its answer is lost. One that offers to
+/// close an exchange is asked to, and revokes the credential nobody holds. The secret is then not
+/// there, and nothing is left to reconcile.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_orphaned_credential_is_revoked_at_its_issuer() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    fixture.api.lose_tokens();
+    let (_, proposal) = fixture
+        .exchange_with(
+            rtk_testkit::credential_api::AUTHORIZATION_CODE.as_bytes(),
+            true,
+        )
+        .await;
+    let (rendered, _) = rtkd_core::ops::secret::render_activation(&proposal, &[]).unwrap();
+    assert!(
+        rendered.contains("/oauth/settle is asked to revoke"),
+        "the person sees who may be asked: {rendered}"
+    );
+    let confirmation = fixture.confirm(&proposal).await;
+    let reply = fixture.daemon.call::<ops::Confirm>(&confirmation).await;
+    assert!(
+        matches!(
+            reply.reply,
+            Reply::Reported {
+                outcome: rtk_types::Outcome::OutcomeUnknown { .. },
+                ..
+            }
+        ),
+        "{:?}",
+        reply.reply
+    );
+    assert_eq!(fixture.api.redeemed(), 1);
+    settled(&fixture.daemon).await;
+    assert_eq!(fixture.api.revoked(), 1);
+    assert_eq!(fixture.api.redeemed(), 1);
+    fixture.stop().await;
+}
+
+/// §7.11, §10.6: a use of a secret whose answer died with the daemon is settled from the custodian's
+/// own record. The destination is not called again.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_use_whose_answer_was_lost_is_settled_from_custody() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let (handle, proposal) = fixture
+        .exchange(rtk_testkit::credential_api::AUTHORIZATION_CODE.as_bytes())
+        .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    fixture.restart(Some("executor.pb3=crash")).await;
+    let mount = format!("CREDENTIAL={handle}@{}", fixture.api.origin());
+    let pinned = fixture.api.origin();
+    let tool = "curl --silent -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"";
+    let arguments = [
+        "run",
+        "--secret",
+        &mount,
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        tool,
+        "tool",
+        &pinned,
+    ];
+    let _ = fixture.daemon.run_cli(true, &arguments, None).await;
+    assert_eq!(fixture.api.authorized(), 1, "the destination was called");
+    fixture.restart(None).await;
+    settled(&fixture.daemon).await;
+    assert_eq!(fixture.api.authorized(), 1, "and never again");
+    fixture.stop().await;
+}
+
 /// The adapters the typed-use tests mount: one build serves them all.
 #[cfg(target_os = "linux")]
 const TYPED_FEATURES: &[&str] = &["adapter-crypto", "adapter-reference", "adapter-llm"];

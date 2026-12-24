@@ -349,6 +349,11 @@ pub struct SecretExchangeInput {
     pub client_id: String,
     /// The redirect URI the code was issued for.
     pub redirect_uri: String,
+    /// The issuer's own endpoint that closes an exchange nobody knows the end of, if it offers
+    /// one: an HTTPS URL at the origin of `token_url` (docs/operations.md, "When an exchange ends
+    /// without an answer"). The daemon then settles such an exchange by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_url: Option<String>,
 }
 
 /// What `generate` creates inside the custodian (§7.11 "generate").
