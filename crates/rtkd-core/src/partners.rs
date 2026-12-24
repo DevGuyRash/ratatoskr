@@ -22,9 +22,18 @@ fn domain(error: impl HasOutcome) -> Error {
     Error::refused(error.outcome(), "list of partner organizations")
 }
 
+/// Spaces with people of another server's organization (§18.1) are not offered yet: their journey
+/// from beginning to end has not passed (`docs/FOLLOWUPS.md`).
+pub(crate) fn offered() -> Result<()> {
+    Err(Error::absent(
+        "sharing spaces with another organization's server is not in this version yet: its test from beginning to end has not passed",
+    ))
+}
+
 /// The list in `bytes`, whose parts hold together. Whether its signature counts is for an endpoint
 /// to say, which knows how the root of its org changed.
 pub(crate) fn decode(bytes: &[u8]) -> Result<Signed<PartnerList>> {
+    offered()?;
     let list: Signed<PartnerList> = rtk_codec::from_slice(bytes)
         .map_err(|_| Error::malformed("list of partner organizations"))?;
     list.statement.validate().map_err(domain)?;
@@ -88,6 +97,7 @@ pub(crate) async fn sign(
     files: &[PathBuf],
     out: &Path,
 ) -> Result<()> {
+    offered()?;
     let partners = files
         .iter()
         .map(|file| crate::connection::read(file))

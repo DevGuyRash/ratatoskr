@@ -63,6 +63,7 @@ impl Layout {
 
 /// Have this server listen for partners' servers at `listen`, which they reach as `address`.
 pub fn open(layout: &Layout, listen: SocketAddr, address: SocketAddr) -> Result<()> {
+    crate::partners::offered()?;
     let connection = layout.read_connection()?;
     let name = own_name(&connection)?;
     let peers = layout.peers();
