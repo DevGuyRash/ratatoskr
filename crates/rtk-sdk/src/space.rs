@@ -3230,13 +3230,15 @@ fn verify_invitation_signature(
     Ok(right)
 }
 
-/// The consent action an invitation asks about, and the world it is judged in.
+/// The consent action an invitation asks about, and the world it is judged in, with the rights the
+/// inviter held `at` that time.
 fn admission_world(
     ctx: &Ctx<'_>,
     space: SpaceId,
     inviter: PrincipalId,
     policy: &SpacePolicy,
     group: &rtk_mls::GroupPolicy,
+    at: Timestamp,
 ) -> Result<(ConsentAction, rtk_policy::ConsentWorld)> {
     let direct = matches!(group.membership, MembershipLock::Pair(..));
     let bridged = matches!(group.membership, MembershipLock::BridgedPair { .. });
@@ -3248,7 +3250,7 @@ fn admission_world(
         sender_kind: credential.as_ref().map(|c| c.kind),
         space: Some(space),
         space_confidentiality: Some(policy.policy.confidentiality),
-        sender_rights: policy.rights_at(inviter, ctx.now),
+        sender_rights: policy.rights_at(inviter, at),
         via_bridge: bridged,
         ..Default::default()
     };
@@ -3282,8 +3284,14 @@ pub(crate) fn consent_withdrawn(
     readmitter: PrincipalId,
 ) -> Result<bool> {
     let (manifest, _) = crate::ops::consent_config(ctx.tx)?;
-    let (action, world) =
-        admission_world(ctx, record.space, readmitter, &record.policy, &record.group)?;
+    let (action, world) = admission_world(
+        ctx,
+        record.space,
+        readmitter,
+        &record.policy,
+        &record.group,
+        ctx.now,
+    )?;
     Ok(manifest.is_some_and(|held| rtk_policy::withdraws(ctx.now, &held, action, &world)))
 }
 
@@ -3302,8 +3310,8 @@ fn admission_consent(
     admission_consent_at(ctx, invitation, now)
 }
 
-/// [`admission_consent`] where a request of this device's own has to stand `at` that time, as in
-/// [`verify_invitation_signature`].
+/// [`admission_consent`] where the inviter's rights and a request of this device's own have to stand
+/// `at` that time, as in [`verify_invitation_signature`].
 fn admission_consent_at(
     ctx: &mut Ctx<'_>,
     invitation: &Invitation,
@@ -3346,6 +3354,7 @@ fn admission_consent_at(
         invitation.inviter,
         &invitation.policy,
         &invitation.group,
+        at,
     )?;
     world.shared_space = shares_a_space;
     // A link's invitation names no member's rights (§13.9). It answers this device's own redemption
