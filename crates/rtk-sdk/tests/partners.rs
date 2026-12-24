@@ -4,9 +4,12 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use common::{Member, Pki, introduce, system_pki};
+use common::{Member, Pki, WAIT, introduce, join, system_pki};
+use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+use rtk_policy::SpaceTemplate;
 use rtk_proto::{PrincipalKind, Signed};
-use rtk_types::{HasOutcome, Outcome};
+use rtk_sdk::{BrokerClient, SpaceKind};
+use rtk_types::{DeviceId, HasOutcome, Outcome};
 
 /// A connection file of `org`. Nothing here dials it.
 fn file(org: &Pki) -> rtk_sdk::provision::Connection {
@@ -189,4 +192,57 @@ async fn a_domain_belongs_to_one_org() {
         let expected = (!trusted).then_some(Outcome::Malformed);
         assert_eq!(taken.err().map(|error| error.outcome()), expected);
     }
+}
+
+/// A partner claims Carol first, with a device of its own making and a log longer than hers. Whoever
+/// believed that takes the real Carol all the same, when her own org's log comes with her card.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_real_person_replaces_one_a_partner_made_up() {
+    let home = system_pki();
+    let partner = home.separate_org(9);
+    let broker = home.sqlite_broker();
+    let alice = Member::enroll(&home, 1, PrincipalKind::Human).await;
+    let carol = Member::enroll(&home, 4, PrincipalKind::Human).await;
+    let dave = Member::enroll(&home, 5, PrincipalKind::Human).await;
+
+    let mut forged = claimed_by(&partner, &carol).await;
+    let key = SigningKey::generate(&mut SeededRng::from_u64(77), KeyClass::Device);
+    let mut made_up = forged.chain[0].certificate.statement.clone();
+    made_up.device = DeviceId::from_bytes([77; 16]);
+    made_up.device_key = key.verifying_key();
+    made_up.admitted_by = rtk_proto::Admitter::Device(made_up.device);
+    let made_up = Signed::sign(made_up, &key).unwrap();
+    forged.chain.truncate(1);
+    forged.chain[0].certificate = made_up.clone();
+    forged.recovery_key = None;
+    forged.recovery_binding = None;
+    // A log of its own for this, which grows past the one of Carol's org.
+    let grown = home.separate_org(9);
+    let mut proof = grown.kt(made_up.statement.clone());
+    for _ in 0..16 {
+        proof = grown.kt(made_up.statement.clone());
+    }
+    forged.kt = vec![proof];
+    let list = home.partners(vec![file(&partner)]);
+    dave.endpoint.trust_partners(Some(list)).await.unwrap();
+    dave.endpoint.record_principal(forged).await.unwrap();
+
+    introduce(&alice, &carol).await;
+    introduce(&alice, &dave).await;
+    let mut clients = Vec::new();
+    for member in [&alice, &carol, &dave] {
+        let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+        client.connected(WAIT).await.unwrap();
+        clients.push(client);
+    }
+    let space = alice
+        .endpoint
+        .create_space(home.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&home, &alice, &clients[0], &carol, space).await;
+    // The Welcome introduces Carol to him by her card.
+    join(&home, &alice, &clients[0], &dave, space).await;
+    let devices = dave.endpoint.space_info(space).await.unwrap().devices;
+    assert!(devices.contains(&carol.device));
 }
