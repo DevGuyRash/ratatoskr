@@ -96,7 +96,6 @@ async fn owned_daemon_lease_bootstraps_and_calls_up() {
     );
 }
 
-/// PRD §5 and §13.1. A malformed query must not initiate the first direct directory fetch.
 /// A program that reads the answer as JSON is told there why the daemon does not start.
 #[tokio::test]
 async fn the_reason_a_daemon_does_not_start_is_in_the_answer() {
@@ -124,6 +123,7 @@ async fn the_reason_a_daemon_does_not_start_is_in_the_answer() {
     );
 }
 
+/// PRD §5 and §13.1. A malformed query must not initiate the first direct directory fetch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_search_validates_before_the_first_direct_fetch() {
     let mut daemon = support::Daemon::start().await;
