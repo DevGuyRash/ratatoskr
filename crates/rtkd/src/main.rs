@@ -1032,7 +1032,10 @@ fn entry() -> Result<()> {
                         required: true,
                     }],
                 },
-                RestartPolicy::default(),
+                RestartPolicy {
+                    start_timeout: rtkd_core::supervisor::START_PATIENCE,
+                    ..Default::default()
+                },
                 Arc::new(rtk_env::SystemClock),
                 state_dir,
             )?;
