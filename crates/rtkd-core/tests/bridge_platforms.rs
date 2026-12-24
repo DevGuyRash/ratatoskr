@@ -643,8 +643,9 @@ impl Running {
         self.base.a.burn(request).await.unwrap();
     }
 
-    /// The one file that came with what a platform user said, as Alice's own client reads it.
-    async fn file_with(&self, text: &str) -> Vec<u8> {
+    /// The one file that came with what a platform user said, as Alice's own client reads it: `size`
+    /// bytes, and no more of it.
+    async fn file_with(&self, text: &str, size: usize) -> Vec<u8> {
         let alice = &self.base.alice.endpoint;
         for row in alice.history(self.base.space).await.unwrap() {
             if row.kind == rtk_types::Kind::External
@@ -659,7 +660,7 @@ impl Running {
                             message: row.message,
                             index: 0,
                             offset: 0,
-                            length: 1024,
+                            length: size as u32,
                         })
                         .await
                         .reply,
@@ -2141,7 +2142,7 @@ async fn telegram() {
     let heard = r.hears("the site today").await;
     assert_eq!(heard["attachment_refusals"], serde_json::json!([]));
     assert_eq!(heard["attachment_urls"].as_array().unwrap().len(), 1);
-    assert_eq!(r.file_with("the site today").await, b"large photo");
+    assert_eq!(r.file_with("the site today", 11).await, b"large photo");
     // An answer lost after Telegram took the message: it is posted again, which is a nuisance, and
     // Telegram never tells a bot its own words.
     r.fake.fail_next(Fault::LostAnswer);
@@ -2330,7 +2331,7 @@ async fn matrix() {
     let heard = r.hears("the site today").await;
     assert_eq!(heard["attachment_refusals"], serde_json::json!([]));
     assert_eq!(heard["attachment_urls"].as_array().unwrap().len(), 1);
-    assert_eq!(r.file_with("the site today").await, b"a picture");
+    assert_eq!(r.file_with("the site today", 9).await, b"a picture");
     let plan = r
         .bob_sends("the plan", &[("plan.pdf", "application/pdf", b"%PDF")])
         .await;

@@ -645,6 +645,11 @@ async fn round<G: Gate + 'static>(
             }
             Ok(_) => {}
         }
+        if let Ok(inbound) = &attachment.inbound
+            && !inbound.dropped.is_empty()
+        {
+            tracing::debug!(registration = %attachment.registration, outcomes = ?inbound.dropped, "platform events left out");
+        }
         match &attachment.inbound {
             Err(error) => {
                 tracing::warn!(registration = %attachment.registration, outcome = %error.0, "inbound pass failed");
