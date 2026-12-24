@@ -26,6 +26,8 @@ on_both! {
     altered_copies_of_a_rotation_displace_nothing => altered_copies;
     a_broker_pinned_ahead_hands_on_the_rotations_before => pinned_ahead;
     an_invented_past_of_a_root_stays_small => invented_past;
+    a_clock_set_back_brings_no_retired_root_back => clock_set_back;
+    a_broker_that_cannot_rebuild_its_trust_does_not_start => broken_succession;
     a_recovered_device_is_listed_only_once_it_is_announced => announced_first;
     an_authority_publishes_a_recovered_device_only_once_it_is_announced => published_after;
     a_device_heard_of_through_somebody_else_is_listed => relayed_first;
@@ -283,6 +285,101 @@ async fn invented_past(mut env: Env) {
     // The genuine one came too late, as the follow-ups say.
     submit(&mut client, said(&second)).await.unwrap_err();
     drop(client);
+    broker.stop().await;
+}
+
+/// `root` declares itself stolen since the beginning: only the root in force is heard.
+fn declared_by(env: &Env, root: &SigningKey) -> OrgRootStatement {
+    OrgRootStatement::Compromise(
+        Signed::sign(
+            RootCompromiseStatement {
+                org: env.org.id,
+                root: root.verifying_key(),
+                compromised_since: Timestamp::UNIX_EPOCH,
+            },
+            root,
+        )
+        .unwrap(),
+    )
+}
+
+/// The host's clock ran ahead and is corrected to before the rotation was signed. Whoever kept the
+/// retired root then still has no say.
+async fn clock_set_back(mut env: Env) {
+    let signers = signers();
+    env.org.anchor.signers = Some(signers.1.clone());
+    let at = |time: Timestamp| Start {
+        clock: Some(Arc::new(rtk_env::ManualClock::new(time))),
+        ..Start::default()
+    };
+    let ahead = now().saturating_add(DurationMs::from_hours(1));
+    let broker = env.start(at(ahead)).await;
+    let alice = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
+    let (genuine, root) = rotation(&env, &env.org.root, 1, &signers);
+    submit(&mut client, said(&genuine)).await.unwrap();
+    drop(client);
+    broker.stop().await;
+
+    let earlier = genuine.rotation.issued_at.as_millis() - 3_600_000;
+    let broker = env.start(at(Timestamp::from_millis(earlier))).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
+    submit(&mut client, declared_by(&env, &env.org.root))
+        .await
+        .unwrap_err();
+    submit(&mut client, declared_by(&env, &root)).await.unwrap();
+    drop(client);
+    broker.stop().await;
+}
+
+/// A broker whose operator put an older pin back, and that never saw how the org left that root,
+/// says so and does not start. Pinning another root on purpose is no such case.
+async fn broken_succession(mut env: Env) {
+    let signers = signers();
+    env.org.anchor.signers = Some(signers.1.clone());
+    let older = env.org.anchor.clone();
+    let (first, second_root) = rotation(&env, &env.org.root, 1, &signers);
+    let (second, third_root) = rotation(&env, &second_root, 2, &signers);
+    let pinned = |root: &SigningKey, generation, by: &SignedOrgRootRotation| {
+        let mut anchor = older.clone();
+        anchor.root = root.verifying_key();
+        anchor.generation = generation;
+        anchor.authorities = by.rotation.authorities.clone();
+        anchor.namespace = None;
+        anchor
+    };
+    let start = |anchor: &rtk_broker::wire::TrustAnchor| Start {
+        trust: Some(vec![anchor.clone()]),
+        ..Start::default()
+    };
+    let present = pinned(&second_root, 1, &first);
+    let broker = env.start(start(&present)).await;
+    let alice = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
+    submit(&mut client, said(&second)).await.unwrap();
+    drop(client);
+    broker.stop().await;
+
+    let Err(refused) = env.try_start(start(&older)).await else {
+        panic!("a broker started on a root its org gave up")
+    };
+    let refused = refused.to_string();
+    assert!(refused.contains(&env.org.id.to_string()), "{refused}");
+    assert!(refused.contains("older"), "{refused}");
+
+    // The pin it had leads on to the root in force.
+    let broker = env.start(start(&present)).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
+    submit(&mut client, declared_by(&env, &third_root))
+        .await
+        .unwrap();
+    drop(client);
+    broker.stop().await;
+
+    // The third root is stolen, and the operator pins one made without it.
+    let (by, fresh) = rotation(&env, &third_root, 3, &signers);
+    let broker = env.start(start(&pinned(&fresh, 3, &by))).await;
+    Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     broker.stop().await;
 }
 

@@ -45,12 +45,75 @@ impl OrgTrust {
     /// The anchor alone, before any statement.
     fn pinned(anchor: &TrustAnchor) -> BrokerResult<Self> {
         Ok(Self {
-            root: anchor
-                .org_root()
-                .map_err(|_| BrokerError::refused(Outcome::NotAdmitted))?,
+            root: anchor.org_root().map_err(|_| {
+                BrokerError::Failed("its pinned trust does not verify under its pinned root")
+            })?,
             authorities: anchor.authorities.clone(),
             compromised: None,
         })
+    }
+
+    /// The trust `statements` lead to from `anchor`. Each was checked when this broker took it, so a
+    /// rotation is followed at its own date: a clock that was set back since takes none away.
+    ///
+    /// The operator may have pinned a root past some of them, or over all: those change nothing.
+    /// Statements that lead on from the anchor and cannot be followed are an error, because the
+    /// root this would stop at is one the org gave up.
+    fn rebuilt(anchor: &TrustAnchor, statements: &[OrgRootStatement]) -> BrokerResult<Self> {
+        let mut trust = Self::pinned(anchor)?;
+        loop {
+            let root = trust.root.clone();
+            // Wherever it is kept: one that came before the rotation to its root counts as well.
+            for statement in statements {
+                if let OrgRootStatement::Compromise(declared) = statement
+                    && declared.statement.root == root.key()
+                {
+                    trust.apply(statement, declared.statement.compromised_since)?;
+                }
+            }
+            let mut onward = statements
+                .iter()
+                .filter_map(|statement| match statement {
+                    OrgRootStatement::Rotation { rotation }
+                        if rotation.rotation.old_root == root.key()
+                            && rotation.rotation.generation > root.generation() =>
+                    {
+                        Some((statement, rotation.rotation.issued_at))
+                    }
+                    _ => None,
+                })
+                .peekable();
+            if onward.peek().is_none() {
+                break;
+            }
+            // One of them may be an invention that names other signers.
+            if !onward.any(|(statement, at)| matches!(trust.apply(statement, at), Ok(true))) {
+                return Err(BrokerError::Failed(
+                    "a rotation of the pinned root that this server knows cannot be followed; pin the organization's present root",
+                ));
+            }
+        }
+        let generation = trust.root.generation();
+        // Where they name another root for this generation, the operator pinned over them.
+        let over = statements.iter().any(|statement| match statement {
+            OrgRootStatement::Rotation { rotation } => {
+                let rotation = &rotation.rotation;
+                (rotation.generation == generation && rotation.new_root != trust.root.key())
+                    || generation.checked_add(1) == Some(rotation.generation)
+            }
+            OrgRootStatement::Compromise(_) => false,
+        });
+        if !over
+            && statements
+                .iter()
+                .filter_map(leads_to)
+                .any(|to| to > generation)
+        {
+            return Err(BrokerError::Failed(
+                "the pinned root is older than the rotations this server knows, and one between them is missing; pin the organization's present root",
+            ));
+        }
+        Ok(trust)
     }
 
     /// Whether `statement` changed the root. One about a root this anchor does not lead to, as
@@ -208,17 +271,31 @@ where
         .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
     let statements = statements(shared, org).await?;
     let renewals = shared.renewals(org);
-    let now = shared.now();
     crate::space::run_compute(shared, move || {
-        let mut trust = OrgTrust::pinned(&anchor)?;
-        for statement in &statements {
-            // One of a root the operator has since pinned past, or over, no longer applies.
-            let _ = trust.apply(statement, now);
-        }
+        let mut trust = OrgTrust::rebuilt(&anchor, &statements)?;
         trust.renew(renewals.clone());
         Ok(trust)
     })
     .await
+}
+
+/// Rebuild the trust in every pinned org before anybody is served, so that a server which cannot
+/// says why and does not start.
+pub(crate) async fn check<P, J>(shared: &Shared<P, J>) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    // Without its journals the broker admits nobody on this trust, and says so itself.
+    if shared.journals.mode() != crate::ServingMode::Serving {
+        return Ok(());
+    }
+    for anchor in &shared.trust {
+        trust(shared, anchor.org).await.map_err(|error| {
+            BrokerError::Config(format!("the root of organization {}: {error}", anchor.org))
+        })?;
+    }
+    Ok(())
 }
 
 /// Take a rotation or compromise of a pinned org's root.

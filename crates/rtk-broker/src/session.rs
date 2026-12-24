@@ -928,7 +928,7 @@ where
     let trust = match crate::org_root::trust(shared, credential.org).await {
         Ok(trust) => Some(trust),
         // A proxied device's org is its home broker's to pin.
-        Err(_) if vouched => None,
+        Err(BrokerError::Refused(Outcome::NotAdmitted)) if vouched => None,
         Err(error) => return Err(error),
     };
     let certificate = certificate.clone();
