@@ -543,23 +543,28 @@ async fn a_person_finds_a_forum_joins_it_knowingly_and_posts() {
     let (_, accepted) = bob.cli(&["confirm", "--args", &confirm], None).await;
     assert_eq!(accepted["reply"]["outcome"], "durably-queued", "{accepted}");
     let progress = json!({"space": space, "request": asked});
-    until(async || rtk(&bob, &["request", "get"], &progress).await["accepted"] == true).await;
+    until(async || {
+        let seen = rtk(&bob, &["request", "get"], &progress).await;
+        seen["status"]["accepted"] == true
+    })
+    .await;
 
     visitor.post("I am Bob, and I like squirrels").await;
-    let react = ReactionRequest {
-        space,
-        reaction: rtk_proto::Reaction {
-            target: serde_json::from_value(posts[0]["message"].clone()).unwrap(),
-            token: rtk_proto::ReactionToken::Thanks,
-        },
-    };
-    bob.call::<ops::ReactionSend>(&react).await;
-    until(async || owner.search("", "reactions").await.len() == 1).await;
-    let ranked = owner.search("", "reactions").await;
-    assert_eq!(ranked[0]["text"], "Introduce yourself here");
     until(async || owner.search("squirrels", "newest").await.len() == 1).await;
     let post = owner.search("squirrels", "newest").await[0].clone();
     assert_eq!(post["author"], json!(me));
+    // Alice reacts, whose device holds the post. Bob's holds none from before he joined (§6.9).
+    let react = ReactionRequest {
+        space,
+        reaction: rtk_proto::Reaction {
+            target: owner.found("squirrels").await,
+            token: rtk_proto::ReactionToken::Thanks,
+        },
+    };
+    alice.call::<ops::ReactionSend>(&react).await;
+    until(async || owner.search("", "reactions").await.len() == 1).await;
+    let ranked = owner.search("", "reactions").await;
+    assert_eq!(ranked[0]["text"], "I am Bob, and I like squirrels");
     assert_eq!(owner.fed().await[0], "I am Bob, and I like squirrels");
 
     // The broker's operator named Bob as its moderator: he hides a post from the public, and
