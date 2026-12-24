@@ -538,7 +538,7 @@ impl<G: Gate + 'static> Serving<G> {
             // One telephone, once: any other caller is turned away beside the call that runs.
             Event::Incoming(incoming) if self.busy() || role.config.target != incoming.from => {
                 self.refused
-                    .retain(|at| at.elapsed() < Duration::from_secs(60));
+                    .retain(|at| at.elapsed() < Duration::from_mins(1));
                 if self.refusals.len() < REFUSALS && self.refused.len() < REFUSALS_A_MINUTE {
                     self.refused.push_back(Instant::now());
                     self.refusals.spawn(async move {
