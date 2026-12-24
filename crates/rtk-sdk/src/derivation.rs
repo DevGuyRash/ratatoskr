@@ -25,6 +25,8 @@ pub(crate) const WIDENING_CONTROL: &str = "rtk-sdk.derivative-widening";
 const CONSENT: &str = "derivative-consent";
 /// The generation of the widening this endpoint last queued for its own principal in a space.
 const WIDENING_QUEUED: &str = "derivative-widening-queued";
+/// The bridge attachments this endpoint last added to its own principal's projection in a space.
+const OPT_INS_QUEUED: &str = "derivative-opt-ins-queued";
 /// The projection this endpoint last queued for its own principal in a space, before it is
 /// sequenced and applied as `CONSENT`.
 const CONSENT_QUEUED: &str = "derivative-consent-queued";
@@ -60,8 +62,8 @@ pub struct ProjectionCopy {
 /// that is newer than the last one applied. Each publication takes the next generation after it,
 /// so a second publication before the first is sequenced does not repeat a generation, which
 /// every member, this one included, refuses as a regression (§12.9). One that waits and is wider
-/// than what was applied meanwhile, without being a signed widening of it, was withdrawn from
-/// another device and counts no more.
+/// than what was applied meanwhile, without being a signed widening of it, or names a bridge that is
+/// not in it any more, was withdrawn from another device and counts no more.
 pub(crate) fn latest_own_projection(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -74,7 +76,8 @@ pub(crate) fn latest_own_projection(
     Ok(match (applied, queued) {
         (Some(applied), Some(queued))
             if queued.cg > applied.cg
-                && (!widens(&queued, &applied) || widening == Some(queued.cg)) =>
+                && (!widens(&queued, &applied) || widening == Some(queued.cg))
+                && !restores(ctx, &queued, &applied)? =>
         {
             Some(queued)
         }
@@ -101,6 +104,60 @@ pub(crate) fn renewable_projection(
 /// by itself (§12.9): either their controllers signed it, or its device had not read `held`.
 fn widens(next: &rtk_policy::ConsentProjection, held: &rtk_policy::ConsentProjection) -> bool {
     breadth(next.value) > breadth(held.value) && !undecided(held)
+}
+
+/// The bridge attachments added to a projection, and what it can follow: the projection applied then,
+/// and those of this device that waited before it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct OptIns {
+    attachments: BTreeSet<rtk_types::RegistrationId>,
+    after: Vec<rtk_policy::ConsentProjection>,
+}
+
+/// Whether `next`, a projection of this endpoint's principal, names a bridge attachment that `held`
+/// does not, without having been added to it. It was copied from a decision that another device
+/// withdrew, and only the author's manifest opts in again ([`Endpoint::sync_bridge_consent`]).
+fn restores(
+    ctx: &Ctx<'_>,
+    next: &rtk_policy::ConsentProjection,
+    held: &rtk_policy::ConsentProjection,
+) -> Result<bool> {
+    if next.bridge_attachments.is_subset(&held.bridge_attachments) {
+        return Ok(false);
+    }
+    let key = rtk_codec::to_vec(&(next.space, next.principal))?;
+    let added: Option<OptIns> = ctx.tx.get(OPT_INS_QUEUED, &key)?;
+    Ok(!added.is_some_and(|added| {
+        added.after.contains(held) && next.bridge_attachments.is_subset(&added.attachments)
+    }))
+}
+
+/// Remember which attachments `next`, about to be queued, adds, and to what.
+fn remember_opt_ins(ctx: &Ctx<'_>, next: &rtk_policy::ConsentProjection) -> Result<()> {
+    let key = rtk_codec::to_vec(&(next.space, next.principal))?;
+    let applied: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
+    let named = applied.as_ref().map(|applied| &applied.bridge_attachments);
+    if named.is_some_and(|named| next.bridge_attachments.is_subset(named)) {
+        return Ok(());
+    }
+    // Several may wait: whichever of them is applied by then, this one follows it.
+    let before: Option<OptIns> = ctx.tx.get(OPT_INS_QUEUED, &key)?;
+    let mut after = before
+        .filter(|before| {
+            applied
+                .as_ref()
+                .is_none_or(|applied| before.after.contains(applied))
+        })
+        .map_or_else(Vec::new, |before| before.after);
+    for follows in [
+        applied,
+        latest_own_projection(ctx, next.space, next.principal)?,
+    ] {
+        after.extend(follows.filter(|follows| !after.contains(follows)));
+    }
+    let attachments = next.bridge_attachments.clone();
+    ctx.tx
+        .put(OPT_INS_QUEUED, &key, &OptIns { attachments, after })
 }
 
 /// Whether the value of `projection` is nobody's decision: a device that held none of its author's
@@ -221,6 +278,7 @@ fn queue_publication(
     name: &str,
     body: Vec<u8>,
 ) -> Result<crate::OutboxId> {
+    remember_opt_ins(ctx, projection)?;
     ctx.tx.put(
         CONSENT_QUEUED,
         &rtk_codec::to_vec(&(projection.space, projection.principal))?,
@@ -1831,7 +1889,16 @@ pub(crate) fn send_check(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
         let next: rtk_policy::ConsentProjection = rtk_codec::from_slice(body)?;
         let key = rtk_codec::to_vec(&(next.space, next.principal))?;
         let held: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
-        if held.is_some_and(|held| next.cg > held.cg && widens(&next, &held)) {
+        let Some(held) = held.filter(|held| next.cg > held.cg) else {
+            return Ok(());
+        };
+        if widens(&next, &held) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if restores(ctx, &next, &held)? {
+            // What else it takes back still goes out, without the bridge.
+            let thread = crate::space::load(ctx.tx, next.space)?.main_thread;
+            carry_lost_tightening(ctx, thread, body)?;
             return Err(Outcome::PolicyDenied.into());
         }
         return Ok(());
