@@ -142,7 +142,10 @@ async fn a_restored_member_is_readmitted_with_a_fresh_leaf_by_the_upkeep_tasks()
     assert!(!stranded.is_empty());
     for space in stranded {
         let left = restored
-            .call::<rtk_api::ops::SpaceLeave>(&rtk_api::dto::SpaceRequest { space })
+            .call::<rtk_api::ops::SpaceLeave>(&rtk_api::dto::SpaceLeaveRequest {
+                space,
+                leave_unadministered: true,
+            })
             .await;
         api::completed(left);
         assert_eq!(
@@ -243,9 +246,23 @@ async fn a_restored_device_that_was_removed_learns_which_space_holds_its_work() 
     assert!(bob.endpoint().resync_pending().await.unwrap());
 
     let left = restored
-        .call::<rtk_api::ops::SpaceLeave>(&rtk_api::dto::SpaceRequest { space })
+        .call::<rtk_api::ops::SpaceLeave>(&rtk_api::dto::SpaceLeaveRequest {
+            space,
+            leave_unadministered: true,
+        })
         .await;
-    api::completed(left);
+    // It cannot tell that its old place is gone already, so it does not call the leave complete.
+    assert!(
+        matches!(
+            &left.reply,
+            rtk_api::dto::Reply::Reported {
+                outcome: rtk_types::Outcome::LeavePending,
+                ..
+            }
+        ),
+        "{:?}",
+        left.reply
+    );
     eventually(async || (!bob.endpoint().resync_pending().await.ok()?).then_some(())).await;
     assert!(rejoining().await.is_empty());
     restored.context().lifecycle.shutdown.cancel();

@@ -439,13 +439,18 @@ impl Running {
         message: MessageRef,
         state: WebhookUndeliveredState,
     ) -> rtk_api::dto::WebhookUndelivered {
-        awaited(&format!("{state:?}"), || async {
-            self.undelivered(registration, message)
-                .await
-                .is_some_and(|row| row.state == state)
-        })
-        .await;
-        self.undelivered(registration, message).await.unwrap()
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        loop {
+            let row = self.undelivered(registration, message).await;
+            match row {
+                Some(row) if row.state == state => return row,
+                row => assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "not {state:?} but {row:?}"
+                ),
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
     /// A reconciler's word on the delivery `row` shows.
     async fn reconciles(
@@ -730,6 +735,29 @@ fn verdicts(origin: &str) -> UseClause {
         EffectClass::E1,
     )
 }
+/// Cancelling runs of one repository, which the forge accepts with 202 and nothing else.
+#[cfg(feature = "test-support")]
+fn cancellations(origin: &str) -> UseClause {
+    let fixed = |value: &str| ParameterRule::Enumeration([value.to_owned()].into());
+    let mut clause = bound(
+        "github-actions",
+        "cancel_run",
+        origin,
+        &[
+            ("owner", fixed("north")),
+            ("repo", fixed("road")),
+            ("run_id", ParameterRule::Integer { min: 1, max: 100 }),
+        ],
+        EffectClass::E3,
+    );
+    clause.parameters.remove("content_sha256");
+    clause.form = UseForm::Bound {
+        adapter: "github-actions".into(),
+        operation: "cancel_run".into(),
+        domain: "ci".into(),
+    };
+    clause
+}
 fn json(delivery: &Delivery) -> serde_json::Value {
     serde_json::from_slice(&delivery.body).unwrap()
 }
@@ -997,11 +1025,17 @@ async fn shared_ping() {
 /// an external effect answers its projection. One with an effect is journaled under the caller's
 /// request first: the same call again reads its outcome and the sink sees nothing new, and another
 /// call may not take its request. What the policy or the adapter does not allow is refused before
-/// anything is sent, and the value is in nothing the endpoint keeps.
+/// anything is sent, and the value is in nothing the endpoint keeps. A reply that the adapter
+/// rejects leaves the outcome unknown on the custodian's record as on the endpoint's, and a use
+/// that began is never answered as one that did not happen because the secret has ended since.
+/// SC-1 is in force only for a custodian that stands on another machine (§17.5): with the same one,
+/// that nobody has placed, nothing is used.
+#[cfg(feature = "test-support")]
 #[test]
 fn a_caller_uses_a_bound_secret_through_the_local_api() {
     world::on_large_stack(local_use);
 }
+#[cfg(feature = "test-support")]
 async fn local_use() {
     let _serial = SERIAL.lock().await;
     let r = Running::start("", None).await;
@@ -1025,7 +1059,10 @@ async fn local_use() {
         )
         .await;
     let mut context = (*r.alice.context).clone();
-    context.custodian = Some(custody.remote(&context.state_dir).await);
+    let peer = |remote| Some(rtkd_core::custody::CustodianPeer::Remote(Arc::new(remote)));
+    context.custodian = peer(custody.remote(&context.state_dir).await);
+    let unplaced = Arc::new(context.clone());
+    context.custodian = peer(custody.remote(&context.state_dir).await.assume_apart());
     let context = Arc::new(context);
     let fresh = || {
         r.base
@@ -1069,8 +1106,19 @@ async fn local_use() {
         within(fresh(), id, use_name, parameters, body).await
     };
 
-    // No external effect: the verdict on a signature made here, with the same secret.
     let body = br#"{"built":true}"#;
+    let refused = asked(
+        unplaced,
+        fresh(),
+        9,
+        "bound:webhook-v1:deliver_event",
+        serde_json::json!({"path": "/hook", "msg_id": "event-0", "repeat": false}),
+        body,
+    )
+    .await;
+    assert_eq!(outcome(refused), Outcome::UnsupportedForRecipient);
+
+    // No external effect: the verdict on a signature made here, with the same secret.
     let now = r.base.alice.endpoint.now().as_millis() / 1000;
     let signature = |id: &str| {
         let signed = [format!("{id}.{now}.").as_bytes(), body].concat();
@@ -1118,6 +1166,40 @@ async fn local_use() {
         panic!("the same call again")
     };
     assert_eq!(again.output, first.output);
+    // What it returned is the caller's. Bob, another member, reads that the use was made and how it
+    // ended, and the digest of the answer.
+    let returned = serde_json::to_vec(&first.output).unwrap();
+    let digest = rtk_crypto::sha256(&returned);
+    let told = async || {
+        let bob = &r.base.bob.endpoint;
+        let mut told = Vec::new();
+        for row in bob.history(r.base.space).await.unwrap() {
+            match bob.body(row.message).await.map(|body| body.payload) {
+                Ok(rtk_proto::Payload::Result(result)) => told.push(result.output),
+                Ok(rtk_proto::Payload::Control(rtk_proto::ControlPayload::OutcomeDetails {
+                    details,
+                    ..
+                })) => told.push(details),
+                _ => {}
+            }
+        }
+        told
+    };
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while told().await.len() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let told = told().await;
+    assert_eq!(told.len(), 2, "the outcome's details and the result");
+    for told in told {
+        assert!(told.windows(digest.len()).any(|bytes| bytes == digest));
+        assert!(
+            !told
+                .windows(returned.len())
+                .any(|bytes| bytes == returned.as_slice()),
+            "another member reads the answer"
+        );
+    }
     // Its deadline cannot make it a use that did not happen.
     let late = within(
         rtk_types::Timestamp::from_millis(1),
@@ -1218,10 +1300,90 @@ async fn local_use() {
             "a use that began"
         );
     }
+
+    // The forge took a request and its answer is not the one the adapter knows; it refused another.
+    let token = data_encoding::HEXLOWER.encode(&random());
+    let forge = custody
+        .secret(
+            &context.state_dir,
+            &r.base.alice,
+            r.base.space,
+            rtk_types::SecretKind::Token,
+            token.as_bytes(),
+            vec![cancellations(&origin)],
+        )
+        .await;
+    let cancel = async |id: u8, run: u8| {
+        let request = rtk_api::Request::SecretUse(rtk_api::dto::SecretUseRequest {
+            space: r.base.space,
+            request: rtk_types::RequestId::from_bytes([id; 16]),
+            handle: forge,
+            use_name: "bound:github-actions:cancel_run".into(),
+            args: serde_json::json!({
+                "parameters": {"owner": "north", "repo": "road", "run_id": run},
+            }),
+            deadline: fresh(),
+        });
+        let answer =
+            rtkd_core::ops::dispatch(rtk_api::OperationId::SecretUse, request, context.clone())
+                .await
+                .unwrap();
+        outcome(
+            serde_json::from_value::<rtk_api::dto::Response<rtk_api::dto::SecretUseResult>>(answer)
+                .unwrap()
+                .reply,
+        )
+    };
+    let unknown = Outcome::OutcomeUnknown { reason: None };
+    assert_eq!(cancel(6, 1).await, unknown, "an answer it does not know");
+    assert_eq!(cancel(6, 1).await, unknown);
+    r.sink.queue_reply(Answer::Fail(404));
+    assert_eq!(cancel(7, 2).await, Outcome::Failed, "a refusal");
+    let recorded: Vec<_> = custody
+        .custodian
+        .ledger(forge, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.statement.event == rtk_custodian::LedgerEvent::Use)
+        .map(|entry| entry.statement.outcome)
+        .collect();
+    assert_eq!(
+        recorded,
+        [Some(unknown.clone()), Some(Outcome::Failed)],
+        "the custodian's own record says the same"
+    );
+
+    // The secrets end. What began before that is still answered by its record, and nothing else is.
+    for handle in [handle, forge] {
+        rtkd_core::ops::dispatch(
+            rtk_api::OperationId::SecretRevoke,
+            rtk_api::Request::SecretRevoke(rtk_api::dto::SecretRequest { handle }),
+            context.clone(),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        outcome(deliver(2, body).await),
+        unknown,
+        "a use that happened"
+    );
+    assert_eq!(
+        outcome(deliver(2, br#"{"built":false}"#).await),
+        Outcome::CasConflict
+    );
+    assert_eq!(cancel(6, 1).await, unknown);
+    assert_eq!(cancel(7, 2).await, Outcome::Failed);
+    assert_eq!(
+        outcome(deliver(8, body).await),
+        Outcome::SecretUseDenied { reason: None },
+        "a use that never began"
+    );
     tokio::time::sleep(ROUND).await;
     assert_eq!(
         r.sink.deliveries().len(),
-        2,
+        4,
         "one delivery for each request"
     );
     assert!(!holds(&context.state_dir, shared_secret(&raw).as_bytes()));
@@ -1893,6 +2055,8 @@ async fn severed() {
     })
     .await;
     r.base.pass_time(&r.clock, DurationMs::from_mins(40)).await;
+    // Bob's decision is good for an hour, and his endpoint states it again.
+    r.bob_allows().await;
     let not = r.undelivered(id, messages[1]).await.unwrap();
     r.reconciles(&not, rtk_proto::Resolution::ConfirmedNotDone)
         .await;
@@ -1956,10 +2120,13 @@ fn a_later_attempt_that_failed_for_certain_does_not_hide_one_that_may_have_arriv
 async fn hidden() {
     let _serial = SERIAL.lock().await;
     let (r, id) = repeatable().await;
-    // The sink refuses what it may already have acted on.
+    // The sink refuses what it may already have acted on. No attempt is under way meanwhile that
+    // would take the refusal and lose it.
     let refused = r.unanswered(id, "the sixth secret plan").await;
+    r.stop_worker().await;
     r.sink.queue_reply(Answer::Fail(404));
     r.road.is(OPEN);
+    r.start_worker();
     r.base.pass_time(&r.clock, DurationMs::from_secs(10)).await;
     r.becomes(id, refused, WebhookUndeliveredState::OutcomeUnknown)
         .await;

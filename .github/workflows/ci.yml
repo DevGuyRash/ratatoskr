@@ -27,6 +27,11 @@
           "description": "Instead of the whole check: the first use on Windows",
           "type": "boolean",
           "default": false
+        },
+        "linux": {
+          "description": "Instead of the whole check: the first use on Linux, with programs built for release",
+          "type": "boolean",
+          "default": false
         }
       }
     },
@@ -40,7 +45,7 @@
     "contents": "read"
   },
   "concurrency": {
-    "group": "ci-${{ ((inputs.tests || '[]') != '[]' || inputs.windows) && github.run_id || github.ref }}",
+    "group": "ci-${{ ((inputs.tests || '[]') != '[]' || inputs.windows || inputs.linux) && github.run_id || github.sha }}",
     "cancel-in-progress": false
   },
   "defaults": {
@@ -69,25 +74,25 @@
             "gates",
             "lint-1-of-2",
             "lint-2-of-2",
-            "programs-1-of-5",
-            "programs-2-of-5",
-            "programs-3-of-5",
-            "programs-4-of-5",
-            "programs-5-of-5",
-            "tests-1-of-9",
-            "tests-2-of-9",
-            "tests-3-of-9",
-            "tests-4-of-9",
-            "tests-5-of-9",
-            "tests-6-of-9",
-            "tests-7-of-9",
-            "tests-8-of-9",
-            "tests-9-of-9",
-            "all-features-1-of-5",
-            "all-features-2-of-5",
-            "all-features-3-of-5",
-            "all-features-4-of-5",
-            "all-features-5-of-5"
+            "programs-1-of-3",
+            "programs-2-of-3",
+            "programs-3-of-3",
+            "tests-1-of-12",
+            "tests-2-of-12",
+            "tests-3-of-12",
+            "tests-4-of-12",
+            "tests-5-of-12",
+            "tests-6-of-12",
+            "tests-7-of-12",
+            "tests-8-of-12",
+            "tests-9-of-12",
+            "tests-10-of-12",
+            "tests-11-of-12",
+            "tests-12-of-12",
+            "all-features-1-of-4",
+            "all-features-2-of-4",
+            "all-features-3-of-4",
+            "all-features-4-of-4"
           ]
         }
       },
@@ -125,17 +130,17 @@
           "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
           "with": {
             "name": "results-${{ matrix.part }}",
-            "path": "target/xtask-results/**\ntarget/xtask-supply/**",
+            "path": "target/xtask-results/**",
             "if-no-files-found": "error",
             "retention-days": 7
           }
         }
       ],
-      "if": "${{ (inputs.tests || '[]') == '[]' && !inputs.windows }}"
+      "if": "${{ (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux }}"
     },
     "verdict": {
       "needs": "part",
-      "if": "${{ always() && (inputs.tests || '[]') == '[]' && !inputs.windows }}",
+      "if": "${{ !cancelled() && (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux }}",
       "runs-on": "ubuntu-24.04",
       "timeout-minutes": 30,
       "steps": [
@@ -185,7 +190,7 @@
       "name": "${{ matrix.tests }}",
       "if": "${{ (inputs.tests || '[]') != '[]' }}",
       "runs-on": "ubuntu-24.04",
-      "timeout-minutes": 150,
+      "timeout-minutes": 240,
       "strategy": {
         "fail-fast": false,
         "matrix": {
@@ -317,6 +322,52 @@
           "name": "Walk through the first use",
           "shell": "pwsh",
           "run": "& \"$env:RUNNER_TEMP/ci-setup/.github/windows/walk.ps1\" -Programs target/${{ matrix.profile }}"
+        }
+      ]
+    },
+    "linux-walk": {
+      "name": "Linux: first use (release)",
+      "if": "${{ inputs.linux }}",
+      "runs-on": "ubuntu-24.04",
+      "timeout-minutes": 150,
+      "steps": [
+        {
+          "name": "Check out the commit under test",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "ref": "${{ inputs.commit || github.sha }}",
+            "fetch-depth": 0,
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Check out the setup of this workflow",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "path": "ci-setup",
+            "sparse-checkout": ".github",
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Move the setup out of the checkout",
+          "run": "mv ci-setup \"$RUNNER_TEMP/ci-setup\"\n"
+        },
+        {
+          "name": "Prepare PostgreSQL 18, QEMU and the sandbox",
+          "run": "\"$RUNNER_TEMP/ci-setup/.github/linux/setup.sh\""
+        },
+        {
+          "name": "Fetch the toolchain and locked dependencies",
+          "run": "set -euo pipefail\nrustup toolchain install\ncargo fetch --locked\n"
+        },
+        {
+          "name": "Build the programs for release",
+          "run": "cargo build --release --locked -p rtk-cli -p rtkd -p rtk-mcp\n"
+        },
+        {
+          "name": "Walk through the first use",
+          "run": "\"$RUNNER_TEMP/ci-setup/.github/linux/walk.sh\" target/release\n"
         }
       ]
     }

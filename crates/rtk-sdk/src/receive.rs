@@ -10,6 +10,7 @@
 //! contradicted, the whole delivery rolls back with the cursor where it was, and the item comes
 //! again.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use rtk_mls::Group;
@@ -808,15 +809,13 @@ pub(crate) fn operation_authority_constraints(
     std::collections::BTreeSet<rtk_policy::Right>,
     rtk_policy::InheritedConstraints,
 )> {
-    let gateway_registry;
-    let registry = if intersect_member {
-        let mut amended = crate::delegate::authority_registry(ctx, &operation.op)?;
-        crate::links::amend_registry(&mut amended, operation);
-        gateway_registry = amended;
-        &gateway_registry
+    let mut registry = if intersect_member {
+        Cow::Owned(crate::delegate::authority_registry(ctx, &operation.op)?)
     } else {
-        &ctx.inner.registry
+        Cow::Borrowed(&ctx.inner.registry)
     };
+    crate::links::amend_registry(&mut registry, operation);
+    let registry: &rtk_policy::OperationRegistry = &registry;
     if record.policy.kind == crate::SpaceKind::Group {
         crate::posture::floor(
             ctx.tx,
@@ -830,7 +829,13 @@ pub(crate) fn operation_authority_constraints(
     }
     let token = CapabilityToken::from_bytes(capability.0.clone())?;
     let marks = facts::marks(ctx.tx)?;
-    let (_, revocation_as_of) = marks.revocation.ok_or(Outcome::PolicyInputStale)?;
+    let (_, mut revocation_as_of) = marks.revocation.ok_or(Outcome::PolicyInputStale)?;
+    // What is known up to a later moment covers an earlier one: a device that was away has read the
+    // feeds up to now before it reads what was sent meanwhile. A mark ahead of this device's own
+    // clock says nothing.
+    if revocation_as_of <= ctx.clock {
+        revocation_as_of = revocation_as_of.min(ctx.now);
+    }
     let revoked: Vec<Vec<u8>> = marks.revoked.iter().cloned().collect();
     let audience = format!("space:{}", record.space.to_bare_string());
     // Grants are issued to a principal but remain holder-bound. A principal may have more than
@@ -1151,12 +1156,12 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
 }
 
 /// The broker's word for a position this device passed. It must be the item it was shown there,
-/// whatever kind that was: two broker-signed items at one position are sequencer equivocation,
-/// detected here, not prevented (§18.5, §7.7).
+/// whatever kind that was, with the time it had then: two broker-signed items at one position, or
+/// two times of one item, are sequencer equivocation, detected here, not prevented (§18.5, §7.7).
 pub(crate) fn again(ctx: &mut Ctx<'_>, annotation: &SignedAnnotation) -> Result<()> {
     let statement = annotation.verify(&ctx.inner.trust.broker)?;
     if let Some(held) = shown(ctx.tx, statement.space, statement.seq)?
-        && held.statement.header_digest != statement.header_digest
+        && !held.statement.same_item(statement)
     {
         equivocation(ctx, &held, annotation)?;
     }
@@ -1169,8 +1174,8 @@ pub(crate) enum BurnedItem {
     Same,
     /// This device was shown nothing there.
     NotShown,
-    /// The broker signed another one for that position, and the notice proves it: the space is
-    /// contradicted.
+    /// The broker signed another one for that position, or another time for that one, and the
+    /// notice proves it: the space is contradicted.
     Another,
     /// The notice names another one and proves nothing.
     Unproven,
@@ -1183,25 +1188,26 @@ pub(crate) fn burned_item(
     let Some(held) = shown(ctx.tx, burn.space, burn.seq)? else {
         return Ok(BurnedItem::NotShown);
     };
-    if held.statement.header_digest == burn.header_digest {
-        return Ok(BurnedItem::Same);
-    }
-    let Some((_, annotation)) = notice.burn_proof.as_deref() else {
-        return Ok(BurnedItem::Unproven);
-    };
     let named = MessageRef {
         space: burn.space,
         seq: burn.seq,
         header_digest: burn.header_digest,
     };
-    if !annotation
-        .verify(&ctx.inner.trust.broker)
-        .is_ok_and(|statement| statement.message_ref() == named)
+    if let Some((_, annotation)) = notice.burn_proof.as_deref()
+        && annotation
+            .verify(&ctx.inner.trust.broker)
+            .is_ok_and(|statement| {
+                statement.message_ref() == named && !held.statement.same_item(statement)
+            })
     {
-        return Ok(BurnedItem::Unproven);
+        equivocation(ctx, &held, annotation)?;
+        return Ok(BurnedItem::Another);
     }
-    equivocation(ctx, &held, annotation)?;
-    Ok(BurnedItem::Another)
+    Ok(if held.statement.message_ref() == named {
+        BurnedItem::Same
+    } else {
+        BurnedItem::Unproven
+    })
 }
 
 /// The notices of burned positions of `space` from `from` on: those applied, and those held ahead
@@ -1242,7 +1248,8 @@ pub(crate) fn burns_from(
     Ok(burns)
 }
 
-/// Two broker-signed items for one position: keep both as evidence, contradict the space.
+/// Two broker-signed items, or times of one item, for one position: keep both as evidence,
+/// contradict the space.
 fn equivocation(
     ctx: &mut Ctx<'_>,
     first: &SignedAnnotation,
@@ -1278,7 +1285,7 @@ fn buffer(
     let key = seq_key(statement.space, statement.seq);
     match ctx.tx.get::<Sequenced>(kind::AHEAD, &key)? {
         Some(mut existing) => {
-            if existing.annotation().statement.header_digest != statement.header_digest {
+            if !existing.annotation().statement.same_item(statement) {
                 let first = existing.annotation().clone();
                 equivocation(ctx, &first, item.annotation())?;
             } else if let (
@@ -1476,7 +1483,24 @@ pub(crate) fn retry_waiting(ctx: &mut Ctx<'_>) -> Result<()> {
     loop {
         let mut again = false;
         for record in space::all(ctx.tx)? {
-            again |= drain_space(ctx, record.space, &mut Vec::new())?.1;
+            // A space that cannot go on keeps its items. It costs neither the others theirs, nor the
+            // item that asked for this.
+            ctx.tx.raw().execute_batch("SAVEPOINT rtk_retry")?;
+            match drain_space(ctx, record.space, &mut Vec::new()) {
+                Ok((_, learned)) => {
+                    ctx.tx.raw().execute_batch("RELEASE rtk_retry")?;
+                    again |= learned;
+                }
+                Err(error) => {
+                    ctx.tx
+                        .raw()
+                        .execute_batch("ROLLBACK TO rtk_retry; RELEASE rtk_retry")?;
+                    if !item_error(&error) {
+                        return Err(error);
+                    }
+                    tracing::warn!(target: "rtk_sdk", space = %record.space, outcome = %error.outcome(), "the items that wait in a space were not applied");
+                }
+            }
         }
         crate::native_broker::retry_notices(ctx)?;
         // Each further round follows an item that was applied, so it ends with the held items.

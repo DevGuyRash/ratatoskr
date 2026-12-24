@@ -4809,7 +4809,8 @@
               "group": {
                 "properties": {
                   "members": {
-                    "format": "uint",
+                    "format": "uint32",
+                    "maximum": 4294967295,
                     "minimum": 0,
                     "type": "integer"
                   }
@@ -4983,6 +4984,13 @@
               }
             ],
             "description": "What the endpoint's broker client stopped at because it could not handle it. Absent while\nnothing is held."
+          },
+          "org_roots": {
+            "description": "Organizations whose root is another at the server than here (PRD §18.6). Absent while they\nagree.",
+            "items": {
+              "$ref": "#/components/schemas/OrgRootDifference"
+            },
+            "type": "array"
           },
           "rejoining": {
             "description": "Spaces this device, restored from an older copy, has not been readmitted to yet (PRD §4.6).\nUntil each took it back, no E2/E3 work and no secret use starts in any space. A space where\nnobody readmits it, because it was removed there meanwhile or no member it knew is left, is\ngiven up with `space.leave`; its members may invite the device again.",
@@ -12536,6 +12544,46 @@
         },
         "required": [
           "statement"
+        ],
+        "type": "object"
+      },
+      "OrgRootDifference": {
+        "description": "A server and this device that stand on different roots of an organization, because one of them was\nnot told of a change. Whoever is behind still trusts what the organization gave up.",
+        "properties": {
+          "generation": {
+            "description": "How often the organization had changed its root by then.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "org": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "remedy": {
+            "description": "Who has to do what, in words for a person.",
+            "type": "string"
+          },
+          "root": {
+            "description": "The root it stands on, in hexadecimal, for a person to compare.",
+            "type": "string"
+          },
+          "server": {
+            "description": "The server.",
+            "type": "string"
+          },
+          "server_behind": {
+            "description": "Whether the server is the one behind.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "org",
+          "server",
+          "root",
+          "generation",
+          "server_behind",
+          "remedy"
         ],
         "type": "object"
       },
@@ -31251,6 +31299,23 @@
         ],
         "type": "object"
       },
+      "SpaceLeaveRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "leave_unadministered": {
+            "default": false,
+            "description": "Leave although nobody who stays can administer the space: nobody can invite, remove members\nor change roles there from then on.",
+            "type": "boolean"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space"
+        ],
+        "type": "object"
+      },
       "SpaceRecoverRequest": {
         "description": "One step of a recovery. Every acknowledgment and agreement is a ceremony: the step answers\n`ceremony-required` with the proposal to confirm. Nothing can be sent in the contradicted\nspace, so what one member hands another (`text`) is carried outside it; it holds no key and no\nmessage content.",
         "oneOf": [
@@ -31732,6 +31797,13 @@
       "SpaceView": {
         "description": "Current visible space and its earned label.",
         "properties": {
+          "agents_held": {
+            "description": "Why this device's agents start nothing in the space, if this device may have missed a change\nthere. People read and write as before.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "closed": {
             "anyOf": [
               {
@@ -31780,6 +31852,10 @@
           },
           "policy_generation": {
             "$ref": "#/components/schemas/Generation"
+          },
+          "removed": {
+            "description": "Whether this member was removed. It sends and receives nothing there any more.",
+            "type": "boolean"
           },
           "required_capabilities": {
             "items": {
@@ -70170,6 +70246,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -70356,7 +70433,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/SpaceRequest"
+                "$ref": "#/components/schemas/SpaceLeaveRequest"
               }
             }
           },
@@ -70441,7 +70518,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.leave/3"
+                          "const": "cli.json.space.leave/4"
                         }
                       }
                     }
@@ -70464,9 +70541,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Leave a space, reporting pending removal honestly and how many secrets you shared there end for everybody.",
+        "summary": "Leave a space, reporting pending removal honestly and how many secrets you shared there end for everybody. Its only administrator is told so first, and hands the space over or says to leave it without one.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.leave/3",
+        "x-rtk-json-capability": "cli.json.space.leave/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",

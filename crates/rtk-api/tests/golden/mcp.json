@@ -4569,16 +4569,21 @@
   },
   {
     "name": "space_leave",
-    "description": "Leave a space, reporting pending removal honestly and how many secrets you shared there end for everybody.",
+    "description": "Leave a space, reporting pending removal honestly and how many secrets you shared there end for everybody. Its only administrator is told so first, and hands the space over or says to leave it without one.",
     "inputSchema": {
       "$defs": {
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
-        "SpaceRequest": {
+        "SpaceLeaveRequest": {
           "additionalProperties": false,
           "properties": {
+            "leave_unadministered": {
+              "default": false,
+              "description": "Leave although nobody who stays can administer the space: nobody can invite, remove members\nor change roles there from then on.",
+              "type": "boolean"
+            },
             "space": {
               "$ref": "#/$defs/SpaceId"
             }
@@ -4589,10 +4594,15 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.leave/3:request",
+      "$id": "urn:ratatoskr:cli.json.space.leave/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
+        "leave_unadministered": {
+          "default": false,
+          "description": "Leave although nobody who stays can administer the space: nobody can invite, remove members\nor change roles there from then on.",
+          "type": "boolean"
+        },
         "space": {
           "$ref": "#/$defs/SpaceId"
         }

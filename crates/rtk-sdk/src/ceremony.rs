@@ -566,12 +566,6 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 (None, true) => "This device's own copy of the space was not stopped. Whether to go on with these members is your decision.\n".into(),
             });
             text.push_str(&render_disputed(&recovery.disputed));
-            if let Some(named) = recovery
-                .named
-                .filter(|named| plan.survivors.contains(named))
-            {
-                text.push_str(&format!("Principal {named} goes on all the same.\n"));
-            }
             if let Some(excluded) = plan.excluded {
                 text.push_str(&format!(
                     "Principal {excluded} stays out and can't be invited to the new space.\n"
@@ -1084,6 +1078,15 @@ fn with_args(proposal: &Proposal, mut typed: TypedDecision, args: &[u8]) -> Resu
     result.decision = rtk_codec::to_vec(&typed)?;
     decision(&result)?;
     Ok(result)
+}
+
+/// The channel a decision of this principal needs that asks for `asked` by itself: whoever has a
+/// separated device decides there, and only somebody without one may in a shared shell (§20.1).
+pub(crate) fn own_separation(ctx: &Ctx<'_>, asked: Separation) -> Result<Separation> {
+    if crate::declaration::has_separate_device(ctx, ctx.principal()?)? {
+        return Ok(Separation::Required);
+    }
+    Ok(asked)
 }
 
 /// Whether `device` is one the principal's agents cannot drive (§20.1 condition 1). The org root says

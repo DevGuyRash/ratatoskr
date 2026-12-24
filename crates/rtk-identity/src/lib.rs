@@ -95,7 +95,7 @@ pub use journal::{
     AnnouncementSigner, BindingRevocationRecord, DeviceSetChange, EXPULSION, Expulsion,
     IdentityContext, IdentityEvent, IdentityRecord, IdentityState, JournaledIdentity,
     RECOVERY_ANNOUNCEMENT_AUTHORITY, RECOVERY_ANNOUNCEMENT_DEVICE, RecoveryAnnouncement,
-    RecoveryContest, RecoveryRecord, RecoveryState, RevocationState, StatementRecord,
+    RecoveryContest, RecoveryRecord, RecoveryState, RevocationState, SpentCode, StatementRecord,
     StatementState, replay_custody, replay_identity, replay_recoveries, void_changes,
 };
 pub use markings::*;

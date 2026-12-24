@@ -875,7 +875,27 @@ async fn priority_lane_full(env: Env) {
     tokio::time::sleep(Duration::from_millis(500)).await;
     const REVOKED: usize = 300;
     let mut revoked = BTreeSet::new();
-    for _ in 0..REVOKED {
+    // One of them is a removal in the principal's journal, which nothing else announces.
+    let removal = rtk_identity::DeviceSetRemoval {
+        principal: erin_id.principal,
+        device: rtk_types::DeviceId::from_bytes(random16()),
+        removed_at: now(),
+    };
+    revoked.insert(removal.device);
+    let removed = rtk_identity::DeviceSetChange::Removed {
+        removal: Signed::sign(removal, &erin_id.key).unwrap(),
+        signer: erin_id.key.verifying_key(),
+    };
+    let submit = IdentitySubmit {
+        event: rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::DeviceSet(
+            removed,
+        ))
+        .to_authority()
+        .unwrap(),
+        authority: None,
+    };
+    open_or_refusal::<IdentityReceipt>(&erin.call(&submit).await).unwrap();
+    for _ in 1..REVOKED {
         let spare = rtk_types::DeviceId::from_bytes(random16());
         let revoke = RevokeSubmit {
             id: RevocationId::from_bytes(random16()),
@@ -2916,8 +2936,8 @@ async fn fail_closed_relay(env: Env) {
             .unwrap(),
         ])
         .await;
-    let recovered: rtk_broker::blob::BlobChunk = open_or_refusal(&frames[0]).unwrap();
-    assert_eq!(recovered.chunk, chunk);
+    // The broker between them relays cursor reads only until its own journals are complete.
+    assert_eq!(refused(&frames[0]), restore_refusal);
     alice.close().await;
     h.stop().await;
     r.stop().await;

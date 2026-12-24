@@ -189,7 +189,9 @@ pub(crate) fn record(
     {
         return Err(Outcome::TargetMismatch.into());
     }
-    let inner = original.committed()?;
+    let inner = original
+        .committed()
+        .map_err(|_| SdkError::Outcome(Outcome::TargetMismatch))?;
     let record = space::load(ctx.tx, copy.space)?;
     shareable(&record.group.history, &original.header, &inner)?;
     follows(ctx, &record, annotation, header, body, &original, &inner)?;
@@ -225,7 +227,7 @@ fn follows(
         || copied.burn_class.hide_until_floor != source.burn_class.hide_until_floor
         || sealed(body) != sealed(inner)
     {
-        return Err(Outcome::HeaderMismatch.into());
+        return Err(Outcome::TargetMismatch.into());
     }
     let class = |annotation: &SignedAnnotation, header: &rtk_proto::PublicHeader| {
         rtk_retention::derivatives::SourceClass {

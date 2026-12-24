@@ -174,11 +174,23 @@ impl Base {
         acknowledge_pending(&self.alice, space).await;
         late
     }
-    /// The same, with nothing confirmed yet: what Alice sends waits. The newcomer's own manifest
+    /// The same, with nothing confirmed yet: what the others send waits. The newcomer's own manifest
     /// opts in to this world's bridge. `others` are members beside the world's own.
     #[allow(dead_code)]
     pub async fn joins_late(
         &self,
+        space: SpaceId,
+        seed: u64,
+        others: &[&sdk::Member],
+    ) -> (sdk::Member, Arc<BrokerClient>) {
+        self.admits_late(&self.alice, space, seed, others).await
+    }
+    /// The same, admitted by `host`, one of this world's humans: the only one with nothing to
+    /// confirm.
+    #[allow(dead_code)]
+    pub async fn admits_late(
+        &self,
+        host: &sdk::Member,
         space: SpaceId,
         seed: u64,
         others: &[&sdk::Member],
@@ -201,7 +213,9 @@ impl Base {
         let client = self.world.client(&late).await;
         // It reads nothing before this, and so never learns that it was admitted.
         client.flush();
-        self.world.join(&self.alice, &self.a, &late, space).await;
+        self.world
+            .join(host, self.client_of(host), &late, space)
+            .await;
         (late, client)
     }
 }

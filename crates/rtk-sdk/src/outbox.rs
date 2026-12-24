@@ -510,19 +510,66 @@ pub(crate) fn first_open(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<OutboxE
     }
 }
 
-/// Whether `entry` is content nothing of which was sealed yet. A sealed message was verified when
-/// it was sealed, and what follows is that send repeated.
+/// Whether `entry` is content nothing of which was sealed yet.
 fn unsealed_content(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<bool> {
-    if !matches!(
-        (&entry.kind, &entry.state),
-        (EntryKind::Message, EntryState::Queued)
-    ) {
+    Ok(matches!(entry.state, EntryState::Queued) && content(tx, entry)?)
+}
+
+/// Whether `entry` is content no transport was given yet. Once one was, the space was verified when
+/// it left, and what follows is that send repeated.
+fn unsent_content(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
+    Ok(entry.waits() && !crate::transmission::attempted(ctx, entry.id)? && content(ctx.tx, entry)?)
+}
+
+fn content(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<bool> {
+    if !matches!(entry.kind, EntryKind::Message) {
         return Ok(false);
     }
     match body(tx, entry)? {
         Some(bytes) => carries_content(&crate::store::stored_body(&bytes)?.payload),
         None => Ok(true),
     }
+}
+
+/// Sealing is not sending: content sealed while `space` was verified, and given to no transport
+/// since, waits as unsealed content does once the verification ran out (§7.7). It leaves the chain,
+/// so that what verifies the space again can go before it.
+fn hold_unsent(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let record = space::load(ctx.tx, space)?;
+    if crate::verification::hold(ctx, &record)?.is_none() {
+        return Ok(());
+    }
+    for entry in entries(ctx.tx, space)? {
+        if matches!(entry.state, EntryState::Prepared { .. }) && unsent_content(ctx, &entry)? {
+            // This queues every later one again.
+            return queue_again(ctx, entry);
+        }
+    }
+    Ok(())
+}
+
+/// The broker refused the message `entry` because the space's policy changed since it was signed,
+/// and looked before that whether it has it. It is signed anew under the policy of now. `false` where
+/// this device knows of no newer one.
+pub(crate) fn signed_before_change(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
+    let (EntryKind::Message, EntryState::Prepared { header, .. }) = (&entry.kind, &entry.state)
+    else {
+        return Ok(false);
+    };
+    let record = space::load(ctx.tx, entry.space)?;
+    if header.statement.policy_generation >= space::header_generation(ctx.tx, &record)? {
+        return Ok(false);
+    }
+    crate::transmission::clear(ctx.tx, entry.id)?;
+    queue_again(ctx, entry.clone())?;
+    Ok(true)
+}
+
+/// Take a sealed `entry` the broker does not have out of the chain, and every later one with it.
+fn queue_again(ctx: &mut Ctx<'_>, mut entry: OutboxEntry) -> Result<()> {
+    unlink_refused(ctx, &entry)?;
+    entry.state = EntryState::Queued;
+    store(ctx.tx, &entry)
 }
 
 /// Whether `payload` says something to the members, as opposed to maintaining the space: who is
@@ -1341,6 +1388,7 @@ pub(crate) fn prepare_queued(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> 
     if crate::recovery_evidence::require_ready(ctx).is_err() {
         return Ok(false);
     }
+    hold_unsent(ctx, space)?;
     let mut record = space::load(ctx.tx, space)?;
     if record.pending_commit.is_some() || !record.is_operational() {
         return Ok(false);
@@ -1391,7 +1439,7 @@ fn defer_held_prepared(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     if !matches!(send_gate(ctx, space)?, SendGate::Paused(_)) {
         return Ok(());
     }
-    if let Some(mut entry) = first_open(ctx, space)?
+    if let Some(entry) = first_open(ctx, space)?
         && held_by_pre_send(ctx, &entry)?
         && matches!(entry.state, EntryState::Prepared { .. })
     {
@@ -1399,9 +1447,7 @@ fn defer_held_prepared(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         // Its old ciphertext can no longer be accepted; any earlier accepted send was
         // already applied before that commit by the contiguous receive cursor. Relink the
         // unsent suffix only after maintenance, without sealing it to the larger audience.
-        unlink_refused(ctx, &entry)?;
-        entry.state = EntryState::Queued;
-        store(ctx.tx, &entry)?;
+        queue_again(ctx, entry)?;
     }
     Ok(())
 }
@@ -1737,12 +1783,38 @@ pub(crate) struct PreparationFault {
     pub error: SdkError,
 }
 
+/// What the session under way knows of the spaces it sends to.
+#[derive(Default)]
+pub(crate) struct Reading {
+    /// Spaces this device has not read up to where they stand.
+    pub unread: BTreeSet<SpaceId>,
+    /// Spaces this session read to their end.
+    pub read: BTreeSet<SpaceId>,
+    /// What this session sent: the broker may still answer for it.
+    pub sent: BTreeSet<OutboxId>,
+}
+
+/// The first message of a space was tried until its retry horizon ended, and a later session read
+/// the space to its end without it: the broker does not have it. The same signed message goes again,
+/// in its place and ahead of what was written after it, however long this device was off. Should the
+/// broker have it all the same, it is one message still, and counts once (§8.6, §10.1). `false`
+/// while the broker may still answer.
+fn missing(ctx: &Ctx<'_>, entry: &OutboxEntry, reading: &Reading) -> Result<bool> {
+    let missing = reading.read.contains(&entry.space)
+        && !reading.sent.contains(&entry.id)
+        && crate::transmission::exhausted(ctx, entry.id)?;
+    if missing {
+        crate::transmission::again(ctx, entry.id)?;
+    }
+    Ok(missing)
+}
+
 /// The next frames to send: per space, the first entry not yet accepted, once prepared. Sends
 /// in one space go one at a time in their sender-chain order, so a refusal never strands a
 /// later message whose `prev_link` names a message that was never sequenced (§8.6).
 ///
-/// Each space is released on its own. One in `unread`, which this device has not read up to where
-/// it stands, sends nothing, and neither does one whose record the broker lost. Two things wait
+/// Each space is released on its own. One that is `unread`, which this device has not read up to
+/// where it stands, sends nothing, and neither does one whose record the broker lost. Two things wait
 /// for another space: a disclosing copy for the record of the disclosure in its source space, and
 /// any copy until its source space is read, because a burn of the source or its author's
 /// withdrawn consent may be what was not read (§8.8). Everything else that has an order, burns,
@@ -1752,8 +1824,9 @@ pub(crate) fn sendable(
     ctx: &mut Ctx<'_>,
     limit: usize,
     working: &Working,
-    unread: &BTreeSet<SpaceId>,
+    reading: &Reading,
 ) -> Result<Vec<(OutboxId, SendMessage)>> {
+    let unread = &reading.unread;
     if crate::recovery_evidence::require_ready(ctx).is_err()
         || crate::contradiction::device_lost(ctx.tx)?
     {
@@ -1776,6 +1849,7 @@ pub(crate) fn sendable(
         if unread.contains(&space.space) || crate::contradiction::lost(ctx.tx, space.space)? {
             continue;
         }
+        hold_unsent(ctx, space.space)?;
         // A device-key rotation goes first; a space whose leaf already took the new key waits
         // until the endpoint signs with it (§4.5).
         crate::device_rotation::step(ctx, space.space)?;
@@ -1801,8 +1875,12 @@ pub(crate) fn sendable(
         }
         ctx.tx.raw().execute_batch("RELEASE self_remove")?;
         erase(ctx, space.space)?;
+        if space.state == space::SpaceState::Leaving {
+            cancel_refused(ctx, space.space)?;
+        }
         if let Some(entry) = first_open(ctx, space.space)?
             && !crate::transmission::ready(ctx, entry.id)?
+            && !missing(ctx, &entry, reading)?
         {
             continue;
         }
@@ -1825,11 +1903,14 @@ pub(crate) fn sendable(
             continue;
         }
         if record.state == space::SpaceState::Leaving {
-            let leave = ctx.tx.get::<OutboxId>(
-                "outgoing-space-leave",
-                &rtk_codec::to_vec(&(space.space, ctx.principal()?))?,
-            )?;
-            if next.as_ref().is_none_or(|entry| Some(entry.id) != leave) {
+            let leave = crate::space_management::own_leave(ctx, space.space)?;
+            // The leave, and before it what may have been sequenced when it was asked for.
+            let goes = match &next {
+                Some(entry) if Some(entry.id) == leave => true,
+                Some(entry) => crate::transmission::attempted(ctx, entry.id)?,
+                None => false,
+            };
+            if !goes {
                 continue;
             }
         }
@@ -1856,13 +1937,10 @@ pub(crate) fn sendable(
 /// signed under an earlier one would be refused for good.
 pub(crate) fn sign_again(ctx: &mut Ctx<'_>, released: Vec<OutboxEntry>) -> Result<()> {
     let signed = |entry: &OutboxEntry| matches!(entry.state, EntryState::Prepared { .. });
-    if let Some(mut first) = released.into_iter().find(signed) {
-        // This queues every later one again.
-        unlink_refused(ctx, &first)?;
-        first.state = EntryState::Queued;
-        store(ctx.tx, &first)?;
-    }
-    Ok(())
+    released
+        .into_iter()
+        .find(signed)
+        .map_or(Ok(()), |first| queue_again(ctx, first))
 }
 
 /// Withdraw `withdrawn`, which this device has not sent.
@@ -1880,21 +1958,74 @@ pub(crate) fn withdraw_unsent(ctx: &mut Ctx<'_>, withdrawn: Vec<OutboxEntry>) ->
     Ok(())
 }
 
+/// Cancel everything this device has not sent in `space`, or does not know to be sequenced, once it
+/// signs nothing more there.
 pub(crate) fn cancel_space_sends(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
-    for mut entry in entries(ctx.tx, space)?.into_iter().rev() {
-        if matches!(
-            entry.state,
-            EntryState::Queued | EntryState::Prepared { .. }
-        ) {
-            unlink_refused(ctx, &entry)?;
-            if matches!(entry.kind, EntryKind::Commit(_)) {
-                crate::space::commit_refused(ctx, &entry)?;
-            }
-            entry.state = EntryState::Failed(Outcome::PolicyDenied);
-            store(ctx.tx, &entry)?;
+    for entry in entries(ctx.tx, space)?.into_iter().rev() {
+        cancel(ctx, entry)?;
+    }
+    Ok(())
+}
+
+/// Cancel what surely was not sequenced in `space`. What may have been stays, with everything
+/// signed before it: whatever this device signs next follows it, or the members would find two of
+/// its messages in one place of its chain (§6.3).
+pub(crate) fn cancel_unsent(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let mut sent = false;
+    for entry in entries(ctx.tx, space)?.into_iter().rev() {
+        sent |= crate::transmission::attempted(ctx, entry.id)?;
+        if !sent || matches!(entry.state, EntryState::Queued) {
+            cancel(ctx, entry)?;
         }
     }
     Ok(())
+}
+
+/// Of what was sent before this device asked to leave `space`, cancel what turned out not to be
+/// sequenced: the leave waits behind it, and nothing else is said there any more.
+fn cancel_refused(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let Some(leave) = crate::space_management::own_leave(ctx, space)? else {
+        return Ok(());
+    };
+    let Some(leave) = load(ctx.tx, leave)? else {
+        return Ok(());
+    };
+    for entry in entries(ctx.tx, space)?.into_iter().rev() {
+        if entry.order < leave.order
+            && (matches!(entry.state, EntryState::Queued)
+                || !crate::transmission::attempted(ctx, entry.id)?)
+        {
+            cancel(ctx, entry)?;
+        }
+    }
+    Ok(())
+}
+
+fn cancel(ctx: &mut Ctx<'_>, mut entry: OutboxEntry) -> Result<()> {
+    if matches!(
+        entry.state,
+        EntryState::Queued | EntryState::Prepared { .. }
+    ) {
+        unlink_refused(ctx, &entry)?;
+        if matches!(entry.kind, EntryKind::Commit(_)) {
+            crate::space::commit_refused(ctx, &entry)?;
+        }
+        entry.state = EntryState::Failed(Outcome::PolicyDenied);
+        store(ctx.tx, &entry)?;
+    }
+    Ok(())
+}
+
+/// The first entry this device signed in the space of `id` before it and that is not settled yet:
+/// `id` follows it in the chain.
+pub(crate) fn signed_before(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<OutboxId>> {
+    let Some(entry) = load(ctx.tx, id)? else {
+        return Ok(None);
+    };
+    let earlier = entries(ctx.tx, entry.space)?.into_iter().find(|earlier| {
+        earlier.order < entry.order && matches!(earlier.state, EntryState::Prepared { .. })
+    });
+    Ok(earlier.map(|earlier| earlier.id))
 }
 
 /// Take back a queued entry that never left this device: it fails with `reason` and is not sent any
@@ -1965,7 +2096,7 @@ impl Endpoint {
         if limit == 0 || limit > 128 {
             return Err(Outcome::Overloaded.into());
         }
-        self.run(move |ctx| sendable(ctx, limit, &Working::default(), &BTreeSet::new()))
+        self.run(move |ctx| sendable(ctx, limit, &Working::default(), &Reading::default()))
             .await
     }
 
@@ -1991,6 +2122,7 @@ impl Endpoint {
     > {
         let working = std::sync::Arc::new(Working::default());
         let at = working.clone();
+        let read = self.read_to_end().clone();
         self.run(move |ctx| {
             let prepared = (|| {
                 // Redrive intent and admission share the fence: no later pass can discard
@@ -2001,7 +2133,12 @@ impl Endpoint {
                 if slots == 0 {
                     return Ok((redrives, Vec::new()));
                 }
-                let candidates = sendable(ctx, limit, &at, &unread)?
+                let reading = Reading {
+                    unread,
+                    read,
+                    sent: ids.iter().chain(&pending).copied().collect(),
+                };
+                let candidates = sendable(ctx, limit, &at, &reading)?
                     .into_iter()
                     .filter(|(id, message)| {
                         subscribed
@@ -2063,7 +2200,7 @@ impl Endpoint {
             // The entry stands whatever became of the space's record.
             if let Ok(record) = space::load(ctx.tx, entry.space)
                 && let Some(outcome) = crate::verification::hold(ctx, &record)?
-                && unsealed_content(ctx.tx, &entry)?
+                && unsent_content(ctx, &entry)?
             {
                 return Ok(OutboxStatus::Held(outcome));
             }

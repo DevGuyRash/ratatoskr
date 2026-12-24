@@ -862,7 +862,7 @@ pub enum SpaceCommand {
     #[command(about = OperationId::SpaceGet.spec().description)]
     Get(SpaceArgs),
     #[command(about = OperationId::SpaceLeave.spec().description)]
-    Leave(SpaceArgs),
+    Leave(SpaceLeaveArgs),
     #[command(about = OperationId::SpaceRecovery.spec().description)]
     Recovery(SpaceArgs),
     #[command(flatten)]
@@ -905,6 +905,15 @@ pub struct SpaceArgs {
     /// The complete JSON request instead; `@FILE` reads caller-owned data.
     #[arg(long = "args")]
     pub args: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct SpaceLeaveArgs {
+    #[command(flatten)]
+    pub space: SpaceArgs,
+    /// Leave although nobody who stays can administer the space.
+    #[arg(long, conflicts_with = "args")]
+    pub unadministered: bool,
 }
 
 #[derive(Args, Debug)]
@@ -3327,9 +3336,16 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Directory { command } => generic(operation, command.request().1).map(Some),
         Command::Space { command } => match command {
             SpaceCommand::Create(args) => space_create_invocation(&args),
-            SpaceCommand::Get(args) | SpaceCommand::Leave(args) | SpaceCommand::Recovery(args) => {
+            SpaceCommand::Get(args) | SpaceCommand::Recovery(args) => {
                 space_invocation(operation, &args)
             }
+            SpaceCommand::Leave(args) => match &args.space.space {
+                Some(space) => plain::<ops::SpaceLeave>(&SpaceLeaveRequest {
+                    space: parse_id(space).map_err(|error| (operation, error))?,
+                    leave_unadministered: args.unadministered,
+                }),
+                None => space_invocation(operation, &args.space),
+            },
             SpaceCommand::Remove(args) => match (args.space, args.principal) {
                 (Some(space), Some(principal)) => {
                     plain::<ops::SpaceRemove>(&MemberRequest { space, principal })
@@ -3928,8 +3944,9 @@ fn collect_completion_words(command: &clap::Command, words: &mut BTreeSet<String
 }
 
 /// Tell whoever runs a command that something the installation is certified by was not renewed in
-/// time (PRD §4.7: a failed renewal raises an alert), or that its clock is wrong. It goes to the error stream, so what a
-/// script reads stays as it was, and a daemon that does not answer at once delays nothing.
+/// time (PRD §4.7: a failed renewal raises an alert), that its clock is wrong, or that its server
+/// stands on another root of the organization (§18.6). It goes to the error stream, so what a script
+/// reads stays as it was, and a daemon that does not answer at once delays nothing.
 async fn warn_expiring(client: &SurfaceClient) {
     let spec = rtk_api::ops::DaemonStatus::spec();
     let Ok(body) = client.call(spec, b"{}", Duration::from_secs(2)).await else {
@@ -3947,6 +3964,17 @@ async fn warn_expiring(client: &SurfaceClient) {
         let side = if clock.ahead { "ahead of" } else { "behind" };
         eprintln!(
             "The clock of this machine is {minutes} minutes {side} the broker's. Set it right: until then nobody can be added to a space from here, and other changes may be refused."
+        );
+    }
+    for other in result.org_roots {
+        let (behind, ahead) = if other.server_behind {
+            (other.server.as_str(), "this device")
+        } else {
+            ("This device", other.server.as_str())
+        };
+        eprintln!(
+            "{behind} still trusts an earlier root of organization {} than {ahead}: {}.",
+            other.org, other.remedy
         );
     }
     let now = rtk_env::SystemClock.now();
@@ -4398,7 +4426,12 @@ where
                 return code;
             }
             if json_requested {
-                let value = reported(hint, Outcome::Malformed, Some("command arguments"));
+                // A command that nobody knows has no arguments to name.
+                let why = match hint {
+                    OperationId::Up => error.kind().to_string(),
+                    _ => expected_arguments(hint),
+                };
+                let value = reported(hint, Outcome::Malformed, Some(&why));
                 emit_line(render(&value, true));
                 return response_exit_code(&value);
             }
@@ -4592,8 +4625,8 @@ where
         Ok(None) => return 0,
         Err((operation, error)) => {
             let why = match error {
-                SurfaceError::NoRecoveryKey => error.to_string(),
-                _ => "command arguments".into(),
+                SurfaceError::Malformed => expected_arguments(operation),
+                _ => error.to_string(),
             };
             let value = reported(operation, error.outcome(), Some(&why));
             emit_line(render(&value, cli.json));
@@ -5287,6 +5320,16 @@ mod tests {
     #[test]
     fn every_command_names_arguments_that_exist_here() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn a_delegates_scope_is_required_unless_the_whole_request_is_given() {
+        let parses =
+            |args: &[&str]| Cli::try_parse_from(["rtk", "delegate"].iter().chain(args)).is_ok();
+        assert!(parses(&["create", "--args", "{}"]));
+        assert!(!parses(&["create"]));
+        assert!(!parses(&["create", "--args", "{}", "--allow", "read"]));
+        assert!(!parses(&["run", "--allow", "read", "--", "true"]));
     }
 
     #[cfg(feature = "rehearse")]

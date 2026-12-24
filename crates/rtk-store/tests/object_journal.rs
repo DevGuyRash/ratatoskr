@@ -440,6 +440,160 @@ async fn a_lost_head_answer_is_resolved_and_a_late_write_cannot_commit() {
     let _ = task.await;
 }
 
+/// Whoever holds the bucket's write credential can put an older head or an older list of scopes
+/// back in its place, code and all, or hide the present one. A process that starts afterwards
+/// refuses both, and so does the one that runs.
+#[tokio::test]
+async fn an_older_version_put_back_in_its_place_is_refused() {
+    let _serial = SERIAL.lock().await;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let open = || ObjectJournalStore::new(&endpoint, client.clone(), server::key());
+    let journal = open().await.unwrap();
+    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
+    let first = Scope::Space(SpaceId::from_bytes([1; 16]));
+    let second = Scope::Space(SpaceId::from_bytes([2; 16]));
+    let append = async |scope: Scope, head: rtk_proto::JournalHead| {
+        let key = head.position as u8 + 1;
+        let appended = journal
+            .append_cas(
+                scope,
+                head.position + 1,
+                lease,
+                head.hash,
+                DedupKey([key; 32]),
+                vec![key],
+            )
+            .await
+            .unwrap();
+        let AppendOutcome::Committed(head) = appended else {
+            panic!("a new entry commits");
+        };
+        head
+    };
+    journal
+        .advance_generation(first, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let head = append(first, rtk_proto::JournalHead::genesis(first)).await;
+    let earlier = state.objects.lock().unwrap().clone();
+    let idle = open().await.unwrap();
+    assert_eq!(idle.head(first).await.unwrap(), head);
+    assert_eq!(idle.scopes().await.unwrap(), vec![first]);
+    // The removal that somebody would rather conceal, and a scope of its own.
+    let head = append(first, head).await;
+    journal
+        .advance_generation(second, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let whole = state.objects.lock().unwrap().clone();
+    let name = |suffix: &str| {
+        let mut names = earlier.keys().filter(|name| name.ends_with(suffix));
+        names.next().unwrap().clone()
+    };
+    let (head_name, scopes_name) = (name("/head"), name("/scopes"));
+
+    let sound = open().await.unwrap();
+    assert_eq!(sound.head(first).await.unwrap(), head);
+    assert_eq!(sound.scopes().await.unwrap(), vec![first, second]);
+
+    let put_back = |name: &String| {
+        let mut objects = whole.clone();
+        objects.insert(name.clone(), earlier[name].clone());
+        *state.objects.lock().unwrap() = objects;
+    };
+    put_back(&head_name);
+    // `idle` last looked when the older version was the present one.
+    for store in [&open().await.unwrap(), &sound, &idle] {
+        let refused = store.head(first).await;
+        assert!(matches!(refused, Err(StoreError::Forged(name)) if name.ends_with("/head")));
+    }
+    put_back(&scopes_name);
+    for store in [&open().await.unwrap(), &sound, &idle] {
+        let refused = store.scopes().await;
+        assert!(matches!(refused, Err(StoreError::Forged(name)) if name == "scopes"));
+    }
+    // Nor does it help to hide the head, or the number that gives the older one away.
+    let numbers = head_name.replace("/head", "/revision/");
+    let successor = whole
+        .keys()
+        .find(|name| name.starts_with(&numbers) && !earlier.contains_key(*name))
+        .unwrap();
+    for (older, hidden) in [(None, &head_name), (Some(&head_name), successor)] {
+        *state.objects.lock().unwrap() = whole.clone();
+        if let Some(name) = older {
+            put_back(name);
+        }
+        state.hidden.lock().unwrap().insert(hidden.clone());
+        let refused = open().await.unwrap().head(first).await;
+        assert!(matches!(refused, Err(StoreError::Forged(_))));
+        state.hidden.lock().unwrap().clear();
+    }
+    task.abort();
+    let _ = task.await;
+}
+
+async fn first_entry(
+    journal: &impl JournalStore,
+    scope: Scope,
+    lease: rtk_store::SequencerLease,
+) -> AppendOutcome {
+    let key = DedupKey([1; 32]);
+    journal
+        .append_cas(scope, 1, lease, EntryHash::GENESIS, key, vec![1])
+        .await
+        .unwrap()
+}
+
+/// A writer can die after its head is in the store and before the head's number is. Whoever
+/// answers a repeat of that event from the head makes it an acknowledged one, so from then on an
+/// older head is refused.
+#[tokio::test]
+async fn a_head_whose_writer_died_is_numbered_before_it_is_acknowledged() {
+    let _serial = SERIAL.lock().await;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let open = || ObjectJournalStore::new(&endpoint, client.clone(), server::key());
+    let scope = Scope::Deployment;
+    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
+    let writer = open().await.unwrap();
+    writer
+        .advance_generation(scope, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let earlier = state.objects.lock().unwrap().clone();
+    assert!(matches!(
+        first_entry(&writer, scope, lease).await,
+        AppendOutcome::Committed(_)
+    ));
+    {
+        let mut objects = state.objects.lock().unwrap();
+        let number = objects
+            .keys()
+            .find(|name| name.contains("/revision/") && !earlier.contains_key(*name))
+            .unwrap()
+            .clone();
+        objects.remove(&number);
+    }
+
+    let next = open().await.unwrap();
+    assert!(matches!(
+        first_entry(&next, scope, lease).await,
+        AppendOutcome::Deduplicated(_)
+    ));
+    {
+        let mut objects = state.objects.lock().unwrap();
+        let head = objects
+            .keys()
+            .find(|name| name.ends_with("/head"))
+            .unwrap()
+            .clone();
+        objects.insert(head.clone(), earlier[&head].clone());
+    }
+    let refused = open().await.unwrap().head(scope).await;
+    assert!(matches!(refused, Err(StoreError::Forged(_))));
+    task.abort();
+    let _ = task.await;
+}
+
 /// A caller that gives up while the head is on its way to the store leaves a write that may still
 /// land. The next read of the head settles it, so what was read stays true.
 #[tokio::test]
@@ -760,10 +914,7 @@ async fn failed_head_lock_can_be_repaired_by_a_verified_conditional_write() {
         Err(StoreError::CommitUnknown)
     ));
     assert!(
-        matches!(
-            journal.head(Scope::Deployment).await,
-            Err(StoreError::CommitUnknown)
-        ),
+        journal.head(Scope::Deployment).await.is_err(),
         "an unverified repair must never make the head usable"
     );
     state

@@ -2063,7 +2063,7 @@ where
             }
             // Apply the same restore policy before both local and relayed dispatch, including
             // cached responses. A remote resume creates a live subscription, so recovery here
-            // permits explicit cursor/blob reads and session cleanup, not remote resumes.
+            // permits explicit cursor reads and session cleanup, not remote resumes.
             let recovery_read = crate::session::is_read(frame.cap.as_str(), &frame.op)
                 && frame.op != rtk_proto::ops::SESSION_RESUME;
             if !recovery_read && let Err(error) = shared.journals.require_not_fail_closed() {
@@ -2573,9 +2573,9 @@ async fn pump<P, J>(
         if !frames.is_empty() {
             continue;
         }
-        let catching_up = session.catching_up().await;
+        let pending = session.delivery_pending().await;
         tokio::select! {
-            () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if catching_up => {}
+            () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}
             _ = delivery_changed.changed() => {}
             live = session.next_live() => match live {
                 Some(live) => session.absorb(live).await,

@@ -91,7 +91,7 @@ async fn published_heads(path: &Path, before: Option<&[u8]>) -> Vec<u8> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_store_recorded() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
-    let access = ["AK", "IATESTJOURNALROLE"].concat();
+    let access = rtk_testkit::credential_api::S3_ACCESS_KEY;
     let secret = data_encoding::HEXLOWER.encode(&[random16(), random16()].concat());
     let (endpoint, store, _s3) = rtk_testkit::s3::serve_s3(
         &env.ca,
@@ -216,6 +216,11 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
         .await,
     )
     .unwrap();
+    let (bobs_old, bobs_lost) = (
+        env.org.device_of(bob_id.principal),
+        env.org.device_of(bob_id.principal),
+    );
+    open_or_refusal::<AuthorityAck>(&bob.call(&revoke(&bobs_old)).await).unwrap();
     // The log as the backup will hold it.
     let enrolled = kt_entry_of(
         laptop_id.principal,
@@ -288,7 +293,9 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     let seen = cosigned(&env, process.addr, grown_log.size).await;
     let mut laptop = Client::connect(process.addr, &env.ca, &laptop_id).await;
     let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
-    // A space nobody witnessed yet: the last heads were published before it existed.
+    // Nobody has witnessed what follows: another removal, and a new space.
+    let earlier = store.objects.lock().unwrap().clone();
+    open_or_refusal::<AuthorityAck>(&bob.call(&revoke(&bobs_lost)).await).unwrap();
     let (late, _) = space_with(&mut laptop, &mut [&mut bob]).await;
     let mut process = process;
     process.kill();
@@ -298,7 +305,9 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     std::fs::remove_dir_all(&state).unwrap();
     copy_directory(&backup, &state);
 
-    // Without heads kept apart from the broker, nothing shows the journals complete (§19).
+    // Without heads kept apart from the broker, nothing shows the journals complete (§19). With
+    // `journal.witnessing` it finds the ones it retained by itself.
+    std::fs::write(&config, &text).unwrap();
     let unproven = Process::spawn(&config, None, true).await;
     assert_eq!(unproven.mode, "FailClosed");
     assert_eq!(
@@ -321,16 +330,55 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
 
     std::fs::remove_dir_all(&state).unwrap();
     copy_directory(&backup, &state);
-    std::fs::write(
-        &config,
-        witnessed.replace(
-            "[journal]\n",
-            &format!("[journal]\nwitnessed_heads = \"{}\"\n", heads.display()),
-        ),
-    )
-    .unwrap();
+    let with_heads = witnessed.replace(
+        "[journal]\n",
+        &format!("[journal]\nwitnessed_heads = \"{}\"\n", heads.display()),
+    );
+    std::fs::write(&config, &with_heads).unwrap();
+
+    // Whoever holds the bucket's write credential would conceal them: they put back the versions
+    // from before, which the broker once wrote for that very place (§19).
+    let whole = store.objects.lock().unwrap().clone();
+    let bobs = format!(
+        "{}/head",
+        scope_path(
+            "/bucket/journals",
+            rtk_proto::Scope::Principal(bob_id.principal)
+        )
+    );
+    for name in [bobs, "/bucket/journals/authority/scopes".to_owned()] {
+        store
+            .objects
+            .lock()
+            .unwrap()
+            .insert(name.clone(), earlier[&name].clone());
+        let concealed = Process::spawn(&config, None, true).await;
+        assert_eq!(concealed.mode, "FailClosed", "{name}");
+        let lines = concealed.lines.clone();
+        concealed.stop().await;
+        let object = name.strip_prefix("/bucket/journals/authority/").unwrap();
+        assert!(
+            lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.starts_with("journal-failure authority") && line.contains(object)),
+            "{name}: {lines:?}"
+        );
+        *store.objects.lock().unwrap() = whole.clone();
+        std::fs::remove_dir_all(&state).unwrap();
+        copy_directory(&backup, &state);
+        std::fs::write(&config, &with_heads).unwrap();
+    }
     let restored = Process::spawn(&config, None, true).await;
     assert_eq!(restored.mode, "Serving", "both journals are complete");
+    assert_eq!(
+        Client::establish(restored.addr, &env.ca, &bobs_lost, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::PolicyDenied),
+        "the removal that nobody had witnessed is in force"
+    );
     // The log is the one the witnesses and members saw, not the backup's.
     let current = checkpoint(&env, restored.addr).await;
     assert_eq!(current.head(), seen.head());
@@ -367,11 +415,9 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
         Some(recorded.position + 1),
         "the effect is never attempted twice"
     );
-    // Both devices go on, the one enrolled after the backup included, and so does the space the
-    // witnesses had never seen.
+    // Both devices go on, the one enrolled after the backup included.
     let watch = Client::connect(restored.addr, &env.ca, &watch_id).await;
     watch.close().await;
-    send_text(&mut laptop, late, 1, b"still here").await;
     assert!(
         restored
             .lines
@@ -418,7 +464,8 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     let last_seen = cosigned(&env, process.addr, next.size).await;
     process.stop().await;
     std::fs::remove_dir_all(&state).unwrap();
-    broker_directory(&state);
+    configure(&env, &state, &object_store(&endpoint));
+    std::fs::write(&config, &with_heads).unwrap();
     private_file(&state.join("broker.seed"), &seed);
     private_file(&credentials, format!("{access}\n{secret}\n").as_bytes());
     let process = Process::spawn(&config, None, true).await;
@@ -462,9 +509,9 @@ async fn checkpoint(env: &Env, broker: std::net::SocketAddr) -> rtk_kt::Checkpoi
 
 /// Write a private credentials file and return the store's transport secret.
 fn credentials(state: &Path) -> String {
-    let access = ["AK", "IATESTJOURNALROLE"].concat();
+    let access = rtk_testkit::credential_api::S3_ACCESS_KEY;
     let secret = data_encoding::HEXLOWER.encode(&[random16(), random16()].concat());
-    write_credentials(state, &access, &secret);
+    write_credentials(state, access, &secret);
     secret
 }
 fn write_credentials(state: &Path, access: &str, secret: &str) {
@@ -580,7 +627,7 @@ async fn an_object_the_broker_did_not_write_closes_it_at_the_next_start() {
     // Another broker of the same org, with a seed of its own, revoked the phone in its journal.
     let other = env.dir.path().join("other");
     broker_directory(&other);
-    write_credentials(&other, &["AK", "IATESTJOURNALROLE"].concat(), &secret);
+    write_credentials(&other, rtk_testkit::credential_api::S3_ACCESS_KEY, &secret);
     let other_config = configure(&env, &other, &object_store(&endpoint));
     let text = std::fs::read_to_string(&other_config).unwrap();
     let primary = text
@@ -654,19 +701,9 @@ async fn an_object_the_broker_did_not_write_closes_it_at_the_next_start() {
         *store.objects.lock().unwrap() = objects;
         let process = Process::spawn(&config, None, false).await;
         assert_eq!(process.mode, "FailClosed", "{what}");
-        // Neither the revocation nor the burn happened.
+        // The revocation did not happen.
         let phone = Client::connect(process.addr, &env.ca, &phone_id).await;
         phone.close().await;
-        let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
-        let read = bob
-            .call(&rtk_proto::CursorRead {
-                space,
-                after: rtk_types::Seq(seq.0 - 1),
-                max: 1,
-            })
-            .await;
-        assert!(Item::from_frame(&read).is_some(), "{what}");
-        bob.close().await;
         let object = named
             .strip_prefix("/bucket/journals/authority/")
             .unwrap()
@@ -688,7 +725,102 @@ async fn an_object_the_broker_did_not_write_closes_it_at_the_next_start() {
     assert_eq!(process.mode, "Serving", "what the broker wrote is whole");
     let phone = Client::connect(process.addr, &env.ca, &phone_id).await;
     phone.close().await;
+    // Nor did the burn. While the space's journal could not be read, nothing showed that, and
+    // the message was withheld.
+    let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
+    let read = bob
+        .call(&rtk_proto::CursorRead {
+            space,
+            after: rtk_types::Seq(seq.0 - 1),
+            max: 1,
+        })
+        .await;
+    assert_eq!(
+        Item::from_frame(&read).and_then(|item| item.body()),
+        Some(b"not burned".to_vec())
+    );
+    bob.close().await;
     process.stop().await;
+}
+
+/// PRD §19 step 4: an evidence journal that is whole as far as it goes, but behind what the broker
+/// had applied, leaves the outcome of every open effect of its space unknown. The operator is told
+/// each of them, and only them, and a broker that can't read what was open does not start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_is_told_every_effect_a_short_journal_leaves_open() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let state = env.dir.path().join("broker");
+    broker_directory(&state);
+    let secret = credentials(&state);
+    let (endpoint, store, _s3) = rtk_testkit::s3::serve_s3(
+        &env.ca,
+        rtk_testkit::s3::Authentication::SigV4(secret.clone()),
+    )
+    .await;
+    let config = configure(&env, &state, &object_store(&endpoint));
+    let (alice_id, bob_id) = (env.org.identity(), env.org.identity());
+    let process = Process::spawn(&config, None, false).await;
+    assert_eq!(process.mode, "Serving");
+    let mut alice = Client::connect(process.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
+    let (short, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let (whole, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let mut requests = Vec::new();
+    for space in [short, short, whole] {
+        requests.push(request_and_claim(&mut bob, space, EffectClass::E3).await);
+    }
+    let tries = async |bob: &mut Client, space, request| {
+        let attempt = attempt(&bob_id, space, request, Generation(1), EffectClass::E3);
+        open_or_refusal::<AttemptAck>(&bob.call(&attempt).await).unwrap();
+    };
+    tries(&mut bob, short, requests[0]).await;
+    tries(&mut bob, whole, requests[2]).await;
+    let earlier = store.objects.lock().unwrap().clone();
+    tries(&mut bob, short, requests[1]).await;
+    alice.close().await;
+    bob.close().await;
+    process.stop().await;
+
+    // The evidence of one space is again what it was before the last attempt.
+    let scope = rtk_codec::to_vec(&rtk_proto::Scope::Space(short)).unwrap();
+    let path = format!(
+        "/bucket/journals/evidence/{}/",
+        data_encoding::HEXLOWER.encode(&scope)
+    );
+    {
+        let mut objects = store.objects.lock().unwrap();
+        assert!(objects.keys().any(|name| name.starts_with(&path)));
+        objects.retain(|name, _| !name.starts_with(&path));
+        let before = earlier.into_iter();
+        objects.extend(before.filter(|(name, _)| name.starts_with(&path)));
+    }
+    let process = Process::spawn(&config, None, false).await;
+    assert_eq!(process.mode, "FailClosed");
+    let lines = process.lines.clone();
+    process.stop().await;
+    let mut told: Vec<_> = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.starts_with("evidence-gap "))
+        .cloned()
+        .collect();
+    let mut open: Vec<_> = requests[..2]
+        .iter()
+        .map(|request| {
+            format!(
+                "evidence-gap space={short} request={request} outcome=outcome-unknown: evidence-gap"
+            )
+        })
+        .collect();
+    told.sort();
+    open.sort();
+    assert_eq!(told, open);
+
+    env.execute(Db::Primary, "UPDATE claims SET value = x'00'", &[])
+        .await;
+    let (status, why) = Process::refused(&config).await;
+    assert!(!status.success(), "{why}");
 }
 
 /// The brokers of a cluster share their journals but no seed, so they share a key file (§19).
@@ -722,7 +854,7 @@ async fn a_cluster_over_an_object_store_shares_one_key() {
     // The second node: a disk and a seed of its own.
     let second = env.dir.path().join("second");
     broker_directory(&second);
-    write_credentials(&second, &["AK", "IATESTJOURNALROLE"].concat(), &secret);
+    write_credentials(&second, rtk_testkit::credential_api::S3_ACCESS_KEY, &secret);
     let own_primary = |config: &Path| {
         let text = std::fs::read_to_string(config).unwrap();
         let primary = text

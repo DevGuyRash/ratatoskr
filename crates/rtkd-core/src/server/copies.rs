@@ -11,24 +11,30 @@ use rtk_types::Outcome;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// In a final backup: which one it is, and where it was restored.
+/// In a final backup that nobody restored: which one it is.
 const FINAL: &str = "final";
-/// In a directory that is still being made from a server that nothing else holds whole any more.
+/// What that file is called once a restore took it, before the restore's own ID.
+const USED: &str = "used-";
+/// In a directory that a backup or a restore is still making: which one makes it.
 const UNFINISHED: &str = "unfinished";
 const RUNNING: &str = "this server is running: stop it first";
 
 #[derive(Serialize, Deserialize)]
 struct Final {
     id: String,
-    /// The server directory it became. Restored again, it is a copy.
-    into: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Unfinished {
     id: String,
-    /// What it is made from.
     from: PathBuf,
+    to: PathBuf,
+    /// The final backup it is made from, by that one's ID.
+    of: Option<String>,
+    /// It becomes a final backup, which it is only once it is marked as one.
+    last: bool,
+    /// It holds everything, so a final backup or a restore of one may be the only whole server.
+    ready: bool,
 }
 
 /// What a server directory is.
@@ -162,33 +168,242 @@ fn put(directory: &Path, name: &str, value: &impl Serialize) -> Result<()> {
     crate::connection::replace(directory, name, &text)
 }
 
-/// Make room for `partial`, but never at the price of the last whole server.
-fn clear(partial: &Path, dispensable: impl FnOnce(&Unfinished) -> bool) -> Result<()> {
-    if !partial.try_exists()? {
-        return Ok(());
+fn new_id() -> String {
+    let mut random = [0; 16];
+    rtk_crypto::rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, &mut random);
+    data_encoding::HEXLOWER.encode(&random)
+}
+
+/// The right to make one new directory, held in a file beside it until that has its name.
+struct Working {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    path: PathBuf,
+    #[allow(dead_code)]
+    file: std::fs::File,
+}
+impl Working {
+    fn take(path: PathBuf) -> Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        if file.metadata()?.len() != 0 {
+            return Err(in_the_way(&path));
+        }
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut held = file.try_lock().is_ok();
+        // Whoever held it before may have removed it since, and then it keeps nobody else out.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let locked = file.metadata()?;
+            held &= std::fs::metadata(&path)
+                .is_ok_and(|now| (now.dev(), now.ino()) == (locked.dev(), locked.ino()));
+        }
+        if held {
+            Ok(Self { path, file })
+        } else {
+            Err(Error::refused(
+                Outcome::PolicyDenied,
+                "another backup or restore is making this directory now",
+            ))
+        }
     }
-    if partial.join(UNFINISHED).try_exists()?
-        && !read(partial.join(UNFINISHED)).is_some_and(|unfinished| dispensable(&unfinished))
-    {
-        tracing::error!(directory = %partial.display(), "this may be the only whole copy of a server");
-        return Err(Error::refused(
-            Outcome::PolicyDenied,
-            "beside the new directory lies one that ends in .partial, from another move of a server that was interrupted: finish that one with the command that began it",
-        ));
+}
+#[cfg(unix)]
+impl Drop for Working {
+    fn drop(&mut self) {
+        // Still locked. Elsewhere it stays, empty, because nothing there shows that it was replaced.
+        let _ = std::fs::remove_file(&self.path);
     }
-    std::fs::remove_dir_all(partial)?;
+}
+
+fn in_the_way(path: &Path) -> Error {
+    tracing::error!(path = %path.display(), "this is in the way and may hold something that is nowhere else");
+    Error::refused(
+        Outcome::PolicyDenied,
+        "beside the new directory lies something of the same name with .partial after it, and this command did not make it: finish what began it, or move it away",
+    )
+}
+
+/// `path` with `end` after its name.
+fn beside(path: &Path, end: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(end);
+    name.into()
+}
+
+/// The directory beside a new one in which that is made, so that nobody finds half of it. It is
+/// taken over or removed only if it says that the same command made it, and nothing works on it.
+struct Staging {
+    path: PathBuf,
+    made: Unfinished,
+    working: Working,
+}
+
+impl Staging {
+    fn new(from: &Path, to: &Path, of: Option<String>) -> Result<Self> {
+        let refused = |context| Err(Error::refused(Outcome::PolicyDenied, context));
+        let (Some(parent), Some(_)) = (to.parent(), to.file_name()) else {
+            return refused("the new directory needs a name");
+        };
+        std::fs::create_dir_all(parent)?;
+        if parent.canonicalize()?.starts_with(from.canonicalize()?) {
+            return refused("the new directory cannot be inside the one it is copied from");
+        }
+        let path = beside(to, ".partial");
+        let working = Working::take(beside(&path, ".lock"))?;
+        if to.try_exists()? {
+            return refused("this needs a new directory, and that one exists");
+        }
+        Ok(Self {
+            path,
+            made: Unfinished {
+                id: new_id(),
+                from: from.to_owned(),
+                to: to.to_owned(),
+                of,
+                last: false,
+                ready: false,
+            },
+            working,
+        })
+    }
+
+    /// What an interrupted run of the same command left, if there is anything.
+    fn left(&self) -> Result<Option<Unfinished>> {
+        if !self.path.try_exists()? {
+            return Ok(None);
+        }
+        let left: Option<Unfinished> = read(self.path.join(UNFINISHED));
+        match left {
+            Some(left)
+                if left.from == self.made.from
+                    && left.to == self.made.to
+                    && left.of == self.made.of =>
+            {
+                Ok(Some(left))
+            }
+            // An empty directory is all that can be left of one that was being removed.
+            None if std::fs::remove_dir(&self.path).is_ok() => Ok(None),
+            _ => Err(in_the_way(&self.path)),
+        }
+    }
+
+    /// Remove it. What says whose it is goes last, so that the same command can finish this too.
+    fn discard(&self) -> Result<()> {
+        for entry in std::fs::read_dir(&self.path)? {
+            let entry = entry?;
+            if entry.file_name() == UNFINISHED {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
+            } else {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        std::fs::remove_file(self.path.join(UNFINISHED))?;
+        Ok(std::fs::remove_dir(&self.path)?)
+    }
+
+    /// Make the directory anew, in place of what [`Self::left`] found.
+    fn begin(&self, left: Option<Unfinished>) -> Result<()> {
+        if left.is_some() {
+            self.discard()?;
+        }
+        // It has its name only once it says whose it is.
+        let new = beside(&self.path, &format!(".{}", self.made.id));
+        std::fs::create_dir(&new)?;
+        #[cfg(windows)]
+        rtk_crypto::private_fs::restrict_empty_directory(&new)?;
+        rtk_ipc::ensure_secure_socket_dir(&new)?;
+        put(&new, UNFINISHED, &self.made)?;
+        std::fs::rename(&new, &self.path)?;
+        // First of all: nothing in it may start as the server before it is one.
+        Layout::new(&self.path)?.declare_copy()
+    }
+
+    /// It holds everything from here on.
+    fn ready(&mut self) -> Result<()> {
+        self.made.ready = true;
+        put(&self.path, UNFINISHED, &self.made)
+    }
+
+    /// Give the finished directory its name. The caller still holds the right to make it.
+    fn publish(mut self) -> Result<Working> {
+        if !self.made.ready {
+            self.ready()?;
+        }
+        std::fs::rename(&self.path, &self.made.to)?;
+        if let Some(parent) = self.made.to.parent() {
+            rtk_crypto::private_fs::sync_directory(parent)?;
+        }
+        Ok(self.working)
+    }
+}
+
+/// Say that the backup in `directory` is final. Only once it has its name, because a restore may use
+/// it up from here on; and never a second time, because then it could be used up twice.
+fn mark_final(directory: &Path, id: &str) -> Result<()> {
+    if !is_marked(directory)? {
+        put(directory, FINAL, &Final { id: id.to_owned() })?;
+    }
+    finished(directory);
     Ok(())
 }
 
-/// Give the finished `partial` its name.
-fn publish(partial: &Path, target: &Path) -> Result<()> {
-    std::fs::rename(partial, target)?;
-    if let Some(parent) = target.parent() {
-        rtk_crypto::private_fs::sync_directory(parent)?;
+/// A finished directory says nothing about its making any more.
+fn finished(directory: &Path) {
+    let _ = std::fs::remove_file(directory.join(UNFINISHED));
+}
+
+/// Whether `directory` was ever marked as a final backup, used or not.
+fn is_marked(directory: &Path) -> Result<bool> {
+    for entry in std::fs::read_dir(directory)? {
+        let name = entry?.file_name();
+        if name == FINAL || name.to_string_lossy().starts_with(USED) {
+            return Ok(true);
+        }
     }
-    // It says nothing any more once the directory has its name.
-    let _ = std::fs::remove_file(target.join(UNFINISHED));
+    Ok(false)
+}
+
+/// Refuse a backup that is still being made, or was cut off: the command that began it would go on
+/// from it, beside what was restored.
+fn require_finished(backup: &Path) -> Result<()> {
+    let made = backup.join(UNFINISHED);
+    if !made.try_exists()? {
+        return Ok(());
+    }
+    // By what it says and not by its name, which somebody may have changed.
+    let finished = match read(made) {
+        Some(Unfinished { last: true, .. }) => is_marked(backup)?,
+        Some(Unfinished { ready, .. }) => ready,
+        None => false,
+    };
+    if !finished {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this backup is not finished: type the `rtkd server backup` command that began it again",
+        ));
+    }
     Ok(())
+}
+
+/// The ID of the final backup in `directory`, used or not.
+fn final_id(directory: &Path) -> Result<Option<String>> {
+    for entry in std::fs::read_dir(directory)? {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy();
+        if (name == FINAL || name.starts_with(USED))
+            && let Some(Final { id }) = read(directory.join(&*name))
+        {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
 }
 
 /// Copy the server to the new directory `target`. `last` moves it instead: it has to be stopped,
@@ -201,25 +416,19 @@ pub fn back_up(layout: &Layout, target: &Path, last: bool) -> Result<()> {
     require_whole(layout)?;
     let _lock = last.then(|| layout.lock_whole()).transpose()?;
     let target = std::path::absolute(target)?;
-    let partial = target.with_extension("partial");
     let standing = layout.standing()?;
-    let whole = standing == Standing::Whole;
-    let id = match standing {
-        Standing::Moved(moved)
-            if last
-                && moved.to == target
-                && read(partial.join(UNFINISHED))
-                    .is_some_and(|unfinished: Unfinished| unfinished.id == moved.id) =>
-        {
-            Some(moved.id)
+    let moved = match &standing {
+        Standing::Moved(moved) if last && moved.to == target => {
+            // Cut off after the backup had its name.
+            if read(target.join(UNFINISHED)).is_some_and(|made: Unfinished| made.id == moved.id) {
+                return mark_final(&target, &moved.id);
+            }
+            if target.try_exists()? {
+                return Err(moved_away(moved));
+            }
+            Some(moved)
         }
-        Standing::Moved(moved) => {
-            tracing::error!(to = %moved.to.display(), "this server was moved");
-            return Err(Error::refused(
-                Outcome::PolicyDenied,
-                "this server was moved by a final backup; run it where that was restored",
-            ));
-        }
+        Standing::Moved(moved) => return Err(moved_away(moved)),
         Standing::Copy(why) if last => {
             tracing::error!(%why, "this is a copy of a server");
             return Err(Error::refused(
@@ -227,51 +436,58 @@ pub fn back_up(layout: &Layout, target: &Path, last: bool) -> Result<()> {
                 "this is a copy of a server and may miss what happened since, so it cannot be moved as the whole one: `rtkd server check` says what it is",
             ));
         }
-        _ => None,
+        Standing::Copy(_) | Standing::Whole => None,
     };
-    let id = match id {
-        Some(id) => id,
-        None => {
-            if target.try_exists()? {
-                return Err(Error::refused(
-                    Outcome::PolicyDenied,
-                    "the backup needs a new directory",
-                ));
-            }
-            // While this server is whole, what it left there is no loss.
-            clear(&partial, |unfinished| {
-                whole && unfinished.from == layout.root
-            })?;
-            // First of all: nothing in it may start as the server before it is one.
-            rtk_ipc::ensure_secure_socket_dir(&partial)?;
-            Layout::new(&partial)?.declare_copy()?;
-            let without: &[_] = match last {
-                true => &[FINAL, UNFINISHED],
-                false => &[FINAL, UNFINISHED, WITNESSED],
-            };
-            copy(&layout.root, &partial, without)?;
-            let mut random = [0; 16];
-            rtk_crypto::rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, &mut random);
-            data_encoding::HEXLOWER.encode(&random)
+    let mut staging = Staging::new(&layout.root, &target, None)?;
+    staging.made.last = last;
+    let left = staging.left()?;
+    match (moved, left) {
+        (Some(moved), Some(left)) if left.ready && left.id == moved.id => staging.made = left,
+        (Some(moved), _) => return Err(moved_away(moved)),
+        // What was taken from a server that stands here no more is nowhere else.
+        (None, Some(left)) if left.last && left.ready && standing != Standing::Whole => {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "beside the new directory lies the server that stood here before, from a final backup that was interrupted: move that directory away first",
+            ));
         }
-    };
+        (None, left) => {
+            staging.begin(left)?;
+            let without: &[_] = match last {
+                true => &[],
+                false => &[WITNESSED],
+            };
+            copy_server(&layout.root, &staging.path, without)?;
+            rtk_env::failpoint!("server.backup.copied").map_err(domain)?;
+        }
+    }
     if last {
-        let unfinished = Unfinished {
-            id: id.clone(),
-            from: layout.root.clone(),
-        };
-        put(&partial, UNFINISHED, &unfinished)?;
+        staging.ready()?;
+        rtk_env::failpoint!("server.backup.ready").map_err(domain)?;
         let moved = Move {
             to: target.clone(),
-            id: id.clone(),
+            id: staging.made.id.clone(),
         };
         for part in [layout.broker(), layout.operator()] {
             place::declare_moved(&part, &moved)?;
         }
         rtk_env::failpoint!("server.backup.moved").map_err(domain)?;
-        put(&partial, FINAL, &Final { id, into: None })?;
+        let _working = staging.publish()?;
+        rtk_env::failpoint!("server.backup.published").map_err(domain)?;
+        mark_final(&moved.to, &moved.id)
+    } else {
+        let _working = staging.publish()?;
+        finished(&target);
+        Ok(())
     }
-    publish(&partial, &target)
+}
+
+fn moved_away(moved: &Move) -> Error {
+    tracing::error!(to = %moved.to.display(), "this server was moved");
+    Error::refused(
+        Outcome::PolicyDenied,
+        "this server was moved by a final backup; run it where that was restored",
+    )
 }
 
 /// Refuse to copy a server whose database is not in its directory: the copy would look complete.
@@ -307,8 +523,15 @@ fn require_whole(layout: &Layout) -> Result<()> {
     ))
 }
 
+/// Copy a server or a backup, without what it says about its own making.
+fn copy_server(from: &Path, to: &Path, without: &[&str]) -> Result<()> {
+    copy(from, to, &|name| {
+        matches!(name, FINAL | UNFINISHED) || name.starts_with(USED) || without.contains(&name)
+    })
+}
+
 /// Copy what `from` holds, `without` some of its own entries.
-fn copy(from: &Path, to: &Path, without: &[&str]) -> Result<()> {
+fn copy(from: &Path, to: &Path, without: &dyn Fn(&str) -> bool) -> Result<()> {
     rtk_ipc::ensure_secure_socket_dir(to)?;
     let mut entries = std::fs::read_dir(from)?.collect::<std::io::Result<Vec<_>>>()?;
     let rank = |name: &str| match name {
@@ -325,7 +548,7 @@ fn copy(from: &Path, to: &Path, without: &[&str]) -> Result<()> {
         let text = name.to_string_lossy();
         let kind = entry.file_type()?;
         let (source, target) = (entry.path(), to.join(&name));
-        if without.contains(&&*text) {
+        if without(&text) {
             continue;
         }
         // The new directory already says what it is.
@@ -333,7 +556,7 @@ fn copy(from: &Path, to: &Path, without: &[&str]) -> Result<()> {
             continue;
         }
         if kind.is_dir() {
-            copy(&source, &target, &[])?;
+            copy(&source, &target, &|_| false)?;
         } else if !kind.is_file()
             || ["-wal", "-shm", "-journal", ".init-lock"]
                 .iter()
@@ -395,76 +618,71 @@ pub fn restore(backup: &Path, layout: &Layout, witnessed: Option<&Path>) -> Resu
     let source = Layout::new(backup)?;
     source.require()?;
     layout.require_short()?;
-    if layout.root.try_exists()? {
-        return Err(Error::refused(
-            Outcome::PolicyDenied,
-            "the server needs a new directory",
-        ));
-    }
-    let partial = layout.root.with_extension("partial");
-    // One that cannot be read may have been used, so it makes a copy.
-    let last: Option<Final> = read(source.root.join(FINAL));
-    let unfinished: Option<Unfinished> = read(partial.join(UNFINISHED));
-    let begun = match (&last, &unfinished) {
-        (Some(last), Some(unfinished)) => {
-            last.id == unfinished.id && last.into.as_ref() == Some(&layout.root)
-        }
-        _ => false,
+    require_finished(&source.root)?;
+    let id = final_id(&source.root)?;
+    let mut staging = Staging::new(&source.root, &layout.root, id)?;
+    let taken = |by: &Unfinished| source.root.join(format!("{USED}{}", by.id));
+    let left = staging.left()?;
+    let begun = match &left {
+        Some(left) => left.ready && taken(left).try_exists()?,
+        None => false,
     };
-    let restored = if begun {
-        Restored::Whole
-    } else {
-        // Of an unused backup everything is still there.
-        clear(&partial, |unfinished| {
-            last.as_ref()
-                .is_some_and(|last| last.id == unfinished.id && last.into.is_none())
-        })?;
-        rtk_ipc::ensure_secure_socket_dir(&partial)?;
-        Layout::new(&partial)?.declare_copy()?;
-        fill(&source, &partial, layout, witnessed)?;
-        match last.filter(|last| last.into.is_none()) {
-            None => Restored::Copy,
-            Some(last) => {
+    let restored = match left {
+        Some(left) if begun => {
+            staging.made = left;
+            Restored::Whole
+        }
+        // Whatever is left of it, the backup still has: this restore did not take it.
+        left => {
+            staging.begin(left)?;
+            fill(&source, &staging.path, layout, witnessed)?;
+            let unused = source.root.join(FINAL);
+            if unused.try_exists()? && staging.made.of.is_some() {
                 // Before the backup is used up: what fails here leaves it whole.
                 let machine = rtk_crypto::MachineId::detect().map_err(domain)?;
-                bind_keys(&partial.join("operator"), &machine)?;
-                let unfinished = Unfinished {
-                    id: last.id.clone(),
-                    from: source.root.clone(),
-                };
-                put(&partial, UNFINISHED, &unfinished)?;
-                let used = Final {
-                    id: last.id,
-                    into: Some(layout.root.clone()),
-                };
-                match put(&source.root, FINAL, &used) {
-                    Ok(()) => Restored::Whole,
-                    Err(_) => {
-                        std::fs::remove_file(partial.join(UNFINISHED))?;
-                        Restored::Unmarked
-                    }
+                bind_keys(&staging.path.join("operator"), &machine)?;
+                staging.ready()?;
+                rtk_env::failpoint!("server.restore.ready").map_err(domain)?;
+                // One rename wins, also among several restores at once.
+                let taking = std::fs::rename(&unused, taken(&staging.made));
+                // What it says is no proof: an error can follow a rename that was carried out.
+                if taken(&staging.made).try_exists()? {
+                    rtk_crypto::private_fs::sync_directory(&source.root)?;
+                    Restored::Whole
+                } else if unused.try_exists()? {
+                    tracing::error!(?taking, "the backup cannot be marked as used");
+                    Restored::Unmarked
+                } else {
+                    Restored::Copy
                 }
+            } else {
+                Restored::Copy
             }
         }
     };
     if restored == Restored::Whole {
         rtk_env::failpoint!("server.restore.used").map_err(domain)?;
-        let parent = partial.parent().unwrap_or(&partial).canonicalize()?;
+        let parent = staging
+            .path
+            .parent()
+            .unwrap_or(&staging.path)
+            .canonicalize()?;
         let root = parent.join(layout.root.file_name().unwrap_or_default());
         for part in ["broker", "operator"] {
-            place::claim(&partial.join(part), &root.join(part))?;
-            take_along(&partial.join(part), &root.join(part))?;
+            place::claim(&staging.path.join(part), &root.join(part))?;
+            take_along(&staging.path.join(part), &root.join(part))?;
         }
     }
-    publish(&partial, &layout.root)?;
+    let _working = staging.publish()?;
+    finished(&layout.root);
     Ok(restored)
 }
 
 /// Copy a backup into `partial` and have its configuration name the directory it becomes.
 fn fill(source: &Layout, partial: &Path, layout: &Layout, witnessed: Option<&Path>) -> Result<()> {
-    copy(&source.root, partial, &[FINAL, UNFINISHED])?;
+    copy_server(&source.root, partial, &[])?;
     if let Some(witnessed) = witnessed {
-        copy(witnessed, &partial.join(WITNESSED), &[])?;
+        copy(witnessed, &partial.join(WITNESSED), &|_| false)?;
     }
     let witnessing = partial.join("broker/witnessing.rce");
     if witnessing.try_exists()? {

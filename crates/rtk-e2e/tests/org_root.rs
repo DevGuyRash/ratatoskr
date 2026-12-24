@@ -78,6 +78,15 @@ impl Member {
             rtk_codec::to_vec(provision).unwrap(),
         )
         .unwrap();
+        // As `rtk connect` leaves a machine that joins: each daemon it starts attaches there.
+        let config = rtkd_core::config::DaemonConfig::default()
+            .with_broker_endpoint(&provision.endpoint)
+            .unwrap();
+        std::fs::write(
+            member.state.path().join("daemon.toml"),
+            config.to_toml().unwrap(),
+        )
+        .unwrap();
         let bundle = member.workspace.path().join("public-kt.rce");
         std::fs::write(&bundle, rtk_codec::to_vec(kt).unwrap()).unwrap();
         member.done(&["install", "--kt-trust", bundle.to_str().unwrap()]);
@@ -480,10 +489,45 @@ async fn a_root_rotates_with_its_signers_and_a_stolen_one_is_given_up_and_pinned
         )
         .unwrap()
         .remove(0);
+    let told = replaced["fingerprint"].as_str().unwrap();
+    // A member pins it before the org's server has it. Whoever runs a command there is told which
+    // server stayed behind.
+    publisher.done(&["daemon", "stop"]);
+    let state = publisher.state.path().to_str().unwrap();
+    offline
+        .step(
+            &["repin", "--state-dir", state, "--fingerprint", told],
+            &replaced,
+        )
+        .unwrap();
+    publisher.up(&provision);
+    let differs = |member: &Member| member.done(&["daemon", "status"])["org_roots"].clone();
+    tokio::time::timeout(std::time::Duration::from_secs(150), async {
+        while differs(&publisher).is_null() {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("the member notices the server's earlier root");
+    let other = differs(&publisher)[0].clone();
+    assert_eq!(other["root"], second, "{other}");
+    assert_eq!(other["server_behind"], true, "{other}");
+    let server = other["server"].as_str().unwrap();
+    assert!(
+        provision
+            .endpoint
+            .contains(server.trim_start_matches("https://"))
+    );
+    let told_again = publisher.command(&["org-root", "get"]).output().unwrap();
+    let said = String::from_utf8(told_again.stderr).unwrap();
+    assert!(
+        said.contains(server) && said.contains("earlier root"),
+        "{said}"
+    );
+
     running.stop().await;
     offline.install(&mut org, &broker, &replaced);
     let running = host(&org).await;
-    let told = replaced["fingerprint"].as_str().unwrap();
     let wrong = if told.starts_with('0') {
         told.replacen('0', "1", 1)
     } else {
@@ -508,6 +552,13 @@ async fn a_root_rotates_with_its_signers_and_a_stolen_one_is_given_up_and_pinned
         assert_eq!(root["generation"], 2);
         assert!(!compromised(&root));
     }
+    tokio::time::timeout(std::time::Duration::from_secs(150), async {
+        while !differs(&publisher).is_null() {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("the server has the present root");
     // One that was not pinned again still holds the org's admissions stale.
     assert!(compromised(&newcomer.root()));
     // An installed service is pinned through the file its administrator gives the installer.

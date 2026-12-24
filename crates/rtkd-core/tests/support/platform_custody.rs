@@ -46,7 +46,7 @@ pub struct Use {
 }
 
 pub struct Custody {
-    custodian: Custodian,
+    pub custodian: Custodian,
     socket: std::path::PathBuf,
     token: Arc<rtk_ipc::ClientToken>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
@@ -155,9 +155,10 @@ impl Custody {
             _dir: dir,
         }
     }
-    /// The custodian as a daemon on another machine reaches it (PRD §17.5, SC-1).
+    /// The custodian as a daemon reaches a remote one (PRD §17.5). It runs on this very machine:
+    /// a test for which it stands on another says so (`RemoteCustodian::assume_apart`).
     #[allow(dead_code)]
-    pub async fn remote(&self, files: &Path) -> rtkd_core::custody::CustodianPeer {
+    pub async fn remote(&self, files: &Path) -> rtkd_core::custody::RemoteCustodian {
         use rtk_net::tls::{SpkiPin, TlsIdentity, TrustRoots};
         let ca = rtk_testkit::TestCa::new();
         let (server, client) = (ca.issue_localhost(), ca.issue_client("rtkd.test"));
@@ -196,11 +197,9 @@ impl Custody {
             client_certificate: file("custodian-client.der", client.chain()[0].as_ref()),
             client_key: file("custodian-client.key", client.key_der().secret_der()),
         };
-        rtkd_core::custody::CustodianPeer::Remote(Arc::new(
-            rtkd_core::custody::RemoteCustodian::connect(&config)
-                .await
-                .unwrap(),
-        ))
+        rtkd_core::custody::RemoteCustodian::connect(&config)
+            .await
+            .unwrap()
     }
     /// What the bridge process holds of it: an authenticated socket.
     pub fn gate(&self) -> SocketGate {
@@ -238,8 +237,10 @@ impl Custody {
             OsRng.fill_bytes(&mut bytes);
             bytes
         };
+        let nonce: [u8; 32] = rtk_crypto::sha256(&random());
         let policy = UsePolicy {
-            handle: SecretHandleId::from_bytes(random()),
+            // A handle holds its creator, as the statement signed below says it does.
+            handle: rtk_proto::secret_handle_id(owner.principal, &nonce).unwrap(),
             lineage: LineageId::from_bytes(random()),
             creator: owner.principal,
             generation: Generation(1),
@@ -375,6 +376,17 @@ impl Custody {
             IngestAnswer::Sealed { payload, .. } => payload,
             other => panic!("activation: {other:?}"),
         };
+        let statement = owner
+            .endpoint
+            .sign_secret_authority(
+                nonce,
+                policy.generation,
+                space,
+                IngestOrigin::Import,
+                *creator.root.as_bytes(),
+            )
+            .await
+            .unwrap();
         record(
             state,
             space,
@@ -385,6 +397,7 @@ impl Custody {
             confirmation,
             grants,
             recipients,
+            statement,
         );
         policy.handle
     }
@@ -483,6 +496,7 @@ fn record(
     confirmation: Signed<CeremonyConfirmation>,
     grants: Vec<GrantFacts>,
     recipients: Vec<CustodianRecipient>,
+    statement: Signed<rtk_proto::SecretAuthority>,
 ) {
     #[derive(serde::Serialize)]
     struct Record<'a> {
@@ -501,7 +515,7 @@ fn record(
         // A record is read only as it is written, so every field of it is here, the empty ones too.
         signers: Vec<()>,
         recipients: Vec<CustodianRecipient>,
-        authority: Option<()>,
+        authority: Option<Signed<rtk_proto::SecretAuthority>>,
         replaces: Option<()>,
         replaced: bool,
         outbox: Option<()>,
@@ -557,7 +571,7 @@ fn record(
         revealed_at: None,
         signers: Vec::new(),
         recipients,
-        authority: None,
+        authority: Some(statement),
         replaces: None,
         replaced: false,
         outbox: None,

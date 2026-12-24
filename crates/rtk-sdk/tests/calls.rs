@@ -1590,9 +1590,8 @@ async fn a_recording_confirmed_on_a_device_not_everybody_knows_is_shown_to_every
     t.close().await;
 }
 
-/// A confers a right and admits C before it hears that the first was sequenced. Its claim to admit C
-/// names the policy from before, and the commit that needs the claim comes after. The change took
-/// nothing from A, so B follows both.
+/// A confers a right, and admits C only once it hears that the first was sequenced: until then it
+/// would judge C by what the change replaces. B follows both.
 #[tokio::test]
 async fn a_right_conferred_while_the_same_member_admits_somebody_holds_nobody_back() {
     let t = Team::new().await;
@@ -1612,14 +1611,16 @@ async fn a_right_conferred_while_the_same_member_admits_somebody_holds_nobody_ba
     t.gate.hold();
     let before = t.sequenced_by(t.a.device).await.len();
     t.queue_rights(t.b.principal, &[("call:join", true)]).await;
-    let pending = t.a.endpoint.admit(offer).await.unwrap();
     t.ac.flush();
-    // The change, the claim and the commit: A has heard of none of them.
     eventually(&t.b.endpoint, || async {
-        t.sequenced_by(t.a.device).await.len() >= before + 3
+        t.sequenced_by(t.a.device).await.len() > before
     })
     .await;
+    let early = t.a.endpoint.admit(offer.clone()).await;
+    assert_eq!(early.unwrap_err().outcome(), Outcome::CasConflict);
     t.gate.release();
+    t.settled().await;
+    let pending = t.a.endpoint.admit(offer).await.unwrap();
     t.ac.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = t.a.endpoint.welcome(pending).await.unwrap();
     c.member.endpoint.accept_welcome(welcome).await.unwrap();

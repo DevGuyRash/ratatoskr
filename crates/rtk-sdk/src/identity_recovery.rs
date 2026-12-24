@@ -72,9 +72,8 @@ pub(crate) fn installed(ctx: &Ctx<'_>, approval: &LinkApproval) -> Result<()> {
             .tx
             .get(kind::RECOVERY_REQUESTED, certificate.principal.as_bytes())?
             .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-        let announced = admission.announced(ctx.now)?;
+        let announced = admission.announced(approval.certificate_signer, ctx.now)?;
         ctx.tx.put(kind::SINGLETON, UNANNOUNCED, &announced)?;
-        journal_admission(ctx, &admission, approval.certificate_signer)?;
     }
     ctx.tx.delete_prefix(kind::RECOVERY_REQUESTED, &[])
 }
@@ -98,7 +97,7 @@ fn checked(
     facts: &PrincipalFacts,
     admission: &RecoveryAdmission,
 ) -> Result<Checked> {
-    let announced = admission.announced(ctx.now)?;
+    admission.check(ctx.now)?;
     let certificate = &admission.certificate.statement;
     let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     let signer = set
@@ -124,6 +123,7 @@ fn checked(
     if set.device(certificate.device).is_some() {
         return Err(Outcome::DeviceDuplicate.into());
     }
+    let announced = admission.announced(signer, ctx.now)?;
     let mut facts = facts.clone();
     facts.chain.push(ChainEntry {
         certificate: admission.certificate.clone(),
@@ -147,37 +147,15 @@ fn checked(
     })
 }
 
-/// The admission and the recovery signer's rotation go to the principal's journal too, in that
-/// order, so every device of the principal and its identity authority hold them.
-fn journal_admission(
-    ctx: &Ctx<'_>,
-    admission: &RecoveryAdmission,
-    signer: rtk_crypto::VerifyingKey,
-) -> Result<()> {
-    crate::identity_journal::journal_device_set(
-        ctx,
-        rtk_identity::DeviceSetChange::Admitted {
-            certificate: admission.certificate.clone(),
-            signer,
-        },
-    )?;
-    crate::identity_journal::journal_device_set(
-        ctx,
-        rtk_identity::DeviceSetChange::RecoveryRotated {
-            rotation: admission.rotation.clone(),
-            device_signature: admission.device_signature,
-            signer: admission.certificate.statement.device_key,
-        },
-    )
-}
-
 /// A recovery announced in a principal's journal: record the device the recovery signer
 /// admitted in this endpoint's view of the principal's device set, checked against the
 /// recovery signer that view holds (§4.3: a device certificate is signed by a device in the set
-/// or by the recovery signer). A certificate that does not check is left out.
+/// or by the recovery signer), and put the next code in force with it. A certificate or a change of
+/// the code that does not check is left out, and the other with it.
 pub(crate) fn learn(ctx: &Ctx<'_>, event: &rtk_proto::AuthorityEvent) -> Result<()> {
     let Ok(Some(rtk_identity::IdentityEvent::Record(IdentityRecord::Recovery {
         certificate: Some(certificate),
+        code: Some(code),
         ..
     }))) = rtk_identity::IdentityEvent::from_authority(event)
     else {
@@ -200,9 +178,16 @@ pub(crate) fn learn(ctx: &Ctx<'_>, event: &rtk_proto::AuthorityEvent) -> Result<
     if certificate.statement.admitted_by != Admitter::RecoverySigner(principal) {
         return Ok(());
     }
+    let device_key = certificate.statement.device_key;
     facts.chain.push(ChainEntry {
         certificate,
         signer,
+    });
+    facts.recovery_changes.push(RecoveryChange {
+        after_certificates: facts.chain.len(),
+        signer: device_key,
+        rotation: code.rotation,
+        device_signature: code.device_signature,
     });
     if let Err(error) = crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts) {
         tracing::info!(target: "rtk_sdk", %principal, %error, "a recovered device did not check against the recovery signer");
@@ -289,7 +274,7 @@ impl Endpoint {
                 announcement,
                 controllers,
             };
-            admission.announced(ctx.now)?;
+            admission.check(ctx.now)?;
             ctx.tx
                 .put(kind::RECOVERY_REQUESTED, principal.as_bytes(), &admission)?;
             Ok(admission)
@@ -454,19 +439,18 @@ impl Endpoint {
     }
 
     /// On a device of the principal that `admission` recovers: journal the announcement, which opens
-    /// the objection window, and then the admission and the rotation of the recovery signer. The new
-    /// device reads and writes no broker, so another device of its principal does this for it. The
-    /// same admission again goes on where it stopped.
+    /// the objection window, admits the device and puts the next code in force. The new device reads
+    /// and writes no broker, so another device of its principal does this for it. The same admission
+    /// again changes nothing.
     pub async fn announce_for(
         &self,
         client: &BrokerClient,
         admission: RecoveryAdmission,
     ) -> Result<()> {
-        let carried = admission.clone();
-        let (record, signer) = self
+        let record = self
             .run(move |ctx| {
                 let principal = ctx.principal()?;
-                let certificate = &carried.certificate;
+                let certificate = &admission.certificate;
                 if certificate.statement.principal != principal {
                     return Err(Outcome::PolicyDenied.into());
                 }
@@ -478,16 +462,12 @@ impl Endpoint {
                     .find(|entry| entry.certificate == *certificate)
                     .map(|entry| entry.signer);
                 match known {
-                    Some(signer) => Ok((carried.announced(ctx.now)?, signer)),
-                    None => checked(ctx, &facts, &carried)
-                        .map(|checked| (checked.announced, checked.signer)),
+                    Some(signer) => Ok(admission.announced(signer, ctx.now)?),
+                    None => checked(ctx, &facts, &admission).map(|checked| checked.announced),
                 }
             })
             .await?;
-        self.submit_identity_record(client, record).await?;
-        self.run(move |ctx| journal_admission(ctx, &admission, signer))
-            .await?;
-        self.submit_device_set_changes(client).await
+        self.submit_identity_record(client, record).await.map(drop)
     }
 
     /// On a device that no recovery brought: what the person's recovery client is asked, so that the
@@ -587,8 +567,11 @@ impl Endpoint {
                 }
                 let key = removed.as_bytes();
                 ctx.tx.put(SETTLING, key, &settlement)?;
-                ctx.tx
-                    .put("pending-device-removal", key, &settlement.removal)?;
+                ctx.tx.put(
+                    crate::identity_ops::PENDING_REMOVAL,
+                    key,
+                    &settlement.removal,
+                )?;
                 ctx.tx.put(
                     crate::identity_confirm::REMOVAL_DECIDED,
                     key,
@@ -600,6 +583,26 @@ impl Endpoint {
         self.submit_identity_record(client, IdentityRecord::Settlement(Box::new(settlement)))
             .await?;
         Ok(removed)
+    }
+
+    /// Journal the settlement that decided the removal of `device`, if one did: the broker revokes the
+    /// device on that ground only once it has the record.
+    pub async fn resume_settlement(
+        &self,
+        client: &BrokerClient,
+        device: rtk_types::DeviceId,
+    ) -> Result<()> {
+        let held = self
+            .run(move |ctx| {
+                ctx.tx
+                    .get::<rtk_identity::RecoverySettlement>(SETTLING, device.as_bytes())
+            })
+            .await?;
+        if let Some(settlement) = held {
+            self.submit_identity_record(client, IdentityRecord::Settlement(Box::new(settlement)))
+                .await?;
+        }
+        Ok(())
     }
 
     /// On a device that installed a recovered identity: journal its recovery announcement at

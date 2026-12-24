@@ -2042,6 +2042,10 @@ async fn notices() {
         Some(keys),
     )
     .await;
+    // The daemon publishes the space a notice's request goes through when it attaches to its broker.
+    let runtime = bob.context.endpoint().unwrap();
+    let (solo, _) = runtime.ensure_solo().await.unwrap();
+    runtime.publish_space(solo).await.unwrap();
     let worker = rtkd_core::notify_worker::NotifyWorker::start(bob.context.clone(), custody.gate());
     let add = |sender_alias| rtk_api::dto::NotifyAddRequest {
         platform: serde_json::from_value(terms.platform.name().into()).unwrap(),
@@ -2094,6 +2098,20 @@ async fn notices() {
             .unwrap();
         client.wait_accepted(sent, sdk::WAIT).await.unwrap();
     };
+    // Carol joined after Bob, and he has not confirmed that yet: his registration would wait unsent.
+    let asked = bob.call::<ops::NotifyAdd>(&add(false)).await.reply;
+    assert!(
+        matches!(
+            asked,
+            Reply::Reported {
+                outcome: Outcome::CeremonyRequired,
+                proposal_id: Some(_),
+                ..
+            }
+        ),
+        "{asked:?}"
+    );
+    world::acknowledge_pending(&base.bob, base.space).await;
     // Not opted in: a notice says that something happened, and not who did it.
     let plain = completed(bob.call::<ops::NotifyAdd>(&add(false)).await.reply);
     tells(&base.alice, &base.a, "the words themselves").await;

@@ -86,9 +86,9 @@ pub fn shared() -> Vec<Part> {
     let mut parts = vec![Part::Gates];
     for (kind, of) in [
         (Part::Lint as fn(Share) -> Part, 2),
-        (Part::Programs, 5),
-        (Part::Tests, 9),
-        (Part::AllFeatures, 5),
+        (Part::Programs, 3),
+        (Part::Tests, 12),
+        (Part::AllFeatures, 4),
     ] {
         parts.extend((1..=of).map(|number| kind(Share { number, of })));
     }
@@ -407,11 +407,12 @@ pub fn run_batch(mut batch: Batch, results: &Path, runner: &Path) -> Result<(), 
             runner.display().to_string(),
             "run-program".to_owned(),
             staged.path().display().to_string(),
+            directory.display().to_string(),
         ])
         .map_err(|e| e.to_string())?
     );
     loop {
-        let mut executables = BTreeMap::<String, Program>::new();
+        let mut unnamed = Ok(());
         let mut broken = BTreeMap::<Program, String>::new();
         let mut arguments = batch.command();
         arguments.extend(["--config".to_owned(), configuration.clone()]);
@@ -422,8 +423,10 @@ pub fn run_batch(mut batch: Batch, results: &Path, runner: &Path) -> Result<(), 
                     return;
                 };
                 if message["reason"] == "compiler-artifact" && message["profile"]["test"] == true {
+                    // Cargo says this before it runs anything.
                     if let Some(file) = message["executable"].as_str().and_then(file_name) {
-                        executables.insert(file, program.clone());
+                        let known = write_json(&staged.path().join(file), program);
+                        unnamed = std::mem::replace(&mut unnamed, Ok(())).and(known);
                     }
                 } else if message["message"]["level"] == "error" {
                     broken
@@ -432,18 +435,7 @@ pub fn run_batch(mut batch: Batch, results: &Path, runner: &Path) -> Result<(), 
                         .push_str(message["message"]["rendered"].as_str().unwrap_or_default());
                 }
             });
-        for (file, program) in &executables {
-            let Ok(text) = std::fs::read(staged.path().join(format!("{file}.json"))) else {
-                continue;
-            };
-            let run: Run = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
-            save(&directory, program, run.outcome, run.seconds)?;
-            std::fs::rename(
-                staged.path().join(format!("{file}.log")),
-                directory.join(format!("{}.log", program.id())),
-            )
-            .map_err(|e| e.to_string())?;
-        }
+        unnamed?;
         for (program, errors) in &broken {
             save(&directory, program, Outcome::DidNotCompile, 0)?;
             std::fs::write(directory.join(format!("{}.log", program.id())), errors)
@@ -457,7 +449,10 @@ pub fn run_batch(mut batch: Batch, results: &Path, runner: &Path) -> Result<(), 
                 .any(|b| b.kind != "lib" && b.selection() == p.selection())
         });
         if batch.programs.len() == before || batch.programs.is_empty() {
-            return result;
+            return result.map_err(|failure| {
+                eprintln!("{failure}");
+                format!("cargo test over {before} programs ({label}) failed")
+            });
         }
         eprintln!("xtask ci: running the rest without what did not compile");
     }
@@ -557,23 +552,23 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
-#[derive(Serialize, Deserialize)]
-struct Run {
-    outcome: Outcome,
-    seconds: u64,
-}
-
-/// Cargo's runner for a test program: run it, keep its output and result under the executable's
-/// name in `directory`, and end as it ended. The output goes to a file first and is repeated at
-/// the end, so that a process the program leaves behind cannot hold the run open.
-pub fn run_program(directory: &Path, program: &str, arguments: &[String]) -> Result<i32, String> {
-    let name = file_name(program).ok_or("the test program has no name")?;
-    let log = directory.join(format!("{name}.log"));
-    let record = directory.join(format!("{name}.json"));
-    let write = |outcome, started: Instant| {
-        let seconds = started.elapsed().as_secs();
-        write_json(&record, &Run { outcome, seconds })
-    };
+/// Cargo's runner for a test program: run it, keep its output and result in `directory`, and end as
+/// it ended. A file named like the executable in `names` says which [`Program`] it is. The output
+/// goes to a file first and is repeated at the end, so that a process the program leaves behind
+/// cannot hold the run open; and when the machine stops, what was written stays.
+pub fn run_program(
+    names: &Path,
+    directory: &Path,
+    executable: &str,
+    arguments: &[String],
+) -> Result<i32, String> {
+    let name = file_name(executable).ok_or("the test program has no name")?;
+    let program = std::fs::read(names.join(&name))
+        .map_err(|e| format!("Cargo did not announce {name}: {e}"))?;
+    let program: Program = serde_json::from_slice(&program).map_err(|e| e.to_string())?;
+    let log = directory.join(format!("{}.log", program.id()));
+    let write =
+        |outcome, started: Instant| save(directory, &program, outcome, started.elapsed().as_secs());
     let started = Instant::now();
     write(Outcome::Unfinished, started)?;
     let file = std::fs::File::create(&log).map_err(|e| e.to_string())?;
@@ -585,12 +580,12 @@ pub fn run_program(directory: &Path, program: &str, arguments: &[String]) -> Res
         )),
         Err(_) => None,
     };
-    let mut child = Command::new(program)
+    let mut child = Command::new(executable)
         .args(arguments)
         .stdout(file.try_clone().map_err(|e| e.to_string())?)
         .stderr(file.try_clone().map_err(|e| e.to_string())?)
         .spawn()
-        .map_err(|e| format!("cannot run {program}: {e}"))?;
+        .map_err(|e| format!("cannot run {executable}: {e}"))?;
     let mut timed_out = false;
     let status = match limit {
         None => child.wait().map_err(|e| e.to_string())?,
@@ -693,13 +688,23 @@ pub fn collect(from: &Path, results: &Path) -> Result<(), String> {
         }
         Ok(())
     }
+    let mut collected = false;
     for entry in std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))? {
         let entry = entry.map_err(|e| e.to_string())?;
-        if entry.path().is_dir() {
+        // A part that was cut short has results of its programs and none of its own.
+        if ["parts", "programs"]
+            .iter()
+            .any(|kind| entry.path().join(kind).is_dir())
+        {
+            collected = true;
             copy(&entry.path(), results).map_err(|e| format!("{}: {e}", entry.path().display()))?;
         }
     }
-    Ok(())
+    if collected {
+        Ok(())
+    } else {
+        Err(format!("{} has no results of any part", from.display()))
+    }
 }
 
 fn read_all<T: for<'a> Deserialize<'a>>(directory: &Path) -> Result<Vec<T>, String> {

@@ -193,6 +193,20 @@ pub(crate) async fn root(endpoint: &Endpoint, client: &BrokerClient) -> Result<(
         // It is this broker's own organization. The gateway keeps the root it has, and says so.
         report(what, &Outcome::NotAdmitted);
     }
+    let differences = endpoint
+        .org_root_differences()
+        .await
+        .map_err(|e| Error::new(e.outcome(), what))?;
+    for other in differences {
+        report(
+            if other.broker_behind {
+                "the server stands on an earlier root of the organization: whoever runs it has to install the present one"
+            } else {
+                "this gateway stands on an earlier root of the organization than its server: it has to be enrolled again"
+            },
+            &Outcome::PolicyInputStale,
+        );
+    }
     Ok(())
 }
 

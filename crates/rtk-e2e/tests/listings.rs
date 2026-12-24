@@ -1,8 +1,10 @@
 //! Who is listed, who asks to join and how they are let in, between separate `rtkd` processes
 //! driven by the shipped `rtk` (PRD §13.1, §13.2, §13.3, §13.9).
-#![cfg(unix)]
-#[path = "../../rtkd-core/tests/support/governance.rs"]
-mod governance;
+#![cfg(target_os = "linux")]
+#[path = "support/org_daemons.rs"]
+mod org_daemons;
+#[path = "support/second_device.rs"]
+mod second_device;
 mod support;
 
 use rtk_api::dto::*;
@@ -10,40 +12,38 @@ use rtk_types::{ConfidentialityLabel, Discoverability, Outcome, SpaceId};
 use serde_json::{Value, json};
 use support::Daemon;
 
-/// `count` principals' daemons at one broker, the last of whom never met the others, with the first
-/// principal's ID and the broker.
-async fn daemons(
-    count: usize,
-) -> (
-    Vec<Daemon>,
-    rtk_types::PrincipalId,
-    rtk_sdk::local_broker::LocalSequencer,
-) {
-    support::binary("rtk-cli", "rtk").await;
-    let governance::Fixture {
-        dirs,
-        members,
-        broker,
-        address,
-        ..
-    } = governance::Fixture::with_stranger(count).await;
-    for member in &members {
-        let client = member.sequencer().await.unwrap();
-        client.stop().await.unwrap();
-        drop(client);
-        member.stop_monitoring().await;
+/// An org's daemons at its founder's broker, each enrolled with the shipped commands. The last two
+/// never met: what one knows of the other comes from the directory and the org's log.
+struct Org {
+    owner: Daemon,
+    owner_id: rtk_types::PrincipalId,
+    outsider: Daemon,
+    _founder: Daemon,
+    /// Holds the owner's controller keys, which a space for several people asks for.
+    _phone: second_device::SecondDevice,
+    _place: tempfile::TempDir,
+}
+impl Org {
+    async fn start() -> Self {
+        support::binary("rtk-cli", "rtk").await;
+        let founder = Daemon::start().await;
+        org_daemons::done(&founder, &["up"]).await;
+        let place = tempfile::tempdir().unwrap();
+        let (owner, endpoint, up) = org_daemons::enrolled(&founder).await;
+        let phone = org_daemons::phone_of(&owner, &place.path().join("owner")).await;
+        // The org declares where each device is once it has read of it.
+        org_daemons::done(&founder, &["up"]).await;
+        org_daemons::attach(&owner, &endpoint).await;
+        let (outsider, ..) = org_daemons::enrolled(&founder).await;
+        Self {
+            owner,
+            owner_id: up.principal,
+            outsider,
+            _founder: founder,
+            _phone: phone,
+            _place: place,
+        }
     }
-    let first = members[0].principal();
-    drop(members);
-    let mut daemons = Vec::new();
-    for dir in dirs {
-        drop(governance::keys(dir.path()).await);
-        let daemon = Daemon::resume(dir).await;
-        let (status, reply) = daemon.cli(&["up", "--broker", &address], None).await;
-        assert!(status.success(), "{reply}");
-        daemons.push(daemon);
-    }
-    (daemons, first, broker)
 }
 
 /// Run `rtk <args> --args <input>`: the outcome it reports, or `None` and its result.
@@ -96,16 +96,17 @@ async fn search(daemon: &Daemon, query: &str) -> Vec<rtk_proto::Card> {
 }
 
 async fn community(daemon: &Daemon) -> SpaceId {
-    let space: SpaceView = done(
+    // The org's declaration of the owner's devices may still be on its way.
+    let space = org_daemons::completes(
         daemon,
         &["space", "create"],
-        json!({"name": "Orchard", "template": "template.community", "confidentiality": "sealed",
+        &json!({"name": "Orchard", "template": "template.community", "confidentiality": "sealed",
             "discoverability": "private", "required_capabilities": [], "retention": null,
             "policy": null, "profile": "standard", "history_policy": "none",
             "archive_custodians": [], "witnesses": null, "kt_max_staleness": null}),
     )
     .await;
-    space.space
+    serde_json::from_value::<SpaceView>(space).unwrap().space
 }
 
 fn requests(space: SpaceId) -> Value {
@@ -127,10 +128,8 @@ async fn admitted(daemon: &Daemon, space: SpaceId, request: rtk_types::RequestId
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_space_is_listed_joined_by_request_and_unlisted_from_the_cli() {
-    let (daemons, me, broker) = daemons(3).await;
-    let [owner, _, outsider] = &daemons[..] else {
-        panic!("three daemons");
-    };
+    let org = Org::start().await;
+    let (owner, outsider, me) = (&org.owner, &org.outsider, org.owner_id);
     let space = community(owner).await;
     assert!(search(outsider, "").await.is_empty(), "nothing is listed");
 
@@ -221,16 +220,12 @@ async fn a_space_is_listed_joined_by_request_and_unlisted_from_the_cli() {
     let hidden: ListingView = done(owner, &["directory", "unlist"], json!({"space": space})).await;
     assert_eq!(hidden.visibility, Discoverability::Unlisted);
     assert!(search(outsider, "").await.is_empty());
-    drop(daemons);
-    broker.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_admission_agent_lets_a_requester_in_under_the_label_that_was_shown() {
-    let (daemons, me, broker) = daemons(3).await;
-    let [owner, _, outsider] = &daemons[..] else {
-        panic!("three daemons");
-    };
+    let org = Org::start().await;
+    let (owner, outsider, me) = (&org.owner, &org.outsider, org.owner_id);
     let space = community(owner).await;
     let _: ListingView = done(owner, &["directory", "list"], json!({"space": space})).await;
     eventually(async || search(outsider, "orchard").await.pop()).await;
@@ -296,8 +291,6 @@ async fn an_admission_agent_lets_a_requester_in_under_the_label_that_was_shown()
     let removed: Removal = done(owner, &["space", "remove"], member).await;
     let returns = removed.returns_by_rule.expect("the rule covers it");
     assert!(returns.contains("space.auto_admit"), "{returns}");
-    drop(daemons);
-    broker.shutdown().await;
 }
 
 /// `member` refuses a request of `owner`: both see the bounce with the message it cites, `owner`
@@ -308,10 +301,11 @@ async fn bounced_and_answered(
     space: SpaceId,
     owner_id: rtk_types::PrincipalId,
 ) {
+    let consent: ConsentView = done(member, &["consent", "list"], json!({})).await;
     let _: Committed = done(
         member,
         &["consent", "narrow"],
-        json!({"base_version": 1, "changes": [{"kind": "add-deny", "subject": {"principal": owner_id},
+        json!({"base_version": consent.version, "changes": [{"kind": "add-deny", "subject": {"principal": owner_id},
             "action": "dispatch", "scope": "global", "bridge": null}]}),
     )
     .await;

@@ -917,6 +917,7 @@ async fn base(report: &mut Report) {
     }
     drop(broker);
     fs::write("/root/broker", config.to_str().unwrap()).unwrap();
+    fs::write("/root/broker-state", broker_state.to_str().unwrap()).unwrap();
     must(Command::new("/usr/bin/tar").args([
         "--create",
         "--numeric-owner",
@@ -972,12 +973,20 @@ impl World {
         ]));
         systemctl(&["daemon-reload"]);
         let env = common::Env::new(common::Backend::Sqlite).await.unwrap();
+        // These are other files on another machine, so the broker would take itself for a copy that
+        // may miss something, and answer no question about its evidence. The base stopped it before
+        // they were made, and each part goes on from there alone: say so, as the restoration of a
+        // final backup does.
+        let state = PathBuf::from(fs::read_to_string("/root/broker-state").unwrap());
+        rtk_broker::place::claim(&state, &state.canonicalize().unwrap()).unwrap();
         let mut broker = Command::new(program("rtk-broker"));
         broker
             .arg(fs::read_to_string("/root/broker").unwrap())
             .env_clear();
         let broker = Process::spawn(broker, &env.path("captures"), "broker");
         listening(&broker);
+        let started = String::from_utf8_lossy(&broker.stdout()).into_owned();
+        assert!(started.contains(" mode Serving"), "{started}");
         let rtkd = program("rtkd");
         let release = Release::open("release");
         release.installed(&rtkd);

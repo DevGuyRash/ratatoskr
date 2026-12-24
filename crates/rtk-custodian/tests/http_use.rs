@@ -599,8 +599,8 @@ async fn an_unreviewed_adapter_is_never_labeled_opaque_and_admits_no_mediated_us
     assert!(acme.opacity_claim);
 }
 
-/// SEC-7.11-ADAPTER-HTTP: no redirect is followed and a non-2xx answer is the one fixed typed
-/// error; an oversized or lost answer of an E3 call is `outcome-unknown`, never retried.
+/// SEC-7.11-ADAPTER-HTTP: no redirect is followed. An E3 call answered with one, or whose answer is
+/// oversized or lost, may have taken effect: it is `outcome-unknown`, never retried.
 #[tokio::test]
 async fn redirects_are_not_followed_and_lost_or_oversized_answers_are_outcome_unknown() {
     let world = World::start(true).await;
@@ -622,7 +622,7 @@ async fn redirects_are_not_followed_and_lost_or_oversized_answers_are_outcome_un
     world.acme.lock().unwrap().redirect = true;
     assert_eq!(
         refusal(&world.custodian.use_secret(use_it(journaled())).await),
-        Outcome::Failed
+        Outcome::OutcomeUnknown { reason: None }
     );
     assert_eq!(world.fake.seen().len(), 1, "the redirect was not followed");
     world.acme.lock().unwrap().redirect = false;
@@ -1258,7 +1258,7 @@ async fn a_resumed_rejection_records_the_echo_it_discards() {
     let custodian = open().await;
     let answer = custodian.use_secret(place(effect)).await;
     assert_eq!(fake.seen().len(), 1);
-    assert_eq!(refusal(&answer), Outcome::Failed);
+    assert_eq!(refusal(&answer), Outcome::OutcomeUnknown { reason: None });
     assert!(answer.ledger.unwrap().statement.echo_detected);
     assert!(
         !custodian
@@ -1273,10 +1273,10 @@ async fn a_resumed_rejection_records_the_echo_it_discards() {
 
 /// R10-1 (§7.11 fixed schema refusal and scrubbing; §17.5 typed outcomes): a resumed Tier H/M
 /// rejection delivers nothing, even when the cell was destroyed while the provider held its
-/// reply. The response and signed record remain `failed`, record an echo only when the reply
-/// held the value, and replay after reopening sends nothing and creates no second use record.
+/// reply. The provider answered a success the adapter does not know, so the response and signed
+/// record are `outcome-unknown` (§10.2). They record an echo only when the reply held the value, and replay after reopening sends nothing and creates no second use record.
 #[tokio::test]
-async fn a_resumed_rejection_stays_failed_when_its_cell_is_destroyed_in_flight() {
+async fn a_resumed_rejection_stays_unknown_when_its_cell_is_destroyed_in_flight() {
     for (key, cap) in [
         ("Zk9vQ2mX7pLw4nRtY8cHj3Bd6FsA1eGu5oVi", 48),
         ("Xc7Lp2Qm9Vr4Tn8Wb3Hj", 38),
@@ -1348,11 +1348,14 @@ async fn a_resumed_rejection_stays_failed_when_its_cell_is_destroyed_in_flight()
                 .await
                 .expect("the rejected retry finishes")
                 .unwrap();
-            assert_eq!(refusal(&answer), Outcome::Failed);
+            assert_eq!(refusal(&answer), Outcome::OutcomeUnknown { reason: None });
             assert!(never_the_value(&answer, key.as_bytes()));
             let signed = answer.ledger.as_ref().unwrap();
             let entry = signed.verify(&custodian.identity().statement_key).unwrap();
-            assert_eq!(entry.outcome, Some(Outcome::Failed));
+            assert_eq!(
+                entry.outcome,
+                Some(Outcome::OutcomeUnknown { reason: None })
+            );
             assert_eq!(entry.echo_detected, echo);
             assert_eq!(entry.event, LedgerEvent::Use);
             assert_eq!(fake.seen().len(), 1);
@@ -1362,13 +1365,13 @@ async fn a_resumed_rejection_stays_failed_when_its_cell_is_destroyed_in_flight()
             let fresh = Cell::register(&custodian, START).await;
             assert_eq!(
                 refusal(&custodian.use_secret(place(&fresh)).await),
-                Outcome::Failed
+                Outcome::OutcomeUnknown { reason: None }
             );
             assert_eq!(fake.seen().len(), 1, "replay repeats no external effect");
             assert_eq!(
                 custodian.ledger(policy.handle, entry.seq).await.unwrap(),
                 vec![signed.clone()],
-                "replay preserves the signed failure without recording a second use"
+                "replay preserves the signed record without recording a second use"
             );
         }
     }
@@ -3868,25 +3871,32 @@ async fn an_effect_of_a_custodian_fenced_during_the_call_is_unknown() {
 /// `outcome-unknown`, never a refusal that says that nothing happened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_effect_whose_answer_a_busy_cell_cannot_take_is_unknown() {
+    // Failpoints are process-global; keep the held release from other tests.
+    const CHILD: &str = "RTK_BUSY_CELL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "an_effect_whose_answer_a_busy_cell_cannot_take_is_unknown",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let env = Env::new();
     let ca = rtk_testkit::TestCa::new();
     let state = Arc::new(Mutex::new(Acme::default()));
-    let (entered, release) = (
-        Arc::new(tokio::sync::Notify::new()),
-        Arc::new(tokio::sync::Notify::new()),
-    );
-    let fake = Fake::start(&ca, {
-        let (entered, release, service) = (entered.clone(), release.clone(), acme(state.clone()));
-        move |seen| {
-            let reply = service(seen);
-            if seen.path.starts_with("/v1/keys/verify-prefix/") {
-                entered.notify_one();
-                return Reply::Wait(release.clone(), Box::new(reply));
-            }
-            reply
-        }
-    })
-    .await;
+    let fake = Fake::start(&ca, acme(state.clone())).await;
     let mut config = env.config();
     config.network = Some(network(&ca, &[fake.origin.as_str()], env.clock.clone()));
     config
@@ -3922,14 +3932,23 @@ async fn an_effect_whose_answer_a_busy_cell_cannot_take_is_unknown() {
         None,
         env.now(),
     );
+    // The release stays open for far longer than an answer waits to enter the cell.
+    rtk_env::failpoints::set(
+        "custodian.release.after_reserve",
+        rtk_env::failpoints::Action::Sleep(20_000),
+    );
     let running = tokio::spawn({
         let custodian = custodian.clone();
         async move { custodian.use_secret(charged).await }
     });
     // Bounded waits are hang guards only.
-    tokio::time::timeout(Duration::from_secs(120), entered.notified())
-        .await
-        .expect("the charged use reaches the destination");
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while custodian.explain(p.handle).await.unwrap().spent_bits == 0.0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the charged use opens its release");
     let answer = custodian
         .use_secret(cell.call(
             &creator,
@@ -3950,7 +3969,6 @@ async fn an_effect_whose_answer_a_busy_cell_cannot_take_is_unknown() {
         "{:?}",
         answer.result
     );
-    release.notify_one();
     done(&running.await.unwrap());
 }
 

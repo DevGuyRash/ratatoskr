@@ -1196,6 +1196,24 @@ pub(crate) fn record_at(
     record_verified(tx, trust, now, &credential, held, facts)
 }
 
+/// Record `facts` with a credential the org signed again when its root was replaced (§18.6), in the
+/// place of whatever is held of the principal: a longer one under the key the org gave up counts no
+/// more. What was signed again is judged at its last moment. That it has run out since stops nobody
+/// from taking it on, and gives the principal nothing until it is renewed.
+pub(crate) fn record_reissued(
+    tx: &Tx<'_>,
+    trust: &TrustAnchors,
+    now: Timestamp,
+    facts: PrincipalFacts,
+) -> Result<()> {
+    let held = load(tx, facts.principal())?;
+    let last = last_moment(facts.credential.statement.expiry)
+        .min(crate::trust::last_valid(&facts.authority));
+    let credential =
+        crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, last)?;
+    record_verified(tx, trust, now, &credential, held, facts)
+}
+
 /// Record the facts of somebody whose signature on a document of a space's state has to be checked
 /// and who left it since. They show whose key it was. Whether the person is still who the org said
 /// is no question then, so a credential that has run out counts as it did before that (§4.2).
@@ -1765,19 +1783,26 @@ pub(crate) fn require_fresh_authority(tx: &Tx<'_>, now: Timestamp) -> Result<()>
     fresh_authority_marks(tx, now).map(drop)
 }
 
-/// Whether the broker's revocations and burns held here have used up half of the time they count
-/// for: whoever stays ready to act reads them again then.
+/// Whether the broker's feeds have to be read again for this device to stay ready to act: its
+/// revocations or burns have used up half of the time they count for, or there is no head of the
+/// transparency log that counts. Whoever watches the log takes that away whenever it cannot be
+/// checked, and the broker's own word on it is in the same feeds.
 pub(crate) fn authority_due(tx: &Tx<'_>, now: Timestamp) -> Result<bool> {
     let marks = marks(tx)?;
-    let young = |head: Option<(FeedHead, Timestamp)>, bound: rtk_types::DurationMs| {
-        head.is_some_and(|(_, at)| {
-            at <= now && now.saturating_since(at).as_millis() <= bound.as_millis() / 2
-        })
+    let within = |at: Option<Timestamp>, bound: u64| {
+        at.is_some_and(|at| at <= now && now.saturating_since(at).as_millis() <= bound)
     };
-    Ok(!young(
-        marks.revocation,
-        rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
-    ) || !young(marks.burn, rtk_types::defaults::BURN_SYNC_MAX_STALENESS))
+    let half = |bound: rtk_types::DurationMs| bound.as_millis() / 2;
+    Ok(!within(
+        marks.revocation.map(|(_, at)| at),
+        half(rtk_types::defaults::REVOCATION_FEED_FRESHNESS),
+    ) || !within(
+        marks.burn.map(|(_, at)| at),
+        half(rtk_types::defaults::BURN_SYNC_MAX_STALENESS),
+    ) || !within(
+        marks.kt_at,
+        rtk_types::defaults::KT_MAX_STALENESS.as_millis(),
+    ))
 }
 
 pub(crate) fn fresh_authority_marks(tx: &Tx<'_>, now: Timestamp) -> Result<Marks> {
@@ -1894,14 +1919,6 @@ pub(crate) fn verify_tombstone_with(
         envelope.retention,
         statement.signed_header.statement.retention_class,
     )?;
-    // A request made in time may be decided a moment after the right to it ran out.
-    let asked = match &statement.burn_authorization {
-        rtk_proto::BurnAuthorization::Explicit(request) => {
-            let asked = request.statement.requested_at;
-            (statement.time.saturating_since(asked) <= DECISION_GRACE).then_some(asked)
-        }
-        _ => None,
-    };
     let mut burners: BTreeSet<PrincipalId> = author.into_iter().collect();
     burners.extend(
         record
@@ -1911,9 +1928,12 @@ pub(crate) fn verify_tombstone_with(
             // The right counts when the burn was decided, whenever this endpoint learns of it.
             .filter(|principal| {
                 let header = &statement.signed_header.statement;
-                std::iter::once(statement.time).chain(asked).any(|at| {
-                    crate::reporting::burns_as_reader(&record.policy, header, **principal, at)
-                })
+                crate::reporting::burns_as_reader(
+                    &record.policy,
+                    header,
+                    **principal,
+                    statement.time,
+                )
             })
             .copied(),
     );
@@ -2111,9 +2131,8 @@ fn missing(
     .into())
 }
 
-/// How long a burn request may take to be decided: what its signer could do when it asked, with the
-/// right or the device key it had then, counts for that long.
-const DECISION_GRACE: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(5);
+/// How long a burn request signed before a key rotation may take to be decided.
+const REPLACED_KEY_GRACE: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(5);
 
 /// The principal and key of `device` as they were at `at`, if it was active then.
 fn device_at(
@@ -2165,7 +2184,7 @@ fn replaced_key(
             rotation.device == request.statement.requester
                 && request.statement.requested_at <= rotation.rotated_at
                 // The burn, too, was decided about then: the old key burns nothing later.
-                && at <= rotation.rotated_at.saturating_add(DECISION_GRACE)
+                && at <= rotation.rotated_at.saturating_add(REPLACED_KEY_GRACE)
                 && request.verify(&rotation.old_key).is_ok()
         })
         .map(|rotation| rotation.old_key))
@@ -2404,6 +2423,12 @@ fn generation_key(tombstone: &Signed<Tombstone>) -> Result<[u8; 32]> {
         "ratatoskr.sdk.burn-policy-generation",
         tombstone,
     )?)
+}
+
+/// Forget that `tombstone` was verified here: the state it was judged by was not yet the one it was
+/// decided under, and what a first verification settled would answer the next.
+pub(crate) fn forget_verification(tx: &Tx<'_>, tombstone: &Signed<Tombstone>) -> Result<()> {
+    tx.delete("burn-policy-generation", &generation_key(tombstone)?)
 }
 
 /// Whether no copy of a message may show or travel: it burned, or a burn that arrived ahead of the

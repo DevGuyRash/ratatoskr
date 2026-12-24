@@ -835,16 +835,21 @@ async fn a_retired_generation_is_gone_and_only_a_later_one_comes_in() {
         .unwrap();
     done(&b.custodian.use_secret(b.call(&cell, &second)).await);
 
-    // Its creator's end is for good, also for one that never came here.
-    let never = policy_for(&creator, &[(&b, 1)], &[], 0);
-    for handle in [second.handle, never.handle] {
-        b.custodian.revoke(handle).await.unwrap();
-        let recorded = b.custodian.ledger(handle, 0).await.unwrap().len();
-        b.custodian.revoke(handle).await.unwrap();
-        assert_eq!(b.custodian.ledger(handle, 0).await.unwrap().len(), recorded);
-    }
-    let late = seal(&creator, &never, &[&b]).await;
+    // Its creator's end is for good, and asking for it again records nothing more.
+    b.custodian.revoke(second.handle).await.unwrap();
+    let recorded = b.custodian.ledger(second.handle, 0).await.unwrap().len();
+    b.custodian.revoke(second.handle).await.unwrap();
+    let ledger = b.custodian.ledger(second.handle, 0).await.unwrap();
+    assert_eq!(ledger.len(), recorded);
+    let mut third = second.clone();
+    third.generation = rtk_types::Generation(3);
+    third.lineage = rtk_types::LineageId::from_bytes(random16());
+    let late = seal(&creator, &third, &[&b]).await;
     assert!(b.custodian.accept(late, facts()).await.is_err());
+    // One that never came here is its daemon's to keep out: the custodian knows of nothing to end.
+    let never = policy_for(&creator, &[(&b, 1)], &[], 0);
+    let unknown = b.custodian.revoke(never.handle).await.unwrap_err();
+    assert_eq!(unknown.outcome, Outcome::NotFound);
 }
 
 /// SEC-7.11-BUDGET-RESTORE: a custodian that had a secret and lost its store with what was spent of

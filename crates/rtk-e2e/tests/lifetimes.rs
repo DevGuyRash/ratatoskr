@@ -14,9 +14,13 @@ mod recovery_client;
 mod second_device;
 
 use moved_clock::MovedClock;
+use nix::sys::signal::Signal;
 use recovery_client::Client;
 use second_device::SecondDevice;
 use serde_json::{Value, json};
+use std::fs::File;
+use std::io::{Read, Seek};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -25,9 +29,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const WAIT: Duration = Duration::from_secs(240);
 
 struct Machine {
-    state: tempfile::TempDir,
+    _disk: tempfile::TempDir,
+    state: PathBuf,
+    /// The directory of the organization's server, where this machine runs that beside its
+    /// operator's daemon.
+    server: Option<PathBuf>,
     clock: Rc<MovedClock>,
     daemon: Option<Child>,
+    /// What the daemon says, which a failed test shows.
+    log: File,
     sent: u32,
 }
 
@@ -38,10 +48,14 @@ impl Machine {
 
     /// A machine that shares `clock` with another one.
     fn at(clock: Rc<MovedClock>) -> Self {
+        let disk = rtk_testkit::private_tempdir().unwrap();
         Self {
-            state: rtk_testkit::private_tempdir().unwrap(),
+            state: disk.path().to_owned(),
+            _disk: disk,
+            server: None,
             clock,
             daemon: None,
+            log: tempfile::tempfile().unwrap(),
             sent: 0,
         }
     }
@@ -52,9 +66,9 @@ impl Machine {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("RTKD_BIN", rtk_testkit::bin_path("rtkd", "rtkd"))
-            .current_dir(self.state.path())
+            .current_dir(&self.state)
             .args(["--json", "--timeout-seconds", "300", "--state-dir"])
-            .arg(self.state.path());
+            .arg(&self.state);
         if let Some(agent) = agent {
             command.args(["--agent", agent]);
         }
@@ -119,6 +133,30 @@ impl Machine {
         reply["result"].to_string().contains(space)
     }
 
+    /// The message `words`, once this member holds it.
+    fn message(&self, space: &str, words: &str) -> Value {
+        let page = json!({"space": space, "cursor": null, "limit": 50});
+        let query = json!({"query": words, "space": space, "page": page}).to_string();
+        self.eventually(words, || {
+            let found = self.done(None, &["message", "search", "--args", &query]);
+            let mut items = found["items"].as_array()?.iter();
+            let held = items.find(|message| message["text"] == words)?;
+            Some(held["message"].clone())
+        })
+    }
+
+    /// Whether what `agent` writes in `space` is taken.
+    fn may_write(&self, agent: Option<&str>, space: &str, words: &str) -> bool {
+        let (reply, _) = self.rtk(agent, &["send", "--space", space, "--text", words]);
+        reply["status"] == "completed" || reply["outcome"] == "durably-queued"
+    }
+
+    /// Whether `agent` is told that it was removed from `space`.
+    fn is_out(&self, agent: Option<&str>, space: &str) -> bool {
+        let named = json!({"space": space}).to_string();
+        self.done(agent, &["space", "get", "--args", &named])["removed"] == true
+    }
+
     fn eventually<T>(&self, what: &str, mut check: impl FnMut() -> Option<T>) -> T {
         let deadline = Instant::now() + WAIT;
         loop {
@@ -130,11 +168,76 @@ impl Machine {
         }
     }
 
+    /// The server of an organization, set up as its operator does.
+    fn serving() -> Self {
+        let mut machine = Self::new();
+        let server = machine.state.join("server");
+        let address = format!("127.0.0.1:{}", rtk_testkit::free_port());
+        let made = machine
+            .rtkd(&["server", "init", "--dir"])
+            .arg(&server)
+            .args(["--domain", "example.org", "--address", &address])
+            .args(["--listen", &address, "--member-address", "127.0.0.1"])
+            .args(["--operator", "Example Org", "--jurisdiction", "NL"])
+            .args(["--infrastructure", "Example Org rack"])
+            .output()
+            .unwrap();
+        assert!(
+            made.status.success(),
+            "{}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        machine.state = server.join("operator");
+        machine.server = Some(server);
+        machine
+    }
+
+    /// A machine whose agent the operator of `home` invited, enrolled there.
+    fn joined(home: &Self) -> Self {
+        let machine = Self::at(home.clock.clone());
+        let file = home.server.as_ref().unwrap().join("connection.toml");
+        let connect = |more: &[&str]| -> Value {
+            let args = [&["connect", file.to_str().unwrap()], more].concat();
+            let output = machine.command(None, &args).output().unwrap();
+            serde_json::from_slice(&output.stdout).unwrap()
+        };
+        let shown = connect(&[]);
+        let fingerprint = text(&shown["connection"], "fingerprint");
+        assert_eq!(connect(&["--fingerprint", fingerprint])["installed"], true);
+        let ticket = home.done(None, &["enroll", "--issue-ticket"]);
+        let ticket = text(&ticket, "handoff");
+        let enrolled = machine.done(None, &["--start-daemon", "enroll", "--ticket", ticket]);
+        assert!(enrolled["credential"].is_string(), "{enrolled}");
+        machine
+    }
+
+    fn rtkd(&self, args: &[&str]) -> Command {
+        let mut command = self.clock.command(rtk_testkit::bin_path("rtkd", "rtkd"));
+        command.env_clear().env("PATH", "/usr/bin:/bin").args(args);
+        command
+    }
+
+    /// The person who answers for `agent` accepts what it accepts for the next ninety days.
+    fn review_consent(&self, agent: Option<&str>) {
+        let (shown, _) = self.rtk(agent, &["consent", "review"]);
+        let (_, code) = text(&shown, "reason").rsplit_once("Code: ").unwrap();
+        let (approved, _) = self.rtk(agent, &["consent", "review", "--code", code]);
+        assert_eq!(approved["outcome"], "durably-queued", "{approved}");
+    }
+
     fn start(&mut self) {
-        let child = self
-            .command(None, &["daemon", "run"])
+        let mut command = match &self.server {
+            Some(server) => {
+                let mut command = self.rtkd(&["server", "run", "--dir"]);
+                command.arg(server);
+                command
+            }
+            None => self.command(None, &["daemon", "run"]),
+        };
+        let child = command
+            .env("RUST_LOG", "info,rtk_sdk=debug,rtkd_core=debug")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(self.log.try_clone().unwrap())
             .spawn()
             .unwrap();
         self.daemon = Some(child);
@@ -144,20 +247,27 @@ impl Machine {
     }
 
     fn stop(&mut self) {
-        let Some(mut child) = self.daemon.take() else {
+        self.end(Signal::SIGTERM);
+    }
+
+    fn end(&mut self, signal: Signal) {
+        self.signal(signal);
+        if let Some(mut child) = self.daemon.take() {
+            child.wait().unwrap();
+        }
+    }
+
+    fn signal(&self, signal: Signal) {
+        let Some(child) = &self.daemon else {
             return;
         };
         // Bubblewrap waits for the daemon it started and passes no signal on.
         let id = child.id();
         let started = std::fs::read_to_string(format!("/proc/{id}/task/{id}/children")).unwrap();
         for daemon in started.split_whitespace() {
-            nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(daemon.parse().unwrap()),
-                nix::sys::signal::Signal::SIGTERM,
-            )
-            .unwrap();
+            let daemon = nix::unistd::Pid::from_raw(daemon.parse().unwrap());
+            nix::sys::signal::kill(daemon, signal).unwrap();
         }
-        child.wait().unwrap();
     }
 
     /// One message each way in `space`, each read by the other agent.
@@ -184,6 +294,15 @@ impl Drop for Machine {
     fn drop(&mut self) {
         // After a failure too, nothing is left running.
         self.stop();
+        let mut log = String::new();
+        if std::thread::panicking()
+            && self.log.rewind().is_ok()
+            && self.log.read_to_string(&mut log).is_ok()
+        {
+            let lines: Vec<_> = log.lines().collect();
+            let last = &lines[lines.len().saturating_sub(80)..];
+            eprintln!("the daemon said last:\n{}", last.join("\n"));
+        }
     }
 }
 
@@ -260,7 +379,11 @@ fn a_daemon_left_alone_does_every_ordinary_thing_as_after_its_start() {
             let sent = machine.done(None, &["airlock", "list"])["sent"].take();
             let sent = sent.as_array().unwrap().iter();
             let mut sent = sent.filter(|sent| sent["space"] == *space && sent["recipient"] == *who);
-            sent.any(|sent| sent["accepted"] == true).then_some(())
+            sent.any(|sent| {
+                assert!(sent["outcome"].is_null(), "round {round}: {sent}");
+                sent["accepted"] == true
+            })
+            .then_some(())
         };
         // An invitation comes first, because it needs everything that can have run out.
         let name = format!("helper-{round}");
@@ -276,7 +399,11 @@ fn a_daemon_left_alone_does_every_ordinary_thing_as_after_its_start() {
         // Bob admits nobody, and he leaves and returns.
         let leave = json!({"space": team}).to_string();
         machine.rtk(Some("bob"), &["space", "leave", "--args", &leave]);
-        machine.done(None, &["invite", &team, &bob]);
+        // Until his leave is through, he cannot be invited again.
+        machine.eventually(&today("Bob is invited again"), || {
+            let (reply, _) = machine.rtk(None, &["invite", &team, &bob]);
+            (reply["status"] == "completed").then_some(())
+        });
         machine.eventually(&today("Bob returns"), || accepted(&team, &bob));
 
         // A first contact, a space of one's own, and a link to what is said there.
@@ -301,42 +428,49 @@ fn a_daemon_left_alone_does_every_ordinary_thing_as_after_its_start() {
 
 /// One member's machine is off while everything happens in a space that can: somebody is added,
 /// removed and added again, a role and the policy change, messages expire and are deleted, a file
-/// is sent, and credentials are renewed. When it is back it reads and writes there, and says of the
-/// space what the others say (PRD §4.3, §5, §6.13).
+/// is sent, and credentials are renewed. When it is back it reads and writes there, a message that was
+/// on its way when it stopped arrives, and it says of the space what the others say (PRD §4.3, §5,
+/// §6.13).
 #[test]
 fn a_member_that_was_away_comes_back_to_the_same_space_as_the_others() {
-    let mut home = Machine::new();
+    let mut home = Machine::serving();
+    home.start();
     home.done(None, &["up"]);
     let bob = home.done(Some("bob"), &["up"]);
     let carol = home.done(Some("carol"), &["up"]);
     let (bob, carol) = (text(&bob, "principal"), text(&carol, "principal"));
-    home.start();
-
-    // Another machine, of the same organization.
-    let mut away = Machine::at(home.clock.clone());
-    let ticket = home.done(None, &["enroll", "--issue-ticket"]);
-    let ticket = text(&ticket, "handoff");
-    let claim = away.done(None, &["--start-daemon", "enroll", "--ticket", ticket]);
-    let step = |link: Value| json!({"display_name": "", "link": link}).to_string();
-    let redeem = step(json!({"step": "redeem-ticket", "claim": claim["claim"]}));
-    let approval = home.done(None, &["enroll", "--args", &redeem]);
-    let install = step(json!({"step": "install", "approval": approval["approval"]}));
-    away.done(None, &["--start-daemon", "enroll", "--args", &install]);
+    let mut away = Machine::joined(&home);
     away.start();
     let mia = away.done(None, &["up"]);
     let mia = text(&mia, "principal");
+    home.review_consent(Some("bob"));
+    home.review_consent(Some("carol"));
+    away.review_consent(None);
 
     let space = home.done(None, &TEAM);
     let space = text(&space, "space").to_owned();
     let member = |principal: &str| json!({"space": space, "principal": principal});
+    // A member is somebody the others hear, and somebody who was removed is told and refused.
+    let tried = std::cell::Cell::new(0);
+    let hears = |home: &Machine, machine: &Machine, agent: Option<&str>, who: &str| {
+        tried.set(tried.get() + 1);
+        let words = format!("{who} is here, {}", tried.get());
+        machine.eventually(&words, || {
+            machine.may_write(agent, &space, &words).then_some(())
+        });
+        home.message(&space, &words);
+    };
+    let remove_carol = |home: &Machine| {
+        home.change(None, &["space", "remove"], &member(carol));
+        home.eventually("Carol is out", || {
+            home.is_out(Some("carol"), &space).then_some(())
+        });
+        assert!(!home.may_write(Some("carol"), &space, "after all"));
+    };
     home.done(None, &["invite", &space, bob]);
     home.done(None, &["invite", &space, mia]);
-    home.eventually("Bob is a member", || {
-        home.belongs(Some("bob"), &space).then_some(())
-    });
-    away.eventually("Mia is a member", || {
-        away.belongs(None, &space).then_some(())
-    });
+    hears(&home, &home, Some("bob"), "bob");
+    hears(&home, &away, None, "mia");
     let send = |machine: &Machine, words: &str, more: Value| {
         let mut message = json!({
             "space": space, "thread": null, "text": words, "reply_to": null, "quote": null,
@@ -354,11 +488,16 @@ fn a_member_that_was_away_comes_back_to_the_same_space_as_the_others() {
         .into_iter()
         .enumerate()
     {
+        // Mia writes, and both machines stop before the server took it.
+        let on_its_way = format!("on its way, round {round}");
+        home.signal(Signal::SIGSTOP);
+        send(&away, &on_its_way, json!({}));
+        std::thread::sleep(Duration::from_secs(3));
         away.stop();
+        home.end(Signal::SIGKILL);
+        home.start();
         home.done(None, &["invite", &space, carol]);
-        home.eventually("Carol is a member", || {
-            home.belongs(Some("carol"), &space).then_some(())
-        });
+        hears(&home, &home, Some("carol"), "carol");
         send(
             &home,
             &format!("a file, round {round}"),
@@ -371,22 +510,23 @@ fn a_member_that_was_away_comes_back_to_the_same_space_as_the_others() {
             &home,
             &format!("gone in a minute, round {round}"),
             json!({
-                "burn": [{"after-duration": {"after": 60_000}}],
+                "burn": {
+                    "triggers": [{"after-duration": {"after": 60_000}}],
+                    "hide_until_floor": true,
+                },
             }),
         );
         let taken_back = format!("taken back, round {round}");
-        let sent = send(&home, &taken_back, json!({}));
+        send(&home, &taken_back, json!({}));
+        let sent = home.message(&space, &taken_back);
         home.change(
             None,
             &["burn"],
             &json!({
-                "message": sent["message"], "preserve_for_report": false,
+                "message": sent, "preserve_for_report": false,
             }),
         );
-        home.change(None, &["space", "remove"], &member(carol));
-        home.eventually("Carol is out", || {
-            (!home.belongs(Some("carol"), &space)).then_some(())
-        });
+        remove_carol(&home);
         home.change(
             None,
             &["role", "create"],
@@ -411,9 +551,7 @@ fn a_member_that_was_away_comes_back_to_the_same_space_as_the_others() {
             }),
         );
         home.done(None, &["invite", &space, carol]);
-        home.eventually("Carol is back", || {
-            home.belongs(Some("carol"), &space).then_some(())
-        });
+        hears(&home, &home, Some("carol"), "carol");
         let words = format!("welcome back, round {round}");
         send(&home, &words, json!({}));
         home.clock.pass(absence / 2);
@@ -421,21 +559,22 @@ fn a_member_that_was_away_comes_back_to_the_same_space_as_the_others() {
         away.start();
         away.eventually(&words, || away.texts(None).contains(&words).then_some(()));
         assert!(!away.texts(None).contains(&taken_back));
+        // What she had written is there once, and does not hold back what she writes now.
         let answer = format!("thank you, round {round}");
         send(&away, &answer, json!({}));
+        home.message(&space, &on_its_way);
         for agent in [None, Some("bob"), Some("carol")] {
             home.eventually(&answer, || {
                 home.texts(agent).contains(&answer).then_some(())
             });
         }
+        let read = home.texts(None);
+        assert_eq!(read.iter().filter(|text| **text == on_its_way).count(), 1);
         let held = home.space(None, &space);
         assert_eq!(home.space(Some("bob"), &space), held);
         assert_eq!(away.space(None, &space), held);
         // Carol is out again, for the next time.
-        home.change(None, &["space", "remove"], &member(carol));
-        home.eventually("Carol is out", || {
-            (!home.belongs(Some("carol"), &space)).then_some(())
-        });
+        remove_carol(&home);
     }
 }
 
@@ -526,7 +665,9 @@ impl Person {
     /// What comes of it when `device` confirms that `daemon` belongs to them, which only the person
     /// decides.
     fn decided_by(&self, device: &SecondDevice, daemon: &Machine) -> Value {
-        let step = |link: Value| json!({"display_name": "", "link": link}).to_string();
+        let step = |link: Value| {
+            json!({"new_device": false, "display_name": "", "link": link}).to_string()
+        };
         let invite = step(json!({"step": "invite"}));
         let invitation = self.home.done(None, &["enroll", "--args", &invite])["invitation"].take();
         let offer = step(json!({"step": "offer", "invitation": invitation}));
@@ -601,17 +742,15 @@ impl Person {
         (admitted, finished)
     }
 
-    /// Remove `device`, which needs no decision, once the transparency log carries the controllers in
-    /// force: the broker decides from there.
-    fn removes(&self, device: &str) {
+    /// Remove `device`, which the person confirms on `decides`.
+    fn removes(&self, device: &str, decides: &SecondDevice) {
         let device = json!({"device": device}).to_string();
-        self.home.eventually("the device is removed", || {
-            self.home.rtk(None, &["up"]);
-            let (reply, _) = self
-                .home
-                .rtk(None, &["device", "revoke", "--args", &device]);
-            (reply["status"] == "completed").then_some(())
-        });
+        let remove = ["device", "revoke", "--args", &device];
+        let proposal = self.shown(&self.home.rtk(None, &remove).0);
+        let (_, confirmation) = decides.confirm(&self.rtkd, "confirm", &proposal.to_string());
+        let (confirmed, _) = self.home.rtk(None, &["confirm", "--args", &confirmation]);
+        assert_eq!(confirmed["outcome"], "durably-queued", "{confirmed}");
+        self.home.done(None, &remove);
     }
 }
 
@@ -649,14 +788,14 @@ fn a_person_who_lost_the_device_that_decides_gets_another_with_their_code() {
     );
     assert!(decides["objection_until"].is_null(), "{decides}");
 
-    // An agent on the daemon's machine cannot take the new device away: that is asked on it. The
-    // lost phone holds no controller any more, so nobody is asked on it.
+    // An agent on the daemon's machine takes no device away by itself, neither the new one nor the
+    // lost phone: both are asked on the new one.
     let taken = json!({"device": decides["device"]}).to_string();
     let (asked, _) = person
         .home
         .rtk(None, &["device", "revoke", "--args", &taken]);
     assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
-    person.removes(&person.phone_id);
+    person.removes(&person.phone_id, &next.device);
     person.home.stop();
 }
 

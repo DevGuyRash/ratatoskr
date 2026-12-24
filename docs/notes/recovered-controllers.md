@@ -6,7 +6,7 @@ A person has one device that decides for them. When it is lost, the recovery cod
 
 | Statement | Who signs it | What it does |
 |---|---|---|
-| The recovery's announcement, which names the controller keys that take over (`RecoveryAnnouncement`, `ControllerRecovery`) | the new device and the recovery signer that admitted that same device | Opens the 72-hour window, counted from the journal's time. The old set stays in force until it ends. Then the named keys replace the whole set, whatever was changed in the meantime. |
+| The recovery's announcement, which names the controller keys that take over (`RecoveryAnnouncement`, `ControllerRecovery`) | the new device and the recovery signer that admitted that same device | Opens the 72-hour window, counted from the journal's time. The old set stays in force until it ends. Then the named keys replace the whole set, whatever was changed in the meantime. It carries the change to the next code as well (`SpentCode`), so the used one is void for everybody who knows of the new device. |
 | Where the new device stands, and that it holds each of those keys (`DeviceStanding`) | the new device and each key | Part of the same record. Without it the new device decides nothing. |
 | An objection (`DeviceControllerVeto`, `RecoveryControllerVeto`) | a device that was in the set immediately before the recovery was announced, also after a device of that recovery removed it; or the recovery signer after the code was used | The named keys never take over. The new device and whatever it linked get no high-risk right, and from here on they remove, link and replace nothing. They go on reading and writing. No other recovery takes the controllers over until this is settled. |
 | A settlement (`RecoverySettlement`) | a device that no recovery brought, together with the recovery code in force | Removes any other device, also one that objected or that decides, puts the next code in force, and settles every objection made before. |
@@ -26,11 +26,11 @@ Only the first valid announcement of a device counts, by its place in the journa
 
 ## Without a session
 
-The broker ends the sessions of a removed device at once, and the person's own device never has one. `POST /v1/recovery` (`RecoveryAppeal`) takes three things, each signed with a device key that the principal had immediately before the recovery was announced:
+The broker ends the sessions of a removed device at once, and the person's own device never has one. `POST /v1/recovery` (`RecoveryAppeal`) takes three things, each signed by a device that the principal had immediately before the recovery was announced, with the key it had then or one it rotated to since:
 
-- to read that recovery and what was objected to it;
-- an objection to it, while its window is open;
-- the removal of the device it brought, once somebody objected, from the device that holds the controllers in force.
+- to read that recovery, what was objected to it, and every other change of the device set, because a device that was away checks a recovery against the changes before it;
+- an objection to it, while its window is open; a later one is refused as expired;
+- the removal of the device it brought, once somebody objected, from the device that holds the controllers in force. It carries the principal's credential. The one journal entry is also the device's revocation: its sessions end, peers are told, and members put it out of their spaces.
 
 The broker keeps with each announcement which devices the transparency log named at that moment. A device that was removed before is not among them.
 

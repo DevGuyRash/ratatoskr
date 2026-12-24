@@ -75,7 +75,7 @@ fn message(space: SpaceId, text: &str, burn: Option<BurnTrigger>) -> MessageSend
     serde_json::from_value(json!({
         "space": space, "thread": null, "text": text, "idempotency_key": key(),
         "reply_to": null, "quote": null, "retention": null,
-        "burn": burn.map(|trigger| vec![trigger]), "derivative_policy": null,
+        "burn": burn.map(|trigger| json!({"triggers": [trigger]})), "derivative_policy": null,
     }))
     .unwrap()
 }

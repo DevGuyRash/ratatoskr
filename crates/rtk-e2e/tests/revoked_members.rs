@@ -28,6 +28,8 @@ async fn team(owner: &Daemon) -> SpaceId {
     policy.discoverability = rtk_types::Discoverability::Unlisted;
     policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
     policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
+    // Nobody can let a requester into a space that is confidential from its host in this version.
+    policy.confidentiality = rtk_types::Confidentiality::Sealed;
     let space = json!({
         "name": "team", "template": "template.team", "confidentiality": policy.confidentiality,
         "discoverability": policy.discoverability, "required_capabilities": [],
@@ -119,6 +121,120 @@ async fn a_device_its_owner_revokes_from_outside_the_space_is_removed_from_it() 
     let found = done(&alice, &["message", "search", "--args", &query]).await;
     assert_eq!(found["items"], json!([]), "{found}");
     a_stranger_joins(&alice, &alice, space).await;
+}
+
+/// The daemon that removes a device is killed once the broker took the revocation, before the other
+/// members have the signed removal. Its next start finishes that by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_that_was_cut_off_is_finished_by_the_next_start() {
+    let alice = Daemon::start().await;
+    done(&alice, &["up"]).await;
+    let place = tempfile::tempdir().unwrap();
+    let (mut bob, endpoint, _) = enrolled(&alice).await;
+    let phone = phone_of(&bob, &place.path().join("bob")).await;
+    done(&alice, &["up"]).await;
+    let laptop = another_daemon(&alice, &bob, &phone, &endpoint).await;
+    let device = attach(&laptop, &endpoint).await.device;
+    let space = team(&alice).await;
+    joins(&laptop, &alice, &json!(space)).await;
+    let (before, _) = roster(&alice, space).await;
+
+    bob.restart_with_failpoints("device.removal.revoked=crash")
+        .await;
+    attach(&bob, &endpoint).await;
+    let revoke = json!({ "device": device }).to_string();
+    let asked = reply(&bob, &["device", "revoke", "--args", &revoke]).await;
+    assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
+    let proposal = json!({"proposal": asked["proposal_id"]}).to_string();
+    let proposal = done(&bob, &["proposal", "get", "--args", &proposal]).await;
+    let (_, confirmation) = phone.confirm(bob.executable(), "confirm", &proposal.to_string());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        // The org's declaration of the phone may still be on its way.
+        let (_, said) = bob.cli_human(&["confirm", "--args", &confirmation]).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let process = &mut bob.process.as_mut().unwrap();
+        if process.child.try_wait().unwrap().is_some() {
+            let log = String::from_utf8_lossy(&process.stderr()).into_owned();
+            assert!(
+                log.contains("rtk failpoint device.removal.revoked: crash"),
+                "{log}"
+            );
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{said}");
+        attach(&bob, &endpoint).await;
+    }
+    // Alice reads Bob's journal every minute, and nothing in it takes the laptop out yet.
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    assert!(roster(&alice, space).await.1.contains(&device));
+
+    bob.restart().await;
+    assert_eq!(removed(&alice, space, device).await, before + 1);
+}
+
+/// The daemon that expels a member is killed once the broker shut it out, before the other members
+/// have the organization's word. Its next start finishes that by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expulsion_that_was_cut_off_is_finished_by_the_next_start() {
+    let mut alice = Daemon::start().await;
+    done(&alice, &["up"]).await;
+    let (carol, _, carol_up) = enrolled(&alice).await;
+    let space = team(&alice).await;
+    joins(&carol, &alice, &json!(space)).await;
+    let (before, _) = roster(&alice, space).await;
+
+    alice
+        .restart_with_failpoints("member.expulsion.revoked=crash")
+        .await;
+    done(&alice, &["up"]).await;
+    let [proposal, code] = alice.asked_to_expel(&carol_up.principal.to_string()).await;
+    alice
+        .cli_human(&["confirm", &proposal, "--code", &code])
+        .await;
+    let mut process = alice.process.take().unwrap();
+    assert!(!process.wait().await.success());
+    let log = String::from_utf8_lossy(&process.stderr()).into_owned();
+    assert!(
+        log.contains("rtk failpoint member.expulsion.revoked: crash"),
+        "{log}"
+    );
+
+    alice.restart().await;
+    done(&alice, &["up"]).await;
+    assert_eq!(removed(&alice, space, carol_up.device).await, before + 1);
+}
+
+/// The only administrator of a space is told what it leaves behind, and leaves all the same where it
+/// says so: whoever stays takes it out, although nobody there may remove anybody else (§12.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_only_administrator_leaves_a_space_to_the_others() {
+    let alice = Daemon::start().await;
+    let up = done(&alice, &["up"]).await;
+    let (bob, _, bob_up) = enrolled(&alice).await;
+    let (carol, _, carol_up) = enrolled(&alice).await;
+    let space = team(&alice).await;
+    joins(&bob, &alice, &json!(space)).await;
+    joins(&carol, &alice, &json!(space)).await;
+    let id = space.to_string();
+
+    let first = reply(&alice, &["space", "leave", &id]).await;
+    assert_eq!(first["outcome"], "policy-denied", "{first}");
+    let reason = first["reason"].as_str().unwrap();
+    assert!(reason.contains("rtk role create"), "{reason}");
+    assert!(reason.contains("--unadministered"), "{reason}");
+    assert_eq!(roster(&alice, space).await.1.len(), 3);
+
+    let left = reply(&alice, &["space", "leave", &id, "--unadministered"]).await;
+    assert_eq!(left["outcome"], "leave-pending", "{left}");
+    let device: DeviceId = serde_json::from_value(up["device"].clone()).unwrap();
+    removed(&bob, space, device).await;
+    removed(&carol, space, device).await;
+    let mut stay = roster(&bob, space).await.1;
+    let mut expected = vec![bob_up.device, carol_up.device];
+    stay.sort();
+    expected.sort();
+    assert_eq!(stay, expected);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

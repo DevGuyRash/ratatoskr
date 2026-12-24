@@ -731,9 +731,13 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
                 rtk_api::dto::SpaceConfirmation::Unchecked { source, since }
             }
         },
+        agents_held: info.agents_held.then(|| {
+            "This device never read something that was sent in this space. It may have been an emergency stop or a changed right, so its agents start nothing here. You can read and write as before. It ends by itself once another member is seen to hold the same, which they compare after the next member joins or leaves.".into()
+        }),
         verification: verification_view(info),
         introductions_held: Vec::new(),
         size_buckets: info.size_buckets.clone(),
+        removed: info.state == rtk_sdk::SpaceState::Removed,
         closed: info.closed.map(|closed| rtk_api::dto::SpaceClosed {
             by: closed.closer,
             at: closed.at,

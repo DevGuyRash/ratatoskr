@@ -270,6 +270,13 @@ fn regression_key(space: Option<SpaceId>) -> Vec<u8> {
 pub(crate) fn lost(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     tx.exists(REGRESSION, &regression_key(Some(space)))
 }
+/// Refuse what would take a position in `space` while the broker's record of it is short.
+pub(crate) fn require_whole(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
+    if lost(tx, space)? {
+        return Err(Outcome::BrokerRecordRegressed.into());
+    }
+    Ok(())
+}
 /// Where the broker's record of `space` was found to end, while that is short.
 pub(crate) fn lost_from(tx: &Tx<'_>, space: SpaceId) -> Result<Option<u64>> {
     Ok(tx
@@ -426,11 +433,12 @@ fn separation(ctx: &Ctx<'_>, space: Option<SpaceId>) -> Result<crate::Separation
         Some(space) => vec![space::load(ctx.tx, space)?],
         None => space::all(ctx.tx)?,
     };
-    Ok(spaces
+    let asked = spaces
         .iter()
         .map(|record| space::separation_for(&record.policy))
         .find(|separation| *separation == crate::Separation::Required)
-        .unwrap_or(crate::Separation::Labeled))
+        .unwrap_or(crate::Separation::Labeled);
+    crate::ceremony::own_separation(ctx, asked)
 }
 
 impl Endpoint {
@@ -513,7 +521,9 @@ impl Endpoint {
                     ),
                     TypedDecision::AcknowledgeEvidenceGap(d) => (
                         Some(Acknowledge::EvidenceGap(d.space, d.request)),
-                        separation(ctx, Some(d.space))?,
+                        // What may have happened outside cannot be taken back, and an agent may sit
+                        // in the same shell. Without this only the requests in the gap wait.
+                        crate::Separation::Required,
                     ),
                     TypedDecision::AcknowledgeRegression(d) => (
                         Some(Acknowledge::Regression(d.space)),

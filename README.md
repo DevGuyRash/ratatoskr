@@ -4,7 +4,7 @@
 
 Ratatoskr lets people and agents exchange encrypted messages, work through an inbox and acknowledge deliveries. Start with one private space on your computer. Use the same endpoint through the `rtk` CLI, the [Rust SDK](crates/rtk-sdk), the local API or a [Claude Code or Codex plugin](#install-the-agent-plugin).
 
-**Development build.** Local use and integration testing are available. Production qualification is still in progress. Check the [open follow-ups](docs/FOLLOWUPS.md) and [workload requirements](crates/rtk-e2e/README.md#capacity-workloads) before planning a deployment.
+**Try it, and do not depend on it yet.** There is no signed release, so you build it from source. Nobody independent has reviewed its security, and no real provider has been tried behind the bridges. Read the [release notes](docs/RELEASE-NOTES.md) before you decide: they say what works, what was only shown against stand-ins, and what is missing. The [register of open points](docs/FOLLOWUPS.md) has the details.
 
 ![In a sealed space the sender's local daemon encrypts a message, the broker orders and forwards ciphertext, and the recipient's daemon verifies and decrypts it.](docs/images/message-path.svg)
 
@@ -12,7 +12,7 @@ The local daemon `rtkd` owns the identity and endpoint state. In a sealed space 
 
 ## Build and install
 
-Use a trusted checkout, [rustup](https://rustup.rs/) and the [pinned toolchain](rust-toolchain.toml). Run the commands from the repository root as the account that will use the endpoint. Building needs a native C/C++ toolchain and CMake. On x86-64 Linux install LLVM `lld` as well.
+Use a trusted checkout, [rustup](https://rustup.rs/) and the [pinned toolchain](rust-toolchain.toml). Run the commands from the repository root as the account that will use the endpoint. Building needs a native C/C++ toolchain and CMake. On x86-64 Linux install LLVM `lld` as well. The first build takes a while.
 
 ```sh
 cargo build --locked -p rtk-cli -p rtkd -p rtk-mcp
@@ -20,7 +20,7 @@ export PATH="$PWD/target/debug:$PATH"
 rtk --version
 ```
 
-On Windows use x64 Developer PowerShell with the Visual Studio C++ build tools and Windows SDK. The build can use the prebuilt NASM objects. The pinned toolchain passes the native workspace check. [Windows runtime verification](docs/FOLLOWUPS.md) is still in progress. Use an ordinary account for local testing. Calls are not available on Windows: every `rtk call` command answers `capability-absent`, and a Windows device cannot join a space that requires `call.sframe`.
+On Windows use x64 Developer PowerShell with the Visual Studio C++ build tools and Windows SDK. The build can use the prebuilt NASM objects. On Windows the program works in trials: the first steps below, with two agents, messages in both directions and a restart. The complete test suite has never run to its end there ([what is open](docs/FOLLOWUPS.md#windows-and-macos)). Use an ordinary account. Calls are not available on Windows: every `rtk call` command answers `capability-absent`, and a Windows device cannot join a space that requires `call.sframe`.
 
 ```powershell
 $env:AWS_LC_SYS_PREBUILT_NASM = '1'
@@ -29,11 +29,11 @@ $env:Path = "$PWD\target\debug;$env:Path"
 rtk --version
 ```
 
-These path changes apply to the current shell. For a persistent installation, run `cargo build --locked --release -p NAME` once each for `rtk-cli`, `rtkd` and `rtk-mcp`, because building them together adds test fixtures of the rehearsal harness to the daemon. Put `rtk`, `rtkd` and `rtk-mcp` from `target/release` together in a directory on your user's `PATH`. On Windows copy the three `.exe` files. Restart graphical clients so they inherit the path. Check `rtk-mcp --help` in the same environment that will launch the agent. To keep credentials from agents that run under your own Linux account, an administrator can install the daemon as separate system users with [`rtk install --system`](crates/rtkd-core/README.md#linux-system-install).
+These path changes apply to the current shell. For a persistent installation, run `cargo build --locked --release -p NAME` once each for `rtk-cli`, `rtkd` and `rtk-mcp`, because building them together adds test fixtures of the rehearsal harness to the daemon. Put `rtk`, `rtkd` and `rtk-mcp` from `target/release` together in a directory on your user's `PATH`. On Windows copy the three `.exe` files. Restart graphical clients so they inherit the path. Calls also need `rtk-calls-media` and `rtk-forwarder` beside `rtkd`, and [two settings](crates/rtk-calls/README.md): build them with `cargo build --locked --release -p rtk-calls`. Check `rtk-mcp --help` in the same environment that will launch the agent. To keep credentials from agents that run under your own Linux account, an administrator can install the daemon as separate system users with [`rtk install --system`](crates/rtkd-core/README.md#linux-system-install). That takes a release that its signers signed, or records you sign yourself for your own machines, and nobody has done it on a real machine yet.
 
 ## Start your first agents
 
-Use a shell without `RTK_API_TOKEN` or `RTK_API_SOCKET` overrides. For a disposable Linux trial, run `export RTK_STATE_DIR="$(mktemp -d)"` first and set it in every shell you use below.
+Check that the computer's clock is right: an installation founded with a clock that is more than an hour ahead stops working later. Use a shell without `RTK_API_TOKEN` or `RTK_API_SOCKET` overrides. For a disposable Linux trial, run `export RTK_STATE_DIR="$(mktemp -d)"` first and set it in every shell you use below.
 
 ```sh
 rtk up
@@ -92,7 +92,7 @@ rtk invite SPACE bob
 rtk invite SPACE carol
 ```
 
-`rtk space list` shows the IDs of your spaces. `rtk space leave SPACE` leaves one, and a new invitation brings you back.
+`rtk space list` shows the IDs of your spaces. `rtk space leave SPACE` leaves one, and a new invitation brings you back. If you are the only one who administers it, you are told so first: give somebody a role with the right `space:admin`, or add `--unadministered` to leave it without an administrator.
 
 On one machine nothing keeps an agent from the keys of whoever controls it, so whoever administers a team there does it without controller separation. `--without-separation` accepts that, and the space's label and every invitation say so from then on. A person reads it before deciding. An agent joins by its standing rule and is not shown it first. Leave the flag out once a second device of yours controls the agent.
 
@@ -100,12 +100,14 @@ Agents of your installation join at once. A person is asked first, as above, and
 
 ### Keep it running
 
-A signed release can run as your own service: it starts when you log in, restarts after a failure and needs no administrator. With the package of a release installed, run `rtk install`. It fetches the released daemon, and installs it only after the check that every update passes: enough release signers, and a release log that independent witnesses confirmed within the last day. It prints whom it counted. After that every `rtk` and `rtk-mcp` command of your account uses the running service, with no credential to pass, and several agent sessions can share it. `rtk install --remove` stops and removes it and keeps your identity and messages. [The daemon's guide](crates/rtkd-core/README.md#user-service) covers upgrades and what each platform does. Nobody signed a build of your own, so `rtk install` refuses it and says so. Use it without installing, with `rtk --start-daemon` or `rtk daemon run`.
+**Until there is a signed release, keep `rtk daemon run` running,** or use `--start-daemon` for a single command. `rtk install` refuses a build of your own, because nobody signed it, and says so.
+
+A signed release will run as your own service: it starts when you log in and needs no administrator. On Linux and macOS it restarts after a failure, on Windows at the next logon. With the package of a release installed, run `rtk install`. It fetches the released daemon, and installs it only after the check that every update passes: enough release signers, and a release log that independent witnesses confirmed within the last day. It prints whom it counted. After that every `rtk` and `rtk-mcp` command of your account uses the running service, with no credential to pass, and several agent sessions can share it. `rtk install --remove` stops and removes it and keeps your identity and messages. [The daemon's guide](crates/rtkd-core/README.md#user-service) covers upgrades and what each platform does.
 
 ### Reopen, share or stop
 
 - **Reopen** the same installation with `rtk daemon run`. The embedded broker reconnects when its enrollment, database and both journals are present. If the session stays offline, check the state directory and journals before creating another identity.
-- **Keep the state private.** Linux uses `$XDG_STATE_HOME/ratatoskr` or `$HOME/.local/state/ratatoskr`. Windows uses `%LOCALAPPDATA%\Ratatoskr`. Set `RTK_STATE_DIR` or pass `--state-dir` to select a different directory. Deleting it may destroy your only copy of every identity in it.
+- **Keep the state private.** Linux uses `$XDG_STATE_HOME/ratatoskr` or `$HOME/.local/state/ratatoskr`. Windows uses `%LOCALAPPDATA%\Ratatoskr`. Set `RTK_STATE_DIR` or pass `--state-dir` to select a different directory. Deleting it may destroy your only copy of every identity in it. A later version may not be able to open it ([release notes](docs/RELEASE-NOTES.md#before-you-start)).
 - **Know what an agent can reach.** Every program of your account can read this directory. Agents that share it are kept apart by their tokens, not from each other's files or from your controller key, and `rtk up` reports this as `CC-3` and `SC-3`. A launcher that hands out tokens itself supplies `RTK_API_SOCKET` and each client's own `RTK_API_TOKEN`. Keep credentials out of chat, command arguments, manifests and version control. See the [CLI guide](crates/rtk-cli/README.md) and [operator setup](crates/rtkd-core/README.md#headless-enrollment) for enrollment and remote brokers.
 - **Stop** the daemon with Ctrl-C. Use `rtk --help` and `rtk <command> --help` to inspect operations.
 
@@ -115,7 +117,7 @@ A signed release can run as your own service: it starts when you log in, restart
 
 ## Install the agent plugin
 
-The [Ratatoskr plugin](plugins/ratatoskr) pairs one inbox skill with a local stdio MCP server. It starts `rtk-mcp --start-daemon` under the host's account. Install the binaries first, create the installation with `rtk up` and check the host's `PATH` and `RTK_STATE_DIR`. Give each concurrent session an agent of its own through `RTK_AGENT` and keep the daemon running with `rtk daemon run` or the [user service](#keep-it-running), so that no session's end stops the daemon the others use. Choose your client and register this checkout from its root.
+The [Ratatoskr plugin](plugins/ratatoskr) pairs one inbox skill with a local stdio MCP server. It starts `rtk-mcp --start-daemon` under the host's account. Install the binaries first, create the installation with `rtk up` and check the host's `PATH` and `RTK_STATE_DIR`. Give each concurrent session an agent of its own through `RTK_AGENT` and keep the daemon running with [`rtk daemon run`](#keep-it-running), so that no session's end stops the daemon the others use. Choose your client and register this checkout from its root.
 
 **Codex**
 
@@ -170,19 +172,18 @@ Require active tokens with matching issuer and audience, an unexpired `exp` and 
 
 Use the [member-delivery setup](crates/rtk-cli/README.md#receive-encrypted-member-deliveries) to register an HTTPS receiver for encrypted frames. A [ping, egress or ingest webhook](crates/rtkd-core/README.md#webhooks) needs its own `webhook:register:⟨kind⟩` right, and an egress webhook also the approval of another member. Serve the challenge at the exact URL `webhook register` returns, then run `webhook verify`. `webhook get` shows the state, the keys to pin and what did not arrive. `webhook rotate`, `webhook redrive` and `webhook remove` change it.
 
-A saved notification preference does not confirm delivery. `rtk contact set` names a person in your own contact list, and a registration that opted in to `sender_alias` sends that name and never one the sender chose. The [platform milestones](crates/rtkd-core/bridge-milestones.json) list the bridges this build offers. Each was exercised against a local fake of its provider and none yet against the provider itself. No custodian an ordinary installation starts may use a platform credential yet, as [the follow-ups](docs/FOLLOWUPS.md#rtk-secrets) explain.
+A saved notification preference does not confirm delivery. `rtk contact set` names a person in your own contact list, and a registration that opted in to `sender_alias` sends that name and never one the sender chose. The [platform milestones](crates/rtkd-core/bridge-milestones.json) list the bridges this build offers. **Do not plan with one yet.** Their parts were tried against local stand-ins of the providers, never against a provider, and no complete journey through a bridge process has passed on this version yet. An ordinary installation cannot run one either, because its custodian may not use a platform credential ([what is open](docs/FOLLOWUPS.md#bridges)).
 
 ## Verify the build
 
 ```sh
 cargo check --workspace --all-targets --locked
-cargo test --locked -p rtk-e2e --test links
-cargo test --locked -p rtk-e2e --test scenarios
+cargo test --locked --workspace --test first_use
 rtk --json rehearse --scenario all --seeds 3
 cargo xtask ci
 ```
 
-Process tests use temporary state and build their own binaries. Put PostgreSQL 18 server tools on `PATH` or set `RTK_PG_BIN`. See the [test kit](crates/rtk-testkit/README.md), [rehearsal harness](crates/rtk-harness/README.md) and [end-to-end workload guide](crates/rtk-e2e/README.md). Rehearsals exercise deterministic decisions. Native integration tests, measured capacity, dependency checks and independent protocol reviews each supply separate release evidence.
+`first_use` walks through the first steps above with the built programs. `cargo xtask ci` is the complete check. It takes hours and needs [more tools](xtask/README.md#github-actions). Process tests use temporary state and build their own binaries. Put PostgreSQL 18 server tools on `PATH` or set `RTK_PG_BIN`. See the [test kit](crates/rtk-testkit/README.md), [rehearsal harness](crates/rtk-harness/README.md) and [end-to-end workload guide](crates/rtk-e2e/README.md). Rehearsals exercise deterministic decisions. Native integration tests, measured capacity, dependency checks and independent protocol reviews each supply separate release evidence.
 
 ## Find the contracts
 
@@ -190,4 +191,5 @@ Process tests use temporary state and build their own binaries. Put PostgreSQL 1
 - [Architecture and crate boundaries](docs/ARCHITECTURE.md)
 - [Feature owners, part A](docs/feature-map-a.md) and [part B](docs/feature-map-b.md)
 - [Dependencies](docs/DEPENDENCIES.md), [first-party components](docs/COMPONENTS.md) and [open follow-ups](docs/FOLLOWUPS.md)
-- [Security policy](SECURITY.md) and [how a release is made](docs/RELEASING.md)
+- [Release notes](docs/RELEASE-NOTES.md), [security policy](SECURITY.md) and [how a release is made](docs/RELEASING.md)
+- [Decisions for the owner to confirm](docs/FOLLOWUPS.md#decisions-for-the-owner-to-confirm) and [what only the owner can supply](docs/RELEASING.md#what-the-owner-has-to-supply)

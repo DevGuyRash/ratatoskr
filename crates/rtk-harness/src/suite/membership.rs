@@ -240,6 +240,9 @@ pub(super) fn run(
     let substituted = sign_join_consent(signed.statement.clone(), &inviter)?;
     let mut unsigned = add.clone();
     unsigned.join_consent = None;
+    // A commit is judged at the time it was sequenced, however late a member reads it.
+    let mut late = add.clone();
+    late.sequenced_at = expiry;
     results.insert(
         "H-ADM-6",
         vec![
@@ -262,7 +265,11 @@ pub(super) fn run(
             ),
             check(
                 "consent expires at its deadline",
-                rejected(&add, expiry, AdmissionCheck::JoinConsent),
+                rejected(&late, expiry, AdmissionCheck::JoinConsent),
+            ),
+            check(
+                "a commit made before the deadline stands when it is read at the deadline",
+                validate_add_commit(&add, &policy, expiry).is_ok(),
             ),
         ],
     );

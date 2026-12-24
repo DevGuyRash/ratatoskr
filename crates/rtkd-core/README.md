@@ -107,7 +107,7 @@ Only your [second device](#second-device) confirms what a person has to decide. 
 3. On the daemon's machine, run `rtk enroll --admit-recovery <handover>`. If somebody else's daemon enrolled you, this announces the recovery and prints an `admission`: that person runs the same command with it. What comes out goes to the new device.
 4. On the new device, run `rtkd recovery finish --state-dir DIR` with that text on its input. It says until when others can object.
 
-The 72 hours count from the time the broker journaled the announcement, never from a time a device claims. Until they are over the lost device decides as before and the new one decides nothing. Then the keys of the new device replace all of your controllers, and the lost one decides nothing any more. Repeat steps 3 and 4 with the same text to see it, and then remove the lost device with `rtk device revoke`. An organization that manages your controllers keeps doing so, and a set that is contested waits for the organization's identity authority.
+The 72 hours count from the time the broker journaled the announcement, never from a time a device claims. Until they are over the lost device decides as before and the new one decides nothing. Then the keys of the new device replace all of your controllers, and the lost one decides nothing any more. Repeat steps 3 and 4 with the same text to see it, and then remove the lost device: `rtk device revoke` gives a proposal, which you confirm on the new device with `rtkd device confirm`, and the same command again removes it. An organization that manages your controllers keeps doing so, and a set that is contested waits for the organization's identity authority.
 
 Until the 72 hours are over, no device of yours has a high-risk right: nobody can invite, admit, share secrets or spend for you.
 
@@ -215,7 +215,7 @@ The Linux behavior is proved end to end [with the shipped commands](../rtk-e2e/t
 
 ## Secrets through the local API
 
-`secret.use` performs one operation of a bound-use adapter for the caller: `{space, request, handle, use_name, args: {parameters, content_base64?}, deadline}` (`secret_use`, PRD §7.11). It needs SC-1 or SC-2 custody and an activated secret. An operation with an external effect is journaled under `request` before the custodian is asked, so the same call again reads its outcome, whatever changed since, and never causes a second effect. Once the use began, an error is `outcome-unknown` and never a refusal. Contained and veiled uses, and provider calls that reserve against a budget ledger, run through `rtk run`.
+`secret.use` performs one operation of a bound-use adapter for the caller: `{space, request, handle, use_name, args: {parameters, content_base64?}, deadline}` (`secret_use`, PRD §7.11). It needs an activated secret and SC-2 custody, which only the [Linux system install](#linux-system-install) can have in this version. An operation with an external effect is journaled under `request` before the custodian is asked, so the same call again reads its outcome, whatever changed since, and never causes a second effect. Once the use began, an error is `outcome-unknown` and never a refusal. Contained and veiled uses, and provider calls that reserve against a budget ledger, run through `rtk run`.
 
 ## Local API and supervised roles
 

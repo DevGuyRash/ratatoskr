@@ -1206,3 +1206,25 @@ fn reconciled_not_done_keeps_ledger_not_occurred_until_new_attempt() {
         Outcome::SignatureInvalid
     );
 }
+
+/// A right that is gone ends a delivery at once, also while its author's decision is out of date.
+#[test]
+fn a_definite_refusal_decides_over_what_is_only_stale() {
+    let stale = EgressAuthorization {
+        author_consent: Err(Outcome::PolicyStaleSyncRequired),
+        network: Err(Outcome::PolicyInputStale),
+        ..auth()
+    };
+    assert_eq!(
+        authorize_egress(&stale),
+        AuthorizationDecision::Deferred(Outcome::PolicyStaleSyncRequired)
+    );
+    let gone = EgressAuthorization {
+        authority: Err(Outcome::PolicyDenied),
+        ..stale
+    };
+    assert_eq!(
+        authorize_egress(&gone),
+        AuthorizationDecision::Rejected(Outcome::PolicyDenied)
+    );
+}

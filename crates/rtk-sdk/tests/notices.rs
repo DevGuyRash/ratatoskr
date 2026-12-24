@@ -318,6 +318,27 @@ async fn ordinary_sessions_apply_notices_in_order_and_skip_bad_join_payloads() {
     let mut policy = rtk_broker::SpacePolicy::new_private(member.principal);
     grant_link_rights(&mut policy);
     policy.generation = Generation(2);
+    // The broker dates what it sequences in order (§18.5), whatever order it arrives in.
+    let second = notice(
+        &pki,
+        space,
+        2,
+        Notice::JoinRequest {
+            requester: PrincipalId::from_bytes([172; 16]),
+            request: RequestId::from_bytes([173; 16]),
+            sealed: vec![0xff],
+        },
+    );
+    let third = notice(
+        &pki,
+        space,
+        3,
+        Notice::BudgetSettled {
+            request: RequestId::from_bytes([174; 16]),
+            ledger: "notice-test".into(),
+            settlement: rtk_broker::budget::Settlement::Usage { actual: 0 },
+        },
+    );
     let later = notice(&pki, space, 4, Notice::Policy(Box::new(policy)));
     // A notice past a gap cannot acknowledge missing deliveries.
     member
@@ -330,32 +351,8 @@ async fn ordinary_sessions_apply_notices_in_order_and_skip_bad_join_payloads() {
         Seq(1)
     );
     frames.send(later).await.unwrap();
-    frames
-        .send(notice(
-            &pki,
-            space,
-            2,
-            Notice::JoinRequest {
-                requester: PrincipalId::from_bytes([172; 16]),
-                request: RequestId::from_bytes([173; 16]),
-                sealed: vec![0xff],
-            },
-        ))
-        .await
-        .unwrap();
-    frames
-        .send(notice(
-            &pki,
-            space,
-            3,
-            Notice::BudgetSettled {
-                request: RequestId::from_bytes([174; 16]),
-                ledger: "notice-test".into(),
-                settlement: rtk_broker::budget::Settlement::Usage { actual: 0 },
-            },
-        ))
-        .await
-        .unwrap();
+    frames.send(second).await.unwrap();
+    frames.send(third).await.unwrap();
     eventually(&member.endpoint, || async {
         member.endpoint.space_info(space).await.unwrap().cursor == Seq(4)
     })
@@ -577,6 +574,7 @@ async fn join_notice_retries_recover_inputs_and_bound_attempts_without_holding_t
 
     // Repeated refreshes cannot keep an unknown requester in the retry set indefinitely.
     let unknown = Member::enroll(&pki, 179, rtk_proto::PrincipalKind::Human).await;
+    not_in_the_log(&pki, &unknown).await;
     let exhausted = RequestId::from_bytes([182; 16]);
     let sealed = unknown
         .endpoint

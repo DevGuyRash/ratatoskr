@@ -151,7 +151,10 @@ pub(crate) fn take_on_reissued(
     expulsion: Signed<Expulsion>,
 ) -> Result<()> {
     let root = crate::trust::root(ctx, expulsion.statement.org)?;
-    Expulsion::verify(&expulsion, authority, &root, ctx.now)?;
+    // The certificate may have run out before this device came to pin it. Whether the word counts is
+    // asked again whenever it is read.
+    let last = crate::trust::last_valid(authority);
+    Expulsion::verify(&expulsion, authority, &root, last)?;
     let principal = expulsion.statement.principal;
     ctx.tx.put(
         REISSUED,
@@ -169,17 +172,77 @@ fn reason(ctx: &Ctx<'_>, member: &DeviceCertificate) -> Result<Option<DepartureR
     let Some(facts) = crate::facts::load(tx, member.principal)? else {
         return Ok(None);
     };
-    // Rebuilding the set checks every signature in it, so only where it can matter.
+    let removed = removal_of(ctx, &facts, member.device)?;
+    Ok(removed.map(|_| DepartureReason::DeviceRemoved))
+}
+
+/// When the statement that removed `device` from its principal's set says it did, if one counts.
+fn removal_of(
+    ctx: &Ctx<'_>,
+    facts: &crate::PrincipalFacts,
+    device: DeviceId,
+) -> Result<Option<Timestamp>> {
     let named = facts
         .removals
         .iter()
-        .any(|removal| removal.removal.statement.device == member.device);
-    let removed = named
-        && facts
-            .device_set_with_trust(tx, ctx.now, trust)?
-            .device(member.device)
-            .is_some_and(|device| !device.is_active());
-    Ok(removed.then_some(DepartureReason::DeviceRemoved))
+        .map(|removal| &removal.removal.statement)
+        .find(|removal| removal.device == device);
+    // Rebuilding the set checks every signature in it, so only where it can matter.
+    let Some(removal) = named else {
+        return Ok(None);
+    };
+    let removed = facts
+        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
+        .device(device)
+        .is_some_and(|device| !device.is_active());
+    Ok(removed.then_some(removal.removed_at))
+}
+
+/// When what descends from `device` of `principal` ended with it (§4.7): where the identity journal
+/// holds the first signed word, read here, that takes the device or the principal away. The journal
+/// says it before any commit takes them out of a space, and some spaces have nobody who may commit.
+/// About a principal this endpoint holds nothing of it cannot tell, which is a refusal.
+pub(crate) fn revoked_at(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    device: DeviceId,
+) -> Result<Option<Timestamp>> {
+    let (tx, trust) = (ctx.tx, &ctx.inner.trust);
+    let facts = crate::facts::load(tx, principal)?.ok_or(rtk_types::Outcome::NotAdmitted)?;
+    let mut journal = crate::identity_journal::journal_entries(tx, principal, true)?;
+    journal.extend(crate::identity_journal::journal_entries(
+        tx, principal, false,
+    )?);
+    let first = |is: &dyn Fn(&IdentityRecord) -> bool| {
+        let entries = journal.iter();
+        let named =
+            entries.filter(|entry| matches!(&entry.event, IdentityEvent::Record(r) if is(r)));
+        named.map(|entry| entry.sequenced_at).min()
+    };
+    let mut ends = Vec::new();
+    if let Some(stated) = removal_of(ctx, &facts, device)? {
+        let journaled = first(&|record| {
+            matches!(
+                record,
+                IdentityRecord::DeviceSet(rtk_identity::DeviceSetChange::Removed { removal, .. })
+                    if removal.statement.device == device
+            )
+        });
+        ends.push(journaled.unwrap_or(stated));
+    }
+    if expelled(tx, trust, ctx.now, principal)? {
+        let journaled = first(&|record| matches!(record, IdentityRecord::Expulsion { .. }));
+        let stated = words(tx, principal)?;
+        let stated = stated.iter().map(|(word, _)| word.statement.at).min();
+        ends.extend(journaled.or(stated));
+    }
+    // A principal that its org issued anew stands no more once nobody can object to that (§4.6).
+    if first(&|record| matches!(record, IdentityRecord::Recovery { .. })).is_some() {
+        ends.extend(crate::identity_journal::reissued_at(
+            tx, trust, ctx.now, principal,
+        )?);
+    }
+    Ok(ends.into_iter().min())
 }
 
 fn departures(ctx: &Ctx<'_>, roster: &[DeviceCertificate]) -> Result<Vec<Departure>> {
@@ -274,7 +337,7 @@ impl Endpoint {
             if !space::load(ctx.tx, space)?.is_operational() {
                 return Ok(Vec::new());
             }
-            let roster = space::roster(ctx, space)?;
+            let roster = space::shown_roster(ctx, space)?;
             departures(ctx, &roster)
         })
         .await

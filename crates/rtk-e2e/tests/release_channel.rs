@@ -18,6 +18,8 @@ mod user_service;
 struct Channel {
     served: Arc<Mutex<Vec<u8>>>,
     configuration: ReleaseConfiguration,
+    /// Until somebody asks for a package. That first download is slow.
+    first_download: Arc<std::sync::atomic::AtomicBool>,
     cancel: tokio_util::sync::CancellationToken,
     server: tokio::task::JoinHandle<()>,
 }
@@ -40,6 +42,7 @@ impl Channel {
         let cancel = tokio_util::sync::CancellationToken::new();
         let shutdown = cancel.clone();
         let first_download = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let unasked = first_download.clone();
         let server = tokio::spawn(async move {
             let mut tasks = tokio::task::JoinSet::new();
             loop {
@@ -72,6 +75,7 @@ impl Channel {
         Self {
             served,
             configuration,
+            first_download: unasked,
             cancel,
             server,
         }
@@ -111,7 +115,27 @@ async fn native_installer_verifies_delivered_bytes_and_persisted_downgrade_autho
             .arg(&installed);
         cmd
     };
-    let accepted = run().output().await.unwrap();
+    let update = tokio::spawn(run().output());
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while channel
+            .first_download
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the first update asks for its package");
+    // Two updates of one installation could put an older release over a newer one, so the second
+    // is refused while the first is anywhere between its download and its end.
+    let second = run().output().await.unwrap();
+    let said = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        !second.status.success() && said.contains("another update of this installation"),
+        "{said}"
+    );
+    assert!(!installed.exists());
+    let accepted = update.await.unwrap().unwrap();
     assert!(
         accepted.status.success(),
         "{}",

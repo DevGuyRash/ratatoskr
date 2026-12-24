@@ -20,7 +20,7 @@ use deployment::Deployment;
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{Frame, FrameTransport, PrincipalKind, TransportError};
 use rtk_sdk::{BrokerClient, Connector, OutboxStatus, SpaceKind, WssConnector};
-use rtk_types::{HasOutcome, MessageRef, Outcome, SpaceId};
+use rtk_types::{DurationMs, HasOutcome, MessageRef, Outcome, SpaceId};
 use sdk::{Member, WAIT, close_broker_client, eventually, introduce};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -101,11 +101,193 @@ async fn a_use_applies_a_burn_this_device_was_never_told_of() {
     burn(&alice, &a, target).await;
     bob.endpoint.body(target).await.unwrap();
     b.refresh_use_authority().await.unwrap();
-    let gone = bob.endpoint.body(target).await.unwrap_err();
-    assert_eq!(gone.outcome(), Outcome::TargetBurned);
+    // Whether the burn was authorized shows only in the log, which this session has not read:
+    // the message is hidden until then, and not called burned.
+    let hidden = bob.endpoint.body(target).await.unwrap_err();
+    assert_eq!(hidden.outcome(), Outcome::NotVisible);
+    b.flush();
+    eventually(&bob.endpoint, || async {
+        let gone = bob.endpoint.body(target).await.unwrap_err();
+        gone.outcome() == Outcome::TargetBurned
+    })
+    .await;
     assert_eq!(count(&records(&bob), PENDING), 0);
     close_broker_client(a).await;
     close_broker_client(b).await;
+}
+
+/// The client the phone library starts comes back to a space it already had: it reads what it missed
+/// there, and what it writes goes out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_starts_sending_works_on_in_the_spaces_it_had() {
+    let world = Deployment::start().await;
+    let alice = member(&world, 7341).await;
+    let bob = member(&world, 7342).await;
+    introduce(&alice, &bob).await;
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let template = world.pki.template(SpaceTemplate::Team);
+    let created = alice.endpoint.create_space(template, SpaceKind::Group);
+    let space = created.await.unwrap();
+    world.publish(&alice, &a, space).await;
+    b.flush();
+    world.join(&alice, &a, &bob, space).await;
+    let grown = alice.endpoint.acknowledge_membership(space, None);
+    grown.await.unwrap();
+    close_broker_client(b).await;
+    let missed = sent(&alice, &a, space).await;
+
+    let b = BrokerClient::start(bob.endpoint.clone(), world.connector());
+    b.connected(WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.body(missed).await.is_ok()
+    })
+    .await;
+    let written = sent(&bob, &b, space).await;
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.body(written).await.is_ok()
+    })
+    .await;
+    b.close().await;
+    close_broker_client(a).await;
+}
+
+/// Bob wrote something while he was away, and more happened than one read brings: at the end of it Alice
+/// took his right to write. What he wrote does not leave before he has read that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_leaves_before_the_last_page_was_read() {
+    let world = Deployment::start().await;
+    let alice = member(&world, 7361).await;
+    let bob = member(&world, 7362).await;
+    introduce(&alice, &bob).await;
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let template = world.pki.template(SpaceTemplate::Team);
+    let created = alice.endpoint.create_space(template, SpaceKind::Group);
+    let space = created.await.unwrap();
+    world.publish(&alice, &a, space).await;
+    b.flush();
+    world.join(&alice, &a, &bob, space).await;
+    let grown = alice.endpoint.acknowledge_membership(space, None);
+    grown.await.unwrap();
+    close_broker_client(b).await;
+    let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
+    let waiting = bob.endpoint.send_text(space, thread, "too late".into());
+    let waiting = waiting.await.unwrap();
+
+    // One read brings 256 items at most.
+    for _ in 0..300 {
+        sent(&alice, &a, space).await;
+    }
+    let rules = rtk_sdk::AuthorityRules {
+        rights: Some([rtk_policy::Right::new("read").unwrap()].into()),
+        ..Default::default()
+    };
+    let change = alice
+        .endpoint
+        .publish_authority(space, bob.principal, rules)
+        .await;
+    let taken = a.wait_accepted(change.unwrap(), WAIT).await.unwrap();
+
+    let b = BrokerClient::start(bob.endpoint.clone(), world.connector());
+    b.connected(WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= taken
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let status = bob.endpoint.outbox_status(waiting).await.unwrap();
+    assert!(
+        !matches!(status, OutboxStatus::Accepted { .. }),
+        "{status:?}"
+    );
+    b.close().await;
+    close_broker_client(a).await;
+}
+
+/// Bob's machine slept for a while. What Alice asked for meanwhile counts when it wakes: his device
+/// reads the authority feeds again before it reads the request (§5.1). Carol's device never reads
+/// them. It takes the request as it did before, and reads on in the space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_sent_while_a_device_slept_counts_when_it_wakes() {
+    let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+    let world = Deployment::start_on(std::sync::Arc::new(clock.clone())).await;
+    let alice = member(&world, 7361).await;
+    let bob = member(&world, 7362).await;
+    let carol = member(&world, 7363).await;
+    for (one, other) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
+        introduce(one, other).await;
+    }
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let c = world.client(&carol).await;
+    let space = world.team((&alice, &a), &[(&bob, &b), (&carol, &c)]).await;
+    b.refresh_authority().await.unwrap();
+    close_broker_client(b).await;
+    close_broker_client(c).await;
+
+    clock.advance(DurationMs::from_mins(6));
+    a.refresh_authority().await.unwrap();
+    let right = rtk_policy::Right::new("send").unwrap();
+    let hour = DurationMs::from_hours(1);
+    let key = alice.endpoint.device_key();
+    let capability = alice
+        .endpoint
+        .grant_capability(space, key, [right].into(), hour);
+    let request = rtk_sdk::RequestSpec {
+        space,
+        thread: alice.endpoint.space_info(space).await.unwrap().main_thread,
+        op: "send".into(),
+        args: Vec::new(),
+        capability: capability.await.unwrap(),
+        deadline: alice.endpoint.now().saturating_add(hour),
+        parent: None,
+        audience: rtk_proto::Audience::ThreadSubscribers,
+        wake: rtk_types::WakeLevel::None,
+        wake_targets: Default::default(),
+    };
+    let (id, _) = alice.endpoint.request(request).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let asked = alice.endpoint.sent_ref(id).await.unwrap();
+    let after = sent(&alice, &a, space).await;
+    clock.advance(DurationMs::from_mins(4));
+
+    let b = BrokerClient::start(bob.endpoint.clone(), world.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), world.connector());
+    for member in [&bob, &carol] {
+        eventually(&member.endpoint, || async {
+            member.endpoint.body(after).await.is_ok()
+        })
+        .await;
+    }
+    let history = bob.endpoint.history(space).await.unwrap();
+    let row = history.iter().find(|row| row.message == asked).unwrap();
+    assert_eq!(row.status, rtk_sdk::HistoryStatus::Validated);
+    close_broker_client(a).await;
+    b.close().await;
+    c.close().await;
+}
+
+/// The log of keys could not be checked for once, and that takes its head away at once. Whoever keeps
+/// the device ready sees that the feeds have to be read again, however young the rest of them is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_log_that_cannot_be_checked_leaves_nobody_waiting_for_the_next_regular_read() {
+    let world = Deployment::start().await;
+    let alice = member(&world, 7351).await;
+    let a = world.client(&alice).await;
+    solo(&world, &alice, &a).await;
+    a.refresh_authority().await.unwrap();
+    alice.endpoint.require_fresh_authority().await.unwrap();
+    assert!(!alice.endpoint.authority_due().await.unwrap());
+
+    alice.endpoint.monitoring_unavailable().await.unwrap();
+    let refused = alice.endpoint.require_fresh_authority().await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyInputStale);
+    assert!(alice.endpoint.authority_due().await.unwrap());
+    a.refresh_authority().await.unwrap();
+    alice.endpoint.require_fresh_authority().await.unwrap();
+    assert!(!alice.endpoint.authority_due().await.unwrap());
+    close_broker_client(a).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -255,6 +437,23 @@ async fn a_replay_leaves_a_burn_heard_of_after_it_asked_waiting() {
     a.connected(WAIT).await.unwrap();
     a.synchronize_burns().await.unwrap();
     assert_eq!(count(&records(&alice), PENDING), 1);
+    a.close().await;
+}
+
+/// PRD §5: the client of an app that embeds the library is started once, with nothing to prepare. It
+/// catches up with what its spaces hold, and what waits goes out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_started_for_an_app_catches_up_and_sends() {
+    let world = Deployment::start().await;
+    let alice = member(&world, 4871).await;
+    let a = world.client(&alice).await;
+    let space = solo(&world, &alice, &a).await;
+    sent(&alice, &a, space).await;
+    close_broker_client(a).await;
+
+    let a = BrokerClient::start(alice.endpoint.clone(), world.connector());
+    a.connected(WAIT).await.unwrap();
+    sent(&alice, &a, space).await;
     a.close().await;
 }
 

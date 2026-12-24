@@ -907,8 +907,50 @@ pub(crate) mod enabled {
         copies
     }
 
-    /// A decision a bridge asks of this principal: the link of an account, or an operation.
+    /// The refusal of a proposal this daemon does not hold while it cannot ask for a bridge's.
+    const UNASKED: &str = "This daemon knows no such proposal, and it cannot reach the broker now to ask whether a bridge made it. Try again once it is connected.";
+
+    /// A decision a bridge asks of this principal: the link of an account, or an operation. `None`
+    /// is a definite no: while a broker that could know of one is out of reach, that is the refusal.
     pub(crate) async fn proposal(
+        context: &DispatchContext,
+        runtime: &EndpointRuntime,
+        id: rtk_types::ProposalId,
+    ) -> Result<Option<rtk_proto::Proposal>> {
+        use rtk_sdk::ClientStatus::{Connecting, Disconnected};
+        let found = match runtime.sequencer().await {
+            Ok(_) => find_proposal(context, runtime, id).await,
+            Err(_) => Ok(None),
+        };
+        let status = runtime.broker_status().await;
+        if matches!(found, Ok(Some(_)))
+            || !matches!(status, None | Some(Connecting | Disconnected(_)))
+        {
+            return found;
+        }
+        let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
+        let mut has_broker = status.is_some() || runtime.remote_broker(&config)?.is_some();
+        let endpoint = runtime.endpoint();
+        for space in endpoint.spaces().await.map_err(domain)? {
+            if endpoint.space_info(space).await.map_err(domain)?.state
+                == rtk_sdk::SpaceState::Active
+                && !endpoint
+                    .bridge_attachments(space)
+                    .await
+                    .map_err(domain)?
+                    .is_empty()
+            {
+                // An embedded broker that is stopped leaves the bridges it served.
+                has_broker = true;
+            }
+        }
+        if has_broker {
+            return Err(Error::refused(Outcome::TargetUnavailable, UNASKED));
+        }
+        Ok(None)
+    }
+
+    async fn find_proposal(
         context: &DispatchContext,
         runtime: &EndpointRuntime,
         id: rtk_types::ProposalId,

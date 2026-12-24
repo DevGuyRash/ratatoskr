@@ -124,6 +124,8 @@ struct Inner<P, J> {
     /// marked `evidence-gap`.
     serve_evidence: AtomicBool,
     gaps: StdMutex<BTreeSet<rtk_types::RequestId>>,
+    /// What it shows endpoints in place of its evidence journal.
+    shown_journal: StdMutex<Option<Vec<rtk_proto::JournalEntry>>>,
     after_attempt: StdMutex<Option<(rtk_env::ManualClock, DurationMs)>>,
     /// A broker that does not fence results (hostile or faulty), so endpoints' own checks show.
     unfenced_results: AtomicBool,
@@ -134,11 +136,15 @@ struct Inner<P, J> {
     quorum_answers:
         StdMutex<std::collections::VecDeque<Result<rtk_broker::quorum::QuorumDecision, Outcome>>>,
     fence_next: AtomicU64,
+    refuse_after_acceptance: AtomicBool,
     told: StdMutex<BTreeMap<SpaceId, Told>>,
     /// How many more cursor reads of a space are refused.
     unreadable: StdMutex<BTreeMap<SpaceId, u64>>,
     send_attempts: AtomicU64,
     hold_overloads: AtomicBool,
+    /// The devices no commit may say it removes, and how many such commits were refused.
+    kept: StdMutex<BTreeSet<DeviceId>>,
+    refused_removals: AtomicU64,
     keys: StdMutex<BTreeMap<DeviceId, VerifyingKey>>,
     /// The principals whose identity journals were read, in order, with the org each read named
     /// and the position it read after.
@@ -214,6 +220,7 @@ where
                 withhold_evidence: AtomicBool::new(false),
                 serve_evidence: AtomicBool::new(false),
                 gaps: StdMutex::new(BTreeSet::new()),
+                shown_journal: StdMutex::new(None),
                 after_attempt: StdMutex::new(None),
                 unfenced_results: AtomicBool::new(false),
                 accepted: AtomicU64::new(0),
@@ -221,10 +228,13 @@ where
                 overload_sends: AtomicU64::new(0),
                 quorum_answers: StdMutex::default(),
                 fence_next: AtomicU64::new(0),
+                refuse_after_acceptance: AtomicBool::new(false),
                 told: StdMutex::default(),
                 unreadable: StdMutex::default(),
                 send_attempts: AtomicU64::new(0),
                 hold_overloads: AtomicBool::new(false),
+                kept: StdMutex::default(),
+                refused_removals: AtomicU64::new(0),
                 keys: StdMutex::new(BTreeMap::new()),
                 identity_reads: StdMutex::new(Vec::new()),
                 identity_signer: StdMutex::new(None),
@@ -251,18 +261,53 @@ where
         assert!(!reply.is::<Refused>(), "the journal takes the event");
     }
 
+    /// Show endpoints a journal of its own signing that never had what `left_out` names.
+    pub async fn show_a_journal_without(&self, space: SpaceId, left_out: rtk_types::RequestId) {
+        let mut head = rtk_proto::JournalHead::genesis(Scope::Space(space));
+        let mut entries = Vec::new();
+        for entry in self.evidence_entries(space).await {
+            let request = match EvidenceEvent::from_body(entry.body()).unwrap() {
+                EvidenceEvent::Attempt(event) => event.record().statement.request_id,
+                EvidenceEvent::Outcome(outcome) => outcome.statement.request_id,
+                EvidenceEvent::Reconciliation(record) => record.statement.request_id,
+                EvidenceEvent::ApprovalConsumption(consumption) => consumption.request_id,
+            };
+            if request != left_out {
+                let entry = rtk_proto::JournalEntry::after(
+                    &head,
+                    entry.generation(),
+                    entry.dedup_key(),
+                    entry.body().to_vec(),
+                )
+                .unwrap();
+                head = entry.head();
+                entries.push(entry);
+            }
+        }
+        *self.inner.shown_journal.lock().unwrap() = Some(entries);
+    }
+
     async fn evidence_page(
         &self,
         query: &rtk_broker::endpoint_evidence::SyncRequest,
     ) -> rtk_broker::endpoint_evidence::EvidencePage {
         let scope = Scope::Space(query.space);
-        let journal = &self.inner.journal;
-        let head = journal.head(scope).await.unwrap();
+        let shown = self.inner.shown_journal.lock().unwrap().clone();
+        let (entries, head) = match shown {
+            Some(entries) => {
+                let head = entries.last().unwrap().head();
+                let mut entries = entries;
+                entries.retain(|entry| entry.position() > query.after);
+                (entries, head)
+            }
+            None => {
+                let journal = &self.inner.journal;
+                let entries = journal.read_from(scope, query.after + 1, 128).await;
+                (entries.unwrap(), journal.head(scope).await.unwrap())
+            }
+        };
         rtk_broker::endpoint_evidence::EvidencePage {
-            entries: journal
-                .read_from(scope, query.after + 1, 128)
-                .await
-                .unwrap(),
+            entries,
             head: Signed::sign(
                 rtk_broker::endpoint_evidence::EvidenceHead {
                     space: query.space,
@@ -345,6 +390,13 @@ where
             .store(true, Ordering::SeqCst);
     }
 
+    /// The next acceptance is sequenced and shown to its sender, and answered with a refusal.
+    pub fn refuse_after_next_acceptance(&self) {
+        self.inner
+            .refuse_after_acceptance
+            .store(true, Ordering::SeqCst);
+    }
+
     /// Take evidence appends and never acknowledge them (a stalled or hostile journal).
     pub fn withhold_evidence_acks(&self) {
         self.inner.withhold_evidence.store(true, Ordering::SeqCst);
@@ -383,6 +435,16 @@ where
     pub fn overload_sends(&self, count: u64, hold: bool) {
         self.inner.overload_sends.store(count, Ordering::SeqCst);
         self.inner.hold_overloads.store(hold, Ordering::SeqCst);
+    }
+
+    /// Refuse every commit that says it removes one of `devices`, as the broker does where its
+    /// sender has no right to and they did not ask for it, until told otherwise.
+    pub fn keep(&self, devices: &[DeviceId]) {
+        *self.inner.kept.lock().unwrap() = devices.iter().copied().collect();
+    }
+
+    pub fn refused_removals(&self) -> u64 {
+        self.inner.refused_removals.load(Ordering::SeqCst)
     }
 
     pub fn send_attempts(&self) -> u64 {
@@ -1022,6 +1084,25 @@ where
             }
             return Some(out);
         }
+        // A commit that says whom it adds and removes is sequenced like any other: who may make it
+        // the members decide, and the real broker's checks have their own tests.
+        let frame = if frame.is::<rtk_broker::wire::MembershipCommit>() {
+            let commit: rtk_broker::wire::MembershipCommit = frame.open().ok()?;
+            let kept = self.inner.kept.lock().unwrap().clone();
+            if commit.removes.iter().any(|device| kept.contains(device)) {
+                self.inner.refused_removals.fetch_add(1, Ordering::SeqCst);
+                let outcome = Outcome::PolicyDenied;
+                return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).unwrap()]);
+            }
+            let send = SendMessage {
+                header: commit.header,
+                mls: commit.mls,
+                device_generation: commit.device_generation,
+            };
+            Frame::wrap(frame.corr, &send).unwrap()
+        } else {
+            frame
+        };
         if (frame.is::<SendMessage>() || frame.is::<SpaceCreate>())
             && self
                 .inner
@@ -1068,7 +1149,26 @@ where
                     handle.spaces.insert(send.header.statement.space);
                 }
             }
+            let (header, mls) = (send.header.clone(), send.mls.clone());
             let reply = self.sequence(Some(session), device, frame.corr, send).await;
+            if reply.is::<SendAccepted>()
+                && self
+                    .inner
+                    .refuse_after_acceptance
+                    .swap(false, Ordering::SeqCst)
+            {
+                let accepted: SendAccepted = reply.open().unwrap();
+                let shown = Deliver {
+                    annotation: accepted.annotation,
+                    header,
+                    mls,
+                };
+                let outcome = Outcome::PolicyDenied;
+                return Some(vec![
+                    Frame::wrap(0, &shown).unwrap(),
+                    Frame::wrap(frame.corr, &Refused { outcome }).unwrap(),
+                ]);
+            }
             if reply.is::<SendAccepted>()
                 && self
                     .inner

@@ -11,6 +11,10 @@
 ;; then the input unchanged. It is written for the first occurrence, and again for the 4th, 8th,
 ;; 16th and every further doubling, which the endpoint escalates. Other occurrences only count.
 ;; Returns the occurrence count.
+;;
+;; The daemon ships `error-watcher.wasm`, which the `wat` crate assembles from this file. After a
+;; change here, `RTK_BLESS_GOLDEN=1 cargo test -p rtk-wasm --test error_watcher` writes it again;
+;; without the variable the same test fails while the two differ.
 (module
   (import "rtk" "plaintext_len" (func $plaintext_len (param i64 i64 i64) (result i64)))
   (import "rtk" "plaintext_read" (func $plaintext_read (param i64 i64 i64) (result i64)))

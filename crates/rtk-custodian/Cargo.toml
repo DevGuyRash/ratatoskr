@@ -140,7 +140,7 @@ required-features = ["adapter-crypto", "adapter-decrypt", "test-support"]
 
 [[test]]
 name = "relay"
-required-features = ["test-support"]
+required-features = ["adapter-crypto", "test-support"]
 
 [[test]]
 name = "custody"

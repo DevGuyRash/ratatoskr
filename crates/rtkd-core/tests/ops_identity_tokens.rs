@@ -530,8 +530,27 @@ pub(crate) struct OrderedReceipts {
     franking: rtk_crypto::BrokerFrankingKey,
     next: u64,
     log: Vec<rtk_proto::Deliver>,
+    /// Where the log stands that the fixture's lookups come from.
+    kt: rtk_proto::KtTreeHead,
 }
 impl OrderedReceipts {
+    /// Start `runtime`'s own broker. Its log is not the one [`static_kt`] pins, so each round in
+    /// which the daemon asks it takes the freshness of the log away. It stops asking here, and the
+    /// broker's key says once more where the pinned log stands.
+    pub(crate) async fn start_broker(&self, runtime: &EndpointRuntime) {
+        runtime.start_embedded_broker().await.unwrap();
+        runtime.stop_monitoring().await;
+        let feeds = rtk_sdk::AuthorityFeeds {
+            kt_head: Some(self.kt),
+            kt_at: Some(runtime.endpoint().now()),
+            ..Default::default()
+        };
+        runtime
+            .endpoint()
+            .apply_feeds(rtk_proto::Signed::sign(feeds, &self.key).unwrap())
+            .await
+            .unwrap();
+    }
     async fn drain(&mut self, sender: &rtk_sdk::Endpoint, recipient: Option<&rtk_sdk::Endpoint>) {
         for _ in 0..128 {
             let batch = sender.outbox_batch(128).await.unwrap();
@@ -801,12 +820,20 @@ async fn leaving_stops_send_and_processing_and_a_peer_consumes_the_self_remove()
         )
     };
     refuse(
-        bob.call::<ops::SpaceLeave>(&SpaceRequest { space }).await,
+        bob.call::<ops::SpaceLeave>(&SpaceLeaveRequest {
+            space,
+            leave_unadministered: true,
+        })
+        .await,
         Outcome::LeavePending,
     );
     let leave = b.request_space_leave(space).await.unwrap();
     refuse(
-        bob.call::<ops::SpaceLeave>(&SpaceRequest { space }).await,
+        bob.call::<ops::SpaceLeave>(&SpaceLeaveRequest {
+            space,
+            leave_unadministered: true,
+        })
+        .await,
         Outcome::LeavePending,
     );
     assert_eq!(
@@ -891,12 +918,22 @@ async fn a_non_admin_peer_commits_the_creators_self_remove() {
         )
     };
     refuse(
-        alice.call::<ops::SpaceLeave>(&SpaceRequest { space }).await,
+        alice
+            .call::<ops::SpaceLeave>(&SpaceLeaveRequest {
+                space,
+                leave_unadministered: true,
+            })
+            .await,
         Outcome::LeavePending,
     );
     let leave = b.request_space_leave(space).await.unwrap();
     refuse(
-        alice.call::<ops::SpaceLeave>(&SpaceRequest { space }).await,
+        alice
+            .call::<ops::SpaceLeave>(&SpaceLeaveRequest {
+                space,
+                leave_unadministered: true,
+            })
+            .await,
         Outcome::LeavePending,
     );
     assert_eq!(
@@ -1357,11 +1394,15 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
         &mut rtk_crypto::SeededRng::from_seed(derive(b"signing")),
         rtk_crypto::KeyClass::Broker,
     );
-    let receipts = OrderedReceipts {
+    let mut receipts = OrderedReceipts {
         key: broker,
         franking: rtk_crypto::BrokerFrankingKey::from_bytes(derive(b"franking")),
         next: 0,
         log: Vec::new(),
+        kt: rtk_proto::KtTreeHead {
+            tree_size: 0,
+            root_hash: [0; 32],
+        },
     };
     let now = a.now();
     let mut log = rtk_kt::TransparencyLog::open(
@@ -1397,6 +1438,10 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
         facts.kt.clear();
         principals.push(facts);
     }
+    receipts.kt = rtk_proto::KtTreeHead {
+        tree_size: log.head().size,
+        root_hash: log.head().root,
+    };
     let log_key = rtk_kt::TransparencySigningKey::from_seed(
         "daemon-kt-log",
         rtk_kt::NoteRole::Log,
@@ -1508,6 +1553,25 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
             )
             .await
             .unwrap();
+        // `static_kt::open` opened this endpoint a second time, so it compares its state with the
+        // broker's before it creates a group (§4.6).
+        if endpoint.startup_state() == rtk_sdk::StartupState::Synchronizing {
+            let state = endpoint.device_state().await.unwrap().statement;
+            assert!(state.epochs.is_empty(), "no space is held yet");
+            let challenge = endpoint.startup_challenge().await.unwrap();
+            let evidence = rtk_sdk::StartupEvidence {
+                device: state.device,
+                nonce: challenge.nonce,
+                generation: state.generation,
+                at: endpoint.now(),
+                epochs: Vec::new(),
+            };
+            let compared = endpoint
+                .synchronize_startup(Signed::sign(evidence, &receipts.key).unwrap(), vec![])
+                .await
+                .unwrap();
+            assert_eq!(compared, rtk_sdk::StartupState::Normal);
+        }
         endpoint
             .apply_feeds(
                 Signed::sign(
@@ -1528,10 +1592,7 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
                             now,
                         )),
                         tombstones: vec![],
-                        kt_head: Some(rtk_proto::KtTreeHead {
-                            tree_size: log.head().size,
-                            root_hash: log.head().root,
-                        }),
+                        kt_head: Some(receipts.kt),
                         kt_at: Some(now),
                     },
                     &receipts.key,

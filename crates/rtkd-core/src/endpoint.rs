@@ -84,6 +84,8 @@ pub struct EndpointRuntime {
     /// the service made. Whoever calls it has a credential the operator's agents hold too.
     installed: bool,
     pub(crate) identity_authority: Arc<Mutex<AuthorityInUse>>,
+    /// Held while a device is removed from this principal.
+    pub(crate) removals: Arc<Mutex<()>>,
 }
 
 /// Public, non-secret identity material used to provision a pinned standalone broker.
@@ -551,7 +553,15 @@ impl EndpointRuntime {
                     .map_err(|_| Error::malformed("principal id"))?,
             ),
         };
-        let session = client.map(|client| BrokerSession::new(&endpoint, client, None, None, None));
+        // A client of a standalone broker reaches it as its provisioning says.
+        let remote = load_remote_provision(&state_dir)?.map(|provision| RemoteRoute {
+            endpoint: provision.endpoint,
+            ca: provision.ca,
+            addresses: provision.addresses,
+            identity: None,
+        });
+        let session =
+            client.map(|client| BrokerSession::new(&endpoint, client, None, None, remote));
         Ok(Self {
             principal,
             enrollment: None,
@@ -577,6 +587,7 @@ impl EndpointRuntime {
             monitor: Default::default(),
             kt_reader: Default::default(),
             identity_authority: Default::default(),
+            removals: Default::default(),
         })
     }
 

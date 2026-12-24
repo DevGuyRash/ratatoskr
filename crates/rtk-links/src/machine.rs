@@ -647,6 +647,10 @@ pub struct LinkRecord {
     pub(crate) redemptions: u32,
     pub(crate) fetches: u64,
     pub(crate) ips: BTreeMap<IpClass, u64>,
+    /// Always `None` in a new record: reservations have rows of their own (`crate::tickets`). A
+    /// record stored before may name one. Nothing reads it: that ticket was reserved and not used
+    /// up, so it is free again, and its redeemer redeems again like anybody else.
+    pub(crate) pending: Option<crate::ticket::Redemption>,
 }
 /// An activated creation record. It cannot be decoded from wire/storage bytes: only a
 /// verified, journaled LedgeredLink can construct it. Restored LinkRecords cannot bypass
@@ -732,6 +736,7 @@ impl NewLink {
             redemptions: 0,
             fetches: 0,
             ips: BTreeMap::new(),
+            pending: None,
         }))
     }
 }

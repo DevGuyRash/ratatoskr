@@ -174,7 +174,11 @@ pub struct Endpoint {
 pub(crate) struct Ctx<'a> {
     pub inner: &'a Inner,
     pub tx: &'a Tx<'a>,
+    /// The time to judge by: this device's own, or an item's while that is judged at the time the
+    /// sequencer gave it.
     pub now: Timestamp,
+    /// This device's own time, whatever `now` is.
+    pub clock: Timestamp,
     pub rng: &'a mut dyn Rng,
     /// Publish a startup transition only after its corresponding database transaction commits.
     pub startup_change: std::cell::Cell<Option<StartupState>>,
@@ -308,6 +312,59 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         ids.insert(def.capability_id());
     }
     ids
+}
+
+/// Install `identity` as this device's own, and record its principal's device set where none is held.
+pub(crate) fn install(
+    ctx: &Ctx<'_>,
+    identity: &Identity,
+    proof: Option<facts::KtProof>,
+) -> Result<()> {
+    let certificate = identity
+        .certificate
+        .verify(&identity.certificate_signer)?
+        .clone();
+    if certificate.device != ctx.inner.device
+        || certificate.device_key != ctx.inner.keys().verifying_key()
+    {
+        return Err(SdkError::Outcome(Outcome::SignatureInvalid));
+    }
+    let credential = crate::trust::verify_credential(
+        ctx.tx,
+        &ctx.inner.trust,
+        &identity.credential,
+        &identity.authority,
+        ctx.now,
+    )?;
+    if credential.principal_id != certificate.principal {
+        return Err(SdkError::Outcome(Outcome::NotAdmitted));
+    }
+    if proof.is_some() && ctx.tx.exists(kind::SINGLETON, IDENTITY)? {
+        let existing = ctx.identity()?;
+        if existing != *identity {
+            return Err(Outcome::PolicyDenied.into());
+        }
+    }
+    let sponsored = proof.is_some();
+    let facts = PrincipalFacts {
+        credential: identity.credential.clone(),
+        authority: identity.authority.clone(),
+        chain: vec![facts::ChainEntry {
+            certificate: identity.certificate.clone(),
+            signer: identity.certificate_signer,
+        }],
+        recovery_key: None,
+        recovery_binding: None,
+        recovery_changes: Vec::new(),
+        kt: proof.into_iter().collect(),
+        removals: Vec::new(),
+        rotations: Vec::new(),
+    };
+    match facts::load(ctx.tx, credential.principal_id)? {
+        Some(_) if !sponsored => {}
+        _ => facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?,
+    }
+    ctx.tx.put(kind::SINGLETON, IDENTITY, identity)
 }
 
 impl Endpoint {
@@ -770,59 +827,17 @@ impl Endpoint {
         identity: Identity,
         proof: Option<facts::KtProof>,
     ) -> Result<()> {
-        let device = self.inner.device;
-        let key = self.device_key();
-        self.run_changed(move |ctx| {
-            let certificate = identity
-                .certificate
-                .verify(&identity.certificate_signer)?
-                .clone();
-            if certificate.device != device || certificate.device_key != key {
-                return Err(SdkError::Outcome(Outcome::SignatureInvalid));
-            }
-            let credential = crate::trust::verify_credential(
-                ctx.tx,
-                &ctx.inner.trust,
-                &identity.credential,
-                &identity.authority,
-                ctx.now,
-            )?;
-            if credential.principal_id != certificate.principal {
-                return Err(SdkError::Outcome(Outcome::NotAdmitted));
-            }
-            if proof.is_some() && ctx.tx.exists(kind::SINGLETON, IDENTITY)? {
-                let existing = ctx.identity()?;
-                if existing != identity {
-                    return Err(Outcome::PolicyDenied.into());
-                }
-            }
-            let sponsored = proof.is_some();
-            let facts = PrincipalFacts {
-                credential: identity.credential.clone(),
-                authority: identity.authority.clone(),
-                chain: vec![facts::ChainEntry {
-                    certificate: identity.certificate.clone(),
-                    signer: identity.certificate_signer,
-                }],
-                recovery_key: None,
-                recovery_binding: None,
-                recovery_changes: Vec::new(),
-                kt: proof.into_iter().collect(),
-                removals: Vec::new(),
-                rotations: Vec::new(),
-            };
-            match facts::load(ctx.tx, credential.principal_id)? {
-                Some(_) if !sponsored => {}
-                _ => facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?,
-            }
-            ctx.tx.put(kind::SINGLETON, IDENTITY, &identity)?;
-            Ok(())
-        })
-        .await?;
+        self.run_changed(move |ctx| install(ctx, &identity, proof))
+            .await?;
+        self.enrolled();
+        Ok(())
+    }
+
+    /// This endpoint has an identity now.
+    pub(crate) fn enrolled(&self) {
         if self.startup_state() == StartupState::NotEnrolled {
             self.set_startup(StartupState::Normal);
         }
-        Ok(())
     }
 
     /// The installed identity.
@@ -1030,6 +1045,7 @@ impl Inner {
                 inner: self,
                 tx,
                 now,
+                clock: now,
                 rng: &mut **rng,
                 startup_change: std::cell::Cell::new(None),
                 delegate: None,

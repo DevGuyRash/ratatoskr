@@ -26,6 +26,7 @@ use rtk_links::{
 use rtk_proto::{Payload, Signed};
 use rtk_types::*;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
@@ -608,13 +609,13 @@ fn admits(declaration: &Declaration) -> bool {
 /// Read the registry's entry for `operation` by the link it creates, if it creates one that
 /// admits (§13.8): the core entry is that of a snapshot link.
 pub(crate) fn amend_registry(
-    registry: &mut rtk_policy::OperationRegistry,
+    registry: &mut Cow<'_, rtk_policy::OperationRegistry>,
     operation: &rtk_policy::OperationRequest,
 ) {
     if rtk_codec::from_slice::<Declaration>(&operation.args).is_ok_and(|declaration| {
         admits(&declaration) && operation.op == format!("link:create:{:?}", declaration.level)
     }) {
-        registry.admit_by_link(&operation.op);
+        registry.to_mut().admit_by_link(&operation.op);
     }
 }
 
@@ -655,6 +656,13 @@ fn authorize_creation(
     crate::recovery_evidence::require_ready(ctx)?;
     crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
     let record = crate::space::load(ctx.tx, declaration.space)?;
+    // A link an agent makes is an effect of its own, and it makes none while this device may have
+    // missed a stop.
+    if ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human
+        && crate::newcomer::may_be_behind(ctx.tx, declaration.space)?
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     let mut threads = BTreeSet::new();
     if let rtk_proto::ApprovalScope::Resolved(sources) = &declaration.scope {
         for (seq, digest) in sources {

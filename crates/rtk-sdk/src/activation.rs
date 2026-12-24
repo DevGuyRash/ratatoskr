@@ -153,7 +153,7 @@ fn require(tx: &Tx<'_>, id: ActivationId) -> Result<ActivationRun> {
 /// andon is engaged (§14.5). Its content then reaches no agent, in a briefing or otherwise.
 pub(crate) fn held_off(ctx: &Ctx<'_>, record: &space::SpaceRecord) -> Result<bool> {
     Ok(dispatch::automation_paused(ctx.tx, ctx.now, record)?
-        || crate::andon::in_force(ctx.tx, record.space, ctx.principal()?)?.engaged())
+        || crate::andon::on_own_work(ctx, record.space)?.engaged())
 }
 
 /// The spaces whose content may go into a briefing now.

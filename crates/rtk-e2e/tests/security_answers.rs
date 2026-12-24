@@ -29,30 +29,61 @@ impl Asked {
     }
 }
 
+/// Send `text`, and wait until it is in the space.
 async fn send(daemon: &Daemon, space: SpaceId, key: u8, text: &str) -> rtk_types::MessageRef {
-    completed(
-        daemon
-            .call::<ops::MessageSend>(&MessageSendRequest {
-                space,
-                thread: None,
-                text: text.into(),
-                idempotency_key: RequestId::from_bytes([key; 16]),
-                reply_to: None,
-                automatic: None,
-                quote: None,
-                mentions: Vec::new(),
-                role_mentions: Vec::new(),
-                refs: Vec::new(),
-                attachments: Vec::new(),
-                wake: WakeLevel::None,
-                wake_targets: Vec::new(),
-                retention: None,
-                burn: None,
-                derivative_policy: None,
-            })
-            .await,
-    )
-    .message
+    let queued = daemon
+        .call::<ops::MessageSend>(&MessageSendRequest {
+            space,
+            thread: None,
+            text: text.into(),
+            idempotency_key: RequestId::from_bytes([key; 16]),
+            reply_to: None,
+            automatic: None,
+            quote: None,
+            mentions: Vec::new(),
+            role_mentions: Vec::new(),
+            refs: Vec::new(),
+            attachments: Vec::new(),
+            wake: WakeLevel::None,
+            wake_targets: Vec::new(),
+            retention: None,
+            burn: None,
+            derivative_policy: None,
+        })
+        .await;
+    assert!(
+        matches!(
+            queued.reply,
+            Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+        ),
+        "{queued:?}"
+    );
+    let search = SearchRequest {
+        space: Some(space),
+        query: text.into(),
+        page: PageRequest {
+            space: Some(space),
+            ..Default::default()
+        },
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let found = completed(daemon.call::<ops::MessageSearch>(&search).await);
+            if let Some(sent) = found
+                .items
+                .iter()
+                .find(|item| item.text.as_deref() == Some(text))
+            {
+                return sent.message;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the message is in the space")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -331,8 +362,8 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
         TypedAnswer::OutcomeUnknown(answer) if answer.effects.is_empty()
     ));
 
-    // Nothing here says whether anybody attempted this request, so what became of it is an
-    // evidence-gap decision (§20.1): a caller of the API gets a proposal, and records nothing.
+    // A message takes effect in the space itself. There is nothing to settle about one, and nobody
+    // is asked to decide it.
     let request = completed(
         asked
             .daemon
@@ -376,13 +407,10 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
         .cli(&["reconcile", "--args", &resolution], None)
         .await;
     assert!(!status.success(), "{reply}");
-    assert_eq!(reply["reply"]["outcome"], "ceremony-required", "{reply}");
-    assert!(reply["reply"]["proposal_id"].is_string(), "{reply}");
-    let way_out = reply["reply"]["reason"].as_str().unwrap();
-    assert!(
-        way_out.contains("rtk enroll --add-device") && way_out.contains("rtkd device confirm"),
-        "{way_out}"
-    );
+    assert_eq!(reply["reply"]["outcome"], "capability-absent", "{reply}");
+    assert!(reply["reply"]["proposal_id"].is_null(), "{reply}");
+    let reason = reply["reply"]["reason"].as_str().unwrap();
+    assert!(reason.contains("nothing to reconcile"), "{reason}");
 
     let guarantee = asked
         .ask(

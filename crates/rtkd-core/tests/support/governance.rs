@@ -215,6 +215,11 @@ impl Fixture {
         stranger: bool,
         template: rtk_policy::SpaceTemplate,
     ) -> Self {
+        // A failing test shows its members' log as `RUST_LOG` selects it.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_test_writer()
+            .try_init();
         let dirs: Vec<_> = (0..count).map(|_| tempfile::tempdir().unwrap()).collect();
         let a = Arc::new(EndpointRuntime::open(dirs[0].path()).await.unwrap());
         let anchor = a.broker_anchor().await.unwrap();
@@ -556,7 +561,7 @@ impl Fixture {
                 rtk_codec::to_vec(&provision).unwrap(),
             )
             .unwrap();
-            member.start_remote_broker(&address).await.unwrap();
+            connect(member, &address).await;
         }
         let invitation = members[0]
             .endpoint()
@@ -642,6 +647,15 @@ impl Fixture {
         drop(self.members);
         self.broker.shutdown().await;
     }
+}
+
+/// Connect `runtime` to the fixture's broker at `address`. The witnesses that [`static_kt`] pins
+/// answer nobody, so each round in which the daemon asks them takes the freshness of the log away.
+/// It stops asking here, and reads what the broker says of the log once more.
+pub async fn connect(runtime: &EndpointRuntime, address: &str) {
+    runtime.start_remote_broker(address).await.unwrap();
+    runtime.stop_monitoring().await;
+    let _ = runtime.sequencer().await.unwrap().refresh_authority().await;
 }
 
 pub async fn synchronize(

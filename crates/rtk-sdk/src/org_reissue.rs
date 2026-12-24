@@ -1,7 +1,7 @@
 //! An org's credentials signed again with another authority key (PRD §18.6, §4.1): what the
 //! identity authority itself issued, and taking the new signatures on.
 
-use crate::endpoint::IDENTITY;
+use crate::endpoint::{Ctx, IDENTITY};
 use crate::store::kind;
 use crate::{Endpoint, Result, SdkError};
 use rtk_crypto::VerifyingKey;
@@ -47,6 +47,26 @@ fn renews(seen: &PrincipalCredential, issued: &PrincipalCredential, now: Timesta
             expiry: issued.expiry,
             ..seen.clone()
         } == *issued
+}
+
+/// Take on `credential`, signed again with the key `authority` certifies, where its principal is
+/// known here.
+fn take_on(
+    ctx: &Ctx<'_>,
+    credential: Signed<PrincipalCredential>,
+    authority: &IdentityAuthorityKeyCertificate,
+) -> Result<()> {
+    let Some(mut facts) = crate::facts::load(ctx.tx, credential.statement.principal_id)? else {
+        return Ok(());
+    };
+    if facts.credential.statement.org != credential.statement.org
+        || facts.credential.statement.kind != credential.statement.kind
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    facts.credential = credential;
+    facts.authority = authority.clone();
+    crate::facts::record_reissued(ctx.tx, &ctx.inner.trust, ctx.now, facts)
 }
 
 impl Endpoint {
@@ -131,7 +151,9 @@ impl Endpoint {
     /// Take on `credentials` and `expulsions`, signed again with the key `authority` certifies under
     /// the root now pinned here: this endpoint's own credential, those of the principals it knows,
     /// and who stays expelled (§4.7). A ticket nobody redeemed yet was made under the old key and
-    /// ends. An endpoint that this key certifies already took them on, or was enrolled since:
+    /// ends. A credential that has run out since is taken on all the same and waits for its renewal,
+    /// and one of somebody else that does not check is passed over: neither keeps this endpoint from
+    /// going on. An endpoint that this key certifies already took them on, or was enrolled since:
     /// nothing changes, and a credential renewed since stays.
     pub async fn take_on_reissued(
         &self,
@@ -154,25 +176,14 @@ impl Endpoint {
                 .cloned()
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             for credential in credentials {
-                crate::trust::verify_credential(
-                    ctx.tx,
-                    &ctx.inner.trust,
-                    &credential,
-                    &authority,
-                    ctx.now,
-                )?;
-                let principal = credential.statement.principal_id;
-                let Some(mut facts) = crate::facts::load(ctx.tx, principal)? else {
-                    continue;
-                };
-                if facts.credential.statement.org != credential.statement.org
-                    || facts.credential.statement.kind != credential.statement.kind
-                {
-                    return Err(Outcome::PolicyDenied.into());
+                let (principal, own) = (credential.statement.principal_id, mine(&credential));
+                match crate::receive::verdict(take_on(ctx, credential, &authority))? {
+                    Err(outcome) if own => return Err(outcome.into()),
+                    Err(outcome) => {
+                        tracing::warn!(target: "rtk_sdk", %principal, %outcome, "a member's credential under the replaced root did not check");
+                    }
+                    Ok(()) => {}
                 }
-                facts.credential = credential;
-                facts.authority = authority.clone();
-                crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?;
             }
             for expulsion in expulsions {
                 crate::departure::take_on_reissued(ctx, &authority, expulsion)?;

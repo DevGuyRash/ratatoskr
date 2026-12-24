@@ -69,6 +69,8 @@ pub mod ops {
     pub const READMITTERS_READ: &str = "space.readmitters";
     /// [`Readmitters`](super::Readmitters).
     pub const READMITTERS: &str = "space.readmitters-list";
+    /// [`SpaceLeave`](super::SpaceLeave).
+    pub const LEAVE: &str = "space.leave";
     /// [`BridgeHandoffSubmit`](super::BridgeHandoffSubmit).
     pub const BRIDGE_HANDOFF: &str = "space.bridge-handoff";
     /// [`BridgeHandoffRead`](super::BridgeHandoffRead).
@@ -612,6 +614,16 @@ pub struct JoinCardRead {
 pub struct ReadmittersRead {
     pub space: SpaceId,
 }
+/// The calling member device leaves the space (PRD §12.4). A commit can't remove its own sender, so
+/// another member makes it: once asked, the sequencer takes the removal of that device from any of
+/// them, until it is out. It answers [`Accepted`] without a position, and the same to a repetition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceLeave {
+    pub space: SpaceId,
+    /// How far the device has read the space. A request from before its present stay began, which
+    /// arrives late, is refused: it ended with the stay it was made in.
+    pub read: Seq,
+}
 /// The principals to ask, best first; empty when the space has no other device that could.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Readmitters {
@@ -781,15 +793,17 @@ pub struct MemberRevoke {
     pub revocation: RevokeSubmit,
 }
 
-/// The removal of a device, with who decided it (§4.6). The broker asks for this where the device
-/// holds the principal's controllers; for any other a [`RevokeSubmit`] does. Answered with
+/// The removal of a device by another one of its principal (§4.6, §4.7). Answered with
 /// [`AuthorityAck`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecidedRemoval {
     /// The revocation of exactly that device.
     pub revocation: RevokeSubmit,
-    /// Who decided it.
-    pub ground: RemovalGround,
+    /// Who decided it, which the broker asks for where the device holds the principal's controllers.
+    pub ground: Option<RemovalGround>,
+    /// The removal as the caller signed it for the principal's journal. The broker journals it with
+    /// the revocation, so that no objection comes between the two.
+    pub removal: Option<Signed<rtk_identity::DeviceSetRemoval>>,
 }
 
 /// Who decided that a device is removed.
@@ -853,11 +867,18 @@ pub struct OrgRootRead {
     pub org: OrgId,
 }
 
-/// The statements about an org's root, oldest first; the reader checks each itself.
+/// The statements about an org's root, oldest first, and the root the broker stands on with them.
+/// The reader checks each statement itself, and tells whoever runs it where the two disagree.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrgRoots {
     /// The statements.
     pub statements: Vec<rtk_identity::OrgRootStatement>,
+    /// The root the broker checks everybody of the org under.
+    pub root: rtk_crypto::VerifyingKey,
+    /// Its generation.
+    pub generation: u64,
+    /// Whether the broker knows it as compromised.
+    pub compromised: bool,
 }
 
 /// A principal's broker-enforced consent filter (§12.9): the opted-in coarse rules, published
@@ -1207,6 +1228,7 @@ frame_body!(
     ops::READMITTERS_READ
 );
 frame_body!(Readmitters, caps::SIGNATURE_BINDING, ops::READMITTERS);
+frame_body!(SpaceLeave, caps::SIGNATURE_BINDING, ops::LEAVE);
 frame_body!(ChildSend, caps::SIGNATURE_BINDING, ops::SEND_CHILD);
 frame_body!(RelayedSend, caps::SIGNATURE_BINDING, ops::SEND_RELAYED);
 frame_body!(
@@ -1725,7 +1747,11 @@ pub enum RecoveryAppeal {
     Object(Signed<rtk_identity::DeviceControllerVeto>),
     /// Remove the device that a contested recovery brought, as a device that holds the controllers
     /// in force.
-    Remove(Signed<rtk_identity::DeviceSetRemoval>),
+    Remove {
+        removal: Signed<rtk_identity::DeviceSetRemoval>,
+        /// The principal's, by which this broker's peers know whose device they shut out (§18.6).
+        credential: Box<Signed<rtk_proto::PrincipalCredential>>,
+    },
 }
 
 /// The read of [`RecoveryAppeal`].
@@ -1733,6 +1759,8 @@ pub enum RecoveryAppeal {
 pub struct RecoveryRead {
     /// The principal.
     pub principal: PrincipalId,
+    /// The journal position after which to read. The answer is one page; an empty one is the end.
+    pub after: u64,
     /// When it was signed; it is good for the broker's replay window.
     pub at: Timestamp,
 }

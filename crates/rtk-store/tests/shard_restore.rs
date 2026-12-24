@@ -12,8 +12,9 @@ async fn a_later_move_copies_the_source_gate_without_router_traversal() {
         failures: vec![(JournalKind::Authority, RestoreFailure::HashChainGap)],
         evidence_gaps: vec![],
     };
+    // Only the execution evidence is in doubt, so messages flow (§19 step 4).
     let local = RestoreDecision::FailClosed {
-        failures: vec![(JournalKind::Authority, RestoreFailure::LocalOnly)],
+        failures: vec![(JournalKind::Evidence, RestoreFailure::LocalOnly)],
         evidence_gaps: vec![],
     };
     for (source_gate, destination_gate, ordinary_allowed) in [
@@ -140,11 +141,7 @@ async fn restore_covers_completed_and_interrupted_relocation_targets() {
         router.set_restore_decision(&decision).await.unwrap();
         let target = SqlitePrimaryStore::open(&target_path).unwrap();
         assert_eq!(target.restore_refusal().await.unwrap(), decision.refusal());
-        let journal = SqliteJournalStore::in_memory().unwrap();
-        let gaps = router
-            .mark_evidence_gaps(&journal, space, since, None)
-            .await
-            .unwrap();
+        let gaps = router.mark_evidence_gaps(space, since).await.unwrap();
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].request_id, record.request_id);
         source.move_space_to(&target, space, lease).await.unwrap();

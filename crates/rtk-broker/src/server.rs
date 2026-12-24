@@ -791,9 +791,9 @@ where
         if let Some(reason) = session.closer.reason() {
             return frames_response(&close_frame(reason).into_iter().collect::<Vec<_>>());
         }
-        let catching_up = session.catching_up().await;
+        let pending = session.delivery_pending().await;
         tokio::select! {
-            () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if catching_up => {}
+            () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}
             _ = delivery_changed.changed() => {}
             live = session.next_live() => match live {
                 Some(live) => session.absorb(live).await,
@@ -865,9 +865,9 @@ where
                 return;
             }
             if !frames.is_empty() { continue; }
-            let catching_up = session.catching_up().await;
+            let pending = session.delivery_pending().await;
             tokio::select! {
-                () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if catching_up => {}
+                () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}
                 _ = delivery_changed.changed() => {}
                 live = session.next_live() => match live {
                     Some(live) => session.absorb(live).await,
@@ -1232,6 +1232,12 @@ where
         },
         // Which principals are here, and which of them recover, is nobody else's business.
         Err(BrokerError::Refused(Outcome::NotAdmitted)) => not_found(),
+        // Told only to a device that could have objected.
+        Err(BrokerError::Refused(Outcome::PolicyInputStale)) => respond(
+            StatusCode::GONE,
+            "text/plain",
+            Bytes::from_static(b"expired"),
+        ),
         Err(error) => enrollment_failure(error),
     }
 }

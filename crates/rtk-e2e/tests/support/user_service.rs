@@ -287,12 +287,17 @@ async fn a_user_install_runs_as_a_service_from_login_to_removal() {
         );
         (user.rtk, user.rtkd) = (programs.join("rtk"), programs.join("rtkd"));
         let configuration = programs.join("../share/ratatoskr/channels/rtkd.rce");
-        // The next release is another executable that runs this build's daemon.
+        // The next release is another executable that runs this build's daemon. Its first start is
+        // part of the update that brought it, and there it tries another update.
         let upgrade = user.home.path().join("upgraded");
+        let during = user.home.path().join("during");
         let next = format!(
-            "#!/usr/bin/bash\necho \"$1\" >> '{}'\nexec '{}' \"$@\"\n",
-            upgrade.display(),
-            user.rtkd.display()
+            "#!/usr/bin/bash\necho \"$1\" >> '{upgrade}'\n[ -e '{during}' ] || '{rtkd}' release-update --state-dir '{state}' --channel '{channel}' --install '{state}/bin/rtkd' > '{during}' 2>&1\nexec '{rtkd}' \"$@\"\n",
+            upgrade = upgrade.display(),
+            during = during.display(),
+            rtkd = user.rtkd.display(),
+            state = state.display(),
+            channel = configuration.display(),
         );
         let next = package(
             &mut log,
@@ -435,6 +440,11 @@ async fn a_user_install_runs_as_a_service_from_login_to_removal() {
         );
         assert_ne!(pid(&user), before);
         assert_eq!(std::fs::read_to_string(&upgrade).unwrap(), "run\n");
+        let refused = std::fs::read_to_string(&during).unwrap();
+        assert!(
+            refused.contains("another update of this installation"),
+            "an update ends when the new release runs: {refused}"
+        );
         assert_eq!(
             user.completed(&["up"])["principal"],
             identity["principal"],
