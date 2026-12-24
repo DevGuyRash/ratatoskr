@@ -1,10 +1,6 @@
 //! What a system install asks of Linux and systemd: accounts, directories and running services.
 //! `macos` has the same functions for macOS.
-use super::{
-    CUSTODIAN_USER, RUNTIME, Service,
-    install::{account, remove_tree},
-    installation::{check_path, within},
-};
+use super::{Service, install::account, installation::within};
 use crate::{Error, Result};
 use rtk_types::Outcome;
 use std::{
@@ -53,7 +49,7 @@ fn units(services: &BTreeSet<Service>) -> Vec<OsString> {
         .collect()
 }
 
-/// Refuse a root this platform cannot install into. Any can hold an image.
+/// Any root can hold an image.
 pub(super) fn installable(_root: &Path) -> Result<()> {
     Ok(())
 }
@@ -172,29 +168,25 @@ pub(super) fn retire(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
     Ok(())
 }
 
-/// Delete `user`, its private `state` and its sockets.
-pub(super) fn remove_account(root: &Path, user: &str, state: &Path) -> Result<()> {
-    let state = within(root, state);
-    check_path(
-        state
-            .parent()
-            .ok_or_else(|| Error::malformed("service state parent"))?,
-    )?;
-    remove_tree(&state)?;
-    remove_tree(&within(root, &Path::new(RUNTIME).join(user)))?;
-    let root = root.as_os_str().to_owned();
-    if account(Path::new(&root), "passwd", user, 0)?.is_some() {
-        tool("userdel", &["--root".into(), root.clone(), user.into()])?;
+pub(super) fn delete_account(root: &Path, user: &str) -> Result<()> {
+    if account(root, "passwd", user, 0)?.is_some() {
+        tool(
+            "userdel",
+            &["--root".into(), root.as_os_str().to_owned(), user.into()],
+        )?;
     }
-    if account(Path::new(&root), "group", user, 0)?.is_some() {
-        tool("groupdel", &["--root".into(), root, user.into()])?;
+    if account(root, "group", user, 0)?.is_some() {
+        tool(
+            "groupdel",
+            &["--root".into(), root.as_os_str().to_owned(), user.into()],
+        )?;
     }
     Ok(())
 }
 
-/// Remove what the installation shares between its services.
-pub(super) fn remove_shared(root: &Path) -> Result<()> {
-    remove_account(root, CUSTODIAN_USER, &super::custody_root())
+/// Remove what the services share beside their files. Here that is nothing.
+pub(super) fn clear(_root: &Path) -> Result<()> {
+    Ok(())
 }
 
 pub(super) fn copy_tree(from: &Path, to: &Path) -> Result<()> {
@@ -216,4 +208,19 @@ pub(super) fn settle_disk(path: &Path) -> Result<()> {
         "sync",
         &["--file-system".into(), path.as_os_str().to_owned()],
     )
+}
+
+/// Tell the service manager this service is serving (`Type=notify`): a unit ordered after it
+/// then starts, and an installer learns that it works. A process nobody waits for says nothing.
+pub fn notify_ready() -> Result<()> {
+    use std::os::{linux::net::SocketAddrExt, unix::ffi::OsStrExt};
+    let Some(socket) = std::env::var_os("NOTIFY_SOCKET") else {
+        return Ok(());
+    };
+    let address = match socket.as_bytes().strip_prefix(b"@") {
+        Some(name) => std::os::unix::net::SocketAddr::from_abstract_name(name)?,
+        None => std::os::unix::net::SocketAddr::from_pathname(&socket)?,
+    };
+    std::os::unix::net::UnixDatagram::unbound()?.send_to_addr(b"READY=1", &address)?;
+    Ok(())
 }

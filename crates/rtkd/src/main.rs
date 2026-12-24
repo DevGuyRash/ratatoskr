@@ -454,8 +454,14 @@ enum Command {
     #[cfg(any(unix, windows))]
     Token {
         #[arg(long)]
-        #[cfg_attr(any(target_os = "linux", target_os = "macos"), arg(required_unless_present = "service"))]
-        #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), arg(required = true))]
+        #[cfg_attr(
+            any(target_os = "linux", target_os = "macos"),
+            arg(required_unless_present = "service")
+        )]
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "macos")),
+            arg(required = true)
+        )]
         state_dir: Option<PathBuf>,
         /// Administer this installed service (`endpoint`, `bridge-<platform>`) with the
         /// operator's own credential instead of a seed on stdin (§17.5 system install).
@@ -474,8 +480,14 @@ enum Command {
     /// Supervise local roles and serve the credential-checked HTTP API.
     Run {
         #[arg(long)]
-        #[cfg_attr(any(target_os = "linux", target_os = "macos"), arg(required_unless_present = "service"))]
-        #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), arg(required = true))]
+        #[cfg_attr(
+            any(target_os = "linux", target_os = "macos"),
+            arg(required_unless_present = "service")
+        )]
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "macos")),
+            arg(required = true)
+        )]
         state_dir: Option<PathBuf>,
         /// Run as the installed endpoint service: its identity, state, credentials and
         /// custodian come from the system install (§17.5).
@@ -816,6 +828,7 @@ fn entry() -> Result<()> {
     } = &cli.command
     {
         let service = rtkd_core::service::Service::parse(service)?;
+        #[cfg(target_os = "linux")]
         rtkd_core::process::prepare_service()?;
         return runtime()?.block_on(async {
             rtkd_core::custody::run_service(service, async {
@@ -1567,6 +1580,8 @@ fn run_service(service: Service, bridge: Option<BridgeRole>) -> Result<()> {
     )?;
     let config = daemon_config(&state)?;
     let seed = rtkd_core::service::credential("api")?;
+    #[cfg(target_os = "macos")]
+    rtkd_core::service::await_custodian(service)?;
     let custodian = Arc::new(rtkd_core::custody::ServicePeer::open(service)?);
     runtime()?.block_on(run(
         state,
@@ -1625,7 +1640,7 @@ fn install(args: InstallArgs) -> Result<()> {
         let bridges = bridges.into_keys().map(Service::Bridge);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let bridges = std::iter::empty();
-        return rtkd_core::service::SystemInstall::generate(
+        return rtkd_core::service::SystemInstall::native(
             &rtkd_core::service::SystemInstallRequest {
                 executable: args
                     .stage_executable

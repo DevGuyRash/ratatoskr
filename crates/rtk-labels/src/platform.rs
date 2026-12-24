@@ -50,10 +50,19 @@ pub struct ClassReport<T> {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum CustodianConstruction {
+    /// A dedicated system user under systemd.
     LinuxIdentity,
+    /// A dedicated role user under launchd.
+    MacOsIdentity,
     LinuxConfinement,
     Absent,
 }
+/// The construction of [`CustodianConstruction::LinuxIdentity`], as reports and the release
+/// signers' records name it.
+pub const LINUX_SERVICE_IDENTITY: &str = "linux-system-service-identity";
+/// The same for [`CustodianConstruction::MacOsIdentity`].
+pub const MACOS_SERVICE_IDENTITY: &str = "macos-system-service-identity";
+
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct PlatformRow {
     pub platform: Platform,
@@ -97,7 +106,7 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         platform: Platform::MacOs,
         install: InstallType::System,
         tier_one: true,
-        custodian: CustodianConstruction::Absent,
+        custodian: CustodianConstruction::MacOsIdentity,
         sandbox_built: false,
     },
     PlatformRow {
@@ -238,10 +247,17 @@ pub fn classify(
     let baseline = unconfined(platform, install);
     let row = baseline.row;
     let confined = row.is_some_and(|r| r.sandbox_built) && agent == EnforcementClass::X2;
-    let isolated = match row.map(|r| r.custodian) {
-        Some(CustodianConstruction::LinuxConfinement) => confined,
-        Some(CustodianConstruction::LinuxIdentity) => custody == CustodianClass::Sc2,
-        _ => false,
+    let (isolated, construction) = match row.map(|r| r.custodian) {
+        Some(CustodianConstruction::LinuxConfinement) => {
+            (confined, "linux-userns-landlock-seccomp")
+        }
+        Some(CustodianConstruction::LinuxIdentity) => {
+            (custody == CustodianClass::Sc2, LINUX_SERVICE_IDENTITY)
+        }
+        Some(CustodianConstruction::MacOsIdentity) => {
+            (custody == CustodianClass::Sc2, MACOS_SERVICE_IDENTITY)
+        }
+        _ => (false, "none"),
     };
     let sc = if custody == CustodianClass::Sc1 {
         reported(
@@ -253,11 +269,7 @@ pub fn classify(
         reported(
             CustodianClass::Sc2,
             "same-host custody; conditional on isolation",
-            if install == InstallType::System {
-                "linux-system-service-identity"
-            } else {
-                "linux-userns-landlock-seccomp"
-            },
+            construction,
         )
     } else {
         baseline.sc
