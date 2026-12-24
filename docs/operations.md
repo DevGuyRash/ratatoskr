@@ -218,7 +218,7 @@ Most things renew themselves while the daemon of whoever holds them runs now and
 | Invitations and requests to join a space, introductions | 14 days | Ask again |
 | A webhook | 30 days, unless you chose another time | Register it again |
 | The binding of an OpenPGP or other outside key | 90 days | Bind it again |
-| A message that could not be sent | 24 hours of tries | Within 7 days `rtk outbox redrive`, afterwards only `rtk outbox drop` |
+| Tries to send a message the server does not answer | 24 hours | By itself: the next connection that finds the message missing sends it again |
 
 Credentials (30 days) are renewed when 10 days are left.
 

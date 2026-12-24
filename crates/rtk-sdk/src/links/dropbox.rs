@@ -782,9 +782,7 @@ impl BrokerClient {
                     .await;
             }
             Some(
-                crate::outbox::EntryState::Queued
-                | crate::outbox::EntryState::Prepared { .. }
-                | crate::outbox::EntryState::Unsent { .. },
+                crate::outbox::EntryState::Queued | crate::outbox::EntryState::Prepared { .. },
             ) => {
                 // It waits in the outbox of a space it can no longer reach.
                 let taking = taking.clone();
