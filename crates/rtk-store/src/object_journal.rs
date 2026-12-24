@@ -496,10 +496,9 @@ where
         let mut there = write(("if-none-match", "*".into())).await?;
         if there.status == StatusCode::PRECONDITION_FAILED {
             there = self.request(Method::GET, &name, None, None).await?;
-            if self.verify_retention(&there).is_err()
-                && let Some(tag) = there.tag.take()
-            {
+            if self.verify_retention(&there).is_err() {
                 // A number without its lock could be deleted for good.
+                let tag = there.tag.take().ok_or(StoreError::Unavailable)?;
                 there = write(("if-match", tag)).await?;
             }
         }
