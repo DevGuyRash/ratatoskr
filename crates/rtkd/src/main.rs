@@ -2033,8 +2033,6 @@ async fn run(
                             tracing::warn!(outcome = %error.outcome(), "operator statement refresh failed");
                         }
                         context.agents.refresh_operator_labels().await;
-                        operator_runtime.renew_derivative_consent().await;
-                        context.agents.renew_derivative_consent().await;
                     };
                     let stopped = async {
                         tokio::select! {

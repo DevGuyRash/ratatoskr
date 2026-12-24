@@ -716,9 +716,9 @@ impl Endpoint {
             _ => error,
         };
         let request = rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Handle(name))?;
-        let proof = crate::transparency::look_up(&kt.network, &kt.broker, request)
-            .await?
-            .ok_or(SdkError::Outcome(Outcome::TargetUnavailable))?;
+        let proof = crate::transparency::fetch_proof_of(&kt.network, &kt.broker, request)
+            .await
+            .map_err(nowhere)?;
         let principal = proof.lookup.entry.principal;
         let cards: IntroductionCards = client
             .request(&IntroductionCardRead { principal }, WAIT)

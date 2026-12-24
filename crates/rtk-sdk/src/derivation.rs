@@ -9,8 +9,8 @@ use crate::{
 };
 pub use rtk_delivery::{DerivedContent, ExportSelection, ProjectionManifest};
 use rtk_proto::{
-    ControlPayload, DerivativePolicy, DerivativeValue, DisclosedObject, DisclosurePath,
-    ExternalPayload, HeaderBurnClass, Payload, RecipientClass, SealedBody, Signed,
+    ControlPayload, DerivativeValue, DisclosedObject, DisclosurePath, ExternalPayload,
+    HeaderBurnClass, Payload, RecipientClass, SealedBody, Signed,
 };
 use rtk_types::{
     DurationMs, HasOutcome, MessageRef, Outcome, PrincipalId, SpaceId, ThreadId, Timestamp,
@@ -66,25 +66,6 @@ pub(crate) fn latest_own_projection(
     Ok(match (applied, queued) {
         (Some(applied), Some(queued)) if queued.cg > applied.cg => Some(queued),
         (applied, queued) => applied.or(queued),
-    })
-}
-
-/// What a message of this endpoint's principal to `space` says about derivatives where its author
-/// says nothing about that one message (§8.8): what they decided for the space. An author who
-/// published `allow` allows every kind but bridges, which each need an opt-in of their own
-/// (§12.9). For everybody else it is the default, within the space.
-pub(crate) fn standing_policy(ctx: &Ctx<'_>, space: SpaceId) -> Result<DerivativePolicy> {
-    let decided = latest_own_projection(ctx, space, ctx.principal()?)?;
-    Ok(match decided.map(|decided| decided.value) {
-        Some(DerivativeValue::Allow) => DerivativePolicy {
-            quote: DerivativeValue::Allow,
-            cross_post: DerivativeValue::Allow,
-            snapshot: DerivativeValue::Allow,
-            webhook: DerivativeValue::Allow,
-            project: DerivativeValue::Allow,
-            bridge_platforms: BTreeSet::new(),
-        },
-        _ => DerivativePolicy::default(),
     })
 }
 
@@ -205,57 +186,6 @@ pub(crate) fn apply_consent(
 impl Endpoint {
     /// Publish the author's current derivative decision in-group. A device can narrow an
     /// existing projection. Loosening requires the controller-manifest path, never this call.
-    /// Publish again what this author decided about derivatives of their messages, before others
-    /// stop counting it (§3.9, §12.9): the decision stands until they change it. Only `allow`
-    /// needs that, because whoever holds no fresh decision assumes `within-space`. One that the
-    /// author's manifest no longer covers is left to lapse. Returns whether anything was queued.
-    pub async fn renew_derivative_consent(&self) -> Result<bool> {
-        fn due(
-            ctx: &mut Ctx<'_>,
-            space: SpaceId,
-        ) -> Result<Option<(ThreadId, rtk_policy::ConsentProjection)>> {
-            let record = crate::space::load(ctx.tx, space)?;
-            let me = ctx.principal()?;
-            let Some(held) = latest_own_projection(ctx, space, me)? else {
-                return Ok(None);
-            };
-            let half = rtk_types::defaults::CONSENT_FRESHNESS.as_millis() / 2;
-            if held.value != DerivativeValue::Allow
-                || !record.is_operational()
-                || ctx.now.saturating_since(held.published_at).as_millis() < half
-            {
-                return Ok(None);
-            }
-            let action = rtk_proto::ConsentAction::Derivatives;
-            let covered = crate::consent::decide(ctx, action, &record, me, None)?.is_allow();
-            Ok(covered.then_some((record.main_thread, held)))
-        }
-        let mut renewed = false;
-        for space in self.spaces().await? {
-            if self.run(move |ctx| due(ctx, space)).await?.is_none() {
-                continue;
-            }
-            renewed |= self
-                .run_changed(move |ctx| {
-                    // Decided again inside the writing transaction.
-                    let Some((thread, held)) = due(ctx, space)? else {
-                        return Ok(false);
-                    };
-                    let next = rtk_policy::ConsentProjection {
-                        cg: held
-                            .cg
-                            .checked_add(1)
-                            .ok_or(SdkError::Outcome(Outcome::Malformed))?,
-                        published_at: ctx.now,
-                        ..held
-                    };
-                    queue_projection(ctx, thread, &next).map(|_| true)
-                })
-                .await?;
-        }
-        Ok(renewed)
-    }
-
     pub async fn publish_derivative_consent(
         &self,
         space: SpaceId,

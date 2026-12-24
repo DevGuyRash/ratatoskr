@@ -853,23 +853,14 @@ pub(crate) async fn fetch_proof_of(
     broker: &str,
     request: Vec<u8>,
 ) -> Result<crate::KtProof> {
-    look_up(network, broker, request)
-        .await?
-        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
-}
-
-/// The same, or `None` where the log says that it holds nothing under what was asked for.
-pub(crate) async fn look_up(
-    network: &rtk_net::Network,
-    broker: &str,
-    request: Vec<u8>,
-) -> Result<Option<crate::KtProof>> {
     // The log can grow between the two reads; the pair is retried once before giving up.
     for _ in 0..2 {
-        let url = format!("{broker}{KT_LOOKUP_PATH}");
-        let Some(lookup) = fetch_held(network, &url, request.clone()).await? else {
-            return Ok(None);
-        };
+        let lookup = fetch(
+            network,
+            &format!("{broker}{KT_LOOKUP_PATH}"),
+            request.clone(),
+        )
+        .await?;
         let checkpoint = fetch(
             network,
             &format!("{broker}{KT_CHECKPOINT_PATH}"),
@@ -877,7 +868,7 @@ pub(crate) async fn look_up(
         )
         .await?;
         if let Some(proof) = kt_lookup_proof(&lookup, checkpoint)? {
-            return Ok(Some(proof));
+            return Ok(proof);
         }
     }
     Err(Outcome::PolicyInputStale.into())
@@ -924,17 +915,6 @@ async fn fetch_lookup(
 }
 
 async fn fetch(network: &rtk_net::Network, url: &str, body: Vec<u8>) -> Result<Vec<u8>> {
-    fetch_held(network, url, body)
-        .await?
-        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
-}
-
-/// What `url` answers, or `None` where it has nothing.
-async fn fetch_held(
-    network: &rtk_net::Network,
-    url: &str,
-    body: Vec<u8>,
-) -> Result<Option<Vec<u8>>> {
     let destination = rtk_net::Destination::parse(url)?;
     if destination.protocol() != rtk_net::Protocol::Https {
         return Err(Outcome::PolicyDenied.into());
@@ -957,9 +937,8 @@ async fn fetch_held(
             rtk_net::SendProgress::default(),
         )
         .await?;
-    match response.status {
-        http::StatusCode::OK => Ok(Some(response.body.to_vec())),
-        http::StatusCode::NOT_FOUND => Ok(None),
-        _ => Err(Outcome::PolicyInputStale.into()),
+    if response.status != http::StatusCode::OK {
+        return Err(Outcome::PolicyInputStale.into());
     }
+    Ok(response.body.to_vec())
 }

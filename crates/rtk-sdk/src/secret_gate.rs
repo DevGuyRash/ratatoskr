@@ -492,6 +492,11 @@ fn apply_feed_snapshot(
     if let Some(feeds) = &snapshot.feeds {
         let feeds: rtk_proto::Signed<crate::AuthorityFeeds> =
             rtk_codec::from_slice(&rtk_codec::to_vec(feeds)?)?;
+        // Two commands read at the same time, and the later answer was applied first. This one is no
+        // step back of the broker's, and what it says is older than what is held: ask again.
+        if crate::facts::overtaken(ctx, &feeds.statement)? {
+            return Ok(FeedRound::Raced);
+        }
         let read_at = feeds.statement.revocation_head.map(|(_, at)| at);
         crate::facts::apply_scoped_feeds(ctx, feeds)?;
         if snapshot

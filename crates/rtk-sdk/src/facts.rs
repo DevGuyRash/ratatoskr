@@ -1669,6 +1669,20 @@ pub(crate) fn apply_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Resu
     apply_heads(ctx, signed, advance)
 }
 
+/// Whether this device holds feeds the broker dated after `feeds`. A held time that has not come was
+/// the broker's while its clock ran ahead, and orders nothing.
+pub(crate) fn overtaken(ctx: &Ctx<'_>, feeds: &AuthorityFeeds) -> Result<bool> {
+    let marks = marks(ctx.tx)?;
+    let later = |held: Option<Timestamp>, new: Option<Timestamp>| {
+        held.filter(|at| *at <= ctx.now)
+            .zip(new)
+            .is_some_and(|(held, new)| new < held)
+    };
+    let at = |head: Option<(FeedHead, Timestamp)>| head.map(|(_, at)| at);
+    Ok(later(at(marks.revocation), at(feeds.revocation_head))
+        || later(at(marks.burn), at(feeds.burn_head)))
+}
+
 /// The feeds of a snapshot whose scopes were each compared with what this endpoint applied of them
 /// (`secret_gate`). Their one head covers the spaces the endpoint is in now, so it says nothing
 /// against a head over others; only its time may not go back.
@@ -1881,67 +1895,62 @@ pub(crate) fn verify_tombstone_with(
         }
         roster
     };
+    let generation = match statement.burn_authorization {
+        rtk_proto::BurnAuthorization::Ceiling { policy_generation } => policy_generation,
+        _ => verified_generation.unwrap_or(record.policy.generation),
+    };
     let mut envelope = match statement.burn_authorization {
-        rtk_proto::BurnAuthorization::Ceiling { policy_generation } => {
-            let sent = statement.signed_header.statement.policy_generation;
-            if policy_generation.max(sent) > crate::space::header_generation(ctx.tx, &record)? {
+        rtk_proto::BurnAuthorization::Ceiling { .. } => {
+            let policy_generation = generation;
+            if policy_generation == record.policy.generation
+                || policy_generation < statement.signed_header.statement.policy_generation
+            {
+                record.policy.envelope()?
+            } else if policy_generation > record.policy.generation {
                 return Err(rtk_retention::Error::Unverifiable(
                     "future ceiling policy is unavailable",
                 )
                 .into());
-            }
-            // Upgrade/join prehistory cannot be reconstructed from the notice. Keep it as
-            // metadata without deleting content or stalling native catch-up.
-            let (Some(sealed), Some(sealed_at_send)) = (
-                crate::space::sealed_generation(ctx.tx, space, policy_generation)?,
-                crate::space::sealed_generation(ctx.tx, space, sent)?,
-            ) else {
-                return Ok(None);
-            };
-            // The number may be older than the header's when only rights changed in between, but
-            // not the envelope: that one was replaced before the message was sent.
-            if sealed < sealed_at_send {
-                return Err(
-                    rtk_retention::Error::Contradicted("ceiling policy was not in force").into(),
-                );
-            }
-            let envelope = if sealed == record.policy.generation {
-                record.policy.envelope()?
             } else {
-                match crate::space::retention_envelope(ctx.tx, space, sealed)? {
-                    Some(envelope) => envelope,
-                    None => return Ok(None),
-                }
-            };
-            rtk_retention::policy::Envelope {
-                generation: policy_generation,
-                ..envelope
+                let Some(envelope) =
+                    crate::space::retention_envelope(ctx.tx, space, policy_generation)?
+                else {
+                    // Upgrade/join prehistory cannot be reconstructed from the notice. Keep
+                    // it as metadata without deleting content or stalling native catch-up.
+                    return Ok(None);
+                };
+                envelope
             }
         }
-        _ => match verified_generation {
-            Some(generation) if generation != record.policy.generation => {
-                crate::space::retention_envelope(ctx.tx, space, generation)?.ok_or(
-                    rtk_retention::Error::Unverifiable(
-                        "verified burn policy history is unavailable",
-                    ),
-                )?
-            }
-            _ => record.policy.envelope()?,
-        },
+        _ if generation != record.policy.generation => {
+            crate::space::retention_envelope(ctx.tx, space, generation)?.ok_or(
+                rtk_retention::Error::Unverifiable("verified burn policy history is unavailable"),
+            )?
+        }
+        _ => record.policy.envelope()?,
     };
     envelope.retention = rtk_retention::policy::live_retention(
         envelope.retention,
         statement.signed_header.statement.retention_class,
     )?;
     let mut burners: BTreeSet<PrincipalId> = author.into_iter().collect();
-    burners.extend(burners_at(&record.policy, statement));
-    // Whoever held the right where the log has the burn, when it could not be judged there yet.
-    if let Some(held) = ctx
-        .tx
-        .get::<BTreeSet<PrincipalId>>(BURNERS, &proof_digest)?
-    {
-        burners.extend(held);
-    }
+    burners.extend(
+        record
+            .policy
+            .rights
+            .keys()
+            // The right counts when the burn was decided, whenever this endpoint learns of it.
+            .filter(|principal| {
+                let header = &statement.signed_header.statement;
+                crate::reporting::burns_as_reader(
+                    &record.policy,
+                    header,
+                    **principal,
+                    statement.time,
+                )
+            })
+            .copied(),
+    );
     if verified_generation.is_some()
         && let rtk_proto::BurnAuthorization::Explicit(request) = &statement.burn_authorization
         && let Some(requester) = roster.get(&request.statement.requester)
@@ -2066,7 +2075,6 @@ pub(crate) fn verify_tombstone_with(
         devices: &roster,
         annotation: &annotation,
         envelope: &envelope,
-        applied_generation: crate::space::header_generation(ctx.tx, &record)?,
         effective_burn: &statement.signed_header.statement.burn_class,
         // Checked against the recipients this endpoint knows before it was kept.
         recipient_endpoints: &acknowledged
@@ -2097,36 +2105,6 @@ pub(crate) fn verify_tombstone_with(
         &envelope.generation,
     )?;
     Ok(Some(verified))
-}
-
-/// Who held the right to burn a message where the log has a burn of it that had to wait.
-const BURNERS: &str = "burn-burners";
-
-/// Who besides its author could burn the message of `tombstone` by `policy` when it was decided,
-/// whenever this endpoint learns of it.
-fn burners_at(policy: &crate::SpacePolicy, tombstone: &Tombstone) -> BTreeSet<PrincipalId> {
-    let header = &tombstone.signed_header.statement;
-    policy
-        .rights
-        .keys()
-        .filter(|principal| {
-            crate::reporting::burns_as_reader(policy, header, **principal, tombstone.time)
-        })
-        .copied()
-        .collect()
-}
-
-/// A burn that cannot be judged at its own position in the log is judged later, when who asked for
-/// it may have lost the right since. Keep who holds it here: that is what decides (PRD §8.6).
-pub(crate) fn keep_burners(ctx: &Ctx<'_>, tombstone: &Signed<Tombstone>) -> Result<()> {
-    let key = generation_key(tombstone)?;
-    if ctx.tx.exists(BURNERS, &key)? {
-        return Ok(());
-    }
-    let space = tombstone.statement.signed_header.statement.space;
-    let policy = crate::space::load(ctx.tx, space)?.policy;
-    ctx.tx
-        .put(BURNERS, &key, &burners_at(&policy, &tombstone.statement))
 }
 
 /// The key `device` signed `signed` with, among those its certificates and rotations ever named (§4.5).

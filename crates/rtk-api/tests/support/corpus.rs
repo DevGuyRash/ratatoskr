@@ -8,10 +8,7 @@ pub fn responses() -> BTreeMap<String, Value> {
     let committed = json!({"generation":1,"seq":7});
     for (name, result) in [
         ("summarize", committed.clone()),
-        (
-            "consent.publish-derivatives",
-            json!({"generation":1,"seq":7,"explanation":"example"}),
-        ),
+        ("consent.publish-derivatives", committed.clone()),
         (
             "floor",
             json!(

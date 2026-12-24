@@ -240,8 +240,6 @@ async fn admission_carriers_cannot_poison_another_space_or_committer() {
         certificate: Signed<rtk_proto::DeviceCertificate>,
         committer: Signed<CommitterAdmission>,
         join_intent: Option<Signed<rtk_sdk::JoinIntent>>,
-        /// Written also where there is none.
-        admitter: Option<()>,
     }
     for same_space in [false, true] {
         let pki = common::system_pki();
@@ -327,7 +325,6 @@ async fn admission_carriers_cannot_poison_another_space_or_committer() {
             .unwrap()
             .unwrap();
         let forged = Carrier {
-            admitter: None,
             egress: None,
             join_intent: None,
             consent: Signed::sign(
