@@ -653,7 +653,8 @@ impl Endpoint {
                 .as_ref()
                 .map(|p| p.bridge_attachments.clone())
                 .unwrap_or_default();
-            let aged = old.as_ref().is_some_and(|old| {
+            let renewable = crate::derivation::renewable_projection(ctx, space, me)?;
+            let aged = renewable.is_some_and(|old| {
                 ctx.now
                     .as_millis()
                     .saturating_sub(old.published_at.as_millis())

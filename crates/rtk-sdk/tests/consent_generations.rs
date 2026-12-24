@@ -204,6 +204,110 @@ async fn race(
     (laptop, value)
 }
 
+/// Bob opens his messages from his phone, which then is away for more than an hour. From his laptop
+/// he takes that back. The phone renews nothing while it has not read the space to its end, and
+/// what it still holds from its absence, the generations after the withdrawal included, opens
+/// nothing again (§12.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawn_consent_stays_withdrawn_when_a_device_that_was_away_comes_back() {
+    let past = rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() - 3 * 60 * 60 * 1000;
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(
+        rtk_types::Timestamp::from_millis(past),
+    ));
+    let pki = common::Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 441, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(&pki, 442, PrincipalKind::Human).await;
+    let phone = bob.link_device(&pki, 443).await;
+    common::introduce(&alice, &bob).await;
+    common::introduce(&alice, &phone).await;
+    let connect =
+        |member: &Member| BrokerClient::start(member.endpoint.clone(), broker.connector());
+    let (a, b, p) = (connect(&alice), connect(&bob), connect(&phone));
+    for client in [&a, &b, &p] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let template = pki.template(rtk_policy::SpaceTemplate::Team);
+    let created = alice.endpoint.create_space(template, SpaceKind::Group);
+    let space = created.await.unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    join(&pki, &alice, &a, &phone, space).await;
+    let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
+    for member in [&bob, &phone] {
+        eventually(&member.endpoint, || async {
+            member.endpoint.space_info(space).await.unwrap().epoch == epoch
+        })
+        .await;
+        let known = member.endpoint.acknowledge_membership(space, None).await;
+        known.ok();
+    }
+    let author = bob.principal;
+    let held = async |member: &Member| {
+        let endpoint = &member.endpoint;
+        let decided = endpoint.consent_projections(space, [author].into()).await;
+        let day = rtk_types::DurationMs::from_days(1);
+        let decided = decided.unwrap();
+        let decided = decided.fresh(author, space, endpoint.now(), day);
+        decided.map(|decided| (decided.cg, decided.value))
+    };
+    let publish = async |member: &Member, value| {
+        let endpoint = &member.endpoint;
+        endpoint.publish_derivative_consent(space, value).await
+    };
+
+    let opened = publish(&phone, DerivativeValue::Allow).await.unwrap();
+    p.wait_accepted(opened, WAIT).await.unwrap();
+    for member in [&alice, &bob] {
+        eventually(&member.endpoint, || async {
+            held(member).await == Some((1, DerivativeValue::Allow))
+        })
+        .await;
+    }
+    p.close().await;
+    let taken_back = publish(&bob, DerivativeValue::WithinSpace).await.unwrap();
+    b.wait_accepted(taken_back, WAIT).await.unwrap();
+    let withdrawn = Some((2, DerivativeValue::WithinSpace));
+
+    // The phone knows only its own old decision, and that is due twice over. A session alone does
+    // not say what it missed: this one has read no space yet.
+    clock.advance(rtk_types::DurationMs::from_mins(65));
+    assert_eq!(held(&phone).await, Some((1, DerivativeValue::Allow)));
+    let unread = BrokerClient::start_bootstrap(phone.endpoint.clone(), broker.connector());
+    unread.connected(WAIT).await.unwrap();
+    let renewed = phone.endpoint.renew_derivative_consent(&unread).await;
+    assert!(!renewed.unwrap());
+    unread.close().await;
+    // What a phone that is away can still write: twice the same, so that the second one passes the
+    // withdrawal's generation.
+    let second = publish(&phone, DerivativeValue::Allow).await.unwrap();
+    let third = publish(&phone, DerivativeValue::Allow).await.unwrap();
+
+    let p = connect(&phone);
+    p.connected(WAIT).await.unwrap();
+    for late in [second, third] {
+        let refused = p.wait_accepted(late, WAIT).await.map_err(|error| {
+            let outcome = rtk_types::HasOutcome::outcome(&error);
+            assert_ne!(outcome, rtk_types::Outcome::DurablyQueued, "it has ended");
+        });
+        assert!(refused.is_err(), "it opens nothing");
+    }
+    assert_eq!(held(&phone).await, withdrawn);
+    clock.advance(rtk_types::DurationMs::from_mins(31));
+    let renewed = phone.endpoint.renew_derivative_consent(&p).await;
+    assert!(!renewed.unwrap());
+    // What it writes from now on is not open either.
+    let policy = phone.endpoint.default_derivative_policy(space).await;
+    assert_eq!(policy.unwrap(), rtk_proto::DerivativePolicy::default());
+    for member in [&alice, &bob, &phone] {
+        assert_eq!(held(member).await, withdrawn);
+        let info = member.endpoint.space_info(space).await.unwrap();
+        assert_eq!(info.state, SpaceState::Active);
+    }
+    for client in [a, b, p] {
+        client.close().await;
+    }
+}
+
 /// The member confirms `proposal` in a ceremony on a separated device.
 async fn confirm(member: &Member, space: rtk_types::SpaceId, proposal: rtk_types::ProposalId) {
     let rendered = member.endpoint.proposal(proposal).await.unwrap();

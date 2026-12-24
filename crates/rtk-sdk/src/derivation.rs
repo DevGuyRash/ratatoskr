@@ -54,7 +54,8 @@ pub struct ProjectionCopy {
 /// The latest projection of `me` in `space` this endpoint knows: the one it last queued when
 /// that is newer than the last one applied. Each publication takes the next generation after it,
 /// so a second publication before the first is sequenced does not repeat a generation, which
-/// every member, this one included, refuses as a regression (§12.9).
+/// every member, this one included, refuses as a regression (§12.9). One that waits and is wider
+/// than what was applied meanwhile was withdrawn from another device, and counts no more.
 pub(crate) fn latest_own_projection(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -64,9 +65,34 @@ pub(crate) fn latest_own_projection(
     let applied: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
     let queued: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT_QUEUED, &key)?;
     Ok(match (applied, queued) {
-        (Some(applied), Some(queued)) if queued.cg > applied.cg => Some(queued),
+        (Some(applied), Some(queued))
+            if queued.cg > applied.cg && breadth(queued.value) <= breadth(applied.value) =>
+        {
+            Some(queued)
+        }
         (applied, queued) => applied.or(queued),
     })
+}
+
+/// The projection of `me` that may be published again because it grows old: the applied one, and
+/// only while no other of this device waits. The renewal then has the generation right after what
+/// it renews, so it is refused wherever another device's decision was sequenced in between. A
+/// renewal of one that waits would skip that generation and undo the other's withdrawal.
+pub(crate) fn renewable_projection(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    me: PrincipalId,
+) -> Result<Option<rtk_policy::ConsentProjection>> {
+    let applied: Option<rtk_policy::ConsentProjection> =
+        ctx.tx.get(CONSENT, &rtk_codec::to_vec(&(space, me))?)?;
+    let latest = latest_own_projection(ctx, space, me)?;
+    Ok(applied.filter(|applied| latest.as_ref() == Some(applied)))
+}
+
+/// Whether `next` is wider than the decision `held` of the same author. No device can publish that
+/// (§12.9), so it was made before its device had read `held`.
+fn widens(next: &rtk_policy::ConsentProjection, held: &rtk_policy::ConsentProjection) -> bool {
+    breadth(next.value) > breadth(held.value)
 }
 
 /// What a message of this endpoint's principal to `space` says about derivatives where its author
@@ -196,6 +222,9 @@ pub(crate) fn apply_consent(
     let key = rtk_codec::to_vec(&(space, sender))?;
     let mut store = rtk_policy::ProjectionStore::default();
     if let Some(old) = ctx.tx.get(CONSENT, &key)? {
+        if widens(&value, &old) {
+            return Err(rtk_policy::PolicyError::ProjectionRegressed.into());
+        }
         store.accept(old)?;
     }
     store.accept(value.clone())?;
@@ -203,20 +232,20 @@ pub(crate) fn apply_consent(
 }
 
 impl Endpoint {
-    /// Publish the author's current derivative decision in-group. A device can narrow an
-    /// existing projection. Loosening requires the controller-manifest path, never this call.
     /// Publish again what this author decided about derivatives of their messages, before others
     /// stop counting it (§3.9, §12.9): the decision stands until they change it. Only `allow`
     /// needs that, because whoever holds no fresh decision assumes `within-space`. One that the
-    /// author's manifest no longer covers is left to lapse. Returns whether anything was queued.
-    pub async fn renew_derivative_consent(&self) -> Result<bool> {
+    /// author's manifest no longer covers is left to lapse. A device that is not connected, or has
+    /// not read the space to its end, renews nothing: another may have withdrawn the decision.
+    /// Returns whether anything was queued.
+    pub async fn renew_derivative_consent(&self, client: &BrokerClient) -> Result<bool> {
         fn due(
             ctx: &mut Ctx<'_>,
             space: SpaceId,
         ) -> Result<Option<(ThreadId, rtk_policy::ConsentProjection)>> {
             let record = crate::space::load(ctx.tx, space)?;
             let me = ctx.principal()?;
-            let Some(held) = latest_own_projection(ctx, space, me)? else {
+            let Some(held) = renewable_projection(ctx, space, me)? else {
                 return Ok(None);
             };
             let half = rtk_types::defaults::CONSENT_FRESHNESS.as_millis() / 2;
@@ -232,6 +261,13 @@ impl Endpoint {
         }
         let mut renewed = false;
         for space in self.spaces().await? {
+            let connected = matches!(
+                *client.status().borrow(),
+                crate::ClientStatus::Connected { .. }
+            );
+            if !connected || !self.read_to_end().contains(&space) {
+                continue;
+            }
             if self.run(move |ctx| due(ctx, space)).await?.is_none() {
                 continue;
             }
@@ -256,6 +292,8 @@ impl Endpoint {
         Ok(renewed)
     }
 
+    /// Publish the author's current derivative decision in-group. A device can narrow an
+    /// existing projection. Loosening requires the controller-manifest path, never this call.
     pub async fn publish_derivative_consent(
         &self,
         space: SpaceId,
@@ -1583,6 +1621,19 @@ pub(crate) fn burn_sources(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
 
 /// A queued export is checked again immediately before it is encrypted or transmitted.
 pub(crate) fn send_check(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
+    if let Payload::Control(ControlPayload::Domain { name, body }) = payload
+        && name == CONSENT_CONTROL
+    {
+        // Written while this device was away, and withdrawn from another meanwhile. With the same
+        // generation it goes out and loses the race for it, which its author is told.
+        let next: rtk_policy::ConsentProjection = rtk_codec::from_slice(body)?;
+        let key = rtk_codec::to_vec(&(next.space, next.principal))?;
+        let held: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
+        if held.is_some_and(|held| next.cg > held.cg && widens(&next, &held)) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        return Ok(());
+    }
     let Payload::External(value) = payload else {
         return Ok(());
     };

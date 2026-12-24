@@ -568,7 +568,7 @@ pub(crate) fn apply_sequenced(
                 crate::delegate::receive(ctx, record.space, sender, bytes)?;
             }
             crate::derivation::CONSENT_CONTROL if !history_only => {
-                // A projection that is not newer than the one held is refused alike at every
+                // A projection that is wider or not newer than the one held is refused alike at every
                 // member, the author's own devices included: a void effect, not a fault. Another
                 // projection of the author's took this generation first. A tightening is carried
                 // to the next generation by this device, its author, and its decision stands
