@@ -317,8 +317,9 @@ struct Widening {
 
 /// Bob kept his messages in the space and opens them again: with two of his controller keys, and for
 /// everybody. From his phone he takes that back. The decision that opened them then opens nothing any
-/// more, repeated by the same device, under a later generation, or written while a device was away
-/// and sent after the withdrawal. Only another decision of his does (§12.9 `consent:loosen`).
+/// more, repeated by the same device, under a later generation, or written while a device was away,
+/// neither for those who were there nor for who joined since. Only another decision of his does (§12.9
+/// `consent:loosen`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_narrowed_consent_is_widened_by_a_new_decision_and_by_nothing_else() {
     use rtk_types::{HasOutcome, Outcome};
@@ -447,37 +448,99 @@ async fn a_narrowed_consent_is_widened_by_a_new_decision_and_by_nothing_else() {
     let policy = bob.endpoint.default_derivative_policy(space).await;
     assert_eq!(policy.unwrap().project, DerivativeValue::Allow);
 
-    // The phone takes it back, and the same decision comes again.
+    // The phone takes it back, and the same decision comes again: from the laptop, word for word from
+    // the phone, and under the number that comes next. No device lets it out.
     let taken_back = publish(&phone, DerivativeValue::WithinSpace).await.unwrap();
     p.wait_accepted(taken_back, WAIT).await.unwrap();
     all_hold(4, DerivativeValue::WithinSpace).await;
     let again = bob.endpoint.widen_derivative_consent(decision.clone());
     assert_eq!(again.await.unwrap_err().outcome(), Outcome::CasConflict);
-    assert_eq!(raw(3, &decision).await, Err(Outcome::CasConflict));
-    assert_eq!(raw(5, &decision).await, Err(Outcome::CasConflict));
-    all_hold(5, DerivativeValue::WithinSpace).await;
+    assert_eq!(raw(3, &decision).await, Err(Outcome::PolicyDenied));
+    assert_eq!(raw(5, &decision).await, Err(Outcome::PolicyDenied));
+    all_hold(4, DerivativeValue::WithinSpace).await;
+    // Nor can a decision about this one be kept for a later number: every member refuses it.
+    let decision = sign(&to_sign(DerivativeValue::Allow).await, &his);
+    assert_eq!(raw(6, &decision).await, Err(Outcome::CasConflict));
+    all_hold(6, DerivativeValue::WithinSpace).await;
 
     // A new decision opens them again.
     let decision = sign(&to_sign(DerivativeValue::Allow).await, &his);
     let opened = bob.endpoint.widen_derivative_consent(decision);
     b.wait_accepted(opened.await.unwrap(), WAIT).await.unwrap();
-    all_hold(6, DerivativeValue::Allow).await;
+    all_hold(7, DerivativeValue::Allow).await;
     let closed = publish(&phone, DerivativeValue::Deny).await.unwrap();
     p.wait_accepted(closed, WAIT).await.unwrap();
-    all_hold(7, DerivativeValue::Deny).await;
+    all_hold(8, DerivativeValue::Deny).await;
 
-    // Decided while the laptop is away, and overtaken by what the phone says meanwhile.
+    // Decided while the laptop is away, and overtaken by what the phone says meanwhile. Carol joins
+    // after that. She cannot know that anything was withdrawn, so the laptop does not send it.
     b.close().await;
     let late = sign(&to_sign(DerivativeValue::Allow).await, &his);
     let late = bob.endpoint.widen_derivative_consent(late).await.unwrap();
     let closed = publish(&phone, DerivativeValue::Deny).await.unwrap();
     p.wait_accepted(closed, WAIT).await.unwrap();
+    let carol = Member::enroll(&pki, 454, PrincipalKind::Human).await;
+    for member in [&alice, &bob, &phone] {
+        common::introduce(member, &carol).await;
+    }
+    let c = connect(&carol);
+    c.connected(WAIT).await.unwrap();
+    join(&pki, &alice, &a, &carol, space).await;
     let b = connect(&bob);
     b.connected(WAIT).await.unwrap();
     let lost = b.wait_accepted(late, WAIT).await.unwrap_err();
-    assert_eq!(lost.outcome(), Outcome::CasConflict);
-    all_hold(8, DerivativeValue::Deny).await;
-    for client in [a, b, p] {
+    assert_eq!(lost.outcome(), Outcome::PolicyDenied);
+    all_hold(9, DerivativeValue::Deny).await;
+    let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
+    for member in [&bob, &phone] {
+        eventually(&member.endpoint, || async {
+            member.endpoint.space_info(space).await.unwrap().epoch == epoch
+        })
+        .await;
+        let known = member.endpoint.acknowledge_membership(space, None).await;
+        known.ok();
+    }
+    // She holds nothing of Bob's, and still takes no widening that his controllers did not sign.
+    let one_key = sign(&to_sign(DerivativeValue::Allow).await, &his[..1]);
+    assert_eq!(raw(10, &one_key).await, Err(Outcome::CasConflict));
+    all_hold(10, DerivativeValue::Deny).await;
+    let read = alice.endpoint.space_info(space).await.unwrap().cursor;
+    eventually(&carol.endpoint, || async {
+        carol.endpoint.space_info(space).await.unwrap().cursor >= read
+    })
+    .await;
+    assert_eq!(held(&carol).await, None);
+    let decision = sign(&to_sign(DerivativeValue::Allow).await, &his);
+    let opened = bob.endpoint.widen_derivative_consent(decision);
+    b.wait_accepted(opened.await.unwrap(), WAIT).await.unwrap();
+    all_hold(11, DerivativeValue::Allow).await;
+    eventually(&carol.endpoint, || async {
+        held(&carol).await == Some((11, DerivativeValue::Allow))
+    })
+    .await;
+
+    // On the laptop, away again, he takes it back himself. That only waits: its number can still
+    // become the phone's withdrawal, so nothing is widened from there, whatever is signed for it.
+    b.close().await;
+    let waits = publish(&bob, DerivativeValue::Deny).await.unwrap();
+    let allow = DerivativeValue::Allow;
+    let refused = bob.endpoint.derivative_widening(space, allow).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::CasConflict);
+    let body = rtk_proto::ControllerStatementBody::DerivativeLoosen {
+        space,
+        base: 12,
+        value: allow,
+    };
+    let early = bob.endpoint.widen_derivative_consent(sign(&body, &his));
+    assert_eq!(early.await.unwrap_err().outcome(), Outcome::CasConflict);
+    let closed = publish(&phone, DerivativeValue::Deny).await.unwrap();
+    p.wait_accepted(closed, WAIT).await.unwrap();
+    let b = connect(&bob);
+    b.connected(WAIT).await.unwrap();
+    let second = b.wait_accepted(waits, WAIT).await.unwrap_err();
+    assert_eq!(second.outcome(), Outcome::CasConflict);
+    all_hold(12, DerivativeValue::Deny).await;
+    for client in [a, b, p, c] {
         client.close().await;
     }
 }

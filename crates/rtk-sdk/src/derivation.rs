@@ -319,15 +319,17 @@ pub(crate) fn apply_consent(
     }
     let key = rtk_codec::to_vec(&(space, sender))?;
     let mut store = rtk_policy::ProjectionStore::default();
-    if let Some(old) = ctx.tx.get(CONSENT, &key)? {
-        let allowed = match &decision {
-            _ if !widens(&value, &old) => true,
-            Some(decision) => decided(ctx, &value, decision)?,
-            None => false,
-        };
-        if !allowed {
-            return Err(rtk_policy::PolicyError::ProjectionRegressed.into());
-        }
+    let old: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
+    let allowed = match (&decision, &old) {
+        // Also where nothing is held: a newcomer cannot tell what it would widen.
+        (Some(decision), _) => decided(ctx, &value, decision)?,
+        (None, Some(old)) => !widens(&value, old),
+        (None, None) => true,
+    };
+    if !allowed {
+        return Err(rtk_policy::PolicyError::ProjectionRegressed.into());
+    }
+    if let Some(old) = old {
         store.accept(old)?;
     }
     store.accept(value.clone())?;
@@ -350,7 +352,9 @@ fn covered(
     Ok(())
 }
 
-/// The decision of this principal in `space` that `value` would widen.
+/// The decision of this principal in `space` that `value` would widen: the applied one, and only while
+/// no other of this device waits. One that waits has no place in the space yet. Another device's
+/// withdrawal can still take its generation, and a widening of that number would undo it.
 fn widenable(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -359,9 +363,13 @@ fn widenable(
     let record = crate::space::load(ctx.tx, space)?;
     let me = ctx.principal()?;
     covered(ctx, &record, me, value)?;
-    latest_own_projection(ctx, space, me)?
-        .filter(|held| breadth(value) > breadth(held.value))
-        .ok_or(SdkError::Outcome(Outcome::NotFound))
+    match renewable_projection(ctx, space, me)? {
+        Some(held) if breadth(value) > breadth(held.value) => Ok(held),
+        None if latest_own_projection(ctx, space, me)?.is_some() => {
+            Err(Outcome::CasConflict.into())
+        }
+        _ => Err(Outcome::NotFound.into()),
+    }
 }
 
 impl Endpoint {
@@ -427,7 +435,8 @@ impl Endpoint {
 
     /// What this author's controllers have to sign so that `value` replaces the narrower decision in
     /// force in `space` (§12.9 `consent:loosen`). [`Self::widen_derivative_consent`] publishes it.
-    /// `not-found` where nothing narrower is published, so that nobody has to sign anything.
+    /// `not-found` where nothing narrower is published, so that nobody has to sign anything, and
+    /// `cas-conflict` while another decision of this device waits to be sent.
     pub async fn derivative_widening(
         &self,
         space: SpaceId,
@@ -1816,6 +1825,25 @@ pub(crate) fn send_check(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
             return Err(Outcome::PolicyDenied.into());
         }
         return Ok(());
+    }
+    if let Payload::Control(ControlPayload::Domain { name, body }) = payload
+        && name == WIDENING_CONTROL
+    {
+        // Whoever joined after a withdrawal does not know of it, and could not refuse this one.
+        let Widening {
+            projection,
+            decision,
+        } = rtk_codec::from_slice(body)?;
+        let key = rtk_codec::to_vec(&(projection.space, projection.principal))?;
+        let held: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
+        return match decision.statement.body {
+            ControllerStatementBody::DerivativeLoosen { base, .. }
+                if held.as_ref().is_some_and(|held| held.cg == base) =>
+            {
+                Ok(())
+            }
+            _ => Err(Outcome::PolicyDenied.into()),
+        };
     }
     let Payload::External(value) = payload else {
         return Ok(());

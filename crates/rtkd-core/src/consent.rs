@@ -237,6 +237,12 @@ pub(crate) async fn widen(
                 "nothing narrower is published for this principal in that space: decide with `rtk consent publish-derivatives`",
             ));
         }
+        Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::CasConflict => {
+            return Err(Error::refused(
+                Outcome::CasConflict,
+                "an earlier decision made on this device still waits to be sent to that space: try again once it is there",
+            ));
+        }
         body => body.map_err(domain)?,
     };
     let digest = rtk_proto::tagged_digest(
