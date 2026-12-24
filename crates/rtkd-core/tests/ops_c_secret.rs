@@ -1417,7 +1417,7 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
             drop(forwarder.accept().await);
         }
     });
-    for (port, pin) in [(closed, pin), (hangs_up, pin), (port, [23; 32])] {
+    for (port, pin) in [(closed, pin), (hangs_up, pin), (port, [24; 32])] {
         configure(port, pin);
         let daemon = Daemon::start_expecting(state.path(), &daemon_binary().await, false).await;
         let classes = classes(&daemon).await;
@@ -1481,7 +1481,8 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
         view.handle.decode().unwrap().display_name(),
         "remote fixture"
     );
-    // Nothing is used there while its class is withheld, and the refusal says why.
+    // SC-1 lets the daemon ask for a use, and what it has no record of is still not one: the policy
+    // it would act by is missing.
     let used = daemon
         .client
         .call::<ops::SecretUse>(
@@ -1501,10 +1502,9 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
         matches!(
             &used.reply,
             Reply::Reported {
-                outcome: Outcome::UnsupportedForRecipient,
-                reason: Some(reason),
+                outcome: Outcome::NotFound,
                 ..
-            } if reason.contains("another machine")
+            }
         ),
         "{:?}",
         used.reply
