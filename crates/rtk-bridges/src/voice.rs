@@ -45,6 +45,11 @@ pub enum Event {
     Ended {
         leg: String,
     },
+    /// Something the bridge had said on the leg is over. `whole` unless it was cut short.
+    Spoken {
+        leg: String,
+        whole: bool,
+    },
     /// Authentic, and nothing the bridge acts on.
     Other,
 }
@@ -89,6 +94,10 @@ pub async fn event(
         }
         Some("call.hangup") => Event::Ended {
             leg: field("/data/payload/call_control_id")?,
+        },
+        Some("call.speak.ended") => Event::Spoken {
+            leg: field("/data/payload/call_control_id")?,
+            whole: text("/data/payload/status").is_none_or(|status| status == "completed"),
         },
         _ => Event::Other,
     };

@@ -87,8 +87,10 @@ enum Act {
     },
     /// One turn of the voice bridge's own exchange with the call.
     #[cfg(all(unix, feature = "voice"))]
-    Voice(MessageRef, Vec<rtk_calls::audio::PcmFrame>),
+    Voice(MessageRef, Vec<rtk_calls::audio::PcmFrame>, Recordings),
 }
+/// Who records a call, each with its disclosure-ledger entry.
+pub(crate) type Recordings = BTreeMap<DeviceId, rtk_proto::LedgerId>;
 /// What the actor made of a step.
 enum Turn {
     Done(Value),
@@ -206,18 +208,20 @@ impl CallDriver {
         }
     }
     /// Send `frames`, when this device is heard, and take what the others said since the last
-    /// time: `call.audio_write` and `call.audio_read` in one step.
+    /// time: `call.audio_write` and `call.audio_read` in one step. The person on the telephone was
+    /// `told` of these recordings: under any other nothing they say goes into the call.
     #[cfg(all(unix, feature = "voice"))]
     pub(crate) async fn voice(
         &self,
         announcement: MessageRef,
         frames: Vec<rtk_calls::audio::PcmFrame>,
+        told: Recordings,
     ) -> Result<(dto::CallVoice, Vec<rtk_calls::audio::ReceivedAudio>)> {
         let (response, turn) = oneshot::channel();
         self.sender
             .send(Envelope {
                 op: OperationId::CallAudioRead,
-                act: Act::Voice(announcement, frames),
+                act: Act::Voice(announcement, frames, told),
                 response,
             })
             .await
@@ -263,6 +267,17 @@ struct Media {
     connected: bool,
     /// Since when the process has had no connection to the forwarder.
     lost: Option<Timestamp>,
+    /// The recordings that the person on this device's telephone was told of, where it carries one.
+    told: Option<Recordings>,
+}
+impl Media {
+    /// Whether the call is recorded and the person on this device's telephone was not told so.
+    fn withheld(&self, state: &CallSession) -> bool {
+        self.told.as_ref().is_some_and(|told| {
+            let mut recordings = state.recordings.iter();
+            recordings.any(|(device, ledger)| told.get(device) != Some(ledger))
+        })
+    }
 }
 
 /// Something this daemon keeps telling the others until the call shows it.
@@ -483,14 +498,18 @@ impl Worker {
             Act::Begin(request) => self.begin(op, *request).await,
             Act::Settled { then, id, result } => self.settled(op, then, id, result).await,
             #[cfg(all(unix, feature = "voice"))]
-            Act::Voice(announcement, frames) => {
+            Act::Voice(announcement, frames, told) => {
                 rtk_env::failpoint!("calls.voice").map_err(domain)?;
+                let state = self.session(announcement).await?;
                 let (media, voice) = self.media(announcement).await?;
                 // Without a connection nothing is heard, and what waits for one is stale by then.
                 if !media.connected {
                     return Err(unreachable());
                 }
-                if voice == dto::CallVoice::Sending {
+                media.told = Some(told);
+                let quiet = voice != dto::CallVoice::Sending || media.withheld(&state);
+                silence(media, quiet).await?;
+                if !quiet {
                     for frame in frames {
                         match media.component.request(Command::Audio(frame)).await {
                             // A full queue takes none of the rest either.
@@ -1010,6 +1029,7 @@ impl Worker {
                     recording: None,
                     connected: false,
                     lost: None,
+                    told: None,
                 },
                 id,
             )),
@@ -1199,7 +1219,10 @@ impl Worker {
         }
         let voice = voice(&standing, live.quiet);
         let media = live.media.as_mut().ok_or_else(absent)?;
-        silence(media, voice != dto::CallVoice::Sending).await?;
+        // Whether a telephone's voice may go on is decided with each turn of its own exchange.
+        if voice != dto::CallVoice::Sending || media.told.is_none() {
+            silence(media, voice != dto::CallVoice::Sending).await?;
+        }
         Ok((media, voice))
     }
 
@@ -1438,6 +1461,7 @@ impl Worker {
         let quiet = voice(&standing, live.quiet) != dto::CallVoice::Sending;
         if let Some(media) = joined_media(live)
             && let Err(error) = async {
+                let quiet = quiet || media.withheld(state);
                 silence(media, quiet).await?;
                 match keys {
                     Some(keys) => install_epoch(state, media, keys?).await,
