@@ -108,7 +108,7 @@ impl RemoteClient {
         let bytes = rtk_codec::to_vec(&Call { published, call })?;
         let hello = rtk_codec::to_vec(&Hello {
             name: self.name,
-            host: self.host.clone(),
+            host: self.host,
         })?;
         if bytes.len() > MAX_CALL_BYTES {
             return Err(Outcome::Malformed.into());
