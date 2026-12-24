@@ -4536,12 +4536,12 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     let mut returns = false;
     if let Some(record) = &previous {
         // A device that left or was removed may be invited again (§4.3); a direct space ended for
-        // both when one of them left it (§6.11). The Add has to come after what this device
-        // applied: one from before its removal admits it to nothing.
+        // both when one of them left it (§6.11).
         returns = record.state == SpaceState::Removed
-            && !matches!(record.group.membership, MembershipLock::Pair(..))
-            && commit_seq > record.cursor;
-        if record.state != SpaceState::Rejoining && !returns {
+            && !matches!(record.group.membership, MembershipLock::Pair(..));
+        // The Add has to come after what this device applied. One from before its removal admits it
+        // to nothing, and a position it passed already would be signed for twice, as an epoch would.
+        if (record.state != SpaceState::Rejoining && !returns) || commit_seq <= record.cursor {
             return Err(SdkError::Outcome(Outcome::CasConflict));
         }
         if returns {
@@ -4550,6 +4550,14 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
         }
         // Whoever left meanwhile did so without this device seeing it.
         permission::ended_for(ctx, statement.space, None)?;
+    }
+    // Epochs only grow. A Welcome into one this device was in or past already is of another history
+    // of the space, which a broker's lost record made possible. What this device signed of that
+    // epoch and what it would sign now could not both be true, and would convict it (§7.7).
+    if crate::verification::last_epoch(ctx.tx, statement.space)?
+        .is_some_and(|(last, _)| commit.epoch < last)
+    {
+        return Err(Outcome::EpochStale.into());
     }
     // A mechanism withdrawn since the invitation was considered stops the join here, before
     // the group is joined (§23.4).

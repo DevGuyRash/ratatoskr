@@ -442,3 +442,86 @@ async fn a_key_rotation_neither_spoils_an_honest_view_nor_hides_a_lie() {
     a.close().await;
     b.close().await;
 }
+
+/// PRD §7.7: the broker lost its record. Alice helps it: she goes on from an older copy of her state
+/// and invites Bob into an epoch he was in before. What he signed of it then and what he would sign now would name him,
+/// so his device does not go in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_is_not_readmitted_into_an_epoch_it_was_in() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let mut alice = Member::enroll(&pki, 4341, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 4342, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let space = alice
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let (snapshot, keystore) = alice.snapshot_with_keystore();
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    common::join(&pki, &alice, &a, &bob, space).await;
+    let removal = alice.endpoint.remove_device(space, bob.device).await;
+    a.wait_accepted(removal.unwrap(), WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().state == SpaceState::Removed
+    })
+    .await;
+    let left = bob.endpoint.space_info(space).await.unwrap().cursor;
+    a.close().await;
+    b.close().await;
+
+    alice.db = alice.dir.path().join("older.db");
+    std::fs::write(&alice.db, snapshot).unwrap();
+    alice.keystore = keystore;
+    let store = rtk_store::EndpointStore::open(&alice.db).unwrap();
+    let config = pki.config(alice.keystore.clone(), 4343);
+    alice.endpoint = rtk_sdk::Endpoint::open(store, config).await.unwrap();
+    // Nothing tells the older copy that it is one.
+    alice.reopen(&pki).await;
+    assert_eq!(
+        alice.endpoint.startup_state(),
+        rtk_sdk::StartupState::Normal
+    );
+    let broker = pki.sqlite_broker();
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    // The Add comes after everything Bob applied, so its position alone does not tell.
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    loop {
+        let id = alice
+            .endpoint
+            .send_text(space, thread, "again".into())
+            .await;
+        if a.wait_accepted(id.unwrap(), WAIT).await.unwrap() >= left {
+            break;
+        }
+    }
+    let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
+    let offer = match bob.endpoint.consider_invitation(invitation).await.unwrap() {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(&bob, space).await,
+        rtk_sdk::JoinDecision::Declined => panic!("Bob's manifest allows the join"),
+    };
+    alice
+        .endpoint
+        .prepare_introductions(&a, None, space, bob.principal)
+        .await
+        .unwrap();
+    let pending = alice.endpoint.admit(offer).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    let refused = bob.endpoint.accept_welcome(welcome).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::EpochStale);
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Removed
+    );
+    a.close().await;
+}

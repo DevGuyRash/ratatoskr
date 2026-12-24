@@ -391,6 +391,15 @@ fn own_checkpoint(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Signed<Checkpoint
     sign_checkpoint(ctx, space, position, (epoch, authenticator))?
         .ok_or_else(|| crate::store::corrupt("sender chains at the cursor"))
 }
+/// The last epoch this device was in, in any stay in `space`, and its authenticator there.
+pub(crate) fn last_epoch(tx: &Tx<'_>, space: SpaceId) -> Result<Option<(u64, [u8; 32])>> {
+    tx.last::<[u8; 32]>(AUTHENTICATORS, space.as_bytes())?
+        .map(|(key, authenticator)| {
+            let epoch = crate::store::exact(&key[16..], "epoch authenticator key")?;
+            Ok((u64::from_be_bytes(epoch), authenticator))
+        })
+        .transpose()
+}
 /// What this device held after everything up to `position`, whatever it applied since: the state
 /// members who go on without another compare (§7.7). At the position a member was found at fault it
 /// is the state kept then. `None` when it no longer knows, or was not there.
@@ -417,14 +426,7 @@ pub(crate) fn held_at(
             .tx
             .get::<[u8; 32]>(AUTHENTICATORS, &seq_key(space, Seq(epoch)))?
             .map(|authenticator| (epoch, authenticator)),
-        None => ctx
-            .tx
-            .last::<[u8; 32]>(AUTHENTICATORS, space.as_bytes())?
-            .map(|(key, authenticator)| {
-                let epoch = crate::store::exact(&key[16..], "epoch authenticator key")?;
-                Ok::<_, SdkError>((u64::from_be_bytes(epoch), authenticator))
-            })
-            .transpose()?,
+        None => last_epoch(ctx.tx, space)?,
     };
     match known {
         Some(state) => sign_checkpoint(ctx, space, position, state),
