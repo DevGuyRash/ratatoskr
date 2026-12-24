@@ -170,11 +170,18 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
     let unopened = json!({"message": unopened});
     let closed = curl.operation("message.read", &authorization, &unopened);
     assert_eq!(closed["outcome"], "not-found", "{closed}");
+    // The agent is not told why. Its operator is.
+    let author = organization.principal();
+    let status = gateway.call("gateway.status", &json!({}));
+    assert_eq!(status["closed"][0]["space"], json!(space), "{status}");
+    assert_eq!(status["closed"][0]["authors"], json!([author]), "{status}");
     let open = |space| {
-        organization.change(
+        let answer = organization.operation(
             "consent.publish-derivatives",
             &json!({"space": space, "value": "allow"}),
         );
+        let told = answer["explanation"].as_str().unwrap_or_default();
+        assert!(told.contains("cross-post"), "{answer}");
     };
     open(space);
     let task = organization.send(space, work, "Please summarise the release");
@@ -187,6 +194,8 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
         (&task, &hidden),
     )
     .await;
+    let status = gateway.call("gateway.status", &json!({}));
+    assert_eq!(status["closed"], Value::Null, "{status}");
     // The gateway holds the earlier message by now, and still keeps it closed.
     let closed = curl.operation("message.read", &authorization, &unopened);
     assert_eq!(closed["outcome"], "not-found", "{closed}");

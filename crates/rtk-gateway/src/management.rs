@@ -7,7 +7,11 @@ use rtk_sdk::services::{
     api::{OperationId, Request, dto},
     crypto::{self, rand_core::RngCore},
     ipc, policy,
-    types::{DelegateClass, HasOutcome, Outcome, PrincipalId, ProposalId, RequestId, Timestamp},
+    proto::DerivativeValue,
+    types::{
+        DelegateClass, HasOutcome, Outcome, PrincipalId, ProposalId, RequestId, SpaceId, Timestamp,
+        defaults,
+    },
 };
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
@@ -256,20 +260,54 @@ async fn revoke(gateway: &Gateway, principal: PrincipalId) -> Result<serde_json:
 pub(crate) async fn view(gateway: &Gateway) -> Result<serde_json::Value> {
     // Liveness is checked against the required custodian as well as the serving process.
     gateway.custodian.conformance().await?;
-    let delegates = gateway
-        .auth
-        .registrations()
-        .await?
-        .into_iter()
-        .map(|registration| registration.principal)
-        .collect::<std::collections::BTreeSet<_>>();
+    let registrations = gateway.auth.registrations().await?;
+    let delegates: BTreeSet<_> = registrations.iter().map(|entry| entry.principal).collect();
+    let spaces: BTreeSet<_> = registrations.iter().map(|entry| entry.space).collect();
+    let mut closed = Vec::new();
+    for space in spaces {
+        closed.extend(closed_authors(gateway, space).await?);
+    }
     serde_json::to_value(dto::GatewayView {
         principal: gateway.principal,
         operator: gateway.declaration.operator.to_string(),
         infrastructure: gateway.declaration.infrastructure.to_string(),
         delegates: delegates.into_iter().collect(),
+        closed,
     })
     .map_err(|_| Error::from(Outcome::Malformed))
+}
+
+/// The members of `space` whose messages no delegate can read now (§12.9). The delegate cannot be
+/// told, because the answer would say that the message exists; the operator can.
+async fn closed_authors(
+    gateway: &Gateway,
+    space: SpaceId,
+) -> Result<Option<dto::GatewayClosedAuthors>> {
+    let mut authors = match gateway.endpoint.space_info(space).await {
+        Ok(info) => info.members,
+        // The gateway is no longer in this space, and serves nobody there.
+        Err(error) if error.outcome() == Outcome::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    authors.remove(&gateway.principal);
+    let decided = gateway
+        .endpoint
+        .consent_projections(space, authors.clone())
+        .await?;
+    let now = gateway.endpoint.now();
+    authors.retain(|author| {
+        decided
+            .fresh(*author, space, now, defaults::CONSENT_FRESHNESS)
+            .is_none_or(|decision| decision.value != DerivativeValue::Allow)
+    });
+    Ok((!authors.is_empty()).then(|| dto::GatewayClosedAuthors {
+        space,
+        authors: authors.into_iter().collect(),
+        explanation: "These members have not allowed what they write to leave the space, so a \
+                      delegate gets `not-found` for it. Each of them can allow it with `rtk \
+                      consent publish-derivatives`; it holds for what they send afterwards."
+            .into(),
+    }))
 }
 
 fn named(assistant: dto::HostedAssistant) -> Assistant {
