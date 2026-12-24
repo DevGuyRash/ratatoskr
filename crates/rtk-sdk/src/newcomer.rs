@@ -153,6 +153,7 @@ impl rtk_proto::Statement for Handoff {
 struct Anchor {
     epoch: u64,
     digest: [u8; 32],
+    #[serde(default)]
     missed: missed::Stated,
 }
 
