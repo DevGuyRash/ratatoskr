@@ -61,6 +61,16 @@ enum DeviceStep {
         #[arg(long)]
         device: rtk_types::DeviceId,
     },
+    /// On the daemon's machine, as root: expel a member of the organization an installed service
+    /// runs, for good. Everybody else has to confirm `rtk enroll --expel`.
+    #[cfg(target_os = "linux")]
+    Expel {
+        /// The installed service: `endpoint` or `bridge-<platform>`.
+        #[arg(long)]
+        service: String,
+        #[arg(long)]
+        member: rtk_types::PrincipalId,
+    },
     /// On the daemon's machine, as root: object to a recovery of an installed service's principal,
     /// within its 72 hours. The person's own device does that with `rtkd recovery object`.
     #[cfg(target_os = "linux")]
@@ -285,7 +295,9 @@ enum Command {
     /// or the registered user service's own.
     #[cfg(any(unix, windows))]
     Token {
-        #[arg(long, required_unless_present = "service")]
+        #[arg(long)]
+        #[cfg_attr(target_os = "linux", arg(required_unless_present = "service"))]
+        #[cfg_attr(not(target_os = "linux"), arg(required = true))]
         state_dir: Option<PathBuf>,
         /// Administer this installed service (`endpoint`, `bridge-<platform>`) with the
         /// operator's own credential instead of a seed on stdin (§17.5 system install).
@@ -303,7 +315,9 @@ enum Command {
     },
     /// Supervise local roles and serve the credential-checked HTTP API.
     Run {
-        #[arg(long, required_unless_present = "service")]
+        #[arg(long)]
+        #[cfg_attr(target_os = "linux", arg(required_unless_present = "service"))]
+        #[cfg_attr(not(target_os = "linux"), arg(required = true))]
         state_dir: Option<PathBuf>,
         /// Run as the installed endpoint service: its identity, state, credentials and
         /// custodian come from the system install (§17.5).
@@ -449,11 +463,15 @@ enum Command {
         declaration: PathBuf,
         /// A log to witness from the start, once for each. Name every log whose operator you know:
         /// others register themselves, and the first key for a name stays.
-        #[arg(long = "log-origin", required = true)]
+        #[arg(long = "log-origin", required_unless_present = "connections")]
         log_origins: Vec<String>,
         /// The public key of each, in the same order, as `release log-key` prints it.
-        #[arg(long = "log-key", required = true)]
+        #[arg(long = "log-key", required_unless_present = "connections")]
         log_keys: Vec<PathBuf>,
+        /// The connection file of a server whose log to witness, instead of its origin and key.
+        /// Compare its fingerprint with the operator first: `rtk connect FILE` shows it.
+        #[arg(long = "connection")]
+        connections: Vec<PathBuf>,
         #[arg(long)]
         listen: std::net::SocketAddr,
         /// The TLS certificate chain in DER, the server's own first.
@@ -681,6 +699,10 @@ fn entry() -> Result<()> {
                 #[cfg(target_os = "linux")]
                 DeviceStep::Revoke { service, device } => {
                     second_device::revoke_as_root(Service::parse(&service)?, device).await
+                }
+                #[cfg(target_os = "linux")]
+                DeviceStep::Expel { service, member } => {
+                    second_device::expel_as_root(Service::parse(&service)?, member).await
                 }
                 #[cfg(target_os = "linux")]
                 DeviceStep::Object { service, proposal } => {
@@ -936,6 +958,7 @@ fn entry() -> Result<()> {
             declaration,
             log_origins,
             log_keys,
+            connections,
             listen,
             certificates,
         } => {
@@ -954,6 +977,13 @@ fn entry() -> Result<()> {
                         key: release::read(key)?,
                     })
                 })
+                .chain(connections.iter().map(|file| {
+                    let log = rtkd_core::connection::read(file)?.kt;
+                    Ok(rtkd_core::roles::WitnessLogRegistration {
+                        origin: log.origin,
+                        key: log.log_key,
+                    })
+                }))
                 .collect::<Result<_>>()?;
             release::print(&rtkd_core::roles::configure_witness(
                 &state_dir,
@@ -2069,4 +2099,15 @@ async fn run(
         None => Ok(()),
     };
     result.and(cleanup)
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory as _;
+
+    /// clap checks a command's arguments only when it is used, and some exist on one platform only.
+    #[test]
+    fn every_command_names_arguments_that_exist_here() {
+        super::Cli::command().debug_assert();
+    }
 }

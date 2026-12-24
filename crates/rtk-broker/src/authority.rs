@@ -157,7 +157,7 @@ where
         RevocationTarget::Device { principal, .. }
         | RevocationTarget::ExternalBinding { principal, .. }
         | RevocationTarget::Principal(principal) => *principal,
-        RevocationTarget::Secret { .. } => {
+        RevocationTarget::Secret { .. } | RevocationTarget::SecretThrough { .. } => {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
     };
@@ -370,7 +370,9 @@ where
                 .insert((*principal, None));
             sessions.devices_of(*principal)
         }
-        RevocationTarget::Secret { .. } | RevocationTarget::ExternalBinding { .. } => Vec::new(),
+        RevocationTarget::Secret { .. }
+        | RevocationTarget::SecretThrough { .. }
+        | RevocationTarget::ExternalBinding { .. } => Vec::new(),
     };
     shared.hub.close_all(devices, &Outcome::PolicyDenied);
 }
@@ -395,7 +397,10 @@ where
     };
     // A secret's revocation is for the members of its space, who read it from the broker that
     // sequences that space. This one cannot place it, which is no fault of the link's.
-    if matches!(target, RevocationTarget::Secret { .. }) {
+    if matches!(
+        target,
+        RevocationTarget::Secret { .. } | RevocationTarget::SecretThrough { .. }
+    ) {
         tracing::debug!("a peer's revocation of a secret is not kept here");
         return Ok(());
     }
@@ -403,7 +408,7 @@ where
         RevocationTarget::Device { principal, .. }
         | RevocationTarget::ExternalBinding { principal, .. }
         | RevocationTarget::Principal(principal) => *principal,
-        RevocationTarget::Secret { .. } => {
+        RevocationTarget::Secret { .. } | RevocationTarget::SecretThrough { .. } => {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
     };
@@ -447,14 +452,16 @@ pub(crate) async fn commit_secret<P, J>(
     lease: SequencerLease,
     credential: &rtk_proto::Signed<rtk_proto::PrincipalCredential>,
     event: AuthorityEvent,
-) -> BrokerResult<AuthorityAck>
+) -> BrokerResult<crate::wire::SecretRevocationAck>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     shared.journals.require_not_fail_closed()?;
     let AuthorityEvent::Revocation {
-        target: RevocationTarget::Secret { space, handle },
+        target:
+            RevocationTarget::Secret { space, handle }
+            | RevocationTarget::SecretThrough { space, handle, .. },
         ..
     } = &event
     else {
@@ -479,7 +486,7 @@ where
             .ok_or_else(BrokerError::not_found)?;
         let roster: crate::wire::Roster = decode(&roster)?;
         if roster.devices_of(issuer.principal_id).next().is_none() {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
+            return Ok(crate::wire::SecretRevocationAck::NoneOfYours);
         }
     }
     if shared.leases.held(Scope::Space(*space)) != Some(lease) {
@@ -498,7 +505,9 @@ where
             |_| Box::pin(async { Ok(()) }),
         )
         .await?;
-    Ok(ack(&outcome))
+    Ok(crate::wire::SecretRevocationAck::Committed {
+        position: ack(&outcome).position,
+    })
 }
 
 /// Every revocation this broker holds (of its own principals, and those peers relayed to it)
@@ -549,7 +558,10 @@ where
                 let AuthorityEvent::Revocation { target, .. } = &event else {
                     continue;
                 };
-                if matches!(target, RevocationTarget::Secret { .. }) {
+                if matches!(
+                    target,
+                    RevocationTarget::Secret { .. } | RevocationTarget::SecretThrough { .. }
+                ) {
                     continue;
                 }
                 let credential = match data.credential {

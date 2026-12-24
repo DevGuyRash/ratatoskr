@@ -743,6 +743,7 @@ fn sdk_refusals_and_secret_handle_projection_survive_the_boundary() {
                 envelope,
             }],
             policy: vec![41, 42, 43],
+            authority: None,
         };
         let id = alice
             .endpoint

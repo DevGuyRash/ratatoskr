@@ -6,7 +6,8 @@
 //! cargo-deny bans, advisories and sources; a minimal daemon build carries no optional surface);
 //! docs/ARCHITECTURE.md §2 (crate tier order) and §3.1.
 //!
-//! Commands: `ci` runs formatting, linting, tests, cargo-deny and the workspace gates;
+//! Commands: `ci` runs formatting, linting, tests, cargo-deny and the workspace gates, in the
+//! parts [`ci`] defines, so that machines can share the work;
 //! `tiers`, `unsafe`, `deps`, `secrets`, `license`, `sans-io`, `src`, `minimal`, `vendor`,
 //! `vet`, `inventory`, and `auditable` run individual gates. `evidence` signs a manifest
 //! from explicit build-bound result artifacts; `release-archive` packages sources and
@@ -16,6 +17,7 @@
 //! under `RTK_ALLOW_SKIP_PG=1`; see [`results::unproven`] and the crate README.
 #![forbid(unsafe_code)]
 
+pub mod ci;
 pub mod claims;
 pub mod deps;
 pub mod evidence;

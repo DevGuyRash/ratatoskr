@@ -251,6 +251,9 @@ async fn recover<P: JournalApplier, J: JournalStore>(
     admission: rtk_identity::RecoveryAdmission,
 ) -> Result<AuthorityResponse, AuthorityFailure> {
     let denied = || AuthorityFailure::of(Outcome::NotAdmitted);
+    if admission.controllers.is_some() {
+        crate::recovery::offered()?;
+    }
     let certificate = admission.certificate.clone();
     // The new device can check its principal's first signer only by the first device's own word.
     // Refused before the code is spent.

@@ -106,6 +106,8 @@ pub struct SentIntroduction {
     pub recipient: PrincipalId,
     pub until: Timestamp,
     pub status: IntroductionStatus,
+    /// Who ended it through the space, if somebody did.
+    pub ended_by: Option<PrincipalId>,
     /// The recipient was added before and nothing was heard of it since: unless something is, its
     /// device is removed before it is asked again.
     pub replaces: bool,
@@ -134,6 +136,9 @@ struct Sent {
     /// The recipient is in the space; what goes on is for its other devices.
     joined: bool,
     phase: Phase,
+    /// Who ended it through the space.
+    #[serde(default)]
+    ended_by: Option<PrincipalId>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum Phase {
@@ -193,6 +198,7 @@ impl Sent {
             note: statement.note.clone(),
             joined,
             phase: Phase::Seal(Box::new(invitation)),
+            ended_by: None,
         })
     }
     fn at(self, phase: Phase) -> Self {
@@ -226,15 +232,17 @@ impl Sent {
                     | Phase::Unheard(_)
             );
         let replaced = matches!(self.phase, Phase::Remove(..));
-        Ok(Some(if !is_member(ctx, space)? && came {
-            IntroductionStatus::Accepted
-        } else if !replaced && !members_of(ctx, space, recipient)?.is_empty() {
-            IntroductionStatus::Accepted
-        } else if permission::is_open(ctx, space, recipient, &self.invitation)? {
-            IntroductionStatus::Pending
-        } else {
-            IntroductionStatus::Ended(Outcome::NotAdmitted)
-        }))
+        Ok(Some(
+            if (!is_member(ctx, space)? && came)
+                || (!replaced && !members_of(ctx, space, recipient)?.is_empty())
+            {
+                IntroductionStatus::Accepted
+            } else if permission::is_open(ctx, space, recipient, &self.invitation)? {
+                IntroductionStatus::Pending
+            } else {
+                IntroductionStatus::Ended(Outcome::NotAdmitted)
+            },
+        ))
     }
     fn open(&self) -> bool {
         !matches!(self.phase, Phase::Done(_) | Phase::Unheard(_))
@@ -462,6 +470,22 @@ pub(crate) fn carries(ctx: &Ctx<'_>, invitation: &InvitationDigest) -> Result<bo
         Received::Refusing(_) | Received::Done => false,
     }))
 }
+/// `by` ended the invitation this device sent `person`: whoever sent it reads by whom.
+pub(crate) fn note_ended(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    person: PrincipalId,
+    by: PrincipalId,
+) -> Result<()> {
+    let key = sent_key(space, person);
+    if let Some(sent) = ctx.tx.get::<Sent>(SENT, &key)?
+        && permission::is_open(ctx, space, person, &sent.invitation)?
+    {
+        let ended_by = Some(by);
+        ctx.tx.put(SENT, &key, &Sent { ended_by, ..sent })?;
+    }
+    Ok(())
+}
 fn put_received(ctx: &Ctx<'_>, id: IntroductionId, state: &Received) -> Result<()> {
     ctx.tx.put(RECEIVED, id.as_bytes(), state)
 }
@@ -533,6 +557,7 @@ fn invited_anew(ctx: &mut Ctx<'_>, sent: Sent, note: Option<String>) -> Result<O
         note,
         joined: members.iter().any(|member| Some(*member) != replaced),
         phase,
+        ended_by: None,
     }))
 }
 /// The devices of `principal` in `space`, where this device is a member.
@@ -775,6 +800,9 @@ impl Endpoint {
                         space: sent.space,
                         recipient: sent.recipient,
                         until: sent.until,
+                        ended_by: sent
+                            .ended_by
+                            .filter(|_| matches!(status, IntroductionStatus::Ended(_))),
                         status,
                         replaces: matches!(sent.phase, Phase::Remove(_, Next::Again)),
                     });
@@ -1327,6 +1355,12 @@ impl Endpoint {
             if held.id != sent.id || matches!(held.phase, Phase::Close(Next::Forget)) {
                 return Ok(Some(held));
             }
+            if matches!(held.phase, Phase::Remove(_, Next::Forget)) {
+                // Withdrawn, and the device it would have replaced is in after all.
+                let forgotten = held.at(Phase::Close(Next::Forget));
+                put_sent(ctx, &forgotten)?;
+                return Ok(Some(forgotten));
+            }
             let (note, asked) = (held.note, held.invitation);
             let joined = if asked == sent.invitation {
                 sent.joined
@@ -1337,7 +1371,8 @@ impl Endpoint {
                 Ok(invitation) => Sent::new(ctx, invitation, joined)?,
                 Err(outcome) => {
                     let over = sent.ended(outcome);
-                    sent.at(Phase::Done(over))
+                    let ended_by = held.ended_by;
+                    Sent { ended_by, ..sent }.at(Phase::Done(over))
                 }
             };
             put_sent(ctx, &next)?;
@@ -1476,6 +1511,7 @@ impl Endpoint {
                 invitation: held.invitation,
                 until: held.until,
                 note: held.note,
+                ended_by: held.ended_by,
                 ..sent
             };
             // Withdrawn while its dead device was taken out.

@@ -34,6 +34,36 @@ pub struct Deployment {
     pub hook_port: u16,
     pub dir: tempfile::TempDir,
 }
+/// The key the broker of `seed` signs with.
+fn broker_signer(seed: &[u8; 32]) -> SigningKey {
+    let mut signing_seed = zeroize::Zeroizing::new([0; 32]);
+    rtk_crypto::hkdf_sha256(
+        b"ratatoskr.broker.keys/1",
+        seed,
+        b"ratatoskr.broker.signing",
+        &mut *signing_seed,
+    )
+    .unwrap();
+    SigningKey::generate(&mut SeededRng::from_seed(*signing_seed), KeyClass::Broker)
+}
+const SEED: [u8; 32] = [61; 32];
+/// The position of the last feeds any endpoint was served; held while they are applied, so that
+/// none goes back.
+static FEEDS: tokio::sync::Mutex<u64> = tokio::sync::Mutex::const_new(1);
+/// Serve fresh feed heads to `endpoints`, as a running broker does.
+#[allow(dead_code)]
+pub async fn serve_feeds(
+    endpoints: &[rtk_sdk::Endpoint],
+    clock: &dyn rtk_env::Clock,
+) -> rtk_sdk::Result<()> {
+    let mut position = FEEDS.lock().await;
+    *position += 1;
+    let feeds = sdk::Pki::feeds_at(&broker_signer(&SEED), clock.now(), *position);
+    for endpoint in endpoints {
+        endpoint.apply_feeds(feeds.clone()).await?;
+    }
+    Ok(())
+}
 impl Deployment {
     pub async fn start() -> Self {
         Self::start_on(Arc::new(rtk_env::SystemClock)).await
@@ -41,19 +71,10 @@ impl Deployment {
     /// As [`Self::start`], with every endpoint, the broker and the test PKI reading `clock`.
     pub async fn start_on(clock: Arc<dyn rtk_env::Clock>) -> Self {
         let mut pki = sdk::Pki::new(clock);
-        let seed = [61; 32];
+        let seed = SEED;
         let keys = BrokerKeys::from_seed(&seed, "bridges-test").unwrap();
         // The members pin exactly the broker that serves them.
-        let mut signing_seed = zeroize::Zeroizing::new([0; 32]);
-        rtk_crypto::hkdf_sha256(
-            b"ratatoskr.broker.keys/1",
-            &seed,
-            b"ratatoskr.broker.signing",
-            &mut *signing_seed,
-        )
-        .unwrap();
-        pki.broker =
-            SigningKey::generate(&mut SeededRng::from_seed(*signing_seed), KeyClass::Broker);
+        pki.broker = broker_signer(&seed);
         assert_eq!(pki.broker.verifying_key(), keys.verifying_key());
         let dir = tempfile::tempdir().unwrap();
         let ca = TestCa::new();

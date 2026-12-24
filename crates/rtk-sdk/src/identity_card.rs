@@ -487,6 +487,15 @@ impl Endpoint {
         space: SpaceId,
         newcomer: PrincipalId,
     ) -> Result<()> {
+        // Nobody is admitted on stale authority (§5.1), and a device that did nothing else for a
+        // few minutes holds no other: without this it would admit nobody until it is started again.
+        if self
+            .require_fresh_authority()
+            .await
+            .is_err_and(|error| error.outcome() == Outcome::PolicyInputStale)
+        {
+            client.refresh_authority().await?;
+        }
         if let Some(kt) = kt {
             self.refresh_members(kt, space, newcomer).await?;
         }

@@ -2262,7 +2262,7 @@ async fn what_goes_ahead_leaves_every_text_with_its_own_header() {
 struct Announced {
     declaration: rtk_sdk::BridgeDeclaration,
     bridge: PrincipalId,
-    approved: Approved,
+    approved: Option<Approved>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Approved {
@@ -2279,7 +2279,7 @@ struct Approvals {
 struct Given {
     approval: Signed<rtk_proto::Approval>,
     device: rtk_types::DeviceId,
-    ceremony: Ceremony,
+    ceremony: Option<Ceremony>,
     devices: History,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -2333,26 +2333,32 @@ async fn nobody_takes_an_attachment_no_human_approved() {
     let everyone = [&t.alice, &t.bob, &bridge, &agent];
     let (id, genuine) = t.approved_attachment(&bridge).await;
     let genuine: Announced = rtk_codec::from_slice(&genuine).unwrap();
-    let given = genuine.approved.approval.approvals[0].clone();
+    let approved = genuine.approved.unwrap();
+    let given = approved.approval.approvals[0].clone();
+    let ceremony = given.ceremony.clone().unwrap();
     let with = |given: Vec<Given>| {
         rtk_codec::to_vec(&Announced {
             declaration: genuine.declaration.clone(),
             bridge: genuine.bridge,
-            approved: Approved {
-                reach_bound: genuine.approved.reach_bound,
+            approved: Some(Approved {
+                reach_bound: approved.reach_bound,
                 approval: Approvals {
-                    generation: genuine.approved.approval.generation,
+                    generation: approved.approval.generation,
                     approvals: given,
                 },
                 relay_certificate: None,
-            },
+            }),
         })
         .unwrap()
     };
+    let said = ceremony.confirmation.statement.clone();
+    let confirmed = |by: &Member, statement| Ceremony {
+        confirmation: Signed::sign(statement, &device_key(by)).unwrap(),
+        ..ceremony.clone()
+    };
 
     let mut unsigned = given.clone();
-    let said = given.ceremony.confirmation.statement.clone();
-    unsigned.ceremony.confirmation = Signed::sign(said.clone(), &device_key(&t.alice)).unwrap();
+    unsigned.ceremony = Some(confirmed(&t.alice, said.clone()));
 
     // A device of the forger's making, put into Bob's history behind his first one.
     let mut slipped = given.clone();
@@ -2366,27 +2372,28 @@ async fn nobody_takes_an_attachment_no_human_approved() {
     });
     let mut own = said.clone();
     own.device = t.alice.device;
-    slipped.ceremony.confirmation = Signed::sign(own, &device_key(&t.alice)).unwrap();
+    slipped.ceremony = Some(confirmed(&t.alice, own));
 
     let mut machine = given.clone();
     let mut approval = given.approval.statement.clone();
     approval.approver_principal = agent.principal;
     let mut decision: rtk_sdk::TypedDecision =
-        rtk_codec::from_slice(&machine.ceremony.proposal.decision).unwrap();
+        rtk_codec::from_slice(&ceremony.proposal.decision).unwrap();
     let rtk_sdk::TypedDecision::HumanApproval(decided) = &mut decision else {
         panic!("an attachment is a human approval");
     };
     decided.approval = approval.clone();
-    machine.ceremony.proposal.principal = agent.principal;
-    machine.ceremony.proposal.decision = rtk_codec::to_vec(&decision).unwrap();
     machine.approval = Signed::sign(approval, &device_key(&agent)).unwrap();
     machine.device = agent.device;
     machine.devices = history(&agent.facts);
-    machine.ceremony.approval = machine.approval.digest().unwrap();
-    machine.ceremony.signed_approval = machine.approval.clone();
     let mut own = said.clone();
     own.device = agent.device;
-    machine.ceremony.confirmation = Signed::sign(own, &device_key(&agent)).unwrap();
+    let mut by_itself = confirmed(&agent, own);
+    by_itself.proposal.principal = agent.principal;
+    by_itself.proposal.decision = rtk_codec::to_vec(&decision).unwrap();
+    by_itself.approval = machine.approval.digest().unwrap();
+    by_itself.signed_approval = machine.approval.clone();
+    machine.ceremony = Some(by_itself);
 
     for (forged, what) in [
         (unsigned, "somebody else's signature"),
@@ -2403,7 +2410,7 @@ async fn nobody_takes_an_attachment_no_human_approved() {
     let mut reworded = given.clone();
     let mut own = said;
     own.rendered = rtk_proto::RenderedDigest([7; 32]);
-    reworded.ceremony.confirmation = Signed::sign(own, &device_key(&t.bob)).unwrap();
+    reworded.ceremony = Some(confirmed(&t.bob, own));
     let said = t
         .send_raw(&t.alice, ATTACHED, with(vec![machine, reworded]))
         .await;

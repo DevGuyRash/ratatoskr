@@ -163,7 +163,10 @@ pub enum ConversationAnswer {
     /// Locked to the reader alone.
     NoteToSelf,
     /// Not a two-person conversation, whatever its size now: more members can be admitted.
-    Group { members: usize },
+    Group {
+        #[schemars(with = "u32")]
+        members: usize,
+    },
 }
 impl ConversationAnswer {
     pub fn render(&self) -> String {

@@ -1462,6 +1462,7 @@ impl Round<'_> {
         reason: Outcome,
     ) -> Result<()> {
         let now = self.endpoint().now();
+        tracing::debug!(registration = %hook.id(), seq = job.message.seq.0, outcome = %reason, "webhook delivery to be repeated");
         job.failures = job.failures.saturating_add(1);
         match rtk_delivery::retry_after(
             hook.registration.retry_policy(),

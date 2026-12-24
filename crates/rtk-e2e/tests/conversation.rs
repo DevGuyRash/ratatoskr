@@ -3,6 +3,8 @@
 #![cfg(unix)]
 mod support;
 
+use rtk_api::dto::{PageRequest, SearchRequest};
+use rtk_api::ops;
 use rtk_types::{MessageRef, Outcome, SpaceId};
 use serde_json::{Value, json};
 use support::Daemon;
@@ -14,9 +16,35 @@ async fn send(daemon: &Daemon, space: SpaceId, text: &str, more: &[&str]) -> Val
     daemon.cli(&args, None).await.1["reply"].clone()
 }
 
-fn sent(reply: &Value) -> MessageRef {
-    assert_eq!(reply["status"], "completed", "{reply}");
-    serde_json::from_value(reply["result"]["message"].clone()).unwrap()
+/// The message that `reply` says is queued, once it is sequenced. Each says something else.
+async fn sent(daemon: &Daemon, space: SpaceId, text: &str, reply: &Value) -> MessageRef {
+    assert_eq!(reply["outcome"], "durably-queued", "{reply}");
+    let search = SearchRequest {
+        space: Some(space),
+        query: text.into(),
+        page: PageRequest {
+            space: Some(space),
+            cursor: None,
+            limit: 64,
+        },
+    };
+    tokio::time::timeout(support::WAIT, async {
+        loop {
+            let page = support::completed(daemon.call::<ops::MessageSearch>(&search).await);
+            let mut found = page.items.into_iter();
+            if let Some(item) = found.find(|item| item.text.as_deref() == Some(text)) {
+                break item.message;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the message is sequenced")
+}
+
+async fn say(daemon: &Daemon, space: SpaceId, text: &str, more: &[&str]) -> MessageRef {
+    let reply = send(daemon, space, text, more).await;
+    sent(daemon, space, text, &reply).await
 }
 
 /// §6.7 rule 6, §25 C1: `rtk up` enrolls an agent, whose replies are automatic unless it says
@@ -27,17 +55,11 @@ async fn an_agents_replies_stop_at_the_depth_cap_until_a_person_directs_one() {
     let (_, up) = daemon.cli(&["up"], None).await;
     let space: SpaceId =
         serde_json::from_value(up["reply"]["result"]["solo"]["space"].clone()).unwrap();
-    let mut target = sent(&send(&daemon, space, "ping", &[]).await);
+    let mut target = say(&daemon, space, "ping", &[]).await;
     for depth in 1..=8 {
         let to = serde_json::to_string(&target).unwrap();
-        let reply = send(
-            &daemon,
-            space,
-            &format!("pong {depth}"),
-            &["--reply-to", &to],
-        )
-        .await;
-        target = sent(&reply);
+        let text = format!("pong {depth}");
+        target = say(&daemon, space, &text, &["--reply-to", &to]).await;
     }
     let to = serde_json::to_string(&target).unwrap();
     daemon.restart().await;
@@ -51,17 +73,10 @@ async fn an_agents_replies_stop_at_the_depth_cap_until_a_person_directs_one() {
         let reason = refused["reason"].as_str().unwrap();
         assert!(reason.contains("Ask your controller"), "{reason}");
     }
-    sent(
-        &send(
-            &daemon,
-            space,
-            "carry on",
-            &["--reply-to", &to, "--directed"],
-        )
-        .await,
-    );
+    let directed = ["--reply-to", &to, "--directed"];
+    say(&daemon, space, "carry on", &directed).await;
     // A new message is no reply, so nothing stops it.
-    sent(&send(&daemon, space, "something else", &[]).await);
+    say(&daemon, space, "something else", &[]).await;
 }
 
 /// Each operation on a conversation has its command, and the daemon answers it.
@@ -70,8 +85,11 @@ async fn a_member_manages_its_conversation_from_the_command_line() {
     let daemon = Daemon::start().await;
     let (_, up) = daemon.cli(&["up"], None).await;
     let me = up["reply"]["result"]["principal"].clone();
+    // Whoever makes a team space administers it; nobody makes roles in a solo space.
+    let create = ["space", "create", "--name", "team", "--without-separation"];
+    let (_, team) = daemon.cli(&create, None).await;
     let space: SpaceId =
-        serde_json::from_value(up["reply"]["result"]["solo"]["space"].clone()).unwrap();
+        serde_json::from_value(team["reply"]["result"]["space"].clone()).expect("a team space");
     let run = async |command: &[&str], args: Value| {
         let args = args.to_string();
         let command = [command, &["--args", &args]].concat();
@@ -102,9 +120,10 @@ async fn a_member_manages_its_conversation_from_the_command_line() {
     let message = tokio::time::timeout(support::WAIT, async {
         loop {
             // The role holds from its sequenced position on.
-            let reply = send(&daemon, space, "@keeper and @all: done", &mentions).await;
-            if reply["status"] == "completed" {
-                break sent(&reply);
+            let text = "@keeper and @all are told";
+            let reply = send(&daemon, space, text, &mentions).await;
+            if reply["outcome"] == "durably-queued" {
+                break sent(&daemon, space, text, &reply).await;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
@@ -135,7 +154,7 @@ async fn a_member_manages_its_conversation_from_the_command_line() {
     );
 
     let soon = rtk_env::Clock::now(&rtk_env::SystemClock)
-        .saturating_add(rtk_types::DurationMs::from_secs(1));
+        .saturating_add(rtk_types::DurationMs::from_secs(5));
     let quorum = json!({"space": space, "quorum": rtk_types::RequestId::from_bytes([3; 16]),
         "target": {"kind": "message", "value": message}, "required": 1, "participants": [me],
         "deadline": soon, "wake": "normal", "wake_targets": [me], "text": "all read"});

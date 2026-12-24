@@ -618,7 +618,9 @@ impl Endpoint {
                     if approver != me && !policy.holds_at(me, "space:admin", ctx.now) {
                         return Err(Outcome::CasConflict.into());
                     }
-                    return permission::end_elsewhere(ctx, pending.space, pending.requester);
+                    permission::end_elsewhere(ctx, pending.space, pending.requester)?;
+                    // The device that approved it refuses the requester.
+                    return settle(ctx, &pending);
                 }
                 Decision::Admitting | Decision::Elsewhere(..) => {
                     return Err(Outcome::CasConflict.into());

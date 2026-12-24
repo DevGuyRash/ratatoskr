@@ -1755,6 +1755,21 @@ pub(crate) fn require_fresh_authority(tx: &Tx<'_>, now: Timestamp) -> Result<()>
     fresh_authority_marks(tx, now).map(drop)
 }
 
+/// Whether the broker's revocations and burns held here have used up half of the time they count
+/// for: whoever stays ready to act reads them again then.
+pub(crate) fn authority_due(tx: &Tx<'_>, now: Timestamp) -> Result<bool> {
+    let marks = marks(tx)?;
+    let young = |head: Option<(FeedHead, Timestamp)>, bound: rtk_types::DurationMs| {
+        head.is_some_and(|(_, at)| {
+            at <= now && now.saturating_since(at).as_millis() <= bound.as_millis() / 2
+        })
+    };
+    Ok(!young(
+        marks.revocation,
+        rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
+    ) || !young(marks.burn, rtk_types::defaults::BURN_SYNC_MAX_STALENESS))
+}
+
 pub(crate) fn fresh_authority_marks(tx: &Tx<'_>, now: Timestamp) -> Result<Marks> {
     // An authenticated log fork is sticky evidence, not an ordinary stale/offline condition.
     // Every effect/secret boundary using this common gate stops with the affected spaces.
@@ -1869,6 +1884,14 @@ pub(crate) fn verify_tombstone_with(
         envelope.retention,
         statement.signed_header.statement.retention_class,
     )?;
+    // A request made in time may be decided a moment after the right to it ran out.
+    let asked = match &statement.burn_authorization {
+        rtk_proto::BurnAuthorization::Explicit(request) => {
+            let asked = request.statement.requested_at;
+            (statement.time.saturating_since(asked) <= DECISION_GRACE).then_some(asked)
+        }
+        _ => None,
+    };
     let mut burners: BTreeSet<PrincipalId> = author.into_iter().collect();
     burners.extend(
         record
@@ -1878,12 +1901,9 @@ pub(crate) fn verify_tombstone_with(
             // The right counts when the burn was decided, whenever this endpoint learns of it.
             .filter(|principal| {
                 let header = &statement.signed_header.statement;
-                crate::reporting::burns_as_reader(
-                    &record.policy,
-                    header,
-                    **principal,
-                    statement.time,
-                )
+                std::iter::once(statement.time).chain(asked).any(|at| {
+                    crate::reporting::burns_as_reader(&record.policy, header, **principal, at)
+                })
             })
             .copied(),
     );
@@ -1914,19 +1934,34 @@ pub(crate) fn verify_tombstone_with(
     let closure = match statement.burn_authorization {
         rtk_proto::BurnAuthorization::SpaceClose { .. } => Some(
             // The statement precedes the burn in the log. Until this endpoint has it, the burn
-            // waits.
-            crate::space_close::load(ctx.tx, space)?.ok_or(rtk_retention::Error::Unverifiable(
-                "space close statement is not here yet",
-            ))?,
+            // waits. Once the log has passed the burn without one that counts, nothing authorizes
+            // it (§8.6).
+            match crate::space_close::load(ctx.tx, space)? {
+                Some(closure) => closure,
+                None => {
+                    return Err(missing(
+                        ctx,
+                        space,
+                        statement.time,
+                        "space close statement",
+                    )?);
+                }
+            },
         ),
         _ => None,
     };
     let acknowledged = match statement.burn_authorization {
         rtk_proto::BurnAuthorization::AcknowledgmentBased { .. } => Some(
             // The evidence precedes the burn in the log, and counts once it is checked.
-            crate::acknowledgment::load(ctx.tx, statement.message_ref()?)?.ok_or(
-                rtk_retention::Error::Unverifiable("acknowledgments are not here yet"),
-            )?,
+            match crate::acknowledgment::load(ctx.tx, statement.message_ref()?)? {
+                Some(acknowledged) => acknowledged,
+                None if crate::acknowledgment::waits(ctx.tx, statement.message_ref()?)? => {
+                    return Err(
+                        rtk_retention::Error::Unverifiable("unchecked acknowledgments").into(),
+                    );
+                }
+                None => return Err(missing(ctx, space, statement.time, "acknowledgments")?),
+            },
         ),
         _ => None,
     };
@@ -2050,8 +2085,25 @@ pub(crate) fn historical_key<T: rtk_proto::Statement + Serialize>(
     Ok(None)
 }
 
-/// How long a burn request signed before a key rotation may take to be decided.
-const REPLACED_KEY_GRACE: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(5);
+/// What the log had to bring before a burn decided at `decided` and has not: it may still come, or
+/// the log is past it and it never will.
+fn missing(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    decided: Timestamp,
+    what: &'static str,
+) -> Result<SdkError> {
+    Ok(if crate::burn_sync::passed(ctx, space, decided)? {
+        rtk_retention::Error::Contradicted(what)
+    } else {
+        rtk_retention::Error::Unverifiable(what)
+    }
+    .into())
+}
+
+/// How long a burn request may take to be decided: what its signer could do when it asked, with the
+/// right or the device key it had then, counts for that long.
+const DECISION_GRACE: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(5);
 
 /// The principal and key of `device` as they were at `at`, if it was active then.
 fn device_at(
@@ -2103,7 +2155,7 @@ fn replaced_key(
             rotation.device == request.statement.requester
                 && request.statement.requested_at <= rotation.rotated_at
                 // The burn, too, was decided about then: the old key burns nothing later.
-                && at <= rotation.rotated_at.saturating_add(REPLACED_KEY_GRACE)
+                && at <= rotation.rotated_at.saturating_add(DECISION_GRACE)
                 && request.verify(&rotation.old_key).is_ok()
         })
         .map(|rotation| rotation.old_key))
