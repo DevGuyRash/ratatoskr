@@ -848,20 +848,7 @@ where
         checkpoint: rtk_kt::CheckpointNote,
         consistency: Vec<u8>,
     ) -> BrokerResult<()> {
-        let federation = self
-            .shared
-            .federation
-            .as_ref()
-            .ok_or_else(|| BrokerError::refused(rtk_types::Outcome::CapabilityAbsent))?;
-        let (mut input, old) = federation.checkpoint_input(peer, org)?;
-        input.checkpoint = checkpoint;
-        let previous = old.clone();
-        let now = self.shared.now();
-        let fresh = crate::space::run_compute(&self.shared, move || {
-            input.verify(Some(&previous), &consistency, now)
-        })
-        .await?;
-        federation.update_checkpoint(peer, org, &old, fresh)
+        crate::peer_trust::take(&self.shared, peer, org, checkpoint, consistency).await
     }
 
     /// Its broker ID.

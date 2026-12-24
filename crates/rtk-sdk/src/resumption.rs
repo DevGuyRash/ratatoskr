@@ -54,7 +54,7 @@ impl Endpoint {
                         .await?;
                 // An identity that ended meanwhile has no device left and needs nothing.
                 if !proof.lookup.entry.devices.is_empty() {
-                    self.meet(client, proof).await?;
+                    self.meet(client, None, proof).await?;
                 }
                 self.run(move |ctx| ctx.tx.delete(UNMET, principal.as_bytes()))
                     .await

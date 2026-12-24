@@ -289,6 +289,8 @@ impl OperationSpec {
                 | SpaceClose
                 | SpaceInviteWithdraw
                 | ReportDeclare
+                | SecretRevoke
+                | DeviceRevoke
         ) {
             result.push(F::DurablyQueued);
         }
@@ -304,6 +306,10 @@ impl OperationSpec {
         }
         if self.id == MessageEdit {
             result.extend([F::TargetBurned, F::NotVisible]);
+        }
+        if self.id == SecretGet {
+            // One that is over here, with the reason (§7.11).
+            result.push(F::SecretUseDenied { reason: None });
         }
         if self.id == MessageSend {
             // A stored attachment is copied only through its source's read, burn and STREAM
@@ -745,7 +751,7 @@ catalogue! {
     MessageLineage: "message.lineage", 2, MessageRequest => Rce<rtk_proto::MessageLineage>, Read, false, "Read authenticated source references and trust floor after ordinary content and burn gates.";
     MessageDerived: "message.derived", 2, DerivedTextRequest => Committed, Send, false, "Send a derived message with authenticated source taint and inherited retention.";
     Summarize: "summarize", 2, SummaryRequest => Committed, Send, false, "Seal a member-produced summary with authenticated source lineage and inherited retention.";
-    DerivativeConsentPublish: "consent.publish-derivatives", 1, DerivativeConsentRequest => DerivativeConsentView, Send, false, "Publish a monotone in-group derivative-consent projection; relaxation requires consent.derivative-relax.";
+    DerivativeConsentPublish: "consent.publish-derivatives", 1, DerivativeConsentRequest => DerivativeConsentView, Send, false, "Publish a monotone in-group derivative-consent projection; widening it needs the controllers (`rtk consent widen`, or consent.loosen with their statement).";
     Floor: "floor", 1, FloorRequest => Rce<rtk_delivery::FloorStatus>, Request, false, "Request, grant or yield the broker-enforced rotating send right.";
     CoordinationApply: "coordination.apply", 1, CoordinationRequest => Committed, Request, false, "Sequence a commit-reveal round, workflow or register-history transition.";
     CoordinationGet: "coordination.get", 1, CoordinationGetRequest => Rce<rtk_delivery::CoordinationView>, Read, false, "Read a durable round or workflow with deadline outcomes.";
@@ -828,7 +834,7 @@ catalogue! {
     SecretPolicy: "secret.policy", 2, SecretPolicyRequest => Committed, Secret, false, "Change secret policy using a signed controller statement.";
     SecretRevoke: "secret.revoke", 2, SecretRequest => Committed, Secret, false, "Revoke future secret use journal-first.";
     SecretBackup: "secret.backup", 1, SecretBackupRequest => SecretBackupView, Secret, false, "Opt in to back up the custodian keys and held secrets, sealed to the recovery key; partitioned slices are never included.";
-    SecretRestore: "secret.restore", 1, SecretRestoreRequest => SecretIngestPlan, Secret, false, "Restore a custody backup into a custodian that holds no secret; the recovery key goes straight to the custodian.";
+    SecretRestore: "secret.restore", 1, SecretRestoreRequest => SecretIngestPlan, Secret, false, "Restore a custody backup into a custodian that holds no secret; the backup's key goes straight to the custodian.";
     SecretReveal: "secret.reveal", 3, SecretRevealRequest => SecretRevealView, Secret, false, "Propose a separated reveal; after the confirming device's ceremony, return the value sealed to that device's key only.";
     WebhookRegister: "webhook.register", 5, WebhookRegisterRequest => WebhookView, Registration, false, "Register a webhook with its origin, effect stance and approval.";
     WebhookGet: "webhook.get", 5, RegistrationRequest => WebhookView, Read, false, "Read a webhook declaration and verification state.";
@@ -856,14 +862,14 @@ catalogue! {
     DelegateCreate: "delegate.create", 3, DelegateCreateRequest => DelegateView, Identity, false, "Hand threads and rights of your own to a delegate until an expiry; a given program runs isolated from this agent where the platform can do that, and the answer states the class earned.";
     DelegateList: "delegate.list", 1, Empty => DelegateListing, Read, false, "List your local delegates with their class, scope and state; a delegate sees itself.";
     DelegateRevoke: "delegate.revoke", 3, DelegateRevokeRequest => DelegateView, Identity, false, "End a delegate: its credential, its connections, its process and what it queued.";
-    CallList: "call.list", 1, PageRequest => Page<CallView>, Read, false, "List the calls running in the caller's spaces, each with the announcement the other call operations take; media assurance is unproven until reviewed.";
-    CallStart: "call.start", 6, CallStartRequest => CallStarted, Write, false, "Start an MLS-keyed call with the selected speaking policy, optionally waking whom it is for; media assurance is unproven until reviewed.";
-    CallJoin: "call.join", 6, CallRequest => CallView, Write, false, "Join the announced call as an authorized participant; media assurance is unproven until reviewed.";
-    CallLeave: "call.leave", 6, CallRequest => CallView, Write, false, "Leave the announced call: this device's media stops at once, and the others are told as soon as they can be; media assurance is unproven until reviewed.";
-    CallEnd: "call.end", 6, CallRequest => CallView, Write, false, "End the announced call for everyone: its starter and a space administrator may, and any participant or call starter once the call's own starter no longer answers; media assurance is unproven until reviewed.";
-    CallMute: "call.mute", 6, CallControlRequest => CallView, Write, false, "Mute or unmute a participant under moderation policy; muting this device silences it at once; media assurance is unproven until reviewed.";
+    CallList: "call.list", 2, PageRequest => Page<CallView>, Read, false, "List the calls running in the caller's spaces, each with the announcement the other call operations take; media assurance is unproven until reviewed.";
+    CallStart: "call.start", 7, CallStartRequest => CallStarted, Write, false, "Start an MLS-keyed call with the selected speaking policy, optionally waking whom it is for; media assurance is unproven until reviewed.";
+    CallJoin: "call.join", 7, CallRequest => CallView, Write, false, "Join the announced call as an authorized participant; media assurance is unproven until reviewed.";
+    CallLeave: "call.leave", 7, CallRequest => CallView, Write, false, "Leave the announced call: this device's media stops at once, and the others are told as soon as they can be; media assurance is unproven until reviewed.";
+    CallEnd: "call.end", 7, CallRequest => CallView, Write, false, "End the announced call for everyone: its starter and a space administrator may, and any participant or call starter once the call's own starter no longer answers; media assurance is unproven until reviewed.";
+    CallMute: "call.mute", 7, CallControlRequest => CallView, Write, false, "Mute or unmute a participant under moderation policy; muting this device silences it at once; media assurance is unproven until reviewed.";
     CallRecord: "call.record", 3, CallRecordRequest => ProposalView, Write, false, "Propose recording the call through the required consent ceremony; media assurance is unproven until reviewed.";
-    CallMediaStatus: "call.media_status", 1, CallRequest => CallMediaView, Read, false, "Read a call, this endpoint's media connection, whether its voice is sent, and the participant cap; media assurance is unproven until reviewed.";
+    CallMediaStatus: "call.media_status", 2, CallRequest => CallMediaView, Read, false, "Read a call, this endpoint's media connection, whether its voice is sent, and the participant cap; media assurance is unproven until reviewed.";
     CallAudioWrite: "call.audio_write", 2, CallAudioInput => CallAudioQueued, Write, false, "Queue up to ten 20 ms PCM16 capture frames for this endpoint's media process and learn whether they are sent, muted or held; a full queue is overloaded.";
     CallAudioRead: "call.audio_read", 1, CallRequest => CallAudioBatch, Write, false, "Drain the bounded playback queue of decoded frames from the other participants.";
     BlobWrite: "blob.write", 3, BlobWriteRequest => BlobStatus, Write, false, "Stage a bounded chunk in the authenticated caller's namespace; offsets are contiguous and retries must match stored bytes.";

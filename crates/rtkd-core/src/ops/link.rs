@@ -384,7 +384,6 @@ pub(crate) async fn redeemable(
     endpoint: &EndpointRuntime,
     context: &DispatchContext,
 ) -> Result<Redeemable> {
-    admission_links()?;
     let transfer = Some(input.credential_transfer);
     let url = holder_url(endpoint, context, input.link, transfer).await?;
     let passphrase = passphrase_of(context, input.passphrase_transfer).await?;
@@ -414,6 +413,7 @@ pub(super) async fn join(
         .await
         .map_err(domain)?;
     frontend(context, ticket.declaration.source_label)?;
+    refresh_card(endpoint).await;
     endpoint
         .endpoint()
         .redeem_join_ticket(ticket)
@@ -421,18 +421,18 @@ pub(super) async fn join(
         .map_err(domain)
 }
 
-/// Whether join and enrollment links work (§13.5). While they do not, this daemon neither makes
-/// nor redeems one, and says so. What is left to repair is in `docs/FOLLOWUPS.md`, Links.
-const ADMISSION_LINKS_READY: bool = false;
-
-fn admission_links() -> Result<()> {
-    if ADMISSION_LINKS_READY {
-        return Ok(());
+/// Read what the transparency log shows of this device now. The other side of a ticket may know
+/// nobody here, and believes this device's card by that alone (§4.3, §13.5). A log that cannot be
+/// read stops nothing by itself: the SDK refuses a card without any proof.
+async fn refresh_card(endpoint: &EndpointRuntime) {
+    let refreshed = async {
+        let kt = endpoint.kt_reader().await?;
+        let endpoint = endpoint.endpoint();
+        endpoint.refresh_own_lookup(&kt).await.map_err(domain)
+    };
+    if let Err(error) = refreshed.await {
+        tracing::debug!(outcome = %error.outcome(), "own lookup not refreshed");
     }
-    Err(Error::refused(
-        Outcome::CapabilityAbsent,
-        "joining and enrolling by link come in a later release; no such link is made or redeemed yet",
-    ))
 }
 
 /// A shortener is called with the creator's own shlink key, held as a sealed secret and used
@@ -485,7 +485,7 @@ async fn create(
         input.verb,
         rtk_policy::LinkVerb::JoinGuest | rtk_policy::LinkVerb::Enroll
     ) {
-        admission_links()?;
+        refresh_card(endpoint).await;
     }
     let drop = match input.verb {
         rtk_policy::LinkVerb::View if input.uses.is_none() && input.secret_intake.is_none() => None,

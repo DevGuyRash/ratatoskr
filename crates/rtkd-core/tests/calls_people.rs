@@ -163,19 +163,13 @@ async fn a_newcomer_hears_nobody_who_has_not_accepted_it_yet() {
 /// leaving works although nothing can be told to anybody there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_contradicted_space_silences_its_calls_and_can_be_left() {
-    #[derive(serde::Serialize)]
-    struct Anchor {
-        epoch: u64,
-        digest: [u8; 32],
-    }
     let t = Team::new().await;
     t.rights(t.b.principal, false, true).await;
     let a = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
     let b = Socket::start(&t.b, t.bc.clone(), &t.pki).await;
     let request = talking(&t, &a, &b).await;
     let epoch = t.b.endpoint.space_info(t.space).await.unwrap().epoch;
-    let digest = [0; 32];
-    let body = rtk_codec::to_vec(&Anchor { epoch, digest }).unwrap();
+    let body = common::false_anchor(epoch);
     t.send_control(&t.b, "rtk-sdk.state-anchor/1", body).await;
     common::eventually(&t.a.endpoint, || async { t.contradicted(&t.a).await }).await;
     drain(&b, &request).await;

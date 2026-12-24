@@ -109,6 +109,7 @@ impl BoundUseAuthorizer for Authorizer {
                     nonce: [6; 32],
                     cell_key: self.0.verifying_key(),
                     attestation: vec![],
+                    on_behalf_of: None,
                 },
                 &self.0,
             )

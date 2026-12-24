@@ -44,6 +44,7 @@ impl rtk_bridges::transport::BoundUseAuthorizer for Gate {
                     nonce: [6; 32],
                     cell_key: self.key.verifying_key(),
                     attestation: vec![],
+                    on_behalf_of: None,
                 },
                 &self.key,
             )
@@ -146,7 +147,7 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                         serde_json::json!({"next_batch":"cursor-1","rooms":{"join":{"room":{"timeline":{"events":[{"type":"m.room.encrypted"},{"type":"m.room.message","content":{"url":"https://evil.test/file"}},{"event_id":"event-1","type":"m.room.message","sender":"human","origin_server_ts":1000000,"content":{"msgtype":"m.file","body":"note.txt","url":"mxc://matrix.example/asset","info":{"mimetype":"text/plain"}}}]}}}}})
                     }
                     "telegram" => {
-                        serde_json::json!({"ok":true,"result":[{"update_id":6,"message":{"from":{"id":8},"document":{}}},{"update_id":7,"message":{"message_id":3,"date":1000,"from":{"id":8,"is_bot":false},"chat":{"id":-99},"document":{"file_id":"file-1","file_name":"note.txt","mime_type":"text/plain"}}}]})
+                        serde_json::json!({"ok":true,"result":[{"update_id":4,"message":{"chat":{"id":-7},"migrate_to_chat_id":-77}},{"update_id":5,"message":{"message_id":1,"date":1000,"from":{"id":8,"is_bot":false},"chat":{"id":-77},"text":"renumbered"}},{"update_id":6,"message":{"from":{"id":8},"document":{}}},{"update_id":7,"message":{"message_id":3,"date":1000,"from":{"id":8,"is_bot":false},"chat":{"id":-99},"document":{"file_id":"file-1","file_name":"note.txt","mime_type":"text/plain"}}}]})
                     }
                     _ if event_index == 0 => {
                         serde_json::json!({"event":null,"acknowledge":null,"cursor":null})
@@ -179,11 +180,19 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
             let handle = SecretHandleId::from_bytes([3; 16]);
             if platform == "matrix-encrypted" {
                 let batch = transport
-                    .poll(handle, "platform/test", "workspace", None, now)
+                    .poll(
+                        handle,
+                        "platform/test",
+                        "workspace",
+                        &Default::default(),
+                        Some("7".into()),
+                        &mut Default::default(),
+                        now,
+                    )
                     .await
                     .unwrap();
                 assert!(batch.events.is_empty());
-                assert_eq!(batch.next_cursor, "cursor-2");
+                assert_eq!(batch.next_cursor.as_deref(), Some("cursor-2"));
                 assert_eq!(batch.skipped, vec![Outcome::CapabilityAbsent]);
                 return;
             }
@@ -222,23 +231,36 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                 command.event.unwrap()
             } else {
                 let batch = transport
-                    .poll(handle, "platform/test", "workspace", None, now)
+                    .poll(
+                        handle,
+                        "platform/test",
+                        "workspace",
+                        // Attached again under the number the group has now.
+                        &["-77".to_owned()].into(),
+                        // After a quiet week Telegram may count on from below.
+                        Some("700".into()),
+                        &mut Default::default(),
+                        now,
+                    )
                     .await
                     .unwrap();
-                assert_eq!(batch.events.len(), 1);
+                assert_eq!(batch.events.len(), if platform == "matrix" { 1 } else { 2 });
+                if platform == "telegram" {
+                    assert_eq!(batch.events[0].message().unwrap().channel, "-77");
+                }
                 assert_eq!(
                     batch.skipped.len(),
                     if platform == "matrix" { 2 } else { 1 }
                 );
                 assert_eq!(
-                    batch.next_cursor,
-                    if platform == "matrix" {
+                    batch.next_cursor.as_deref(),
+                    Some(if platform == "matrix" {
                         "cursor-1"
                     } else {
                         "8"
-                    }
+                    })
                 );
-                batch.events.into_iter().next().unwrap()
+                batch.events.into_iter().next_back().unwrap()
             };
             let message = event.message().unwrap();
             assert_eq!(message.trust, rtk_bridges::ingest::Trust::BridgeAsserted);

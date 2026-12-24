@@ -39,6 +39,7 @@ on_both! {
     the_operator_statement_is_served_with_its_release_log_inclusion => statement_inclusion;
     join_cap_counts_only_live_requests_and_retries_are_idempotent => join_cap;
     join_polls_do_not_acquire_a_writer_session => join_poll_reads_while_a_writer_is_held;
+    a_welcome_outlives_the_deadline_of_its_request => welcome_is_kept;
 }
 
 async fn bootstrap_kt(env: Env) {
@@ -542,9 +543,10 @@ async fn principal_probation(env: Env) {
     );
     let release = env.org.principal_status(linked_id.principal, 2, false);
     open_or_refusal::<AuthorityAck>(&issuer.call(&release).await).unwrap();
+    // The same reason answers a request that was under way, and nobody knows how that one ended.
     assert_eq!(
         linked.ended(WAIT).await,
-        Some(Some(Outcome::PolicyInputStale))
+        Some(Some(Outcome::OutcomeUnknown { reason: None }))
     );
     let mut linked = Client::connect(broker.addr, &env.ca, &linked_id).await;
     open_or_refusal::<CardAck>(&linked.call(&publish).await).unwrap();
@@ -1522,6 +1524,110 @@ async fn join_cap(env: Env) {
     let mut requester = Client::connect(broker.addr, &env.ca, &requester_id).await;
     open_or_refusal::<Accepted>(&requester.call(&submit(4)).await)
         .expect("expired entries release live slots");
+    requester.close().await;
+    broker.stop().await;
+}
+
+/// A request lapses after 14 days (§13.9). Whoever was let in before that and was away finds the
+/// Welcome for 14 days more. Whoever was not let in finds nothing, and neither does whoever was
+/// removed meanwhile.
+async fn welcome_is_kept(env: Env) {
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let clock = Arc::new(rtk_env::ManualClock::new(now));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            rates: RateLimits {
+                join_requests: Rate {
+                    count: 100,
+                    per_ms: 1000,
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let owner_id = env.org.identity();
+    let requester_id = env.org.identity();
+    let removed_id = env.org.identity();
+    let waiting_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut requester = Client::connect(broker.addr, &env.ca, &requester_id).await;
+    let mut removed = Client::connect(broker.addr, &env.ca, &removed_id).await;
+    let mut waiting = Client::connect(broker.addr, &env.ca, &waiting_id).await;
+    let space = SpaceId::from_bytes(random16());
+    let mut policy = SpacePolicy::new_private(owner_id.principal);
+    policy.visibility = Discoverability::Listed;
+    policy.join_mode = JoinMode::RequestToJoin;
+    policy.card = Some(space_card(&owner_id, space, "Kept", "for who is away"));
+    open_or_refusal::<rtk_broker::wire::SpaceCreated>(
+        &owner
+            .call(&SpaceCreate {
+                space,
+                epoch: 0,
+                policy,
+            })
+            .await,
+    )
+    .unwrap();
+    let step =
+        |n: u8, sealed: &[u8], answer: Option<(&str, rtk_types::PrincipalId)>| JoinRequestSubmit {
+            space,
+            request: rtk_types::RequestId::from_bytes([n; 16]),
+            sealed: sealed.to_vec(),
+            response: answer.map(|(said, _)| said.as_bytes().to_vec()),
+            recipient: answer.map(|(_, to)| to),
+        };
+    for (n, asks) in [(1, &mut requester), (2, &mut removed), (3, &mut waiting)] {
+        let to = asks.id.principal;
+        open_or_refusal::<Accepted>(&asks.call(&step(n, &[n; 48], None)).await).unwrap();
+        let invitation = step(n, &[], Some(("invitation", to)));
+        open_or_refusal::<Accepted>(&owner.call(&invitation).await).unwrap();
+        if n != 3 {
+            let offer = step(n, &[], Some(("offer", owner_id.principal)));
+            open_or_refusal::<Accepted>(&asks.call(&offer).await).unwrap();
+        }
+    }
+    add_members(&mut owner, space, 0, &[&requester_id, &removed_id]).await;
+    for (n, to) in [(1, &requester_id), (2, &removed_id)] {
+        let welcome = step(n, &[], Some(("welcome", to.principal)));
+        open_or_refusal::<Accepted>(&owner.call(&welcome).await).unwrap();
+    }
+    let remove = commit(
+        &owner_id,
+        space,
+        1,
+        Generation(1),
+        &[],
+        &[removed_id.device],
+    );
+    open_or_refusal::<rtk_proto::SendAccepted>(&owner.call(&remove).await).unwrap();
+    for client in [owner, requester, removed, waiting] {
+        client.close().await;
+    }
+
+    clock.advance(DurationMs::from_days(14));
+    // Making room for another request drops what lapsed, and not what is kept.
+    let other_id = env.org.identity();
+    let mut other = Client::connect(broker.addr, &env.ca, &other_id).await;
+    open_or_refusal::<Accepted>(&other.call(&step(4, &[4; 48], None)).await).unwrap();
+    other.close().await;
+    let mut requester = Client::connect(broker.addr, &env.ca, &requester_id).await;
+    let kept: Accepted =
+        open_or_refusal(&requester.call(&step(1, &[], None)).await).expect("the Welcome is kept");
+    assert_eq!(kept.data.as_deref(), Some(&b"welcome"[..]));
+    requester.close().await;
+    for (n, id) in [(2, &removed_id), (3, &waiting_id)] {
+        let mut client = Client::connect(broker.addr, &env.ca, id).await;
+        let nothing = client.call(&step(n, &[], None)).await;
+        assert_eq!(refused(&nothing), Outcome::NotFound, "request {n}");
+        client.close().await;
+    }
+
+    clock.advance(DurationMs::from_days(14));
+    let mut requester = Client::connect(broker.addr, &env.ca, &requester_id).await;
+    let gone = requester.call(&step(1, &[], None)).await;
+    assert_eq!(refused(&gone), Outcome::NotFound);
     requester.close().await;
     broker.stop().await;
 }

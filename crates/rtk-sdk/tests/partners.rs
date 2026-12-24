@@ -1,0 +1,249 @@
+//! The partner orgs an administrator lists (PRD §18.1): whom an endpoint takes for a person of
+//! another org, by which root and which log, and what it does when a partner's log contradicts
+//! itself or a partner is taken off the list.
+#[path = "common/mod.rs"]
+mod common;
+
+use common::{Member, Pki, WAIT, introduce, join, system_pki};
+use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+use rtk_policy::SpaceTemplate;
+use rtk_proto::{PrincipalKind, Signed};
+use rtk_sdk::{BrokerClient, SpaceKind};
+use rtk_types::{DeviceId, HasOutcome, Outcome};
+
+/// A connection file of `org`. Nothing here dials it.
+fn file(org: &Pki) -> rtk_sdk::provision::Connection {
+    org.connection("127.0.0.1:9443".parse().unwrap(), vec![1; 32])
+}
+
+async fn outcome_of(member: &Member, other: &Member) -> Option<Outcome> {
+    let recorded = member.endpoint.record_principal(other.facts.clone()).await;
+    recorded.err().map(|error| error.outcome())
+}
+
+#[tokio::test]
+async fn only_people_of_listed_orgs_are_recorded() {
+    let home = system_pki();
+    let (partner, stranger) = (home.separate_org(9), home.separate_org(11));
+    let alice = Member::enroll(&home, 1, PrincipalKind::Human).await;
+    let bob = Member::enroll(&partner, 2, PrincipalKind::Human).await;
+    let eve = Member::enroll(&stranger, 3, PrincipalKind::Human).await;
+    assert_eq!(outcome_of(&alice, &bob).await, Some(Outcome::NotAdmitted));
+
+    let list = home.partners(vec![file(&partner)]);
+    alice.endpoint.trust_partners(Some(list)).await.unwrap();
+    assert_eq!(outcome_of(&alice, &bob).await, None);
+    assert_eq!(outcome_of(&alice, &eve).await, Some(Outcome::NotAdmitted));
+    let listed = alice.endpoint.partners().await.unwrap().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!((listed[0].org, listed[0].witnesses), (partner.org, 3));
+    // The logs of the two orgs have the same name and key here, and say different things. That is
+    // no contradiction of either.
+    let carol = Member::enroll(&home, 4, PrincipalKind::Human).await;
+    introduce(&alice, &carol).await;
+    let listed = alice.endpoint.partners().await.unwrap().unwrap();
+    assert!(!listed[0].contradicted);
+
+    // Taken off the list, its people are strangers again.
+    let list = home.partners(vec![file(&stranger)]);
+    alice.endpoint.trust_partners(Some(list)).await.unwrap();
+    assert_eq!(outcome_of(&alice, &bob).await, Some(Outcome::NotAdmitted));
+    assert_eq!(outcome_of(&alice, &eve).await, None);
+    alice.endpoint.trust_partners(None).await.unwrap();
+    assert_eq!(outcome_of(&alice, &eve).await, Some(Outcome::NotAdmitted));
+    assert!(alice.endpoint.partners().await.unwrap().unwrap().is_empty());
+}
+
+/// A list counts only with the signature of the endpoint's own org, and as a whole.
+#[tokio::test]
+async fn a_list_that_is_not_the_own_orgs_counts_for_nothing() {
+    let home = system_pki();
+    let (partner, stranger) = (home.separate_org(9), home.separate_org(11));
+    let alice = Member::enroll(&home, 1, PrincipalKind::Human).await;
+    let bob = Member::enroll(&partner, 2, PrincipalKind::Human).await;
+    let good = || home.partners(vec![file(&partner)]);
+
+    let mut resigned = good();
+    resigned.statement.partners = vec![file(&stranger)];
+    let forged = Signed::sign(good().statement, &stranger.root).unwrap();
+    for (list, expected) in [
+        (resigned, Outcome::SignatureInvalid),
+        (forged, Outcome::SignatureInvalid),
+        (
+            stranger.partners(vec![file(&partner)]),
+            Outcome::NotAdmitted,
+        ),
+        (
+            home.partners(vec![file(&partner), file(&partner)]),
+            Outcome::Malformed,
+        ),
+        (home.partners(vec![file(&home)]), Outcome::Malformed),
+    ] {
+        alice.endpoint.trust_partners(Some(good())).await.unwrap();
+        let refused = alice.endpoint.trust_partners(Some(list)).await;
+        assert_eq!(refused.unwrap_err().outcome(), expected);
+        // What was trusted before does not stand in for it, and the endpoint says why.
+        assert_eq!(alice.endpoint.partners().await.unwrap(), Err(expected));
+        assert_eq!(outcome_of(&alice, &bob).await, Some(Outcome::NotAdmitted));
+    }
+    alice.endpoint.trust_partners(Some(good())).await.unwrap();
+    assert_eq!(outcome_of(&alice, &bob).await, None);
+}
+
+/// A partner's log that shows two histories admits nobody any more. The own org's people, and the
+/// own log, are not touched by it.
+#[tokio::test]
+async fn a_partners_forked_log_stops_only_that_partner() {
+    let home = system_pki();
+    // The same org twice: one operator that keeps two logs under one key.
+    let (shown, hidden) = (home.separate_org(9), home.separate_org(9));
+    let alice = Member::enroll(&home, 1, PrincipalKind::Human).await;
+    let bob = Member::enroll(&shown, 2, PrincipalKind::Human).await;
+    let eve = Member::enroll(&hidden, 3, PrincipalKind::Human).await;
+    let list = || home.partners(vec![file(&shown)]);
+    alice.endpoint.trust_partners(Some(list())).await.unwrap();
+    assert_eq!(outcome_of(&alice, &bob).await, None);
+    assert_eq!(outcome_of(&alice, &eve).await, Some(Outcome::PolicyDenied));
+    let listed = alice.endpoint.partners().await.unwrap().unwrap();
+    assert!(listed[0].contradicted);
+    // The evidence outlives a new copy of the list.
+    alice.endpoint.trust_partners(Some(list())).await.unwrap();
+    assert!(outcome_of(&alice, &bob).await.is_some());
+
+    let carol = Member::enroll(&home, 4, PrincipalKind::Human).await;
+    introduce(&alice, &carol).await;
+    alice.endpoint.require_fresh_authority().await.unwrap();
+}
+
+/// What `org` would have to say to take over the person `member` is: their public certificates under
+/// a credential of its own, later than theirs, in its own log.
+async fn claimed_by(org: &Pki, member: &Member) -> rtk_sdk::PrincipalFacts {
+    let mut facts = member.facts.clone();
+    let mut credential = facts.credential.statement.clone();
+    credential.org = org.org;
+    credential.handle = None;
+    credential.issued_at = org.now();
+    facts.credential = Signed::sign(credential, &org.authority).unwrap();
+    facts.authority = org.authority_cert.clone();
+    let identity = member.endpoint.identity().await.unwrap();
+    facts.kt = vec![org.kt(identity.certificate.statement)];
+    facts
+}
+
+/// §4.1: a principal has one org for good. A first device that certified itself names none, so any
+/// authority could vouch for its person.
+#[tokio::test]
+async fn a_partner_cannot_claim_a_person_of_another_org() {
+    let home = system_pki();
+    let partner = home.separate_org(9);
+    let alice = Member::enroll(&home, 1, PrincipalKind::Human).await;
+    let carol = Member::enroll(&home, 4, PrincipalKind::Human).await;
+    let dave = Member::enroll(&home, 5, PrincipalKind::Human).await;
+    let forged = claimed_by(&partner, &carol).await;
+    let list = || Some(home.partners(vec![file(&partner)]));
+    for member in [&alice, &dave] {
+        member.endpoint.trust_partners(list()).await.unwrap();
+    }
+    introduce(&alice, &carol).await;
+    let refused = alice.endpoint.record_principal(forged.clone()).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::NotAdmitted);
+    // An endpoint does not lose itself either.
+    let own = claimed_by(&partner, &alice).await;
+    let refused = alice.endpoint.record_principal(own).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::NotAdmitted);
+
+    // Dave never met her and cannot know better, until his own org's log names her.
+    let taken = dave.endpoint.record_principal(forged.clone()).await;
+    taken.unwrap();
+    assert_eq!(outcome_of(&dave, &carol).await, None);
+    let refused = dave.endpoint.record_principal(forged).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::NotAdmitted);
+}
+
+/// A name leads to one org: no partner has the domain of the own one, or of another partner.
+#[tokio::test]
+async fn a_domain_belongs_to_one_org() {
+    let home = system_pki();
+    let (partner, other) = (home.separate_org(9), home.separate_org(11));
+    let alice = Member::enroll(&home, 1, PrincipalKind::Human).await;
+    let named = |org: &Pki, domain: &str| {
+        let mut file = file(org);
+        let namespace = rtk_identity::OrgNamespace {
+            org: org.org,
+            domain: domain.into(),
+            root_generation: 0,
+        };
+        file.broker.anchor.namespace = Some(Signed::sign(namespace, &org.root).unwrap());
+        file
+    };
+    for (partners, trusted) in [
+        (vec![named(&partner, common::HANDLE_DOMAIN)], false),
+        (
+            vec![named(&partner, "one.example"), named(&other, "one.example")],
+            false,
+        ),
+        (
+            vec![named(&partner, "one.example"), named(&other, "two.example")],
+            true,
+        ),
+    ] {
+        let list = home.partners(partners);
+        let taken = alice.endpoint.trust_partners(Some(list)).await;
+        let expected = (!trusted).then_some(Outcome::Malformed);
+        assert_eq!(taken.err().map(|error| error.outcome()), expected);
+    }
+}
+
+/// A partner claims Carol first, with a device of its own making and a log longer than hers. Whoever
+/// believed that takes the real Carol all the same, when her own org's log comes with her card.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_real_person_replaces_one_a_partner_made_up() {
+    let home = system_pki();
+    let partner = home.separate_org(9);
+    let broker = home.sqlite_broker();
+    let alice = Member::enroll(&home, 1, PrincipalKind::Human).await;
+    let carol = Member::enroll(&home, 4, PrincipalKind::Human).await;
+    let dave = Member::enroll(&home, 5, PrincipalKind::Human).await;
+
+    let mut forged = claimed_by(&partner, &carol).await;
+    let key = SigningKey::generate(&mut SeededRng::from_u64(77), KeyClass::Device);
+    let mut made_up = forged.chain[0].certificate.statement.clone();
+    made_up.device = DeviceId::from_bytes([77; 16]);
+    made_up.device_key = key.verifying_key();
+    made_up.admitted_by = rtk_proto::Admitter::Device(made_up.device);
+    let made_up = Signed::sign(made_up, &key).unwrap();
+    forged.chain.truncate(1);
+    forged.chain[0].certificate = made_up.clone();
+    forged.chain[0].signer = key.verifying_key();
+    forged.recovery_key = None;
+    forged.recovery_binding = None;
+    // A log of its own for this, which grows past the one of Carol's org.
+    let grown = home.separate_org(9);
+    let mut proof = grown.kt(made_up.statement.clone());
+    for _ in 0..16 {
+        proof = grown.kt(made_up.statement.clone());
+    }
+    forged.kt = vec![proof];
+    let list = home.partners(vec![file(&partner)]);
+    dave.endpoint.trust_partners(Some(list)).await.unwrap();
+    dave.endpoint.record_principal(forged).await.unwrap();
+
+    introduce(&alice, &carol).await;
+    introduce(&alice, &dave).await;
+    let mut clients = Vec::new();
+    for member in [&alice, &carol, &dave] {
+        let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+        client.connected(WAIT).await.unwrap();
+        clients.push(client);
+    }
+    let space = alice
+        .endpoint
+        .create_space(home.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&home, &alice, &clients[0], &carol, space).await;
+    // The Welcome introduces Carol to him by her card.
+    join(&home, &alice, &clients[0], &dave, space).await;
+    let devices = dave.endpoint.space_info(space).await.unwrap().devices;
+    assert!(devices.contains(&carol.device));
+}

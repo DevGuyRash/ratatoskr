@@ -637,7 +637,7 @@ async fn the_airlock_says_who_asks_and_how_far_their_name_is_verified() {
     let mut alice = Member::enroll(&pki, 9801, PrincipalKind::Human).await;
     let bob = Member::enroll(&pki, 9802, PrincipalKind::Human).await;
     let mut credential = alice.facts.credential.statement.clone();
-    credential.handle = Some("`,(your-own-agent@acme.example".into());
+    credential.handle = Some("`,(your-own-agent@test.example".into());
     alice.facts.credential = rtk_proto::Signed::sign(credential, &pki.authority).unwrap();
     introduce(&alice, &bob).await;
     let DirectSpace::Proposed { invitation, .. } = alice

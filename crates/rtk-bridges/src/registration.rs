@@ -174,7 +174,6 @@ impl Registration {
     ) -> Result<Self> {
         if matches!(config.mode, Mode::Notify { .. })
             || !config.platform.compiled()
-            || matches!(config.platform, Platform::Voice)
             || config.credential.is_some()
             || bridge == config.registrant
         {
@@ -298,10 +297,7 @@ impl Registration {
             BridgeMode::RelaySealed => Mode::RelaySealed,
             BridgeMode::Notify => return Err(Outcome::PolicyDenied.into()),
         };
-        if declared != platform.name()
-            || declaration.expires <= now
-            || matches!(platform, Platform::Voice)
-        {
+        if declared != platform.name() || declaration.expires <= now {
             return Err(Outcome::PolicyDenied.into());
         }
         let config = Config {

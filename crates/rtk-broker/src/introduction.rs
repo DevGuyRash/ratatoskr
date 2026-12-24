@@ -125,6 +125,36 @@ where
     })
 }
 
+/// The space a frame between brokers names when it is about none: an introduction is addressed to an
+/// org. A peer from before introductions crossed brokers finds no such space and answers
+/// `target-unavailable`.
+pub(crate) const NO_SPACE: rtk_types::SpaceId = rtk_types::SpaceId::from_bytes([0; 16]);
+
+/// Whether `frame` is an introduction on its way to its recipient's broker.
+pub(crate) fn crosses(frame: &Frame) -> bool {
+    frame.is::<crate::wire::IntroductionAcross>()
+}
+
+/// Serve a principal of a peer's org, which writes to one homed here (§18.1). The limits and
+/// refusals are those of every sender, and whoever is not homed here is as unknown as anybody else.
+pub(crate) async fn from_peer<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    request: crate::wire::AcrossRequest,
+) -> BrokerResult<Frame>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    use crate::wire::AcrossRequest;
+    let frame = match &request {
+        AcrossRequest::Cards(read) => Frame::wrap(0, read)?,
+        AcrossRequest::Submit(submit) => Frame::wrap(0, submit)?,
+        AcrossRequest::Read(read) => Frame::wrap(0, read)?,
+    };
+    handle(shared, caller, &frame).await
+}
+
 async fn publish<P, J>(
     shared: &Shared<P, J>,
     caller: &Caller,

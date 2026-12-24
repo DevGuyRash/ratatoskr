@@ -3232,7 +3232,14 @@ async fn provisioned_verifier_keeps_a_single_receipt_across_restart_and_fences_o
         bootstrap: true,
         trusted_clock: true,
     };
+    // The daemon answers before its authority does, which has a second key store to open here.
+    let serving = async |daemon: &Daemon| {
+        wait_for(|| async { daemon.call(AuthorityRequest::Status).await.ok() })
+            .await
+            .0
+    };
     let daemon = Daemon::start(org.state.path()).await;
+    serving(&daemon).await;
     let (device, _) = org.enroll_human(&daemon, 2).await;
     let A::Epoch(beacon) = call(&daemon, Q::Configure(Box::new(org.command(config.clone())))).await
     else {
@@ -3282,7 +3289,7 @@ async fn provisioned_verifier_keeps_a_single_receipt_across_restart_and_fences_o
     assert!(first.statement.bootstrap);
     daemon.stop().await;
     let daemon = Daemon::start(org.state.path()).await;
-    let before = head(daemon.call(AuthorityRequest::Status).await.unwrap().0);
+    let before = head(serving(&daemon).await);
     let A::Receipt(retry) = call(&daemon, redeem()).await else {
         panic!("retained receipt")
     };
@@ -3776,28 +3783,49 @@ fn ask(at: &Daemon, directory: &std::path::Path, args: &[&str]) -> serde_json::V
 /// machine gets what opens the ticket, takes it to the org's enrollment service, and is the
 /// agent, admitted by the org.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "join and enrollment links are held back; docs/FOLLOWUPS.md, Links"]
 async fn an_enrollment_link_hands_an_orgs_ticket_to_the_machine_its_creator_compared() {
     use serde_json::json;
     let mut org = Org::new();
     let (provision, kt) = org.enrollment_broker();
-    let bundle = org.directory().join("public-kt.rce");
-    std::fs::write(&bundle, rtk_codec::to_vec(&kt).unwrap()).unwrap();
     let service = start_enrollment_host(&org).await;
+    // As the organization sets its machines up: they know its server and its log.
     let machine = || {
         let state = tempfile::tempdir().unwrap();
         let file = state.path().join("remote-broker.rce");
         std::fs::write(file, rtk_codec::to_vec(&provision).unwrap()).unwrap();
+        let file = state.path().join("kt-trust.rce");
+        std::fs::write(file, rtk_codec::to_vec(&kt).unwrap()).unwrap();
         state
     };
     let (creator, agents) = (machine(), machine());
-    for state in [&creator, &agents] {
-        let daemon = Daemon::start(state.path()).await;
-        let install = ["install", "--kt-trust", bundle.to_str().unwrap()];
-        assert_eq!(ask(&daemon, state.path(), &install)["status"], "completed");
-        daemon.stop().await;
-    }
     let human = enroll_approver(&mut org, &service, creator.path()).await;
+    // Whoever this authority enrolls gets the word of its log with the identity. The new machine
+    // believes the link's creator by that alone.
+    let of = rtk_kt::LookupIdentifier::Principal(human.principal);
+    let (AuthorityResponse::Lookup(found), _) =
+        service.call(AuthorityRequest::Lookup(of)).await.unwrap()
+    else {
+        panic!("a KT lookup")
+    };
+    let rtk_kt::LookupResult::Found(lookup) = *found else {
+        panic!("the creator is in the log")
+    };
+    let (AuthorityResponse::Checkpoint(Some(checkpoint)), _) =
+        service.call(AuthorityRequest::Checkpoint).await.unwrap()
+    else {
+        panic!("a KT checkpoint")
+    };
+    {
+        let runtime = rtkd_core::endpoint::EndpointRuntime::open(creator.path());
+        let runtime = runtime.await.unwrap();
+        let facts = runtime.endpoint().identity_facts(human.principal).await;
+        let mut facts = facts.unwrap();
+        facts.kt = vec![rtk_sdk::KtProof {
+            checkpoint: *checkpoint,
+            lookup: *lookup,
+        }];
+        runtime.endpoint().record_principal(facts).await.unwrap();
+    }
 
     // The org sets the agent's controllers up and issues its ticket to the operator.
     let agent = rtk_types::PrincipalId::from_bytes([7; 16]);

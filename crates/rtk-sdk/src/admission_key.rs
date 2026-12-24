@@ -204,7 +204,7 @@ fn current(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<AdmissionPublicKey> {
 }
 /// Queue this device's receiving key for a space it holds `admit` or `invite` in.
 fn publish_receiver(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, space)?;
     let record = crate::space::load(ctx.tx, space)?;
     if !holds(ctx, &record, ctx.principal()?) {
         return Err(Outcome::PolicyDenied.into());
@@ -242,7 +242,7 @@ fn publish_receiver(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
 
 /// Queue a new admission key shared with exactly the current holders' devices.
 fn rotate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, space)?;
     let record = crate::space::load(ctx.tx, space)?;
     if !holds(ctx, &record, ctx.principal()?) {
         return Err(Outcome::PolicyDenied.into());
@@ -496,8 +496,11 @@ impl Endpoint {
         if note.len() > 4096 {
             return Err(Outcome::Malformed.into());
         }
-        self.run(move |ctx| seal_join_request_ctx(ctx, key, key_package, note))
-            .await
+        self.run(move |ctx| {
+            let expires = request_expiry(ctx)?;
+            seal_join_request_ctx(ctx, key, key_package, note, expires)
+        })
+        .await
     }
     /// Verified data for the admission airlock. This API never queues a model instruction,
     /// creates membership or replaces the requester's subsequent join-consent ceremony.
@@ -520,7 +523,7 @@ pub(crate) fn open_join_request_ctx(
     ctx: &mut Ctx<'_>,
     request: EncryptedJoinRequest,
 ) -> Result<JoinRequestData> {
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, request.key.space)?;
     let record = crate::space::load(ctx.tx, request.key.space)?;
     if !holds(ctx, &record, ctx.principal()?) {
         return Err(Outcome::NotAdmitted.into());
@@ -588,11 +591,21 @@ pub(crate) fn open_join_request_ctx(
     Ok(data)
 }
 
+/// When a request made now lapses: after this device's airlock window, and after the 14 days that an
+/// approver takes at the most.
+pub(crate) fn request_expiry(ctx: &Ctx<'_>) -> Result<Timestamp> {
+    let window = ctx.operational()?.airlock_window;
+    Ok(ctx
+        .now
+        .saturating_add(window.min(DurationMs::from_days(14))))
+}
+
 pub(crate) fn seal_join_request_ctx(
     ctx: &mut Ctx<'_>,
     key: AdmissionPublicKey,
     key_package: rtk_proto::KeyPackageRef,
     note: String,
+    expires: Timestamp,
 ) -> Result<EncryptedJoinRequest> {
     let identity = ctx.identity()?;
     let requester = ctx.principal()?;
@@ -605,7 +618,7 @@ pub(crate) fn seal_join_request_ctx(
             key_package,
             client_class: identity.certificate.statement.client_class,
             note,
-            expires: ctx.now.saturating_add(DurationMs::from_days(14)),
+            expires,
             egress: ctx.tx.get("prepared-join-egress", key.space.as_bytes())?,
             card: crate::IdentityCard::of(ctx, requester)?,
         },

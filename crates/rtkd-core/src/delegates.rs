@@ -25,6 +25,8 @@ const MAX_LIVE: usize = 32;
 const MAX_FINISHED: usize = 32;
 /// Requests a delegate can make within one signature window.
 const REPLAY_ENTRIES: usize = 16 * 1024;
+/// Uses of secrets one delegate has under way. They outlive its connections, so those bound none.
+const MAX_USES: usize = 8;
 const PROOF_WINDOW: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(60);
 
 /// Where a delegate's requests go.
@@ -140,6 +142,7 @@ pub struct Live {
     /// D1: only requests that come through its own listener are its own.
     confined: bool,
     replay: Mutex<ReplayCache>,
+    uses: Arc<tokio::sync::Semaphore>,
     pub(crate) credential_file: Option<PathBuf>,
     pub(crate) isolation_unavailable: Option<String>,
     /// Cancelled when it can no longer act. Its connections close with it.
@@ -277,6 +280,28 @@ impl Delegates {
         }
     }
 
+    /// Carry a delegate's use of a secret through, though the delegate ends or hangs up meanwhile:
+    /// what the custodian did for it is always told to the space (§7.11 step 8).
+    pub(crate) async fn carry_through<T: Send + 'static>(
+        &self,
+        live: &Live,
+        using: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> Result<T> {
+        let slot = live
+            .uses
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::refused(Outcome::Overloaded, "a delegate's uses of secrets"))?;
+        self.0
+            .tasks
+            .spawn(async move {
+                let _slot = slot;
+                using.await
+            })
+            .await
+            .map_err(|_| Error::refused(Outcome::Failed, "secret use task"))?
+    }
+
     /// End a delegate and wait until its process is gone.
     pub(crate) async fn stop(&self, live: &Live, reason: DelegateEnd) -> Result<LocalDelegate> {
         let ended = self.end(live, reason).await;
@@ -336,6 +361,26 @@ impl Delegates {
 impl Live {
     pub fn active(&self) -> bool {
         !self.ended.is_cancelled() && self.now() < self.delegate.scope.expires
+    }
+    /// Refuse what an ended delegate asked for while it still could.
+    #[cfg(any(feature = "notify", all(target_os = "linux", feature = "egress-proxy")))]
+    pub(crate) fn require_active(&self) -> Result<()> {
+        if self.active() {
+            Ok(())
+        } else {
+            Err(Error::denied("the delegate has ended"))
+        }
+    }
+    /// The thread its uses of secrets are journaled in: the space's `main` one if it is among its
+    /// own.
+    #[cfg(any(feature = "notify", all(target_os = "linux", feature = "egress-proxy")))]
+    pub(crate) fn journal_thread(&self, main: rtk_types::ThreadId) -> rtk_types::ThreadId {
+        let threads = &self.delegate.scope.threads;
+        if threads.contains(&main) {
+            main
+        } else {
+            threads.first().copied().unwrap_or(main)
+        }
     }
     /// Changes at the parent's endpoint, a message that arrives among them.
     pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -484,6 +529,7 @@ impl Delegates {
             token: token.id(),
             confined: cell.is_some(),
             replay: Mutex::new(ReplayCache::new(REPLAY_ENTRIES).map_err(crate::ops::domain)?),
+            uses: Arc::new(tokio::sync::Semaphore::new(MAX_USES)),
             isolation_unavailable,
             ended: CancellationToken::new(),
             gone: CancellationToken::new(),

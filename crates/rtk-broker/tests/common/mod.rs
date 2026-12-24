@@ -1362,6 +1362,7 @@ pub fn peer_kt(
                     log_key: key.public_key(),
                     witnesses: log.policy,
                     checkpoint: log.note,
+                    source: None,
                 },
             )
         })

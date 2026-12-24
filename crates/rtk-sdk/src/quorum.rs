@@ -209,6 +209,7 @@ fn queue(ctx: &mut Ctx<'_>, record: &QuorumRecord, text: String) -> Result<Outbo
             supersedes: None,
         }),
     );
+    crate::derivation::narrow_to_decision(ctx, space.space, &mut compose.derivative_policy)?;
     compose.wake = record.wake;
     compose.wake_targets.clone_from(&record.wake_targets);
     crate::outbox::queue_checked(ctx, compose)

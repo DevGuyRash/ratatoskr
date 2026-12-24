@@ -22,16 +22,17 @@ use crate::receive::verdict;
 use crate::space::{self, InvitationDigest, PendingAdmission};
 use crate::{BrokerClient, Endpoint, Invitation, JoinDecision, JoinHandoff, Result, SdkError};
 use rtk_broker::wire::{
-    Accepted, IntroductionCardPublish, IntroductionCardRead, IntroductionCards,
-    IntroductionContent, IntroductionList, IntroductionRead, IntroductionStep, IntroductionSubmit,
-    IntroductionSummary, Introductions,
+    Accepted, AcrossRequest, IntroductionAcross, IntroductionCardPublish, IntroductionCardRead,
+    IntroductionCards, IntroductionContent, IntroductionList, IntroductionRead, IntroductionStep,
+    IntroductionSubmit, IntroductionSummary, Introductions,
 };
 use rtk_crypto::{
     AeadKey, AeadNonce, HpkeEnvelope, KeyClass, StatementClass, X25519Public, X25519Secret,
 };
 use rtk_proto::{Signed, Statement};
 use rtk_types::{
-    DeviceId, DurationMs, HasOutcome, IntroductionId, Outcome, PrincipalId, SpaceId, Timestamp,
+    DeviceId, DurationMs, HasOutcome, IntroductionId, OrgId, Outcome, PrincipalId, SpaceId,
+    Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
@@ -366,10 +367,15 @@ fn current_device(ctx: &Ctx<'_>, principal: PrincipalId, device: DeviceId) -> Re
         return Ok(false);
     };
     let trust = &ctx.inner.trust;
+    let org = facts.credential.statement.org;
+    let log = match verdict(crate::partner::log_of(ctx.tx, trust, org))? {
+        Ok(log) => log,
+        Err(_) => return Ok(false),
+    };
     Ok(verdict(facts.kt_evidence(
         ctx.tx,
         device,
-        &trust.kt,
+        &log.kt,
         trust,
         ctx.now,
         rtk_types::defaults::KT_MAX_STALENESS,
@@ -601,6 +607,21 @@ fn waits(error: &SdkError) -> bool {
 }
 
 impl Endpoint {
+    /// The partner whose broker takes introductions to `principal`; `None` for this endpoint's own,
+    /// as for somebody it knows nothing of.
+    async fn homed_at(&self, principal: PrincipalId) -> Result<Option<OrgId>> {
+        self.run(move |ctx| {
+            Ok(match facts::load(ctx.tx, principal)? {
+                Some(facts) => {
+                    let org = facts.credential.statement.org;
+                    crate::partner::find(ctx.tx, org)?.map(|_| org)
+                }
+                None => None,
+            })
+        })
+        .await
+    }
+
     /// Introduce this principal to the invitee of a direct-space `invitation` it just proposed
     /// (§12.9): from here [`drive_introductions`](Self::drive_introductions) seals it to the
     /// invitee's devices, waits for its controller, and opens the space with what it answers.
@@ -717,21 +738,32 @@ impl Endpoint {
             Outcome::NotFound => SdkError::Outcome(Outcome::TargetUnavailable),
             _ => error,
         };
+        let domain = rtk_identity::normalize_handle(&handle)?.org;
+        // A partner's names are in the partner's own log, and its people take introductions at its
+        // broker (§13.9, §18.1).
+        let partner = self.partner_of_domain(domain).await?;
+        let (org, kt) = match partner {
+            Some((org, source)) => (Some(org), source),
+            None => (None, kt.clone()),
+        };
         let request = rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Handle(name))?;
         let proof = crate::transparency::look_up(&kt.network, &kt.broker, request)
             .await?
             .ok_or(SdkError::Outcome(Outcome::TargetUnavailable))?;
-        self.meet(client, proof).await.map_err(nowhere)?;
+        self.meet(client, org, proof).await.map_err(nowhere)?;
         self.resolve_known_handle(handle).await
     }
 
     /// Learn who the principal of `proof`, the log's answer about it, is: from the card one of its
-    /// devices left at the broker.
-    pub(crate) async fn meet(&self, client: &BrokerClient, proof: facts::KtProof) -> Result<()> {
+    /// devices left at the broker, or at the one of the partner `org`.
+    pub(crate) async fn meet(
+        &self,
+        client: &BrokerClient,
+        org: Option<OrgId>,
+        proof: facts::KtProof,
+    ) -> Result<()> {
         let principal = proof.lookup.entry.principal;
-        let cards: IntroductionCards = client
-            .request(&IntroductionCardRead { principal }, WAIT)
-            .await?;
+        let cards = cards_at(client, org, principal).await?;
         let mut facts = self
             .run_changed(move |ctx| {
                 for (_, card) in cards.cards {
@@ -965,13 +997,13 @@ impl Endpoint {
                 Ok((ctx.principal()?, answered))
             })
             .await?;
-        let alone = match read(client, me, id).await?.introduction {
+        let alone = match read(client, None, me, id).await?.introduction {
             Some(bytes) => rtk_codec::from_slice::<SealedStep>(&bytes)
                 .is_ok_and(|sealed| sealed.shares.keys().eq([&self.device()])),
             None => false,
         };
         if hopeless || answered || alone {
-            submit(client, me, id, IntroductionStep::End).await?;
+            submit(client, None, me, id, IntroductionStep::End).await?;
         }
         self.run_changed(move |ctx| {
             if let Some(Received::Held(asked)) = ctx.tx.get(RECEIVED, id.as_bytes())? {
@@ -1001,8 +1033,8 @@ impl Endpoint {
             self.run_changed(move |ctx| put_received(ctx, id, &state))
                 .await
         };
-        let submit = async |step| submit(client, me, id, step).await;
-        let read = async || read(client, me, id).await;
+        let submit = async |step| submit(client, None, me, id, step).await;
+        let read = async || read(client, None, me, id).await;
         match state {
             Some(Received::Done) => Ok(()),
             // It was withdrawn or is over, or another device of this principal answered: this
@@ -1143,7 +1175,8 @@ impl Endpoint {
         sent: Sent,
     ) -> Result<Option<Sent>> {
         let (id, space, recipient) = (sent.id, sent.space, sent.recipient);
-        let submit = async |step| submit(client, recipient, id, step).await;
+        let org = self.homed_at(recipient).await?;
+        let submit = async |step| submit(client, org, recipient, id, step).await;
         // Another member brought the recipient in meanwhile.
         if !sent.joined
             && matches!(
@@ -1219,7 +1252,7 @@ impl Endpoint {
                 }
             }
             Phase::Answer => {
-                let content = read(client, recipient, id).await?;
+                let content = read(client, org, recipient, id).await?;
                 match content.answer {
                     _ if content.ended => {
                         Phase::Done(sent.ended(Outcome::DeclinedByRecipientPolicy))
@@ -1248,9 +1281,11 @@ impl Endpoint {
                     }
                 }
                 match self.outbox_status(pending.commit).await? {
-                    // Another commit was sequenced first. The answer still stands, for the epoch
-                    // that commit made, once this device has it.
-                    crate::OutboxStatus::Failed(Outcome::EpochStale | Outcome::CasConflict) => {
+                    // Another commit or a change of policy was sequenced first. The answer still
+                    // stands, for what that made, once this device has it.
+                    crate::OutboxStatus::Failed(
+                        Outcome::EpochStale | Outcome::CasConflict | Outcome::PolicyInputStale,
+                    ) => {
                         self.settle_introduction(sent.at(Phase::Answer)).await?;
                         return Ok(None);
                     }
@@ -1296,7 +1331,7 @@ impl Endpoint {
             },
             Phase::Joining { device, answer } => {
                 let (device, admitted) = (*device, *answer);
-                let content = read(client, recipient, id).await?;
+                let content = read(client, org, recipient, id).await?;
                 if content.joined {
                     // It is in. Its other devices are asked next, where the space takes more.
                     return self
@@ -1574,14 +1609,19 @@ impl Endpoint {
         space: SpaceId,
         recipient: PrincipalId,
     ) -> Result<Option<BTreeMap<DeviceId, X25519Public>>> {
-        let cards: IntroductionCards = client
-            .request(
-                &IntroductionCardRead {
-                    principal: recipient,
-                },
-                WAIT,
-            )
+        let known = self
+            .run(move |ctx| Ok(facts::load(ctx.tx, recipient)?.is_some()))
             .await?;
+        let org = match kt {
+            // Of somebody never met, only a log tells whose they are.
+            Some(kt) if !known => match self.proof_of_stranger(kt, recipient).await {
+                Ok((log, _)) => log.partner(),
+                Err(error) if crate::receive::item_error(&error) => None,
+                Err(error) => return Err(error),
+            },
+            _ => self.homed_at(recipient).await?,
+        };
+        let cards = cards_at(client, org, recipient).await?;
         let outside: Vec<_> = self
             .run(move |ctx| {
                 let members = members_of(ctx, space, recipient)?;
@@ -1775,32 +1815,61 @@ fn room_to_send(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
+/// What a sender asks about an introduction, where its recipient is served: at this endpoint's own
+/// broker, or at the one of the partner `org`, to which its own hands the request (§18.1).
+async fn ask<B, R>(
+    client: &BrokerClient,
+    org: Option<OrgId>,
+    body: B,
+    across: impl FnOnce(B) -> AcrossRequest,
+) -> Result<R>
+where
+    B: rtk_proto::FrameBody,
+    R: rtk_proto::FrameBody,
+{
+    match org {
+        None => client.request(&body, WAIT).await,
+        Some(org) => {
+            let request = across(body);
+            client
+                .request(&IntroductionAcross { org, request }, WAIT)
+                .await
+        }
+    }
+}
+
+async fn cards_at(
+    client: &BrokerClient,
+    org: Option<OrgId>,
+    principal: PrincipalId,
+) -> Result<IntroductionCards> {
+    let read = IntroductionCardRead { principal };
+    ask(client, org, read, AcrossRequest::Cards).await
+}
+
 async fn submit(
     client: &BrokerClient,
+    org: Option<OrgId>,
     recipient: PrincipalId,
     id: IntroductionId,
     step: IntroductionStep,
 ) -> Result<()> {
-    let _: Accepted = client
-        .request(
-            &IntroductionSubmit {
-                recipient,
-                id,
-                step,
-            },
-            WAIT,
-        )
-        .await?;
+    let step = IntroductionSubmit {
+        recipient,
+        id,
+        step,
+    };
+    let _: Accepted = ask(client, org, step, AcrossRequest::Submit).await?;
     rtk_env::failpoint!("introduction.after_step")?;
     Ok(())
 }
 
 async fn read(
     client: &BrokerClient,
+    org: Option<OrgId>,
     recipient: PrincipalId,
     id: IntroductionId,
 ) -> Result<IntroductionContent> {
-    client
-        .request(&IntroductionRead { recipient, id }, WAIT)
-        .await
+    let read = IntroductionRead { recipient, id };
+    ask(client, org, read, AcrossRequest::Read).await
 }

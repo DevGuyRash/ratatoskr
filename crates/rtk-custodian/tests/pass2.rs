@@ -3468,19 +3468,8 @@ fn client_identity() -> (
     (identity, certificate.der().clone())
 }
 
-/// DMN-17.5-REMOTE-CUSTODIAN: real mutually authenticated TLS and a verified SC-1
-/// statement precede each call. Only public key material and a typed JWT reach the client.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
-    use rtk_custodian::remote::{RemoteClient, serve_remote};
-    use rtk_net::tls::{SpkiPin, SpkiPins, TlsIdentity, TrustRoots};
-    let env = Env::new();
-    let mut config = env.config();
-    config
-        .reviewed_adapters
-        .extend([reviewed("jwt"), reviewed("webhook-verify")]);
-    let custodian = Custodian::open(config).await.unwrap();
-    let creator = Creator::new(1);
+/// The one use of a signing key held on another machine.
+fn remote_signing() -> UseClause {
     let mut clause = bound(
         "jwt",
         "sign_jwt",
@@ -3500,6 +3489,23 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
             ParameterRule::Integer { min: 1, max: 60 },
         ),
     ]);
+    clause
+}
+
+/// DMN-17.5-REMOTE-CUSTODIAN: real mutually authenticated TLS and a verified SC-1
+/// statement precede each call. Only public key material and a typed JWT reach the client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
+    use rtk_custodian::remote::{RemoteClient, serve_remote};
+    use rtk_net::tls::{SpkiPin, SpkiPins, TlsIdentity, TrustRoots};
+    let env = Env::new();
+    let mut config = env.config();
+    config
+        .reviewed_adapters
+        .extend([reviewed("jwt"), reviewed("webhook-verify")]);
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let clause = remote_signing();
     let p = policy(
         &creator,
         custodian.identity().custodian_key,
@@ -3549,6 +3555,9 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
         listener.local_addr().unwrap().port()
     );
     let (stop, shutdown) = tokio::sync::oneshot::channel();
+    // Two machines, as each side marks its own: this one stands in for both.
+    let machine =
+        |id: &'static [u8]| move |name| rtk_identity::HostMark::new(name, Some(id), Some(id));
     let server = custodian.clone();
     let task = tokio::spawn(serve_remote(
         server,
@@ -3556,25 +3565,33 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
         server_identity,
         TrustRoots::Private(vec![client_cert.clone()]),
         vec![SpkiPin::from_certificate(&client_cert).unwrap()],
+        machine(b"the custodian's"),
         async {
             let _ = shutdown.await;
         },
     ));
     let pins = || SpkiPins::new(server_pin, vec![SpkiPin([23; 32])]).unwrap();
-    let client = RemoteClient::new(
-        network(&ca, &[&origin], env.clock.clone()),
-        &origin,
-        &client_identity,
-        pins(),
-        custodian.identity(),
-    )
-    .unwrap();
-    let statement = client.conformance().await.unwrap();
+    let from = |id: &'static [u8]| {
+        RemoteClient::new(
+            network(&ca, &[&origin], env.clock.clone()),
+            &origin,
+            &client_identity,
+            pins(),
+            custodian.identity(),
+            machine(id),
+        )
+        .unwrap()
+    };
+    let client = from(b"the agent's");
+    let (_, seen) = client.call(GateCall::Conformance, None).await.unwrap();
+    assert!(seen.separate);
+    let statement = &seen.statement.statement;
     assert_eq!(
-        statement.statement.earned_once_published,
+        statement.earned_once_published,
         rtk_types::CustodianClass::Sc1
     );
-    assert!(!statement.statement.attested);
+    assert!(!statement.attested);
+    let published = Some(statement.digest().unwrap());
     let args = params(&[
         ("iss", text("remote-issuer")),
         ("aud", text("remote-audience")),
@@ -3594,7 +3611,29 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
             env.now(),
         )))
     };
-    let GateAnswer::Use(answer) = client.call(&make()).await.unwrap() else {
+    // SC-1 is withheld from a caller on the custodian's own machine, from one that has not read
+    // the statement in KT, and from one that read another statement there.
+    let same = from(b"the custodian's");
+    let (_, seen) = same.call(GateCall::Conformance, published).await.unwrap();
+    assert!(!seen.separate);
+    for (caller, published) in [
+        (&same, published),
+        (&client, None),
+        (&client, Some([9; 32])),
+    ] {
+        let (answer, _) = caller.call(make(), published).await.unwrap();
+        assert_eq!(
+            answer,
+            GateAnswer::Refused(rtk_types::Outcome::UnsupportedForRecipient)
+        );
+        // What it holds can be read all the same.
+        let (answer, _) = caller
+            .call(GateCall::Explain { handle: p.handle }, published)
+            .await
+            .unwrap();
+        assert!(matches!(answer, GateAnswer::Explained(_)), "{answer:?}");
+    }
+    let (GateAnswer::Use(answer), _) = client.call(make(), published).await.unwrap() else {
         panic!("typed use")
     };
     let result: serde_json::Value = serde_json::from_slice(&done(&answer)).unwrap();
@@ -3619,9 +3658,10 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
         &client_identity,
         pins(),
         wrong,
+        machine(b"the agent's"),
     )
     .unwrap();
-    assert!(wrong.call(&make()).await.is_err());
+    assert!(wrong.call(make(), published).await.is_err());
     assert_eq!(
         custodian
             .explain(p.handle)
@@ -3686,7 +3726,7 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
         Some(b"{}"),
         env.now(),
     )));
-    let GateAnswer::Use(answer) = client.call(&call).await.unwrap() else {
+    let (GateAnswer::Use(answer), _) = client.call(call, published).await.unwrap() else {
         panic!("charged remote answer");
     };
     let projection = rtk_custodian::adapter::harness::compiled("webhook-verify")
@@ -3703,6 +3743,54 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
     no_value(&answer, &mac);
     let _ = stop.send(());
     task.await.unwrap().unwrap();
+}
+
+/// §7.11 zero-trust table ("breached gate"): a custodian served to another machine seals to nobody
+/// but itself on its client's word, also one without a conformance record, which states SC-3.
+#[tokio::test]
+async fn a_custodian_served_to_another_machine_lets_no_value_out() {
+    use rtk_custodian::protocol::IngestAnswer;
+    use rtk_net::tls::{SpkiPin, TrustRoots};
+    let (env, other) = (Env::new(), Env::new());
+    let mut config = env.config();
+    config.reviewed_adapters.insert(reviewed("jwt"));
+    config.conformance.facts.claimed = rtk_types::CustodianClass::Sc3;
+    let custodian = Custodian::open(config).await.unwrap();
+    let other = Custodian::open(other.config()).await.unwrap();
+    let creator = Creator::new(1);
+    let named = other.identity().custodian_key;
+    let generated = async || {
+        let policy = policy(
+            &creator,
+            named,
+            SecretKind::SigningKey,
+            vec![remote_signing()],
+            None,
+            env.now(),
+        );
+        let origin = rtk_proto::IngestOrigin::Generate;
+        let request = creator.request(&policy, origin, named, 0, env.now());
+        let spec = rtk_custodian::protocol::GenerateSpec::Ed25519SigningKey;
+        custodian.generate(&creator.context(), request, spec).await
+    };
+    let before = generated().await;
+    assert!(matches!(before, IngestAnswer::Sealed { .. }), "{before:?}");
+    let (identity, certificate) = client_identity();
+    rtk_custodian::remote::serve_remote(
+        custodian.clone(),
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        identity,
+        TrustRoots::Private(vec![certificate.clone()]),
+        vec![SpkiPin::from_certificate(&certificate).unwrap()],
+        |name| rtk_identity::HostMark::new(name, None, None),
+        async {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        generated().await,
+        IngestAnswer::Refused(rtk_types::Outcome::CapabilityAbsent)
+    );
 }
 
 /// The V client accepts only signatures over the exact current-epoch request and lets

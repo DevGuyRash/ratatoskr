@@ -29,11 +29,12 @@ fn dm(runtime: &EndpointRuntime, new: bool, note: &str) -> DmRequest {
         note: Some(note.into()),
     }
 }
-async fn introduce(api: &api::Api, request: &DmRequest) {
+/// What `rtk dm` says of an introduction: it waits a few seconds for what the peer's consent decides.
+async fn introduce(api: &api::Api, request: &DmRequest) -> Outcome {
     let Reply::Reported { outcome, .. } = api.call::<ops::Dm>(request).await.reply else {
         panic!("the space is not live before the peer accepts");
     };
-    assert_eq!(outcome, Outcome::CeremonyRequired);
+    outcome
 }
 /// Have `runtime`'s manifest hold contact for its controller. Every principal of these daemons is
 /// an agent, and an agent declines a stranger unless its manifest or its operator says otherwise.
@@ -172,7 +173,10 @@ async fn a_stranger_is_reached_through_the_airlock_and_only_a_ceremony_opens_the
     // Nobody told either daemon who the other is.
     let introduction = dm(&carol, false, "we met at the conference");
     reachable(&alice, &carol).await;
-    introduce(&a, &introduction).await;
+    assert_eq!(
+        introduce(&a, &introduction).await,
+        Outcome::CeremonyRequired
+    );
     let item = held(&c).await;
     assert_eq!(item.sender, alice.principal());
     assert!(item.introduction && item.direct);
@@ -233,7 +237,10 @@ async fn a_stranger_is_reached_through_the_airlock_and_only_a_ceremony_opens_the
 
     // Another topic is another space, and Carol's controller declines it. It is no introduction
     // any more: they share a space.
-    introduce(&a, &dm(&carol, true, "one more topic")).await;
+    assert_eq!(
+        introduce(&a, &dm(&carol, true, "one more topic")).await,
+        Outcome::CeremonyRequired
+    );
     let second = held(&c).await;
     assert!(!second.introduction && second.space != item.space);
     assert_eq!(
@@ -267,15 +274,31 @@ async fn a_declined_introduction_burns_and_cannot_be_repeated() {
         tokio::spawn(c.context().run_introductions()),
     ];
     reachable(&alice, &carol).await;
-    // An agent's default declines a stranger outright: its controller is not even asked.
-    introduce(&a, &dm(&carol, false, "hello?")).await;
+    // An agent's default declines a stranger outright: its controller is not even asked, and the
+    // command itself says so (§12.9). A daemon where nothing moves asks its broker only every twenty
+    // seconds, longer than the command waits; reading the airlock keeps Carol's asking.
+    let nobody_is_asked = async {
+        loop {
+            assert!(airlock(&c).await.held.is_empty());
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    };
+    let hello = dm(&carol, false, "hello?");
+    let answer = tokio::select! {
+        outcome = introduce(&a, &hello) => outcome,
+        () = nobody_is_asked => unreachable!("it looks until the command answers"),
+    };
+    assert_eq!(answer, Outcome::DeclinedByRecipientPolicy);
     let sent = eventually(async || airlock(&a).await.sent.into_iter().next()).await;
     let refused = ended(&a, sent.space).await;
     assert_eq!(refused.outcome, Some(Outcome::DeclinedByRecipientPolicy));
     assert!(airlock(&c).await.held.is_empty());
 
     ask_on_contact(&carol).await;
-    introduce(&a, &dm(&carol, false, "hello")).await;
+    assert_eq!(
+        introduce(&a, &dm(&carol, false, "hello")).await,
+        Outcome::CeremonyRequired
+    );
     let item = held(&c).await;
     api::completed(
         c.call::<ops::AirlockDecline>(&SpaceRequest { space: item.space })

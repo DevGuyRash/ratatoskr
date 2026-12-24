@@ -5,6 +5,7 @@ use crate::endpoint::Ctx;
 use crate::store::kind;
 use crate::{Endpoint, RecoverySetupDecision, Result, SdkError, TypedDecision};
 use rtk_crypto::{HpkeEnvelope, VerifyingKey, X25519Public};
+use rtk_identity::BackupKeyBinding;
 use rtk_proto::{CeremonyConfirmation, Signed};
 use rtk_types::{DurationMs, Outcome, PrincipalId, ProposalId};
 
@@ -13,6 +14,8 @@ const RECOVERY: &[u8] = b"enrollment-recovery";
 const FIRST_DEVICE: &[u8] = b"first-device-presentation";
 /// The recovery signer the org's authority has recorded.
 const RECORDED: &[u8] = b"recovery-signer-recorded";
+/// What the recovery code said its principal's backups are sealed to (§7.9).
+const BACKUP_KEY: &[u8] = b"recovery-backup-key";
 /// The HPKE context of a recovery code released to the native client that confirmed it.
 pub const RECOVERY_CODE_CONTEXT: &[u8] = b"ratatoskr.recovery-code.handoff";
 
@@ -20,6 +23,18 @@ pub const RECOVERY_CODE_CONTEXT: &[u8] = b"ratatoskr.recovery-code.handoff";
 pub struct ReleasedCode {
     pub proposal: ProposalId,
     pub code: HpkeEnvelope,
+}
+
+/// What a principal's backups can be sealed to on this device (§7.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackupRecipient {
+    /// The key of the recovery code in force, which its holder has.
+    Code(X25519Public),
+    /// The code is still sealed on this device: nobody could open the backup once it is lost.
+    Unwritten,
+    /// The code in force never said what to seal to here. It says so when it is typed into the
+    /// recovery client. A signer that is no code, such as a card, never can.
+    Unknown,
 }
 
 /// The marker of the recovery signer this endpoint generated for `principal`.
@@ -38,7 +53,13 @@ pub(crate) fn generate(ctx: &mut Ctx<'_>, principal: PrincipalId) -> Result<(Ver
         return Ok((key, false));
     }
     let bytes = zeroize::Zeroizing::new(ctx.random::<16>());
-    let key = rtk_identity::RecoveryCode::from_bytes(bytes.as_ref())?.verifying_key();
+    let code = rtk_identity::RecoveryCode::from_bytes(bytes.as_ref())?;
+    let key = code.verifying_key();
+    ctx.tx.put(
+        kind::SINGLETON,
+        BACKUP_KEY,
+        &code.bind_backup_key(principal)?,
+    )?;
     let sealed = crate::keys::seal_local(
         ctx.inner.keystore.as_ref(),
         ctx.rng,
@@ -138,6 +159,39 @@ impl Endpoint {
     pub async fn make_recovery_code(&self, principal: PrincipalId) -> Result<VerifyingKey> {
         self.run(move |ctx| generate(ctx, principal).map(|(key, _)| key))
             .await
+    }
+
+    /// Seal this principal's backups from now on to the key its recovery code names (§7.9). Refused
+    /// (`signature-invalid`) unless the code in force signed that, for this principal.
+    pub async fn bind_backup_key(&self, binding: Signed<BackupKeyBinding>) -> Result<()> {
+        self.run(move |ctx| {
+            if !names(ctx, &binding)? {
+                return Err(Outcome::SignatureInvalid.into());
+            }
+            ctx.tx.put(kind::SINGLETON, BACKUP_KEY, &binding)
+        })
+        .await
+    }
+
+    /// What this principal's backups can be sealed to here now.
+    pub async fn backup_recipient(&self) -> Result<BackupRecipient> {
+        self.run(|ctx| {
+            let held = ctx
+                .tx
+                .get::<Signed<BackupKeyBinding>>(kind::SINGLETON, BACKUP_KEY)?;
+            let Some(binding) = held else {
+                return Ok(BackupRecipient::Unknown);
+            };
+            // What a code said ends with it.
+            Ok(if !names(ctx, &binding)? {
+                BackupRecipient::Unknown
+            } else if unwritten(ctx, binding.statement.principal)? {
+                BackupRecipient::Unwritten
+            } else {
+                BackupRecipient::Code(binding.statement.key)
+            })
+        })
+        .await
     }
 
     /// The code this device made that is in force and that nobody wrote down yet. One that never came
@@ -431,6 +485,29 @@ fn in_force(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<VerifyingKey
     Ok(facts
         .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
         .recovery_key())
+}
+
+/// Whether the recovery code in force is the one this device made and nobody has on paper yet.
+fn unwritten(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<bool> {
+    let made = ctx
+        .tx
+        .get::<VerifyingKey>(kind::SINGLETON, &marker(principal))?;
+    Ok(made.is_some() && made == in_force(ctx, principal)? && unreleased(ctx, principal)?)
+}
+
+/// Whether the recovery code in force signed `binding` for this principal. While a recovery is
+/// contested the code it brought may be a thief's, and one that was thrown out stays the last in the
+/// chain (§4.6): neither says anything here.
+fn names(ctx: &Ctx<'_>, binding: &Signed<BackupKeyBinding>) -> Result<bool> {
+    let principal = ctx.principal()?;
+    let Some(signer) = in_force(ctx, principal)? else {
+        return Ok(false);
+    };
+    if binding.statement.principal != principal || binding.verify(&signer).is_err() {
+        return Ok(false);
+    }
+    let state = crate::identity_journal::state_of(ctx, principal)?;
+    Ok(state.contested_recovery().is_none() && !state.void_codes.contains(&signer))
 }
 
 /// Open and consume the sealed recovery code of `key`.

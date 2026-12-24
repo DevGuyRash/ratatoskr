@@ -971,8 +971,64 @@ async fn scenario(mut env: Env) {
         );
     }
     drop(gateway_endpoint);
+    // The sender's daemon has slept: the `allow` that the gateway holds of them is two hours old.
+    {
+        let database = rusqlite::Connection::open(state.path().join("endpoint.db")).unwrap();
+        let author = rtk_codec::to_vec(&(space, sender.principal)).unwrap();
+        let held: Vec<u8> = database
+            .query_row(
+                "SELECT value FROM sdk_records WHERE kind='derivative-consent' AND key=?1",
+                [&author],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut held: rtk_policy::ConsentProjection = rtk_codec::from_slice(&held).unwrap();
+        held.published_at = rtk_types::Timestamp::from_millis(
+            pki.now().as_millis() - DurationMs::from_hours(2).as_millis(),
+        );
+        let changed = database
+            .execute(
+                "UPDATE sdk_records SET value=?2 WHERE kind='derivative-consent' AND key=?1",
+                rusqlite::params![author, rtk_codec::to_vec(&held).unwrap()],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
     let child = start(&path("config.json")).await;
     let network = sdk::loopback_network(&env.ca, pki.clock.clone(), &[port]);
+    // §12.9: a delegate is refused what they opened only until they renewed that. The inbox passes
+    // over what no renewal opens, stops before the first message that waits for it, and goes on there.
+    let inbox_from = async |cursor: serde_json::Value, wait: u64| {
+        let page = serde_json::json!({"page":{"space":space,"cursor":cursor,"limit":128},"wait":wait,"mentioned":false,"replied_to":false});
+        let url = format!("{origin}/v1/operations/inbox");
+        let answer = http(&network, url, Some(page), Some(&bearer_header), None).await;
+        let mut answer: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
+        assert_eq!(answer["reply"]["status"], "completed", "{answer}");
+        answer["reply"]["result"].take()
+    };
+    let held_up = inbox_from(serde_json::Value::Null, 0).await;
+    assert_eq!(held_up["messages"], serde_json::json!([]), "{held_up}");
+    let cursor = held_up["next_cursor"].clone();
+    let still = inbox_from(cursor.clone(), 200).await;
+    assert_eq!(still, held_up, "it stays there while nobody renews");
+    let renewed = sender
+        .endpoint
+        .publish_derivative_consent(space, DerivativeValue::Allow)
+        .await
+        .unwrap();
+    sender_client.wait_accepted(renewed, WAIT).await.unwrap();
+    let resumed = inbox_from(cursor, 30_000).await;
+    let resumed: Vec<_> = resumed["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["message"].clone())
+        .collect();
+    assert_eq!(
+        resumed,
+        [asked, source].map(|message| serde_json::to_value(message).unwrap()),
+        "nothing they opened is lost"
+    );
     let address = config.listen;
     for headers in [
         "GET / HTTP/1.1\r\nHost: wrong.example\r\nConnection: close\r\n\r\n".to_owned(),
@@ -1366,12 +1422,25 @@ async fn scenario(mut env: Env) {
         Some((&key, &key_id, "mcp-1")),
     )
     .await;
-    assert!(
-        serde_json::from_slice::<serde_json::Value>(&mcp.body).unwrap()["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .len()
-            > 10
+    // PRD §17.4: a delegate is offered what the gateway carries out for it, and nothing else.
+    let listed: serde_json::Value = serde_json::from_slice(&mcp.body).unwrap();
+    let mut tools: Vec<_> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    tools.sort_unstable();
+    assert_eq!(
+        tools,
+        [
+            "claim",
+            "inbox",
+            "message_read",
+            "message_send",
+            "request_submit",
+            "result"
+        ]
     );
     let prohibited = http(
         &network,
