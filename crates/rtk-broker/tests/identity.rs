@@ -799,17 +799,18 @@ async fn earlier_frames(env: Env) {
 /// days ahead is another matter: going on from its last entry would date the journal in the future.
 async fn clock_set_back(env: Env) {
     let clock = Arc::new(rtk_env::ManualClock::new(now()));
-    let broker = env
-        .start(Start {
-            clock: Some(clock.clone()),
-            ..Start::default()
-        })
-        .await;
+    let days = DurationMs::from_days(40);
+    let mut options = Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    // One session throughout: a client's own clock is right, so none begins while this one is ahead.
+    options.limits.session_ttl_ms = 2 * days.as_millis();
+    let broker = env.start(options).await;
     let alice = env.org.identity();
     let mut laptop = Client::connect(broker.addr, &env.ca, &alice).await;
     let mut times = Vec::new();
     let start = clock.now();
-    let days = DurationMs::from_days(40);
     for (byte, at) in [
         (1, start),
         (
