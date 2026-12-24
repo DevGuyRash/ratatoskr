@@ -95,13 +95,13 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     }
     let authority = authority_key(runtime)?;
     // A custodian that cannot be described now keeps what KT says of it.
-    #[cfg(target_os = "linux")]
-    let custodian = match runtime.installed_custodian() {
+    #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+    let custodian = match runtime.separated_custodian() {
         Some(custodian) => custodian
             .certify(runtime.endpoint())
             .await
             .inspect_err(
-                |error| tracing::warn!(target: "rtk_service", %error, "installed custodian"),
+                |error| tracing::warn!(target: "rtk_service", %error, "this device's custodian"),
             )
             .ok()
             .map(|()| custodian),
@@ -133,7 +133,7 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     }
     // The class waits for what KT holds, whoever publishes this principal's entry.
     let mut custodian_published = true;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
     if let Some(custodian) = custodian {
         let current: KtCurrent = client
             .request(

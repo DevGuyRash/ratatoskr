@@ -3549,6 +3549,9 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
         listener.local_addr().unwrap().port()
     );
     let (stop, shutdown) = tokio::sync::oneshot::channel();
+    // Two machines, as each side marks its own: this one stands in for both.
+    let machine =
+        |id: &'static [u8]| move |name| rtk_identity::HostMark::new(name, Some(id), Some(id));
     let server = custodian.clone();
     let task = tokio::spawn(serve_remote(
         server,
@@ -3556,25 +3559,33 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
         server_identity,
         TrustRoots::Private(vec![client_cert.clone()]),
         vec![SpkiPin::from_certificate(&client_cert).unwrap()],
+        machine(b"the custodian's"),
         async {
             let _ = shutdown.await;
         },
     ));
     let pins = || SpkiPins::new(server_pin, vec![SpkiPin([23; 32])]).unwrap();
-    let client = RemoteClient::new(
-        network(&ca, &[&origin], env.clock.clone()),
-        &origin,
-        &client_identity,
-        pins(),
-        custodian.identity(),
-    )
-    .unwrap();
-    let statement = client.conformance().await.unwrap();
+    let from = |id: &'static [u8]| {
+        RemoteClient::new(
+            network(&ca, &[&origin], env.clock.clone()),
+            &origin,
+            &client_identity,
+            pins(),
+            custodian.identity(),
+            machine(id),
+        )
+        .unwrap()
+    };
+    let client = from(b"the agent's");
+    let (_, seen) = client.call(GateCall::Conformance, None).await.unwrap();
+    assert!(seen.separate);
+    let statement = &seen.statement.statement;
     assert_eq!(
-        statement.statement.earned_once_published,
+        statement.earned_once_published,
         rtk_types::CustodianClass::Sc1
     );
-    assert!(!statement.statement.attested);
+    assert!(!statement.attested);
+    let published = Some(statement.digest().unwrap());
     let args = params(&[
         ("iss", text("remote-issuer")),
         ("aud", text("remote-audience")),
@@ -3594,7 +3605,25 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
             env.now(),
         )))
     };
-    let GateAnswer::Use(answer) = client.call(&make()).await.unwrap() else {
+    // SC-1 is withheld from a caller on the custodian's own machine, from one that has not read
+    // the statement in KT, and from one that read another statement there.
+    let same = from(b"the custodian's");
+    let (_, seen) = same.call(GateCall::Conformance, published).await.unwrap();
+    assert!(!seen.separate);
+    for (caller, published) in [
+        (&same, published),
+        (&client, None),
+        (&client, Some([9; 32])),
+    ] {
+        let (GateAnswer::Use(answer), _) = caller.call(make(), published).await.unwrap() else {
+            panic!("a refused use")
+        };
+        assert_eq!(
+            answer.result,
+            UseResult::Refused(rtk_types::Outcome::UnsupportedForRecipient)
+        );
+    }
+    let (GateAnswer::Use(answer), _) = client.call(make(), published).await.unwrap() else {
         panic!("typed use")
     };
     let result: serde_json::Value = serde_json::from_slice(&done(&answer)).unwrap();
@@ -3619,9 +3648,10 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
         &client_identity,
         pins(),
         wrong,
+        machine(b"the agent's"),
     )
     .unwrap();
-    assert!(wrong.call(&make()).await.is_err());
+    assert!(wrong.call(make(), published).await.is_err());
     assert_eq!(
         custodian
             .explain(p.handle)
@@ -3686,7 +3716,7 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
         Some(b"{}"),
         env.now(),
     )));
-    let GateAnswer::Use(answer) = client.call(&call).await.unwrap() else {
+    let (GateAnswer::Use(answer), _) = client.call(call, published).await.unwrap() else {
         panic!("charged remote answer");
     };
     let projection = rtk_custodian::adapter::harness::compiled("webhook-verify")

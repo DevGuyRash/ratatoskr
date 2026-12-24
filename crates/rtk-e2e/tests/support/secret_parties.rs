@@ -39,8 +39,11 @@ where
 }
 
 /// A custodian behind mutually authenticated TLS whose statement earned SC-1, and how a daemon
-/// reaches it.
-pub async fn separate_custodian(directory: &std::path::Path) -> (Custodian, RemoteCustodian) {
+/// reaches it: `elsewhere`, or on the daemon's own machine.
+pub async fn separate_custodian(
+    directory: &std::path::Path,
+    elsewhere: bool,
+) -> (Custodian, RemoteCustodian) {
     let machine = rtk_crypto::MachineId::detect().unwrap();
     let key = rtk_crypto::MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
     let (file, unlock) = (
@@ -78,7 +81,7 @@ pub async fn separate_custodian(directory: &std::path::Path) -> (Custodian, Remo
                 attested_until: None,
             },
             build_digest: [7; 32],
-            constructions: vec!["test fixture: a custodian on another machine".into()],
+            constructions: vec![rtkd_core::custody::REMOTE.into()],
         },
         cells: CellBackend::Unavailable,
         rng: Box::new(OsRng),
@@ -104,6 +107,14 @@ pub async fn separate_custodian(directory: &std::path::Path) -> (Custodian, Remo
         .unwrap(),
         TrustRoots::Private(vec![ca.cert_der()]),
         vec![SpkiPin::from_certificate(&client.chain()[0]).unwrap()],
+        // This process stands in for the other machine; `remote_custodian` runs a real one.
+        move |name| {
+            if elsewhere {
+                rtk_identity::HostMark::new(name, Some(b"another"), Some(b"another"))
+            } else {
+                rtkd_core::second_device::host_mark(name)
+            }
+        },
         std::future::pending::<()>(),
     ));
     let file = |name: &str, bytes: &[u8]| -> PathBuf {
@@ -262,6 +273,10 @@ pub async fn publish(world: &deployment::Deployment, parties: &mut [&mut Party])
         };
         party.entry = Some(entry.clone());
         party.member.facts.kt.push(world.pki.kt_entry(entry));
+        // A maintenance round of its daemon reads the entry back before SC-1 is in force.
+        if let Some(CustodianPeer::Remote(remote)) = &party.daemon.context.custodian {
+            remote.publication(true);
+        }
         let facts = party.member.facts.clone();
         for other in parties.iter() {
             other

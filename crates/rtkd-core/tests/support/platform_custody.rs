@@ -175,6 +175,8 @@ impl Custody {
             .unwrap(),
             TrustRoots::Private(vec![ca.cert_der()]),
             vec![SpkiPin::from_certificate(&client.chain()[0]).unwrap()],
+            // This process stands in for the other machine.
+            |name| rtk_identity::HostMark::new(name, Some(b"another"), Some(b"another")),
             std::future::pending::<()>(),
         ));
         let file = |name: &str, bytes: &[u8]| {
@@ -197,9 +199,12 @@ impl Custody {
             client_certificate: file("custodian-client.der", client.chain()[0].as_ref()),
             client_key: file("custodian-client.key", client.key_der().secret_der()),
         };
-        rtkd_core::custody::RemoteCustodian::connect(&config)
+        let remote = rtkd_core::custody::RemoteCustodian::connect(&config)
             .await
-            .unwrap()
+            .unwrap();
+        // What a maintenance round reads back from the principal's KT entry.
+        remote.publication(true);
+        remote
     }
     /// What the bridge process holds of it: an authenticated socket.
     pub fn gate(&self) -> SocketGate {
