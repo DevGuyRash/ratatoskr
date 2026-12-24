@@ -7,6 +7,8 @@ pub(super) struct Telegram {
     /// Updates no offset has confirmed.
     waiting: Vec<(u64, Value)>,
     update: u64,
+    /// Set once the count of updates went on from below what was confirmed.
+    restarted: bool,
     last: Option<Value>,
     /// An update sent once more after it was confirmed.
     again: Option<Value>,
@@ -48,7 +50,7 @@ impl Telegram {
     }
     fn update(&mut self, kind: &str, what: Value) -> u64 {
         self.update += 1;
-        let id = self.update + 700_000;
+        let id = self.update + if self.restarted { 1_000 } else { 700_000 };
         let update = json!({"update_id": id, kind: what});
         self.last = Some(update.clone());
         self.waiting.push((id, update));
@@ -133,6 +135,13 @@ impl ProviderFake {
     pub fn telegram_repeats_last(&self) {
         let telegram = &mut lock(&self.state).telegram;
         telegram.again = telegram.last.clone();
+    }
+    /// After a quiet week the updates are counted on from anywhere, here from below.
+    pub fn telegram_counts_anew(&self) {
+        let telegram = &mut lock(&self.state).telegram;
+        telegram.restarted = true;
+        telegram.update = 0;
+        telegram.waiting.clear();
     }
     /// The next read finds that another program is reading this bot's updates.
     pub fn telegram_conflicts(&self) {
@@ -314,7 +323,10 @@ impl Telegram {
             .get("offset")
             .and_then(|offset| offset.parse::<u64>().ok())
         {
-            self.waiting.retain(|(id, _)| *id >= offset);
+            // An offset beyond everything there is confirms nothing.
+            if self.waiting.iter().any(|(id, _)| *id + 1 >= offset) {
+                self.waiting.retain(|(id, _)| *id >= offset);
+            }
         }
         let limit: usize = query["limit"].parse().expect("a number");
         let again = self.again.take();

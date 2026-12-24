@@ -668,12 +668,24 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for Custodian
                 let before: poll::Known =
                     self.store.get(known_key.clone()).await?.unwrap_or_default();
                 let mut known = before.clone();
+                // One bot's updates are read on the turn of any of its attachments.
+                let mut targets = std::collections::BTreeSet::new();
+                for id in self.store.attachments().await? {
+                    match crate::registration::Registration::open(self.store.clone(), id).await {
+                        Ok(held) if held.is_live(now).await => {
+                            targets.insert(held.config().target.clone());
+                        }
+                        Ok(_) | Err(crate::Error(Outcome::NotFound)) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
                 let batch = self
                     .transport
                     .poll(
                         self.credential,
                         &source,
                         &config.namespace,
+                        &targets,
                         position.poll.clone(),
                         &mut known,
                         now,

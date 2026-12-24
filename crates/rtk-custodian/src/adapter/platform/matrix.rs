@@ -9,8 +9,11 @@ use serde_json::{Map, Value, json};
 
 /// Events asked for at once, and what is asked for when that many are more than a reply may hold.
 const PAGES: [usize; 3] = [50, 8, 1];
-/// Invitations to a direct conversation taken up in one read.
-const INVITATIONS: usize = 4;
+/// Invitations to a direct conversation taken up in one read. A sync tells of each once.
+const INVITATIONS: usize = 16;
+/// The largest sync that is read. No page size makes an invitation smaller, and another server
+/// writes most of one, so an ordinary limit would let a single invitation end all reading.
+pub(super) const MAX_SYNC: usize = 64 * 1024 * 1024;
 /// Rooms looked at for one that still has the person in it.
 const ROOMS: usize = 8;
 
@@ -79,69 +82,180 @@ impl Custodian {
         received: &crate::usepath::Received,
         since: Option<&str>,
     ) -> Result<(u16, Zeroizing<Vec<u8>>)> {
-        let (status, body) = self
-            .matrix_page(plan, dest, value, received, |limit| {
-                let limit = if since.is_some() { limit } else { 1 };
-                let none = json!({"types": []});
-                let filter = json!({
-                    "presence": none, "account_data": none,
-                    "room": {
-                        "ephemeral": none, "account_data": none, "state": none,
-                        "timeline": timeline(limit),
-                    },
-                });
-                format!(
-                    "/_matrix/client/v3/sync?set_presence=offline&timeout={}&filter={}{}",
-                    if since.is_some() { 5000 } else { 0 },
-                    percent(&filter),
-                    since
-                        .map(|since| format!("&since={}", segment(since)))
-                        .unwrap_or_default()
-                )
-            })
-            .await?;
-        // Whatever is not the documented reply is released as it came, for the caller to refuse.
-        let Ok(mut sync) = serde_json::from_slice::<Value>(&body) else {
-            return Ok((status, body));
-        };
-        if status != 200 {
-            return Ok((status, body));
-        }
-        self.matrix_invitations(plan, dest, value, received, &sync)
-            .await?;
-        let spoken = sync
-            .pointer("/rooms/join")
-            .and_then(Value::as_object)
-            .is_some_and(|rooms| {
-                rooms.values().any(|room| {
-                    room.pointer("/timeline/events")
-                        .and_then(Value::as_array)
-                        .is_some_and(|events| !events.is_empty())
-                })
+        let mut invitations = true;
+        for limit in PAGES {
+            let limit = if since.is_some() { limit } else { 1 };
+            let none = json!({"types": []});
+            let filter = json!({
+                "presence": none, "account_data": none,
+                "room": {
+                    "ephemeral": none, "account_data": none, "state": none,
+                    "timeline": timeline(limit),
+                },
             });
-        if !spoken {
-            return Ok((status, body));
-        }
-        // Whose room each direct one is, so that what is said there is known to be said to the
-        // bridge alone. The homeserver keeps this for the bridge's account; nobody else writes it.
-        let direct = self.matrix_direct(plan, dest, value, received).await?;
-        let mut rooms: BTreeMap<&str, Option<&str>> = BTreeMap::new();
-        for (user, theirs) in &direct {
-            for room in theirs.as_array().into_iter().flatten() {
-                if let Some(room) = room.as_str() {
-                    rooms
-                        .entry(room)
-                        .and_modify(|owner| *owner = None)
-                        .or_insert(Some(user));
+            let path = format!(
+                "/_matrix/client/v3/sync?set_presence=offline&timeout={}&filter={}{}",
+                if since.is_some() { 5000 } else { 0 },
+                percent(&filter),
+                since
+                    .map(|since| format!("&since={}", segment(since)))
+                    .unwrap_or_default()
+            );
+            let (status, body) = self
+                .matrix(plan, dest, value, received, "GET", &path, None)
+                .await?;
+            // Whatever is not the documented reply is released as it came, for the caller to refuse.
+            let sync = serde_json::from_slice::<Value>(&body)
+                .ok()
+                .filter(|_| status == 200);
+            let released = match sync {
+                Some(mut sync) => {
+                    if std::mem::take(&mut invitations) {
+                        self.matrix_invitations(plan, dest, value, received, &sync)
+                            .await?;
+                    }
+                    if let Some(rooms) = sync.get_mut("rooms").and_then(Value::as_object_mut) {
+                        rooms.remove("invite");
+                    }
+                    self.matrix_owners(plan, dest, value, received, &mut sync)
+                        .await?;
+                    Zeroizing::new(json_bytes(&sync)?)
                 }
+                None => body,
+            };
+            if released.len() <= MAX_DOCUMENT {
+                return Ok((status, released));
             }
         }
-        rooms.retain(|_, owner| owner.is_some());
-        let Some(reply) = sync.as_object_mut() else {
-            return Ok((status, body));
+        Err(Outcome::Overloaded.into())
+    }
+
+    /// Say in `sync` whose room each direct one is in which something was said, so that it is known
+    /// to be said to the bridge alone. The homeserver keeps the rooms for the bridge's account, and
+    /// who is in one is asked every time: a third who came since would read the answer.
+    async fn matrix_owners(
+        &self,
+        plan: &PlatformPlan,
+        dest: &Destination,
+        value: &SecretValue,
+        received: &crate::usepath::Received,
+        sync: &mut Value,
+    ) -> Result<()> {
+        let spoken: Vec<String> = sync
+            .pointer("/rooms/join")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(_, room)| {
+                room.pointer("/timeline/events")
+                    .and_then(Value::as_array)
+                    .is_some_and(|events| !events.is_empty())
+            })
+            .map(|(room, _)| room.clone())
+            .collect();
+        if spoken.is_empty() {
+            return Ok(());
+        }
+        let direct = self.matrix_direct(plan, dest, value, received).await?;
+        let mut owners = Map::new();
+        for room in spoken {
+            let mut kept = direct.iter().filter(|(_, rooms)| {
+                rooms
+                    .as_array()
+                    .is_some_and(|rooms| rooms.iter().any(|held| *held == room))
+            });
+            let (Some((user, _)), None) = (kept.next(), kept.next()) else {
+                continue;
+            };
+            if self
+                .matrix_alone(plan, dest, value, received, &room, user)
+                .await?
+            {
+                owners.insert(room, json!(user));
+            }
+        }
+        if let Some(sync) = sync.as_object_mut() {
+            sync.insert("bridge_direct".into(), Value::Object(owners));
+        }
+        Ok(())
+    }
+
+    /// Who is in `room` or invited to it besides the bridge, and whether each has joined; `None`
+    /// where that cannot be said, or where people can enter without an invitation.
+    async fn matrix_others(
+        &self,
+        plan: &PlatformPlan,
+        dest: &Destination,
+        value: &SecretValue,
+        received: &crate::usepath::Received,
+        room: &str,
+    ) -> Result<Option<BTreeMap<String, bool>>> {
+        let room = segment(room);
+        let mut read = Vec::with_capacity(2);
+        for path in [
+            format!("/_matrix/client/v3/rooms/{room}/state/m.room.join_rules"),
+            format!("/_matrix/client/v3/rooms/{room}/members?not_membership=leave"),
+        ] {
+            match self
+                .matrix(plan, dest, value, received, "GET", &path, None)
+                .await
+            {
+                Ok((200, body)) => read.push(object(200, &body)?),
+                Ok((429 | 500..=599, _)) => {
+                    return Err(Error::new(Outcome::TargetUnavailable, crate::net::NOT_SENT));
+                }
+                Ok(_) => return Ok(None),
+                // More people than a private conversation has.
+                Err(error) if error.outcome() == Outcome::Overloaded => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+        let [rules, members] = &read[..] else {
+            return Ok(None);
         };
-        reply.insert("bridge_direct".into(), json!(rooms));
-        Ok((status, Zeroizing::new(json_bytes(&sync)?)))
+        if rules.get("join_rule").and_then(Value::as_str) != Some("invite") {
+            return Ok(None);
+        }
+        let Some(members) = members.get("chunk").and_then(Value::as_array) else {
+            return Ok(None);
+        };
+        let mut others = BTreeMap::new();
+        let mut here = false;
+        for member in members {
+            let joined = match member
+                .pointer("/content/membership")
+                .and_then(Value::as_str)
+            {
+                Some("join") => true,
+                Some("invite") => false,
+                _ => continue,
+            };
+            let Some(user) = member.get("state_key").and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            if user == plan.account {
+                here = joined;
+            } else {
+                others.insert(user.to_owned(), joined);
+            }
+        }
+        Ok(here.then_some(others))
+    }
+
+    /// Whether `room` has nobody in it but the bridge and `user`, who may still be invited.
+    async fn matrix_alone(
+        &self,
+        plan: &PlatformPlan,
+        dest: &Destination,
+        value: &SecretValue,
+        received: &crate::usepath::Received,
+        room: &str,
+        user: &str,
+    ) -> Result<bool> {
+        let others = self
+            .matrix_others(plan, dest, value, received, room)
+            .await?;
+        Ok(others.is_some_and(|others| others.len() == 1 && others.contains_key(user)))
     }
 
     /// What a room said between two positions, newest first, a page at a time.
@@ -275,7 +389,9 @@ impl Custodian {
     }
 
     /// Join the conversations someone opened with the bridge's account alone, and remember whose
-    /// each is. An invitation to any other room is its operator's to take up.
+    /// each is. An invitation to any other room is its operator's to take up. What an invitation
+    /// says of a room is another server's word, which that server can make up: whose room it is
+    /// shows only in who is in it once the bridge is, and one that is not somebody's alone is left.
     async fn matrix_invitations(
         &self,
         plan: &PlatformPlan,
@@ -287,21 +403,21 @@ impl Custodian {
         let Some(invited) = sync.pointer("/rooms/invite").and_then(Value::as_object) else {
             return Ok(());
         };
-        let direct = invited.iter().filter_map(|(room, state)| {
-            let from = state
-                .pointer("/invite_state/events")?
-                .as_array()?
-                .iter()
-                .find(|event| {
-                    event["type"] == "m.room.member"
-                        && event["state_key"] == plan.account.as_str()
-                        && event.pointer("/content/is_direct") == Some(&Value::Bool(true))
-                })?
-                .get("sender")?
-                .as_str()?;
-            Some((room, from))
+        let direct = invited.iter().filter(|(_, state)| {
+            state
+                .pointer("/invite_state/events")
+                .and_then(Value::as_array)
+                .is_some_and(|events| {
+                    events.iter().any(|event| {
+                        event["type"] == "m.room.member"
+                            && event["state_key"] == plan.account.as_str()
+                            && event.pointer("/content/is_direct") == Some(&Value::Bool(true))
+                    })
+                })
         });
-        for (room, from) in direct.take(INVITATIONS) {
+        for (room, _) in direct.take(INVITATIONS) {
+            let path =
+                |action: &str| format!("/_matrix/client/v3/rooms/{}/{action}", segment(room));
             let (status, _) = self
                 .matrix(
                     plan,
@@ -309,14 +425,36 @@ impl Custodian {
                     value,
                     received,
                     "POST",
-                    &format!("/_matrix/client/v3/rooms/{}/join", segment(room)),
+                    &path("join"),
                     Some(&json!({})),
                 )
                 .await?;
-            // Withdrawn, or refused by the room: it stops being offered, or is tried again.
-            if status == 200 {
-                self.matrix_remember(plan, dest, value, received, from, room)
+            // Withdrawn, or refused by the room.
+            if status != 200 {
+                continue;
+            }
+            let others = self
+                .matrix_others(plan, dest, value, received, room)
+                .await?
+                .unwrap_or_default();
+            let mut people = others.iter();
+            match (people.next(), people.next()) {
+                (Some((user, true)), None) => {
+                    self.matrix_remember(plan, dest, value, received, user, room)
+                        .await?;
+                }
+                _ => {
+                    self.matrix(
+                        plan,
+                        dest,
+                        value,
+                        received,
+                        "POST",
+                        &path("leave"),
+                        Some(&json!({})),
+                    )
                     .await?;
+                }
             }
         }
         Ok(())
@@ -388,7 +526,7 @@ impl Custodian {
         }
     }
 
-    /// The room `user` is reached in alone: the last one that still has them in it or invited, or
+    /// The room `user` is reached in alone: the last one that has them and nobody else, or
     /// a new one. `Err` in the inner result is the homeserver's own refusal to open one.
     #[allow(clippy::type_complexity)]
     pub(super) async fn matrix_room(
@@ -408,26 +546,9 @@ impl Custodian {
             .rev()
             .filter_map(Value::as_str);
         for room in rooms.take(ROOMS) {
-            let (status, body) = self
-                .matrix(
-                    plan,
-                    dest,
-                    value,
-                    received,
-                    "GET",
-                    &format!(
-                        "/_matrix/client/v3/rooms/{}/state/m.room.member/{}",
-                        segment(room),
-                        segment(user)
-                    ),
-                    None,
-                )
-                .await?;
-            if status == 200
-                && object(status, &body)?
-                    .get("membership")
-                    .and_then(Value::as_str)
-                    .is_some_and(|held| matches!(held, "join" | "invite"))
+            if self
+                .matrix_alone(plan, dest, value, received, room, user)
+                .await?
             {
                 return Ok(Ok(room.to_owned()));
             }

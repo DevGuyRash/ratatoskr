@@ -6,7 +6,7 @@ use super::*;
 use crate::ingest::{VerifiedEvent, connection_event};
 use rtk_types::Timestamp;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Commit every event's SDK receipt before persisting `next_cursor` and polling again.
 pub struct PollBatch {
@@ -39,6 +39,7 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
         handle: SecretHandleId,
         source: &str,
         namespace: &str,
+        targets: &BTreeSet<String>,
         cursor: Option<String>,
         known: &mut Known,
         now: Timestamp,
@@ -93,6 +94,7 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
         } else {
             self.telegram(
                 namespace,
+                targets,
                 cursor,
                 &mut known.moved,
                 &reply,
@@ -280,9 +282,11 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
         Ok(Some(taken))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn telegram(
         &self,
         namespace: &str,
+        targets: &BTreeSet<String>,
         offset: Option<String>,
         moved: &mut BTreeMap<String, String>,
         reply: &Value,
@@ -296,17 +300,17 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
             .get("result")
             .and_then(Value::as_array)
             .ok_or(crate::Error(Outcome::Malformed))?;
-        let mut next = offset
-            .as_deref()
-            .unwrap_or("0")
-            .parse::<u64>()
-            .map_err(crate::error::malformed)?;
+        // From this reply alone: after a quiet week Telegram counts on from anywhere, also from below
+        // the last offset.
+        let mut next = None;
         for update in updates {
             let id = update
                 .get("update_id")
                 .and_then(Value::as_u64)
                 .ok_or(crate::Error(Outcome::Malformed))?;
-            next = next.max(id.checked_add(1).ok_or(crate::Error(Outcome::Malformed))?);
+            next = next.max(Some(
+                id.checked_add(1).ok_or(crate::Error(Outcome::Malformed))?,
+            ));
             let pressed = update.get("callback_query");
             let Some(message) = update
                 .get("message")
@@ -347,7 +351,11 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
                 "message": {
                     "message_id": message.get("message_id"), "date": message.get("date"),
                     "chat": {
-                        "id": moved.get(&chat).unwrap_or(&chat),
+                        // An attachment names a group by the number it had then: the first, or this.
+                        "id": moved
+                            .get(&chat)
+                            .filter(|_| !targets.contains(&chat))
+                            .unwrap_or(&chat),
                         // Its number now, under which its messages are counted from one again.
                         "here": chat,
                         "type": message.pointer("/chat/type"),
@@ -369,12 +377,19 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
                     }
                 }
             }
+            // Somebody joined, a title changed, or a kind of message that has no words and no file.
+            if taken["message"]["text"].is_null()
+                && taken.get("attachments").is_none()
+                && pressed.is_none()
+            {
+                continue;
+            }
             match accept(taken) {
                 Ok(event) => batch.events.push(event),
                 Err(error) => batch.skipped.push(error.0),
             }
         }
-        batch.next_cursor = Some(next.to_string());
+        batch.next_cursor = next.map(|next| next.to_string()).or(offset);
         Ok(())
     }
 }
