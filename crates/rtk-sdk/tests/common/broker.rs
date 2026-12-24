@@ -379,7 +379,7 @@ where
     }
 
     /// Journal `event` behind what it holds. The same event again gets its first receipt.
-    fn keep(
+    fn keep_event(
         &self,
         event: rtk_proto::AuthorityEvent,
     ) -> Option<Signed<rtk_broker::wire::IdentitySequenced>> {
@@ -1385,7 +1385,7 @@ where
         if *self.inner.journal_pages.lock().unwrap() == JournalPage::Kept {
             if frame.is::<rtk_broker::wire::IdentitySubmit>() {
                 let submit: rtk_broker::wire::IdentitySubmit = frame.open().ok()?;
-                let receipt = self.keep(submit.event)?;
+                let receipt = self.keep_event(submit.event)?;
                 let reply = rtk_broker::wire::IdentityReceipt { receipt };
                 return Some(vec![Frame::wrap(frame.corr, &reply).ok()?]);
             }
