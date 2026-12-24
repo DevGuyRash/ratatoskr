@@ -393,7 +393,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
   - *An orphaned credential at an issuer that does not offer to close an exchange.* OAuth has no standard for it, and we know of no issuer that offers what [the guide](operations.md#when-an-exchange-ends-without-an-answer) describes. With any other, somebody has to look through the applications they authorized there. Going through a list of credentials by time was rejected, because it can revoke the user's other sessions.
   - *A use that the custodian recorded as refused.* Its record does not tell a refusal that shows that nothing happened from one, such as a 500, that does not. To do: keep that in `AttemptStage::FailedDefinite`.
   - *A webhook delivery signed through the custodian.* The custodian's report does not carry the sink's status. To do: a status in `AttemptReport`.
-  - *Extension calls and bridge posts*, which nobody can be asked about.
+  - *Bridge posts, and extension calls of class E3*, which nobody can be asked about.
   - *An effect in a space where this principal does not hold `reconcile`*, and one with a gap in its evidence. An exchange is finished all the same where the custodian holds the credential, and its attempt then stays in the inbox.
   - *A secret that its creator ended while the end of its exchange was unknown* (`end` in `rtkd-core/src/secret_ends.rs`). The daemon lets go of the exchange, and a credential that the custodian holds is not revoked at the issuer. *By hand:* revoke it there. To do: keep the exchange with the end, and say so.
   - A shortener or an issuer is asked about a call eight times in about an hour, and again after a restart of the daemon. Each question to a shortener spends one use of its key.
@@ -489,7 +489,12 @@ The daemon creates, lists, opens, revokes and explains handles (L0), snapshots a
 - **Confined delegates on Linux only.** Elsewhere every delegate is D2, and `delegate.create` says why.
 - **Who asked for a use of a secret is the word of the agent's own daemon** (PRD §12.5). The request in the space and the custodian's ledger entry name the delegate, because the daemon says so. A custodian on another machine that is older than this refuses such a use.
 - **An archived, restored or shared copy names the delegate that wrote it only where whoever kept the copy knew of one** (PRD §12.5). The author's signed statement travels with a copy in an archive or a backup, and nobody can invent one. A custodian can leave it out, and then the message shows its author alone. In a link's snapshot the name is the word of the link's creator. An older version cannot read an archive page, a backup or a snapshot that carries such a name.
-- **Extensions with effects of class E2** (PRD §16.4) are refused (`rtkd-core/src/extension/catalog.rs`).
+- **Limits of an extension's E2 effects** (PRD §10.2, §16.4; `rtkd-core/src/extension/effect.rs`, `reconciler.rs`):
+  - *That the outside system keeps its keys and answers lookups is the operator's word*, given in the module's manifest. Nothing here tests it. A system that breaks it can do an effect twice.
+  - *Decided:* an invocation sends at most twice. After it ended the daemon only asks, because the capability to send ended with it (§16.4). If the system then says "not found", the effect stays unknown. *By hand:* invoke the request again with fresh grants, which looks first and sends under the same key, or settle it with `rtk reconcile`.
+  - *A request whose effect the daemon settled later gets no result message.* The space gets the sealed resolution. Invoking the request again fetches the result without another call.
+  - *`rtk explain` shows such an operation as E3,* which promises less than it does (`rtk-sdk/src/preflight.rs`).
+  - *Catalogs written before this version cannot be read* (`extensions.rce`, `metadata-extension.rce`): the manifest has a new field. Move the file away and run `rtk ext provision` again.
 
 <a id="integration-and-evidence"></a>
 

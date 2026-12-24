@@ -420,6 +420,7 @@ fn package(origins: &[String], tag: u8, logs: bool, at_least_once: bool) -> Exte
         e3_stance: E3Stance::AtMostOnce,
         duplicate_tolerant: false,
         external_retention: None,
+        outcome_lookup: None,
         approval_required: false,
         human_ceremony: false,
         // The sinks answer 200, which this operation's contract accepts as done.
