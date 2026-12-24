@@ -307,6 +307,10 @@ impl OperationSpec {
         if self.id == MessageEdit {
             result.extend([F::TargetBurned, F::NotVisible]);
         }
+        if self.id == SecretGet {
+            // One that is over here, with the reason (§7.11).
+            result.push(F::SecretUseDenied { reason: None });
+        }
         if self.id == MessageSend {
             // A stored attachment is copied only through its source's read, burn and STREAM
             // authentication gates (§7.9).

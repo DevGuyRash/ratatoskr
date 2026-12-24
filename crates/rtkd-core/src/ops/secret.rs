@@ -2168,7 +2168,7 @@ fn grant_facts(
 /// everybody.
 async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result<Value> {
     let endpoint = context.endpoint()?;
-    let _write = crate::secret_state::lock(handle).await;
+    let write = crate::secret_state::lock(handle).await;
     let mut made_elsewhere = None;
     let (space, generation) = match crate::secret_state::load(&context.state_dir, handle) {
         Ok(record) => (record.space, record.policy.generation),
@@ -2192,6 +2192,8 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
         Err(error) => return Err(error),
     };
     let ending = crate::secret_ends::end(&context, space, handle, false).await?;
+    // What follows waits for another device, and holds up nobody.
+    drop(write);
     if let Err(error) = &ending.stopped {
         tracing::warn!(target: "rtk_service", %error, "this device's custodian was not told of a revocation");
     }
