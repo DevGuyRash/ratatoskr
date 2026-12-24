@@ -32,7 +32,7 @@ const REQUEST: Duration = Duration::from_secs(20);
 
 /// Run `test` on threads with the stack that the daemon's have: that of a test's own threads is too
 /// small in a debug build for what the daemon does there.
-fn on_the_daemons_stack<T: Future<Output = ()>>(test: fn() -> T) {
+fn on_the_daemons_stack<T: Future<Output = ()> + 'static>(test: fn() -> T) {
     let run = move || {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
