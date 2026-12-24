@@ -361,6 +361,31 @@ pub async fn protocol<P: JournalApplier, J: JournalStore>(
         .await,
         Err(StoreError::Fenced)
     ));
+    // A reconciler decides about a request nobody claimed as well, and only with its own key.
+    let mut unclaimed = fixtures::reconciliation_record();
+    unclaimed.request_id = rtk_types::RequestId::from_bytes([98; 16]);
+    for (key, accepted) in [(&keys.device, false), (&keys.other_device, true)] {
+        let decision = EvidenceEvent::Reconciliation(Signed::sign(unclaimed.clone(), key).unwrap());
+        let answer = commit_evidence_event(
+            primary,
+            evidence,
+            space,
+            lease,
+            &decision,
+            compute.clone(),
+            validate,
+            &apply,
+        )
+        .await;
+        if accepted {
+            assert!(
+                matches!(answer, Ok(AppendOutcome::Committed(_))),
+                "{answer:?}"
+            );
+        } else {
+            assert!(matches!(answer, Err(StoreError::Invalid(_))), "{answer:?}");
+        }
+    }
     let mut closed = claim.clone();
     closed.closed_at = Some(fixtures::at(99));
     let mut transaction = primary.sequenced(space, lease).await.unwrap();
