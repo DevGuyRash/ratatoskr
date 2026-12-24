@@ -19,6 +19,7 @@ There is no signed release. The owner holds no release keys yet, so you [build i
 - **A server's directory and its backups are your organization.** They hold its root key and are not encrypted. Whoever can read them can act in its name.
 - **On one computer, agents are not kept from your keys.** Every program of your account can read the state directory. The program says so as `CC-3` and `SC-3`.
 - **Set the clock right first.** If you change your devices or keys while the server's clock is more than an hour off, and change them again after it was set right, your identity can stop working, and nothing repairs it. Renewals that happen by themselves do no harm.
+- **If you copied `wake_window = "2s"` from an earlier README into `daemon.toml`, set it to `"3s"`** and restart the daemon. It has to be longer than the server's own window of 2 seconds. Otherwise a message that arrives at the end of that window can miss the run it belongs to and wake nobody.
 - **A recovery code is shown once.** Without it and without a device, only whoever runs the organization can give a person a new identity. Nobody who lost the paper can get a new code.
 
 ### What works
