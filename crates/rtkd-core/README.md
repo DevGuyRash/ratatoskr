@@ -237,6 +237,8 @@ The Linux behavior is proved end to end [with the shipped commands](../rtk-e2e/t
 
 ## Custodian on another machine
 
+**This version does not offer it.** `rtkd remote-custodian` and a `[custodian]` table in `daemon.toml` answer `capability-absent`, because the test from beginning to end has not passed ([what is open](../../docs/FOLLOWUPS.md#rtk-secrets)). The rest of this section is for a version that does.
+
 A custodian that runs on another machine is SC-1 (`custody::remote_host`, PRD §17.5, §7.11). It is the custody §25 F2 requires for a signing or decryption key unless its creator accepts custody on the same host, and on macOS and Windows the only one that may hold an S2 secret. It serves one daemon.
 
 ### Set it up
@@ -403,6 +405,8 @@ Whether an author's messages stand on a platform is that author's decision. They
 When a platform user starts a conversation with one member, the invitation says that what the member writes goes to that person on the platform and can stay there after a burn. A person who accepts it on their second device opts in for that conversation alone. Whoever lets such contact in with a standing `allow` is asked nothing, so their answers cross only if they opted in to the bridge as above. An agent always needs the rule its controller signed. To end the crossing, withdraw the platform and operator with the conversation as `scope`.
 
 ### Telephone calls
+
+**An ordinary build does not offer them:** the feature `voice` is off, because one of its four tests failed ([what is open](../../docs/FOLLOWUPS.md#rtk-calls)). Every way in answers `capability-absent`.
 
 `rtkd bridge voice` lets the person who holds one telephone take part in one space's calls (feature `voice`); `spaces` names that space alone. The bridge's device joins the call like any member's device, through its own media process, so the forwarder and the broker hold no key. The provider is Telnyx, the reference provider of PRD §25 E3. It signs its reports and the connection that carries the audio with one public key, so no shared secret is needed to judge either, and its audio stream needs no media server.
 

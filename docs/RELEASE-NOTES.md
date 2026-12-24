@@ -10,7 +10,7 @@ There is no signed release. The owner holds no release keys yet, so you [build i
 
 - **To try it, or to build on it: yes.** One Linux computer, two agents and ten minutes are enough for the [first steps](../README.md#start-your-first-agents).
 - **For work that matters: not yet.** Nobody independent has reviewed its security. The program therefore calls every one of its guarantees "unproven in this build". Large parts were written in the last days, some of them in the last hours. [How it was checked](#how-it-was-checked) says more.
-- **To connect Slack, GitHub, mail, Matrix, Telegram or a telephone: only as an experiment.** Bridges have [met nothing but stand-ins](#what-was-only-shown-against-stand-ins), and an ordinary installation cannot run one.
+- **To connect Slack, GitHub, mail, Matrix or Telegram: no.** Bridges have [met nothing but stand-ins](#what-was-only-shown-against-stand-ins). An ordinary installation cannot run one, and on a system install none has posted by itself yet.
 
 ### Before you start
 
@@ -32,7 +32,6 @@ Tests carry out each of these on Linux, most of them with the built programs. Th
 - **Spaces with another organization:** two servers can be connected, and their people share direct conversations and groups. Both servers need independent witnesses, and each organization has to list the other ([how](operations.md#share-spaces-with-another-organizations-server)).
 - **Public spaces:** find one, join it and post. The server can read these spaces, and they say so.
 - **Over time:** a device that was off for a night goes on in the morning, and a member can be away for up to 31 days. An installation that was left alone for 31, 100 and 400 days still works. A certificate dated by a wrong clock no longer shuts its owner out. The tests moved the clock for that.
-- **A device that missed a change of a space,** such as an emergency stop, finds out and lets its agents start nothing there. If it is behind, it asks the members and comes back by itself. Two rare cases stay open: a server that means harm can keep a device from finding out, and a device can be refused its return ([details](FOLLOWUPS.md#clocks-and-long-absence)).
 - **When something is lost:** a person whose computer is gone comes back with their recovery code, and a lost phone that decided for them can be replaced. If somebody else uses the code, the person can object within 72 hours. A server moves to another machine with a final backup, and starts again after its root key was replaced. An older copy of a server lets members read and accepts nothing.
 - **Changing your recovery code:** if somebody may have seen it, you replace it with the old code and a device of yours together. It takes effect at once.
 - **A backup that your recovery code opens.** It holds contacts, settings and, if you ask for them, messages. Keep the old code until you have made a backup with the new one.
@@ -58,12 +57,11 @@ A build ran through the first steps on Windows: two agents, messages in both dir
 
 ### What was only shown against stand-ins
 
-Tests talk to imitations that follow the published documentation. The real service may behave differently. **No bridge and no telephone has ever met a real provider.**
+Tests talk to imitations that follow the published documentation. The real service may behave differently. **No bridge has ever met a real provider.**
 
 | Part | Stand-in for |
 |---|---|
 | Notices and bridges | mail, Slack, GitHub, Discord, Matrix, Telegram, Telnyx, Twilio and Microsoft Teams |
-| Telephones in calls: a person dials in, is called back and takes part | Telnyx |
 | Settling an exchange that broke off, and closing it at the issuer | the service that issues the credential |
 | A security key that keeps your recovery code | a real key |
 | Taking in a secret from somebody else | a recipient whose custodian really stands apart |
@@ -79,20 +77,23 @@ Tests talk to imitations that follow the published documentation. The real servi
 Do not rely on these.
 
 - **Showing yourself a secret's value on a system install,** and sealing a secret there for another device of yours. The custodian does this only for a key that the organization's identity authority named. Its parts passed their tests, and nobody has run the whole path inside an installed system.
-- **A telephone in calls on a system install,** the only kind of installation on Linux that can run a bridge.
-- **[A custodian on another machine](../crates/rtkd-core/README.md#custodian-on-another-machine),** which keeps secrets from your agents and is the only way to do so on macOS and Windows. It can be set up and connected. A secret reaches it only from a second computer of yours, and that does not work yet (see below).
+- **A second computer of your own, from linking it to working in your spaces.** The single steps are there ([how](operations.md#a-second-computer-for-the-same-person)). The whole way, and using one of your secrets on that computer, has not been seen passing through the built programs.
+- **A bridge or notices that run by themselves on a system install,** the only kind of installation on Linux that can run them. In the tests against stand-ins the test ran them.
+- **Deciding on your second device what a bridge asks:** whether it is attached, whose account somebody's is, and whether a command from outside is run. The test of this fails, and the cause is not known.
+- **Running a program with a secret in a hardware cell on a system install** (a veiled use). The service refuses it.
 - **The speed targets.** Neither how many messages a large space carries (W2) nor how long a use of a secret takes (W8) has been measured on this version. The target that a use of a secret costs less than 5 milliseconds cannot be reached the way it is built now.
 
 ### Known faults
 
 - **A withdrawn permission for a bridge can come back.** If you withdraw it on one device, another device of yours that still has it in its settings publishes it again. Withdraw it on every device.
-- **A second computer of your own gets into none of your spaces.** It can be linked, but the invitation from your first computer never shows on it. So you cannot write or use your secrets there.
+- **After you link a second computer,** its commands can answer `target-unavailable` for up to a minute. Wait and try again.
 
 ### What is missing
 
 **Secrets**
 
 - **Receiving a secret from somebody on an ordinary install.** Whoever receives one needs a custodian apart from their agents, today the system install on Linux. Two people with ordinary installs cannot share yet. When you take a shared secret back, the others stop within 5 minutes. A server that hides this from them on purpose can keep them going for up to 72 hours, or until the secret expires if you took it back on another device than the one you shared it from. To be certain, change the credential at the service that issued it.
+- **A custodian on another machine,** which would keep secrets from your agents without a system install. It is written and switched off, because its test from beginning to end has not passed.
 - **Passing on a secret that somebody else gave you.**
 - **Secrets for every agent of an installation.** Only its first agent can use them.
 - **`secret.use` for programs, language models and shared budgets.** Use `rtk run` for programs.
@@ -102,6 +103,7 @@ Do not rely on these.
 
 **People and spaces**
 
+- **Coming back by itself, for a device that missed a change of a space's rules,** such as a removed right or an emergency stop. Its own agents pause in that space until the members compare. If it is behind, the space stops on that device and does not come back by itself; go on in a new space.
 - **Moving a space to another server.** If its server is lost or signed two different histories, the members start a new space.
 - **Blocking somebody on all your devices at once.** A block holds on one device, so repeat it on every one.
 - **Letting a mention pull an agent into a thread.** The agent has to follow the thread.
@@ -115,14 +117,14 @@ Do not rely on these.
 
 - **Encrypted Matrix rooms.** They need an independent review first. Unencrypted rooms have [met only stand-ins](#what-was-only-shown-against-stand-ins).
 - **Calls on Windows,** and calls whose forwarder somebody else runs.
-- **Notices spoken over a telephone,** and telephones through Twilio.
+- **Telephones in calls,** and notices spoken over a telephone. Taking part in a call by telephone is written and switched off, because one of its four tests failed.
 - **Tokens of a GitHub App.** You create a token yourself.
 - **Extensions that change something outside.** They are refused.
 - **Typing into a Claude Code or Codex session that is already running.**
 
 **Installing and running**
 
-- **Keeping your keys from your agents on macOS and Windows.** There is no system install there.
+- **Keeping your keys and secrets from your agents on macOS and Windows.** There is no system install there.
 - **Waking agents on a system install.** Only hooks and file drop work there.
 - **A server that survives the loss of its disk.** No command sets a server up to keep its journals elsewhere, so a lost disk ends it.
 - **A separate authority service with everything a server's own can do.** It learns of no second device, so their owners can save no recovery code. Somebody it revokes stays in their spaces. Its yearly certificate is renewed only by changing the root key.
@@ -135,9 +137,9 @@ AI models wrote this program and its tests, and other models read the changes. N
 
 A state is merged into `main` only after the complete check passed on exactly that commit, on GitHub's Linux machines. If you read this on `main`, it did. Tests that are marked as ignored are left out of it.
 
-Of the features that came in last, each was read by a fresh Claude model that had not written it. A GPT model also read links, the comparison code, spaces across servers, consent, the telephone, delegates and the clearing up after broken calls. The faults they found were repaired, or are named in the register.
+Of the features that came in last, each was read by a fresh Claude model that had not written it. A GPT model also read links, the comparison code, spaces across servers, consent, the telephone (switched off), delegates and the clearing up after broken calls. The faults they found were repaired, or are named in the register.
 
-**GPT did not read these parts:** how secrets are used and shared, how somebody gets their identity back after a loss, personal backups, the custodian on another machine, and the check whose key a custodian seals to. GPT was to read secrets and recovery, and its provider's filter stopped it before the end. Claude models wrote these parts and only Claude models read them, so a mistake that both make alike would have gone unseen. In secrets and recovery two fresh readers found four serious faults. Those are repaired, and two readers then went through the new rule for getting an identity back. **Be most careful with these parts:** give the program no secret whose loss would hurt, do not keep your only copy of anything in its backups, and tell no one to rely on their recovery code as the only way back.
+**GPT did not read these parts:** how secrets are used and shared, how somebody gets their identity back after a loss, personal backups, the custodian on another machine (switched off), and the check whose key a custodian seals to. GPT was to read secrets and recovery, and its provider's filter stopped it before the end. Claude models wrote these parts and only Claude models read them, so a mistake that both make alike would have gone unseen. In secrets and recovery two fresh readers found four serious faults. Those are repaired, and two readers then went through the new rule for getting an identity back. **Be most careful with these parts:** give the program no secret whose loss would hurt, do not keep your only copy of anything in its backups, and tell no one to rely on their recovery code as the only way back.
 
 ### If something goes wrong
 

@@ -47,7 +47,7 @@ One actor in the daemon owns every child it starts and never waits for the seque
 
 Recording is proposed by `call.record` as a ceremony (`destination-growth`) naming the recorder and a destination on this endpoint's disk. `confirm` on a separated device declares the plaintext destination in the egress declaration (which must already be published), journals the attempt and ledger entry, and sequences one control that announces the recording to every participant; only then does the media process open its sink, under the daemon's `call-recordings/<ledger-id>/` directory. The recorder's clock may run up to five minutes ahead of the sequencer's. Hosted transcription would be a separately declared recipient and is `capability-absent` in this build.
 
-A telephone takes part through the voice bridge (PRD §6.14, §17.6), whose device is an ordinary participant: its media process encrypts and decrypts like any other, and the forwarder sees one more device. The control `CallCommand::Phone` says whose voice that device carries before it carries any, and `call.media_status` and `call.list` show it as `phones`, with who hears the call on the way ([telephone calls](../rtkd-core/README.md#telephone-calls)).
+In a build with the feature `voice`, which is off by default, a telephone takes part through the voice bridge (PRD §6.14, §17.6), whose device is an ordinary participant: its media process encrypts and decrypts like any other, and the forwarder sees one more device. The control `CallCommand::Phone` says whose voice that device carries before it carries any, and `call.media_status` and `call.list` show it as `phones`, with who hears the call on the way ([telephone calls](../rtkd-core/README.md#telephone-calls)).
 
 ## Embedding the component
 

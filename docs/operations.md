@@ -162,7 +162,7 @@ A name is not listed anywhere: whoever knows it can look it up, and nobody can l
 
 ### A second computer for the same person
 
-A person can use a further computer that reads and writes as them. This is **not** the device that decides for them, and it needs one: link that first ([second device](../crates/rtkd-core/README.md#second-device)). **In this version it stops at step 8:** the invitation never shows on the new computer, which so gets into no space. The steps before work, but they are rough, and long texts have to be carried by hand. Below, *first* is the computer they have, *new* the further one, and *phone* the device that decides.
+A person can use a further computer that reads and writes as them. This is **not** the device that decides for them, and it needs one: link that first ([second device](../crates/rtkd-core/README.md#second-device)). The whole way has not been seen passing in a test yet. The steps are rough, and long texts have to be carried by hand. Below, *first* is the computer they have, *new* the further one, and *phone* the device that decides.
 
 1. **New:** `rtk connect connection.toml --fingerprint '…'`, with the file and fingerprint of the same server.
 2. **First:** ask for an invitation, and carry the `invitation` from the answer to the new computer.
@@ -186,7 +186,7 @@ A person can use a further computer that reads and writes as them. This is **not
 5. **Phone:** give what `rtk --json proposal get --args '{"proposal":"PROPOSAL"}'` prints on the first computer to `rtkd device confirm --state-dir DIR`. **Confirm only if it shows the code from step 3.** Carry its answer back into a file and run `rtk confirm --args @FILE` on the first computer.
 6. **First:** run the command of step 4 again. Now it prints the `approval`.
 7. **New:** `rtk --start-daemon enroll --recovered 'APPROVAL'`, then `rtk daemon run`. The option's name is misleading: nothing is recovered here.
-8. **The new computer is in no space yet.** On the first one run `rtk invite SPACE PRINCIPAL` with the person's own ID for each space, and confirm the invitation that `rtk airlock list` shows on the new one, again with the phone. Run `rtk up` on the new computer first and wait half a minute. Messages from before do not come along.
+8. **The new computer is in no space yet.** On the first one run `rtk invite SPACE PRINCIPAL` with the person's own ID for each space, and confirm the invitation that `rtk airlock list` shows on the new one, again with the phone. Run `rtk up` on the new computer first and wait half a minute. If its list stays empty, repeat `rtk invite`. Messages from before do not come along.
 
 It can take up to a minute until the server knows the new computer. Until then its commands answer `target-unavailable`: wait and repeat them.
 
@@ -194,7 +194,7 @@ If a step says that a proposal has expired or is not valid yet, compare the cloc
 
 ### Secrets on a machine of their own
 
-On an ordinary installation every program of your account can read what the agents there use. A custodian on another machine keeps such secrets away from them: [set one up and put a secret into it](../crates/rtkd-core/README.md#custodian-on-another-machine).
+On an ordinary installation every program of your account can read what the agents there use. On Linux a [system install](../crates/rtkd-core/README.md#linux-system-install) keeps such secrets away from them. A custodian on another machine is written for that too, and this version does not offer it.
 
 ### Talk
 
