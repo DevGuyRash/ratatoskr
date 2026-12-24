@@ -2063,7 +2063,7 @@ where
             }
             // Apply the same restore policy before both local and relayed dispatch, including
             // cached responses. A remote resume creates a live subscription, so recovery here
-            // permits explicit cursor/blob reads and session cleanup, not remote resumes.
+            // permits explicit cursor reads and session cleanup, not remote resumes.
             let recovery_read = crate::session::is_read(frame.cap.as_str(), &frame.op)
                 && frame.op != rtk_proto::ops::SESSION_RESUME;
             if !recovery_read && let Err(error) = shared.journals.require_not_fail_closed() {

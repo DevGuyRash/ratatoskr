@@ -141,37 +141,15 @@ fn authority_diagnostics(entries: Vec<crate::CommittedAuthority>) -> wire::Autho
     wire::AuthorityHeads { heads, events }
 }
 
-/// Whether `(cap, op)` only reads what is already stored (the cursor reads a fail-closed broker
-/// still serves, §19): a cursor read, a resume of delivery from cursors, an attachment chunk
-/// read, and ending the session.
+/// Whether `(cap, op)` is one of the cursor reads that a fail-closed broker still serves (§19): a
+/// cursor read, a resume of delivery from cursors, and ending the session. Its rosters and its log
+/// may be older than somebody's removal, so whoever connects gets nothing else, neither an
+/// attachment nor what the broker knows of other people.
 pub(crate) fn is_read(cap: &str, op: &str) -> bool {
-    if cap == AUTHORITY_CAP
-        && matches!(
-            op,
-            wire::ops::AUTHORITY_HEADS
-                | wire::ops::PRINCIPAL_AUTHORITY_HEADS
-                | wire::ops::ORG_ROOT_READ
-                | wire::ops::IDENTITY_LOG
-                | wire::ops::PEER_DIRECTORY
-                | wire::ops::KT_READ
-                | wire::ops::LINK_DIAGNOSTIC
-        )
-    {
-        return true;
-    }
-    if cap == caps::EVIDENCE_JOURNAL && op == wire::ops::APPROVAL_CONSUMPTION {
-        return true;
-    }
-    if cap == AUTHORITY_CAP && matches!(op, wire::ops::NOTIFY_GET | wire::ops::BRIDGE_GET) {
-        return true;
-    }
     cap == caps::SIGNATURE_BINDING
         && matches!(
             op,
-            core_ops::CURSOR_READ
-                | core_ops::SESSION_RESUME
-                | core_ops::SESSION_CLOSE
-                | wire::ops::BLOB_GET
+            core_ops::CURSOR_READ | core_ops::SESSION_RESUME | core_ops::SESSION_CLOSE
         )
 }
 

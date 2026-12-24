@@ -278,9 +278,6 @@ async fn broken_authority_chain(env: Env) {
             index: 0,
         })
         .await;
-    let got: rtk_broker::blob::BlobChunk = open_or_refusal(&chunk_read).unwrap();
-    assert_eq!(got.chunk, chunk, "attachment reads are served");
-
     let unavailable = |reply: &rtk_proto::Frame, what: &str| {
         assert_eq!(
             refused(reply),
@@ -290,6 +287,7 @@ async fn broken_authority_chain(env: Env) {
             "{what}"
         );
     };
+    unavailable(&chunk_read, "an attachment read");
     unavailable(
         &bob.call(&message(&bob_id, space, 1, &Spec::text(), b"no"))
             .await,
@@ -1685,4 +1683,99 @@ async fn journal_unavailable(env: Env) {
     alice.close().await;
     bob.close().await;
     process.stop().await;
+}
+
+/// A server restored from a backup of its own disk knows nothing of a device removed since (§19).
+/// Whoever holds that device gets in on the old roster and reads the messages that were stored for
+/// it, but no attachment it had not fetched before.
+#[tokio::test]
+async fn a_device_removed_after_the_backup_fetches_no_attachment_after_the_restore() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let owner_id = env.org.identity();
+    let laptop_id = env.org.identity();
+    let phone_id = env.org.device_of(laptop_id.principal);
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut phone = Client::connect(broker.addr, &env.ca, &phone_id).await;
+    let (space, added) = space_with(&mut owner, &mut [&mut phone]).await;
+    let chunk = b"sealed attachment".to_vec();
+    let blob = rtk_crypto::sha256(&chunk);
+    let put = rtk_broker::blob::BlobPut {
+        space,
+        blob,
+        index: 0,
+        chunk: chunk.clone(),
+    };
+    open_or_refusal::<rtk_broker::wire::Accepted>(&owner.call(&put).await).unwrap();
+    let seal = rtk_broker::blob::BlobSeal {
+        space,
+        blob,
+        chunks: 1,
+    };
+    open_or_refusal::<rtk_broker::wire::Accepted>(&owner.call(&seal).await).unwrap();
+    let fetch = rtk_broker::blob::BlobGet {
+        space,
+        blob,
+        index: 0,
+    };
+    let fetched: rtk_broker::blob::BlobChunk = open_or_refusal(&phone.call(&fetch).await).unwrap();
+    assert_eq!(fetched.chunk, chunk);
+    send_text(&mut owner, space, 1, b"stored for the phone").await;
+    owner.close().await;
+    phone.close().await;
+    broker.stop().await;
+
+    let databases = ["primary.db", "authority.db", "evidence.db", "state/kt.db"];
+    let saved = |index: usize| env.path(&format!("backup-{index}.db"));
+    for (index, name) in databases.iter().enumerate() {
+        rusqlite::Connection::open(env.path(name))
+            .unwrap()
+            .execute("VACUUM INTO ?1", [saved(index).to_str().unwrap()])
+            .unwrap();
+    }
+    let broker = env.start(Start::default()).await;
+    let mut laptop = Client::connect(broker.addr, &env.ca, &laptop_id).await;
+    let removal = RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target: RevocationTarget::Device {
+            principal: laptop_id.principal,
+            device: phone_id.device,
+        },
+        compromised_since: None,
+        requested_at: now(),
+    };
+    open_or_refusal::<AuthorityAck>(&laptop.call(&removal).await).unwrap();
+    laptop.close().await;
+    broker.stop().await;
+    for (index, name) in databases.iter().enumerate() {
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(env.path(&format!("{name}{suffix}")));
+        }
+        std::fs::copy(saved(index), env.path(name)).unwrap();
+    }
+
+    let broker = env
+        .start(Start {
+            restored: true,
+            ..Start::default()
+        })
+        .await;
+    assert_eq!(broker.mode, ServingMode::FailClosed);
+    let mut phone = Client::connect(broker.addr, &env.ca, &phone_id).await;
+    let read = phone
+        .call(&CursorRead {
+            space,
+            after: Seq(added),
+            max: 1,
+        })
+        .await;
+    assert!(Item::from_frame(&read).is_some(), "cursor reads are served");
+    assert_eq!(
+        refused(&phone.call(&fetch).await),
+        Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap)
+        }
+    );
+    phone.close().await;
+    broker.stop().await;
 }
