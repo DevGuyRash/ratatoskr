@@ -335,7 +335,7 @@ impl Matrix {
                 })
                 .map(|(at, (_, event))| (at, event))
                 .collect();
-            let Some(first) = new.iter().rev().take(limit).last() else {
+            let Some(first) = new.iter().rev().take(limit).next_back() else {
                 continue;
             };
             let events: Vec<&Value> = new
