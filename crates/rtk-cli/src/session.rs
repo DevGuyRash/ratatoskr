@@ -100,17 +100,9 @@ async fn start_or_join(
     state: &Path,
     start: Start,
 ) -> Result<(SurfaceClient, Option<DaemonLease>), SurfaceError> {
+    // A daemon that is starting is stopped and waited for where it is started, so what is
+    // interrupted here is only the waiting.
     let mut stop = crate::Stop::listen().map_err(|_| SurfaceError::Startup)?;
-    tokio::select! {
-        reached = start_or_wait(state, start) => reached,
-        () = stop.asked() => Err(SurfaceError::Startup),
-    }
-}
-
-async fn start_or_wait(
-    state: &Path,
-    start: Start,
-) -> Result<(SurfaceClient, Option<DaemonLease>), SurfaceError> {
     let mut starts = 0;
     let begun = std::time::Instant::now();
     loop {
@@ -137,8 +129,11 @@ async fn start_or_wait(
                 }
                 Ok(None)
             };
-            let other = crate::patiently("Another daemon has this installation", other).await;
-            if let Some(client) = other? {
+            let other = tokio::select! {
+                other = crate::patiently("Another daemon has this installation", other) => other?,
+                () = stop.asked() => return Err(SurfaceError::Startup),
+            };
+            if let Some(client) = other {
                 return Ok((client, None));
             }
         }
@@ -148,7 +143,7 @@ async fn start_or_wait(
             Err(error) => return Err(error),
         }
         // Another one may have come first and not hold the installation yet.
-        let joined = tokio::time::timeout(HANDOVER, async {
+        let joining = tokio::time::timeout(HANDOVER, async {
             loop {
                 if let Some(client) = running(state).await {
                     return Some(client);
@@ -158,8 +153,11 @@ async fn start_or_wait(
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-        })
-        .await;
+        });
+        let joined = tokio::select! {
+            joined = joining => joined,
+            () = stop.asked() => return Err(SurfaceError::Startup),
+        };
         match joined {
             Ok(Some(client)) => return Ok((client, None)),
             Ok(None) if begun.elapsed() < START_PATIENCE => {}
