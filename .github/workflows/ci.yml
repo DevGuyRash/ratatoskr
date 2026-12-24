@@ -27,6 +27,11 @@
           "description": "Instead of the whole check: the first use on Windows",
           "type": "boolean",
           "default": false
+        },
+        "linux": {
+          "description": "Instead of the whole check: the first use on Linux, with programs built for release",
+          "type": "boolean",
+          "default": false
         }
       }
     },
@@ -40,7 +45,7 @@
     "contents": "read"
   },
   "concurrency": {
-    "group": "ci-${{ ((inputs.tests || '[]') != '[]' || inputs.windows) && github.run_id || github.ref }}",
+    "group": "ci-${{ ((inputs.tests || '[]') != '[]' || inputs.windows || inputs.linux) && github.run_id || github.ref }}",
     "cancel-in-progress": false
   },
   "defaults": {
@@ -131,11 +136,11 @@
           }
         }
       ],
-      "if": "${{ (inputs.tests || '[]') == '[]' && !inputs.windows }}"
+      "if": "${{ (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux }}"
     },
     "verdict": {
       "needs": "part",
-      "if": "${{ !cancelled() && (inputs.tests || '[]') == '[]' && !inputs.windows }}",
+      "if": "${{ !cancelled() && (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux }}",
       "runs-on": "ubuntu-24.04",
       "timeout-minutes": 30,
       "steps": [
@@ -317,6 +322,62 @@
           "name": "Walk through the first use",
           "shell": "pwsh",
           "run": "& \"$env:RUNNER_TEMP/ci-setup/.github/windows/walk.ps1\" -Programs target/${{ matrix.profile }}"
+        }
+      ]
+    },
+    "linux-walk": {
+      "name": "Linux: first use (release)",
+      "if": "${{ inputs.linux }}",
+      "runs-on": "ubuntu-24.04",
+      "timeout-minutes": 150,
+      "steps": [
+        {
+          "name": "Check out the commit under test",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "ref": "${{ inputs.commit || github.sha }}",
+            "fetch-depth": 0,
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Check out the setup of this workflow",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "path": "ci-setup",
+            "sparse-checkout": ".github",
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Move the setup out of the checkout",
+          "run": "mv ci-setup \"$RUNNER_TEMP/ci-setup\"\n"
+        },
+        {
+          "name": "Prepare PostgreSQL 18, QEMU and the sandbox",
+          "run": "\"$RUNNER_TEMP/ci-setup/.github/linux/setup.sh\""
+        },
+        {
+          "name": "Fetch the toolchain and locked dependencies",
+          "run": "set -euo pipefail\nrustup toolchain install\ncargo fetch --locked\n"
+        },
+        {
+          "name": "Build the programs for release",
+          "run": "cargo build --release --locked -p rtk-cli -p rtkd -p rtk-mcp\n"
+        },
+        {
+          "name": "Walk through the first use",
+          "run": ".github/linux/walk.sh target/release\n"
+        },
+        {
+          "name": "Walk through it with shared cleanup",
+          "if": "${{ !cancelled() }}",
+          "run": ".github/linux/walk.sh target/release RTK_WALK_SHARED_CLEANUP=1\n"
+        },
+        {
+          "name": "Measure the writes to disk, where the commit has that",
+          "if": "${{ !cancelled() && hashFiles('.github/linux/syncs.sh') != '' }}",
+          "run": ".github/linux/syncs.sh target/release 5\n"
         }
       ]
     }
