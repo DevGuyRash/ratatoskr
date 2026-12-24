@@ -734,12 +734,33 @@ async fn an_agent_executes_its_own_request_and_not_its_delegates_unlisted_one() 
     let outcome = runner.run(&client, space, own, &system).await.unwrap();
     assert!(matches!(outcome, EffectOutcome::Done { .. }), "{outcome:?}");
 
+    // A delegate acts within what its member may do itself (§12.5), and starting a request is a right
+    // of its own: both let this request through, so that only the list is left to stop it.
+    let role = rtk_sdk::RoleWrite {
+        role: "pager".into(),
+        expected: Generation(0),
+        rights: [Right::new(NOTIFY_E3).unwrap()].into(),
+        constraints: Default::default(),
+        holders: [agent.principal].into(),
+        parents: Vec::new(),
+        expires: None,
+        reason: "it pages for us".into(),
+        stop: Default::default(),
+    };
+    let role = agent
+        .endpoint
+        .write_role(space, role, rtk_sdk::RoleMutation::Create)
+        .await
+        .unwrap();
+    client.wait_accepted(role, WAIT).await.unwrap();
     let capability = agent
         .endpoint
         .grant_capability(
             space,
             agent.endpoint.device_key(),
-            BTreeSet::from([Right::new(NOTIFY_E3).unwrap()]),
+            [NOTIFY_E3, "request:root"]
+                .map(|right| Right::new(right).unwrap())
+                .into(),
             DurationMs::from_mins(30),
         )
         .await
