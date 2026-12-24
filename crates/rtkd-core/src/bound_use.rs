@@ -13,7 +13,7 @@ use rtk_custodian::{
 use rtk_proto::{Signed, UseEffect, UseRequest};
 use rtk_secrets::policy::UseClause;
 use rtk_types::{DurationMs, HasOutcome, Outcome, SecretHandleId, Timestamp};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A cell attestation lasts this long and is renewed a minute before it lapses.
 const CELL_LIFETIME: DurationMs = DurationMs::from_mins(15);
@@ -51,11 +51,12 @@ struct Cell {
     valid_until: Timestamp,
 }
 
-/// One endpoint process's bound uses: its execution cell, and the handles it has handed the
-/// custodian. It holds nothing of the daemon, which every call is given.
+/// One process's bound uses: the execution cell of each agent it acts for, and the handles it has
+/// handed the custodian. It holds nothing of the daemon, which every call is given.
 #[derive(Default)]
 pub(crate) struct BoundUses {
-    cell: tokio::sync::Mutex<Option<Cell>>,
+    /// A cell is registered for one principal, whose uses alone it performs.
+    cells: tokio::sync::Mutex<BTreeMap<rtk_types::PrincipalId, Cell>>,
     /// The generations the custodian was handed in this process; it keeps them across restarts.
     held: tokio::sync::Mutex<BTreeSet<(SecretHandleId, rtk_types::Generation)>>,
     /// The uses whose controller's grant is on the custodian's record (PRD §7.11 D4).
@@ -125,19 +126,19 @@ impl BoundUses {
         gate: &impl UseGate,
         now: Timestamp,
     ) -> Result<(SigningKey, Vec<u8>)> {
-        let mut slot = self.cell.lock().await;
-        if let Some(cell) = slot.as_ref()
+        let principal = context.endpoint()?.principal();
+        let mut cells = self.cells.lock().await;
+        if let Some(cell) = cells.get(&principal)
             && now.saturating_add(DurationMs::from_mins(1)) < cell.valid_until
         {
             return Ok((cell.key.clone(), cell.attestation.clone()));
         }
-        let runtime = context.endpoint()?;
         let key = SigningKey::generate(&mut OsRng, KeyClass::Session);
         let valid_until = now.saturating_add(CELL_LIFETIME);
         let answer = gate
             .ask(GateCall::RegisterCell {
                 kind: CellKind::Execution,
-                principal: runtime.principal(),
+                principal,
                 key: key.verifying_key(),
                 valid_until,
                 need_bits: 0,
@@ -150,11 +151,14 @@ impl BoundUses {
                 _ => Error::malformed("execution cell reply"),
             });
         };
-        *slot = Some(Cell {
-            key: key.clone(),
-            attestation: attestation.clone(),
-            valid_until,
-        });
+        cells.insert(
+            principal,
+            Cell {
+                key: key.clone(),
+                attestation: attestation.clone(),
+                valid_until,
+            },
+        );
         Ok((key, attestation))
     }
 

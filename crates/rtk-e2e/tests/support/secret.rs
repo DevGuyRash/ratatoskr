@@ -9,7 +9,7 @@ use rtk_testkit::{
 use rtk_types::*;
 use std::{io::Write, time::Duration};
 #[path = "second_device.rs"]
-mod second_device;
+pub mod second_device;
 use second_device::SecondDevice;
 
 /// Signing keys the fixture keeps to play forged or misdirected ceremony inputs.
@@ -680,12 +680,20 @@ impl Fixture {
         self.proposal(&response).await
     }
     pub async fn confirm(&self, proposal: &rtk_proto::Proposal) -> ConfirmRequest {
-        let command = self.phone.command(
+        self.confirm_on(&self.phone, proposal).await
+    }
+    /// The same on `phone`, which decides for whom it was linked to.
+    pub async fn confirm_on(
+        &self,
+        phone: &SecondDevice,
+        proposal: &rtk_proto::Proposal,
+    ) -> ConfirmRequest {
+        let command = phone.command(
             &self.binary,
             &[
                 "secret-confirm",
                 "--state-dir",
-                self.phone.state.to_str().unwrap(),
+                phone.state.to_str().unwrap(),
             ],
         );
         let captures = self.daemon.state.path().join("captures");

@@ -484,8 +484,8 @@ fn policy_for_token(
     )
 }
 
-/// SEC-7.11-REGISTER: the same value imported twice joins one lineage (CI-3′), and the second
-/// import is usable only once its policy names that lineage.
+/// SEC-7.11-REGISTER: the same value stored again joins the lineage it has (CI-3′), whatever its new
+/// policy proposes and however it arrives, and every handle of it is usable on that one budget.
 #[tokio::test]
 async fn the_same_value_imported_twice_joins_one_lineage() {
     let env = Env::new();
@@ -495,60 +495,115 @@ async fn the_same_value_imported_twice_joins_one_lineage() {
     let value = bearer();
     let first = policy_for_token(&creator, key, env.now());
     import(&custodian, &creator, &first, &value, env.now()).await;
+    let cap = custodian.explain(first.handle).await.unwrap().cap;
 
-    let second = policy_for_token(&creator, key, env.now());
+    // Every import gets the same uniform acknowledgment, whatever the register holds: `import`
+    // asserts it. The lower of the two signed ceilings then holds for both.
+    let mut second = policy_for_token(&creator, key, env.now());
     assert_ne!(second.lineage, first.lineage);
-    let request = creator.request(&second, IngestOrigin::Import, key, value.len(), env.now());
-    let answer = custodian
+    second.q_l = Some(cap - 8);
+    let handle = import(&custodian, &creator, &second, &value, env.now()).await;
+    assert_eq!(handle.id(), second.handle);
+    let shared = async |handle| {
+        let panel = custodian.explain(handle).await.unwrap();
+        (panel.cap, panel.remaining_bits)
+    };
+    assert_eq!(shared(first.handle).await, shared(second.handle).await);
+    assert_eq!(shared(first.handle).await.0, cap - 8);
+    assert!(shared(first.handle).await.1 > 0.0, "it is not used up");
+
+    // Nor does it matter that it comes from another device, or that its policy allows more.
+    let device_env = Env::new();
+    let elsewhere = device_env.open().await;
+    elsewhere.vouch_for_recipients();
+    let mut third = policy_for_token(&creator, key, env.now());
+    third.q_l = Some(cap);
+    let origin = IngestOrigin::ImportFromDevice;
+    let request = creator.request(&third, origin, key, value.len(), env.now());
+    let answer = elsewhere
         .put(&creator.context(), request, Zeroizing::new(value.clone()))
         .await;
-    // Every import gets the same uniform acknowledgment, whatever the register holds.
     assert!(matches!(answer, IngestAnswer::PendingActivation { .. }));
     let device = device_key();
-    let confirmation = creator.confirm(&device, second.handle, second.generation, env.now());
-    let answer = custodian
+    let confirmation = creator.confirm(&device, third.handle, third.generation, env.now());
+    let answer = elsewhere
         .activate(
             &creator.context(),
-            second.handle,
+            third.handle,
             &confirmation,
             &device.verifying_key(),
             &[],
         )
         .await;
-    assert_eq!(
-        answer,
-        IngestAnswer::NeedsPolicy {
-            lineage: first.lineage
-        }
-    );
-    let mut resigned = second.clone();
-    resigned.lineage = first.lineage;
-    let bundle = creator.bundle(&resigned, env.now());
-    let payload = sealed(
-        custodian
-            .finalize(&creator.context(), second.handle, &bundle)
-            .await,
-    );
-    let handle = custodian
-        .accept(payload, creator.facts(IngestOrigin::Import))
+    let mut facts = creator.facts(origin);
+    facts.activation = Some(DeviceActivation {
+        confirmation,
+        device_key: device.verifying_key(),
+    });
+    let payload = sealed(answer);
+    custodian
+        .accept(payload.clone(), facts.clone())
         .await
         .unwrap();
-    assert_eq!(handle.id(), second.handle);
+    // Delivered again, it changes nothing.
+    custodian.accept(payload, facts).await.unwrap();
+    assert_eq!(shared(third.handle).await, shared(first.handle).await);
+    assert_eq!(shared(third.handle).await.0, cap - 8);
+
+    // The end of one handle leaves the others.
+    custodian.revoke(first.handle).await.unwrap();
+    assert!(shared(second.handle).await.1 > 0.0);
+
+    // A custody backup holds each of them, in whatever order they come back.
+    let code = rtk_crypto::X25519Secret::generate(&mut OsRng);
+    let mut uncounted = [second.clone(), third.clone()];
+    for policy in &mut uncounted {
+        policy.handle = rtk_types::SecretHandleId::from_bytes(random16());
+        policy.lineage = rtk_types::LineageId::from_bytes(random16());
+        policy.budget.mode = rtk_secrets::budget::BudgetMode::None;
+        policy.budget.count = None;
+        policy.budget.slices.clear();
+        import(&custodian, &creator, policy, &value, env.now()).await;
+    }
+    let standing = uncounted
+        .iter()
+        .map(|policy| (policy.handle, policy.generation))
+        .collect();
+    let (backup, included) = custodian
+        .backup_custody(code.public_key(), BACKUP_DECLARATION, &standing)
+        .await
+        .unwrap();
+    assert_eq!(included.len(), 2);
+    let restored_env = Env::new();
+    let seed = rtk_custodian::backup::unwrap_key(&backup, &code).unwrap();
+    let restored = rtk_custodian::backup::RestoredCustody::open(
+        &backup,
+        &seed,
+        restored_env.key_store.as_ref(),
+        &mut OsRng,
+    )
+    .unwrap();
+    let restored = Custodian::open_restored(restored_env.config(), &restored)
+        .await
+        .unwrap();
+    for policy in &uncounted {
+        assert!(restored.explain(policy.handle).await.is_ok());
+    }
 
     // Without the separate ceremony an import never becomes usable.
-    let third = policy_for_token(&creator, key, env.now());
-    let request = creator.request(&third, IngestOrigin::Import, key, value.len(), env.now());
+    let fourth = policy_for_token(&creator, key, env.now());
+    let request = creator.request(&fourth, IngestOrigin::Import, key, value.len(), env.now());
     custodian
         .put(&creator.context(), request, Zeroizing::new(bearer()))
         .await;
-    let mut shared = creator.confirm(&device, third.handle, third.generation, env.now());
-    shared.statement.channel = rtk_proto::CeremonyChannel::SharedShell;
-    let forged = rtk_proto::Signed::sign(shared.statement, &device).unwrap();
+    let mut in_a_shell = creator.confirm(&device, fourth.handle, fourth.generation, env.now());
+    in_a_shell.statement.channel = rtk_proto::CeremonyChannel::SharedShell;
+    let forged = rtk_proto::Signed::sign(in_a_shell.statement, &device).unwrap();
     assert_eq!(
         custodian
             .activate(
                 &creator.context(),
-                third.handle,
+                fourth.handle,
                 &forged,
                 &device.verifying_key(),
                 &[],
