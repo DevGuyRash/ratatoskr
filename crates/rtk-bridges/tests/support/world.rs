@@ -56,7 +56,8 @@ pub fn workers() -> Workers {
         per_sink: 1,
         per_registrant: 2,
         max_sinks: 8,
-        requests_per_minute: 100,
+        // More than any test posts: how many fit in a minute depends on the machine.
+        requests_per_minute: 1_000,
         breaker_failures: 2,
         breaker_cooldown: DurationMs::from_secs(10),
     })
