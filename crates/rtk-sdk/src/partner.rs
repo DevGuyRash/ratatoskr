@@ -234,7 +234,7 @@ impl Endpoint {
             for (key, _) in ctx.tx.scan::<Connection>(kind::PARTNER_ORG, &[])? {
                 ctx.tx.delete(kind::PARTNER_ORG, &key)?;
             }
-            match judged {
+            match &judged {
                 Ok(()) => {
                     for partner in list.iter().flat_map(|list| &list.statement.partners) {
                         let org = partner.broker.anchor.org;
@@ -242,7 +242,7 @@ impl Endpoint {
                     }
                     ctx.tx.delete(kind::SINGLETON, REFUSED)?;
                 }
-                Err(outcome) => ctx.tx.put(kind::SINGLETON, REFUSED, &outcome)?,
+                Err(outcome) => ctx.tx.put(kind::SINGLETON, REFUSED, outcome)?,
             }
             crate::receive::retry_waiting(ctx)?;
             Ok(judged)

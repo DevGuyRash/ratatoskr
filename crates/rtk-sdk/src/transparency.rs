@@ -3,7 +3,7 @@ use crate::partner::OrgLog;
 use crate::store::{Tx, kind};
 use crate::{Endpoint, Result, SdkError};
 use rtk_kt::{CheckpointNote, KtEntry, MonitorAlert, SignedOperatorStatement};
-use rtk_types::{Outcome, Timestamp};
+use rtk_types::{OrgId, Outcome, Timestamp};
 use serde::{Deserialize, Serialize};
 
 const STATUS: &[u8] = b"transparency-status";
