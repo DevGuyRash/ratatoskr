@@ -232,6 +232,25 @@ impl Line {
         self.carried(true).await;
         telephone
     }
+    /// Bob records the call.
+    async fn records(&self) {
+        let r = &self.r;
+        let proposal = completed(
+            r.bob
+                .call::<ops::CallRecord>(&CallRecordRequest {
+                    announcement: self.call.announcement,
+                    recorder: r.base.bob.principal,
+                    transcribe: false,
+                    approval: None,
+                })
+                .await
+                .reply,
+        )
+        .proposal
+        .decode()
+        .unwrap();
+        confirm(&r.bob, &r.base.bob, proposal.id).await;
+    }
     /// Whatever rings goes on ringing until the provider gives up.
     async fn nobody_answers(&self) {
         for leg in self.placed() {
@@ -460,21 +479,7 @@ async fn person() {
     completed(carol.call::<ops::CallLeave>(&line.call).await.reply);
 
     // Bob records. The person is told, as everyone in the space is.
-    let proposal = completed(
-        r.bob
-            .call::<ops::CallRecord>(&CallRecordRequest {
-                announcement: line.call.announcement,
-                recorder: r.base.bob.principal,
-                transcribe: false,
-                approval: None,
-            })
-            .await
-            .reply,
-    )
-    .proposal
-    .decode()
-    .unwrap();
-    confirm(&r.bob, &r.base.bob, proposal.id).await;
+    line.records().await;
     // Their voice stays out until they have heard that to its end: what the call still plays of it
     // was on its way.
     line.said(&leg, "being recorded").await;
@@ -630,6 +635,16 @@ async fn faults() {
     line.carried(false).await;
     line.let_go(&telephone, "hangup").await;
     rtk_env::failpoints::remove("calls.answer");
+
+    // The call is recorded, and nothing can be said on the telephone: nobody stays who may not know.
+    let telephone = line.joins("unwarned").await;
+    rtk_env::failpoints::set("phone.say", rtk_env::failpoints::Action::Error);
+    line.records().await;
+    line.carried(false).await;
+    line.let_go(&telephone, "hangup").await;
+    rtk_env::failpoints::remove("phone.say");
+    let said = r.fake.leg(&telephone.leg).said;
+    assert!(!said.iter().any(|said| said.contains("recorded")));
 
     // The call ends for everyone. The first hangup's answer is lost, and it is told again.
     let telephone = line.joins("ended").await;
