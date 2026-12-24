@@ -686,7 +686,7 @@ impl Member {
                 client_class: ClientClass::Native,
                 key_custody: KeyCustody::PrincipalHeld,
                 admitted_by: Admitter::Device(self.device),
-                issued_at: pki.now(),
+                issued_at: self.endpoint.now(),
             })
             .await
             .unwrap();

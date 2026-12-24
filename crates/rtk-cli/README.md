@@ -149,7 +149,7 @@ rtk join list --args "{\"space\":\"$space\",\"limit\":10}"
 rtk join approve --args "{\"request\":\"$request\",\"approve\":true}"
 ```
 
-Into a host-confidential space, `rtk join approve` first answers `ceremony-required` with a proposal ID. Compare the `comparison_code` that `rtk join get --args "{\"request\":\"$request\"}"` shows on both sides, and `rtk join` as `code`, in person or on a call, never through the space's server. If the codes are the same, confirm the proposal on another device of yours ([Confirming a decision](#confirming-a-decision)). That approves the request, and every member checks the confirmation before it accepts the newcomer. If they differ, decline with `"approve":false`.
+Into a host-confidential space, `rtk join approve` first answers `ceremony-required` with a proposal ID. Compare the `comparison_code` that `rtk join get --args "{\"request\":\"$request\"}"` shows on both sides, and `rtk join` as `code`, in person or on a call, never through the space's server. If the codes are the same, confirm the proposal on another device of yours ([Confirming a decision](#confirming-a-decision)). That approves the request, and every member checks the confirmation when somebody comes in by a request. An invitation needs no comparison, so whoever holds `invite` answers for whom they invite. If they differ, decline with `"approve":false`.
 
 ### Admission by rule
 
