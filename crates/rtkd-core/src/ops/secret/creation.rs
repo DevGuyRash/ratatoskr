@@ -282,7 +282,9 @@ async fn how_ended(
                     status: None,
                     body: rtk_codec::to_vec(&*answer).map_err(domain)?,
                 }));
-                record_shown(&runner, endpoint, &permit, shown).await;
+                // The secret does not wait for the journal, which a later pass of the reconciler
+                // settles from the same record.
+                recorded(&runner, endpoint, &permit, shown).await;
                 return Ok(Ended::Created(answer));
             }
             AttemptReport::Refused(_) => {
@@ -290,8 +292,11 @@ async fn how_ended(
                     Resolution::ConfirmedNotDone,
                     "the custodian's record shows that the issuer refused the exchange",
                 );
-                record_shown(&runner, endpoint, &permit, shown).await;
-                return Ok(Ended::Nothing);
+                return Ok(if recorded(&runner, endpoint, &permit, shown).await {
+                    Ended::Nothing
+                } else {
+                    Ended::Unknown { asked }
+                });
             }
             AttemptReport::Done { .. } | AttemptReport::Unknown => {}
         }
@@ -313,8 +318,12 @@ async fn how_ended(
                 ExchangeEnd::Unknown => None,
             };
             if let Some(shown) = shown {
-                record_shown(&runner, endpoint, &permit, shown).await;
-                return Ok(Ended::Nothing);
+                // The issuer says the same again, should the journal not take it now.
+                return Ok(if recorded(&runner, endpoint, &permit, shown).await {
+                    Ended::Nothing
+                } else {
+                    Ended::Unknown { asked }
+                });
             }
         }
     }
@@ -338,15 +347,16 @@ fn nothing_returned(resolution: Resolution, note: &str) -> Shown {
     }
 }
 
-/// Settle the attempt in the journal, where it is open and this principal may. What is known about
-/// the credential does not depend on it: otherwise the attempt stays in the reconciliation inbox.
-async fn record_shown(
+/// Settle the attempt in the journal. Says whether nothing is left for this endpoint to record: it
+/// is settled, or it waits for somebody else, because this principal does not hold `reconcile` or
+/// the evidence has a gap.
+async fn recorded(
     runner: &EffectRunner,
     endpoint: &crate::endpoint::EndpointRuntime,
     permit: &EffectPermit,
     shown: Shown,
-) {
-    let recorded = async {
+) -> bool {
+    let settled = async {
         let client = endpoint.sequencer().await?;
         runner
             .settle_shown(&client, permit, shown)
@@ -354,9 +364,18 @@ async fn record_shown(
             .map_err(domain)
     }
     .await;
-    if !matches!(recorded, Ok(true)) {
-        tracing::debug!(request = %permit.request, "the end of an exchange was not journaled");
+    if matches!(settled, Ok(true)) {
+        return true;
     }
+    endpoint
+        .endpoint()
+        .unknown_effects(Some(permit.space))
+        .await
+        .is_ok_and(|inbox| {
+            !inbox.effects.iter().any(|effect| {
+                effect.request == permit.request && effect.may_reconcile && !effect.evidence_gap
+            })
+        })
 }
 
 /// `exchange` at activation (§10.6): an E3 at-most-once effect under the creator's

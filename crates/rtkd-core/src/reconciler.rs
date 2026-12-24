@@ -30,9 +30,10 @@ const LONGEST_WAIT: Duration = Duration::from_secs(16 * 60);
 /// rarely changes. What the daemon can find out without them has no such end.
 const MOST_QUESTIONS: u32 = 8;
 
-/// The operation every use of a secret with an effect is journaled as, of the local API and of
-/// `rtk run`.
-const SECRET_USE: &str = "secret.use";
+/// What the custodian does for this endpoint under the call's own key: every use of a secret with
+/// an effect, of the local API and of `rtk run`, and an exchange, whose secret [`exchanges`]
+/// finishes.
+const IN_CUSTODY: [&str; 2] = ["secret.use", "secret.create"];
 
 /// What became of one unknown outcome in one pass.
 pub(crate) enum Pass {
@@ -97,9 +98,9 @@ pub(crate) async fn run(context: Arc<DispatchContext>) {
             continue;
         };
         for pass in [
-            secret_uses(&context, &endpoint, &mut waits).await,
-            shortenings(&context, &endpoint, &uses, &mut waits).await,
             exchanges(&context, &endpoint, &mut waits).await,
+            in_custody(&context, &endpoint, &mut waits).await,
+            shortenings(&context, &endpoint, &uses, &mut waits).await,
         ] {
             if let Err(error) = pass {
                 tracing::debug!(outcome = %error.outcome(), "reconciler deferred");
@@ -131,9 +132,9 @@ pub(crate) fn answered(response: Option<rtk_sdk::ExternalResponse>) -> Shown {
     }
 }
 
-/// Uses of a secret (§10.6: the class of the operation they serve). What the use returned is not
-/// asked for: the secret's policy may no longer release it.
-async fn secret_uses(
+/// Calls the custodian made (§10.6). What a use returned is not asked for: the secret's policy may
+/// no longer release it.
+async fn in_custody(
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
     waits: &mut Waits,
@@ -144,7 +145,7 @@ async fn secret_uses(
         .await
         .map_err(domain)?;
     for effect in inbox.effects {
-        if effect.operation != SECRET_USE
+        if !IN_CUSTODY.contains(&effect.operation.as_str())
             || effect.executor != Some(endpoint.device())
             || effect.evidence_gap
             || !effect.may_reconcile
