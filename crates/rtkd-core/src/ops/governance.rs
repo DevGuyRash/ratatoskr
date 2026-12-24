@@ -212,9 +212,7 @@ pub(super) async fn dispatch(
                 return answer;
             }
             // What becomes of a request without evidence is recorded only as a person decided it.
-            if let rtk_sdk::TypedDecision::ReconcileEvidenceGap(_) =
-                rtk_codec::from_slice(&held.proposal.decision).map_err(domain)?
-            {
+            if let rtk_sdk::TypedDecision::ReconcileEvidenceGap(_) = decision {
                 let client = endpoint.sequencer().await?;
                 let settled = rtk_sdk::EffectRunner::new(endpoint.endpoint().clone())
                     .reconcile_evidence_gap(&client, input.proposal, confirmation)
@@ -240,9 +238,7 @@ pub(super) async fn dispatch(
                 return crate::api::reported(operation, Outcome::DurablyQueued, None, None);
             }
             // An allowance for mentions is this endpoint's own (§6.8): nothing is sequenced.
-            if let rtk_sdk::TypedDecision::MentionPull { space, .. } =
-                rtk_codec::from_slice(&held.proposal.decision).map_err(domain)?
-            {
+            if let rtk_sdk::TypedDecision::MentionPull { space, .. } = decision {
                 endpoint
                     .endpoint()
                     .confirm_mention_pull(confirmation)
