@@ -391,6 +391,15 @@ impl Endpoint {
         .await
     }
 
+    /// Where the journal stood with the revocation of `device`, once this endpoint applied it.
+    pub async fn removal_position(&self, device: DeviceId) -> Result<Option<rtk_types::Seq>> {
+        self.run(move |ctx| {
+            let record: Option<rtk_identity::RevocationRecord> =
+                ctx.tx.get(REMOVED, device.as_bytes())?;
+            Ok(record.and_then(|record| record.journal_position))
+        })
+        .await
+    }
     /// Apply an authority-committed removal before any further endpoint action.
     pub async fn apply_device_removal(
         &self,
