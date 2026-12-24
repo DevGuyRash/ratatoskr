@@ -980,6 +980,19 @@ async fn a_bridge_opt_in_never_widens_the_general_derivative_decision_and_withdr
     s.b.wait_accepted(outbox, sdk::WAIT).await.unwrap();
     holds(DerivativeValue::Deny, true).await;
     assert_eq!(exports(&s, &s.bob).await["bridge"], Allowed);
+    // What he writes now says both: closed to everything else, and open to that bridge.
+    let policy = s.bob.endpoint.default_derivative_policy(s.space).await;
+    let policy = policy.unwrap();
+    assert!(policy.bridge_platforms.contains(s.platform.name()));
+    assert_eq!(policy.cross_post, DerivativeValue::WithinSpace);
+    for closed in [
+        policy.quote,
+        policy.snapshot,
+        policy.webhook,
+        policy.project,
+    ] {
+        assert_eq!(closed, DerivativeValue::Deny);
+    }
     // Withdrawing the opt-in leaves exactly the narrower decision Bob had.
     s.withdraw_opt_ins(&s.bob).await;
     assert!(s.sync(&s.bob, &s.b).await);
