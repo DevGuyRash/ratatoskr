@@ -1257,6 +1257,7 @@ pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<
     let (inherited, retention) = limits_of(ctx, &policy, &held)?;
     let requested = compose.burn.as_ref().unwrap_or(&policy.policy.default_burn);
     compose.burn = Some(rtk_retention::policy::tighten(requested, &inherited));
+    compose.inherited = inherited.triggers;
     compose.retention = Some(rtk_retention::policy::tighten_retention(
         compose.retention.unwrap_or(retention),
         retention,
@@ -1629,7 +1630,7 @@ impl Endpoint {
             let (mut burn, retention) = limits_of(ctx, &record, &held)?;
             let header = &held.header.statement;
             burn.hide_until_floor = header.burn_class.hide_until_floor;
-            compose.burn = Some(burn);
+            compose.inherit(burn);
             compose.retention = Some(retention);
             compose.audience = header.audience.clone();
             let body = receive::held_body(ctx.tx, &held)?;

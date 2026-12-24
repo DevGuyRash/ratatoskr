@@ -69,10 +69,6 @@ No run through the shipped programs had passed for these when this was written. 
 - **Webhooks** and **extensions.** Parts of them passed their tests, and the journeys from start to end have not all passed.
 - **The speed targets.** They have not been measured on this version. The target that a use of a secret costs less than 5 milliseconds cannot be reached the way it is built now.
 
-### Known fault
-
-- **Messages cannot be edited or quoted in some spaces.** The program answers `policy-denied`. It happens only where an administrator set how messages may end (`rtk space policy-set-envelope`) and left out "at a time". The administrator can set it again with `at-time` in `allowed_triggers`. Until then, write a new message ([details](FOLLOWUPS.md#messages-burning-and-retention)).
-
 ### What is missing
 
 - **Sharing a secret with somebody on an ordinary install.** Whoever receives one needs a custodian apart from their agents, today the system install on Linux. Two people with ordinary installs cannot share yet. When you take a shared secret back, the others stop within 5 minutes. A server that hides this from them on purpose can keep them going for up to 72 hours, or until the secret expires if you took it back on another device than the one you shared it from. To be certain, change the credential at the service that issued it.
