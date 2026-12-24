@@ -308,6 +308,11 @@ fn present(entries: &[JournaledIdentity], now: Timestamp) -> Timestamp {
         .fold(now, Timestamp::max)
 }
 
+/// The time that this principal's own journal has come to ([`present`]).
+pub(crate) fn own_present(ctx: &Ctx<'_>) -> Result<Timestamp> {
+    Ok(present(&entries(ctx.tx, ctx.principal()?, true)?, ctx.now))
+}
+
 /// The entries of `principal`'s identity journal held here, each authenticated by its receipt
 /// when it was recorded, in position order: this endpoint's own journal for its own principal
 /// (`own`), the entries read or received for any other.
