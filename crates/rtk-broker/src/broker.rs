@@ -516,6 +516,7 @@ where
             kt: Arc::new(kt),
             publisher,
             mirror_directory: self.state_dir.join("peer-heads"),
+            state_directory: self.state_dir,
             audit,
             blobs,
             federation,
@@ -549,6 +550,13 @@ where
             shared.tracker.wait().await;
             return Err(error);
         }
+        if let Err(error) = crate::tenure::begin(&shared, self.restored).await {
+            shared.cancel.cancel();
+            shared.tracker.close();
+            shared.tracker.wait().await;
+            return Err(error);
+        }
+        crate::tenure::watch(&shared, &sessions);
         report.kt_complete = crate::kt::recover(&shared).await;
         crate::witnessing::start(&shared);
         rebuild_directory(&shared).await;

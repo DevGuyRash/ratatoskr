@@ -833,14 +833,16 @@ pub(super) async fn queued_changes(
                     Some("PRD §7.7: queued; it is sent once a comparison verifies the space"),
                 );
             }
-            crate::api::reported(
-                operation,
-                Outcome::DurablyQueued,
-                None,
-                Some(
-                    "saved here, and it goes out by itself: do not send it again. `rtk daemon status` shows whether the broker runs",
-                ),
-            )
+            let reason = match endpoint.loss_holding(id).await.map_err(domain)? {
+                None => {
+                    "saved here, and it goes out by itself: do not send it again. `rtk daemon status` shows whether the broker runs"
+                }
+                Some(rtk_sdk::Regression { space: Some(_), .. }) => {
+                    "saved here, and nobody gets it: the server lost part of its record of this space, so nothing goes out in it. `rtk space recovery SPACE` says how to go on"
+                }
+                Some(_) => super::recovery::DEVICE_LOSS,
+            };
+            crate::api::reported(operation, Outcome::DurablyQueued, None, Some(reason))
         }
         Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
             crate::api::reported(operation, Outcome::CeremonyRequired, Some(proposal), None)

@@ -1,0 +1,334 @@
+//! The machine of a server is lost, and its operator goes on from the object store that holds its
+//! journals, a backup and the heads that independent witnesses signed, with the shipped commands
+//! alone (PRD §4.6, §19).
+use super::server_copies::{refuses, step, succeeds, text};
+use super::*;
+use rtk_testkit::s3::{Authentication, FakeStore};
+use std::os::unix::fs::PermissionsExt;
+
+/// Somebody else's object store, which only the holder of its credential can use.
+struct ObjectStore {
+    disk: tempfile::TempDir,
+    fake: FakeStore,
+    secret: String,
+    _runtime: tokio::runtime::Runtime,
+}
+impl ObjectStore {
+    fn serve() -> Self {
+        let mut secret = [0; 32];
+        let mut random = std::fs::File::open("/dev/urandom").unwrap();
+        std::io::Read::read_exact(&mut random, &mut secret).unwrap();
+        let secret = data_encoding::HEXLOWER.encode(&secret);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let ca = rtk_testkit::TestCa::new();
+        let (endpoint, fake, _) = runtime.block_on(rtk_testkit::s3::serve_s3(
+            &ca,
+            Authentication::SigV4(secret.clone()),
+        ));
+        let disk = tempfile::tempdir().unwrap();
+        std::fs::write(disk.path().join("ca.pem"), ca.cert_pem()).unwrap();
+        let access = rtk_testkit::credential_api::S3_ACCESS_KEY;
+        let store = Self {
+            disk,
+            fake,
+            secret,
+            _runtime: runtime,
+        };
+        let credential = format!("{access}\n{}\n", store.secret);
+        std::fs::write(store.credential(), credential).unwrap();
+        std::fs::write(
+            store.tables(),
+            format!(
+                r#"
+[journal.object_store]
+endpoint = "{endpoint}/bucket/journals"
+region = "eu-central-1"
+credentials = "credential"
+ca = "ca.pem"
+addresses = ["127.0.0.1"]
+retention_days = 37
+synchronous_ack_domains = ["zone-a", "zone-b"]
+[journal.object_store.primary]
+storage = ["our-own-disk"]
+credentials = ["our-own-account"]
+backup_repositories = ["another-disk"]
+[journal.object_store.journal]
+storage = ["journal-bucket"]
+credentials = ["journal-role"]
+"#
+            ),
+        )
+        .unwrap();
+        store
+    }
+    fn credential(&self) -> PathBuf {
+        self.disk.path().join("credential")
+    }
+    fn tables(&self) -> PathBuf {
+        self.disk.path().join("journals.toml")
+    }
+    fn readable_by(&self, mode: u32) {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(self.credential(), mode).unwrap();
+    }
+}
+
+/// Send `what` until the server answered that it took it, and return the text it took.
+fn acknowledged(from: &Machine, space: &str, what: &str) -> String {
+    (0..5)
+        .map(|time| format!("{what} {time}"))
+        .find(|text| {
+            let sent = from.rtk(&["send", "--space", space, "--text", text]);
+            sent["reply"]["status"] == "completed"
+        })
+        .expect("a running server takes a message")
+}
+
+fn found(machine: &Machine, text: &str) -> Vec<Value> {
+    let query = json!({"query": text, "page": {"limit": 10}}).to_string();
+    let found = machine.done(&["message", "search", "--args", &query]);
+    let items = found["items"].as_array().unwrap().iter();
+    items
+        .filter(|item| item.to_string().contains(text))
+        .cloned()
+        .collect()
+}
+
+/// `machine` has `text`, and has it once.
+fn hears_once(machine: &Machine, text: &str) {
+    hears(machine, text);
+    let found = found(machine, text);
+    assert_eq!(found.len(), 1, "{text:?}: {found:?}");
+}
+
+/// The person of `machine` reads what `step` is about and takes it.
+fn takes_loss(machine: &Machine, step: Value) {
+    let asked = machine.rtk(&["space", "recover", "--args", &step.to_string()]);
+    assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
+    let proposal = asked["reply"]["proposal_id"].as_str().unwrap();
+    let shown = machine.rtk(&["confirm", proposal]);
+    let decision = shown["reply"]["reason"].as_str().unwrap();
+    assert!(decision.contains("The broker was restored"), "{decision}");
+    let (_, code) = decision.rsplit_once("Code: ").unwrap();
+    let taken = machine.rtk(&["confirm", proposal, "--code", code]);
+    let done =
+        taken["reply"]["status"] == "completed" || taken["reply"]["outcome"] == "durably-queued";
+    assert!(done, "{taken}");
+}
+
+/// What `machine` was told of the server's loss, as far as nobody took it yet: of `space`, or of
+/// the device.
+fn open_loss(machine: &Machine, space: &str) -> Option<Value> {
+    let status = machine.done(&["space", "recovery", space]);
+    let losses = status["broker_regressions"].as_array().unwrap();
+    let open = losses.iter().find(|loss| loss["acknowledged_at"].is_null());
+    open.cloned()
+}
+
+#[test]
+fn a_server_comes_back_after_its_machine_is_lost() {
+    let store = ObjectStore::serve();
+    let port = rtk_testkit::free_port();
+    let tables = store.tables();
+    let journals = ["--journals", text(&tables)];
+    let machine = Machine::with_id("a");
+    // The credential opens everything that brings the server back, so nobody else may read it.
+    store.readable_by(0o644);
+    let refused = Server::init(&machine, port, "example.org", &journals);
+    let said = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(!refused.status.success(), "{said}");
+    assert!(said.contains("private credentials file"), "{said}");
+    assert!(!said.contains(&store.secret));
+    store.readable_by(0o600);
+    let mut old = Server::set_up_with(machine, port, "example.org", &journals);
+    let witnesses = watched(&mut old);
+    let running = old.run();
+
+    let (ada, ada_daemon, ada_id) = old.enroll_agent();
+    let (bob, bob_daemon, bob_id) = old.enroll_agent();
+    let (dave, dave_daemon, dave_id) = old.enroll_agent();
+    let (erin, erin_daemon, erin_id) = old.enroll_agent();
+    let space = open_direct(&ada, &bob_id);
+    say(&ada, &space, "before the backup");
+    hears(&bob, "before the backup");
+    let with_dave = open_direct(&dave, &ada_id);
+    say(&dave, &with_dave, "Dave was here");
+    hears(&ada, "Dave was here");
+    // The server took this for Bob, who is away and gets it from the next one.
+    bob_daemon.stop();
+    let waiting = acknowledged(&ada, &space, "while Bob was away");
+    let (left_open, cancelled) = (old.invitation(&[]), old.invitation(&[]));
+
+    let away = tempfile::tempdir().unwrap();
+    let (backup, heads) = (away.path().join("backup"), away.path().join("heads"));
+    let to = ["--to", text(&backup)];
+    succeeds(&old.machine, "backup", &old.directory, &to);
+    let earlier = store.fake.objects.lock().unwrap().clone();
+
+    // Everything from here on is missing in the backup. Dave's removal is newer than the copy of
+    // what the witnesses signed, too.
+    let done = old.machine.done(&["enroll", "--cancel-ticket", &cancelled]);
+    assert!(done["note"].is_string(), "{done}");
+    let (carol, carol_daemon, carol_id) = old.enroll_agent();
+    let lost = open_direct(&carol, &erin_id);
+    let gone = acknowledged(&carol, &lost, "after the backup");
+    hears(&erin, &gone);
+    succeeds(
+        &old.machine,
+        "heads",
+        &old.directory,
+        &["--to", text(&heads)],
+    );
+    old.machine.expel(&dave_id);
+    running.lose();
+
+    let mut machine = Machine::with_id("b");
+    let directory = machine.disk.path().join("server");
+    machine.state = directory.join("operator");
+    let from = ["--from", text(&backup), "--witnessed", text(&heads)];
+    let said = succeeds(&machine, "restore", &directory, &from);
+    assert!(said.contains("server resume"), "{said}");
+    // Two servers would act for one organization, and nothing here can tell that the other is gone.
+    let (resumed, said) = step(&machine, "resume", &directory, &[]);
+    assert!(!resumed && said.contains("--original-is-gone"), "{said}");
+    // The store answers with what it held when the backup was made, as if nothing had come since.
+    let gone_for_good = ["--original-is-gone"];
+    let whole = store.fake.objects.lock().unwrap().clone();
+    let mut put_back = 0;
+    for (name, object) in &earlier {
+        if name.ends_with("/head") && whole[name].0 != object.0 {
+            let mut objects = store.fake.objects.lock().unwrap();
+            objects.insert(name.clone(), object.clone());
+            put_back += 1;
+        }
+    }
+    assert!(put_back > 0, "something happened after the backup");
+    let (resumed, said) = step(&machine, "resume", &directory, &gone_for_good);
+    assert!(
+        !resumed && said.contains("do not show that nothing is missing"),
+        "{said}"
+    );
+    *store.fake.objects.lock().unwrap() = whole;
+    let said = succeeds(&machine, "resume", &directory, &gone_for_good);
+    assert!(said.contains("Enrolled after the backup: 1."), "{said}");
+    let new = Server {
+        machine,
+        directory,
+        fingerprint: old.fingerprint.clone(),
+    };
+    let running = new.run();
+
+    // Members go on by themselves. What the old server had taken arrives, once.
+    let bob_daemon = bob.daemon();
+    hears_once(&bob, &waiting);
+    say(&ada, &space, "after the loss");
+    hears_once(&bob, "after the loss");
+    say(&bob, &space, "still the same conversation");
+    hears_once(&ada, "still the same conversation");
+    hears_once(&bob, "before the backup");
+    // Whoever was removed stays out, and no invitation of the lost server works.
+    dave.rtk(&["send", "--space", &with_dave, "--text", "let me in"]);
+    for invitation in [&left_open, &cancelled] {
+        let stranger = new.join();
+        let refused = stranger.rtk(&["--start-daemon", "enroll", "--ticket", invitation]);
+        assert_eq!(refused["reply"]["outcome"], "not-admitted", "{refused}");
+    }
+    // Somebody new comes in, under a log that both witnesses sign again.
+    let (frank, frank_daemon, _) = new.enroll_agent();
+    let direct = open_direct(&frank, &bob_id);
+    say(&frank, &direct, "I am new here");
+    hears_once(&bob, "I am new here");
+    assert_eq!(found(&ada, "let me in"), Vec::<Value>::new());
+
+    // Carol and Erin wrote after the backup. The server lost that, and both are told, keep what they
+    // have, and go on in a new conversation.
+    for machine in [&carol, &erin] {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while open_loss(machine, &lost).is_none() {
+            assert!(Instant::now() < deadline, "nobody told them of the loss");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let sent = machine.rtk(&["send", "--space", &lost, "--text", "is anybody there"]);
+        let reason = sent["reply"]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("restored from a backup") || reason.contains("lost part"),
+            "{sent}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut quiet = 0;
+        // The loss of the space shows only once the one of the device is taken.
+        while quiet < 10 {
+            assert!(Instant::now() < deadline, "the losses do not end");
+            match open_loss(machine, &lost) {
+                Some(loss) => {
+                    quiet = 0;
+                    assert!(
+                        loss["guidance"]
+                            .as_str()
+                            .unwrap()
+                            .contains("acknowledge-regression")
+                    );
+                    let mut step = json!({"step": "acknowledge-regression"});
+                    if loss["scope"] == "space" {
+                        step["space"] = json!(lost);
+                    }
+                    takes_loss(machine, step);
+                }
+                None => quiet += 1,
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        hears_once(machine, &gone);
+    }
+    let again = open_direct(&carol, &erin_id);
+    assert_ne!(again, lost, "the server cannot go on with what it lost");
+    say(&carol, &again, "where were we");
+    hears_once(&erin, "where were we");
+
+    // Once Carol's daemon was back, the operator knows her and can remove her.
+    let expel = ["enroll", "--expel", &carol_id];
+    let deadline = Instant::now() + Duration::from_secs(150);
+    while new.machine.rtk(&expel)["reply"]["outcome"] != "ceremony-required" {
+        assert!(Instant::now() < deadline, "{}", new.machine.rtk(&expel));
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    new.machine.expel(&carol_id);
+    // And the server can be lost once more.
+    let to = ["--to", text(&heads)];
+    let deadline = Instant::now() + Duration::from_secs(150);
+    loop {
+        let (copied, said) = step(&new.machine, "heads", &new.directory, &to);
+        if copied {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{said}");
+        std::thread::sleep(Duration::from_secs(2));
+    }
+
+    // The old machine turns up again. It is told that it is not the server any more, and what it
+    // tried changes nothing for the one that is.
+    running.stop();
+    let run = ["server", "run", "--dir", text(&old.directory)];
+    let said = refuses(&old.machine, rtkd(), &run);
+    assert!(said.contains("went on without it"), "{said}");
+    let running = new.run();
+    say(&ada, &space, "the old one came and went");
+    hears_once(&bob, "the old one came and went");
+
+    for service in [
+        ada_daemon,
+        bob_daemon,
+        carol_daemon,
+        dave_daemon,
+        erin_daemon,
+        frank_daemon,
+        running,
+    ] {
+        service.stop();
+    }
+    drop(witnesses);
+}

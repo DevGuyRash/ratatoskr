@@ -1767,7 +1767,7 @@ impl EndpointRuntime {
                 return Err(Error::refused(
                     Outcome::PolicyInputStale,
                     if state == rtk_sdk::StartupState::Synchronizing {
-                        "broker endpoint record regressed"
+                        crate::ops::DEVICE_LOSS
                     } else {
                         "endpoint requires device readmission"
                     },

@@ -36,6 +36,7 @@ pub mod notification;
 pub(crate) mod notify;
 #[cfg(all(feature = "opaque", feature = "notify"))]
 pub(crate) use notify::saved_preferences;
+pub(crate) use recovery::DEVICE_LOSS;
 mod custodian;
 mod org_root;
 mod recovery;

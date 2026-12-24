@@ -311,7 +311,7 @@ async fn init(setup: Setup) -> Result<()> {
         Some(store) => (
             format!("in the object store at {store}"),
             format!(
-                "If the disk is lost, the server can come back from four things. Keep all of them away from it: the journals in the object store, two or more independent witnesses (rtkd server witnesses), a backup (rtkd server backup) made after those were added, and what they signed last (rtkd server heads --dir {}), copied often. {} is a copy of the store's credential: remove the file you made it from.",
+                "If the disk is lost, the server can come back from four things. Keep all of them away from it: the journals in the object store, two or more independent witnesses (rtkd server witnesses), a backup (rtkd server backup) made after those were added, and what they signed last (rtkd server heads --dir {}), copied often. The store holds no messages: those since the last backup are lost with the disk, so back up often. {} is a copy of the store's credential: remove the file you made it from.",
                 setup.directory.display(),
                 layout.broker().join("object-store.credentials").display(),
             ),
@@ -496,7 +496,7 @@ fn restore(from: &Path, dir: &Path, witnessed: Option<&Path>) -> Result<()> {
     };
     if layout.journal_store()?.is_some() {
         println!(
-            "The copy is in {dir}. It may miss what happened after it was made, such as revocations.\n\n{why}Next, if the original is gone for good: rtkd server resume --dir {dir} --original-is-gone. It looks in the journals in the object store for what is missing. Without it members can only read here."
+            "The copy is in {dir}. It may miss what happened after it was made, such as revocations. Messages sent since then are lost, and members who hold some of them are told so.\n\n{why}Next, if the original is gone for good: rtkd server resume --dir {dir} --original-is-gone. It looks in the journals in the object store for what is missing. Without that members can only read here. The original can't be used any more afterwards."
         );
         return Ok(());
     }
@@ -528,13 +528,13 @@ async fn resume(dir: &Path, original_is_gone: bool) -> Result<()> {
         unwitnessed = match resumed.unwitnessed {
             0 => String::new(),
             count => format!(
-                "\n\nFor {count} parts of the journals there is no word of the witnesses yet, because they are newer than your copy of the heads. Those are whole as far as the object store shows."
+                "\n\nParts of the journals that are newer than your copy of the heads: {count}. Only the object store vouches for them, and no witness."
             ),
         },
         unknown = match resumed.unknown_members {
             0 => String::new(),
             count => format!(
-                "\n\n{count} members were enrolled after the backup. They can go on. Your daemon learns of each when that member's daemon is connected again, and only then can you expel them."
+                "\n\nEnrolled after the backup: {count}. They can go on. Your daemon learns of each when that member's daemon is connected again, and only then can you expel them."
             ),
         },
     );
