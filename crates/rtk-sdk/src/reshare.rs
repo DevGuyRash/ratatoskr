@@ -25,7 +25,9 @@ use rtk_proto::{
     Audience, ControlPayload, DerivativeValue, ExternalPayload, Payload, SealedBody,
     SignedAnnotation, SignedHeader,
 };
-use rtk_types::{Kind, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
+use rtk_types::{
+    Kind, MessageRef, Outcome, PrincipalId, RequestId, RetentionClass, SpaceId, Timestamp,
+};
 
 use crate::endpoint::{Ctx, Endpoint};
 use crate::outbox::{self, Compose, OutboxId};
@@ -48,14 +50,16 @@ pub struct Provenance {
     pub author_verified: bool,
 }
 
-/// The thread a message announces with its title (§6.1). Sharing that message is how a newcomer
+/// The thread a message announces with its title and its own retention (§6.1). Sharing that message is how a newcomer
 /// learns the title of a thread older than its admission.
-fn announced(body: &SealedBody) -> Result<Option<space::ThreadAnnouncement>> {
+fn announced(
+    body: &SealedBody,
+) -> Result<Option<(space::ThreadAnnouncement, Option<RetentionClass>)>> {
     match &body.payload {
         Payload::Control(ControlPayload::Domain { name, body })
             if name == space::THREAD_CONTROL || name == space::RETAINED_THREAD_CONTROL =>
         {
-            space::decode_thread(name, body).map(Some)
+            space::decode_retained_thread(name, body).map(Some)
         }
         _ => Ok(None),
     }
@@ -229,7 +233,13 @@ pub(crate) fn record(
         crate::derivation::record_copy(ctx, source, copy)?;
     }
     if let Some(announcement) = announced(&inner)? {
-        space::record_shared_thread(ctx.tx, copy.space, &announcement, source, copy)?;
+        crate::space_management::record_shared_thread(
+            ctx.tx,
+            copy.space,
+            &announcement,
+            source,
+            copy,
+        )?;
     }
     Ok(())
 }

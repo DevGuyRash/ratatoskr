@@ -13,11 +13,16 @@ use std::sync::Arc;
 use common::{Member, Pki, WAIT, eventually, introduce, join};
 use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_policy::SpaceTemplate;
-use rtk_proto::{Audience, HeaderBurnClass, Payload, PrincipalKind, ReceiptKind, TextPayload};
-use rtk_sdk::{ActivationEnd, BrokerClient, Compose, InboxState, RequestSpec, SpaceKind};
+use rtk_proto::{
+    AndonControl, Audience, ConsentAction, ConsentDecision, ConsentRule, ConsentScope,
+    ConsentSubject, HeaderBurnClass, Payload, PrincipalKind, ReceiptKind, TextPayload,
+};
+use rtk_sdk::{
+    ActivationEnd, AndonScope, BrokerClient, Compose, InboxState, RequestSpec, SpaceKind,
+};
 use rtk_types::{
-    BurnClass, BurnTrigger, DurationMs, HasOutcome, MessageRef, Outcome, SpaceId, ThreadId,
-    WakeLevel, WakeTier,
+    BurnClass, BurnTrigger, DurationMs, HasOutcome, MessageRef, Outcome, RequestId, SpaceId,
+    ThreadId, WakeLevel, WakeTier,
 };
 
 struct Pair {
@@ -103,6 +108,38 @@ impl Pair {
 
     async fn wakes(&self, text: &str) -> MessageRef {
         self.sends(self.text(text, WakeLevel::Normal)).await
+    }
+
+    /// Alice asks Bob to do something, with a wake.
+    async fn asks(&self) -> (RequestId, MessageRef) {
+        let alice = &self.alice.endpoint;
+        let capability = alice
+            .grant_capability(
+                self.space,
+                alice.device_key(),
+                [rtk_policy::Right::new("send").unwrap()].into(),
+                DurationMs::from_hours(2),
+            )
+            .await
+            .unwrap();
+        let (outbox, request) = alice
+            .request(RequestSpec {
+                space: self.space,
+                thread: self.thread,
+                op: "send".into(),
+                args: Vec::new(),
+                capability,
+                deadline: self.pki.now().saturating_add(DurationMs::from_hours(2)),
+                parent: None,
+                audience: Audience::ThreadSubscribers,
+                wake: WakeLevel::Normal,
+                wake_targets: [self.bob.principal].into(),
+            })
+            .await
+            .unwrap();
+        self.a.wait_accepted(outbox, WAIT).await.unwrap();
+        let message = alice.request_trace_message(request).await.unwrap();
+        (request, message)
     }
 
     /// Bob's process stops and starts again on the same store.
@@ -340,41 +377,7 @@ async fn a_run_that_never_started_costs_its_wake_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_handled_by_a_run_is_settled_by_that_run_alone_after_a_restart() {
     let mut t = Pair::new(9130).await;
-    let capability = t
-        .alice
-        .endpoint
-        .grant_capability(
-            t.space,
-            t.alice.endpoint.device_key(),
-            [rtk_policy::Right::new("send").unwrap()].into(),
-            DurationMs::from_hours(2),
-        )
-        .await
-        .unwrap();
-    let (outbox, request) = t
-        .alice
-        .endpoint
-        .request(RequestSpec {
-            space: t.space,
-            thread: t.thread,
-            op: "send".into(),
-            args: Vec::new(),
-            capability,
-            deadline: t.pki.now().saturating_add(DurationMs::from_hours(2)),
-            parent: None,
-            audience: Audience::ThreadSubscribers,
-            wake: WakeLevel::Normal,
-            wake_targets: [t.bob.principal].into(),
-        })
-        .await
-        .unwrap();
-    t.a.wait_accepted(outbox, WAIT).await.unwrap();
-    let message = t
-        .alice
-        .endpoint
-        .request_trace_message(request)
-        .await
-        .unwrap();
+    let (request, message) = t.asks().await;
     t.held(message).await;
     let open = t.bob.endpoint.open_requests(16).await.unwrap();
     assert_eq!(open.len(), 1);
@@ -581,6 +584,106 @@ async fn a_wake_that_joined_one_the_agent_already_took_is_due_itself() {
         .await
         .unwrap();
     assert!(bob.take_wakes(16).await.unwrap().is_empty());
+    t.close().await;
+}
+
+/// PRD §11.5: a briefing assembled after a wake was taken may already show a message that came
+/// meanwhile. The agent is not started or held up for it once more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joined_wake_a_briefing_already_showed_starts_nothing() {
+    let t = Pair::new(9200).await;
+    let bob = &t.bob.endpoint;
+    let first = t.wakes("first").await;
+    assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [first]);
+    t.broker.grant_no_wake(1);
+    let along = t.wakes("came before the briefing").await;
+    bob.presented(vec![first, along], vec![], WakeTier::B)
+        .await
+        .unwrap();
+    assert!(bob.take_wakes(16).await.unwrap().is_empty());
+    assert_eq!(t.state(along).await, InboxState::InboxOnly);
+
+    // The same for a run, which has shown nothing for certain until it ends.
+    t.clock.advance(DurationMs::from_secs(3));
+    let next = t.wakes("next").await;
+    let (run, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
+    assert_eq!(messages(&wakes), [next]);
+    t.broker.grant_no_wake(1);
+    let along = t.wakes("came before the run").await;
+    bob.start_activation(run, vec![next, along]).await.unwrap();
+    assert!(bob.take_wakes(16).await.unwrap().is_empty());
+    bob.finish_activation(run, ActivationEnd::Completed)
+        .await
+        .unwrap();
+    assert!(bob.prepare_activation(16).await.unwrap().is_none());
+    t.close().await;
+}
+
+/// The briefing of a wake says nothing of a space that is paused (PRD §14.5), so a joined wake
+/// waiting there is still due when the pause ends, whatever the agent was woken for meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joined_wake_outlasts_a_pause_of_its_space() {
+    let t = Pair::new(9210).await;
+    let (alice, bob) = (&t.alice.endpoint, &t.bob.endpoint);
+    let other = alice
+        .create_space(t.pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&t.pki, &t.alice, &t.a, &t.bob, other).await;
+    let first = t.wakes("first").await;
+    assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [first]);
+    t.broker.grant_no_wake(1);
+    let waits = t.wakes("waits").await;
+    let pause = async |raised: bool| {
+        let (scope, control) = (AndonScope::Space, AndonControl::PauseDispatch);
+        let id = alice.andon(t.space, scope, control, raised).await.unwrap();
+        t.a.wait_accepted(id, WAIT).await.unwrap();
+        eventually(bob, || async {
+            bob.andons(t.space).await.unwrap().is_empty() != raised
+        })
+        .await;
+    };
+    pause(true).await;
+    let mut elsewhere = t.text("elsewhere", WakeLevel::Normal);
+    elsewhere.space = other;
+    elsewhere.thread = alice.space_info(other).await.unwrap().main_thread;
+    let elsewhere = t.sends(elsewhere).await;
+    assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [elsewhere]);
+    assert_eq!(t.state(waits).await, InboxState::Pending);
+    pause(false).await;
+    assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [waits]);
+    t.close().await;
+}
+
+/// The broker does not know that a message will be refused here, and joins later wakes to its
+/// grant all the same. What joined it is due (PRD §11.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_that_joined_a_refused_message_is_due() {
+    let t = Pair::new(9220).await;
+    let bob = &t.bob.endpoint;
+    let refuse = ConsentRule::new(
+        ConsentSubject::Anyone,
+        ConsentAction::Dispatch,
+        ConsentDecision::Deny,
+        None,
+        ConsentScope::Global,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    let keep = [
+        ConsentAction::Contact,
+        ConsentAction::Admission,
+        ConsentAction::Wake,
+    ];
+    t.bob.narrow_consent(&t.pki, vec![refuse], &keep).await;
+    let (_, refused) = t.asks().await;
+    t.broker.grant_no_wake(1);
+    let joined = t.wakes("joined").await;
+    assert!(bob.inbox_entry(refused).await.unwrap().is_none());
+    assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [joined]);
     t.close().await;
 }
 

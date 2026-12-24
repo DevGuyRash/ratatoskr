@@ -1511,10 +1511,19 @@ pub(crate) struct RetainedThreadAnnouncement {
 }
 
 pub(crate) fn decode_thread(name: &str, body: &[u8]) -> Result<ThreadAnnouncement> {
+    Ok(decode_retained_thread(name, body)?.0)
+}
+
+/// The announcement, and the thread's own retention if it has one.
+pub(crate) fn decode_retained_thread(
+    name: &str,
+    body: &[u8],
+) -> Result<(ThreadAnnouncement, Option<RetentionClass>)> {
     match name {
-        THREAD_CONTROL => Ok(rtk_codec::from_slice(body)?),
+        THREAD_CONTROL => Ok((rtk_codec::from_slice(body)?, None)),
         RETAINED_THREAD_CONTROL => {
-            Ok(rtk_codec::from_slice::<RetainedThreadAnnouncement>(body)?.announcement)
+            let value: RetainedThreadAnnouncement = rtk_codec::from_slice(body)?;
+            Ok((value.announcement, Some(value.retention)))
         }
         _ => Err(Outcome::TargetMismatch.into()),
     }
@@ -5535,26 +5544,6 @@ fn title(ctx: &Ctx<'_>, space: SpaceId, thread: ThreadId) -> Result<Option<Strin
         return Ok(Some(announcement.title));
     }
     Ok(crate::mention::in_use(ctx.tx, space, thread)?.then(String::new))
-}
-
-/// Take the title of a thread from `copy`, in which a member shared the announcement `original`
-/// (§7.3). A thread that has a title here keeps it.
-pub(crate) fn record_shared_thread(
-    tx: &Tx<'_>,
-    space: SpaceId,
-    announcement: &ThreadAnnouncement,
-    original: rtk_types::MessageRef,
-    copy: rtk_types::MessageRef,
-) -> Result<()> {
-    let key = thread_key(space, announcement.thread);
-    if tx.exists(kind::THREAD, &key)? {
-        return Ok(());
-    }
-    // The members' locators name the original (§6.12).
-    if !tx.exists(kind::THREAD_ORIGIN, &key)? {
-        tx.put(kind::THREAD_ORIGIN, &key, &original)?;
-    }
-    record_thread(tx, space, &rtk_codec::to_vec(announcement)?, copy)
 }
 
 /// Record a thread announcement.

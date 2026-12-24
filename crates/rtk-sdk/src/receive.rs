@@ -1697,6 +1697,9 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             }
             queue_report(ctx, &report)?;
             reports.push(report);
+            if !history_only {
+                crate::activation::granted(ctx.tx, &statement)?;
+            }
             follow_chain(ctx, &annotation, &header, before)?;
             // What a signed header states holds for every member, whoever may read the body.
             let device = header.statement.sender_device;

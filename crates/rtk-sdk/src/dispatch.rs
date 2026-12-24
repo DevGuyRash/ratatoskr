@@ -1293,13 +1293,13 @@ pub(crate) fn next(
             match result {
                 Gate::Dispatch(dispatched) => {
                     entry.state = InboxState::Dispatched(dispatched.level);
-                    crate::activation::take(ctx.tx)?;
+                    crate::activation::take(ctx)?;
                     store_entry(ctx.tx, &entry)?;
                     return Ok(Pass::Dispatched(dispatched));
                 }
                 Gate::Wake(woken) => {
                     entry.state = InboxState::Dispatched(woken.evidence.level());
-                    crate::activation::take(ctx.tx)?;
+                    crate::activation::take(ctx)?;
                     store_entry(ctx.tx, &entry)?;
                     return Ok(Pass::Woken(woken));
                 }
