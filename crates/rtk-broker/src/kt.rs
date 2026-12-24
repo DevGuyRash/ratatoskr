@@ -37,6 +37,9 @@ use crate::keys::BrokerKeys;
 use crate::space::run_compute;
 use crate::wire::{decode, encode};
 
+/// The log, in the state directory.
+pub(crate) const DATABASE: &str = "kt.db";
+
 /// One publication in the authority journal.
 ///
 /// The journal's store may be somebody else's, and the hash chain takes no secret, so a record is
@@ -256,6 +259,33 @@ impl KtLog {
                 .map_err(|_| BrokerError::not_found())
         })
     }
+}
+
+/// The principals that the log of the stopped broker of `config` lists with a device: an ended
+/// identity has none left. A restored log is worth asking only once a start found it complete.
+pub fn logged_principals(
+    config: &crate::BrokerConfig,
+) -> BrokerResult<std::collections::BTreeSet<PrincipalId>> {
+    let directory = &config.state.dir;
+    let keys = BrokerKeys::load_or_create(directory, crate::KT_KEY_NAME)?;
+    let log = KtLog::open(
+        &directory.join(DATABASE),
+        crate::KT_ORIGIN,
+        keys.kt_vrf(),
+        false,
+    )?;
+    let mut listed = std::collections::BTreeSet::new();
+    for (_, update) in log.with(|log| Ok(log.updates(1)?))? {
+        let LookupIdentifier::Principal(principal) = update.identifier else {
+            continue;
+        };
+        if update.entry.devices.is_empty() {
+            listed.remove(&principal);
+        } else {
+            listed.insert(principal);
+        }
+    }
+    Ok(listed)
 }
 
 /// The log's own journal scope. A cluster's brokers share their journals but each hosts its own

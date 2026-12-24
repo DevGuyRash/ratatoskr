@@ -117,6 +117,13 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     if let Err(error) = resume_expulsions(runtime).await {
         tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "cut-off expulsions were not finished");
     }
+    // Before the authority goes through those it certified: whom it enrolled and forgot, because it
+    // was put back from a copy (§19), is one of them again.
+    if authority.is_some()
+        && let Err(error) = meet_logged(runtime, &client).await
+    {
+        tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "members enrolled after the copy was made were not looked for");
+    }
     let published = maintain_with(runtime.endpoint(), &client, authority.as_ref()).await;
     // Where a recovered device removed this one, the broker still says so, and until when this one
     // can object. `rtk daemon status` and every other command then tell the person.
@@ -174,6 +181,18 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
         register_recovery(runtime).await;
     }
     published
+}
+
+async fn meet_logged(runtime: &EndpointRuntime, client: &BrokerClient) -> Result<()> {
+    let missing = runtime
+        .endpoint()
+        .meet_logged(client, &runtime.kt_reader().await?)
+        .await
+        .map_err(domain)?;
+    if missing > 0 {
+        tracing::info!(target: "rtk_service", missing, "members enrolled after the copy was made did not show themselves yet");
+    }
+    Ok(())
 }
 
 /// Name this device's recovery signer to an authority that is not this daemon, if it has one to

@@ -721,11 +721,17 @@ impl Endpoint {
         let proof = crate::transparency::look_up(&kt.network, &kt.broker, request)
             .await?
             .ok_or(SdkError::Outcome(Outcome::TargetUnavailable))?;
+        self.meet(client, proof).await.map_err(nowhere)?;
+        self.resolve_known_handle(handle).await
+    }
+
+    /// Learn who the principal of `proof`, the log's answer about it, is: from the card one of its
+    /// devices left at the broker.
+    pub(crate) async fn meet(&self, client: &BrokerClient, proof: facts::KtProof) -> Result<()> {
         let principal = proof.lookup.entry.principal;
         let cards: IntroductionCards = client
             .request(&IntroductionCardRead { principal }, WAIT)
-            .await
-            .map_err(nowhere)?;
+            .await?;
         let mut facts = self
             .run_changed(move |ctx| {
                 for (_, card) in cards.cards {
@@ -738,8 +744,7 @@ impl Endpoint {
             })
             .await?;
         facts.kt.push(proof);
-        self.record_principal(facts).await?;
-        self.resolve_known_handle(handle).await
+        self.record_principal(facts).await
     }
 
     /// Withdraw what this device sent `recipient` about `space`: nothing it answers from now on is

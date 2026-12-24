@@ -237,6 +237,7 @@ mod reputation;
 mod request;
 mod request_close;
 mod reshare;
+mod resumption;
 pub use reshare::Provenance;
 mod request_lifecycle;
 mod safety;
