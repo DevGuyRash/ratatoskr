@@ -71,6 +71,7 @@ case "$*" in
     exec "$REAL_CARGO" "$@"
     ;;
   'tree --offline --locked --package '*) exit 0 ;;
+  'tree --locked --workspace '*) exec "$REAL_CARGO" "$@" ;;
   'auditable build'*)
     echo 'auditable command reached' >&2
     [ "${FAKE_CI_MODE:-0}" = 1 ] || exit 23
@@ -91,7 +92,7 @@ case "$*" in
     for argument in "$@"; do binary="$argument"; done
     printf "Found 'cargo auditable' data in %s (fake)\n" "$binary" >&2
     ;;
-  'deny '*|'clippy '*|'build --locked --package rtkd --no-default-features'|'tree '*|'test --locked --workspace --message-format=json'|'test --locked -p '* )
+  'deny '*|'clippy '*|'build --locked --package rtkd --no-default-features'|'tree '*|'test --locked --no-fail-fast '* )
     [ "${FAKE_CI_MODE:-0}" = 1 ] || { echo 'unexpected invocation' >&2; exit 99; }
     ;;
   *) echo 'unexpected invocation' >&2; exit 99 ;;
@@ -126,11 +127,8 @@ esac
             )
             .output()
             .unwrap();
-        assert_eq!(
-            output.status.success(),
-            command == "ci" && failure.is_empty(),
-            "{command}: {output:?}"
-        );
+        // This Cargo runs no test program, and the verdict notices.
+        assert!(!output.status.success(), "{command}: {output:?}");
         if matches!(command, "vendor" | "auditable") {
             assert!(
                 String::from_utf8_lossy(&output.stderr)
@@ -159,10 +157,15 @@ esac
                 "CI must enforce the recorded DCO baseline: {output:?}"
             );
             let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("rtk-sdk.test.archives: did not run")
+                    && stderr.contains("rtkd-core.lib.rtkd_core.all-features: did not run"),
+                "{output:?}"
+            );
             if !failure.is_empty() {
                 assert!(stderr.contains("release blocked"), "{output:?}");
                 let calls = std::fs::read_to_string(&log).unwrap();
-                assert!(calls.contains("test --locked --workspace --message-format=json"));
+                assert!(calls.contains("test --locked --no-fail-fast --workspace "));
                 assert_eq!(calls.contains("auditable build"), failure == "audit");
                 assert!(
                     !dir.path()
@@ -182,12 +185,6 @@ esac
     }
     let invocations = std::fs::read_to_string(&log).unwrap();
     let lines = invocations.lines().collect::<Vec<_>>();
-    let position = |needle: &str| {
-        lines
-            .iter()
-            .position(|line| line == &needle)
-            .unwrap_or_else(|| panic!("missing cargo invocation {needle:?}: {invocations}"))
-    };
     let position_start = |needle: &str| {
         lines
             .iter()
@@ -204,7 +201,7 @@ esac
     let auditable = position_start(
         "auditable build --offline --locked --package rtk-cli --bin rtk --features  --release --message-format=json --config ",
     );
-    let workspace_tests = position("test --locked --workspace --message-format=json");
+    let workspace_tests = position_start("test --locked --no-fail-fast --workspace ");
     assert!(vendor < deny, "vendor must precede deny: {invocations}");
     assert!(
         deny < auditable,
@@ -214,16 +211,14 @@ esac
         auditable < workspace_tests,
         "auditable must precede tests: {invocations}"
     );
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.starts_with("clippy --locked --workspace --all-targets"))
-    );
+    assert!(lines.iter().any(|line| line.starts_with(
+        "clippy --locked --workspace --all-targets --keep-going --config build.warnings=\"deny\""
+    )));
     assert!(
         lines
             .iter()
             .any(|line| line
-                .starts_with("clippy --locked -p rtkd-core --all-targets --all-features"))
+                .starts_with("clippy --locked -p rtkd-core --all-features --all-targets"))
     );
 }
 

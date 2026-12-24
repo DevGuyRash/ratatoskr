@@ -1,76 +1,324 @@
-# Private repository: manual dispatch only; automatic CI is disabled until explicitly re-enabled.
-# Use an ephemeral, unprivileged runner prepared with PostgreSQL 18, QEMU and open /dev/kvm (rtk-e2e system_install), the pinned Rust toolchain,
-# network access to locked Cargo dependencies, cargo-deny, cargo-auditable, cargo-audit (binary-scanning), cargo-vet, and a current advisory DB.
-# No system tools are installed by this workflow. Missing prerequisites fail closed.
+# The check of the repository, `cargo xtask ci`, in parts that GitHub's own machines run side by side (xtask/README.md).
+# It starts by hand, or by a push to a branch named here; never for a pull request, and never on a machine of ours: the repository is public.
+# It holds no secret and may only read. Each part comes from xtask/src/ci.rs; the verdict fails when a part or a test program did not run.
 # JSON flow syntax is valid YAML and lets xtask test the workflow without adding a YAML parser.
-# Same-repository contributions only; the runner must remain ephemeral and unprivileged.
-# Action pins: actions/checkout v4.2.2; actions/upload-artifact v4.6.2.
+# Action pins: actions/checkout v7.0.1; taiki-e/install-action v2.91.7; actions/upload-artifact v7.0.2; actions/download-artifact v8.0.2.
 {
   "name": "Ratatoskr CI",
   "on": {
-    "workflow_dispatch": {}
+    "workflow_dispatch": {
+      "inputs": {
+        "tests": {
+          "description": "Instead of the whole check: a JSON list with one entry for each machine, \"ci PART\" or cargo test arguments with NAME=value before them for the environment",
+          "type": "string",
+          "default": "[]"
+        },
+        "commit": {
+          "description": "The commit those tests are for",
+          "type": "string",
+          "default": ""
+        },
+        "build": {
+          "description": "Arguments of a cargo build to run before them",
+          "type": "string",
+          "default": ""
+        },
+        "windows": {
+          "description": "Instead of the whole check: the first use on Windows",
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "push": {
+      "branches": [
+        "ci/github"
+      ]
+    }
   },
   "permissions": {
     "contents": "read"
   },
   "concurrency": {
-    "group": "ci-${{ github.event.pull_request.number || github.ref }}",
-    "cancel-in-progress": true
+    "group": "ci-${{ ((inputs.tests || '[]') != '[]' || inputs.windows) && github.run_id || github.ref }}",
+    "cancel-in-progress": false
+  },
+  "defaults": {
+    "run": {
+      "shell": "bash"
+    }
+  },
+  "env": {
+    "RTK_ALLOW_SKIP_PG": "0",
+    "RTK_CI_PROGRAM_MINUTES": "45",
+    "CARGO_TARGET_DIR": "target",
+    "CARGO_INCREMENTAL": "0",
+    "CARGO_BUILD_JOBS": "4",
+    "CARGO_PROFILE_DEV_DEBUG": "0",
+    "CARGO_TERM_COLOR": "never"
   },
   "jobs": {
-    "ci": {
-      "runs-on": [
-        "self-hosted",
-        "linux",
-        "x64",
-        "ratatoskr-ci-postgres18"
-      ],
-      "timeout-minutes": 90,
-      "defaults": {
-        "run": {
-          "shell": "bash"
+    "part": {
+      "name": "${{ matrix.part }}",
+      "runs-on": "ubuntu-24.04",
+      "timeout-minutes": 150,
+      "strategy": {
+        "fail-fast": false,
+        "matrix": {
+          "part": [
+            "gates",
+            "lint-1-of-2",
+            "lint-2-of-2",
+            "programs-1-of-5",
+            "programs-2-of-5",
+            "programs-3-of-5",
+            "programs-4-of-5",
+            "programs-5-of-5",
+            "tests-1-of-9",
+            "tests-2-of-9",
+            "tests-3-of-9",
+            "tests-4-of-9",
+            "tests-5-of-9",
+            "tests-6-of-9",
+            "tests-7-of-9",
+            "tests-8-of-9",
+            "tests-9-of-9",
+            "all-features-1-of-5",
+            "all-features-2-of-5",
+            "all-features-3-of-5",
+            "all-features-4-of-5",
+            "all-features-5-of-5"
+          ]
         }
-      },
-      "env": {
-        "RTK_ALLOW_SKIP_PG": "0",
-        "CARGO_TARGET_DIR": "target",
-        "RUSTUP_AUTO_INSTALL": "0"
       },
       "steps": [
         {
-          "name": "Check out contribution with complete history",
-          "uses": "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+          "name": "Check out with complete history",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
             "fetch-depth": 0,
-            "persist-credentials": false,
-            "ref": "${{ github.event.pull_request.head.sha || github.sha }}"
+            "persist-credentials": false
           }
         },
         {
-          "name": "Verify prepared tools and PostgreSQL 18",
-          "run": "set -euo pipefail\n[[ \"$(id -u)\" != 0 ]] || { echo 'PostgreSQL tests require an unprivileged runner' >&2; exit 1; }\npg_dir=\"$(pg_config --bindir)\"\nexport PATH=\"${pg_dir}:$PATH\"\nfor tool in postgres initdb pg_ctl pg_basebackup psql; do\n  version=\"$(\"${pg_dir}/${tool}\" --version)\"\n  [[ \"$version\" == *\"(PostgreSQL) 18.\"* ]] || { echo \"PostgreSQL 18 required: $tool\" >&2; exit 1; }\ndone\nprintf '%s\n' \"$pg_dir\" >> \"$GITHUB_PATH\"\nprintf 'RTK_PG_BIN=%s\n' \"$pg_dir\" >> \"$GITHUB_ENV\"\nrustc --version\ncargo deny --version\ncargo auditable --version\ncargo audit bin --help\ncargo vet --version\n"
+          "name": "Prepare PostgreSQL 18, QEMU and the sandbox",
+          "run": ".github/linux/setup.sh"
         },
         {
-          "name": "Fetch locked dependencies and refresh advisory databases",
-          "run": "set -euo pipefail\ncargo fetch --locked\ncargo deny fetch db\nadvisory_dir=\"${CARGO_HOME:-$HOME/.cargo}/advisory-db\"\nif [[ -d \"$advisory_dir/.git\" ]]; then\n  git -C \"$advisory_dir\" pull --ff-only\nelse\n  git clone --depth=1 https://github.com/RustSec/advisory-db.git \"$advisory_dir\"\nfi\n"
-        },
-        {
-          "name": "Run all workspace gates",
-          "run": "cargo xtask ci"
-        },
-        {
-          "name": "Retain inventory and evidence, including failed runs",
-          "if": "always()",
-          "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+          "name": "Install the supply-chain tools",
+          "uses": "taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b",
           "with": {
-            "name": "ci-evidence",
-            "path": "${{ env.CARGO_TARGET_DIR }}/xtask-results/**\n${{ env.CARGO_TARGET_DIR }}/xtask-supply/**",
-            "if-no-files-found": "warn",
+            "tool": "cargo-deny@0.22.3,cargo-auditable,cargo-audit@0.23.0,cargo-vet@0.10.5"
+          }
+        },
+        {
+          "name": "Fetch the toolchain, locked dependencies and advisory databases",
+          "run": "set -euo pipefail\nrustup toolchain install\ncargo fetch --locked\ncargo deny fetch db\ngit clone --depth=1 https://github.com/RustSec/advisory-db.git \"${CARGO_HOME:-$HOME/.cargo}/advisory-db\"\n"
+        },
+        {
+          "name": "Run this part of the check",
+          "run": "cargo xtask ci ${{ matrix.part }}"
+        },
+        {
+          "name": "Keep its results",
+          "if": "always()",
+          "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+          "with": {
+            "name": "results-${{ matrix.part }}",
+            "path": "target/xtask-results/**\ntarget/xtask-supply/**",
+            "if-no-files-found": "error",
             "retention-days": 7
           }
         }
       ],
-      "if": "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+      "if": "${{ (inputs.tests || '[]') == '[]' && !inputs.windows }}"
+    },
+    "verdict": {
+      "needs": "part",
+      "if": "${{ always() && (inputs.tests || '[]') == '[]' && !inputs.windows }}",
+      "runs-on": "ubuntu-24.04",
+      "timeout-minutes": 30,
+      "steps": [
+        {
+          "name": "Check out with complete history",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "fetch-depth": 0,
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Fetch the toolchain and locked dependencies",
+          "run": "set -euo pipefail\nsudo apt-get update\nsudo apt-get install -y --no-install-recommends lld\nrustup toolchain install\ncargo fetch --locked\n"
+        },
+        {
+          "name": "Collect the results of every part",
+          "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+          "with": {
+            "pattern": "results-*",
+            "path": "target/parts"
+          }
+        },
+        {
+          "name": "Judge the whole check",
+          "run": "cargo xtask ci verdict target/parts"
+        },
+        {
+          "name": "Show the table",
+          "if": "always()",
+          "run": "cat target/xtask-results/results.md >> \"$GITHUB_STEP_SUMMARY\""
+        },
+        {
+          "name": "Keep the table and every output",
+          "if": "always()",
+          "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+          "with": {
+            "name": "verdict",
+            "path": "target/xtask-results/**\n!target/xtask-results/binaries/**",
+            "if-no-files-found": "error",
+            "retention-days": 30
+          }
+        }
+      ]
+    },
+    "chosen": {
+      "name": "${{ matrix.tests }}",
+      "if": "${{ (inputs.tests || '[]') != '[]' }}",
+      "runs-on": "ubuntu-24.04",
+      "timeout-minutes": 150,
+      "strategy": {
+        "fail-fast": false,
+        "matrix": {
+          "tests": "${{ fromJSON(inputs.tests || '[]') }}"
+        }
+      },
+      "steps": [
+        {
+          "name": "Check out the commit under test",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "ref": "${{ inputs.commit || github.sha }}",
+            "fetch-depth": 0,
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Check out the setup of this workflow",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "path": "ci-setup",
+            "sparse-checkout": ".github",
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Move the setup out of the checkout",
+          "run": "mv ci-setup \"$RUNNER_TEMP/ci-setup\"\n"
+        },
+        {
+          "name": "Prepare PostgreSQL 18, QEMU and the sandbox",
+          "run": "\"$RUNNER_TEMP/ci-setup/.github/linux/setup.sh\""
+        },
+        {
+          "name": "Install the supply-chain tools",
+          "if": "${{ startsWith(matrix.tests, 'ci ') }}",
+          "uses": "taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b",
+          "with": {
+            "tool": "cargo-deny@0.22.3,cargo-auditable,cargo-audit@0.23.0,cargo-vet@0.10.5"
+          }
+        },
+        {
+          "name": "Fetch the toolchain and locked dependencies",
+          "run": "set -euo pipefail\nrustup toolchain install\ncargo fetch --locked\n"
+        },
+        {
+          "name": "Fetch the advisory databases",
+          "if": "${{ startsWith(matrix.tests, 'ci ') }}",
+          "run": "set -euo pipefail\ncargo deny fetch db\ngit clone --depth=1 https://github.com/RustSec/advisory-db.git \"${CARGO_HOME:-$HOME/.cargo}/advisory-db\"\n"
+        },
+        {
+          "name": "Build what the tests start",
+          "if": "${{ inputs.build }}",
+          "env": {
+            "BUILD": "${{ inputs.build }}"
+          },
+          "run": "set -euo pipefail\nread -ra arguments <<< \"$BUILD\"\ncargo build --locked \"${arguments[@]}\"\n"
+        },
+        {
+          "name": "Run the named tests",
+          "env": {
+            "TESTS": "${{ matrix.tests }}"
+          },
+          "run": "set -euo pipefail\nread -ra words <<< \"$TESTS\"\nsettings=()\nwhile [[ \"${words[0]:-}\" =~ ^[A-Z][A-Z0-9_]*= ]]; do settings+=(\"${words[0]}\"); words=(\"${words[@]:1}\"); done\nstatus=0\nif [[ \"${words[0]:-}\" == ci ]]; then\n  cargo xtask \"${words[@]}\" 2>&1 | tee \"$RUNNER_TEMP/output.log\"\n  exit\nfi\nenv \"${settings[@]}\" cargo test --locked --no-fail-fast \"${words[@]}\" 2>&1 | tee \"$RUNNER_TEMP/output.log\" || status=$?\n# A misspelled name runs nothing, and Cargo calls that a success.\nran=\"$(awk '/^test result:/ { sum += $4 + $6 } END { print sum + 0 }' \"$RUNNER_TEMP/output.log\")\"\necho \"$ran tests ran; cargo ended with $status\" | tee -a \"$GITHUB_STEP_SUMMARY\"\n(( ran > 0 )) || { echo 'no test ran' >&2; exit 1; }\nexit \"$status\"\n"
+        },
+        {
+          "name": "Keep the output",
+          "if": "always()",
+          "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+          "with": {
+            "name": "output-${{ strategy.job-index }}",
+            "path": "${{ runner.temp }}/output.log",
+            "if-no-files-found": "warn",
+            "retention-days": 7
+          }
+        }
+      ]
+    },
+    "windows-walk": {
+      "name": "Windows: first use (${{ matrix.profile }})",
+      "if": "${{ inputs.windows }}",
+      "runs-on": "windows-2025",
+      "timeout-minutes": 120,
+      "strategy": {
+        "fail-fast": false,
+        "matrix": {
+          "profile": [
+            "debug",
+            "release"
+          ]
+        }
+      },
+      "steps": [
+        {
+          "name": "Keep line endings and long paths",
+          "run": "git config --global core.autocrlf false\ngit config --global core.longpaths true\n"
+        },
+        {
+          "name": "Check out the commit under test",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "ref": "${{ inputs.commit || github.sha }}",
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Check out the setup of this workflow",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "path": "ci-setup",
+            "sparse-checkout": ".github",
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Move the setup out of the checkout",
+          "run": "mv ci-setup \"$RUNNER_TEMP/ci-setup\"\n"
+        },
+        {
+          "name": "Prepare the machine",
+          "shell": "pwsh",
+          "run": "& \"$env:RUNNER_TEMP/ci-setup/.github/windows/setup.ps1\""
+        },
+        {
+          "name": "Build as the README says",
+          "run": "set -euo pipefail\nrustup toolchain install\ncargo build --locked ${{ matrix.profile == 'release' && '--release' || '' }} -p rtk-cli -p rtkd -p rtk-mcp\n"
+        },
+        {
+          "name": "Walk through the first use",
+          "shell": "pwsh",
+          "run": "& \"$env:RUNNER_TEMP/ci-setup/.github/windows/walk.ps1\" -Programs target/${{ matrix.profile }}"
+        }
+      ]
     }
   }
 }
