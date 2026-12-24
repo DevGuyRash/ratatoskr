@@ -543,6 +543,102 @@ async fn a_change_of_visibility_that_the_broker_takes_late_is_said_to_be_unknown
     f.close().await;
 }
 
+/// A change of Alice's that hides the space again, and that the broker fails to take while she waits.
+/// It is a commit, since it changes what members need as well.
+async fn hidden_late(f: &Fixture, a: &api::Api, needed: &[&str]) {
+    let alice = f.members[0].endpoint();
+    let before = alice.space_info(f.space).await.unwrap().policy_generation;
+    let mut hide = listed_as(f, before, "private");
+    hide.required_capabilities = Some(needed.iter().map(|cap| cap.parse().unwrap()).collect());
+    let failing = Held::failing();
+    let unknown = Outcome::OutcomeUnknown { reason: None };
+    reported(a.call::<ops::SpaceUpdate>(&hide).await, unknown);
+    drop(failing);
+}
+/// Whether `who` reads that the broker shows the space as its members decided.
+async fn shown_as_decided(f: &Fixture, who: usize, visibility: rtk_types::Discoverability) -> bool {
+    let sdk = f.members[who].endpoint();
+    let decided = sdk.space_listing(f.space).await.unwrap().visibility;
+    decided == visibility && !sdk.published_visibility_differs(f.space).await.unwrap()
+}
+
+/// The broker decides by a policy of its own whom it shows a space. When a change is finished later,
+/// maintenance gives it that policy too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_that_is_finished_later_reaches_what_the_broker_shows() {
+    use rtk_types::Discoverability::{Private, Unlisted};
+    let _serial = FAILPOINTS.lock().await;
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let alice = f.members[0].endpoint();
+    let before = alice.space_info(f.space).await.unwrap().policy_generation;
+    api::completed(
+        a.call::<ops::SpaceUpdate>(&listed_as(&f, before, "unlisted"))
+            .await,
+    );
+    assert!(shown_as_decided(&f, 0, Unlisted).await);
+    hidden_late(&f, &a, &["link.l2"]).await;
+    until(async || {
+        let _ = rtkd_core::identity::maintain(&f.members[0]).await;
+        shown_as_decided(&f, 0, Private).await && shown_as_decided(&f, 1, Private).await
+    })
+    .await;
+    a.close().await;
+    f.close().await;
+}
+
+/// Bob decides otherwise before Alice's daemon has told the broker what she had decided: his decision
+/// stands. And when he closed the space, the broker refuses her daemon for good, which gives it up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_that_is_finished_later_yields_to_a_newer_one_and_to_a_refusal() {
+    use rtk_types::Discoverability::Unlisted;
+    let _serial = FAILPOINTS.lock().await;
+    let f = Fixture::new().await;
+    let_bob_administer(&f).await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let (alice, bob) = (f.members[0].endpoint(), f.members[1].endpoint());
+    let hers = f.members[0].sequencer().await.unwrap();
+    let his = f.members[1].sequencer().await.unwrap();
+    until(async || bob.align_broker_rights(&his, f.space).await.is_ok()).await;
+    let generation = async |who: &rtk_sdk::Endpoint| {
+        let info = who.space_info(f.space).await.unwrap();
+        info.policy_generation
+    };
+    // Her change is made, and nothing tells the broker's own policy of it.
+    let finished = async |needed: &[&str]| {
+        let before = generation(alice).await;
+        hidden_late(&f, &a, needed).await;
+        until(async || {
+            alice.finish_native_changes(&hers).await.unwrap();
+            generation(alice).await > before
+        })
+        .await;
+        until(async || generation(bob).await == generation(alice).await).await;
+    };
+    let show = async || {
+        let update = listed_as(&f, generation(bob).await, "unlisted");
+        api::completed(b.call::<ops::SpaceUpdate>(&update).await);
+        until(async || shown_as_decided(&f, 0, Unlisted).await).await;
+    };
+    show().await;
+    finished(&["link.l2"]).await;
+    show().await;
+    until(async || alice.publish_finished_changes(&hers).await.unwrap() == 0).await;
+    for who in [0, 1] {
+        assert!(shown_as_decided(&f, who, Unlisted).await);
+    }
+
+    finished(&["link.l2", "locator"]).await;
+    let closed = bob.close_space(f.space).await.unwrap();
+    his.wait_accepted(closed, WAIT).await.unwrap();
+    until(async || alice.publish_finished_changes(&hers).await.unwrap() == 0).await;
+    assert!(alice.published_visibility_differs(f.space).await.unwrap());
+    a.close().await;
+    b.close().await;
+    f.close().await;
+}
+
 /// Another device of Alice's removed the first lost one before. That is no reason to leave the
 /// second in, and the recovery succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

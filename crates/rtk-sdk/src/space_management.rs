@@ -17,6 +17,9 @@ pub(crate) const CONTROL: &str = "rtk-sdk.space-policy";
 const PENDING: &str = "space-policy-pending";
 const THREAD_RETENTION: &str = "thread-retention-policy";
 const NATIVE_COMMIT: &str = "native-space-commit";
+/// By space, the change of its policy by this device that the broker has not been given yet: it reads
+/// what it enforces from [`Endpoint::publish_managed_policy`], not from the sealed change.
+const UNPUBLISHED: &str = "unpublished-space-policy";
 /// How long one round takes at most over the commits that were cut off.
 const FINISHING: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long the removal of a device from its spaces keeps whoever decided it waiting, in all of them
@@ -753,6 +756,7 @@ impl Endpoint {
             } else {
                 carrier
             };
+            ctx.tx.put(UNPUBLISHED, space.as_bytes(), &outbox)?;
             Ok((outbox, change.policy.generation))
         })
         .await
@@ -850,7 +854,7 @@ impl Endpoint {
         client: &crate::BrokerClient,
         space: SpaceId,
     ) -> Result<()> {
-        let (policy, retention) = self
+        let (policy, retention, change) = self
             .run(move |ctx| {
                 crate::contradiction::require_whole(ctx.tx, space)?;
                 let record = space::load(ctx.tx, space)?;
@@ -876,7 +880,11 @@ impl Endpoint {
                         .next()
                         .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
                 }
-                Ok((policy, record.policy.envelope()?.retention))
+                let change = match unpublished(ctx, space)? {
+                    Some((change, true)) => Some(change),
+                    _ => None,
+                };
+                Ok((policy, record.policy.envelope()?.retention, change))
             })
             .await?;
         let generation = policy.generation;
@@ -896,6 +904,9 @@ impl Endpoint {
                 )
                 .await?;
             let _: rtk_broker::wire::AuthorityAck = frame.open()?;
+            if let Some(change) = change {
+                self.settle_publication(space, change).await?;
+            }
             // Wait for the policy notice to install the acknowledged broker fence before
             // allowing subsequent writes to use it.
             loop {
@@ -917,6 +928,77 @@ impl Endpoint {
         .await
         .map_err(|_| SdkError::Outcome(Outcome::TimedOut))?
     }
+    /// Give the broker the changes of space policies that this device made and whose publication was
+    /// cut off, because the broker took the change late or the program stopped first. What is
+    /// published is the policy as it stands now, so a later decision of somebody else is kept: a
+    /// space of which this device has not read everything waits, and so does one where the broker
+    /// was given a policy that this device has not read. One that the broker refuses for good is
+    /// given up. Returns how many are left for the next time.
+    pub async fn publish_finished_changes(&self, client: &crate::BrokerClient) -> Result<usize> {
+        let mut changes = self
+            .run(|ctx| {
+                let mut changes = Vec::new();
+                for (key, _) in ctx.tx.scan::<OutboxId>(UNPUBLISHED, &[])? {
+                    let space = SpaceId::from_bytes(crate::store::exact(&key, "space key")?);
+                    if let Some((change, read)) = unpublished(ctx, space)? {
+                        changes.push((space, change, read));
+                    }
+                }
+                Ok(changes)
+            })
+            .await?;
+        let made = changes.len();
+        changes.retain(|(space, _, read)| *read && self.read_to_end().contains(space));
+        let mut left = made - changes.len();
+        for (space, change, _) in changes {
+            let Err(error) = self.publish_managed_policy(client, space).await else {
+                continue;
+            };
+            let outcome = rtk_types::HasOutcome::outcome(&error);
+            let refused = matches!(
+                outcome,
+                Outcome::PolicyDenied
+                    | Outcome::NotAdmitted
+                    | Outcome::NotFound
+                    | Outcome::BudgetDenied
+                    | Outcome::Malformed
+            );
+            tracing::warn!(target: "rtk_service", %space, %outcome, refused, "the broker was not given a changed space policy");
+            match refused {
+                true => self.settle_publication(space, change).await?,
+                false => left += 1,
+            }
+        }
+        Ok(left)
+    }
+    /// Nothing is left to publish of `change`. One that this device made since stands.
+    async fn settle_publication(&self, space: SpaceId, change: OutboxId) -> Result<()> {
+        self.run(move |ctx| {
+            if ctx.tx.get::<OutboxId>(UNPUBLISHED, space.as_bytes())? == Some(change) {
+                ctx.tx.delete(UNPUBLISHED, space.as_bytes())?;
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+/// The change of `space` that this device made and the broker was not given, and whether this device
+/// has read it where it was sequenced. `None` as well for one that was refused: it changes nothing.
+fn unpublished(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<(OutboxId, bool)>> {
+    use crate::outbox::EntryState;
+    let Some(change) = ctx.tx.get::<OutboxId>(UNPUBLISHED, space.as_bytes())? else {
+        return Ok(None);
+    };
+    let record = space::find(ctx.tx, space)?;
+    let entry = crate::outbox::load(ctx.tx, change)?;
+    Ok(match (record, entry.map(|entry| entry.state)) {
+        (None, _) | (_, None | Some(EntryState::Failed(_))) => None,
+        (Some(record), Some(EntryState::Accepted { seq, .. })) => {
+            Some((change, record.cursor >= seq))
+        }
+        _ => Some((change, false)),
+    })
 }
 
 fn check_thread_retention(policy: &SpacePolicy, retention: RetentionClass) -> Result<()> {

@@ -271,6 +271,8 @@ pub async fn maintain_with(
     let _ = endpoint.publish_quiet_hours(client).await;
     // And what members were shown of them, where that could not change yet (§13.1).
     let _ = endpoint.refresh_availability().await;
+    // A policy that the broker took late, or whose publication was cut off (§12.2).
+    let _ = endpoint.publish_finished_changes(client).await;
     // Rights that a role, a grant or its expiry changed since the sequencer was last told (§11.3).
     for space in endpoint.spaces().await.unwrap_or_default() {
         let _ = endpoint.align_broker_rights(client, space).await;
