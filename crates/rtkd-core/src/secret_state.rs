@@ -125,8 +125,6 @@ const RECORDS: &str = "secret-policies";
 const RECEIVED: &str = "secret-received";
 /// The ends of this principal's own secrets, by handle ([`End`]).
 const ENDS: &str = "secret-ends";
-/// Secrets of other principals this version did not take in.
-const DECLINED: &str = "secret-declined";
 /// Rotations awaiting their activation (§7.11 "rotate"): the active generation's record stays
 /// in place until the next one activates.
 const ROTATIONS: &str = "secret-rotations";
@@ -193,16 +191,6 @@ pub(crate) fn all_ends(state: &Path) -> Result<Vec<(SecretHandleId, End)>> {
 pub(crate) fn require_not_ended(state: &Path, handle: SecretHandleId) -> Result<()> {
     match load_end(state, handle)? {
         Some(_) => Err(over()),
-        None => Ok(()),
-    }
-}
-pub(crate) fn decline(state: &Path, handle: SecretHandleId) -> Result<()> {
-    save_in(state, DECLINED, handle, &true)
-}
-/// Say why there is no secret `handle` here, where somebody else sent one.
-pub(crate) fn require_not_declined(state: &Path, handle: SecretHandleId) -> Result<()> {
-    match load_from::<bool>(state, DECLINED, handle)? {
-        Some(_) => crate::secret_sharing::with_others(),
         None => Ok(()),
     }
 }
@@ -527,7 +515,6 @@ impl Usable {
                 issuer: received.issuer,
             });
         }
-        require_not_declined(state, handle)?;
         let record = load(state, handle)?;
         if !record.policy.recipients.iter().any(|r| r.principal == me) {
             return Err(Error::refused(

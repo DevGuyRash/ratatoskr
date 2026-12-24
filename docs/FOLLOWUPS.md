@@ -329,8 +329,8 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 
 ## Secrets and custodians
 
-- **A secret goes to its creator's own devices only** (PRD §7.11; `with_others` in `rtkd-core/src/secret_sharing.rs`). Giving one to somebody else is built, and how it ends for them as well. It stays closed until a review has read that. *By hand:* give each person or agent a credential of its own. When it opens, these limits hold, each with a typed refusal:
-  - **Two people with ordinary installs cannot share yet.** The custodian of an ordinary install runs under the same account as the agents (SC-3), and the PRD lets no secret that agents must not read go there (`unsupported-for-recipient`). Whoever receives one needs the system install on Linux, and whoever gives one needs an ordinary install, because an installed custodian gives none away (next line). The tests take a remote custodian as standing on another machine. None has a recipient with an installed one.
+- **Limits of giving a secret to somebody else** (PRD §7.11; `rtkd-core/src/ops/secret/recipients.rs`, `rtkd-core/src/secret_reception.rs`). Each has a typed refusal. *By hand:* give each person or agent a credential of its own.
+  - **Two people with ordinary installs cannot share yet.** The custodian of an ordinary install runs under the same account as the agents (SC-3), and the PRD lets no secret that agents must not read go there (`unsupported-for-recipient`). Whoever receives one needs a custodian apart from their agents, today the system install on Linux. The tests take a remote custodian as standing on another machine. None has a recipient with an installed one.
   - A custodian that stands apart from its endpoint (SC-2, SC-1) lets no value out to a key that endpoint names ([below](#rtk-secrets)).
   - A secret waits (`policy-input-stale`) once the device that made it has been off for three days, or has a clock that is far off. No other device of its creator can speak for it.
   - A secret is taken in only on a device in the space it was created in, and ends when that device or the creator's leaves it.

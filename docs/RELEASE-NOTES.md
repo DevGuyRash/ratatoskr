@@ -69,7 +69,7 @@ No run through the shipped programs had passed for these when this was written. 
 ### What is missing
 
 - **Joining a space, or enrolling, by a link.** Both answer `capability-absent`. Invite people by their ID or name, and enroll them with an invitation file. Links to text you share, and drop boxes, are not affected.
-- **Sharing a secret with somebody else.** A secret stays on its creator's own devices. Once sharing is switched on, whoever receives a secret needs the system install on Linux, which keeps it from the agents of their account. Two people with ordinary installs cannot share yet.
+- **Sharing a secret with somebody on an ordinary install.** Whoever receives one needs a custodian apart from their agents, today the system install on Linux. Two people with ordinary installs cannot share yet. When you take a shared secret back, the others stop within 5 minutes. A server that hides this from them on purpose can keep them going for up to 72 hours, or until the secret expires if you took it back on another device than the one you shared it from. To be certain, change the credential at the service that issued it.
 - **A space with members on the servers of two organizations.**
 - **Telephones in calls,** and calls on Windows.
 - **Matrix and Telegram.**
