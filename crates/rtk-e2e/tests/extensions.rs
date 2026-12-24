@@ -2841,3 +2841,233 @@ async fn instances_installed_at_once_each_keep_their_own_declaration() {
         assert!(names.contains(destination), "{destination} in {names:?}");
     }
 }
+
+/// The one call of [`network_module`] as an E2 operation, whose outcome the operator says is
+/// looked up under `lookup` for `retention` (PRD §10.2, §16.4).
+fn e2_module(url: &str, lookup: &str, retention: DurationMs) -> ExtensionPackage {
+    let plain = network_module(&[("pinned", url, 4096)], &[origin_of(url)], b'e', &[200]);
+    let mut definition = plain.manifest;
+    let operation = &mut definition.operations[0];
+    operation.effect_class = Some(EffectClass::E2);
+    operation.external_retention = Some(retention);
+    operation.outcome_lookup = Some(lookup.into());
+    ExtensionPackage::sign(definition, plain.wasm, &signer()).unwrap()
+}
+/// A running daemon with an E2 extension whose one origin is an external system that keeps keys,
+/// or one that only claims to.
+struct Keyed {
+    e: Endpoint,
+    installation: ExtensionInstallation,
+    fake: rtk_testkit::ExternalFake,
+    origin: String,
+}
+impl Keyed {
+    async fn start(
+        mode: rtk_testkit::ExternalMode,
+        lookup: Option<&str>,
+        budgets: Budgets,
+    ) -> Self {
+        let ca = rtk_testkit::TestCa::new();
+        let fake = rtk_testkit::ExternalFake::start(&ca, mode).await;
+        let url = fake.effect_url();
+        let origin = origin_of(&url);
+        let own = fake.outcome_url("");
+        let module = e2_module(&url, lookup.unwrap_or(&own), DurationMs::from_days(30));
+        let (e, installation) = installed(budgets, vec![module], &ca, &origin).await;
+        Self {
+            e,
+            installation,
+            fake,
+            origin,
+        }
+    }
+    async fn call(&self, tag: u8) -> Reply<ExtensionInvocation> {
+        let (request, grants) = self
+            .e
+            .network_call(&self.installation, &self.origin, tag)
+            .await;
+        self.e.invoke(request, grants).await
+    }
+    async fn unknown(&self) -> rtk_labels::ux::UnknownAnswer {
+        let answer = completed(
+            self.e
+                .daemon
+                .call::<ops::SecurityAnswer>(&SecurityQuestion::OutcomeUnknown { space: None })
+                .await,
+        );
+        let rtk_labels::TypedAnswer::OutcomeUnknown(inbox) = answer.answer() else {
+            panic!("{answer:?}")
+        };
+        inbox.clone()
+    }
+}
+const KEEPS_KEYS: rtk_testkit::ExternalMode = rtk_testkit::ExternalMode::Conforming {
+    retention: std::time::Duration::from_secs(3600),
+};
+
+/// PRD §10.2, §16.4: an extension's E2 effect whose answer was lost is looked up by its key, and
+/// sent again under the same key only when the system says that it never acted on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2_effect_whose_answer_was_lost_is_looked_up_and_happens_once() {
+    use rtk_testkit::Disposition;
+    let k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
+
+    // The system acted and answered with an error: the lookup finds it, and nothing is sent again.
+    k.fake.queue(Disposition::FailAfter(503));
+    let found = match k.call(10).await {
+        Reply::Completed { result } => result,
+        Reply::Reported { outcome, .. } => panic!("the lookup shows the effect: {outcome}"),
+    };
+    assert!(found.completion.is_some(), "the request has its result");
+    assert_eq!(found.output[0].bytes, br#"{"outcome":1}"#);
+    let counts = k.fake.counts();
+    assert_eq!((counts.requests, counts.performed), (1, 1));
+    assert_eq!(counts.lookups, 1);
+
+    // The system failed before it acted: the lookup says so, and the second send does it.
+    k.fake.queue(Disposition::FailBefore(503));
+    completed_invocation(k.call(20).await);
+    let counts = k.fake.counts();
+    assert_eq!((counts.requests, counts.performed), (3, 2));
+    assert_eq!((counts.duplicates, counts.replayed), (0, 0));
+    assert!(k.unknown().await.effects.is_empty());
+}
+fn completed_invocation(reply: Reply<ExtensionInvocation>) {
+    match reply {
+        Reply::Completed { .. } => {}
+        Reply::Reported { outcome, .. } => panic!("invocation refused: {outcome}"),
+    }
+}
+
+/// PRD §10.2, §10.6: a daemon that died during an E2 call asks the system what became of it, and
+/// settles the effect without sending it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2_effect_cut_off_by_a_crash_is_settled_by_its_key_and_not_sent_again() {
+    use std::time::Duration;
+    let mut k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
+    k.fake
+        .queue(rtk_testkit::Disposition::DelayAfter(Duration::from_secs(
+            25,
+        )));
+    {
+        let call = k.call(10);
+        tokio::pin!(call);
+        tokio::select! {
+            reply = &mut call => panic!("the call was still open: {reply:?}"),
+            () = async {
+                tokio::time::timeout(Duration::from_secs(30), k.fake.wait_for_performed(1))
+                    .await
+                    .expect("the effect happened");
+                let process = k.e.daemon.process.as_ref().unwrap();
+                process.signal(nix::sys::signal::Signal::SIGKILL);
+            } => {}
+        }
+    }
+    assert_eq!(k.fake.counts().lookups, 0);
+    k.e.daemon.restart().await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let inbox = k.unknown().await;
+            if k.fake.counts().lookups > 0 && inbox.effects.is_empty() && inbox.in_progress == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .expect("the daemon asks and settles the effect by itself");
+    let counts = k.fake.counts();
+    assert_eq!((counts.requests, counts.performed), (1, 1));
+}
+
+/// PRD §10.2, §10.1: a system that breaks its contract gets a bounded number of sends. "Not found"
+/// settles nothing, so the effect stays open for a person, and the daemon only ever asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2_effect_no_lookup_finds_stays_unknown_and_is_not_sent_without_end() {
+    use rtk_testkit::{Disposition, ExternalMode};
+    use std::time::Duration;
+    let k = Keyed::start(ExternalMode::NonConforming, None, Budgets::default()).await;
+    for _ in 0..8 {
+        k.fake.queue(Disposition::FailAfter(503));
+    }
+    let outcome = outcome_of(k.call(10).await);
+    assert!(
+        matches!(outcome, Outcome::OutcomeUnknown { .. }),
+        "{outcome}"
+    );
+    let sends = u64::from(rtk_wasm::E2_SENDS);
+    let ended = k.fake.counts();
+    assert_eq!((ended.requests, ended.lookups), (sends, sends));
+
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while k.fake.counts().lookups == ended.lookups {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .expect("the daemon asks once more");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(k.fake.counts().requests, sends, "nothing was sent again");
+    let inbox = k.unknown().await;
+    let [effect] = inbox.effects.as_slice() else {
+        panic!("the one effect waits for a person: {inbox:?}")
+    };
+    assert_eq!(effect.effect_class, Some(EffectClass::E2));
+    assert_eq!(effect.operation, "test.net.pinned");
+}
+
+/// PRD §16.3, §16.4: E2 is no way round the limits. The budget pays for every request one call can
+/// cause before the first leaves, and the system that is asked is the system that is called.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2_effect_is_charged_beforehand_and_bound_to_the_origin_of_its_lookup() {
+    let mut budgets = Budgets::default();
+    // One less than two sends, a lookup after each and one before them.
+    budgets.instance.external_requests = 4;
+    let k = Keyed::start(KEEPS_KEYS, None, budgets).await;
+    assert_eq!(
+        outcome_of(k.call(10).await),
+        Outcome::ExtensionBudgetExceeded {
+            axis: rtk_types::MeterAxis::ExternalRequests
+        }
+    );
+    assert_eq!(k.fake.counts(), Default::default());
+
+    let k = Keyed::start(
+        KEEPS_KEYS,
+        Some("https://elsewhere.example/outcome/"),
+        Budgets::default(),
+    )
+    .await;
+    assert_eq!(outcome_of(k.call(10).await), Outcome::PolicyDenied);
+    assert_eq!(k.fake.counts(), Default::default());
+    let inbox = k.unknown().await;
+    assert!(
+        inbox.effects.is_empty() && inbox.in_progress == 0,
+        "nothing was journaled: {inbox:?}"
+    );
+}
+
+/// PRD §10.2: a system that forgets its keys before this endpoint's retries and redrives end is
+/// E3, so an operator cannot provision it as E2.
+#[test]
+fn an_e2_operation_whose_system_forgets_its_keys_too_soon_is_not_provisioned() {
+    let provision = |days| {
+        let state = tempfile::tempdir().unwrap();
+        let module = e2_module(
+            "https://sink.example/effect",
+            "https://sink.example/outcome/",
+            DurationMs::from_days(days),
+        );
+        rtkd_core::extension::provision(state.path(), module.manifest, module.wasm)
+            .map_err(|error| rtk_types::HasOutcome::outcome(&error))
+    };
+    assert_eq!(
+        provision(7).unwrap_err(),
+        Outcome::BoundViolated {
+            parameter: rtk_types::Param::DedupRetention
+        }
+    );
+    provision(30).unwrap();
+}

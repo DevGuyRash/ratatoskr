@@ -10,11 +10,12 @@
 //!
 //! An effect is E3 unless the signed manifest names the outcome lookup of an E2 operation (§10.2).
 //! The runner then looks an ambiguous outcome up by its key, and sends again under the same key
-//! only when the sink answers that it never acted on it.
-use rtk_proto::OutcomeStatus;
+//! only when the sink answers that it never acted on it. What is open when the invocation ends is
+//! asked by `crate::reconciler`, which never sends.
+use rtk_proto::{OutcomeStatus, Resolution};
 use rtk_sdk::{
     BrokerClient, CallResult, Disclosure, EffectOutcome, EffectPermit, EffectRunner, EffectTarget,
-    Endpoint, ExternalDeclaration, ExternalSystem, HttpSystem, LookupAnswer,
+    Endpoint, ExternalDeclaration, ExternalSystem, HttpSystem, LookupAnswer, Shown,
 };
 use rtk_types::{
     DurationMs, EffectClass, Generation, HasOutcome, MessageRef, Outcome, Param, RegistrationId,
@@ -73,6 +74,60 @@ fn declaration(operation: &OperationDescriptor) -> ExternalDeclaration {
     }
 }
 
+/// The system behind `target`, called and asked as the signed manifest says.
+fn http(
+    network: &rtk_net::Network,
+    operation: &OperationDescriptor,
+    target: &str,
+    request_bytes: usize,
+    response_bytes: usize,
+) -> HttpSystem {
+    HttpSystem::new(
+        network.clone(),
+        rtk_net::Limits {
+            request_bytes: request_bytes.max(1),
+            response_bytes,
+            ..Default::default()
+        },
+        EffectTarget {
+            effect_url: target.to_owned(),
+            lookup_url: operation.outcome_lookup.clone(),
+            declaration: declaration(operation),
+        },
+    )
+}
+
+/// The answer to a lookup. Only 200 says that the key was acted on; any other success says
+/// something else.
+async fn asked(http: &HttpSystem, permit: &EffectPermit) -> LookupAnswer {
+    match http.lookup(permit).await {
+        LookupAnswer::Found(response) if response.status != Some(200) => LookupAnswer::Unknown,
+        answer => answer,
+    }
+}
+
+/// What the system an E2 operation calls shows of the call made under `permit` (§10.2: after a
+/// crash the outcome is looked up). The question carries the key and nothing of the request.
+/// "Not acted on" shows nothing, because the call may still be on its way.
+pub(crate) async fn looked_up(
+    network: &rtk_net::Network,
+    operation: &OperationDescriptor,
+    permit: &EffectPermit,
+) -> Option<Shown> {
+    let prefix = operation.outcome_lookup.as_deref()?;
+    let limit = rtk_types::defaults::RESPONSE_BODY_READ_MAX as usize;
+    let LookupAnswer::Found(response) =
+        asked(&http(network, operation, prefix, 0, limit), permit).await
+    else {
+        return None;
+    };
+    Some(Shown {
+        resolution: Resolution::ConfirmedDone,
+        response: Some(response),
+        note: "the system the extension called shows that it acted on this call's key".into(),
+    })
+}
+
 struct NetworkSystem {
     http: HttpSystem,
     operation: OperationDescriptor,
@@ -81,38 +136,6 @@ struct NetworkSystem {
     message: MessageRef,
     /// How often this run may still send.
     sends: AtomicU32,
-}
-impl NetworkSystem {
-    fn new(
-        network: &rtk_net::Network,
-        operation: &OperationDescriptor,
-        target: &str,
-        body: Zeroizing<Vec<u8>>,
-        response_bytes: usize,
-        message: MessageRef,
-        sends: u32,
-    ) -> Self {
-        Self {
-            http: HttpSystem::new(
-                network.clone(),
-                rtk_net::Limits {
-                    request_bytes: body.len().max(1),
-                    response_bytes,
-                    ..Default::default()
-                },
-                EffectTarget {
-                    effect_url: target.to_owned(),
-                    lookup_url: operation.outcome_lookup.clone(),
-                    declaration: declaration(operation),
-                },
-            ),
-            operation: operation.clone(),
-            target: target.to_owned(),
-            body,
-            message,
-            sends: AtomicU32::new(sends),
-        }
-    }
 }
 impl ExternalSystem for NetworkSystem {
     fn declaration(&self) -> ExternalDeclaration {
@@ -157,11 +180,9 @@ impl ExternalSystem for NetworkSystem {
         }
     }
     async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {
-        match self.http.lookup(permit).await {
-            // Only 200 says that the key was acted on; any other success says something else.
-            LookupAnswer::Found(response) if response.status != Some(200) => LookupAnswer::Unknown,
+        match asked(&self.http, permit).await {
             // "Not acted on" is what permits another send. Where none is left the outcome stays
-            // open: for the next lookup, for the request to be invoked again, or for a person.
+            // open: for the reconciler, for the request to be invoked again, or for a person.
             LookupAnswer::NotFound if self.sends.load(Ordering::Relaxed) == 0 => {
                 LookupAnswer::Unknown
             }
@@ -182,34 +203,6 @@ pub(crate) async fn perform(
         Ok(execution) => EffectAnswer::Executed(execution),
         Err(outcome) => EffectAnswer::Refused(outcome),
     }
-}
-
-/// Ask the system an E2 effect was sent to what became of it, and record what it answers (§10.2:
-/// after a crash the outcome is looked up). It carries the key and nothing of the request, and it
-/// never sends the effect: the capability to do that ended with the invocation (§16.4).
-pub(crate) async fn look_up(
-    endpoint: &Endpoint,
-    client: &BrokerClient,
-    network: &rtk_net::Network,
-    operation: &OperationDescriptor,
-    destination: &str,
-    message: MessageRef,
-    request: RequestId,
-) -> Result<(), Outcome> {
-    let system = NetworkSystem::new(
-        network,
-        operation,
-        destination,
-        Zeroizing::new(Vec::new()),
-        rtk_types::defaults::RESPONSE_BODY_READ_MAX as usize,
-        message,
-        0,
-    );
-    EffectRunner::new(endpoint.clone())
-        .run(client, message.space, request, &system)
-        .await
-        .map(drop)
-        .map_err(|error| error.outcome())
 }
 
 async fn run(
@@ -300,15 +293,20 @@ async fn run(
         // that itself.
         u32::MAX
     };
-    let system = NetworkSystem::new(
-        network,
-        &admitted.operation,
-        &call.network.destination,
+    let system = NetworkSystem {
+        http: http(
+            network,
+            &admitted.operation,
+            &call.network.destination,
+            body.len(),
+            limit,
+        ),
+        operation: admitted.operation.clone(),
+        target: call.network.destination.clone(),
         body,
-        limit,
-        admitted.message,
-        sends,
-    );
+        message: admitted.message,
+        sends: AtomicU32::new(sends),
+    };
     let runner = EffectRunner::new(endpoint.clone());
     // A sink that forgets its keys before this endpoint's retries and redrives end is not E2
     // (§10.2). Nothing is journaled or sent under a class it does not have.

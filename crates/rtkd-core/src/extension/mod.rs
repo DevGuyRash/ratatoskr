@@ -9,7 +9,6 @@ mod broker;
 mod catalog;
 mod child;
 mod defects;
-mod duties;
 mod effect;
 mod service;
 pub(crate) use broker::FILE as METADATA_FILE;
@@ -19,7 +18,6 @@ pub use catalog::{EndpointProvision, NetworkProvision, PinnedPackage, provision}
 pub(crate) use catalog::{FILE, check};
 pub use child::ext_host;
 pub use defects::{ERROR_WATCHER, ERROR_WATCHER_MODULE, error_watcher};
-pub(crate) use duties::run;
 pub use service::{Extensions, Installation, Invocation, SwapPlan, Swapped};
 
 use crate::{Error, Result};

@@ -5,7 +5,7 @@
 //! The endpoint process never loads extension code. It authorizes, declares and records; the
 //! child meters and executes.
 use super::catalog::{Catalog, PinnedPackage, grant_name};
-use super::effect::{Admitted, AdmittedGrant, look_up, perform};
+use super::effect::{Admitted, AdmittedGrant, looked_up, perform};
 use crate::{
     Error, Result,
     process::ProcessRole,
@@ -14,10 +14,10 @@ use crate::{
 use rtk_labels::inventory::{Destination, DestinationKind, EgressDeclaration, Placement};
 use rtk_policy::Right;
 use rtk_proto::{OutcomeStatus, ResultStatus};
-use rtk_sdk::{BrokerClient, EffectRunner, EffectStanding, Endpoint};
+use rtk_sdk::{BrokerClient, EffectRunner, Endpoint};
 use rtk_types::{
     DeviceId, Generation, HasOutcome, MessageRef, Outcome, PrincipalId, RegistrationId, RequestId,
-    SpaceId, Timestamp,
+    SpaceId,
 };
 use rtk_wasm::{
     Capability, Declaration, ExtensionPackage, Grant, GrantAuthority, InstanceCheckpoint,
@@ -59,26 +59,10 @@ struct State {
 }
 /// A request that began an external effect under `generation`. It is recorded before the
 /// effect is attempted, so the effect cannot outlive the memory of it.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Outstanding {
     generation: Generation,
     request: RequestId,
-    /// What the daemon needs to look the outcome up by itself, for an E2 effect (§10.2).
-    lookup: Option<Lookup>,
-}
-#[derive(Clone, Serialize, Deserialize)]
-struct Lookup {
-    operation: rtk_types::ExtensionKind,
-    /// The attempt's target, which the journal holds only as a commitment.
-    destination: String,
-}
-/// When an effect whose outcome is still open is looked up again.
-pub(super) struct Wait {
-    lookups: u32,
-    since: Timestamp,
-    /// `None` once the retry horizon has passed: a person settles it, or the next start of the
-    /// daemon asks again.
-    due: Option<Timestamp>,
 }
 /// An instance starts no effect while this many of its earlier ones are unfinished, as it holds
 /// no more grants than `MAX_GRANTS` for one invocation: an operator has that many to reconcile.
@@ -890,7 +874,7 @@ impl Extensions {
                         let answer = if std::mem::replace(&mut performed, true) {
                             EffectAnswer::Refused(Outcome::PolicyDenied)
                         } else if let Err(error) = self
-                            .begin_effect(endpoint, &instance, &admitted, &call.network.destination)
+                            .begin_effect(endpoint, &instance, admitted.generation, request)
                             .await
                         {
                             // Nothing is attempted that the record of it could not be kept for.
@@ -944,8 +928,7 @@ impl Extensions {
         // stays while the journal does not show the effect finished, so a refusal or a lost
         // process does not lose it.
         if performed {
-            self.settle_effect(endpoint, space, instance.id, request)
-                .await;
+            self.settle_effect(endpoint, &instance, request).await;
         }
         let result = match finished {
             Ok(result) => result?,
@@ -1405,26 +1388,16 @@ impl Extensions {
         .await
     }
 
-    /// Record that the admitted request is about to begin an external effect. This comes before the effect, so no failure, cancellation or loss of the extension process can
+    /// Record that `request` is about to begin an external effect under `generation`. This
+    /// comes before the effect, so no failure, cancellation or loss of the extension process can
     /// separate the effect from the instance that began it.
     async fn begin_effect(
         &self,
         endpoint: &Endpoint,
         instance: &Instance,
-        admitted: &Admitted,
-        destination: &str,
+        generation: Generation,
+        request: RequestId,
     ) -> Result<()> {
-        let request = admitted.scope.request;
-        let lookup = admitted.operation.outcome_lookup.is_some().then(|| Lookup {
-            operation: admitted.operation.name.clone(),
-            destination: destination.to_owned(),
-        });
-        // An attempt that is in the journal keeps the target it was made for.
-        let journaled = EffectRunner::new(endpoint.clone())
-            .unreconciled_attempt(instance.space, request)
-            .await
-            .map_err(domain)?
-            .is_some();
         // A full record may hold effects a reconciler has settled since: the journal decides
         // what still counts, so reconciling frees room without a swap (§10.3, §16.5).
         if Self::state(endpoint, instance.space, instance.id)
@@ -1436,23 +1409,15 @@ impl Extensions {
             self.outstanding_effects(endpoint, instance).await?;
         }
         self.update(endpoint, instance.space, instance.id, |state| {
-            if let Some(seen) = state
-                .outstanding
-                .iter_mut()
-                .find(|seen| seen.request == request)
-            {
-                if !journaled {
-                    seen.lookup = lookup;
-                }
+            if state.outstanding.iter().any(|seen| seen.request == request) {
                 return Ok(());
             }
             if state.outstanding.len() >= MAX_OUTSTANDING {
                 return Err(Error::refused(Outcome::Overloaded, "extension effects"));
             }
             state.outstanding.push(Outstanding {
-                generation: admitted.generation,
+                generation,
                 request,
-                lookup,
             });
             Ok(())
         })
@@ -1461,141 +1426,18 @@ impl Extensions {
 
     /// Drop `request` from the record once the journal shows its effect settled or never begun.
     /// An effect that is not known to be finished stays recorded.
-    async fn settle_effect(
-        &self,
-        endpoint: &Endpoint,
-        space: SpaceId,
-        id: RegistrationId,
-        request: RequestId,
-    ) {
+    async fn settle_effect(&self, endpoint: &Endpoint, instance: &Instance, request: RequestId) {
         let runner = EffectRunner::new(endpoint.clone());
-        if matches!(runner.unreconciled_attempt(space, request).await, Ok(None)) {
+        if matches!(
+            runner.unreconciled_attempt(instance.space, request).await,
+            Ok(None)
+        ) {
             let _ = self
-                .update(endpoint, space, id, |state| {
+                .update(endpoint, instance.space, instance.id, |state| {
                     state.outstanding.retain(|seen| seen.request != request)
                 })
                 .await;
         }
-    }
-
-    /// Look up every E2 effect that an ended invocation left open (§10.2): one whose sink did not
-    /// answer, or whose daemon or extension process was lost during the call. An extension that
-    /// was removed asks nobody any more. A lookup that fails is repeated with growing pauses.
-    pub(super) async fn look_up_effects(
-        &self,
-        endpoint: &Endpoint,
-        client: &BrokerClient,
-        waits: &mut BTreeMap<RequestId, Wait>,
-    ) -> Result<()> {
-        let running: std::collections::BTreeSet<RequestId> = self
-            .instances
-            .lock()
-            .await
-            .values()
-            .flat_map(|instance| {
-                let running = instance.running.lock().unwrap_or_else(|e| e.into_inner());
-                running.requests.clone()
-            })
-            .collect();
-        let mut open = std::collections::BTreeSet::new();
-        for (space, id) in endpoint.extension_instances().await.map_err(domain)? {
-            let state = Self::state(endpoint, space, id).await?;
-            let Some(module) = state.module_hash else {
-                continue;
-            };
-            for entry in state.outstanding {
-                let request = entry.request;
-                let Some(lookup) = entry.lookup.filter(|_| !running.contains(&request)) else {
-                    continue;
-                };
-                open.insert(request);
-                let now = endpoint.now();
-                if waits
-                    .get(&request)
-                    .is_some_and(|wait| wait.due.is_none_or(|due| now < due))
-                {
-                    continue;
-                }
-                if let Err(error) = self
-                    .look_up_effect(endpoint, client, space, module, request, &lookup)
-                    .await
-                {
-                    tracing::debug!(outcome = %error.outcome(), "extension effect lookup deferred");
-                }
-                self.settle_effect(endpoint, space, id, request).await;
-                let wait = waits.entry(request).or_insert(Wait {
-                    lookups: 0,
-                    since: now,
-                    due: None,
-                });
-                wait.lookups = wait.lookups.saturating_add(1);
-                wait.due = next_lookup(wait, endpoint.now());
-            }
-        }
-        waits.retain(|request, _| open.contains(request));
-        Ok(())
-    }
-
-    async fn look_up_effect(
-        &self,
-        endpoint: &Endpoint,
-        client: &BrokerClient,
-        space: SpaceId,
-        module: [u8; 32],
-        request: RequestId,
-        lookup: &Lookup,
-    ) -> Result<()> {
-        let runner = EffectRunner::new(endpoint.clone());
-        // Only a call that may have been made has an outcome to look up. One that provably never
-        // left, or that a person has settled, needs none.
-        if !matches!(
-            runner.standing(space, request).await.map_err(domain)?,
-            EffectStanding::Started | EffectStanding::AwaitsReconciler
-        ) {
-            return Ok(());
-        }
-        let operation = self
-            .catalog
-            .by_hash(lookup.operation.namespace(), &module)
-            .ok_or_else(|| Error::refused(Outcome::NotFound, "extension module"))?
-            .package
-            .manifest
-            .operation(&lookup.operation)
-            .map_err(domain)?;
-        let snapshot = endpoint
-            .request_snapshot(space, request)
-            .await
-            .map_err(domain)?
-            .ok_or_else(|| Error::refused(Outcome::NotFound, "extension request"))?;
-        // Whoever holds the claim records the outcome. A claim that has lapsed is taken again; one
-        // that somebody else holds now is theirs to settle.
-        let holds = snapshot
-            .claim_expires_at
-            .is_some_and(|until| endpoint.now() < until);
-        match snapshot.claim {
-            Some((device, ..)) if holds && device == endpoint.device() => {}
-            Some(_) if holds => return Ok(()),
-            claim => {
-                let generation = claim
-                    .map_or(Some(Generation(1)), |claim| claim.1.next())
-                    .ok_or_else(|| Error::refused(Outcome::Fenced, "extension claim generation"))?;
-                runner
-                    .claim(client, space, request, generation)
-                    .await
-                    .map_err(domain)?;
-            }
-        }
-        look_up(
-            endpoint,
-            client,
-            &self.network,
-            operation,
-            &lookup.destination,
-            snapshot.message,
-            request,
-        )
-        .await
-        .map_err(|outcome| Error::refused(outcome, "extension effect lookup"))
     }
 
     /// Every external effect this instance began whose outcome is not known, each with the
@@ -1643,6 +1485,25 @@ impl Extensions {
         Ok(unfinished)
     }
 
+    /// The provisioned operation `name`, if its outcomes can be looked up.
+    pub(crate) fn e2_operation(&self, name: &str) -> Option<&rtk_wasm::OperationDescriptor> {
+        let name: rtk_types::ExtensionKind = name.parse().ok()?;
+        let module = self.catalog.initial(name.namespace())?;
+        let operation = module.package.manifest.operation(&name).ok()?;
+        operation.outcome_lookup.is_some().then_some(operation)
+    }
+
+    /// What the system that `operation` calls shows of the call made under `permit`, asked by its
+    /// key alone. It is the daemon's question about its own attempt: the extension takes no part,
+    /// and needs neither to run nor to be installed any more.
+    pub(crate) async fn looked_up(
+        &self,
+        operation: &rtk_wasm::OperationDescriptor,
+        permit: &rtk_sdk::EffectPermit,
+    ) -> Option<rtk_sdk::Shown> {
+        looked_up(&self.network, operation, permit).await
+    }
+
     /// Stop every instance and retire what it declared. A declaration that cannot be retired
     /// now stays in its record and is retired by the next process.
     pub async fn shutdown(&self, endpoint: &Endpoint, client: Option<&BrokerClient>) {
@@ -1670,15 +1531,6 @@ impl Extensions {
                 }
             }
         }
-    }
-}
-
-/// When to ask again after `wait.lookups` lookups that settled nothing (§10.1).
-fn next_lookup(wait: &Wait, now: Timestamp) -> Option<Timestamp> {
-    let policy = rtk_delivery::RetryPolicy::webhook(u32::MAX, u32::MAX).ok()?;
-    match rtk_delivery::retry_after(policy, wait.lookups, now, wait.since, &mut rand_core::OsRng) {
-        Ok(rtk_delivery::RetryDecision::RetryAt(due)) => Some(due),
-        _ => None,
     }
 }
 
