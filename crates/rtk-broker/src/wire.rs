@@ -1596,7 +1596,8 @@ pub struct IdentitySubmit {
     pub event: rtk_proto::AuthorityEvent,
     /// The identity authority's access, when it journals one of its own records for a
     /// principal of its org: a re-issuance, the re-establishment of a contested controller set,
-    /// the veto of a one-key set's change. A submission without one keeps the shape written
+    /// the veto of a one-key set's change, a recovery by code. The last one takes it for the
+    /// submitter's own principal too. A submission without one keeps the shape written
     /// before authority access existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authority: Option<AuthorityAccess>,

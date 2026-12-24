@@ -138,6 +138,73 @@ fn open_code(native: &X25519Secret, proposal: ProposalId, sealed: &HpkeEnvelope)
     .unwrap()
 }
 
+/// The recovery code of the principal of `runtime`, as its native client gets it through a ceremony
+/// that names it, confirmed with the device key `key`.
+async fn written_code(
+    f: &Fixture,
+    daemon: &api::Api,
+    runtime: &rtkd_core::endpoint::EndpointRuntime,
+    key: &SigningKey,
+    controllers: &ControllerSet,
+) -> RecoveryCode {
+    let operator = native_key();
+    let setup = proposed(
+        daemon
+            .call::<ops::Enroll>(&enroll(EnrollLink::RecoverySetup {
+                recipient: operator.public_key().to_bytes(),
+            }))
+            .await,
+        Outcome::CeremonyRequired,
+    );
+    let endpoint = runtime.endpoint();
+    let declared = posture(
+        f,
+        runtime.principal(),
+        runtime.device(),
+        controllers,
+        endpoint.now(),
+    );
+    endpoint.record_posture(declared).await.unwrap();
+    let confirmation = confirmation(daemon, endpoint, key, setup).await;
+    let sealed = api::completed(
+        daemon
+            .call::<ops::Enroll>(&enroll(EnrollLink::RecoveryCode { confirmation }))
+            .await,
+    )
+    .recovery_code
+    .unwrap()
+    .decode()
+    .unwrap();
+    open_code(&operator, setup, &sealed)
+}
+
+/// What a new device with `key` sends of itself, admitted by `certificate` with `code`, which
+/// `rotation` replaces.
+fn admitted_with(
+    key: &SigningKey,
+    certificate: &DeviceCertificate,
+    code: &RecoveryCode,
+    rotation: &RecoveryKeyRotation,
+) -> Rce<rtk_identity::RecoveryAdmission> {
+    let announcement = rtk_identity::RecoveryAnnouncement::recovered(certificate);
+    Rce::new(&rtk_identity::RecoveryAdmission {
+        announcement: Signed::sign(announcement, key).unwrap(),
+        controllers: None,
+        certificate: Signed {
+            signature: code.sign(certificate).unwrap(),
+            statement: certificate.clone(),
+        },
+        device_signature: key
+            .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, rotation)
+            .unwrap(),
+        rotation: Signed {
+            signature: code.sign(rotation).unwrap(),
+            statement: rotation.clone(),
+        },
+    })
+    .unwrap()
+}
+
 async fn kt_devices(f: &Fixture, principal: PrincipalId) -> Vec<DeviceCertificate> {
     let client = f.members[0].sequencer().await.unwrap();
     let current: KtCurrent = client
@@ -575,36 +642,7 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
     let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
 
     // The operator's native client receives the recovery code through a ceremony that names it.
-    let operator = native_key();
-    let setup = proposed(
-        d.call::<ops::Enroll>(&enroll(EnrollLink::RecoverySetup {
-            recipient: operator.public_key().to_bytes(),
-        }))
-        .await,
-        Outcome::CeremonyRequired,
-    );
-    d_runtime
-        .endpoint()
-        .record_posture(posture(
-            &f,
-            principal,
-            d_runtime.device(),
-            &controllers,
-            d_runtime.endpoint().now(),
-        ))
-        .await
-        .unwrap();
-    let sealed = api::completed(
-        d.call::<ops::Enroll>(&enroll(EnrollLink::RecoveryCode {
-            confirmation: confirmation(&d, d_runtime.endpoint(), &d_key, setup).await,
-        }))
-        .await,
-    )
-    .recovery_code
-    .unwrap()
-    .decode()
-    .unwrap();
-    let code = open_code(&operator, setup, &sealed);
+    let code = written_code(&f, &d, &d_runtime, &d_key, &controllers).await;
     assert_eq!(code.verifying_key(), recovery_key);
 
     // §4.6, second loss case: on a new device the native client derives the recovery signer
@@ -645,6 +683,23 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
     )
     .admission
     .unwrap();
+    // A daemon of the person that is not their authority only carries the admission: whatever runs
+    // there cannot announce a recovery (§4.6).
+    let carried = api::completed(
+        d.call::<ops::Enroll>(&enroll(EnrollLink::AdmitRecovery {
+            admission: admission.clone(),
+        }))
+        .await,
+    );
+    assert!(carried.approval.is_none());
+    assert_eq!(
+        carried.admission.unwrap().decode().unwrap(),
+        admission.decode().unwrap()
+    );
+    rtkd_core::identity::maintain(&d_runtime).await.unwrap();
+    let state = d_runtime.endpoint().identity_state().await.unwrap();
+    assert!(state.recoveries.is_empty(), "{:?}", state.recoveries);
+
     // The org's identity authority records the recovered device and the rotation, and
     // publishes the device in KT.
     let approval = api::completed(
@@ -685,32 +740,12 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
         new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
         rotated_at: now,
     };
-    let admission = |code: &RecoveryCode, rotation: &RecoveryKeyRotation| {
-        let admission = rtk_identity::RecoveryAdmission {
-            announcement: Signed::sign(
-                rtk_identity::RecoveryAnnouncement::recovered(&stolen),
-                &thief,
-            )
-            .unwrap(),
-            controllers: None,
-            certificate: Signed {
-                signature: code.sign(&stolen).unwrap(),
-                statement: stolen.clone(),
-            },
-            device_signature: thief
-                .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, rotation)
-                .unwrap(),
-            rotation: Signed {
-                signature: code.sign(rotation).unwrap(),
-                statement: rotation.clone(),
-            },
-        };
-        enroll(EnrollLink::AdmitRecovery {
-            admission: Rce::new(&admission).unwrap(),
-        })
+    let admit = |code: &RecoveryCode, rotation: &RecoveryKeyRotation| {
+        let admission = admitted_with(&thief, &stolen, code, rotation);
+        enroll(EnrollLink::AdmitRecovery { admission })
     };
     reported(
-        a.call::<ops::Enroll>(&admission(&code, &again)).await,
+        a.call::<ops::Enroll>(&admit(&code, &again)).await,
         Outcome::NotAdmitted,
     );
     // The code in force admits nobody either where it cannot be replaced in the same step, as with
@@ -720,7 +755,7 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
         ..again
     };
     reported(
-        a.call::<ops::Enroll>(&admission(&next, &backdated)).await,
+        a.call::<ops::Enroll>(&admit(&next, &backdated)).await,
         Outcome::PolicyInputStale,
     );
     assert!(!kt_devices(&f, principal).await.contains(&stolen));
@@ -931,17 +966,8 @@ async fn a_re_issuance_waits_out_its_window_and_a_surviving_device_vetoes_it() {
     f.close().await;
 }
 
-/// One person with two computers: the second is linked, asks to come into a space the first is in,
-/// and the first lets it in (PRD §13.9). Each daemon runs the exchange by itself, so the first
-/// polls for the answer before the second has given one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_persons_second_daemon_is_let_into_a_space_by_the_first() {
-    let f = Fixture::community().await;
-    f.publish_card().await;
-    let first = &f.members[0];
-    let a = api::Api::start(f.dirs[0].path(), first.clone()).await;
-    let (d_dir, d_runtime) = new_device(&f).await;
-    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+/// The first member's daemon, `a`, links `d` as another device of its person.
+async fn linked(f: &Fixture, a: &api::Api, d: &api::Api) -> Rce<rtk_identity::LinkApproval> {
     let invitation = api::completed(a.call::<ops::Enroll>(&enroll(EnrollLink::Invite)).await)
         .invitation
         .unwrap();
@@ -958,7 +984,7 @@ async fn a_persons_second_daemon_is_let_into_a_space_by_the_first() {
         a.call::<ops::Enroll>(&approve).await,
         Outcome::CeremonyRequired,
     );
-    let confirmed = confirmation(&a, first.endpoint(), &f.devices[0], proposal).await;
+    let confirmed = confirmation(a, f.members[0].endpoint(), &f.devices[0], proposal).await;
     reported(
         a.call::<ops::Confirm>(&ConfirmRequest {
             secret_grants: vec![],
@@ -968,9 +994,78 @@ async fn a_persons_second_daemon_is_let_into_a_space_by_the_first() {
         .await,
         Outcome::DurablyQueued,
     );
-    let approval = api::completed(a.call::<ops::Enroll>(&approve).await)
+    api::completed(a.call::<ops::Enroll>(&approve).await)
         .approval
-        .unwrap();
+        .unwrap()
+}
+
+/// A person whose own daemon is their identity authority recovers with their code (PRD §4.6): that
+/// daemon announces it with the authority's access, and another device of theirs, which has none,
+/// reads that the 72 hours have begun.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_person_who_is_their_own_authority_recovers_with_their_code() {
+    let f = Fixture::new().await;
+    let first = &f.members[0];
+    let a = api::Api::start(f.dirs[0].path(), first.clone()).await;
+    let (d_dir, d_runtime) = new_device(&f).await;
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    let approval = linked(&f, &a, &d).await;
+    rtkd_core::identity::maintain(first).await.unwrap();
+    let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+
+    let identity = first.endpoint().identity().await.unwrap();
+    let controllers = identity.credential.statement.controller_set.unwrap();
+    let code = written_code(&f, &a, first, &f.devices[0], &controllers).await;
+    let key = SigningKey::generate(&mut rand_core::OsRng, KeyClass::Device);
+    let now = first.endpoint().now();
+    let recovered = DeviceCertificate {
+        device: DeviceId::from_bytes([85; 16]),
+        principal: first.principal(),
+        device_key: key.verifying_key(),
+        client_class: ClientClass::Native,
+        key_custody: KeyCustody::PrincipalHeld,
+        admitted_by: Admitter::RecoverySigner(first.principal()),
+        issued_at: now,
+    };
+    let rotation = RecoveryKeyRotation {
+        principal: first.principal(),
+        new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
+        rotated_at: now,
+    };
+    let admission = admitted_with(&key, &recovered, &code, &rotation);
+    api::completed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::AdmitRecovery { admission }))
+            .await,
+    )
+    .approval
+    .unwrap();
+    assert!(kt_devices(&f, first.principal()).await.contains(&recovered));
+    rtkd_core::identity::maintain(&d_runtime).await.unwrap();
+    let state = d_runtime.endpoint().identity_state().await.unwrap();
+    let announced = state.recoveries.last().unwrap();
+    assert_eq!(
+        announced.announcement.statement.device,
+        Some(recovered.device)
+    );
+    assert!(matches!(announced.state, RecoveryState::WindowOpen { .. }));
+    d.close().await;
+    a.close().await;
+    drop(d_runtime);
+    f.close().await;
+}
+
+/// One person with two computers: the second is linked, asks to come into a space the first is in,
+/// and the first lets it in (PRD §13.9). Each daemon runs the exchange by itself, so the first
+/// polls for the answer before the second has given one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_second_daemon_is_let_into_a_space_by_the_first() {
+    let f = Fixture::community().await;
+    f.publish_card().await;
+    let first = &f.members[0];
+    let a = api::Api::start(f.dirs[0].path(), first.clone()).await;
+    let (d_dir, d_runtime) = new_device(&f).await;
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    let approval = linked(&f, &a, &d).await;
     rtkd_core::identity::maintain(first).await.unwrap();
     let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
     assert_eq!(d_runtime.principal(), first.principal());
