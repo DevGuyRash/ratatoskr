@@ -3957,17 +3957,19 @@ async fn an_executors_result_does_not_hide_its_unknown_outcome_from_others() {
     t.c.close().await;
 }
 
-/// Bob's disk goes back to `snapshot`. He is readmitted and reads the journal again.
-async fn restored(p: &mut Pair, snapshot: &[u8]) -> BrokerClient {
-    p.bob.restore(&p.pki, snapshot).await;
+/// Bob's connection ends and his disk goes back to `snapshot`. He is readmitted and reads the
+/// journal again.
+async fn restored(p: Pair, snapshot: &[u8]) -> Pair {
+    let Pair { b, mut bob, .. } = p;
+    b.close().await;
+    bob.restore(&p.pki, snapshot).await;
     assert_eq!(
-        p.bob.endpoint.startup_state(),
+        bob.endpoint.startup_state(),
         rtk_sdk::StartupState::Restored
     );
-    let b = BrokerClient::start(p.bob.endpoint.clone(), p.broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), p.broker.connector());
     b.connected(WAIT).await.unwrap();
-    let request = p
-        .bob
+    let request = bob
         .endpoint
         .rejoin_request(p.space, p.alice.principal)
         .await
@@ -3975,11 +3977,11 @@ async fn restored(p: &mut Pair, snapshot: &[u8]) -> BrokerClient {
     let pending = p.alice.endpoint.readmit(request).await.unwrap();
     p.a.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = p.alice.endpoint.welcome(pending).await.unwrap();
-    p.bob.endpoint.accept_welcome(welcome).await.unwrap();
-    p.bob.endpoint.apply_feeds(p.pki.feeds(2)).await.unwrap();
-    p.broker.replay_evidence(&p.bob.endpoint, p.space).await;
-    p.bob.endpoint.complete_resync().await.unwrap();
-    b
+    bob.endpoint.accept_welcome(welcome).await.unwrap();
+    bob.endpoint.apply_feeds(p.pki.feeds(2)).await.unwrap();
+    p.broker.replay_evidence(&bob.endpoint, p.space).await;
+    bob.endpoint.complete_resync().await.unwrap();
+    Pair { b, bob, ..p }
 }
 
 /// §§4.6, 10.6. The disk goes back to where an attempt was logged and its append not acknowledged.
@@ -4007,14 +4009,13 @@ async fn a_restored_log_never_repeats_the_call_the_journal_shows() {
         EffectOutcome::OutcomeUnknown { reason: None }
     );
     assert_eq!(fake.counts().requests, 1);
-    p.b.close().await;
 
-    let b = restored(&mut p, &snapshot).await;
+    p = restored(p, &snapshot).await;
 
     let runner = EffectRunner::new(p.bob.endpoint.clone());
     for _ in 0..2 {
         assert_eq!(
-            runner.run(&b, p.space, p.request, &system).await.unwrap(),
+            runner.run(&p.b, p.space, p.request, &system).await.unwrap(),
             EffectOutcome::OutcomeUnknown { reason: None }
         );
     }
@@ -4027,7 +4028,7 @@ async fn a_restored_log_never_repeats_the_call_the_journal_shows() {
             .any(|effect| effect.request == p.request)
     );
     p.a.close().await;
-    b.close().await;
+    p.b.close().await;
 }
 
 /// §§4.6, 10.2. What a restored device knows of an attempt is that the journal has it. Whether its
@@ -4054,9 +4055,8 @@ async fn a_restored_attempt_counts_as_possibly_made() {
             EffectOutcome::OutcomeUnknown { reason: None },
             "{boundary}"
         );
-        p.b.close().await;
 
-        let b = restored(&mut p, &snapshot).await;
+        p = restored(p, &snapshot).await;
         let runner = EffectRunner::new(p.bob.endpoint.clone());
         assert_eq!(
             runner.standing(p.space, p.request).await.unwrap(),
@@ -4069,7 +4069,7 @@ async fn a_restored_attempt_counts_as_possibly_made() {
             "{boundary}"
         );
         p.a.close().await;
-        b.close().await;
+        p.b.close().await;
     }
 }
 
@@ -4099,33 +4099,32 @@ async fn a_second_restore_at_the_same_time_repeats_no_call_either() {
         .await
         .unwrap();
     p.b.wait_accepted(sent, WAIT).await.unwrap();
-    p.b.close().await;
-    let b = restored(&mut p, &snapshot).await;
+
+    p = restored(p, &snapshot).await;
 
     let runner = EffectRunner::new(p.bob.endpoint.clone());
     failpoints::set("executor.pb1", Action::Error);
-    let logged = runner.run(&b, p.space, p.request, &system).await;
+    let logged = runner.run(&p.b, p.space, p.request, &system).await;
     failpoints::remove("executor.pb1");
     assert!(logged.is_err());
     let snapshot = p.bob.snapshot();
     fake.queue(Disposition::FailAfter(503));
     let unknown = EffectOutcome::OutcomeUnknown { reason: None };
     assert_eq!(
-        runner.run(&b, p.space, p.request, &system).await.unwrap(),
+        runner.run(&p.b, p.space, p.request, &system).await.unwrap(),
         unknown
     );
     assert_eq!(fake.counts().requests, 1);
-    b.close().await;
 
-    let b = restored(&mut p, &snapshot).await;
+    p = restored(p, &snapshot).await;
     let runner = EffectRunner::new(p.bob.endpoint.clone());
     assert_eq!(
-        runner.run(&b, p.space, p.request, &system).await.unwrap(),
+        runner.run(&p.b, p.space, p.request, &system).await.unwrap(),
         unknown
     );
     assert_eq!(fake.counts().requests, 1, "the call is not made again");
     p.a.close().await;
-    b.close().await;
+    p.b.close().await;
 }
 
 /// §§4.6, 20.1. A server signs a longer journal that never had an attempt it once showed. What this
