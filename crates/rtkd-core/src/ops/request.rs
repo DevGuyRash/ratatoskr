@@ -588,14 +588,13 @@ pub(super) async fn dispatch(
             {
                 Ok(id) => id,
                 Err(error) if error.outcome() == Outcome::CeremonyRequired => {
-                    // Publishing a projection carries no controller authority (§12.9), and a signed
-                    // `derivative-relax` is about one message.
+                    // Publishing a projection carries no controller authority (§12.9).
                     return crate::api::reported(
                         operation,
                         Outcome::PolicyDenied,
                         None,
                         Some(
-                            "what is published for you in this space is narrower, by your own decision or with your opt-in to a bridge, and nothing in this build widens it again",
+                            "what is published for you in this space is narrower, by your own decision or with your opt-in to a bridge. Only the person who controls this principal widens it again, with `rtk consent widen`",
                         ),
                     );
                 }
@@ -618,7 +617,7 @@ pub(super) async fn dispatch(
                         }
                         rtk_proto::DerivativeValue::WithinSpace
                         | rtk_proto::DerivativeValue::Deny => {
-                            "What you wrote and write in this space may not leave it, so an agent behind a gateway cannot read it either. Nothing in this build opens it again."
+                            "What you wrote and write in this space may not leave it, so an agent behind a gateway cannot read it either. The person who controls this principal opens it again with `rtk consent widen`."
                         }
                     }
                     .into(),

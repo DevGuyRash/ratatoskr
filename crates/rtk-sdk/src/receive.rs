@@ -2193,6 +2193,8 @@ pub(crate) fn accept_entry(
                     )
                 })?;
                 if let Some(outcome) = outcome {
+                    let me = identity.certificate.statement.principal;
+                    crate::derivation::generation_seen(ctx, entry.space, me, &body)?;
                     return refuse_own(ctx, entry, statement.seq, &header, outcome);
                 }
             }
@@ -2249,6 +2251,7 @@ fn applies_in_order(payload: &Payload) -> bool {
             crate::coordination::CONTROL,
             crate::delegate::CONTROL,
             crate::derivation::CONSENT_CONTROL,
+            crate::derivation::WIDENING_CONTROL,
             crate::effect::DISCLOSURE_CONTROL,
             crate::effect::RECONCILIATION_CONTROL,
             crate::egress::LINK_CREATED,
@@ -2580,6 +2583,7 @@ fn foreign_delivery(
         ctx.tx
             .raw()
             .execute_batch("ROLLBACK TO received_apply; RELEASE received_apply")?;
+        crate::derivation::generation_seen(ctx, record.space, sender.principal, validated.body())?;
         return Ok(Processed::Done(deny(
             ctx,
             &annotation,

@@ -743,6 +743,14 @@ pub fn controller_bodies() -> Vec<(&'static str, ControllerStatementBody)> {
             },
         ),
         (
+            "derivative-loosen",
+            ControllerStatementBody::DerivativeLoosen {
+                space: space(),
+                base: 7,
+                value: DerivativeValue::Allow,
+            },
+        ),
+        (
             "bridge-opt-in",
             ControllerStatementBody::BridgeOptIn {
                 target: BridgeTarget::Attachment(RegistrationId::from_bytes([36; 16])),

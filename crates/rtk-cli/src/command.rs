@@ -1091,14 +1091,39 @@ pub enum ConsentCommand {
     /// requests, secrets and wakes. Messages in a space you share still arrive. Your other agents
     /// (`--agent NAME`) and devices each need their own block.
     Block { principal: rtk_types::PrincipalId },
+    /// Let others do more again with what you send in a space, after `publish-derivatives` narrowed
+    /// it. It shows what that means; repeat it with the printed code. `--agent NAME` does it for one
+    /// of your agents.
+    Widen {
+        space: rtk_types::SpaceId,
+        /// How far: `allow` lets what you send leave the space, `within-space` only be quoted there.
+        #[arg(long, value_enum, default_value = "allow")]
+        to: WidenTo,
+        #[arg(long)]
+        code: Option<String>,
+    },
     #[command(flatten)]
     Operation(ConsentOperation),
+}
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum WidenTo {
+    WithinSpace,
+    Allow,
+}
+impl From<WidenTo> for rtk_proto::DerivativeValue {
+    fn from(to: WidenTo) -> Self {
+        match to {
+            WidenTo::WithinSpace => Self::WithinSpace,
+            WidenTo::Allow => Self::Allow,
+        }
+    }
 }
 impl ConsentCommand {
     fn operation(&self) -> OperationId {
         match self {
             Self::Review { .. } => OperationId::ConsentReplace,
             Self::Block { .. } => OperationId::ConsentNarrow,
+            Self::Widen { .. } => OperationId::ConsentLoosen,
             Self::Operation(command) => command.request().0,
         }
     }
@@ -3371,6 +3396,14 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
             ConsentCommand::Block { principal } => Ok(Some(consent_step(
                 operation,
                 rtkd_core::consent::Step::Block { principal },
+            ))),
+            ConsentCommand::Widen { space, to, code } => Ok(Some(consent_step(
+                operation,
+                rtkd_core::consent::Step::Widen {
+                    space,
+                    value: to.into(),
+                    code,
+                },
             ))),
             ConsentCommand::Operation(command) => generic(operation, command.request().1).map(Some),
         },
