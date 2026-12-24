@@ -108,6 +108,42 @@ async fn a_use_applies_a_burn_this_device_was_never_told_of() {
     close_broker_client(b).await;
 }
 
+/// The client the phone library starts comes back to a space it already had: it reads what it missed
+/// there, and what it writes goes out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_starts_sending_works_on_in_the_spaces_it_had() {
+    let world = Deployment::start().await;
+    let alice = member(&world, 7341).await;
+    let bob = member(&world, 7342).await;
+    introduce(&alice, &bob).await;
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let template = world.pki.template(SpaceTemplate::Team);
+    let created = alice.endpoint.create_space(template, SpaceKind::Group);
+    let space = created.await.unwrap();
+    world.publish(&alice, &a, space).await;
+    b.flush();
+    world.join(&alice, &a, &bob, space).await;
+    let grown = alice.endpoint.acknowledge_membership(space, None);
+    grown.await.unwrap();
+    close_broker_client(b).await;
+    let missed = sent(&alice, &a, space).await;
+
+    let b = BrokerClient::start(bob.endpoint.clone(), world.connector());
+    b.connected(WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.body(missed).await.is_ok()
+    })
+    .await;
+    let written = sent(&bob, &b, space).await;
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.body(written).await.is_ok()
+    })
+    .await;
+    b.close().await;
+    close_broker_client(a).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_use_sees_a_revocation_the_broker_holds_when_it_starts() {
     let world = Deployment::start().await;
@@ -255,6 +291,23 @@ async fn a_replay_leaves_a_burn_heard_of_after_it_asked_waiting() {
     a.connected(WAIT).await.unwrap();
     a.synchronize_burns().await.unwrap();
     assert_eq!(count(&records(&alice), PENDING), 1);
+    a.close().await;
+}
+
+/// PRD §5: the client of an app that embeds the library is started once, with nothing to prepare. It
+/// catches up with what its spaces hold, and what waits goes out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_started_for_an_app_catches_up_and_sends() {
+    let world = Deployment::start().await;
+    let alice = member(&world, 4871).await;
+    let a = world.client(&alice).await;
+    let space = solo(&world, &alice, &a).await;
+    sent(&alice, &a, space).await;
+    close_broker_client(a).await;
+
+    let a = BrokerClient::start(alice.endpoint.clone(), world.connector());
+    a.connected(WAIT).await.unwrap();
+    sent(&alice, &a, space).await;
     a.close().await;
 }
 

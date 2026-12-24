@@ -45,7 +45,8 @@ pub struct RejoinState {
 }
 
 const REJOIN: &[u8] = b"rejoin";
-/// The restore, by the time it was detected, whose attempt logs were brought up to the journal.
+/// Present once the attempt logs were brought up to the journal after the last restore: each
+/// restore clears it.
 const LOGS_RESTORED: &[u8] = b"attempt-logs-restored";
 pub(crate) fn rejoin_state(tx: &Tx<'_>) -> Result<RejoinState> {
     Ok(tx.get(kind::SINGLETON, REJOIN)?.unwrap_or_default())
@@ -227,6 +228,7 @@ pub(crate) fn restored_by_evidence(ctx: &mut crate::endpoint::Ctx<'_>) -> Result
 /// ratchet is ever sent.
 fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
     crate::evidence::resume(tx)?;
+    tx.delete(kind::SINGLETON, LOGS_RESTORED)?;
     tx.discard_mls_state()?;
     // A restored copy cannot know whether a per-principal (view-once, after-n-reads) message was
     // viewed after the snapshot: none of them is ever dispatched again (§8.4).
@@ -267,7 +269,6 @@ fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
                     outbox::store(tx, &entry)?;
                 }
                 (outbox::EntryKind::Message, EntryState::Prepared { .. }) => {
-                    outbox::left_out(tx, &entry)?;
                     entry.state = EntryState::Queued;
                     outbox::store(tx, &entry)?;
                 }
@@ -390,11 +391,9 @@ impl Endpoint {
             }
             // Every start synchronizes. Only a restore rolls the attempt logs back, so they take
             // over what the journal shows once for each restore and not after a mere crash.
-            if let Some(at) = state.detected_at
-                && ctx.tx.get(kind::SINGLETON, LOGS_RESTORED)? != Some(at)
-            {
+            if state.detected_at.is_some() && !ctx.tx.exists(kind::SINGLETON, LOGS_RESTORED)? {
                 crate::effect::adopt_journaled_attempts(ctx)?;
-                ctx.tx.put(kind::SINGLETON, LOGS_RESTORED, &at)?;
+                ctx.tx.put(kind::SINGLETON, LOGS_RESTORED, &())?;
             }
             // Every effect this endpoint touched without a recorded outcome is an evidence gap,
             // unless the journal just replayed covers it (§4.6 rules 97–98, spec 02 §4.5 step 10).

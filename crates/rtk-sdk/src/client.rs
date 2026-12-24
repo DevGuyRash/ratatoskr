@@ -189,6 +189,41 @@ pub enum ClientStatus {
     Closed,
 }
 
+/// The space in which the broker would sequence what `frame` asks for. The outbox holds messages in
+/// a space whose record is short (§19); these take a position there without passing through it.
+fn sequenced_in(frame: &Frame) -> Result<Option<SpaceId>> {
+    use rtk_broker::wire::{BurnSubmit, MembershipCommit, PolicyChange};
+    use rtk_broker::{floor::FloorChange, request_control::ForceClose};
+    Ok(if frame.is::<MembershipCommit>() {
+        let commit: MembershipCommit = frame.open()?;
+        Some(commit.header.statement.space)
+    } else if frame.is::<PolicyChange>() {
+        Some(frame.open::<PolicyChange>()?.space)
+    } else if frame.is::<FloorChange>() {
+        Some(frame.open::<FloorChange>()?.space)
+    } else if frame.is::<ForceClose>() {
+        Some(frame.open::<ForceClose>()?.space)
+    } else if frame.is::<BurnSubmit>() {
+        Some(frame.open::<BurnSubmit>()?.request.statement.target.space)
+    } else {
+        None
+    })
+}
+
+impl ClientStatus {
+    /// Whether a session is established. One whose broker lost part of a space goes on for the
+    /// other spaces; [`BrokerClient::request`] refuses what would be sequenced in that one. The loss
+    /// of the broker's record of this device itself does not show here: the requests that bring the
+    /// two together again need the session, and until a person takes that loss the outbox holds
+    /// every message.
+    fn in_session(&self) -> bool {
+        matches!(
+            self,
+            ClientStatus::Connected { .. } | ClientStatus::BrokerRegressed { .. }
+        )
+    }
+}
+
 /// A step of a session that this endpoint's own storage or runtime can fail. The failures of each
 /// step are counted on their own, against the bound of [`MAX_APPLY_ATTEMPTS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -435,9 +470,7 @@ impl BrokerClient {
         tokio::time::timeout(timeout, async {
             loop {
                 match &*status.borrow_and_update() {
-                    ClientStatus::Connected { .. } | ClientStatus::BrokerRegressed { .. } => {
-                        return Ok(());
-                    }
+                    status if status.in_session() => return Ok(()),
                     ClientStatus::SessionHeld {
                         outcome: Outcome::DeviceDuplicate,
                         ..
@@ -533,8 +566,13 @@ impl BrokerClient {
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        if !matches!(*self.status.borrow(), ClientStatus::Connected { .. }) {
+        if !self.status.borrow().in_session() {
             return Err(Outcome::TargetUnavailable.into());
+        }
+        if let Some(space) = sequenced_in(&frame)? {
+            self.endpoint
+                .run(move |ctx| crate::contradiction::require_whole(ctx.tx, space))
+                .await?;
         }
         let (reply, response) = oneshot::channel();
         self.commands
@@ -1532,7 +1570,9 @@ async fn resume<T: FrameTransport>(
             cursors: cursors.clone(),
         },
     )?];
-    if native && !inflight.explicit_cursor_reads {
+    // Only the end of a read says that a space was caught up with, and nothing is sent there before.
+    // Resuming alone streams what is missing and never says so.
+    if !inflight.explicit_cursor_reads {
         for cursor in cursors {
             let corr = session.corr();
             inflight.reads.insert(corr, cursor.space);
@@ -2078,10 +2118,12 @@ async fn refuse(endpoint: &Endpoint, id: OutboxId, outcome: Outcome) -> Result<b
                 .await?;
             endpoint
                 .run_changed(move |ctx| {
-                    // An earlier copy of it may have been sequenced meanwhile.
-                    if let Some(mut entry) = outbox::load(ctx.tx, id)?
-                        && entry.waits()
-                    {
+                    if let Some(mut entry) = outbox::load(ctx.tx, id)? {
+                        if other == Outcome::PolicyInputStale
+                            && outbox::signed_before_change(ctx, &entry)?
+                        {
+                            return Ok(false);
+                        }
                         outbox::unlink_refused(ctx, &entry)?;
                         if matches!(entry.kind, outbox::EntryKind::Commit(_)) {
                             space::commit_refused(ctx, &entry)?;
@@ -2090,10 +2132,9 @@ async fn refuse(endpoint: &Endpoint, id: OutboxId, outcome: Outcome) -> Result<b
                         entry.state = EntryState::Failed(other);
                         outbox::store(ctx.tx, &entry)?;
                     }
-                    Ok(())
+                    Ok(true)
                 })
-                .await?;
-            Ok(true)
+                .await
         }
     }
 }

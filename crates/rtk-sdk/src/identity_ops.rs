@@ -135,23 +135,20 @@ impl Endpoint {
             compromised_since: record.compromised_since,
             requested_at: record.sequenced_at,
         };
-        let ground = match record.target {
-            rtk_proto::RevocationTarget::Device { device, .. } => {
-                self.run(move |ctx| {
-                    ctx.tx
-                        .get(crate::identity_confirm::REMOVAL_DECIDED, device.as_bytes())
-                })
-                .await?
-            }
-            _ => None,
+        let rtk_proto::RevocationTarget::Device { device, .. } = record.target else {
+            return client.request(&revocation, WAIT).await;
         };
-        match ground {
-            None => client.request(&revocation, WAIT).await,
-            Some(ground) => {
-                let decided = rtk_broker::wire::DecidedRemoval { revocation, ground };
-                client.request(&decided, WAIT).await
-            }
-        }
+        let decided = self
+            .run(move |ctx| {
+                let key = device.as_bytes();
+                Ok(rtk_broker::wire::DecidedRemoval {
+                    revocation,
+                    ground: ctx.tx.get(crate::identity_confirm::REMOVAL_DECIDED, key)?,
+                    removal: ctx.tx.get(PENDING_REMOVAL, key)?,
+                })
+            })
+            .await?;
+        client.request(&decided, WAIT).await
     }
     /// Private, keystore-sealed KT seeds for the embedded local identity authority.
     pub async fn local_authority_seeds(

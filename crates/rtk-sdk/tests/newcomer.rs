@@ -3374,6 +3374,67 @@ async fn an_agent_starts_nothing_while_its_device_may_have_missed_a_stop() {
     t.close(vec![c, e]).await;
 }
 
+/// The agent Carol missed a control for good, and Bob did not. Alice gives Bob a role and a grant.
+/// Both judge them by the stops that were sequenced, so they hold the same policy afterwards. Carol's
+/// own work stays held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_may_be_behind_judges_what_others_do_as_everybody_does() {
+    let t = team(10_511).await;
+    let carol = Member::enroll(&t.pki, 10_513, PrincipalKind::Agent).await;
+    introduce(&t.alice, &carol).await;
+    introduce(&t.bob, &carol).await;
+    let c = BrokerClient::start(carol.endpoint.clone(), t.broker.connector());
+    c.connected(WAIT).await.unwrap();
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+    c.close().await;
+
+    let gone = aside(&t, &t.alice).await;
+    let thread = t.alice.endpoint.space_info(t.space).await.unwrap();
+    let thread = thread.main_thread;
+    let work = t.alice.endpoint.send_text(t.space, thread, "work".into());
+    let work = work.await.unwrap();
+    t.a.wait_accepted(work, WAIT).await.unwrap();
+    let work = t.alice.endpoint.sent_ref(work).await.unwrap();
+    let editors = write("editors", 0, &["role:edit"], &[t.bob.principal]);
+    t.role(RoleMutation::Create, editors, &[&t.alice, &t.bob])
+        .await;
+    let until = t.alice.endpoint.now();
+    t.alice
+        .endpoint
+        .issue_grant(
+            t.space,
+            t.bob.principal,
+            t.bob.endpoint.device_key(),
+            rights(&["invite"]),
+            until.saturating_add(DurationMs::from_mins(30)),
+            None,
+        )
+        .await
+        .unwrap();
+    eventually(&t.bob.endpoint, || async {
+        let view = t.bob.endpoint.authority(t.space, t.bob.principal, None);
+        view.await.is_ok_and(|view| !view.grants.is_empty())
+    })
+    .await;
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    deliver_altered(&t, &carol, &[gone], withhold).await;
+
+    let theirs = t.bob.endpoint.space_info(t.space).await.unwrap();
+    let hers = carol.endpoint.space_info(t.space).await.unwrap();
+    assert!(!theirs.agents_held);
+    assert!(hers.agents_held);
+    assert_eq!(hers.policy_generation, theirs.policy_generation);
+    assert_eq!(hers.state, SpaceState::Active);
+    t.agree(&[&t.bob, &carol]).await;
+
+    let refused = carol.endpoint.dispatch(work).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    assert!(carol.endpoint.next_dispatch().await.unwrap().is_none());
+    t.close(vec![]).await;
+}
+
 /// The host keeps the admission data of an Add from Carol. She cannot judge the commit that rests on
 /// it, and that is no fault of whoever made it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

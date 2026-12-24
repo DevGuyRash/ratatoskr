@@ -693,7 +693,7 @@ catalogue! {
     SpaceUpdate: "space.update", 8, SpaceUpdateRequest => SpaceView, Identity, false, "Sequence a space policy change under its generation.";
     SpaceLeave: "space.leave", 4, SpaceLeaveRequest => Departure, Identity, false, "Leave a space, reporting pending removal honestly and how many secrets you shared there end for everybody. Its only administrator is told so first, and hands the space over or says to leave it without one.";
     SpaceClose: "space.close", 1, SpaceRequest => Committed, Identity, false, "Close a space for good with a signed statement: nothing new is sent or admitted, and messages that burn with the space burn.";
-    SpaceInvite: "space.invite", 3, InviteRequest => SentIntroductionView, Identity, false, "Invite a principal to a group space by ID or handle; it joins once its own consent allows it, and airlock.list says what became of it.";
+    SpaceInvite: "space.invite", 3, InviteRequest => SentIntroductionView, Identity, false, "Invite a principal to a group space by ID or handle; it joins once its own consent allows it, and airlock.list says what became of it. While it is leaving the space the answer is leave-pending: invite it once it is out.";
     SpaceInviteWithdraw: "space.invite-withdraw", 1, MemberRequest => Empty, Identity, false, "Withdraw an invitation that has admitted nobody yet: one this principal sent, or with space:admin anybody's.";
     SpaceRemove: "space.remove", 3, MemberRequest => Removal, Identity, false, "Remove a principal under membership policy. It ends the principal's invitations and approved requests; the secrets it shared there end for everybody; there is no ban, so a rule set with space.auto_admit that covers its org lets it in again, and the reply says so.";
     SpaceFork: "space.fork", 8, ForkRequest => SpaceView, Send, false, "Create a derived space with re-encrypted, attributed history.";
@@ -758,8 +758,7 @@ catalogue! {
     RequestCancel: "request.cancel", 2, CancelRequest => RequestView, Request, false, "Cancel a request tree with cooperative cleanup.";
     RequestDispute: "request.dispute", 2, DisputeRequest => RequestView, Request, false, "Dispute a result with accountable evidence.";
     RequestResolve: "request.resolve", 2, DisputeRequest => RequestView, Request, false, "Resolve a dispute under the named authority.";
-    OutboxRedrive: "outbox.redrive", 1, OutboxRedriveRequest => Committed, Request, false, "Send a message again that did not leave in time, after reauthorization and under its original idempotency key.";
-    OutboxDrop: "outbox.drop", 1, OutboxRedriveRequest => bool, Request, false, "Drop a message that did not leave in time, and erase its text here.";
+    OutboxRedrive: "outbox.redrive", 1, OutboxRedriveRequest => Committed, Request, false, "Redrive an exhausted immutable send with its original idempotency key after reauthorization.";
     RequestRedrive: "request.redrive", 2, RequestRef => RequestView, Request, false, "Deliberately redrive dead-lettered work after reauthorization.";
     Claim: "claim", 2, ClaimRequest => ClaimResult, Request, false, "Claim work with a fenced generation and lease.";
     ClaimRenew: "claim.renew", 2, ClaimRequest => ClaimResult, Request, false, "Renew the current claim without reviving a stale holder.";

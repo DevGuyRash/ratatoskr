@@ -576,7 +576,7 @@ pub(crate) fn verify_local_permit(
     }
     crate::approval::committed(ctx.tx, permit.space, permit.request, &log.approvals)?;
     if crate::dispatch::automation_paused(ctx.tx, ctx.now, &space)?
-        || crate::andon::in_force(ctx.tx, permit.space, ctx.principal()?)?.stop_execution
+        || crate::andon::on_own_work(ctx, permit.space)?.stop_execution
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -955,8 +955,7 @@ impl EffectRunner {
                 // Space warnings pause automation. Stop-execution holds running effects;
                 // pause-dispatch is checked when starting claims or dispatch (§20, §14.5).
                 let paused = crate::dispatch::automation_paused(ctx.tx, ctx.now, &record)?
-                    || crate::andon::in_force(ctx.tx, message.space, ctx.principal()?)?
-                        .stop_execution;
+                    || crate::andon::on_own_work(ctx, message.space)?.stop_execution;
                 let resync = crate::rejoin::rejoin_state(ctx.tx)?.resync_pending;
                 let request = crate::request::load(ctx.tx, message.space, request_id)?
                     .ok_or_else(|| crate::store::missing("request record"))?;
@@ -1159,6 +1158,33 @@ impl EffectRunner {
         }
         let mut machine = self.machine(&log, classification).await?;
         let effect_key = self.effect_key(space, request).await?;
+        // Neither an older record of this device nor a resolution for an earlier attempt says
+        // anything about what another device attempted since. A log with neither is recovered from
+        // the known attempts below.
+        if log.record.is_some() || !log.resolutions.is_empty() {
+            let args = self.args(space, request).await?;
+            let expected = rtk_crypto::args_commitment(
+                &effect_key,
+                &held.op,
+                args.as_slice(),
+                system.target(),
+                &log.effect,
+            )?;
+            let mut known = self.attempt_copies(log.effect, complete).await?;
+            // As below: a copy that is not in the journal counts only for this very operation.
+            known.retain(|record| complete || record.statement.args_commitment.0 == expected);
+            let mut held_log = log.clone();
+            log = self
+                .endpoint
+                .run(move |ctx| {
+                    if take_over_latest(ctx, &mut held_log, &known)? {
+                        held_log.evidence_gap = !complete;
+                        persist_log(ctx, &mut held_log)?;
+                    }
+                    Ok(held_log)
+                })
+                .await?;
+        }
         if let Some(record) = &log.record {
             let args = self.args(space, request).await?;
             if record.statement.args_commitment.0
@@ -2160,6 +2186,62 @@ fn covered(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
     Ok(true)
 }
 
+/// Let `log` go on from the latest attempt of its effect if that is another one than its own and
+/// open: with no outcome in this log and no resolution that names it. Nothing here says whether its
+/// call was made, so it is treated as after a crash behind the call (§10.3). Whether it did.
+fn take_over_latest(
+    ctx: &Ctx<'_>,
+    log: &mut AttemptLog,
+    known: &[Signed<AttemptRecord>],
+) -> Result<bool> {
+    let ended = log
+        .outcome
+        .as_ref()
+        .is_some_and(|outcome| outcome.statement.status != OutcomeStatus::Unknown);
+    let own = log.record.clone();
+    let latest = latest_of(ctx, log.space, log.request, known.iter().chain(&own))?.cloned();
+    let Some(latest) = latest.filter(|_| !ended) else {
+        return Ok(false);
+    };
+    let attempt = latest.statement.attempt_id;
+    if own.is_some_and(|own| own.statement.attempt_id == attempt)
+        || resolutions(ctx, log.space, log.request)?
+            .iter()
+            .any(|resolution| resolution.attempt_id == attempt)
+    {
+        return Ok(false);
+    }
+    log.disclosure = None;
+    log.approvals.clear();
+    journaled_elsewhere(ctx, log, latest)?;
+    Ok(true)
+}
+
+/// Make `record` the current attempt of `log`, journaled and possibly called.
+fn journaled_elsewhere(
+    ctx: &Ctx<'_>,
+    log: &mut AttemptLog,
+    record: Signed<AttemptRecord>,
+) -> Result<()> {
+    let attempt = record.statement.attempt_id;
+    log.record_position = ctx.tx.get(
+        "attempt-position",
+        &crate::evidence::outcome_key(log.space, attempt),
+    )?;
+    log.record = Some(record);
+    log.record_acked = true;
+    // Nothing here says that the call was not made.
+    log.call_started = Some(attempt);
+    log.not_sent = None;
+    log.outcome = None;
+    log.outcome_acked = false;
+    log.response = None;
+    if !log.attempts.contains(&attempt) {
+        log.attempts.push(attempt);
+    }
+    Ok(())
+}
+
 /// After a restore (§4.6): a log from before it knows less than the journal. The device may have
 /// called since, so an attempt the journal holds is never called again as if it had not been, and
 /// a later one takes the place of what the log ends with. What becomes of it is then decided as
@@ -2188,26 +2270,20 @@ pub(crate) fn adopt_journaled_attempts(ctx: &Ctx<'_>) -> Result<()> {
             .as_ref()
             .is_some_and(|record| record.statement.attempt_id == attempt);
         if same && log.record_acked {
+            // It was journaled before the snapshot, and may have been called after it.
+            if standing(ctx, log.space, log.request)? == EffectStanding::NotDone
+                && log.not_sent != Some(attempt)
+            {
+                log.call_started = Some(attempt);
+                persist_log(ctx, &mut log)?;
+            }
             continue;
         }
         if !same {
             log.disclosure = None;
             log.approvals.clear();
         }
-        log.record_position = ctx.tx.get(
-            "attempt-position",
-            &crate::evidence::outcome_key(log.space, attempt),
-        )?;
-        log.record = Some(latest);
-        log.record_acked = true;
-        log.call_started = None;
-        log.not_sent = None;
-        log.outcome = None;
-        log.outcome_acked = false;
-        log.response = None;
-        if !log.attempts.contains(&attempt) {
-            log.attempts.push(attempt);
-        }
+        journaled_elsewhere(ctx, &mut log, latest)?;
         persist_log(ctx, &mut log)?;
     }
     Ok(())
@@ -3246,6 +3322,7 @@ impl Endpoint {
                                 None => false,
                             },
                         call_started: attempt
+                            .filter(|attempt| attempt.executor == ctx.inner.device)
                             .map(|attempt| log.call_started == Some(attempt.attempt_id)),
                         may_reconcile,
                     });

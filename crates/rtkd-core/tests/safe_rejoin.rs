@@ -251,7 +251,18 @@ async fn a_restored_device_that_was_removed_learns_which_space_holds_its_work() 
             leave_unadministered: true,
         })
         .await;
-    api::completed(left);
+    // It cannot tell that its old place is gone already, so it does not call the leave complete.
+    assert!(
+        matches!(
+            &left.reply,
+            rtk_api::dto::Reply::Reported {
+                outcome: rtk_types::Outcome::LeavePending,
+                ..
+            }
+        ),
+        "{:?}",
+        left.reply
+    );
     eventually(async || (!bob.endpoint().resync_pending().await.ok()?).then_some(())).await;
     assert!(rejoining().await.is_empty());
     restored.context().lifecycle.shutdown.cancel();

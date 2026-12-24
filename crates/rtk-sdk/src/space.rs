@@ -2883,7 +2883,7 @@ fn removal_under_way(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     person: PrincipalId,
-) -> Result<Option<OutboxId>> {
+) -> Result<Option<(OutboxId, DeviceId)>> {
     let Some(commit) = record.pending_commit else {
         return Ok(None);
     };
@@ -2898,7 +2898,32 @@ fn removal_under_way(
     let theirs = roster(ctx, record.space)?
         .iter()
         .any(|member| member.device == device && member.principal == person);
-    Ok(theirs.then_some(commit))
+    Ok(theirs.then_some((commit, device)))
+}
+/// `person` asked to leave with a device that is still in, other than `except`, whose removal is
+/// under way here. Any member may carry that out, by a commit that says no more than an
+/// administrator's removal does, and an invitation from before ends with it. So nobody is told
+/// that they are invited until they are out.
+fn require_no_leave(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    person: PrincipalId,
+    except: Option<DeviceId>,
+) -> Result<()> {
+    for member in roster(ctx, record.space)? {
+        if member.principal == person
+            && Some(member.device) != except
+            && crate::space_management::self_remove_requested(
+                ctx.tx,
+                record.space,
+                person,
+                member.device,
+            )?
+        {
+            return Err(Outcome::LeavePending.into());
+        }
+    }
+    Ok(())
 }
 /// By which way an invitation lets its invitee in.
 enum Way {
@@ -2953,7 +2978,11 @@ fn invite_by(
                     ordered
                 }
                 // This is the later decision, and a removal that is under way is what comes first.
-                None => removal_under_way(ctx, &record, invitee)?,
+                None => {
+                    let under_way = removal_under_way(ctx, &record, invitee)?;
+                    require_no_leave(ctx, &record, invitee, under_way.map(|(_, device)| device))?;
+                    under_way.map(|(commit, _)| commit)
+                }
             };
         }
         Way::Request(asked) => join_intent = Some(asked.intent),
@@ -3804,14 +3833,10 @@ fn accept_from_airlock(
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let proposal = crate::ceremony::pending(ctx.tx, entry.proposal)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    let me = ctx.principal()?;
     // The inviter's policy says what the space asks of its members. It takes nothing from an
     // invitee that has a separated device to decide on (§20.1).
-    let separation = if crate::declaration::has_separate_device(ctx, me)? {
-        crate::ceremony::Separation::Required
-    } else {
-        separation_for(&entry.invitation.statement.policy)
-    };
+    let asked = separation_for(&entry.invitation.statement.policy);
+    let separation = crate::ceremony::own_separation(ctx, asked)?;
     crate::ceremony::complete_own(ctx, &proposal, &confirmation, separation)?;
     verify_invitation(ctx, &entry.invitation)?;
     burn(ctx, &key, &entry)?;
@@ -4911,11 +4936,10 @@ pub(crate) fn commit_accepted(
                     crate::chain::start(ctx.tx, space, device)?;
                 }
             }
-            let stands = crate::chain::after(ctx.tx, header)?;
             let own = rtk_proto::ChainHead {
                 sender: me.device,
-                position: stands.position,
-                link: stands.link,
+                position: record.chain_position,
+                link: record.chain_link,
             };
             let checkpoint = crate::chain::checkpoint(ctx, space, seq, own)?;
             let introduced = crate::identity_card::take_held(ctx, entry.id)?;

@@ -2470,6 +2470,7 @@ fn whoever_was_there_before_a_recovery_may_object_to_it() {
         (10 * HOUR, announced.clone()),
         (11 * HOUR, silenced.clone()),
     ];
+    let begun_devices = devices.clone();
     let seen = p.replay_with(&devices, &set, &begun, &[], 12 * HOUR);
     let digest = seen.recoveries[0].event.as_ref().unwrap().digest().unwrap();
     let by = |signer: &SigningKey| object(&p, digest, signer);
@@ -2485,7 +2486,40 @@ fn whoever_was_there_before_a_recovery_may_object_to_it() {
         (20 * HOUR, by(&linked_key))
     ]));
 
+    // It signs with a key it had at any time from the recovery to the objection, however often it
+    // rotated in between: the objection may be on its way that long (§4.5).
+    let mut devices = new.devices.clone();
+    let mut entries = vec![(10 * HOUR, announced.clone())];
+    let [second, third] = [4604, 4605]
+        .map(|seed| SigningKey::generate(&mut SeededRng::from_u64(seed), KeyClass::Device));
+    for (key, next, hour) in [(&p.device, &second, 12), (&second, &third, 14)] {
+        let rotation = rtk_identity::DeviceKeyRotation::sign(
+            first,
+            key,
+            next.verifying_key(),
+            at(hour * HOUR),
+        )
+        .unwrap();
+        devices.apply_device_key_rotation(rotation.clone()).unwrap();
+        let change = DeviceSetChange::KeyRotated {
+            principal: p.id,
+            rotation,
+        };
+        entries.push((
+            hour * HOUR,
+            IdentityEvent::Record(IdentityRecord::DeviceSet(change)),
+        ));
+    }
+    for key in [&p.device, &second, &third] {
+        let entries = [&entries[..], &[(20 * HOUR, by(key))]].concat();
+        let state = p.replay_with(&devices, &set, &entries, &[], 200 * HOUR);
+        assert_eq!(state.controller_set.unwrap().keys(), set.keys());
+    }
+    let state = p.replay_with(&devices, &set, &entries, &[], 200 * HOUR);
+    assert_eq!(state.controller_set.unwrap().keys(), new.set().keys());
+
     // Where the removal reached the journal before the recovery, that device has no voice in it.
+    let devices = begun_devices;
     let before = [
         (5 * HOUR, silenced),
         (10 * HOUR, announced),

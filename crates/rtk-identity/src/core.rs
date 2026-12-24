@@ -887,6 +887,29 @@ impl DeviceSet {
         Some(key)
     }
 
+    /// Every key `device` held from `from` to `to`, the first one first.
+    pub(crate) fn device_keys_between(
+        &self,
+        device: DeviceId,
+        from: JournalPoint,
+        to: JournalPoint,
+    ) -> Vec<VerifyingKey> {
+        let first = self
+            .device_key_at(device, from)
+            .or_else(|| self.device_key_at(device, to));
+        let later = self.entries.iter().filter_map(|entry| match &entry.kind {
+            DeviceSetEntryKind::DeviceKeyRotation(rotation)
+                if rotation.device == device
+                    && self.in_force(entry, rotation.rotated_at, to)
+                    && !self.in_force(entry, rotation.rotated_at, from) =>
+            {
+                Some(rotation.new_key)
+            }
+            _ => None,
+        });
+        first.into_iter().chain(later).collect()
+    }
+
     /// Advances a device generation.  Regressions are refused, which is the endpoint-side part
     /// of safe rejoin and clone detection.
     pub fn register_generation(
