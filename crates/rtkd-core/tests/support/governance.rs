@@ -66,18 +66,16 @@ pub fn try_keys(path: &Path) -> Result<Arc<FileKeyStore>, rtk_crypto::KeyStoreEr
         )?
     }))
 }
-/// The runtime in `dir`, opened once whoever held its key store before has let go of it. An
-/// assembly that fails (the key store being what it fails on) is tried again; the lock is never
-/// bypassed, and any other failure fails the test.
+/// The runtime in `dir`, opened once whoever held its key store before has let go of it. The lock
+/// is never bypassed, and any other failure fails the test.
 pub async fn open_runtime(dir: &Path) -> EndpointRuntime {
     let mut held = Released::default();
     loop {
         match EndpointRuntime::open(dir).await {
             Ok(runtime) => break runtime,
-            Err(rtkd_core::Error::Refused {
-                outcome: rtk_types::Outcome::Failed,
-                context: "endpoint assembly",
-            }) => {
+            Err(rtkd_core::Error::Explained { reason, .. })
+                if reason.ends_with(&rtk_crypto::KeyStoreError::InUse.to_string()) =>
+            {
                 held.retry("the endpoint is still refused its key store")
                     .await
             }
