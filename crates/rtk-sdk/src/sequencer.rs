@@ -66,10 +66,22 @@ pub(crate) fn verify_item<'a>(
 /// one that the installed list names with the key the space was joined under, and that this
 /// process has compared its state with ([`compared`]).
 pub(crate) fn followed(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
-    match partner(ctx.tx, space)? {
-        Some(partner) => Ok(listed(ctx.tx, &partner)? && is_compared(ctx, &partner)),
-        None => Ok(true),
-    }
+    Ok(held(ctx, space)?.is_none())
+}
+
+/// What keeps `space` waiting, if it is not [`followed`]: `not-admitted` where the partner is
+/// trusted no longer, `target-unavailable` until its broker has answered.
+pub(crate) fn held(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Outcome>> {
+    let Some(partner) = partner(ctx.tx, space)? else {
+        return Ok(None);
+    };
+    Ok(if !listed(ctx.tx, &partner)? {
+        Some(Outcome::NotAdmitted)
+    } else if !is_compared(ctx, &partner) {
+        Some(Outcome::TargetUnavailable)
+    } else {
+        None
+    })
 }
 
 /// Whether the installed list names `partner` with the key it has here.

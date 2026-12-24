@@ -459,10 +459,20 @@ impl PrincipalFacts {
     }
 
     /// Whether the newest lookup is recent enough for an admission to rest on (§4.3 check (b)).
-    pub(crate) fn log_recent(&self, now: Timestamp, trust: &TrustAnchors) -> bool {
-        self.newest_lookup()
-            .and_then(|proof| proof.witnessed_at(&trust.kt, now))
-            .is_some_and(|at| now.saturating_since(at) <= rtk_types::defaults::KT_MAX_STALENESS)
+    pub(crate) fn log_recent(
+        &self,
+        tx: &Tx<'_>,
+        now: Timestamp,
+        trust: &TrustAnchors,
+    ) -> Result<bool> {
+        let log = crate::partner::log_of(tx, trust, self.credential.statement.org);
+        let Ok(log) = crate::receive::verdict(log)? else {
+            return Ok(false);
+        };
+        Ok(self
+            .newest_lookup()
+            .and_then(|proof| proof.witnessed_at(&log.kt, now))
+            .is_some_and(|at| now.saturating_since(at) <= rtk_types::defaults::KT_MAX_STALENESS))
     }
 
     /// Whether the newest lookup stays fresh for half of what admissions allow, and shows every
@@ -474,7 +484,10 @@ impl PrincipalFacts {
         trust: &TrustAnchors,
     ) -> Result<bool> {
         let half = rtk_types::defaults::KT_MAX_STALENESS.as_millis() / 2;
-        let log = crate::partner::log_of(tx, trust, self.credential.statement.org)?;
+        let log = crate::partner::log_of(tx, trust, self.credential.statement.org);
+        let Ok(log) = crate::receive::verdict(log)? else {
+            return Ok(false);
+        };
         Ok(self
             .newest_lookup()
             .and_then(|proof| proof.witnessed_at(&log.kt, now))
@@ -899,15 +912,16 @@ impl PrincipalFacts {
     }
 
     /// The handle the newest lookup gives this principal, and when witnesses signed that, unless it
-    /// is too long ago for an admission to rest on.
+    /// is too long ago for an admission to rest on. `log` is its org's, `None` where this endpoint
+    /// trusts none.
     pub(crate) fn logged_handle(
         &self,
         now: Timestamp,
-        trust: &TrustAnchors,
+        log: Option<&KtTrust>,
     ) -> Option<(&str, Option<Timestamp>)> {
         let newest = self.kt.iter().max_by_key(|proof| proof.lookup.head.size)?;
-        let at = newest
-            .witnessed_at(&trust.kt, now)
+        let at = log
+            .and_then(|log| newest.witnessed_at(log, now))
             .filter(|at| now.saturating_since(*at) <= rtk_types::defaults::KT_MAX_STALENESS);
         Some((handles_of(&newest.lookup.entry).next()?, at))
     }

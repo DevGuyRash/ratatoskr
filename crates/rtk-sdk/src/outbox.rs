@@ -2217,6 +2217,11 @@ impl Endpoint {
                 return Ok(OutboxStatus::Held(Outcome::CeremonyRequired));
             }
             let status = entry.status();
+            if status == OutboxStatus::Queued
+                && let Some(outcome) = crate::sequencer::held(ctx, entry.space)?
+            {
+                return Ok(OutboxStatus::Held(outcome));
+            }
             if status == OutboxStatus::Queued && crate::transmission::exhausted(ctx, id)? {
                 return Ok(OutboxStatus::Failed(Outcome::OutcomeUnknown {
                     reason: None,

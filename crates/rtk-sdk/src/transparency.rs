@@ -591,8 +591,9 @@ impl Endpoint {
         }
         self.refresh_principal_kt(source, principal).await?;
         self.run(move |ctx| {
-            Ok(crate::facts::load(ctx.tx, principal)?
-                .is_some_and(|facts| facts.log_recent(ctx.now, &ctx.inner.trust)))
+            crate::facts::load(ctx.tx, principal)?.map_or(Ok(false), |facts| {
+                facts.log_recent(ctx.tx, ctx.now, &ctx.inner.trust)
+            })
         })
         .await
     }
@@ -629,7 +630,8 @@ impl Endpoint {
                     let shown = if parties.contains(&member) {
                         facts.log_current(ctx.tx, now, trust)?
                     } else {
-                        facts.log_recent(now, trust) && facts.in_log(ctx.tx, None, now, trust)?
+                        facts.log_recent(ctx.tx, now, trust)?
+                            && facts.in_log(ctx.tx, None, now, trust)?
                     };
                     if !shown && ask_again(ctx, member)? {
                         due.push(member);
@@ -653,7 +655,7 @@ impl Endpoint {
             let mut old = Vec::new();
             for principal in principals {
                 if let Some(facts) = crate::facts::load(ctx.tx, *principal)?
-                    && !facts.log_recent(ctx.now, &ctx.inner.trust)
+                    && !facts.log_recent(ctx.tx, ctx.now, &ctx.inner.trust)?
                 {
                     old.push(*principal);
                 }

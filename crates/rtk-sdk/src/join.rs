@@ -693,10 +693,9 @@ impl crate::BrokerClient {
         };
         let genuine = match (met, kt) {
             (Err(SdkError::Outcome(Outcome::TargetUnavailable)), Some(kt)) => {
-                let proof =
-                    crate::transparency::fetch_proof(&kt.network, &kt.broker, owner).await?;
+                let (log, proof) = endpoint.proof_of_stranger(kt, owner).await?;
                 endpoint
-                    .run(move |ctx| verify_card_by_kt(ctx, &card, false, &proof))
+                    .run(move |ctx| verify_card_by_kt(ctx, &card, false, &log, &proof))
                     .await?
             }
             (Err(SdkError::Outcome(Outcome::TargetUnavailable)), None) => {
@@ -815,9 +814,10 @@ fn verify_card_by_kt(
     ctx: &Ctx<'_>,
     card: &Signed<rtk_proto::Card>,
     listed: bool,
+    log: &crate::partner::OrgLog,
     proof: &crate::KtProof,
 ) -> Result<bool> {
-    let trust = &ctx.inner.trust.kt;
+    let trust = &log.kt;
     let freshness = rtk_kt::evaluate_freshness(
         &proof.checkpoint,
         None,
@@ -897,7 +897,9 @@ impl Endpoint {
         proof: crate::KtProof,
     ) -> Result<Option<rtk_proto::Card>> {
         self.run(move |ctx| {
-            if !verify_card_by_kt(ctx, &card, true, &proof)? {
+            // The directory lists what this endpoint's own broker serves.
+            let own = crate::partner::OrgLog::own(&ctx.inner.trust);
+            if !verify_card_by_kt(ctx, &card, true, &own, &proof)? {
                 return Ok(None);
             }
             let held = crate::facts::handles_of(&proof.lookup.entry).collect::<Vec<_>>();

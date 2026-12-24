@@ -32,6 +32,8 @@ use rtk_types::{EffectClass, Generation, OrgId, Outcome, Seq, SpaceId};
 on_both! {
     peered_brokers_carry_a_cross_org_space_both_ways => cross_org_space;
     handles_resolve_through_the_hosting_peers_kt_by_exact_match => handle_resolution;
+    an_introduction_reaches_its_recipient_at_the_peer_that_homes_it => introduction_across;
+    an_endpoint_asks_each_sequencer_about_its_own_spaces => endpoint_questions;
     revocations_take_effect_at_peers_and_survive_a_partition => revocation_propagation;
     route_headers_stop_loops_and_each_message_id_counts_once => routing;
     a_forwarding_broker_carries_a_space_between_brokers_that_do_not_peer => relayed_space;
@@ -57,6 +59,7 @@ on_both! {
     an_unproved_leaf_cannot_keep_another_devices_journal_entitlement => local_unproved_leaf;
     enrollment_probation_reaches_the_remote_sequencer => principal_probation;
     peering_requires_fresh_independently_witnessed_kt => witnessed_trust;
+    a_broker_that_restarts_with_an_old_head_reads_the_peers_log => old_head_renewed;
     a_peer_cannot_carry_traffic_until_its_revocations_are_replayed => replay_gate;
     sender_resume_checks_the_position_and_journal_hash => sender_resume;
     two_brokers_with_blocked_writes_reset_within_the_write_deadline => blocked_writes;
@@ -3929,4 +3932,290 @@ async fn blocked_writes(env: Env) {
     b.stop().await;
     stop.cancel();
     relay.await.unwrap();
+}
+
+/// §12.9, §18.1: Alice, homed at A, writes to Bob, homed at B. Her broker hands each step to his,
+/// which keeps the introduction like any other; he answers at his own broker. Nobody learns more
+/// that way than at one broker, and an org that no peer homes is as unknown as a stranger.
+async fn introduction_across(env: Env) {
+    use rtk_broker::wire::{
+        AcrossRequest, IntroductionAcross, IntroductionCardPublish, IntroductionCardRead,
+        IntroductionCards, IntroductionContent, IntroductionList, IntroductionRead,
+        IntroductionStep, IntroductionSubmit, Introductions,
+    };
+    let pair = Pair::new(&env).await;
+    let alice_id = env.org.identity();
+    let eve_id = env.org.identity();
+    let bob_id = pair.b_org.identity();
+    let mut alice = Client::connect(pair.a.addr, &env.ca, &alice_id).await;
+    let mut eve = Client::connect(pair.a.addr, &env.ca, &eve_id).await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &bob_id).await;
+    let card = IntroductionCardPublish {
+        card: b"an opaque card".to_vec(),
+    };
+    open_or_refusal::<Accepted>(&bob.call(&card).await).unwrap();
+
+    let to = bob_id.principal;
+    let id = rtk_types::IntroductionId::from_bytes(random16());
+    let across = |org, request| IntroductionAcross { org, request };
+    let cards = |principal| AcrossRequest::Cards(IntroductionCardRead { principal });
+    let read = || AcrossRequest::Read(IntroductionRead { recipient: to, id });
+    let step = |step| {
+        AcrossRequest::Submit(IntroductionSubmit {
+            recipient: to,
+            id,
+            step,
+        })
+    };
+    // Asked at her own broker, he is nobody.
+    let here = alice.call(&IntroductionCardRead { principal: to }).await;
+    assert_eq!(refused(&here), Outcome::NotFound);
+    let found: IntroductionCards =
+        open_or_refusal(&alice.call(&across(pair.b_org.id, cards(to))).await).unwrap();
+    assert_eq!(found.cards[0].0, bob_id.device);
+    let nobody = rtk_types::PrincipalId::from_bytes(random16());
+    for (org, principal) in [
+        (pair.b_org.id, nobody),
+        (Org::new(false).id, to),
+        (env.org.id, to),
+    ] {
+        let reply = alice.call(&across(org, cards(principal))).await;
+        assert_eq!(refused(&reply), Outcome::NotFound);
+    }
+
+    let sealed = across(
+        pair.b_org.id,
+        step(IntroductionStep::Introduce(b"invitation".to_vec().into())),
+    );
+    for _ in 0..2 {
+        open_or_refusal::<Accepted>(&alice.call(&sealed).await).unwrap();
+    }
+    let listed: Introductions = open_or_refusal(&bob.call(&IntroductionList {}).await).unwrap();
+    assert_eq!(listed.introductions.len(), 1);
+    assert_eq!(listed.introductions[0].sender, alice_id.principal);
+    let held: IntroductionContent =
+        open_or_refusal(&bob.call(&IntroductionRead { recipient: to, id }).await).unwrap();
+    assert_eq!(held.introduction.unwrap().as_ref(), b"invitation");
+    // Somebody else of the same org cannot tell that it exists.
+    let others = eve.call(&across(pair.b_org.id, read())).await;
+    assert_eq!(refused(&others), Outcome::NotFound);
+    // Its sender does not answer for him.
+    let forged = step(IntroductionStep::Answer(b"yes".to_vec().into()));
+    let forged = alice.call(&across(pair.b_org.id, forged)).await;
+    assert_eq!(refused(&forged), Outcome::PolicyDenied);
+
+    let answer = IntroductionSubmit {
+        recipient: to,
+        id,
+        step: IntroductionStep::Answer(b"offer".to_vec().into()),
+    };
+    open_or_refusal::<Accepted>(&bob.call(&answer).await).unwrap();
+    let sent: IntroductionContent =
+        open_or_refusal(&alice.call(&across(pair.b_org.id, read())).await).unwrap();
+    assert_eq!(sent.answer.unwrap().as_ref(), b"offer");
+    let welcome = step(IntroductionStep::Welcome(b"welcome".to_vec().into()));
+    let welcome = alice.call(&across(pair.b_org.id, welcome)).await;
+    open_or_refusal::<Accepted>(&welcome).unwrap();
+    let joined = IntroductionSubmit {
+        recipient: to,
+        id,
+        step: IntroductionStep::Joined,
+    };
+    open_or_refusal::<Accepted>(&bob.call(&joined).await).unwrap();
+    let ended: IntroductionContent =
+        open_or_refusal(&alice.call(&across(pair.b_org.id, read())).await).unwrap();
+    assert!(ended.joined && ended.ended);
+
+    for client in [alice, eve, bob] {
+        client.close().await;
+    }
+    pair.stop().await;
+}
+
+/// A device-signed question of `client` to a domain of the broker.
+async fn question<T: rtk_proto::Statement + serde::Serialize>(
+    client: &mut Client,
+    op: &str,
+    statement: T,
+) -> Frame {
+    let frame = client.corr_frame(Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: op.into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&Signed::sign(statement, &client.id.key).unwrap()).unwrap(),
+    });
+    client.call_frame(frame).await
+}
+
+/// §4.6, §8.5, §18.1: Bob is homed at B and a member of a space at A and of one at B. Each broker
+/// answers for its own space under its own key, through the broker he is connected to. A question
+/// about both at once is answered by neither.
+async fn endpoint_questions(env: Env) {
+    use rtk_broker::endpoint_evidence::{EvidencePage, SyncRequest};
+    use rtk_broker::endpoint_feeds::{FeedQuery, FeedSnapshot};
+    use rtk_broker::endpoint_state::{DeviceState, StartupEvidence, StartupQuery};
+    let pair = Pair::new(&env).await;
+    let alice_id = env.org.identity();
+    let bob_id = pair.b_org.identity();
+    let mut alice = Client::connect(pair.a.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &bob_id).await;
+    let (at_a, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let at_b = create_space(&mut bob).await;
+    let nonce = || -> [u8; 32] { [random16(), random16()].concat().try_into().unwrap() };
+
+    let feeds = |spaces: Vec<SpaceId>| FeedQuery {
+        nonce: nonce(),
+        device: bob_id.device,
+        spaces,
+        cursors: Vec::new(),
+    };
+    for (space, signer) in [(at_a, &pair.a.key), (at_b, &pair.b.key)] {
+        let query = feeds(vec![space]);
+        let asked = query.nonce;
+        let reply = question(&mut bob, "endpoint.feeds", query).await;
+        let snapshot: Signed<FeedSnapshot> = rtk_codec::from_slice(&reply.body).unwrap();
+        let snapshot = snapshot.verify(signer).unwrap();
+        assert_eq!((snapshot.nonce, &snapshot.spaces), (asked, &vec![space]));
+
+        let burns = rtk_broker::burn_feed::Query {
+            space,
+            after: 0,
+            nonce: nonce(),
+        };
+        let reply = question(&mut bob, "burn.sync", burns).await;
+        let page: Signed<rtk_broker::burn_feed::Page> = rtk_codec::from_slice(&reply.body).unwrap();
+        assert_eq!(page.verify(signer).unwrap().query.space, space);
+
+        let evidence = SyncRequest {
+            space,
+            nonce: nonce(),
+            after: 0,
+        };
+        let reply = question(&mut bob, "endpoint.evidence", evidence).await;
+        let page: EvidencePage = rtk_codec::from_slice(&reply.body).unwrap();
+        assert_eq!(page.head.verify(signer).unwrap().space, space);
+    }
+    let both = question(&mut bob, "endpoint.feeds", feeds(vec![at_a, at_b])).await;
+    assert_eq!(refused(&both), Outcome::NotFound);
+
+    // A knows of Bob's device what it sent there, and nothing of where he registers.
+    let state = DeviceState {
+        device: bob_id.device,
+        generation: 3,
+        epochs: vec![(at_a, 0)],
+    };
+    let query = StartupQuery {
+        nonce: nonce(),
+        local: Signed::sign(state, &bob_id.key).unwrap(),
+    };
+    let asked = query.nonce;
+    let reply = question(&mut bob, "endpoint.startup", query).await;
+    let evidence: Signed<StartupEvidence> = rtk_codec::from_slice(&reply.body).unwrap();
+    let evidence = evidence.verify(&pair.a.key).unwrap();
+    assert_eq!((evidence.nonce, evidence.generation), (asked, 0));
+    assert_eq!(evidence.epochs[0].space, at_a);
+
+    alice.close().await;
+    bob.close().await;
+    pair.stop().await;
+}
+
+/// Serves `note` as the head of an org's log over HTTPS, witnessed anew at each request.
+async fn served_log(env: &Env, note: rtk_kt::CheckpointNote) -> rtk_broker::LogSource {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let certificate = env.ca.issue_localhost();
+    let tls = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(certificate.server_config()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let Ok(mut stream) = tls.accept(tcp).await else {
+                continue;
+            };
+            let mut asked = Vec::new();
+            while !asked.ends_with(b"\r\n\r\n") {
+                match stream.read_u8().await {
+                    Ok(byte) => asked.push(byte),
+                    Err(_) => break,
+                }
+            }
+            if !asked.starts_with(b"GET /v1/kt/checkpoint ") {
+                continue;
+            }
+            let body = refresh_peer_note(&note, now());
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.as_bytes().len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(body.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    rtk_broker::LogSource {
+        origin: format!("https://{address}"),
+        ca: env.ca.cert_der().to_vec(),
+        addresses: vec![address.ip()],
+    }
+}
+
+/// §18.1: the head a broker was configured with counts for an hour. One that starts later reads the
+/// peer's log and trusts the peer from then on. Where it was not told where the log is, it does not
+/// start, and what another key signed as the log it does not take.
+async fn old_head_renewed(env: Env) {
+    use rtk_types::HasOutcome;
+    let ca = PeerCa::new();
+    let other = Org::new(false);
+    let a_site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let b_site = Site::other(&env, &ca, "b.peers.test", other.id, "b.example").await;
+    let options = || Start {
+        trust: Some(vec![env.org.anchor.clone(), other.anchor.clone()]),
+        ..Start::default()
+    };
+    let long_ago = rtk_types::Timestamp::from_millis(now().as_millis() - 2 * 3_600_000);
+    let mut pin = b_site.as_peer(&ca);
+    let log = pin.kt.get_mut(&other.id).unwrap();
+    let current = log.checkpoint.clone();
+    log.checkpoint = refresh_peer_note(&current, long_ago);
+    let settings = |peer: Peer| rtk_broker::federation::FederationSettings {
+        listen: a_site.address(),
+        identity: a_site.cert.identity(),
+        peers: vec![peer],
+    };
+    let refused = env
+        .try_start_with(
+            &a_site.stores,
+            a_site.seed,
+            options(),
+            Some(settings(pin.clone())),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refused.outcome(), Outcome::PolicyInputStale);
+
+    let b = b_site
+        .start(&env, vec![a_site.as_peer(&ca)], options())
+        .await;
+    let forged = rtk_kt::CheckpointNote::sign(current.head().clone(), &log_key(8)).unwrap();
+    for (served, trusted) in [(forged, false), (current, true)] {
+        let mut pin = pin.clone();
+        let log = pin.kt.get_mut(&other.id).unwrap();
+        // The fixture signs what it serves with the log's own key, so a forged log is one that the
+        // configuration knows under another.
+        if !trusted {
+            log.log_key = log_key(8).public_key();
+            log.checkpoint = served.clone();
+        }
+        log.source = Some(served_log(&env, served).await);
+        let a = a_site.start(&env, vec![pin], options()).await;
+        if trusted {
+            wait_peered(&a, b_site.id()).await;
+        } else {
+            tokio::time::sleep(QUIET).await;
+            assert!(!a.running.peered(b_site.id()));
+        }
+        a.stop().await;
+    }
+    b.stop().await;
 }

@@ -136,6 +136,56 @@ impl Pki {
         peer
     }
 
+    /// Another org with a broker and a log of its own. The two know nothing of each other until an
+    /// administrator says so ([`partners`]). Their logs have the same name and key, as two brokers'
+    /// may, and say different things.
+    pub fn separate_org(&self, seed: u64) -> Self {
+        Self::for_org(
+            self.clock.clone(),
+            OrgId::from_bytes([seed as u8; 16]),
+            seed,
+        )
+    }
+
+    /// The connection file of this org's operator, whose broker listens at `address`.
+    pub fn connection(
+        &self,
+        address: std::net::SocketAddr,
+        ca: Vec<u8>,
+    ) -> rtk_sdk::provision::Connection {
+        rtk_sdk::provision::Connection {
+            broker: rtk_sdk::provision::RemoteBrokerProvision {
+                endpoint: format!("wss://{address}/v1/ws"),
+                ca,
+                broker: self.broker.verifying_key(),
+                anchor: rtk_broker::TrustAnchor {
+                    org: self.org,
+                    root: self.root.verifying_key(),
+                    authorities: vec![self.authority_cert.clone()],
+                    namespace: None,
+                    probationary: false,
+                    generation: 0,
+                    signers: Some(self.signers()),
+                },
+                addresses: vec![address.ip()],
+            },
+            kt: kt::trust(),
+            witness_routes: Default::default(),
+        }
+    }
+
+    /// The list of partner orgs an administrator of this org signs.
+    pub fn partners(
+        &self,
+        partners: Vec<rtk_sdk::provision::Connection>,
+    ) -> Signed<rtk_sdk::PartnerList> {
+        let list = rtk_sdk::PartnerList {
+            org: self.org,
+            partners,
+        };
+        Signed::sign(list, &self.root).unwrap()
+    }
+
     fn for_org(clock: Arc<dyn Clock>, org: OrgId, seed: u64) -> Self {
         let mut rng = SeededRng::from_u64(seed);
         let root = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
