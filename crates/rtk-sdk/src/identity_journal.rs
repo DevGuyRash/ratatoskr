@@ -50,6 +50,8 @@ use crate::{BrokerClient, Endpoint, Result, SdkError};
 /// The domain control name of a broadcast identity notice.
 pub(crate) const IDENTITY_CONTROL: &str = "rtk-sdk.identity";
 const CURSOR: &[u8] = b"identity-cursor";
+/// Where a read without a session goes on that stopped before the end.
+const APPEAL_CURSOR: &[u8] = b"appeal-cursor";
 const NOTICE_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
     max_size: 256 * 1024,
     max_depth: 24,
@@ -1597,6 +1599,24 @@ impl Endpoint {
             settle(ctx).map(drop)
         })
         .await
+    }
+
+    /// The journal position after which this device goes on reading without a session; 0 where the
+    /// last such read came to the end (§4.6).
+    pub async fn appeal_read_through(&self) -> Result<u64> {
+        self.run(|ctx| {
+            Ok(ctx
+                .tx
+                .get::<u64>(kind::SINGLETON, APPEAL_CURSOR)?
+                .unwrap_or(0))
+        })
+        .await
+    }
+
+    /// Note it.
+    pub async fn set_appeal_read_through(&self, position: u64) -> Result<()> {
+        self.run(move |ctx| ctx.tx.put(kind::SINGLETON, APPEAL_CURSOR, &position))
+            .await
     }
 
     /// Where each controller key of `principal`'s set is, as seen from `device`, from the journal
