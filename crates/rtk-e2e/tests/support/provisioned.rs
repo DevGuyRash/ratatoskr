@@ -137,6 +137,7 @@ fn directory(identities: &[rtk_sdk::Identity], now: Timestamp) -> Vec<PrincipalF
                 }],
                 removals: vec![],
                 rotations: vec![],
+                trust_changes: vec![],
             }
         })
         .collect()
