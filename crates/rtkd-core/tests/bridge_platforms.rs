@@ -2222,11 +2222,17 @@ async fn telegram() {
     assert_eq!(operations, ["web"]);
     let asked = r.proposed(&r.alice, "telegram:telegram/41").await;
     assert!(r.requests().await.is_empty(), "asked, and not run");
+    // It runs with the rights of the one who confirms it, so she needs the right to deploy.
+    r.base
+        .grant(&r.base.alice, |rights| {
+            rights.insert(rtk_policy::Right::new("deploy").unwrap());
+        })
+        .await;
     let _: Committed = completed(r.decides(&r.alice, &r.base.alice, &asked).await);
-    assert_eq!(
-        r.requests().await,
-        [(r.base.alice.principal, "deploy".to_owned())]
-    );
+    awaited("the operation to be asked for", || async {
+        r.requests().await == [(r.base.alice.principal, "deploy".to_owned())]
+    })
+    .await;
     // Whoever presses a button is told at once that nothing has run.
     let press = r.fake.telegram_presses(&r.fake.posts()[0], 41, "deploy");
     awaited("the button to be answered", || async {
@@ -2388,11 +2394,17 @@ async fn matrix() {
         .proposed(&r.alice, &format!("matrix:{}/{ann}", known::HOMESERVER))
         .await;
     assert!(r.requests().await.is_empty(), "asked, and not run");
+    // It runs with the rights of the one who confirms it, so she needs the right to deploy.
+    r.base
+        .grant(&r.base.alice, |rights| {
+            rights.insert(rtk_policy::Right::new("deploy").unwrap());
+        })
+        .await;
     let _: Committed = completed(r.decides(&r.alice, &r.base.alice, &asked).await);
-    assert_eq!(
-        r.requests().await,
-        [(r.base.alice.principal, "deploy".to_owned())]
-    );
+    awaited("the operation to be asked for", || async {
+        r.requests().await == [(r.base.alice.principal, "deploy".to_owned())]
+    })
+    .await;
 
     r.burn(message).await;
     awaited("the message to be redacted", || async {
