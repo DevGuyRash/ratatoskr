@@ -110,6 +110,11 @@ pub struct DaemonStatus {
     /// How far this machine's clock is from its broker's. Absent while they agree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock: Option<ClockDifference>,
+    /// Messages of the caller that were tried for a day without an answer, and that the broker does
+    /// not have (PRD §10.1). What was written after them went out. Each waits until its author
+    /// sends it (`outbox.redrive`) or drops it (`outbox.drop`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsent: Vec<UnsentMessage>,
     /// Spaces this device, restored from an older copy, has not been readmitted to yet (PRD §4.6).
     /// Until each took it back, no E2/E3 work and no secret use starts in any space. A space where
     /// nobody readmits it, because it was removed there meanwhile or no member it knew is left, is
@@ -139,6 +144,21 @@ pub struct OrgRootDifference {
     pub server_behind: bool,
     /// Who has to do what, in words for a person.
     pub remedy: String,
+}
+
+/// A message that was not sent, and waits for its author.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UnsentMessage {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// Names it to `outbox.redrive` and `outbox.drop`.
+    #[schemars(with = "Via<RequestId>")]
+    pub idempotency_key: RequestId,
+    #[schemars(with = "Via<Timestamp>")]
+    pub written_at: Timestamp,
+    /// Until when it can be sent. After that it can only be dropped.
+    #[schemars(with = "Via<Timestamp>")]
+    pub until: Timestamp,
 }
 
 /// A clock that differs from the broker's by more than members of a space allow each other (one

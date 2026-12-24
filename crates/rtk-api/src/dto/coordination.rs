@@ -5,12 +5,13 @@ use rtk_types::{Generation, MessageRef, Outcome, RequestId, SpaceId, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Redrive the original send identified by its caller-chosen idempotency key (§10.1).
+/// A send that did not leave, for its author to send again or to drop (§10.1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OutboxRedriveRequest {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
+    /// The key the caller sent it with, or the one `daemon.status` lists it under.
     #[schemars(with = "Via<RequestId>")]
     pub idempotency_key: RequestId,
 }

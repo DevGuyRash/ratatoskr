@@ -126,6 +126,7 @@ pub fn exchange(client: &LocalClient, request: Request) -> Exchanged<'_> {
         Request::RequestDispute(args) => unary::<ops::RequestDispute>(client, args),
         Request::RequestResolve(args) => unary::<ops::RequestResolve>(client, args),
         Request::OutboxRedrive(args) => unary::<ops::OutboxRedrive>(client, args),
+        Request::OutboxDrop(args) => unary::<ops::OutboxDrop>(client, args),
         Request::RequestRedrive(args) => unary::<ops::RequestRedrive>(client, args),
         Request::Claim(args) => unary::<ops::Claim>(client, args),
         Request::ClaimRenew(args) => unary::<ops::ClaimRenew>(client, args),

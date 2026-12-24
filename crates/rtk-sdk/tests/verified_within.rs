@@ -247,6 +247,50 @@ async fn a_host_confidential_space_holds_content_until_a_fresh_comparison() {
     t.close().await;
 }
 
+/// Sealing is not sending. A message sealed while the space was verified, which had to wait for its
+/// turn to leave, waits on once the verification ran out. What maintains the space passes it, the
+/// members can still follow Alice's chain, and the next comparison releases it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn content_sealed_in_time_does_not_leave_after_the_verification_ran_out() {
+    let mut t = Team::new(10_106, true).await;
+    t.verified(&t.alice).await;
+    t.verified(&t.bob).await;
+    // A connection that sends nothing until it is told to.
+    let holding = BrokerClient::start_bootstrap(t.alice.endpoint.clone(), t.broker.connector());
+    std::mem::replace(&mut t.a, holding).close().await;
+    t.away().await;
+
+    let sealed = t.say(&t.alice, "sealed in time").await;
+    let batch = t.alice.endpoint.outbox_batch(16).await.unwrap();
+    assert!(batch.iter().any(|(id, _)| *id == sealed), "it was ready");
+    t.clock.advance(DurationMs::from_mins(61));
+    t.witness(true, true).await;
+    assert_eq!(
+        t.alice.endpoint.outbox_status(sealed).await.unwrap(),
+        OutboxStatus::Held(Outcome::VerificationStale)
+    );
+    let batch = t.alice.endpoint.outbox_batch(16).await.unwrap();
+    assert!(batch.iter().all(|(id, _)| *id != sealed), "too late");
+
+    let sending = BrokerClient::start(t.alice.endpoint.clone(), t.broker.connector());
+    std::mem::replace(&mut t.a, sending).close().await;
+    t.a.connected(WAIT).await.unwrap();
+    // Alice can still administer the space, ahead of her message.
+    let change = t.require(VerifiedWithin::Within(HOUR)).await;
+    t.a.wait_accepted(change, WAIT).await.unwrap();
+    t.held(sealed).await;
+    assert_eq!(t.texts(&t.alice).await, 0);
+
+    t.back().await;
+    let seq = t.a.wait_accepted(sealed, WAIT).await.unwrap();
+    eventually(&t.bob.endpoint, || async {
+        t.info(&t.bob).await.cursor >= seq
+    })
+    .await;
+    assert_eq!(t.info(&t.bob).await.state, rtk_sdk::SpaceState::Active);
+    t.close().await;
+}
+
 /// A host that keeps a member from the witnesses gains nothing: the space does not stop requiring
 /// verification because the member can no longer see that its KT head is witnessed, and a member
 /// whose KT head is stale verifies nothing, however well connected it is.
