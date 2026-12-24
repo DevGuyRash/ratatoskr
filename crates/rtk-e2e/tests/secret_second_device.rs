@@ -40,7 +40,6 @@ async fn uses(device: &Daemon, handle: SecretHandleId, origin: &str) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "known fault: a person's second computer is not let into their own space by an invitation; cause unknown (docs/FOLLOWUPS.md)"]
 async fn a_credential_put_on_a_second_device_is_used_there_and_ends_there_when_revoked() {
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut desk = secret::Fixture::new(common::Backend::Sqlite, &canary).await;

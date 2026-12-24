@@ -327,6 +327,98 @@ async fn a_code_that_was_objected_to_gets_no_backup() {
     }
 }
 
+/// §4.6, §6.11: a device whose recovery met an objection is still a device of the person, and does
+/// not get into their note-to-self, although the person invites their own devices there.
+#[tokio::test]
+async fn a_device_that_was_objected_to_stays_out_of_the_note_to_self() {
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let pki = Pki::new(clock.clone());
+    let mut alice = Member::enroll(&pki, 9_531, PrincipalKind::Human).await;
+    let principal = alice.principal;
+    let code = with_code(&mut alice).await;
+    let phone = alice.link_device(&pki, 9_532).await;
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let key_of = |member: &Member| {
+        rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap()
+    };
+    let take = async |notice| {
+        for member in [&alice, &phone] {
+            let notices = vec![Clone::clone(&notice)];
+            member.endpoint.take_identity_notices(notices).await.unwrap();
+        }
+        clock.advance(DurationMs::from_mins(1));
+    };
+
+    // The thief's computer runs our program and has everything a device of Alice's has.
+    clock.advance(DurationMs::from_mins(1));
+    let keystore = Arc::new(rtk_crypto::MemoryKeyStore::new());
+    let dir = tempfile::tempdir().unwrap();
+    let store = rtk_sdk::EndpointStore::open(&dir.path().join("endpoint.db")).unwrap();
+    let endpoint = rtk_sdk::Endpoint::create(store, pki.config(keystore.clone(), 9_533))
+        .await
+        .unwrap();
+    let thief = Device {
+        id: endpoint.device(),
+        key: rtk_crypto::KeyStore::signing_key(&*keystore, rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+    };
+    let certificate = thief.recovered(principal, &code, pki.now());
+    let recovered_at = pki.now();
+    let recovery = thief.announcement(&certificate, &code);
+    take(journaled(&pki, 1, recovered_at, recovery)).await;
+    let mut facts = alice.endpoint.identity_facts(principal).await.unwrap();
+    facts.kt.push(pki.kt(certificate.statement.clone()));
+    endpoint.record_principal(facts.clone()).await.unwrap();
+    alice.endpoint.record_principal(facts.clone()).await.unwrap();
+    endpoint
+        .install_identity(rtk_sdk::Identity {
+            certificate: certificate.clone(),
+            certificate_signer: code.verifying_key(),
+            credential: facts.credential.clone(),
+            authority: pki.authority_cert.clone(),
+        })
+        .await
+        .unwrap();
+    endpoint.apply_feeds(pki.feeds(1)).await.unwrap();
+    common::configure_default_consent(&pki, &endpoint, principal).await;
+
+    let event = recovery_event(
+        principal,
+        RecoveryEventKind::RecoveredWithRecoveryKey,
+        Some(thief.id),
+        None,
+        certificate.statement.issued_at,
+        recovered_at,
+        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+    )
+    .unwrap();
+    let veto = DeviceControllerVeto {
+        principal,
+        change: event.digest().unwrap(),
+    };
+    let veto = IdentityRecord::DeviceVeto(Signed::sign(veto, &key_of(&phone)).unwrap());
+    take(journaled(&pki, 2, pki.now(), veto)).await;
+
+    let invitation = alice.endpoint.invite(space, principal).await.unwrap();
+    let answers = async |endpoint: &rtk_sdk::Endpoint| {
+        let decided = endpoint.consider_invitation(invitation.clone()).await.unwrap();
+        let rtk_sdk::JoinDecision::Offer(offer) = decided else {
+            panic!("no answer: {decided:?}");
+        };
+        alice.endpoint.admit(*offer).await
+    };
+    let refused = answers(&endpoint).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    answers(&phone.endpoint).await.unwrap();
+}
+
 /// §4.6: a device that the recovery code admitted is announced in a space like a linked one, before
 /// its recovery is announced. It comes in with the recovery alone, and the next code with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
