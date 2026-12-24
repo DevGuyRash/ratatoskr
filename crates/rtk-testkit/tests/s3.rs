@@ -24,6 +24,11 @@ async fn s3_authentication_conditional_writes_and_retention_are_observable_over_
                     "x-amz-object-lock-retain-until-date",
                     "2030-01-01T00:00:00Z",
                 )
+                // S3 refuses a locked upload without one.
+                .header(
+                    "x-amz-checksum-sha256",
+                    data_encoding::BASE64.encode(&rtk_crypto::sha256(body.as_bytes())),
+                )
                 .body(body)
                 .build()
                 .unwrap(),
