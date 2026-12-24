@@ -497,25 +497,20 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     .await;
 
     // ---- The value is in nothing an endpoint, the person's daemon or the broker stored ----
+    // What a running device holds open, its socket among it, is no stored file to read.
+    let mut stored = Vec::new();
+    for party in [person, b, c, d] {
+        stored.push(party.stop().await);
+    }
+    supervisor.shutdown().await.unwrap();
     let scanner = CanaryScanner::new(planted.into_inner().unwrap()).unwrap();
-    let databases = [&person, &b, &c, &d].map(|party| party.member.dir.path().to_owned());
-    let states = [&person, &b, &c, &d].map(|party| party.state.path().to_owned());
-    for root in databases
+    for root in stored
         .iter()
-        .chain(&states)
-        .chain([&world.dir.path().to_owned(), &homes[0].path().to_owned()])
-        .chain(
-            &homes[1..]
-                .iter()
-                .map(|home| home.path().to_owned())
-                .collect::<Vec<_>>(),
-        )
+        .flat_map(|(member, state)| [member.dir.path(), state.path()])
+        .chain([world.dir.path()])
+        .chain(homes.iter().map(|home| home.path()))
     {
         let leaks = scanner.scan_dir(root).unwrap();
         assert!(leaks.is_empty(), "the value is in {root:?}: {leaks:?}");
     }
-    for party in [person, b, c, d] {
-        party.stop().await;
-    }
-    supervisor.shutdown().await.unwrap();
 }
