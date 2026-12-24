@@ -483,7 +483,7 @@ async fn an_enrollment_link_makes_one_principal_after_the_code_is_compared() {
 }
 
 /// What the box behind an enrollment link's URL holds, as whoever finds the URL reads it.
-#[derive(serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 enum TicketBox {
     Enroll {
         #[serde(rename = "creator")]
