@@ -354,7 +354,14 @@ async fn a_withdrawn_bridge_opt_in_does_not_return_with_what_an_absent_device_wr
         new.b = BrokerClient::start(new.bob.endpoint.clone(), new.broker.connector());
         new.b.connected(WAIT).await.unwrap();
         let second = new.b.wait_accepted(written[1], WAIT).await.unwrap_err();
-        assert_eq!(second.outcome(), rtk_types::Outcome::PolicyDenied);
+        // Refused before it goes out, or, where the phone took its number first, by everybody.
+        assert!(
+            [
+                rtk_types::Outcome::PolicyDenied,
+                rtk_types::Outcome::CasConflict
+            ]
+            .contains(&second.outcome())
+        );
         for member in [&new.alice, &new.bob, &new.phone] {
             holds(member, values[1], false).await;
         }

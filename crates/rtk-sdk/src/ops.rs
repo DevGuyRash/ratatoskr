@@ -1456,6 +1456,19 @@ impl Endpoint {
         thread: ThreadId,
         text: String,
     ) -> Result<OutboxId> {
+        self.send_derived(space, thread, text, Vec::new()).await
+    }
+
+    /// Send a text message made from `sources` (§14.8), which its lineage names. It says of its author's
+    /// decision only what that refuses: these are others' words too, so an opt-in to a bridge does not
+    /// carry them across.
+    pub async fn send_derived(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        text: String,
+        sources: Vec<MessageRef>,
+    ) -> Result<OutboxId> {
         let mut compose = Compose::new(
             space,
             thread,
@@ -1464,6 +1477,7 @@ impl Endpoint {
                 supersedes: None,
             }),
         );
+        compose.derived_from.extend(sources);
         let compose = self
             .run(move |ctx| {
                 crate::derivation::narrow_to_decision(ctx, space, &mut compose.derivative_policy)?;

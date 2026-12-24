@@ -967,7 +967,8 @@ async fn a_bridge_opt_in_never_widens_the_general_derivative_decision_and_withdr
             "{kind} stays as narrow as Bob made it"
         );
     }
-    s.says(&s.bob, &s.b, "only the named bridge sees this")
+    let said = s
+        .says(&s.bob, &s.b, "only the named bridge sees this")
         .await;
     assert_eq!(s.bridge.mirror_pass(&registration).await.unwrap().posted, 1);
     // Narrowing the general decision further does not drop the scoped grant.
@@ -980,7 +981,21 @@ async fn a_bridge_opt_in_never_widens_the_general_derivative_decision_and_withdr
     s.b.wait_accepted(outbox, sdk::WAIT).await.unwrap();
     holds(DerivativeValue::Deny, true).await;
     assert_eq!(exports(&s, &s.bob).await["bridge"], Allowed);
-    // What he writes now says both: closed to everything else, and open to that bridge.
+    // What he makes from somebody's words says only the refusal: the bridge asks nobody but him, and
+    // his opt-in is about his own.
+    let thread = s.bob.endpoint.space_info(s.space).await.unwrap();
+    let derived = s
+        .bob
+        .endpoint
+        .send_derived(s.space, thread.main_thread, "a summary".into(), vec![said])
+        .await
+        .unwrap();
+    s.b.wait_accepted(derived, sdk::WAIT).await.unwrap();
+    let derived = s.bob.endpoint.sent_ref(derived).await.unwrap();
+    let derived = s.bob.endpoint.bridge_message(derived).await.unwrap();
+    assert!(derived.derivative_policy.bridge_platforms.is_empty());
+    assert_eq!(derived.derivative_policy.cross_post, DerivativeValue::Deny);
+    // What he writes himself says both: closed to everything else, and open to that bridge.
     let policy = s.bob.endpoint.default_derivative_policy(s.space).await;
     let policy = policy.unwrap();
     assert!(policy.bridge_platforms.contains(s.platform.name()));
