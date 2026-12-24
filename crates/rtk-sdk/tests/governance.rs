@@ -1,7 +1,6 @@
 mod common;
 
 use common::{Member, WAIT, eventually, introduce, join};
-use rtk_crypto::KeyStore;
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{AndonControl, ControlPayload, Payload, PrincipalKind};
 use rtk_sdk::{Andon, AndonScope, BrokerClient, Compose, RoleMutation, RoleWrite, SpaceKind};
@@ -160,20 +159,7 @@ async fn exercise_request(template: SpaceTemplate) {
         let shown = alice.endpoint.proposal(proposals[0]).await.unwrap();
         let code = own.code.expect("a code to compare");
         assert!(shown.text.contains(&code), "{}", shown.text);
-        let key = alice.keystore.signing_key(rtk_sdk::DEVICE_KEY);
-        let confirmation = rtk_proto::Signed::sign(
-            rtk_proto::CeremonyConfirmation {
-                proposal: proposals[0],
-                class: shown.proposal.class,
-                decision: rtk_proto::CeremonyDecision::Confirm,
-                rendered: shown.digest,
-                channel: rtk_proto::CeremonyChannel::SeparateDevice,
-                device: alice.device,
-                confirmed_at: alice.endpoint.now(),
-            },
-            &key.unwrap().unwrap(),
-        )
-        .unwrap();
+        let confirmation = common::confirmed(&alice, proposals[0]).await;
         alice
             .endpoint
             .confirm_redemption(proposals[0], confirmation)

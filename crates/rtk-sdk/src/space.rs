@@ -4068,9 +4068,11 @@ pub(crate) fn check_admission(
         }
         // Into a host-confidential space a person lets a requester in only after comparing codes
         // with it (§13.9 step 4). Members judge that by the policy, which all of them share.
-        if record.policy.policy.min_label == ConfidentialityLabel::HostConfidential
-            && request.committer.statement.right != AdmissionRight::AutoAdmit
-        {
+        let demanded = record.policy.policy.min_label == ConfidentialityLabel::HostConfidential
+            && request.committer.statement.right != AdmissionRight::AutoAdmit;
+        #[cfg(feature = "test-support")]
+        let demanded = demanded && !tx.exists(UNCOMPARED, record.space.as_bytes())?;
+        if demanded {
             let context = crate::join::comparison_context(
                 &intent.statement,
                 &candidate.device_key,
@@ -4410,11 +4412,19 @@ pub(crate) fn link_grant(
 #[cfg(feature = "test-support")]
 const CARDLESS: &str = "admits-without-card";
 #[cfg(feature = "test-support")]
+pub(crate) const UNCOMPARED: &str = "admits-without-comparison";
+#[cfg(feature = "test-support")]
 impl crate::Endpoint {
     /// Test support: from now on admit to `space` without saying who the newcomer is, as happens
     /// where this device cannot prove it.
     pub async fn admit_without_card(&self, space: SpaceId) -> Result<()> {
         self.run(move |ctx| ctx.tx.put(CARDLESS, space.as_bytes(), &()))
+            .await
+    }
+    /// Test support: play a client that lets requesters into `space` without comparing codes with
+    /// them, whatever the space demands.
+    pub async fn admit_without_comparison(&self, space: SpaceId) -> Result<()> {
+        self.run(move |ctx| ctx.tx.put(UNCOMPARED, space.as_bytes(), &()))
             .await
     }
 }

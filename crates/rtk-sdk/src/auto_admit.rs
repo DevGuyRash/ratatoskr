@@ -88,6 +88,10 @@ pub(crate) fn permits(policy: &SpacePolicy, agent: PrincipalId, org: OrgId) -> b
 /// (§13.9 step 4, §21.2): in a host-confidential space, unless it applies a rule there that the
 /// host cannot satisfy, which needs no person (§13.2).
 pub(crate) fn needs_comparison(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
+    #[cfg(feature = "test-support")]
+    if ctx.tx.exists(space::UNCOMPARED, record.space.as_bytes())? {
+        return Ok(false);
+    }
     let host = crate::label_state::host_parties(ctx, record.space, &record.policy)?;
     if is_agent(&record.policy, ctx.principal()?)
         && admission(&record.policy, &host) == AdmissionPolicy::HostIndependent

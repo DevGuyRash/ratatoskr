@@ -150,8 +150,8 @@ fn context_of(ctx: &Ctx<'_>, asked: &PendingJoinRequest) -> Result<AdmissionCont
 }
 
 /// Ask this device's human to compare codes with whoever sent `asked`, unless that is done. The
-/// ceremony that waits stays as it was shown, unless the request was sent again with another
-/// KeyPackage or key: then the codes differ, and what was asked or answered before says nothing.
+/// ceremony that waits stays as it was shown, unless the requester's device has another key since:
+/// then the codes differ, and what was asked or answered before says nothing.
 pub(crate) fn require_comparison(
     ctx: &Ctx<'_>,
     asked: &PendingJoinRequest,
@@ -332,7 +332,7 @@ fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
         approved_by,
         code,
         proposal: comparison(ctx, pending.space, pending.request)?
-            .filter(|held| held.approval.is_none())
+            .filter(|held| held.approval.is_none() && approved_by.is_none())
             .map(|held| held.proposal),
     })
 }
@@ -512,6 +512,7 @@ impl Endpoint {
             let Some(asked) = find(ctx, None, request)? else {
                 return Ok(());
             };
+            forget_comparison(ctx, asked.space, request)?;
             ctx.tx
                 .delete(kind::JOIN_REQUEST, &request_key(asked.space, request))
         })
@@ -582,11 +583,15 @@ pub(crate) fn store_join_request(
     if crate::join_flow::decision(ctx, data.space, request)? != Decision::None {
         return Ok(());
     }
-    // Nor does an ID that somebody else's request holds here name another one.
-    if find(ctx, Some(data.space), request)?
-        .is_some_and(|held| (held.requester, held.device) != (data.requester, data.device))
-    {
-        return Err(Outcome::NotAdmitted.into());
+    if let Some(held) = find(ctx, Some(data.space), request)? {
+        // Nor does an ID that somebody else's request holds here name another one.
+        if (held.requester, held.device) != (data.requester, data.device) {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        // Another KeyPackage has another code.
+        if held.key_package != data.key_package {
+            forget_comparison(ctx, data.space, request)?;
+        }
     }
     ctx.tx.put(
         kind::JOIN_REQUEST,

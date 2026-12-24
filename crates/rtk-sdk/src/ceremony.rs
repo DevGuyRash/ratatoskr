@@ -103,13 +103,17 @@ pub struct AdmissionApproval {
     pub confirmation: Signed<CeremonyConfirmation>,
 }
 impl AdmissionApproval {
-    /// The ceremony this proves, for `context` and a human whose devices are `devices`.
+    /// The ceremony this proves, for `context` and a human whose devices are `devices`. A device
+    /// of theirs that is not known here yet is an input to wait for: they may have linked it since.
     pub(crate) fn verify(
         &self,
         devices: &DeviceSet,
         context: &rtk_links::admission::AdmissionContext,
         now: Timestamp,
     ) -> Result<rtk_links::admission::VerifiedCeremony> {
+        if devices.device(self.confirmation.statement.device).is_none() {
+            return Err(Outcome::PolicyInputStale.into());
+        }
         rtk_links::admission::verify_ceremony(
             &self.proposal,
             Some(&self.confirmation),

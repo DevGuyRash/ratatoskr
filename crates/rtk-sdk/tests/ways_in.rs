@@ -8,13 +8,15 @@ mod world;
 
 use common::{Member, WAIT, eventually};
 use rtk_policy::{Right, SpaceTemplate};
-use rtk_proto::{JoinMode, PrincipalKind, Signed};
+use rtk_proto::{CeremonyDecision, JoinMode, PrincipalKind, Signed};
 use rtk_sdk::space_management::PolicyChange;
 use rtk_sdk::{
     AuthorityRules, BrokerClient, Endpoint, Invitation, JoinDecision, JoinHandoff, JoinOffer,
-    JoinStatus, OutboxStatus, SpaceState, Welcome,
+    JoinStatus, OutboxStatus, SdkError, SpaceState, Welcome,
 };
-use rtk_types::{ConfidentialityLabel, HasOutcome, Outcome, PrincipalId, RequestId, SpaceId};
+use rtk_types::{
+    ConfidentialityLabel, HasOutcome, Outcome, PrincipalId, ProposalId, RequestId, SpaceId,
+};
 use world::*;
 
 /// Alice's community, and Carol, who asks to come in through the broker.
@@ -90,6 +92,21 @@ impl Asking {
         })
         .await;
         request
+    }
+    /// Alice approves and is told to compare codes with Carol first, who reads the same one.
+    async fn to_compare(&self, request: RequestId) -> (ProposalId, String) {
+        let refused = self.alice().queue_join_decision(request, true).await;
+        let Err(SdkError::CeremonyRequired(proposal)) = refused else {
+            panic!("codes have to be compared: {refused:?}");
+        };
+        let asked = self.alice().join_request(request).await.unwrap();
+        assert_eq!((asked.proposal, asked.approved), (Some(proposal), false));
+        let code = asked.code.expect("a code to compare");
+        let own = self.carol.endpoint.join_request(request).await.unwrap();
+        assert_eq!(own.code.as_ref(), Some(&code), "both sides read one code");
+        let shown = self.alice().proposal(proposal).await.unwrap();
+        assert!(shown.text.contains(&code), "{}", shown.text);
+        (proposal, code)
     }
     async fn invited(&self, request: RequestId) -> Signed<Invitation> {
         for _ in 0..200 {
@@ -167,13 +184,21 @@ impl Asking {
         self.applied(id).await;
     }
     async fn join_mode(&self, mode: JoinMode) {
+        self.policy(|policy| policy.join_mode = mode).await;
+    }
+    /// From now on the space demands that its host cannot read it.
+    async fn host_confidential(&self) {
+        self.policy(|policy| policy.min_label = ConfidentialityLabel::HostConfidential)
+            .await;
+    }
+    async fn policy(&self, edit: impl FnOnce(&mut rtk_policy::TemplatePolicy)) {
         let mut policy = self
             .alice()
             .managed_policy(self.space)
             .await
             .unwrap()
             .policy;
-        policy.join_mode = mode;
+        edit(&mut policy);
         let policy = Some(policy);
         self.change(PolicyChange {
             policy,
@@ -369,6 +394,124 @@ async fn a_removed_person_does_not_return_by_a_second_permission() {
     let refused = alice.endpoint.admit(late).await.unwrap_err();
     assert_eq!(refused.outcome(), Outcome::NotAdmitted);
     assert_eq!(asking.members().await, [alice.principal].into());
+    asking.close().await;
+}
+
+/// Into a host-confidential space Carol comes only after Alice compared a code with her (§13.9 step
+/// 4). A no refuses her, and a yes counts for the KeyPackage whose code was compared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_yes_after_comparing_codes_is_for_the_key_package_that_was_compared() {
+    let asking = Asking::new(9871).await;
+    asking.host_confidential().await;
+    let (bob, bob_client) = second_member(&asking.world, asking.space, 312).await;
+    let (alice, me) = (asking.alice(), &asking.world.alice);
+
+    let request = asking.asked(1).await;
+    let (proposal, _) = asking.to_compare(request).await;
+    let no = common::answered(me, me, proposal, CeremonyDecision::Decline).await;
+    alice.confirm_redemption(proposal, no).await.unwrap();
+    eventually(alice, || async {
+        asking.drive().await;
+        asking.status(request).await != JoinStatus::Pending
+    })
+    .await;
+    assert_eq!(asking.status(request).await, JoinStatus::NotAdmitted);
+    let members = [me.principal, bob.principal];
+    assert_eq!(asking.members().await, members.into());
+
+    // The request comes once more, with another KeyPackage, before Alice's yes arrives.
+    let request = asking.asked(2).await;
+    let (proposal, code) = asking.to_compare(request).await;
+    let yes = common::confirmed(me, proposal).await;
+    let key = alice.admission_public_key(asking.space).await.unwrap();
+    let again = asking
+        .carol
+        .endpoint
+        .prepare_join_request_with_key(asking.space, request, key, "please".into())
+        .await
+        .unwrap();
+    alice.receive_join_request(again).await.unwrap();
+    let refused = alice.confirm_redemption(proposal, yes).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::NotFound);
+    let (anew, other_code) = asking.to_compare(request).await;
+    assert_ne!((anew, &other_code), (proposal, &code));
+    let yes = common::confirmed(me, anew).await;
+    alice.confirm_redemption(anew, yes).await.unwrap();
+    let invitation = asking.invited(request).await;
+    let honest = asking.offer(&invitation).await;
+    asking.answer(request, JoinHandoff::Offer(honest)).await;
+    asking.welcomed(request).await;
+    // Bob compared nothing himself and lets her in by what came with the Add.
+    eventually(&bob.endpoint, || async {
+        let info = bob.endpoint.space_info(asking.space).await.unwrap();
+        info.members.contains(&asking.carol.principal)
+    })
+    .await;
+    bob_client.stop().await.ok();
+    asking.close().await;
+}
+
+/// Alice confirms on a phone that Bob has not heard of. He waits until he knows it, and does not
+/// take the admission for a forged one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_waits_for_the_device_that_confirmed_the_comparison() {
+    let mut asking = Asking::new(9881).await;
+    asking.host_confidential().await;
+    let (bob, bob_client) = second_member(&asking.world, asking.space, 312).await;
+    let phone = asking
+        .world
+        .alice
+        .link_device(&asking.world.pki, 9882)
+        .await;
+    common::introduce(&asking.world.alice, &phone).await;
+    let (alice, me) = (asking.alice(), &asking.world.alice);
+
+    let request = asking.asked(1).await;
+    let (proposal, _) = asking.to_compare(request).await;
+    let yes = common::answered(me, &phone, proposal, CeremonyDecision::Confirm).await;
+    alice.confirm_redemption(proposal, yes).await.unwrap();
+    let invitation = asking.invited(request).await;
+    let honest = asking.offer(&invitation).await;
+    asking.answer(request, JoinHandoff::Offer(honest)).await;
+    asking.welcomed(request).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let info = bob.endpoint.space_info(asking.space).await.unwrap();
+    assert_eq!(info.state, SpaceState::Active);
+
+    bob.endpoint
+        .record_principal(me.facts.clone())
+        .await
+        .unwrap();
+    eventually(&bob.endpoint, || async {
+        let info = bob.endpoint.space_info(asking.space).await.unwrap();
+        info.members.contains(&asking.carol.principal)
+    })
+    .await;
+    bob_client.stop().await.ok();
+    asking.close().await;
+}
+
+/// Alice's client is not ours and lets Carol in without comparing codes. Bob's refuses that.
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_member_refuses_an_admission_without_the_comparison() {
+    let asking = Asking::new(9891).await;
+    asking.host_confidential().await;
+    let (bob, bob_client) = second_member(&asking.world, asking.space, 312).await;
+    let alice = asking.alice();
+    alice.admit_without_comparison(asking.space).await.unwrap();
+    let (request, invitation) = asking.approved(1).await;
+    let honest = asking.offer(&invitation).await;
+    asking.answer(request, JoinHandoff::Offer(honest)).await;
+    eventually(&bob.endpoint, || async {
+        asking.drive().await;
+        let info = bob.endpoint.space_info(asking.space).await.unwrap();
+        info.state == SpaceState::Contradicted
+    })
+    .await;
+    let info = bob.endpoint.space_info(asking.space).await.unwrap();
+    assert!(!info.members.contains(&asking.carol.principal));
+    bob_client.stop().await.ok();
     asking.close().await;
 }
 

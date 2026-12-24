@@ -349,7 +349,6 @@ pub fn verify_ceremony(
         || c.proposal != proposal.id
         || c.class != proposal.class
         || c.decision != CeremonyDecision::Confirm
-        || now < proposal.created_at
         || now >= proposal.expiry
         || c.confirmed_at < proposal.created_at
         || c.confirmed_at >= proposal.expiry
