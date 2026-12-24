@@ -506,11 +506,11 @@ pub(crate) struct Usable {
 impl Usable {
     /// The secret `handle` as `me` may use it: `not-found` where it neither created nor received
     /// it, `policy-denied` where it created it for others only.
-    pub(crate) fn load(
+    pub(crate) async fn load(
         state: &Path,
         handle: SecretHandleId,
         me: rtk_types::PrincipalId,
-        sequencer: rtk_crypto::VerifyingKey,
+        endpoint: &rtk_sdk::Endpoint,
     ) -> Result<Self> {
         require_not_ended(state, handle)?;
         if let Some(received) = load_received(state, handle)?.filter(|held| held.accepted) {
@@ -535,6 +535,13 @@ impl Usable {
                 "this secret was sealed to others only",
             ));
         }
+        let sequencer = endpoint.sequencer_key(record.space).await;
+        let sequencer = sequencer.map_err(|error| {
+            Error::refused(
+                HasOutcome::outcome(&error),
+                "the server of the secret's space",
+            )
+        })?;
         Ok(Self {
             space: record.space,
             gift: record.gift()?,

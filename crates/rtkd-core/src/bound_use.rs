@@ -31,7 +31,7 @@ impl UseGate for CustodianPeer {
 }
 
 /// The platform credential `handle`, created here or received from whoever holds the account.
-pub(crate) fn usable(
+pub(crate) async fn usable(
     context: &DispatchContext,
     handle: SecretHandleId,
 ) -> Result<secret_state::Usable> {
@@ -40,8 +40,9 @@ pub(crate) fn usable(
         &context.state_dir,
         handle,
         runtime.principal(),
-        runtime.endpoint().secret_sequencer_key(),
+        runtime.endpoint(),
     )
+    .await
 }
 
 struct Cell {
@@ -173,7 +174,7 @@ impl BoundUses {
     ) -> Result<(UseCall, secret_state::Usable)> {
         let runtime = context.endpoint()?;
         let endpoint = runtime.endpoint();
-        let record = usable(context, handle)?;
+        let record = usable(context, handle).await?;
         let clause: &UseClause = record
             .policy
             .uses

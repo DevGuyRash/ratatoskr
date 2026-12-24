@@ -217,6 +217,23 @@ enum OrgRootStep {
         #[arg(long)]
         anchor: Option<PathBuf>,
     },
+    /// Sign the whole list of partner organizations, whose people yours may share spaces with, from
+    /// the connection files their operators handed out. Without a file the list is empty and
+    /// removes every partner.
+    Partners {
+        /// The present root's directory. The org's trust is read from the input.
+        #[arg(long, required_unless_present = "state_dir")]
+        key_dir: Option<PathBuf>,
+        /// The state of the stopped daemon that founded the org and keeps its root.
+        #[arg(long, conflicts_with = "key_dir")]
+        state_dir: Option<PathBuf>,
+        /// Where to write the signed list, for `rtk install --partner-orgs`.
+        #[arg(long)]
+        out: PathBuf,
+        /// The partners' connection files.
+        #[arg(value_name = "CONNECTION")]
+        connections: Vec<PathBuf>,
+    },
     /// Pin another root on this stopped client, once its fingerprint is the one you were told.
     Repin {
         #[arg(long, required_unless_present = "provision")]
@@ -648,6 +665,9 @@ struct InstallArgs {
     /// The key-transparency trust of the organization a service enrolls in with `rtk enroll`.
     #[arg(long = "kt-trust", value_name = "SERVICE=FILE")]
     kt_trust: Vec<String>,
+    /// The partner organizations a service trusts, as `rtkd org-root partners` signed them.
+    #[arg(long = "partner-orgs", value_name = "SERVICE=FILE")]
+    partner_orgs: Vec<String>,
 }
 fn main() {
     // This MUST precede argument libraries, threads and every asynchronous runtime.
@@ -876,6 +896,18 @@ fn entry() -> Result<()> {
                 OrgRootStep::Install { state_dir, anchor } => {
                     org_root::install(state_dir.as_deref(), anchor.as_deref()).await
                 }
+                OrgRootStep::Partners {
+                    key_dir,
+                    state_dir,
+                    out,
+                    connections,
+                } => match (key_dir, state_dir) {
+                    (Some(keys), _) => org_root::partners(&keys, &connections, &out).await,
+                    (None, Some(state)) => {
+                        rtkd_core::founded_root::partners(&state, &connections, &out).await
+                    }
+                    (None, None) => Err(which("--key-dir or --state-dir")),
+                },
                 OrgRootStep::Repin {
                     state_dir,
                     provision,
@@ -1437,6 +1469,11 @@ fn run_service(service: Service, bridge: Option<BridgeRole>) -> Result<()> {
     rtkd_core::service::adopt(service, "broker", &state.join("remote-broker.rce"))?;
     rtkd_core::service::adopt(service, "network", &state.join("custodian-network.rce"))?;
     rtkd_core::service::adopt(service, "kt-trust", &state.join("kt-trust.rce"))?;
+    rtkd_core::service::adopt(
+        service,
+        "partner-orgs",
+        &state.join(rtkd_core::partners::FILE),
+    )?;
     let config = daemon_config(&state)?;
     let seed = rtkd_core::service::credential("api")?;
     let custodian = Arc::new(rtkd_core::custody::ServicePeer::open(service)?);
@@ -1526,6 +1563,7 @@ fn install(args: InstallArgs) -> Result<()> {
             networks: named(args.networks, Service::parse)?,
             brokers: named(args.brokers, Service::parse)?,
             kt_trust: named(args.kt_trust, Service::parse)?,
+            partner_orgs: named(args.partner_orgs, Service::parse)?,
         }
         .apply()
     }

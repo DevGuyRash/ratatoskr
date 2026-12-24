@@ -61,6 +61,8 @@ pub mod operator_files;
 #[cfg(any(unix, windows))]
 pub mod ops;
 pub mod org_root;
+#[cfg(any(unix, windows))]
+pub mod partners;
 pub mod platform;
 pub mod process;
 #[cfg(any(unix, windows))]

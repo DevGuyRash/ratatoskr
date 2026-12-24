@@ -768,18 +768,23 @@ pub struct InstallArgs {
     /// Install only the public KT pins from an independently supplied operator RCE bundle.
     #[arg(long, value_name="FILE", conflicts_with_all=["system","args"])]
     pub kt_trust: Option<PathBuf>,
+    /// Install or replace the list of partner organizations, whose people yours may share spaces
+    /// with, as `rtkd org-root partners` signed it. An empty list removes them all. Restart the
+    /// daemon afterwards.
+    #[arg(long, value_name="FILE", conflicts_with_all=["system","args","kt_trust"])]
+    pub partner_orgs: Option<PathBuf>,
     /// Make the Linux system install, as root; `/opt/ratatoskr/rtkd install --system` upgrades and
     /// removes it. The options after it are those of `rtkd install --system`: `--operator`, `--executable`, `--release`,
     /// `--release-trust`, `--conformance`, `--cell-init`, `--bridge`, `--network`, `--broker`,
-    /// `--kt-trust`, `--uninstall`.
+    /// `--kt-trust`, `--partner-orgs`, `--uninstall`.
     #[arg(long)]
     pub system: bool,
     /// Install the executable only, and register no service that starts at login.
-    #[arg(long, conflicts_with_all = ["system", "args", "kt_trust"])]
+    #[arg(long, conflicts_with_all = ["system", "args", "kt_trust", "partner_orgs"])]
     pub no_service: bool,
     /// Stop and remove this user's service and installed executables. The state directory keeps
     /// the identity, its keys and its messages.
-    #[arg(long, conflicts_with_all = ["system", "args", "kt_trust", "no_service"])]
+    #[arg(long, conflicts_with_all = ["system", "args", "kt_trust", "partner_orgs", "no_service"])]
     pub remove: bool,
     #[arg(long = "args")]
     pub args: Option<String>,
@@ -3991,6 +3996,22 @@ async fn warn_expiring(client: &SurfaceClient) {
             other.org, other.remedy
         );
     }
+    if let Some(refused) = result.partners_refused {
+        eprintln!(
+            "The installed list of partner organizations does not count ({}), so nobody of another organization is trusted: {}.",
+            refused.outcome, refused.remedy
+        );
+    }
+    for partner in result
+        .partners
+        .iter()
+        .filter(|partner| partner.contradicted)
+    {
+        eprintln!(
+            "The key-transparency log of the partner organization {} contradicted itself. Nobody of it is admitted any more: speak with its operator.",
+            partner.org
+        );
+    }
     let now = rtk_env::SystemClock.now();
     for item in result.expiring {
         let day = rtk_types::DurationMs::from_days(1).as_millis();
@@ -4612,6 +4633,21 @@ where
         if args.remove {
             let state = cli.state_dir.unwrap_or_else(crate::default_state_dir);
             let value = install_service(&state, true).await;
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+        // The daemon takes it on at its next start, so none has to run now.
+        if let Some(list) = &args.partner_orgs {
+            let state = cli.state_dir.unwrap_or_else(crate::default_state_dir);
+            let value = match rtkd_core::partners::install(&state, list) {
+                Ok(()) => {
+                    eprintln!(
+                        "The list is in place. A daemon that runs here takes it on when it is restarted."
+                    );
+                    installed_response()
+                }
+                Err(error) => refused_install(&error),
+            };
             emit_line(render(&value, cli.json));
             return response_exit_code(&value);
         }
@@ -5421,6 +5457,7 @@ mod tests {
     fn typed_install_defaults_to_user_install() {
         let invocation = install_invocation(&InstallArgs {
             kt_trust: None,
+            partner_orgs: None,
             system: false,
             no_service: false,
             remove: false,

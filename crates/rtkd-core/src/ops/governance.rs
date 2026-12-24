@@ -1077,9 +1077,10 @@ async fn join(
         .space_join_key(endpoint.endpoint(), space, kt.as_ref())
         .await
         .map_err(|error| match rtk_types::HasOutcome::outcome(&error) {
-            // Said by the person's own broker of a space that a peer sequences (§18.1).
-            Outcome::CapabilityAbsent => Error::absent(
-                "this space is run by another organization's server, and this version cannot join it",
+            // Neither the own log nor a partner's knows the space's owner (§18.1).
+            Outcome::NotAdmitted => Error::refused(
+                Outcome::NotAdmitted,
+                "this space is run by an organization that yours does not list as a partner: whoever runs your organization can add it with `rtkd org-root partners`",
             ),
             _ => domain(error),
         })?;

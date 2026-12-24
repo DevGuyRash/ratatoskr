@@ -264,6 +264,10 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             });
         }
     }
+    let (partners, partners_refused) = match &context.endpoint {
+        Some(endpoint) => partner_organizations(endpoint).await?,
+        None => Default::default(),
+    };
     crate::api::completed(
         operation,
         rtk_api::dto::DaemonStatus {
@@ -279,8 +283,49 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             clock,
             rejoining,
             org_roots,
+            partners,
+            partners_refused,
         },
     )
+}
+
+/// The partners the installed list names, or why it does not count (§18.1).
+async fn partner_organizations(
+    endpoint: &EndpointRuntime,
+) -> Result<(
+    Vec<rtk_api::dto::PartnerOrganization>,
+    Option<rtk_api::dto::PartnersRefused>,
+)> {
+    let trusted = endpoint.endpoint().partners().await.map_err(domain)?;
+    Ok(match trusted {
+        Ok(partners) => {
+            let partners = partners
+                .into_iter()
+                .map(|partner| rtk_api::dto::PartnerOrganization {
+                    org: partner.org,
+                    domain: partner.domain,
+                    witnesses: partner.witnesses,
+                    contradicted: partner.contradicted,
+                })
+                .collect();
+            (partners, None)
+        }
+        Err(outcome) => {
+            let remedy = match outcome {
+                Outcome::PolicyInputStale => {
+                    "the organization's root was declared stolen: pin the root that replaces it, then have the operator sign the list again with `rtkd org-root partners`"
+                }
+                _ => {
+                    "the organization's present root did not sign this list: have the operator sign it again with `rtkd org-root partners`, install it with `rtk install --partner-orgs`, and restart the daemon"
+                }
+            };
+            let refused = rtk_api::dto::PartnersRefused {
+                outcome,
+                remedy: remedy.into(),
+            };
+            (Vec::new(), Some(refused))
+        }
+    })
 }
 
 /// T-CELL's cell init (§7.11), shipped beside `rtkd`.
