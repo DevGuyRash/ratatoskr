@@ -72,8 +72,8 @@ struct Search {
     asked: u32,
     asked_at: Option<Timestamp>,
     asked_of: Option<u64>,
-    /// Whether a member stated another state since, where only gaps whose content came explain it.
-    differs: bool,
+    /// Who stated another state since, where only gaps whose content came explain it.
+    differs: Option<PrincipalId>,
 }
 
 /// What an anchor's sender went on without, before the cut it names.
@@ -299,10 +299,10 @@ pub(crate) fn differs(
         return Ok(false);
     }
     let mut search = search(ctx.tx, space)?;
-    if !search.differs {
+    if search.differs.is_none() {
         // The others are asked at once, and have their time from then on.
         search = Search {
-            differs: true,
+            differs: Some(sender),
             asked_of: search.asked_of,
             ..Default::default()
         };
@@ -342,10 +342,10 @@ pub(crate) fn due(ctx: &mut Ctx<'_>, record: &SpaceRecord, latest: Option<u64>) 
     }
     let mut search = search(ctx.tx, space)?;
     let asked_at = search.asked_at.filter(|at| *at <= ctx.now);
-    let unanswered =
-        search.differs && asked_at.is_some_and(|at| ctx.now >= at.saturating_add(PATIENCE));
+    let unanswered = search.differs.is_some()
+        && asked_at.is_some_and(|at| ctx.now >= at.saturating_add(PATIENCE));
     if unanswered || ctx.now >= since.saturating_add(UNTIL) {
-        stop(ctx, space, None)?;
+        stop(ctx, space, search.differs)?;
         return Ok(false);
     }
     if asked_at.is_some_and(|at| ctx.now < at.saturating_add(patience(search.asked))) {
