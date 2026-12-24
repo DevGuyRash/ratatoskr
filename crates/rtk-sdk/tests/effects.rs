@@ -4007,6 +4007,49 @@ async fn a_restored_log_never_repeats_the_call_the_journal_shows() {
     b.close().await;
 }
 
+/// §§4.6, 10.2. What a restored device knows of an attempt is that the journal has it. Whether its
+/// backup lies before the append or behind it, the call may have been made since: it is not
+/// reported as not done, and it can be handed to a reconciler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_attempt_counts_as_possibly_made() {
+    let _serial = FAILPOINTS.lock().await;
+    for (boundary, seed) in [("executor.pb1", 4261), ("executor.pb2", 4271)] {
+        let mut p = pair(NOTIFY_E3, seed).await;
+        let ca = TestCa::new();
+        let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+        let network = loopback_network(&ca, p.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+        let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+        let runner = EffectRunner::new(p.bob.endpoint.clone());
+        failpoints::set(boundary, Action::Error);
+        let stopped = runner.run(&p.b, p.space, p.request, &system).await;
+        failpoints::remove(boundary);
+        assert!(stopped.is_err(), "{boundary}");
+        let snapshot = p.bob.snapshot();
+        fake.queue(Disposition::FailAfter(503));
+        assert_eq!(
+            runner.run(&p.b, p.space, p.request, &system).await.unwrap(),
+            EffectOutcome::OutcomeUnknown { reason: None },
+            "{boundary}"
+        );
+        p.b.close().await;
+
+        let b = restored(&mut p, &snapshot).await;
+        let runner = EffectRunner::new(p.bob.endpoint.clone());
+        assert_eq!(
+            runner.standing(p.space, p.request).await.unwrap(),
+            rtk_sdk::EffectStanding::Started,
+            "{boundary}"
+        );
+        assert_eq!(
+            runner.hand_over(p.space, p.request).await.unwrap(),
+            rtk_sdk::EffectStanding::AwaitsReconciler,
+            "{boundary}"
+        );
+        p.a.close().await;
+        b.close().await;
+    }
+}
+
 /// A second restore is one of its own, even if the clock says the same as at the first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_restore_at_the_same_time_repeats_no_call_either() {
