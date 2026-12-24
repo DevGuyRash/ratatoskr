@@ -5177,10 +5177,18 @@ where
             && let Ok(device) = serde_json::from_value::<rtk_types::DeviceId>(
                 value["reply"]["result"]["device"].clone(),
             )
-            && let Err(outcome) = crate::workspace::bind(&cwd, device)
+            && crate::workspace::bind(&cwd, device).is_err()
         {
-            // The device is enrolled; only the workspace's reference to it could not be kept.
-            value = reported(operation, outcome, Some("workspace identity"));
+            // The device is enrolled, which nothing takes back: only the workspace's reference to
+            // it could not be kept.
+            let told = value["reply"]["result"]["note"]
+                .as_str()
+                .unwrap_or_default();
+            value["reply"]["result"]["note"] = format!(
+                "{told}{}The device is enrolled. This directory could not be bound to it, so name its state directory or socket when you work here.",
+                if told.is_empty() { "" } else { " " },
+            )
+            .into();
         }
         if registers_service && value["reply"]["status"] == "completed" {
             // The service takes the state over from the daemon this command started.
