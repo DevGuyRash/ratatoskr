@@ -3016,3 +3016,294 @@ async fn host_ingest() {
     assert_eq!(late.deliver(ca, &url).await, 404);
     r.close().await;
 }
+
+/// What a caller of the local API may do beside bound uses (PRD §7.11 "Using a secret"), with a
+/// custodian reached as one on another machine: send one request with the credential where the
+/// policy pins it, have a veiled program run and read its one symbol, and spend a budget that is
+/// shared through the sequencer. The value is in nothing the endpoint keeps, what is outside the
+/// policy reaches nobody, and a space that takes secrets only for X2 members refuses it, because
+/// this path is X1 (§6.15, §12.6).
+#[cfg(all(feature = "test-support", feature = "egress-proxy"))]
+#[test]
+fn a_caller_makes_contained_veiled_and_counted_uses_through_the_local_api() {
+    world::on_large_stack(uses_of_every_form);
+}
+#[cfg(all(feature = "test-support", feature = "egress-proxy"))]
+fn contained(origin: &str) -> UseClause {
+    UseClause {
+        name: "contained-0".into(),
+        form: UseForm::Contained {
+            form: rtk_secrets::policy::ContainedForm::HttpHeader,
+            position: "authorization".into(),
+            method: Some("POST".into()),
+            path_prefix: Some("/hook".into()),
+        },
+        ..bound("contained", "http", origin, &[], EffectClass::E3)
+    }
+}
+#[cfg(all(feature = "test-support", feature = "egress-proxy"))]
+async fn uses_of_every_form() {
+    use rtk_secrets::budget::{BudgetMode, BudgetPolicy};
+    let _serial = SERIAL.lock().await;
+    let r = Running::start_as(rtk_proto::PrincipalKind::Agent, "", None).await;
+    r.grant(&["secret:use"]).await;
+    let origin = r.url.strip_suffix("/hook").unwrap().to_owned();
+    let token = data_encoding::HEXLOWER.encode(&random());
+    // The stand-in for a cell answers 2 for this value under the policy's argument, 3 for others.
+    let program = [5; 32];
+    let expected = token.clone();
+    let run: rtk_custodian::cells::VeiledProgram = Arc::new(move |value, arguments| {
+        let same = value == expected.as_bytes() && arguments == ["check"];
+        if same { 2 } else { 3 }
+    });
+    let custody = Custody::with_cells(
+        rtk_types::CustodianClass::Sc1,
+        &r.base.world.ca,
+        std::slice::from_ref(&origin),
+        rtk_custodian::CellBackend::Test(Arc::new([(program, run)].into())),
+    )
+    .await;
+    let veiled = UseClause {
+        name: "veiled-0".into(),
+        form: UseForm::VeiledAt {
+            form: rtk_secrets::policy::ContainedForm::Stdin,
+            position: String::new(),
+        },
+        destination: Destination::Executable {
+            digest: program,
+            arguments: vec!["check".into()],
+        },
+        class: UseClass::Veiled,
+        parameters: Default::default(),
+        charged: true,
+        response_alphabet: rtk_secrets::ledger::Charge::bits(2).unwrap(),
+        rate: None,
+        ..bound("veiled", "run", &origin, &[], EffectClass::E1)
+    };
+    let mut context = (*r.alice.context).clone();
+    context.custodian = Some(rtkd_core::custody::CustodianPeer::Remote(Arc::new(
+        custody.remote(&context.state_dir, true).await,
+    )));
+    let context = Arc::new(context);
+    let made = async |space: SpaceId, clauses: Vec<UseClause>, counted: Option<u64>| {
+        let budget = BudgetPolicy {
+            carry: None,
+            mode: counted.map_or(BudgetMode::None, |_| BudgetMode::Sequenced),
+            count: counted,
+            slices: vec![],
+        };
+        custody
+            .budgeted(
+                &context.state_dir,
+                &r.base.alice,
+                space,
+                rtk_types::SecretKind::Token,
+                token.as_bytes(),
+                clauses,
+                budget,
+            )
+            .await
+    };
+    let call = async |space: SpaceId,
+                      handle: rtk_types::SecretHandleId,
+                      id: u8,
+                      use_name: &str,
+                      args: serde_json::Value| {
+        let request = rtk_api::Request::SecretUse(rtk_api::dto::SecretUseRequest {
+            space,
+            request: rtk_types::RequestId::from_bytes([id; 16]),
+            handle,
+            use_name: use_name.into(),
+            args,
+            deadline: r
+                .base
+                .alice
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_mins(5)),
+        });
+        let answer =
+            rtkd_core::ops::dispatch(rtk_api::OperationId::SecretUse, request, context.clone())
+                .await
+                .unwrap();
+        serde_json::from_value::<rtk_api::dto::Response<rtk_api::dto::SecretUseResult>>(answer)
+            .unwrap()
+            .reply
+    };
+    let done = |reply: Reply<rtk_api::dto::SecretUseResult>| match reply {
+        Reply::Completed { result } => result,
+        reply => panic!("a use the policy allows: {reply:?}"),
+    };
+    // The secret's ID stands where the credential goes.
+    let post = |handle: rtk_types::SecretHandleId, path: &str, credential: bool| {
+        let id = handle.to_string();
+        let id = if credential {
+            id.strip_prefix("secret:").unwrap()
+        } else {
+            "nothing"
+        };
+        serde_json::json!({
+            "request": {
+                "method": "POST",
+                "path": path,
+                "headers": {"Authorization": format!("Bearer {id}"), "content-type": "text/plain"},
+            },
+            "content_base64": data_encoding::BASE64.encode(b"built"),
+        })
+    };
+    let space = r.base.space;
+    let handle = made(space, vec![contained(&origin), veiled], None).await;
+
+    // Contained: once, whoever asks again, and labeled for what it is.
+    let first = done(
+        call(
+            space,
+            handle,
+            1,
+            "contained-0",
+            post(handle, "/hook/a", true),
+        )
+        .await,
+    );
+    assert_eq!(first.output["status"], 200, "{:?}", first.output);
+    assert!(first.reveal_equivalent && first.attempt.is_some());
+    let sent = r.sink.wait_for(1, PATIENCE).await.remove(0);
+    assert_eq!(
+        (sent.path.as_str(), sent.body.as_ref()),
+        ("/hook/a", &b"built"[..])
+    );
+    assert_eq!(header(&sent, "authorization"), format!("Bearer {token}"));
+    let again = done(
+        call(
+            space,
+            handle,
+            1,
+            "contained-0",
+            post(handle, "/hook/a", true),
+        )
+        .await,
+    );
+    assert_eq!(again.output, first.output);
+    assert_eq!(
+        outcome(
+            call(
+                space,
+                handle,
+                1,
+                "contained-0",
+                post(handle, "/hook/b", true)
+            )
+            .await
+        ),
+        Outcome::CasConflict,
+        "another request under the same ID"
+    );
+    // Outside the policy's path, without a place for the credential, or in another use's shape.
+    for (id, args) in [
+        (2, post(handle, "/elsewhere", true)),
+        (3, post(handle, "/hook/c", false)),
+        (4, serde_json::json!({"parameters": {}})),
+    ] {
+        let refused = outcome(call(space, handle, id, "contained-0", args).await);
+        assert!(
+            matches!(refused, Outcome::SecretUseDenied { .. }),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(r.sink.deliveries().len(), 1);
+
+    // Veiled: the program and its arguments are the policy's, and one symbol comes back.
+    let answer = done(call(space, handle, 5, "veiled-0", serde_json::json!({})).await);
+    assert_eq!(answer.output, serde_json::json!({"symbol": 2}));
+    assert_eq!(answer.use_class, UseClass::Veiled);
+    assert!(!answer.reveal_equivalent && answer.attempt.is_none());
+    let args = serde_json::json!({"parameters": {"argument": "other"}});
+    assert!(matches!(
+        outcome(call(space, handle, 6, "veiled-0", args).await),
+        Outcome::SecretUseDenied { .. }
+    ));
+
+    // A budget shared through the sequencer: two uses, and never a third.
+    let counted = made(space, vec![contained(&origin)], Some(2)).await;
+    for id in [7, 8] {
+        done(
+            call(
+                space,
+                counted,
+                id,
+                "contained-0",
+                post(counted, "/hook/n", true),
+            )
+            .await,
+        );
+    }
+    assert_eq!(
+        outcome(
+            call(
+                space,
+                counted,
+                9,
+                "contained-0",
+                post(counted, "/hook/n", true)
+            )
+            .await
+        ),
+        Outcome::SecretBudgetExhausted
+    );
+    assert_eq!(r.sink.deliveries().len(), 3);
+
+    // A `swarm` takes secrets for X2 members only, whoever named the use.
+    let alice = &r.base.alice;
+    let swarm = alice
+        .endpoint
+        .create_space(
+            r.base.world.pki.template(rtk_policy::SpaceTemplate::Swarm),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    alice
+        .endpoint
+        .publish_space(&r.base.a, swarm)
+        .await
+        .unwrap();
+    let view = alice.endpoint.authority_view(swarm, alice.principal).await;
+    let mut rights = view.unwrap().rights;
+    rights.insert(rtk_policy::Right::new("secret:use").unwrap());
+    let named = alice
+        .endpoint
+        .publish_authority(
+            swarm,
+            alice.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights),
+                contained_secret_uses: ["contained-0".to_owned()].into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    r.base.a.wait_accepted(named, PATIENCE).await.unwrap();
+    let strict = made(swarm, vec![contained(&origin)], None).await;
+    let refused = call(
+        swarm,
+        strict,
+        10,
+        "contained-0",
+        post(strict, "/hook/x", true),
+    )
+    .await;
+    let Reply::Reported {
+        outcome, reason, ..
+    } = refused
+    else {
+        panic!("a use of the class X1 in a swarm: {refused:?}")
+    };
+    assert_eq!(outcome, Outcome::UnsupportedForRecipient);
+    assert!(reason.is_some_and(|reason| reason.contains("rtk run")));
+    assert_eq!(r.sink.deliveries().len(), 3);
+
+    assert!(!holds(&context.state_dir, token.as_bytes()));
+    drop(context);
+    r.close().await;
+}
