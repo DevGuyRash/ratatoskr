@@ -3087,7 +3087,7 @@ async fn a_refused_removal_of_somebody_who_leaves_is_not_repeated_at_once() {
     let (carol, c) = carol_of(&t, 10_313).await;
     t.admit(&carol).await;
     t.confirmed(&carol).await;
-    t.broker.refuse_removals(true);
+    t.broker.keep(&[carol.device]);
     carol.endpoint.request_space_leave(t.space).await.unwrap();
     c.flush();
     eventually(&t.alice.endpoint, || async {
@@ -3098,11 +3098,57 @@ async fn a_refused_removal_of_somebody_who_leaves_is_not_repeated_at_once() {
     // Alice and Bob each asked at once, after 2 seconds and after another 4.
     assert!(t.broker.refused_removals() <= 6);
     assert_eq!(t.state(&carol).await, SpaceState::Leaving);
-    t.broker.refuse_removals(false);
+    t.broker.keep(&[]);
     eventually(&carol.endpoint, || async {
         t.state(&carol).await == SpaceState::Removed
     })
     .await;
+    t.close(vec![c]).await;
+}
+
+/// Carol leaves with two devices, one of them switched off: that one asked for nothing yet, so the
+/// sequencer keeps it. The other is out, comes back by a new invitation, and stays, while the
+/// members go on trying to take out the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_comes_back_while_another_of_its_principal_still_leaves() {
+    let t = team(10_321).await;
+    let (mut carol, c) = carol_of(&t, 10_323).await;
+    t.admit(&carol).await;
+    let tablet = carol.link_device(&t.pki, 10_324).await;
+    for member in [&t.alice, &t.bob] {
+        introduce(member, &tablet).await;
+    }
+    let tc = BrokerClient::start(tablet.endpoint.clone(), t.broker.connector());
+    tc.connected(WAIT).await.unwrap();
+    t.admit(&tablet).await;
+    t.caught_up(&[&t.alice, &t.bob, &carol, &tablet]).await;
+    tc.close().await;
+
+    t.broker.keep(&[tablet.device]);
+    carol.endpoint.request_space_leave(t.space).await.unwrap();
+    c.flush();
+    eventually(&carol.endpoint, || async {
+        t.state(&carol).await == SpaceState::Removed
+    })
+    .await;
+    c.close().await;
+    let c = BrokerClient::start(carol.endpoint.clone(), t.broker.connector());
+    c.connected(WAIT).await.unwrap();
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+
+    let tried = t.broker.refused_removals();
+    eventually(&t.alice.endpoint, || async {
+        t.broker.refused_removals() >= tried + 3
+    })
+    .await;
+    assert_eq!(t.state(&carol).await, SpaceState::Active);
+    for member in [&t.alice, &t.bob, &carol] {
+        let info = member.endpoint.space_info(t.space).await.unwrap();
+        assert!(info.devices.contains(&carol.device));
+        assert!(info.devices.contains(&tablet.device));
+    }
+    t.agree(&[&t.alice, &t.bob, &carol]).await;
     t.close(vec![c]).await;
 }
 

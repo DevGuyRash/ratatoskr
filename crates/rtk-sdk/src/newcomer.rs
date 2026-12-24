@@ -476,7 +476,7 @@ pub(crate) fn epoch_started(
     crate::bridge_approval::follow(ctx, space, &group.members, (seq, at))?;
     crate::permission::follow_roster(ctx, space, own, &group.members, removes)?;
     crate::space_management::drop_abandoned(ctx, space, &group.members)?;
-    crate::space_management::drop_left(ctx.tx, space, &group.members)?;
+    crate::space_management::drop_left(ctx.tx, space, &group.members, removes)?;
     let digest = capture(ctx, space)?.digest()?;
     let mut view = view(ctx.tx, space)?;
     view.starts.insert(group.epoch, digest);

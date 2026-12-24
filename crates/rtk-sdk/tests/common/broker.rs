@@ -141,8 +141,8 @@ struct Inner<P, J> {
     unreadable: StdMutex<BTreeMap<SpaceId, u64>>,
     send_attempts: AtomicU64,
     hold_overloads: AtomicBool,
-    /// Whether a commit that says whom it removes is refused, and how many were.
-    refuse_removals: AtomicBool,
+    /// The devices no commit may say it removes, and how many such commits were refused.
+    kept: StdMutex<BTreeSet<DeviceId>>,
     refused_removals: AtomicU64,
     keys: StdMutex<BTreeMap<DeviceId, VerifyingKey>>,
     /// The principals whose identity journals were read, in order, with the org each read named
@@ -231,7 +231,7 @@ where
                 unreadable: StdMutex::default(),
                 send_attempts: AtomicU64::new(0),
                 hold_overloads: AtomicBool::new(false),
-                refuse_removals: AtomicBool::new(false),
+                kept: StdMutex::default(),
                 refused_removals: AtomicU64::new(0),
                 keys: StdMutex::new(BTreeMap::new()),
                 identity_reads: StdMutex::new(Vec::new()),
@@ -428,10 +428,10 @@ where
         self.inner.hold_overloads.store(hold, Ordering::SeqCst);
     }
 
-    /// Refuse every commit that says whom it removes, as the broker does where its sender has no
-    /// right to remove them, until told otherwise.
-    pub fn refuse_removals(&self, refuse: bool) {
-        self.inner.refuse_removals.store(refuse, Ordering::SeqCst);
+    /// Refuse every commit that says it removes one of `devices`, as the broker does where its
+    /// sender has no right to and they did not ask for it, until told otherwise.
+    pub fn keep(&self, devices: &[DeviceId]) {
+        *self.inner.kept.lock().unwrap() = devices.iter().copied().collect();
     }
 
     pub fn refused_removals(&self) -> u64 {
@@ -1079,7 +1079,8 @@ where
         // the members decide, and the real broker's checks have their own tests.
         let frame = if frame.is::<rtk_broker::wire::MembershipCommit>() {
             let commit: rtk_broker::wire::MembershipCommit = frame.open().ok()?;
-            if !commit.removes.is_empty() && self.inner.refuse_removals.load(Ordering::SeqCst) {
+            let kept = self.inner.kept.lock().unwrap().clone();
+            if commit.removes.iter().any(|device| kept.contains(device)) {
                 self.inner.refused_removals.fetch_add(1, Ordering::SeqCst);
                 let outcome = Outcome::PolicyDenied;
                 return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).unwrap()]);

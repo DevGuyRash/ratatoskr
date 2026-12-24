@@ -620,6 +620,9 @@ pub struct ReadmittersRead {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceLeave {
     pub space: SpaceId,
+    /// How far the device has read the space. A request from before its present stay began, which
+    /// arrives late, is refused: it ended with the stay it was made in.
+    pub read: Seq,
 }
 /// The principals to ask, best first; empty when the space has no other device that could.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
