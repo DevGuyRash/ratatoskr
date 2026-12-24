@@ -1520,7 +1520,7 @@ fn one_message_never_stops_the_file_drop() {
     machine.done(None, &["send", "--space", id, "--text", "first"]);
     let thread = machine.receives(Some("bob"), "first")["thread"].clone();
     // A request whose deadline passes while it waits is refused when it is opened.
-    let deadline = rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() + 5_000;
+    let deadline = rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() + 30_000;
     let late = json!({
         "space": id, "thread": thread,
         "request": rtk_types::RequestId::from_bytes([0x31; 16]),
@@ -1595,7 +1595,8 @@ fn one_message_never_stops_the_file_drop() {
         while let Ok(events) = watch.read_events() {
             listed += events.iter().filter(|event| event.name.is_none()).count();
         }
-        assert!((1..=12).contains(&listed), "{listed} times in 12 seconds");
+        // Two or three ticks, and room for one message that settles late.
+        assert!((1..=6).contains(&listed), "{listed} times in 12 seconds");
     }
     machine.stop_daemon();
 }
