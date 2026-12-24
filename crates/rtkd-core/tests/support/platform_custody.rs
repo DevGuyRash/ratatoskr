@@ -297,6 +297,11 @@ impl Custody {
             source: ValueSource::Stdin,
             unconfined_same_user_agent: false,
         };
+        let recipients = vec![CustodianRecipient {
+            principal: owner.principal,
+            device: owner.device,
+            custodian_key: identity.custodian_key,
+        }];
         let holder = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Session);
         let token = PolicyCredential::mint(
             policy.clone(),
@@ -330,11 +335,7 @@ impl Custody {
                     }
                     .encode()
                     .unwrap(),
-                    recipients: vec![CustodianRecipient {
-                        principal: owner.principal,
-                        device: owner.device,
-                        custodian_key: identity.custodian_key,
-                    }],
+                    recipients: recipients.clone(),
                     value_len: value.len() as u64,
                 },
                 Zeroizing::new(value.to_vec()),
@@ -383,6 +384,7 @@ impl Custody {
             payload,
             confirmation,
             grants,
+            recipients,
         );
         policy.handle
     }
@@ -480,6 +482,7 @@ fn record(
     payload: SecretPayload,
     confirmation: Signed<CeremonyConfirmation>,
     grants: Vec<GrantFacts>,
+    recipients: Vec<CustodianRecipient>,
 ) {
     #[derive(serde::Serialize)]
     struct Record<'a> {
@@ -495,6 +498,14 @@ fn record(
         revealed: Option<SecretEnvelope>,
         pending_ledger: Option<Signed<rtk_custodian::UseLedgerEntry>>,
         revealed_at: Option<rtk_types::Seq>,
+        // A record is read only as it is written, so every field of it is here, the empty ones too.
+        signers: Vec<()>,
+        recipients: Vec<CustodianRecipient>,
+        authority: Option<()>,
+        replaces: Option<()>,
+        replaced: bool,
+        outbox: Option<()>,
+        held: bool,
     }
     const WRAP: &str = "rtkd.secret-policy-wrap";
     let authority = state.join("secret-authority");
@@ -544,6 +555,14 @@ fn record(
         revealed: None,
         pending_ledger: None,
         revealed_at: None,
+        signers: Vec::new(),
+        recipients,
+        authority: None,
+        replaces: None,
+        replaced: false,
+        outbox: None,
+        // The custodian activated it above.
+        held: true,
     };
     let directory = state.join("secret-policies");
     rtk_ipc::ensure_secure_socket_dir(&directory).unwrap();
