@@ -7,6 +7,7 @@ use rtk_testkit::{
     credential_api::CredentialApi,
 };
 use rtk_types::*;
+use rtkd_core::endpoint::EnrollAs;
 use std::{io::Write, time::Duration};
 #[path = "second_device.rs"]
 mod second_device;
@@ -21,8 +22,8 @@ pub struct Keys {
 }
 
 /// The identity a daemon's first start makes in `state`.
-async fn enrolled(state: &std::path::Path) -> rtkd_core::endpoint::PublicBootstrap {
-    let runtime = rtkd_core::endpoint::EndpointRuntime::open(state)
+async fn enrolled(state: &std::path::Path, who: &EnrollAs) -> rtkd_core::endpoint::PublicBootstrap {
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open_as(state, who)
         .await
         .unwrap();
     let identity = runtime.endpoint().identity().await.unwrap();
@@ -51,6 +52,12 @@ pub struct Fixture {
 impl Fixture {
     pub async fn new(backend: Backend, canary: &Canary) -> Self {
         Self::with_failpoints(backend, canary, None).await
+    }
+    /// A fixture whose daemon serves a person, whose computers join no space unasked.
+    pub async fn of_person(backend: Backend, canary: &Canary) -> Self {
+        let canaries = [std::slice::from_ref(canary)];
+        let mut fleet = Self::fleet_of(&EnrollAs::Person, backend, &canaries, None, &[]).await;
+        fleet.pop().unwrap()
     }
     /// A fixture whose daemon runs with failpoints until its first restart.
     pub async fn with_failpoints(
@@ -93,6 +100,15 @@ impl Fixture {
         failpoints: Option<&str>,
         features: &[&'static str],
     ) -> Vec<Self> {
+        Self::fleet_of(&EnrollAs::Agent, backend, canaries, failpoints, features).await
+    }
+    async fn fleet_of(
+        who: &EnrollAs,
+        backend: Backend,
+        canaries: &[&[Canary]],
+        failpoints: Option<&str>,
+        features: &[&'static str],
+    ) -> Vec<Self> {
         let env = Env::new(backend).await.expect("PostgreSQL is required");
         let broker_state = env.path("secret-broker");
         std::fs::create_dir_all(&broker_state).unwrap();
@@ -103,9 +119,10 @@ impl Fixture {
         use futures::StreamExt;
         let mut enrollments = futures::stream::iter(0..canaries.len())
             .map(|index| {
+                let who = who.clone();
                 tokio::spawn(async move {
                     let state = tempfile::tempdir().unwrap();
-                    let bootstrap = enrolled(state.path()).await;
+                    let bootstrap = enrolled(state.path(), &who).await;
                     let key = second_device::device_key(state.path());
                     (index, state, bootstrap, key)
                 })
@@ -144,6 +161,12 @@ impl Fixture {
             &anchors.iter().collect::<Vec<_>>(),
             "",
         );
+        // As `rtkd server` writes it. Without it nobody dates the log that is pinned below, and no
+        // device counts as being in it.
+        let text = std::fs::read_to_string(&config).unwrap();
+        let own = text.replacen("[state]\n", "[state]\nmember_operated_log = true\n", 1);
+        assert!(own.contains("member_operated_log"));
+        std::fs::write(&config, own).unwrap();
         let (broker, address, mode) =
             Process::broker(&config, &env.path("captures"), None, false).await;
         assert_eq!(mode, "Serving");

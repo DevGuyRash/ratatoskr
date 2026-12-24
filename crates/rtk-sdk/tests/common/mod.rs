@@ -937,7 +937,7 @@ impl Member {
 
 /// The enrollment consent manifest: everyone is allowed every inbound action for 30 days, and an
 /// agent's operator policy names its own org.
-async fn configure_default_consent(pki: &Pki, endpoint: &Endpoint, principal: PrincipalId) {
+pub async fn configure_default_consent(pki: &Pki, endpoint: &Endpoint, principal: PrincipalId) {
     configure_first_consent(pki, endpoint, principal, None).await;
 }
 

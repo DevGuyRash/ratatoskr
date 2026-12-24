@@ -36,6 +36,7 @@ Tests carry out each of these on Linux, most of them with the built programs. Th
 - **Changing your recovery code:** if somebody may have seen it, you replace it with the old code and a device of yours together. It takes effect at once.
 - **A backup that your recovery code opens.** It holds contacts, settings and, if you ask for them, messages. Keep the old code until you have made a backup with the new one.
 - **A second device of your own** that decides for you can be linked. You also decide on it what a bridge asks: whether it is attached, whose account somebody's is, and whether a command from outside is run.
+- **A second computer of your own** can be linked and let into your spaces, your own notes included, and it can use one of your secrets there. The steps are rough, and long texts have to be carried by hand ([how](operations.md#a-second-computer-for-the-same-person)).
 - **Secrets:** a program uses a token or key and your agent never sees it. You can hand one to a helper that your agent starts; the record then names the helper.
 - **A drop box for secrets:** somebody hands you a secret through a link. Your custodian holds it, and it can be used once you activate it.
 - **Giving a secret to somebody else,** where the recipient's secrets are kept apart from their agents, and taking it back. Most people cannot receive one yet ([what is missing](#what-is-missing)).
@@ -78,7 +79,6 @@ Tests talk to imitations that follow the published documentation. The real servi
 Do not rely on these.
 
 - **Showing yourself a secret's value on a system install,** and sealing a secret there for another device of yours. The custodian does this only for a key that the organization's identity authority named. Its parts passed their tests, and nobody has run the whole path inside an installed system.
-- **A second computer of your own, from linking it to working in your spaces.** The single steps are there ([how](operations.md#a-second-computer-for-the-same-person)). The whole way, and using one of your secrets on that computer, has not been seen passing through the built programs.
 - **A bridge or notices that run by themselves on a system install,** the only kind of installation on Linux that can run them. In the tests against stand-ins the test ran them.
 - **Taking part in a call by telephone.** Its four tests pass against a stand-in for Telnyx. Nobody has run it on a system install, the only kind of installation on Linux that can run it, and the installer leaves out a program that it needs, `rtk-calls-media` ([where to put it](../crates/rtkd-core/README.md#telephone-calls)).
 - **The speed targets.** Neither how many messages a large space carries (W2) nor how long a use of a secret takes (W8) has been measured on this version. The target that a use of a secret costs less than 5 milliseconds cannot be reached the way it is built now.
@@ -88,7 +88,6 @@ Do not rely on these.
 - **If you lift a block, everybody you share a space with can find out whom else you still block,** those people included; the same happens when you loosen or replace your consent rules in another way (`rtk consent loosen`, `rtk consent replace`). Until this is repaired, lift no block and loosen nothing if somebody must not learn that they are blocked; blocking somebody tells nobody.
 - **A withdrawn permission for a bridge can come back.** If you withdraw it on one device, another device of yours that still has it in its settings publishes it again. Withdraw it on every device.
 - **People you met before you had your first recovery code do not accept a device that you recover with it.** The code comes with your first complete `rtk up` or `rtk enroll --add-device`, so let that finish before you meet anybody. Whoever enrolled with a ticket has a code from the start.
-- **A second computer of your own refuses the invitation into your own notes,** every time, and the first computer says that it was accepted. Invitations into other spaces get through ([more](FOLLOWUPS.md#not-proven-yet)).
 - **After you link a second computer,** its commands can answer `target-unavailable` for up to a minute. Wait and try again.
 
 ### What is missing
