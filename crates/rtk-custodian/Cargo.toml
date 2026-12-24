@@ -149,6 +149,10 @@ name = "custody"
 required-features = ["test-support"]
 
 [[test]]
+name = "named_keys"
+required-features = ["test-support"]
+
+[[test]]
 name = "deployment"
 required-features = ["test-support"]
 
