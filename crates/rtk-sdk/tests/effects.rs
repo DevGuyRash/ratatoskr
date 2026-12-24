@@ -2032,6 +2032,14 @@ async fn a_replacement_without_evidence_of_earlier_attempts_never_executes_until
         .await
         .unwrap();
     let confirmation = common::confirmed(&t.carol, proposal).await;
+    // Only a separated device says so.
+    let mut shell = confirmation.statement.clone();
+    shell.channel = rtk_proto::CeremonyChannel::SharedShell;
+    let key = rtk_crypto::KeyStore::signing_key(&*t.carol.keystore, rtk_sdk::DEVICE_KEY).unwrap();
+    let shell = rtk_proto::Signed::sign(shell, &key.unwrap()).unwrap();
+    let refused = t.carol.endpoint.confirm_recovery(proposal, shell).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::SeparationRequired);
+    assert_eq!(gaps().await, vec![(request, None)]);
     t.carol
         .endpoint
         .confirm_recovery(proposal, confirmation)
