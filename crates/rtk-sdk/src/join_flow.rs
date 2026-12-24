@@ -943,15 +943,21 @@ impl Endpoint {
             }
             Phase::Refuse { redemption, next } => {
                 let link = redemption.link;
-                let (_, source, level, lapsed) = self
-                    .run(move |ctx| crate::link_join::waiting(ctx, link, request))
+                let until = flow.progress.expires;
+                let ((_, source, level, lapsed), ended) = self
+                    .run(move |ctx| {
+                        let ended = ctx.now >= until || crate::links::has_ended(ctx, link)?;
+                        Ok((crate::link_join::waiting(ctx, link, request)?, ended))
+                    })
                     .await?;
                 match client
                     .refuse_ticket(source, level, (**redemption).clone(), !lapsed)
                     .await
                 {
                     // The link ended, or its ticket was used up: there is nothing to free.
-                    Err(error) if error.outcome() != Outcome::NotFound => return Err(error),
+                    Err(error) if !ended && error.outcome() != Outcome::NotFound => {
+                        return Err(error);
+                    }
                     _ => {}
                 }
                 let phase = Phase::Send {

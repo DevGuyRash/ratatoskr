@@ -603,8 +603,9 @@ fn proven(ctx: &Ctx<'_>, redemption: &Redemption, claim: &[u8]) -> Result<bool> 
         .is_ok_and(|certificate| certificate.device_key == redemption.public_key))
 }
 
-/// Take up one reservation of a link this device created. Whoever presents what does not hold, or was
-/// let in before, is refused and told so. `false` when it redeems another link than it was sent for.
+/// Take up one reservation of a link this device created. A device that proves who it is and may not
+/// come in is refused and told so. `false` refuses one that proves nothing at the broker alone:
+/// whoever found the URL can make up any number of those, so nothing is kept about them.
 fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Result<bool> {
     let redemption = Redemption::verify(&task.redemption)
         .map_err(mapped)?
@@ -614,18 +615,26 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
     if ctx.tx.exists(WAITING, &key)? {
         return Ok(true);
     }
-    if redemption.link != link {
+    if redemption.link != link || !proven(ctx, &redemption, &task.claim)? {
         return Ok(false);
     }
     let target = rtk_links::ticket::target_space(&declaration);
     let record = space::load(ctx.tx, target)?;
     // A link admits a principal once: whoever was removed does not come back by itself through one
     // that admits several, from this device or another of theirs (§13.8).
-    let before = ctx.tx.scan::<Waiting>(WAITING, link.as_bytes())?;
-    let admitted = before.iter().any(|(_, earlier)| {
-        earlier.redemption.statement.principal == redemption.principal
-            && earlier.decision == Some(Decision::Admit)
-    });
+    let mut admitted = false;
+    for (_, earlier) in ctx.tx.scan::<Waiting>(WAITING, link.as_bytes())? {
+        let redeemed = &earlier.redemption.statement;
+        if redeemed.principal == redemption.principal && earlier.decision == Some(Decision::Admit) {
+            let exchange = redeemed.exchange().map_err(mapped)?;
+            admitted |= join_flow::progress(ctx, exchange)?.is_some_and(|progress| {
+                matches!(
+                    progress.status,
+                    crate::JoinStatus::Pending | crate::JoinStatus::Admitted
+                )
+            });
+        }
+    }
     let mut waiting = Waiting {
         declaration: declaration.clone(),
         redemption: task.redemption,
@@ -637,7 +646,6 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
         || record.policy.rights.contains_key(&redemption.principal)
         || record.policy.join_links.is_closed(link)
         || !record.policy.stands(&declaration, ctx.now)
-        || !proven(ctx, &redemption, &task.claim)?
     {
         decide(ctx, waiting, Decision::Refuse)?;
         return Ok(true);
@@ -875,8 +883,8 @@ const REMOVAL: &str = "join-link-removal";
 impl Endpoint {
     /// Remove the guests that came by `link` (§13.8). Its creator may, and an administrator. The
     /// removals are stored here and committed one after another by the join driver, so neither a
-    /// restart nor a lost race drops one. That goes on until the link admits nobody, so somebody
-    /// whose admission is under way goes as well. Returns how many guests are here to go.
+    /// restart nor a lost race drops one. That begins once the link admits nobody any more, so
+    /// somebody whose admission was under way goes as well. Returns how many guests are here to go.
     pub async fn remove_link_guests(&self, space: SpaceId, link: LinkId) -> Result<usize> {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
@@ -918,7 +926,11 @@ impl Endpoint {
                 let Some(record) = space::find(ctx.tx, space)? else {
                     return ctx.tx.delete(REMOVAL, &key);
                 };
-                if !record.is_operational() || record.pending_commit.is_some() {
+                let admits = record
+                    .policy
+                    .live_join_links(ctx.now)
+                    .any(|live| live.link == link);
+                if !record.is_operational() || record.pending_commit.is_some() || admits {
                     return Ok(());
                 }
                 let next = space::roster(ctx, space)?.into_iter().find(|member| {
@@ -927,13 +939,8 @@ impl Endpoint {
                         .guest(member.principal)
                         .is_some_and(|guest| guest.link == link)
                 });
-                let admits = record
-                    .policy
-                    .live_join_links(ctx.now)
-                    .any(|live| live.link == link);
                 match next {
                     Some(member) => space::remove_device(ctx, space, member.device).map(drop),
-                    None if admits => Ok(()),
                     None => ctx.tx.delete(REMOVAL, &key),
                 }
             })
