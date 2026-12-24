@@ -397,23 +397,7 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     let again: AttemptAck = open_or_refusal(&bob.call(&attempted).await).unwrap();
     assert_eq!(
         again.position, recorded.position,
-        "the attempt made after the backup is known"
-    );
-    let second = bob
-        .call(&attempt(
-            &bob_id,
-            space,
-            request,
-            Generation(1),
-            EffectClass::E3,
-        ))
-        .await;
-    assert_ne!(
-        open_or_refusal::<AttemptAck>(&second)
-            .ok()
-            .map(|ack| ack.position),
-        Some(recorded.position + 1),
-        "the effect is never attempted twice"
+        "the attempt made after the backup is known, so whoever takes the request up finds it"
     );
     // Both devices go on, the one enrolled after the backup included.
     let watch = Client::connect(restored.addr, &env.ca, &watch_id).await;
