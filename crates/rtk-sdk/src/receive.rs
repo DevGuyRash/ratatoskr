@@ -1695,7 +1695,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             };
             if ctx.unjudged.take() {
                 crate::newcomer::missed(ctx, message.space, message.seq)?;
-                crate::secret_word::unread(ctx, message.space, header.statement.sender_device)?;
+                crate::secret_word::unread(ctx, &header.statement)?;
             }
             queue_report(ctx, &report)?;
             reports.push(report);
@@ -1885,9 +1885,7 @@ fn header_only(
     if header.statement.op_class == OpClass::Membership {
         return Ok(Processed::Wait);
     }
-    if header.statement.kind == rtk_types::Kind::Control {
-        crate::secret_word::unread(ctx, message.space, header.statement.sender_device)?;
-    }
+    crate::secret_word::unread(ctx, &header.statement)?;
     // The space's state is sent without a burn trigger, so what carries one and burned was none.
     let burned = facts::proven(ctx.tx, message)?;
     // A notice counts here only with the proof that names this very message: anybody at the

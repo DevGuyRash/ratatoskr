@@ -89,6 +89,8 @@ struct Told {
     end: Option<Seq>,
     /// What it sends for a position: another notice, or nothing.
     instead: BTreeMap<Seq, Option<NoticeDeliver>>,
+    /// The positions whose message is sent as its header alone.
+    bare: BTreeSet<Seq>,
 }
 
 /// A stored item as `principal` receives it.
@@ -594,6 +596,12 @@ where
         told.entry(space).or_default().instead.insert(seq, notice);
     }
 
+    /// Send the message at a position of `space` as its header alone from now on.
+    pub fn send_bare(&self, space: SpaceId, seq: Seq) {
+        let mut told = self.inner.told.lock().unwrap();
+        told.entry(space).or_default().bare.insert(seq);
+    }
+
     /// `notice` as this broker signs it for a position of `space`.
     pub fn notice_at(
         &self,
@@ -717,7 +725,15 @@ where
             match told.and_then(|told| told.instead.get(&item.seq)) {
                 Some(None) => {}
                 Some(Some(notice)) => frames.push(Frame::wrap(0, notice).unwrap()),
-                None => frames.push(stored(&item.ciphertext, principal)),
+                None => {
+                    let mut frame = stored(&item.ciphertext, principal);
+                    if told.is_some_and(|told| told.bare.contains(&item.seq)) {
+                        let mut deliver: Deliver = frame.open().unwrap();
+                        deliver.mls.clear();
+                        frame = Frame::wrap(0, &deliver).unwrap();
+                    }
+                    frames.push(frame);
+                }
             }
         }
         (frames, through)

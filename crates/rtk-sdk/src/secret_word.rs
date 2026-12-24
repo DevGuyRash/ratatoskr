@@ -32,9 +32,9 @@ use crate::secret_standing::{self, GivenSecret, SecretEnd, SecretGift};
 use crate::space::SpaceRecord;
 use crate::store::Tx;
 use crate::{Compose, Endpoint, OutboxId, Result};
-use rtk_proto::{ControlPayload, Payload};
+use rtk_proto::{Audience, ControlPayload, Payload, PublicHeader};
 use rtk_types::{
-    DeviceId, DurationMs, Generation, PrincipalId, SecretHandleId, SpaceId, Timestamp,
+    DeviceId, DurationMs, Generation, Kind, PrincipalId, SecretHandleId, SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -164,12 +164,16 @@ pub(crate) fn receive(
     Ok(())
 }
 
-/// A control of `device` came without content that can be read. It may have been a word that ends what
-/// the last one vouched for, so that one counts no more.
-pub(crate) fn unread(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<()> {
-    let heard: Vec<(Vec<u8>, (Generation, Timestamp))> = ctx.tx.scan(HEARD, space.as_bytes())?;
+/// What `header` announces came without content that can be read. If it is a control for everybody, as
+/// a word is, it may have ended what its sender's last one vouched for: that one counts no more.
+pub(crate) fn unread(ctx: &Ctx<'_>, header: &PublicHeader) -> Result<()> {
+    if header.kind != Kind::Control || header.audience != Audience::ThreadSubscribers {
+        return Ok(());
+    }
+    let heard: Vec<(Vec<u8>, (Generation, Timestamp))> =
+        ctx.tx.scan(HEARD, header.space.as_bytes())?;
     for (key, _) in heard {
-        if key.ends_with(device.as_bytes()) {
+        if key.ends_with(header.sender_device.as_bytes()) {
             ctx.tx.delete(HEARD, &key)?;
         }
     }
