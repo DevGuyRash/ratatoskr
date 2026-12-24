@@ -252,6 +252,23 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     assert_eq!((answer.level.as_str(), answer.live), ("L1", true));
     assert!(!answer.host_proof_paths.is_empty());
 
+    // PRD §12.9: a person starts without rules of their own and is asked instead. This one refuses
+    // somebody's requests.
+    let refused = ConsentNarrowChange::AddDeny {
+        subject: rtk_proto::ConsentSubject::Principal(rtk_types::PrincipalId::from_bytes([7; 16])),
+        action: rtk_proto::ConsentAction::Dispatch,
+        scope: rtk_proto::ConsentScope::Global,
+        bridge: None,
+    };
+    completed(
+        asked
+            .daemon
+            .call::<ops::ConsentNarrow>(&ConsentNarrowRequest {
+                base_version: 0,
+                changes: vec![refused],
+            })
+            .await,
+    );
     let consent = asked
         .ask(&["security", "consent"], SecurityQuestion::Consent {})
         .await;
@@ -264,8 +281,8 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     let told = before
         .rules
         .iter()
-        .find(|rule| rule.what == "waking me" || rule.what == "requests to me")
-        .expect("the reference consent has a rule a broker can enforce")
+        .find(|rule| rule.what == "requests to me")
+        .expect("the panel lists the refusal, which a broker can enforce")
         .rule;
     let filter = format!(r#"{{"rules":[{told}],"rate_limit":null}}"#);
     let (status, reply) = asked
