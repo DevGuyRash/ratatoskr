@@ -282,11 +282,17 @@ pub(super) async fn dispatch(
             // Codes were compared with a device that redeemed a join link or asked to join: its
             // admission runs in the exchange that opened with it (§13.8, §13.9).
             if let rtk_sdk::TypedDecision::Admission(_) = decision {
-                endpoint
+                let admitted = endpoint
                     .endpoint()
                     .confirm_redemption(input.proposal, confirmation)
-                    .await
-                    .map_err(domain)?;
+                    .await;
+                if let Err(error) = &admitted
+                    && error.outcome() == Outcome::SeparationRequired
+                    && let Some(refusal) = super::needs_device(operation, &endpoint).await?
+                {
+                    return Ok(refusal);
+                }
+                admitted.map_err(domain)?;
                 context
                     .changes
                     .send_modify(|value| *value = value.wrapping_add(1));
