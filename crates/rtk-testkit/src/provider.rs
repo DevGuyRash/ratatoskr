@@ -1,6 +1,6 @@
 //! The providers a bridge's own process meets (§21.2, §17.6): GitHub, Discord with its gateway, the
-//! two telephony providers and the Bot Framework's connector. Each answers its documented API
-//! with its documented shapes and refusals and holds what it accepted, and each can misbehave as
+//! two telephony providers, the Bot Framework's connector, Telegram and a Matrix homeserver.
+//! Each answers its documented API with its documented shapes and refusals and holds what it accepted, and each can misbehave as
 //! the real one does: limit a caller, lose the answer to a request it took, refuse, end a session,
 //! repeat and reorder what it delivers.
 //!
@@ -29,6 +29,9 @@ use tokio::sync::{broadcast, watch};
 use tokio_tungstenite::tungstenite::Message;
 use zeroize::Zeroizing;
 
+mod matrix;
+mod telegram;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
     GitHub,
@@ -36,6 +39,8 @@ pub enum Provider {
     Telnyx,
     Twilio,
     Teams,
+    Telegram,
+    Matrix,
 }
 
 /// How the next call to the provider goes wrong.
@@ -108,6 +113,11 @@ pub mod known {
     pub const TENANT: &str = "tenant-1";
     pub const APP: &str = "app-1";
     pub const CONVERSATION: &str = "19:channel@thread.tacv2";
+    pub const TELEGRAM_BOT: &str = "acme_bridge_bot";
+    pub const TELEGRAM_CHAT: &str = "-1009000000001";
+    pub const HOMESERVER: &str = "matrix.example";
+    pub const MATRIX_BOT: &str = "@bridge:matrix.example";
+    pub const MATRIX_ROOM: &str = "!ops:matrix.example";
 }
 
 fn blob(path: &str, sha: &str) -> Value {
@@ -136,6 +146,10 @@ struct Inner {
     resumed: usize,
     /// Discord commands and buttons someone used, by their ID.
     interactions: BTreeMap<String, Interaction>,
+    telegram: telegram::Telegram,
+    matrix: matrix::Matrix,
+    /// The name and bytes of each file posted to Telegram or Matrix.
+    files_received: Vec<(String, Vec<u8>)>,
     /// How this provider reaches the addresses it is given (Twilio).
     client: reqwest::Client,
     fetched: Vec<Fetched>,
@@ -217,6 +231,9 @@ impl ProviderFake {
             identified: 0,
             resumed: 0,
             interactions: BTreeMap::new(),
+            telegram: Default::default(),
+            matrix: Default::default(),
+            files_received: Vec::new(),
             client: client(ca),
             fetched: Vec::new(),
             to_fetch: Vec::new(),
@@ -292,6 +309,10 @@ impl ProviderFake {
     }
     pub fn fail_next(&self, fault: Fault) {
         lock(&self.state).faults.push_back(fault);
+    }
+    /// The name and bytes of each file posted to Telegram or Matrix, in order.
+    pub fn received_files(&self) -> Vec<(String, Vec<u8>)> {
+        lock(&self.state).files_received.clone()
     }
     /// Faults not yet met.
     pub fn faults_left(&self) -> usize {
@@ -797,9 +818,16 @@ impl Inner {
                 ));
             }
         }
+        let query = uri.query().unwrap_or("");
+        if self.provider == Provider::Telegram {
+            return self.telegram(path, query, headers, body);
+        }
         let authorization = headers
             .get("authorization")
             .and_then(|value| value.to_str().ok());
+        if self.provider == Provider::Matrix && self.authorized(authorization) {
+            return self.matrix(method, path, query, headers, body);
+        }
         if self.provider == Provider::Telnyx
             && method == Method::GET
             && let Some(bytes) = self.media.get(path)
@@ -893,7 +921,11 @@ impl Inner {
         };
         let credential = String::from_utf8_lossy(&self.credential);
         match self.provider {
-            Provider::GitHub | Provider::Telnyx => authorization == format!("Bearer {credential}"),
+            Provider::GitHub | Provider::Telnyx | Provider::Matrix => {
+                authorization == format!("Bearer {credential}")
+            }
+            // Its token is in the path.
+            Provider::Telegram => false,
             Provider::Discord => authorization == format!("Bot {credential}"),
             Provider::Twilio => {
                 let login = format!("{}:{credential}", known::ACCOUNT);
@@ -985,6 +1017,7 @@ impl Inner {
                 Provider::Teams => path.starts_with("/teams/v3/conversations/"),
                 // A telephony provider has no request that takes a text message back.
                 Provider::Telnyx | Provider::Twilio => false,
+                Provider::Telegram | Provider::Matrix => false,
             };
             return match self
                 .posts
@@ -1138,7 +1171,7 @@ impl Inner {
             ),
             Provider::Telnyx => json_reply(200, json!({"data": {"id": id}})),
             Provider::Twilio => json_reply(201, json!({"sid": id, "status": "queued"})),
-            Provider::Discord | Provider::Teams => json_reply(200, json!({"id": id})),
+            _ => json_reply(200, json!({"id": id})),
         }
     }
 }

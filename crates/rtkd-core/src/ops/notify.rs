@@ -191,6 +191,8 @@ pub(crate) mod enabled {
             B::Sms => Platform::Sms,
             B::Teams => Platform::Teams,
             B::Voice => Platform::Voice,
+            B::Matrix => Platform::Matrix,
+            B::Telegram => Platform::Telegram,
         };
         let view = records(state)
             .await?

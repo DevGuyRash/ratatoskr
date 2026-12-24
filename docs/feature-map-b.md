@@ -204,7 +204,7 @@ Column meanings: **owning crate** holds the feature's logic and typed outcomes; 
 | BRG-17.6-VOICE | Voice bridge | rtk-bridges | rtk-calls, rtk-testkit | e2e (open, docs/FOLLOWUPS.md: no telephony media path into a call yet): a telephony fake's call joins a space call via rtk-calls, and any STT service is listed as a declared plaintext recipient. |
 | BRG-17.6-MILESTONES | Notify-egress before ingest/mirror milestones | rtk-bridges | rtk-labels, rtk-proto | integration: a platform's ingest/mirror capability is not offered until its notify-egress milestone evidence is recorded, and the evidence manifest shows the order. |
 | BRG-17.6-ASSURANCE | Bridge assurance labels | rtk-labels | rtk-bridges | e2e: `rtk explain bridge` shows the assurance statement per property and mode, with host-operated bridges labeled as such. |
-| BRG-17.6-SECOND-WAVE | Second-wave and community bridges | rtk-bridges | rtk-testkit | integration: Matrix and Telegram profiles are behind features and gated; when enabled they pass the same bridge conformance suite against fakes. |
+| BRG-17.6-SECOND-WAVE | Second-wave and community bridges | rtk-bridges | rtk-testkit | e2e against a homeserver fake and a Bot API fake: each is mirrored both ways and notified through the shipped workers, across rate limits, lost answers, sync gaps, forgotten positions and a group that changes number. The encrypted Matrix variant is `capability-absent` until its review (§22.3). |
 | TST-17.6-HARNESS | Bridge and daemon harness scenarios | rtk-e2e | rtk-harness, rtk-testkit, rtk-bridges, rtkd-core | e2e + harness: the full bridge/daemon scenario list runs against platform fakes and real rtkd processes on both backends. |
 
 ## 15 federation-storage-securityux (38)

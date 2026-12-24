@@ -1175,8 +1175,6 @@ pub fn post_id(platform: Platform, body: &[u8]) -> Result<Option<String>> {
     let value = match platform {
         Platform::Slack => json.get("ts"),
         Platform::Sms => json.pointer("/data/id").or_else(|| json.get("sid")),
-        Platform::Matrix => json.get("event_id"),
-        Platform::Telegram => json.pointer("/result/message_id"),
         _ => json.get("id"),
     }
     .ok_or(Error(Outcome::Malformed))?;

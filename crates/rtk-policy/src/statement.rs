@@ -47,12 +47,15 @@ pub fn files_after_burn(platform: &str) -> Option<&'static str> {
         "teams" => {
             "A burn does not remove files: Microsoft Teams gives a bridge no request for that, so they stay there."
         }
+        "matrix" => {
+            "A burn removes a file from the conversation, and the Matrix homeserver may keep the uploaded file."
+        }
         _ => return None,
     })
 }
 fn files_note(target: &BridgeTarget) -> String {
     let BridgeTarget::Platform { platform, .. } = target else {
-        return " Files it carries to GitHub or Microsoft Teams stay there after a burn.".into();
+        return " Files it carries to GitHub or Microsoft Teams stay there after a burn, and a Matrix homeserver may keep them.".into();
     };
     files_after_burn(platform).map_or_else(String::new, |note| format!(" {note}"))
 }
