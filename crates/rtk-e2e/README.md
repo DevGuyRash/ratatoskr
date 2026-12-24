@@ -23,6 +23,7 @@ To run one suite, add `--test` and the name in the first column. For example, `c
 | [network_lifecycle](tests/network_lifecycle.rs) | Certificate issuance, renewal, replacement, restart and relay failure |
 | [release_channel](tests/release_channel.rs) | Native installer verification of delivered bytes and persisted downgrade authority |
 | [system_install](tests/system_install.rs) | The Linux system install and its SC-2 custodian in a disposable guest: installation, credentials, workers, attacks, damage, restart, upgrade and removal |
+| [remote_custodian](tests/remote_custodian.rs) | A custodian on another machine, for which a disposable guest stands: setup, SC-1 and its absence on the same machine, a signing key put there from a second computer, its use and its end |
 | [wording](tests/wording.rs) | Appendix F wording in CLI strings, rendered labels and six counterexamples |
 
 ## Interpreting the results
@@ -33,7 +34,7 @@ The secret tests use provisioned policies, a confirming device and controlled se
 
 The [workloads](tests/support/workloads.rs) run on both stores. W1 checks ordered delivery to a small fleet. W2 checks catch-up under queue pressure. W3 checks churn, stale epochs and retries. W4 checks coalesced wake grants. W5 checks journal recovery and deduplication after a broker kill. It also measures attempt and authority acknowledgments on an established connection. The [PRD §15.3](../../context/PRD.md) capacity targets require separate measurements on named release hardware.
 
-## System install proof
+## Proofs in a guest
 
 [system_install](tests/system_install.rs) needs root, distinct accounts and systemd, so it boots a disposable QEMU/KVM guest as an ordinary user. The guest runs the host's own kernel image and read-only `/usr` over 9p, keeps every write in memory, has no network, and is gone when the test ends. It needs `/dev/kvm`, `qemu-system-x86_64`, `cpio`, systemd and a readable `/usr/lib/modules/<version>/vmlinuz` with its 9p modules; `RTK_GUEST_KERNEL=<version>` picks one. Without them the test fails, unless `RTK_ALLOW_SKIP_GUEST=1` accepts a run that leaves SC-2 unproven.
 
@@ -47,7 +48,9 @@ cargo run --locked -p rtk-e2e --example release-records -- trust DESK OUTPUT
 cargo run --locked -p rtk-e2e --example release-records -- sign DESK VERSION target/debug/rtkd target/system-install-proof.json OUTPUT CELL-INIT
 ```
 
-The proof covers only those exact bytes. With `RTK_GUEST_SHORT_RTKD=1` the guest gets `rtkd` without its symbols, which is much faster to read for a debug build; such a proof is of that other file, and `release-records` and `rtkd release sign-conformance` refuse it for yours. A release build needs its own run, with `--release` and `target/release/rtkd`. The guest is one kernel and one systemd version with no security module, desktop session or package manager; a run on a real host must still confirm the installation there.
+[remote_custodian](tests/remote_custodian.rs) boots the same guest as a second machine with one forwarded port, and writes `target/remote-custodian-proof.json`. Sign its record the same way, without the cell init, and give `release-trust.rce` and `conformance.rce` to `rtkd remote-custodian init`. A guest is run by this host, so the test shows that the parts work between two kernels, not that such a guest separates anything.
+
+Each proof covers only those exact bytes. With `RTK_GUEST_SHORT_RTKD=1` the guest gets `rtkd` without its symbols, which is much faster to read for a debug build; such a proof is of that other file, and `release-records` and `rtkd release sign-conformance` refuse it for yours. A release build needs its own run, with `--release` and `target/release/rtkd`. The guest is one kernel and one systemd version with no security module, desktop session or package manager; a run on a real host must still confirm the installation there.
 
 ## Capacity workloads
 

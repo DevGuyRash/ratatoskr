@@ -199,7 +199,7 @@ This does not change the keys of the broker that the daemon runs itself. Whoever
 
 A bridge's operator gives its principal a second device as above. `rtk --service bridge-slack up` attaches the broker and returns the bridge's own space, where it holds `secret:create` and `secret:use` and later journals its posts. `rtk --service bridge-slack secret put` streams the value from the operator's process to the bridge's custodian, the operator confirms its activation on the second device, and `rtk --service bridge-slack config set` names the handle under `[credentials]`. A user's notify credential goes to the endpoint's custodian the same way. The confirmation shows until when the credential may be used. The capability tokens under it last one hour (PRD §3.9) and are issued again without a new value or confirmation until then. Revoking the secret ends its uses within the revocation feed's bound, and a custodian that is cut off from the feed stops within the hour of its last token.
 
-The proof is `cargo test -p rtk-e2e --test system_install`; see the [end-to-end tests](../rtk-e2e/README.md#system-install-proof).
+The proof is `cargo test -p rtk-e2e --test system_install`; see the [end-to-end tests](../rtk-e2e/README.md#proofs-in-a-guest).
 
 ## User service
 
@@ -225,33 +225,74 @@ The Linux behavior is proved end to end [with the shipped commands](../rtk-e2e/t
 
 ## Custodian on another machine
 
-A custodian that runs on another machine is SC-1 (`custody::remote_host`, PRD §17.5, §7.11). It is the custody §25 F2 requires for a signing or decryption key unless its creator accepts custody on the same host, and on macOS and Windows the only one that may hold an S2 secret. It serves one daemon. `rtkd remote-custodian` sets it up. Each step prints text to carry to the other machine and a code to compare there, and none of it is secret.
+A custodian that runs on another machine is SC-1 (`custody::remote_host`, PRD §17.5, §7.11). It is the custody §25 F2 requires for a signing or decryption key unless its creator accepts custody on the same host, and on macOS and Windows the only one that may hold an S2 secret. It serves one daemon.
+
+### Set it up
+
+`rtkd remote-custodian` does it in steps. A step prints JSON with the text to carry to the other machine (`handover`) and a `code`. Carry the text any way you like, and compare the code on the two screens. Neither is secret. `STATE` is the daemon's state directory, `~/.local/state/ratatoskr` on Linux unless you chose another.
 
 ```sh
 # On the custodian's machine
 rtkd remote-custodian init --state-dir /srv/custodian --url https://custodian.example:8443 --address 192.0.2.7 --release-trust release-trust.rce --conformance conformance.rce
 # On the daemon's machine
-rtkd remote-custodian request --state-dir "$state"
-# On the custodian's machine, with the request on standard input
-rtkd remote-custodian admit --state-dir /srv/custodian --code CODE
+rtkd remote-custodian request --state-dir STATE
+# On the custodian's machine, with the request's text on standard input and its code
+rtkd remote-custodian admit --state-dir /srv/custodian --code CODE < request.txt
 rtkd remote-custodian serve --state-dir /srv/custodian
-# On the daemon's machine, with the answer on standard input; then restart the daemon
-rtkd remote-custodian connect --state-dir "$state" --code CODE
+# On the daemon's machine, with the answer's text and its code; then restart the daemon
+rtkd remote-custodian connect --state-dir STATE --code CODE < answer.txt
 ```
 
-`connect` writes the `[custodian]` table of `daemon.toml`. From its next start the daemon runs no custodian of its own, and secrets that its own custodian held are not moved. `serve` runs in the foreground: keep it running with that machine's service manager.
+`connect` writes the `[custodian]` table of `daemon.toml` and says whether it reached the custodian. From its next start the daemon runs no custodian of its own, and secrets that its own custodian held are not moved. `serve` runs in the foreground: let that machine's service manager keep it running, under an account of its own. Nothing makes a copy of this custodian, so keep what you need to replace each secret somewhere else.
 
-The daemon reports SC-1 while all of these hold, and SC-3 with the reason otherwise:
+After every update of `rtkd` on the custodian's machine, give it the record of the new build with `rtkd remote-custodian records --state-dir /srv/custodian --conformance conformance.rce` and restart `serve`. `init` works without the two records, and `records` brings them later.
 
-- The release signers' conformance record covers the custodian's build.
-- Both sides find that they run on different machines. A virtual machine or container host that the agent's machine controls passes this check and separates nothing, so do not use one.
-- The daemon has read the digest of the custodian's statement in its principal's KT entry.
+`rtk daemon status` reports SC-1 while all of these hold, and SC-3 with the reason otherwise:
 
-No value is typed on the daemon's machine. The daemon has to be one of a person's own devices: a daemon with a custodian of its own on another of their devices, which may be the custodian's machine, puts the secret there with `rtk secret put` and the origin `import-from-device`, sealed to the remote custodian. Compare the `custodian_key` that the confirmation shows with the one `rtkd remote-custodian status` prints. An agent that acts as that person's daemon uses it with `rtk secret use`. `rtk run` and veiled uses need a custodian on the daemon's machine, and an agent with an identity of its own cannot be given a secret in this version.
+- The release signers' [conformance record](../../docs/RELEASING.md#release-a-version) covers the custodian's build. If you build it yourself, [you sign the record](../rtk-e2e/README.md#proofs-in-a-guest) after your own proof.
+- Both sides find that they run on different machines. A virtual machine or container host that the daemon's machine controls passes this check and separates nothing, so do not use one.
+- The daemon has read the digest of the custodian's statement in its principal's KT entry, which takes a minute or two after the start.
+
+### Put a secret into it
+
+You never type the value on the daemon's machine. You put it there from **another computer of yours**, sealed to the remote custodian ([link a second computer](../../docs/operations.md#a-second-computer-for-the-same-person) first). That computer runs a daemon with its own custodian and is in the same space. It can be the custodian's machine, with a state directory of its own for the daemon. For an Ed25519 key that signs JWTs, write this to `key.json`:
+
+```json
+{
+  "space": "space:…", "display_name": "issuer key", "kind": "signing-key", "origin": "import-from-device",
+  "value_len": 32, "declared_entropy_bits": 256, "recipients": ["principal:… (your own)"],
+  "policy": {
+    "bound_uses": [{
+      "adapter": "jwt", "operation": "sign_jwt",
+      "parameters": {
+        "iss": {"kind": "enumeration", "values": ["https://issuer.example"]},
+        "aud": {"kind": "enumeration", "values": ["api.example"]},
+        "kid": {"kind": "enumeration", "values": ["k1"]},
+        "sub": {"kind": "text", "max_bytes": 256},
+        "scope": {"kind": "text", "max_bytes": 512},
+        "lifetime_s": {"kind": "integer", "min": 1, "max": 600}
+      },
+      "destination": {"kind": "executable", "digest": "0505050505050505050505050505050505050505050505050505050505050505", "arguments": []},
+      "charged": false, "rate": {"uses": 10, "per": 60000}
+    }],
+    "budget": {"mode": "none"}, "expiry": 1800000000000, "reveal": "never",
+    "acknowledgments": ["acknowledged: reveal-equivalent"], "require_charged": false
+  }
+}
+```
+
+```sh
+rtk --json secret put --metadata @key.json --value-file seed.bin
+rtk --json proposal get --args '{"proposal":"PROPOSAL"}'
+```
+
+The value is the key's 32-byte seed. Give what the second command prints to `rtkd device confirm --state-dir DIR` on the device that decides for you, and its answer to `rtk confirm --args @FILE`. **Confirm only if it names the `custodian_key` that `rtkd remote-custodian status` prints on the custodian's machine.** Otherwise the secret goes to another device: the strongest custodian among your other devices in that space gets it.
+
+The daemon that has this custodian then uses the secret with [`rtk secret use`](#secrets-through-the-local-api), and `rtk secret revoke` on any of your devices ends it. `rtk run` and veiled uses need a custodian on the daemon's machine, and an agent with an identity of its own cannot be given a secret in this version. [The register](../../docs/FOLLOWUPS.md#rtk-secrets) has the rest.
 
 ## Secrets through the local API
 
-`secret.use` performs one operation of a bound-use adapter for the caller: `{space, request, handle, use_name, args: {parameters, content_base64?}, deadline}` (`secret_use`, PRD §7.11). It needs an activated secret and SC-2 custody, which only the [Linux system install](#linux-system-install) can have in this version. An operation with an external effect is journaled under `request` before the custodian is asked, so the same call again reads its outcome, whatever changed since, and never causes a second effect. Once the use began, an error is `outcome-unknown` and never a refusal. Contained and veiled uses, and provider calls that reserve against a budget ledger, run through `rtk run`.
+`secret.use` performs one operation of a bound-use adapter for the caller: `{space, request, handle, use_name, args: {parameters, content_base64?}, deadline}` (`secret_use`, PRD §7.11). It needs an activated secret and SC-2 or SC-1 custody, which the [Linux system install](#linux-system-install) or a [custodian on another machine](#custodian-on-another-machine) can have. An operation with an external effect is journaled under `request` before the custodian is asked, so the same call again reads its outcome, whatever changed since, and never causes a second effect. Once the use began, an error is `outcome-unknown` and never a refusal. Contained and veiled uses, and provider calls that reserve against a budget ledger, run through `rtk run`.
 
 ## Local API and supervised roles
 

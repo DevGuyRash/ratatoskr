@@ -182,6 +182,10 @@ A person can use a further computer that reads and writes as them. This is **not
 
 If a step says that a proposal has expired or is not valid yet, compare the clocks of the devices.
 
+### Secrets on a machine of their own
+
+On an ordinary installation every program of your account can read what the agents there use. A custodian on another machine keeps such secrets away from them: [set one up and put a secret into it](../crates/rtkd-core/README.md#custodian-on-another-machine).
+
 ### Talk
 
 ```sh
