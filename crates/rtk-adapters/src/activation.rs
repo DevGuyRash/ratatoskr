@@ -136,6 +136,43 @@ struct Plan {
     briefing: String,
 }
 
+/// That validated wakes authorize a run, and the briefing it gets. Whoever holds one still needs
+/// the operator's own settings to run anything: it names no program. A system install's service
+/// gives it to the starter in the operator's session (§17.5), which has them.
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Authorized {
+    briefing: String,
+}
+
+impl Authorized {
+    /// Authorize a run of `agent` for `wakes`, which must all have reached it as wakes.
+    pub fn by<'a>(
+        agent: PrincipalId,
+        wakes: impl IntoIterator<Item = &'a WakeCleared>,
+        briefing: &Rendered,
+    ) -> Result<Self, AdapterError> {
+        let mut wakes = wakes.into_iter().peekable();
+        if wakes.peek().is_none() || !wakes.all(|wake| wake.starts(agent)) {
+            return Err(AdapterError::NotValidated);
+        }
+        Ok(Self {
+            briefing: briefing.text.clone(),
+        })
+    }
+
+    /// Run it as `settings` say, with its record in `directory`.
+    pub fn with(self, settings: RunSettings, directory: PathBuf) -> Activation {
+        Activation {
+            plan: Plan {
+                directory,
+                settings,
+                briefing: self.briefing,
+            },
+        }
+    }
+}
+
 impl Activation {
     /// Authorize a run of `agent` for `wakes`, which must all have reached it as wakes.
     pub fn authorize<'a>(
@@ -145,17 +182,7 @@ impl Activation {
         briefing: &Rendered,
         directory: PathBuf,
     ) -> Result<Self, AdapterError> {
-        let mut wakes = wakes.into_iter().peekable();
-        if wakes.peek().is_none() || !wakes.all(|wake| wake.starts(agent)) {
-            return Err(AdapterError::NotValidated);
-        }
-        Ok(Self {
-            plan: Plan {
-                directory,
-                settings,
-                briefing: briefing.text.clone(),
-            },
-        })
+        Ok(Authorized::by(agent, wakes, briefing)?.with(settings, directory))
     }
 
     /// Start the keeper, which starts the agent. `keeper` runs [`keep`] on its standard input.
@@ -302,7 +329,8 @@ impl Drop for Run {
 }
 
 /// What a run's directory says about it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Recovered {
     /// The command never ran, and now never will.
     NotStarted,
