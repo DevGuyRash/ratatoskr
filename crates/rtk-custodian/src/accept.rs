@@ -70,6 +70,12 @@ fn lower_with_slice(
     Ok(())
 }
 
+/// Whether `policy` comes with a value this custodian has not taken in yet: a new handle's, or the
+/// next generation's of the one `held`.
+fn brings_a_value(held: Option<&HandleRecord>, policy: &UsePolicy) -> bool {
+    held.is_none_or(|held| policy.generation > held.bundle.policy.generation)
+}
+
 impl Custodian {
     /// Accept a `secret` message sealed to this custodian, or a rotation of one it holds.
     pub async fn accept(&self, payload: SecretPayload, facts: AcceptFacts) -> Result<SecretHandle> {
@@ -395,7 +401,7 @@ impl Custodian {
                 |state, verifier| {
                     Self::register_current(state)?;
                     let mut commands = Vec::new();
-                    if !state.handles.contains_key(&policy.handle)
+                    if brings_a_value(state.handles.get(&policy.handle), &policy)
                         && let Some((fingerprint, _)) = device_import
                     {
                         if state.registry.version(registration.version).is_none() {
@@ -452,8 +458,23 @@ impl Custodian {
                     let held_generation = existing
                         .as_ref()
                         .is_some_and(|old| old.bundle.policy.generation == policy.generation);
+                    // A rotation is the creator's own (§7.11 "rotate"): the same creator, signed
+                    // under the root the held generation verified under. Anyone else naming this
+                    // handle replaces nothing, and registers nothing.
+                    if existing.as_ref().is_some_and(|old| {
+                        policy.generation > old.bundle.policy.generation
+                            && (policy.creator != old.bundle.policy.creator
+                                || facts.creator_root != old.creator_root)
+                    }) {
+                        return Err(Error::new(
+                            Outcome::PolicyDenied,
+                            "a rotation must come from the handle's creator",
+                        ));
+                    }
                     let version = version_id(policy.handle, policy.generation);
-                    if let (None, Some((fingerprint, ceremony))) = (&existing, &device_import) {
+                    if brings_a_value(existing.as_ref(), &policy)
+                        && let Some((fingerprint, ceremony)) = &device_import
+                    {
                         let mut verifier = txn
                             .verifier
                             .take()
@@ -550,17 +571,6 @@ impl Custodian {
                     }
                     let record = match existing {
                         Some(mut old) if policy.generation > old.bundle.policy.generation => {
-                            // A rotation is the creator's own (§7.11 "rotate"): the same creator,
-                            // signed under the root the held generation verified under. Anyone
-                            // else naming this handle replaces nothing.
-                            if policy.creator != old.bundle.policy.creator
-                                || facts.creator_root != old.creator_root
-                            {
-                                return Err(Error::new(
-                                    Outcome::PolicyDenied,
-                                    "a rotation must come from the handle's creator",
-                                ));
-                            }
                             let mut state = old.state.clone();
                             if let Err(e) = state.rotate_policy(&policy, now) {
                                 // A refused rotation still records the newer generation as held: the

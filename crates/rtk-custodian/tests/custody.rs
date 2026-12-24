@@ -860,6 +860,75 @@ async fn an_import_from_another_device_needs_the_creator_activation_and_keeps_it
         "{:?}",
         explanation.handle.labels()
     );
+
+    // The next generation's value needs the same confirmation, and is registered as well.
+    let mut next = policy.clone();
+    next.generation = rtk_types::Generation(policy.generation.0 + 1);
+    let value = bearer();
+    let origin = IngestOrigin::ImportFromDevice;
+    let request = creator.request(&next, origin, target, value.len(), device_env.now());
+    device_custodian
+        .put(&creator.context(), request, Zeroizing::new(value.clone()))
+        .await;
+    let confirmation = creator.confirm(&device, next.handle, next.generation, device_env.now());
+    let answer = device_custodian
+        .activate(
+            &creator.context(),
+            next.handle,
+            &confirmation,
+            &device.verifying_key(),
+            &[],
+        )
+        .await;
+    let payload = sealed(answer);
+    let mut facts = creator.facts(origin);
+    let refused = agent.accept(payload.clone(), facts.clone()).await;
+    assert_eq!(refused.unwrap_err().outcome, Outcome::CeremonyRequired);
+    let held = agent.explain(policy.handle).await.unwrap();
+    assert_eq!(held.policy.generation, policy.generation);
+    facts.activation = Some(DeviceActivation {
+        confirmation,
+        device_key: device.verifying_key(),
+    });
+    agent.accept(payload, facts).await.unwrap();
+    let held = agent.explain(policy.handle).await.unwrap();
+    assert_eq!(held.policy.generation, next.generation);
+
+    // So that value stored here once more joins it: a lower ceiling for one holds for both.
+    let mut again = policy_for_token(&creator, target, agent_env.now());
+    again.q_l = Some(held.cap - 8);
+    import(&agent, &creator, &again, &value, agent_env.now()).await;
+    for handle in [policy.handle, again.handle] {
+        assert_eq!(agent.explain(handle).await.unwrap().cap, held.cap - 8);
+    }
+}
+
+/// SEC-7.11-REGISTER: a policy lowers the ceiling of the value it comes with, and of no other one,
+/// whatever lineage it proposes.
+#[tokio::test]
+async fn a_policy_lowers_no_other_values_ceiling() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let value = bearer();
+    let other = policy_for_token(&creator, key, env.now());
+    import(&custodian, &creator, &other, &bearer(), env.now()).await;
+    let first = policy_for_token(&creator, key, env.now());
+    import(&custodian, &creator, &first, &value, env.now()).await;
+    let cap = custodian.explain(other.handle).await.unwrap().cap;
+
+    let mut second = policy_for_token(&creator, key, env.now());
+    second.lineage = other.lineage;
+    second.q_l = Some(cap - 8);
+    import(&custodian, &creator, &second, &value, env.now()).await;
+    for (handle, expected) in [
+        (other.handle, cap),
+        (first.handle, cap - 8),
+        (second.handle, cap - 8),
+    ] {
+        assert_eq!(custodian.explain(handle).await.unwrap().cap, expected);
+    }
 }
 
 /// SEC-7.11-BACKUP: custodian keys are backed up only on opt-in with the exact declaration, and
