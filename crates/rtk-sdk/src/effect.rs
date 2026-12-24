@@ -2160,6 +2160,59 @@ fn covered(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
     Ok(true)
 }
 
+/// After a restore (§4.6): a log from before it knows less than the journal. The device may have
+/// called since, so an attempt the journal holds is never called again as if it had not been, and
+/// a later one takes the place of what the log ends with. What becomes of it is then decided as
+/// after a crash behind the call (§10.3).
+pub(crate) fn adopt_journaled_attempts(ctx: &Ctx<'_>) -> Result<()> {
+    for (_, mut log) in ctx.tx.scan::<AttemptLog>(kind::ATTEMPT, &[])? {
+        if log
+            .outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.statement.status != OutcomeStatus::Unknown)
+        {
+            continue;
+        }
+        let journaled: Vec<Signed<AttemptRecord>> = ctx
+            .tx
+            .scan(crate::evidence::ATTEMPT, log.effect.as_bytes())?
+            .into_iter()
+            .map(|(_, record)| record)
+            .collect();
+        let Some(latest) = latest_of(ctx, log.space, log.request, &journaled)?.cloned() else {
+            continue;
+        };
+        let attempt = latest.statement.attempt_id;
+        let same = log
+            .record
+            .as_ref()
+            .is_some_and(|record| record.statement.attempt_id == attempt);
+        if same && log.record_acked {
+            continue;
+        }
+        if !same {
+            log.disclosure = None;
+            log.approvals.clear();
+        }
+        log.record_position = ctx.tx.get(
+            "attempt-position",
+            &crate::evidence::outcome_key(log.space, attempt),
+        )?;
+        log.record = Some(latest);
+        log.record_acked = true;
+        log.call_started = None;
+        log.not_sent = None;
+        log.outcome = None;
+        log.outcome_acked = false;
+        log.response = None;
+        if !log.attempts.contains(&attempt) {
+            log.attempts.push(attempt);
+        }
+        persist_log(ctx, &mut log)?;
+    }
+    Ok(())
+}
+
 /// After a restore (§4.6 rules 97–98): every effect this endpoint touched with no recorded
 /// outcome is an evidence gap, unless the replayed journal covers it. E2 effects are looked up by
 /// key; E3 effects stay `outcome-unknown: evidence-gap` until a reconciler resolves them.

@@ -3934,6 +3934,73 @@ async fn an_executors_result_does_not_hide_its_unknown_outcome_from_others() {
     t.c.close().await;
 }
 
+/// §§4.6, 10.6. The disk goes back to where an attempt was logged and its append not acknowledged.
+/// The device had journaled it and called since. The journal shows the attempt, so the restored
+/// device does not take its old log for one that never got as far as the call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_log_never_repeats_the_call_the_journal_shows() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut p = pair(NOTIFY_E3, 4221).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, p.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let runner = EffectRunner::new(p.bob.endpoint.clone());
+    failpoints::set("executor.pb1", Action::Error);
+    let logged = runner.run(&p.b, p.space, p.request, &system).await;
+    failpoints::remove("executor.pb1");
+    assert!(logged.is_err());
+    let snapshot = p.bob.snapshot();
+
+    // The device goes on: its one call has an answer that cannot be told.
+    fake.queue(Disposition::FailAfter(503));
+    assert_eq!(
+        runner.run(&p.b, p.space, p.request, &system).await.unwrap(),
+        EffectOutcome::OutcomeUnknown { reason: None }
+    );
+    assert_eq!(fake.counts().requests, 1);
+    p.b.close().await;
+
+    p.bob.restore(&p.pki, &snapshot).await;
+    assert_eq!(
+        p.bob.endpoint.startup_state(),
+        rtk_sdk::StartupState::Restored
+    );
+    let b = BrokerClient::start(p.bob.endpoint.clone(), p.broker.connector());
+    b.connected(WAIT).await.unwrap();
+    let request = p
+        .bob
+        .endpoint
+        .rejoin_request(p.space, p.alice.principal)
+        .await
+        .unwrap();
+    let pending = p.alice.endpoint.readmit(request).await.unwrap();
+    p.a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = p.alice.endpoint.welcome(pending).await.unwrap();
+    p.bob.endpoint.accept_welcome(welcome).await.unwrap();
+    p.bob.endpoint.apply_feeds(p.pki.feeds(2)).await.unwrap();
+    p.broker.replay_evidence(&p.bob.endpoint, p.space).await;
+    p.bob.endpoint.complete_resync().await.unwrap();
+
+    let runner = EffectRunner::new(p.bob.endpoint.clone());
+    for _ in 0..2 {
+        assert_eq!(
+            runner.run(&b, p.space, p.request, &system).await.unwrap(),
+            EffectOutcome::OutcomeUnknown { reason: None }
+        );
+    }
+    assert_eq!(fake.counts().requests, 1, "the call is not made again");
+    let inbox = p.bob.endpoint.unknown_effects(None).await.unwrap();
+    assert!(
+        inbox
+            .effects
+            .iter()
+            .any(|effect| effect.request == p.request)
+    );
+    p.a.close().await;
+    b.close().await;
+}
+
 /// §§4.6, 20.1. A server signs a longer journal that never had an attempt it once showed. What this
 /// device remembers of the attempt does not make that journal a complete one: a person decides.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
