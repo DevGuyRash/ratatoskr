@@ -717,12 +717,19 @@ impl Member {
     }
 
     pub async fn reopen_with_wake(&mut self, pki: &Pki, wake: rtk_sdk::WakeLimits) {
-        let recorded = self.endpoint.device_state().await.unwrap().statement;
+        let mut recorded = self.endpoint.device_state().await.unwrap().statement;
         let store = EndpointStore::open(&self.db).unwrap();
         self.seed += 1000;
         let mut config = pki.config(self.keystore.clone(), self.seed);
         config.wake = wake;
         self.endpoint = Endpoint::open(store, config).await.unwrap();
+        // The broker answers for every space the reopened copy asks about. One that is missing in
+        // the later record is one this device was removed from, by a commit it had read.
+        for (space, epoch) in self.endpoint.device_state().await.unwrap().statement.epochs {
+            if recorded.epochs.iter().all(|(known, _)| *known != space) {
+                recorded.epochs.push((space, epoch + 1));
+            }
+        }
         let challenge = self.endpoint.startup_challenge().await.unwrap();
         let evidence = Signed::sign(
             rtk_sdk::StartupEvidence {

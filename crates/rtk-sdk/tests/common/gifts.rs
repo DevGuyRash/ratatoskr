@@ -1,10 +1,10 @@
 //! Secrets as their creators give them, for the tests of what every member records of them
 //! (PRD §7.11 "Revoke and burn", "rotate").
 #![allow(dead_code)]
-use super::{Member, WAIT, eventually};
+use super::{Deployment, Member, WAIT, eventually};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{IngestOrigin, Payload, SecretEnvelope, SecretPayload};
-use rtk_sdk::{BrokerClient, Compose, JoinDecision, SecretGift, SecretStanding, SpaceKind};
+use rtk_sdk::{BrokerClient, Compose, SecretGift, SecretStanding, SpaceKind};
 use rtk_types::{
     DurationMs, Generation, HasOutcome, MessageRef, SecretHandle, SecretKind, SpaceId,
 };
@@ -96,57 +96,57 @@ pub async fn burn(by: (&Member, &BrokerClient), message: MessageRef) {
     by.1.burn(request).await.unwrap();
 }
 
+/// A space of `owner` with `members`, each of whom took note of everybody in it: content is sent only
+/// to a membership its sender knows.
 pub async fn space_with(
-    pki: &super::Pki,
+    world: &Deployment,
     owner: (&Member, &BrokerClient),
-    members: &[&Member],
+    members: &[(&Member, &BrokerClient)],
 ) -> SpaceId {
     let space = owner
         .0
         .endpoint
-        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .create_space(world.pki.template(SpaceTemplate::Team), SpaceKind::Group)
         .await
         .unwrap();
-    for member in members {
-        let invitation = owner
-            .0
-            .endpoint
-            .invite(space, member.principal)
-            .await
-            .unwrap();
-        let JoinDecision::Offer(offer) = member
-            .endpoint
-            .consider_invitation(invitation)
-            .await
-            .unwrap()
-        else {
-            panic!("group admission allowed")
-        };
-        let pending = owner.0.endpoint.admit(*offer).await.unwrap();
-        owner.1.wait_accepted(pending.commit, WAIT).await.unwrap();
-        let welcome = owner.0.endpoint.welcome(pending).await.unwrap();
-        member.endpoint.accept_welcome(welcome).await.unwrap();
+    world.publish(owner.0, owner.1, space).await;
+    for (member, client) in members {
+        client.flush();
+        world.join(owner.0, owner.1, member, space).await;
     }
-    // Content is sent only to a membership its sender took note of.
-    for member in members.iter().copied().chain([owner.0]) {
+    for (member, _) in members.iter().chain([&owner]) {
         eventually(&member.endpoint, || async {
             let info = member.endpoint.space_info(space).await.unwrap();
             info.devices.len() == members.len() + 1
         })
         .await;
         super::confirm_growth(member, space).await;
+        member
+            .endpoint
+            .acknowledge_membership(space, None)
+            .await
+            .unwrap();
     }
     space
 }
 
 /// `member` reads its feeds and the space's log up to where `ahead` stands.
 pub async fn read(member: (&Member, &BrokerClient), ahead: &Member, space: SpaceId) {
-    let cursor = ahead.endpoint.space_info(space).await.unwrap().cursor;
-    eventually(&member.0.endpoint, || async {
-        member.0.endpoint.space_info(space).await.unwrap().cursor >= cursor
-            && member.1.refresh_authority().await.is_ok()
-    })
-    .await;
+    let head = ahead.endpoint.space_info(space).await.unwrap().cursor;
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        let cursor = member.0.endpoint.space_info(space).await.unwrap().cursor;
+        let feeds = member.1.refresh_authority().await;
+        if cursor >= head && feeds.is_ok() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "it read {cursor:?} of {head:?}, its feeds: {feeds:?}, its client: {:?}",
+            *member.1.status().borrow()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 pub async fn standing(member: &Member, gift: SecretGift) -> SecretStanding {
