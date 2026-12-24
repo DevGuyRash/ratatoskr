@@ -744,7 +744,8 @@ async fn decided_removal(env: Env) {
         let reply = stolen
             .call(&DecidedRemoval {
                 revocation: revocation(&phone),
-                ground,
+                ground: Some(ground),
+                removal: None,
             })
             .await;
         assert_eq!(refused(&reply), Outcome::SeparationRequired);
@@ -757,7 +758,8 @@ async fn decided_removal(env: Env) {
     let reply = stolen
         .call(&DecidedRemoval {
             revocation: revocation(&returned),
-            ground: RemovalGround::Administrator,
+            ground: Some(RemovalGround::Administrator),
+            removal: None,
         })
         .await;
     assert_eq!(refused(&reply), Outcome::SeparationRequired);
@@ -766,7 +768,8 @@ async fn decided_removal(env: Env) {
     let reply = stolen
         .call(&DecidedRemoval {
             revocation: revocation(&phone),
-            ground: confirmed(&phone, &phone, yes, apart),
+            ground: Some(confirmed(&phone, &phone, yes, apart)),
+            removal: None,
         })
         .await;
     open_or_refusal::<AuthorityAck>(&reply).unwrap();
@@ -775,7 +778,8 @@ async fn decided_removal(env: Env) {
         let reply = session
             .call(&DecidedRemoval {
                 revocation: revocation(device),
-                ground: RemovalGround::Administrator,
+                ground: Some(RemovalGround::Administrator),
+                removal: None,
             })
             .await;
         open_or_refusal::<AuthorityAck>(&reply).unwrap();
@@ -932,7 +936,22 @@ async fn appealed(env: Env) {
     let reply = session.call(&publish).await;
     open_or_refusal::<KtPublished>(&reply).unwrap();
     let mut stolen = Client::connect(broker.addr, &env.ca, &thief).await;
-    let reply = stolen.call(&revocation(&founder)).await;
+    // The broker journals what the remover signed with the revocation, and takes it from nobody else.
+    let decided = |signer: &rtk_crypto::SigningKey| {
+        let removal = DeviceSetRemoval {
+            principal,
+            device: founder.device,
+            removed_at: now(),
+        };
+        DecidedRemoval {
+            revocation: revocation(&founder),
+            ground: None,
+            removal: Some(Signed::sign(removal, signer).unwrap()),
+        }
+    };
+    let reply = stolen.call(&decided(&phone.key)).await;
+    assert_eq!(refused(&reply), Outcome::PolicyDenied);
+    let reply = stolen.call(&decided(&thief.key)).await;
     open_or_refusal::<AuthorityAck>(&reply).unwrap();
 
     let https = Https::new(broker.addr, &env.ca);
@@ -959,8 +978,16 @@ async fn appealed(env: Env) {
     }
     // With the recovery comes every other change of the device set.
     let entries = appeal(read(&founder)).await.unwrap();
-    assert_eq!(entries.len(), 4);
+    assert_eq!(entries.len(), 5);
     assert_eq!(entries[0].receipt, receipt);
+    let rtk_proto::AuthorityEvent::IdentityRecord { record, .. } = &entries[4].event else {
+        panic!("no identity record");
+    };
+    assert!(matches!(
+        IdentityRecord::decode(record),
+        Ok(IdentityRecord::DeviceSet(DeviceSetChange::Removed { removal, .. }))
+            if removal.statement.device == founder.device
+    ));
 
     let event = recovery_event(
         principal,
