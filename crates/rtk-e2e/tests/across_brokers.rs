@@ -289,9 +289,10 @@ impl Site {
 async fn orgs() -> (Org, Org) {
     let mut sites = Vec::new();
     let mut started = Vec::new();
-    for name in ["a.peers.test", "b.peers.test"] {
+    // Alice makes groups, for which her controller keys are elsewhere. Bob decides where he sits.
+    for (name, separated) in [("a.peers.test", true), ("b.peers.test", false)] {
         let env = Env::new(Backend::Sqlite).await.unwrap();
-        let (daemon, broker, remote) = provisioned::provisioned_person(&env).await;
+        let (daemon, broker, remote) = provisioned::provisioned_person(&env, separated).await;
         drop(broker);
         sites.push(Site::of(&env, name, &remote));
         started.push((env, daemon, remote));
@@ -336,6 +337,8 @@ async fn open_space(org: &Org) -> SpaceId {
     policy.discoverability = Discoverability::Unlisted;
     policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
     policy.min_label = rtk_types::ConfidentialityLabel::Sealed;
+    // Bob says yes in a shell of the machine he works at.
+    policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
     let space = SpaceCreateRequest {
         name: "team".into(),
         template: "template.team".parse().unwrap(),
@@ -495,7 +498,20 @@ async fn somebody_of_another_server_asks_to_join() {
         matches!(reply, Reply::Reported { outcome, .. } if outcome == taken).then_some(())
     })
     .await;
+    let asked = json!({"space": space, "request": request}).to_string();
     let space = space.to_string();
+    // A person is asked before they enter, also where they asked first.
+    bob.accepts(&alice, Some(&space)).await;
+    let mut said = Value::Null;
+    for _ in 0..240 {
+        said = bob.reply(&["request", "get", "--args", &asked]).await;
+        if said["result"]["status"]["accepted"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let accepted = &said["result"]["status"]["accepted"];
+    assert_eq!(accepted, true, "the newcomer is admitted: {said}");
     bob.is_in(&space).await;
     alice.says(&space, "you found us").await;
     bob.hears("you found us").await;
