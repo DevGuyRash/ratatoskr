@@ -671,7 +671,9 @@ async fn a_removed_members_custodian_loses_what_was_deposited_for_it() {
     up(&pair.bob, &pair.remote).await;
     let url = secret_box(&pair, &pair.bob, bob).await;
 
-    let secret = b"a credential for Bob".as_slice();
+    // As strong as the box declares: a weaker value is refused.
+    let secret = rtk_testkit::canary::Canary::generate(&mut rand_core::OsRng);
+    let secret = secret.value();
     let args = ["link", "post", &url];
     let post = pair.alice.cli(&args, Some(secret));
     let removal = async {
