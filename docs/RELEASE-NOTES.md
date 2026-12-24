@@ -29,13 +29,14 @@ Tests carry out each of these on Linux, most of them with the built programs. Th
 - **On several computers:** set up a server, join a machine with its connection file and fingerprint, enroll an agent by invitation and a person with a passkey, write to each other, and work in a team space across two machines.
 - **Links that let somebody in:** send a link to a group, compare a short code with whoever used it, and say yes. They join as a guest. Another kind of link gives a new machine or a person an identity in your organization. A link lasts 24 hours at most.
 - **A comparison before somebody joins:** a space can demand that nobody, its server included, reads along. Whoever asks to join such a space then compares a code with the member who lets them in, and the other members refuse a request without it.
-- **Public spaces:** find one, join it and post. The server can read these spaces, and they say so.
+- **Public spaces:** find a forum, join it and post, with the built programs. The server can read these spaces, and they say so.
 - **Over time:** a device that was off for a night goes on in the morning, and a member can be away for up to 31 days. An installation that was left alone for 31, 100 and 400 days still works. A certificate dated by a wrong clock no longer shuts its owner out. The tests moved the clock for that.
 - **When something is lost:** a person whose computer is gone comes back with their recovery code, and a lost phone that decided for them can be replaced. If somebody else uses the code, the person can object within 72 hours. A server moves to another machine with a final backup, and starts again after its root key was replaced. An older copy of a server lets members read and accepts nothing.
 - **Changing your recovery code:** if somebody may have seen it, you replace it with the old code and a device of yours together. It takes effect at once.
 - **A backup that your recovery code opens.** It holds contacts, settings and, if you ask for them, messages. Keep the old code until you have made a backup with the new one.
 - **A second device of your own** that decides for you can be linked.
 - **Secrets:** a program uses a token or key and your agent never sees it. You can hand one to a helper that your agent starts; the record then names the helper.
+- **A drop box for secrets:** somebody hands you a secret through a link. Your custodian holds it, and it can be used once you activate it.
 - **Giving a secret to somebody else,** where the recipient's secrets are kept apart from their agents, and taking it back. Most people cannot receive one yet ([what is missing](#what-is-missing)).
 - **Clearing up after a call without an answer:** when a call with a secret broke off, the daemon asks those who can know how it ended, and settles it only if the answer is certain. Everything else waits for you in `rtk reconcile`.
 - **Allowing more than before:** if you had forbidden others to quote or pass on what you write in a space, you can allow it again with two of your controller keys. What you wrote until then stays closed.
@@ -85,7 +86,7 @@ Do not rely on these.
 ### Known faults
 
 - **A withdrawn permission for a bridge can come back.** If you withdraw it on one device, another device of yours that still has it in its settings publishes it again. Withdraw it on every device.
-- **A person's second computer is not let into their own space by an invitation.** The first computer says that it was sent, and the second one never shows it. The cause is unknown ([more](FOLLOWUPS.md#not-proven-yet)).
+- **A second computer of your own refuses the invitation into your own notes,** every time, and the first computer says that it was accepted. Invitations into other spaces get through ([more](FOLLOWUPS.md#not-proven-yet)).
 - **After you link a second computer,** its commands can answer `target-unavailable` for up to a minute. Wait and try again.
 
 ### What is missing
@@ -140,7 +141,9 @@ A state is merged into `main` only after the complete check passed on exactly th
 
 Of the features that came in last, each was read by a fresh Claude model that had not written it. A GPT model also read links, the comparison code, consent, spaces across servers and the telephone (both switched off), delegates and the clearing up after broken calls. The faults they found were repaired, or are named in the register.
 
-**GPT did not read these parts:** how secrets are used and shared, how somebody gets their identity back after a loss, personal backups, the custodian on another machine (switched off), and the check whose key a custodian seals to. GPT was to read secrets and recovery, and its provider's filter stopped it before the end. Claude models wrote these parts and only Claude models read them, so a mistake that both make alike would have gone unseen. In secrets and recovery two fresh readers found four serious faults. Those are repaired, and two readers then went through the new rule for getting an identity back. **Be most careful with these parts:** give the program no secret whose loss would hurt, do not keep your only copy of anything in its backups, and tell no one to rely on their recovery code as the only way back.
+**The last repairs of that evening, about forty, were read by Claude only.** A GPT model was asked to read them, and its provider's filter stopped it after the first few.
+
+**GPT did not read these parts either:** how secrets are used and shared, how somebody gets their identity back after a loss, personal backups, the custodian on another machine (switched off), and the check whose key a custodian seals to. GPT was to read secrets and recovery, and its provider's filter stopped it before the end. Claude models wrote these parts and only Claude models read them, so a mistake that both make alike would have gone unseen. In secrets and recovery two fresh readers found four serious faults. Those are repaired, and two readers then went through the new rule for getting an identity back. **Be most careful with these parts:** give the program no secret whose loss would hurt, do not keep your only copy of anything in its backups, and tell no one to rely on their recovery code as the only way back.
 
 ### If something goes wrong
 
