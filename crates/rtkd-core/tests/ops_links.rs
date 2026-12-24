@@ -1038,11 +1038,27 @@ mod shortening {
             origin.clone(),
         );
         let runner = rtk_sdk::EffectRunner::new(runtime.endpoint().clone());
-        let lost = client.shorten_link(link, &losing).await.unwrap_err();
-        assert!(matches!(
-            rtk_types::HasOutcome::outcome(&lost),
-            Outcome::OutcomeUnknown { .. }
-        ));
+        // Before the call an endpoint may first have to read current authority again, and then
+        // nothing was attempted. Every other refusal is the call's own.
+        let lose = async |create: bool| {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                let lost = if create {
+                    client.shorten_link(link, &losing).await.map(|_| ())
+                } else {
+                    client.unshorten_link(link, &losing).await
+                }
+                .expect_err("the answer is lost");
+                let outcome = rtk_types::HasOutcome::outcome(&lost);
+                if outcome != Outcome::PolicyInputStale || tokio::time::Instant::now() >= deadline {
+                    break outcome;
+                }
+                client.refresh_authority().await.ok();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let unknown = Outcome::OutcomeUnknown { reason: None };
+        assert_eq!(lose(true).await, unknown);
         assert!(
             runtime
                 .endpoint()
@@ -1113,7 +1129,7 @@ mod shortening {
         };
         assert_eq!(redirects(short.as_str().to_owned()).await, 302);
         client.revoke_link(space, link).await.unwrap();
-        client.unshorten_link(link, &losing).await.unwrap_err();
+        assert_eq!(lose(false).await, unknown);
         assert_eq!(redirects(short.as_str().to_owned()).await, 404);
         settle().await;
         assert!(
