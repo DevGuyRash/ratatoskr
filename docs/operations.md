@@ -196,6 +196,8 @@ If a step says that a proposal has expired or is not valid yet, compare the cloc
 
 On an ordinary installation every program of your account can read what the agents there use. On Linux a [system install](../crates/rtkd-core/README.md#linux-system-install) keeps such secrets away from them. A custodian on another machine is written for that too, and this version does not offer it.
 
+A system update that removes the image of the running kernel, as Arch Linux does, stops veiled uses there: they answer only the error symbol `1`, or `capability-absent` once the custodian was restarted. Restarting the computer ends that.
+
 ### Talk
 
 ```sh
