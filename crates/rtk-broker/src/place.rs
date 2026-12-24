@@ -15,8 +15,9 @@
 //! whole, so its owner could not avoid the closure (§5.1). There only a copy that somebody declared
 //! counts.
 //!
-//! What this cannot tell: a snapshot of a whole machine that was put back or cloned, and files
-//! written back over the existing ones.
+//! What this cannot tell: a snapshot or an image of a whole system, which carries the machine's ID
+//! with it, wherever it runs; an image or a snapshot of a disk or a file system that was put back into
+//! the same machine; and files written back over the existing ones.
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
