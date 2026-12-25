@@ -2241,6 +2241,10 @@ async fn an_operation_needing_approval_runs_only_with_a_named_approvers_approval
         t.bob.endpoint.space_info(t.space).await.unwrap().cursor >= seq
     })
     .await;
+    // The server's clock may be a little ahead of the machine that acts (§3.9).
+    let ahead = t.clock.now().saturating_add(DurationMs::from_secs(50));
+    let news = common::Pki::feeds_at(&t.pki.broker, ahead, 2);
+    t.bob.endpoint.apply_feeds(news).await.unwrap();
     let outcome = runner.run(&t.b, t.space, request, &system).await.unwrap();
     assert!(matches!(outcome, EffectOutcome::Done { .. }), "{outcome:?}");
     assert_eq!(fake.counts().performed, 1);
@@ -4001,6 +4005,7 @@ async fn restored(p: Pair, snapshot: &[u8]) -> Pair {
     p.a.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = p.alice.endpoint.welcome(pending).await.unwrap();
     bob.endpoint.accept_welcome(welcome).await.unwrap();
+    p.broker.read_feeds(&b, &[p.space]).await;
     bob.endpoint.apply_feeds(p.pki.feeds(2)).await.unwrap();
     p.broker.replay_evidence(&bob.endpoint, p.space).await;
     bob.endpoint.complete_resync().await.unwrap();

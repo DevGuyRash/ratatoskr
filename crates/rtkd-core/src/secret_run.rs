@@ -748,10 +748,9 @@ mod implementation {
     ) -> Result<()> {
         let decided = AtomicBool::new(false);
         let result = async {
-            client
-                .refresh_use_authority()
-                .await
-                .map_err(|error| Error::refused(error.outcome(), "secret use authority refresh"))?;
+            client.refresh_use_authority().await.map_err(|error| {
+                crate::endpoint::assembly(error, "secret use authority refresh")
+            })?;
             let call = binding
                 .call(
                     random_id(),
@@ -815,7 +814,7 @@ mod implementation {
         client
             .refresh_use_authority()
             .await
-            .map_err(|error| Error::refused(error.outcome(), "secret effect authority refresh"))?;
+            .map_err(|error| crate::endpoint::assembly(error, "secret effect authority refresh"))?;
         binding
             .endpoint
             .secret_gate_state(binding.record.space, "secret:use".into())

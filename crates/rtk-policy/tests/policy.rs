@@ -615,6 +615,19 @@ fn revocation_ancestor_expiry_and_audience_are_checked_at_use() {
         ),
         Err(PolicyError::PolicyInputStale)
     ));
+    // News of revocations may be dated a minute ahead, and no more (§3.9).
+    verify_capability(
+        &OperationRegistry::core(),
+        &token,
+        issuer.root().unwrap(),
+        now,
+        &OperationRequest::new("send", vec![]),
+        "endpoint",
+        holder,
+        &[],
+        now.saturating_add(rtk_types::defaults::CLOCK_LEAD),
+    )
+    .unwrap();
 }
 
 #[test]

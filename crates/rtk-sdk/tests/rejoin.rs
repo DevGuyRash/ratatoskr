@@ -639,6 +639,7 @@ async fn restored_rejoin_case<P, J>(
         bob.endpoint.complete_resync().await,
         Err(SdkError::Outcome(Outcome::PolicyInputStale))
     ));
+    broker.read_feeds(&b, &[space]).await;
     bob.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
     assert!(bob.endpoint.complete_resync().await.is_err());
     broker.replay_evidence(&bob.endpoint, space).await;
@@ -780,6 +781,7 @@ async fn put_back(
     a.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = alice.endpoint.welcome(pending).await.unwrap();
     bob.endpoint.accept_welcome(welcome).await.unwrap();
+    broker.read_feeds(&b, &[space]).await;
     bob.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
     broker.replay_evidence(&bob.endpoint, space).await;
     bob.endpoint.complete_resync().await.unwrap();
@@ -1019,21 +1021,41 @@ async fn read_before_the_second_return(seed: u64, feeds_last: bool) {
             if feeds_last {
                 broker.replay_evidence(&bob.endpoint, spaces[0]).await;
             }
-            bob.endpoint.apply_feeds(served(&pki, 2)).await.unwrap();
+            broker.read_feeds(&b, &spaces).await;
             if !feeds_last {
                 broker.replay_evidence(&bob.endpoint, spaces[0]).await;
             }
         }
         bob.endpoint.accept_welcome(welcome).await.unwrap();
     }
+    // An answer about one of the two feeds is none about the other.
+    broker.halve_feeds(true);
+    broker.read_feeds(&b, &spaces).await;
+    broker.halve_feeds(false);
     broker.replay_evidence(&bob.endpoint, spaces[1]).await;
     let early = bob.endpoint.complete_resync().await.unwrap_err();
     assert_eq!(early.outcome(), Outcome::PolicyInputStale, "old feeds");
-    bob.endpoint.apply_feeds(served(&pki, 3)).await.unwrap();
+    // Heads that somebody hands over do not say which spaces they cover (the daemon's local API).
+    // With no head of the transparency log, the device still has to ask for itself.
+    let mut pushed = served(&pki, 3).statement;
+    (pushed.kt_head, pushed.kt_at) = (None, None);
+    let pushed = rtk_proto::Signed::sign(pushed, &pki.broker).unwrap();
+    bob.endpoint.apply_feeds(pushed).await.unwrap();
     let early = bob.endpoint.complete_resync().await.unwrap_err();
+    assert_eq!(early.outcome(), Outcome::PolicyInputStale, "of any spaces");
+    // The next session asks before it takes any message.
+    b.close().await;
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
     let gap = Some(rtk_types::UnknownReason::EvidenceGap);
     let gap = Outcome::OutcomeUnknown { reason: gap };
-    assert_eq!(early.outcome(), gap, "an old journal");
+    eventually(&bob.endpoint, || async {
+        let early = bob.endpoint.complete_resync().await;
+        let early = early.expect_err("an old journal").outcome();
+        assert!([Outcome::PolicyInputStale, gap.clone()].contains(&early));
+        early == gap
+    })
+    .await;
     broker.replay_evidence(&bob.endpoint, spaces[0]).await;
     bob.endpoint.complete_resync().await.unwrap();
     a.close().await;
@@ -1078,7 +1100,7 @@ async fn a_hold_ends_once_a_clock_that_was_days_ahead_is_set_right() {
     bob.endpoint.accept_welcome(welcome).await.unwrap();
     let early = bob.endpoint.complete_resync().await.unwrap_err();
     assert_eq!(early.outcome(), Outcome::PolicyInputStale, "nothing read");
-    bob.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    broker.read_feeds(&b, &[space]).await;
     broker.replay_evidence(&bob.endpoint, space).await;
     bob.endpoint.complete_resync().await.unwrap();
     a.close().await;
