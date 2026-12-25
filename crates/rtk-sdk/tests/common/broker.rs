@@ -383,6 +383,18 @@ where
         *self.inner.journal_pages.lock().unwrap() = pages;
     }
 
+    /// Hold these entries of one principal's journal, and answer reads of it with them.
+    pub fn keep_journal(&self, notices: Vec<rtk_sdk::IdentityNotice>) {
+        self.serve_journal_pages(JournalPage::Kept);
+        let entries = notices
+            .into_iter()
+            .map(|notice| rtk_broker::wire::IdentityLogEntry {
+                receipt: notice.receipt,
+                event: notice.event,
+            });
+        *self.inner.kept_journal.lock().unwrap() = entries.collect();
+    }
+
     /// Journal `event` behind what it holds. The same event again gets its first receipt.
     fn keep_event(
         &self,
