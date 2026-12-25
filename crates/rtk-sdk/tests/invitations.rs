@@ -862,6 +862,47 @@ async fn a_newcomer_whose_clock_jumps_past_the_end_of_a_rule_is_not_removed() {
     team.close().await;
 }
 
+/// Bob let nobody add him for a moment, and accepted Alice's invitation by hand when that was over.
+/// Then his clock falls back by less than the minute that holds everywhere, into that moment. When he
+/// was added nothing forbade it: nobody removes him.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_whose_clock_falls_back_before_the_end_of_a_rule_is_not_removed() {
+    let _serial = FAILPOINTS.lock().await;
+    let clock = sdk::OffClock::new(0);
+    let team = Team::with_bob_on(&clock, 7751).await;
+    let bob = &team.members[BOB];
+    let held = bob.endpoint.consent_manifest(bob.principal).await;
+    let mut next = held.unwrap().unwrap().statement;
+    // All that Alice's card says is older than that by then.
+    let ends = SystemClock.now().saturating_add(DurationMs::from_secs(3));
+    let deny = ConsentDecision::Deny;
+    next.rules
+        .push(rule(ConsentAction::Admission, deny, Some(ends)));
+    team.narrow(BOB, next).await;
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+
+    team.invite(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    team.pass(BOB).await.unwrap();
+    sdk::accept_from_airlock(bob, team.space).await;
+    team.pass(BOB).await.unwrap();
+    team.until_alone(ALICE, async || team.size(ALICE).await == 2)
+        .await;
+    team.pass(ALICE).await.unwrap();
+    // It stands still a second before the end while his device looks.
+    for _ in 0..5 {
+        let since = SystemClock.now().saturating_since(ends).as_millis();
+        clock.set(-i64::try_from(since).unwrap() - 1_000);
+        let _ = team.pass(BOB).await.unwrap_err();
+    }
+    clock.set(0);
+    team.nobody_goes_by(&[ALICE]).await;
+    assert!(!team.is_in(BOB).await);
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
+    team.close().await;
+}
+
 /// Bob refuses his Welcome, and his removal is made in an epoch that another member's commit ended.
 /// The broker refuses it, and Alice's device removes him in the next one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
