@@ -469,9 +469,6 @@ async fn register_egress(
         )
     };
     let Some(proposal) = input.approval else {
-        if !approvable {
-            return unapprovable();
-        }
         let now = endpoint.now();
         let id = fresh();
         let config = config(runtime, &input, id, Kind::Egress, sink(&input)?, now)?;
@@ -522,6 +519,10 @@ async fn register_egress(
         )
         .await
         .map_err(domain)?;
+        // Last: whoever cannot register for another reason need not look for an approver.
+        if !approvable {
+            return unapprovable();
+        }
         let approval = rtk_sdk::EgressWebhook {
             config: registration.config().clone(),
             age_recipient: input.age_recipient.clone(),
