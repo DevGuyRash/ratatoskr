@@ -2028,6 +2028,36 @@
         ],
         "type": "object"
       },
+      "BridgeState": {
+        "description": "How far an attachment is. Only the list of whoever made it has one that does not stand in its space.",
+        "oneOf": [
+          {
+            "const": "waiting",
+            "description": "The space approved it and the bridge is invited. It has not answered yet.",
+            "type": "string"
+          },
+          {
+            "const": "admitting",
+            "description": "The bridge is being let into the space. Nothing is carried yet.",
+            "type": "string"
+          },
+          {
+            "const": "joined",
+            "description": "The bridge is in the space, and the attachment stands there.",
+            "type": "string"
+          },
+          {
+            "const": "not-joined",
+            "description": "It is over, and the bridge never joined for it.",
+            "type": "string"
+          },
+          {
+            "const": "ended",
+            "description": "It is over although nobody detached it.",
+            "type": "string"
+          }
+        ]
+      },
       "BridgeTarget": {
         "oneOf": [
           {
@@ -2092,8 +2122,11 @@
           "space": {
             "$ref": "#/components/schemas/SpaceId"
           },
+          "state": {
+            "$ref": "#/components/schemas/BridgeState"
+          },
           "withdrawn": {
-            "description": "Only in the list of whoever attached it: the attachment is over although nobody detached it,\nand why. `bridge.detach` takes it off the list.",
+            "description": "Why the state is `not-joined` or `ended`. `bridge.detach` takes such an attachment off the list.",
             "type": [
               "string",
               "null"
@@ -2107,7 +2140,8 @@
           "platform",
           "mode",
           "operator",
-          "infrastructure"
+          "infrastructure",
+          "state"
         ],
         "type": "object"
       },

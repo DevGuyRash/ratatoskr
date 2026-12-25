@@ -69,8 +69,8 @@ pub(super) async fn preflight(
 pub(crate) mod enabled {
     use super::*;
     use rtk_api::dto::{
-        BridgeDetached, BridgeProposalView, BridgeView, Committed, PageRequest, Platform,
-        ProposalView, Rce,
+        BridgeDetached, BridgeProposalView, BridgeState, BridgeView, Committed, PageRequest,
+        Platform, ProposalView, Rce,
     };
     use rtk_bridges::{
         attach::{self, AttachPlan},
@@ -109,17 +109,48 @@ pub(crate) mod enabled {
         /// The announcement, and the message that ends the attachment, as last queued.
         pub(crate) announcing: Option<rtk_sdk::OutboxId>,
         pub(crate) ending: Option<rtk_sdk::OutboxId>,
-        /// The members held it as standing once.
+        /// The members held it as standing once, and the bridge is not known to have stayed away.
         pub(crate) stood: bool,
     }
     impl Record {
         pub(crate) fn id(&self) -> RegistrationId {
             self.attachment.registration
         }
-        fn view(self) -> Result<BridgeView> {
+        /// What its owner's list shows of it. `stands` says whether it stands in its space.
+        async fn view(
+            self,
+            context: &DispatchContext,
+            endpoint: &rtk_sdk::Endpoint,
+            stands: bool,
+        ) -> Result<BridgeView> {
+            let state = if self.withdrawn.is_some() || self.removed {
+                if self.stood {
+                    BridgeState::Ended
+                } else {
+                    BridgeState::NotJoined
+                }
+            } else {
+                let registration = Registration::open(store(context)?, self.id())
+                    .await
+                    .map_err(domain)?;
+                if stands
+                    && attach::has_come(endpoint, &registration)
+                        .await
+                        .map_err(domain)?
+                {
+                    BridgeState::Joined
+                } else if attach::is_let_in(endpoint, &registration)
+                    .await
+                    .map_err(domain)?
+                {
+                    BridgeState::Admitting
+                } else {
+                    BridgeState::Waiting
+                }
+            };
             Ok(BridgeView {
                 withdrawn: self.withdrawn,
-                ..view(self.space, self.attachment)?
+                ..view(self.space, self.attachment, state)?
             })
         }
     }
@@ -219,7 +250,11 @@ pub(crate) mod enabled {
         serde_json::from_value(Value::String(platform.into()))
             .map_err(|_| Error::malformed("bridge platform"))
     }
-    fn view(space: SpaceId, attachment: rtk_sdk::BridgeAttachment) -> Result<BridgeView> {
+    fn view(
+        space: SpaceId,
+        attachment: rtk_sdk::BridgeAttachment,
+        state: BridgeState,
+    ) -> Result<BridgeView> {
         Ok(BridgeView {
             registration: attachment.registration,
             space,
@@ -228,6 +263,7 @@ pub(crate) mod enabled {
             mode: attachment.mode,
             operator: attachment.operator,
             infrastructure: attachment.infrastructure,
+            state,
             withdrawn: None,
         })
     }
@@ -262,7 +298,14 @@ pub(crate) mod enabled {
                 .await
                 .map_err(domain)?
             {
-                views.push(view(space, attachment)?);
+                // Another member's device knows no more than whether the bridge has spoken there.
+                let heard = endpoint.heard_from(space, attachment.bridge).await;
+                let state = if heard.map_err(domain)? > 0 {
+                    BridgeState::Joined
+                } else {
+                    BridgeState::Admitting
+                };
+                views.push(view(space, attachment, state)?);
             }
         }
         Ok(views)
@@ -273,10 +316,10 @@ pub(crate) mod enabled {
         id: RegistrationId,
     ) -> Result<(BridgeView, bool)> {
         let runtime = context.endpoint()?;
-        if let Some(view) = visible(&runtime, None)
+        if let Some(view) = listed(context, &runtime, None)
             .await?
             .into_iter()
-            .find(|view| view.registration == id)
+            .find(|view| view.registration == id && view.withdrawn.is_none())
         {
             return Ok((view, false));
         }
@@ -286,7 +329,7 @@ pub(crate) mod enabled {
             .find(|record| record.owner == runtime.principal() && record.id() == id)
             .filter(|record| record.removed)
             .ok_or_else(|| Error::refused(Outcome::NotFound, "bridge attachment"))?;
-        Ok((record.view()?, true))
+        Ok((record.view(context, runtime.endpoint(), false).await?, true))
     }
 
     pub(super) async fn preflight(
@@ -584,7 +627,6 @@ pub(crate) mod enabled {
         // The approval is spent by the attachment it was asked for, and a request repeated until then
         // finds that attachment made.
         let attachment = held.attachment(me, endpoint.device()).map_err(domain)?;
-        let view = view(held.space, attachment.clone())?;
         let mut records = records(context).await?;
         if !records
             .iter()
@@ -615,7 +657,12 @@ pub(crate) mod enabled {
         context
             .changes
             .send_modify(|value| *value = value.wrapping_add(1));
-        crate::api::completed(operation, view)
+        let made = records
+            .into_iter()
+            .find(|record| record.id() == held.registration)
+            .ok_or_else(|| Error::refused(Outcome::NotFound, "bridge attachment"))?;
+        let stands = stands(endpoint, &made).await.map_err(domain)?;
+        crate::api::completed(operation, made.view(context, endpoint, stands).await?)
     }
 
     /// Whether `agent` is in `space` as far as this device knows for no attachment, so that the end of
@@ -849,17 +896,38 @@ pub(crate) mod enabled {
         runtime: &EndpointRuntime,
     ) -> Result<Value> {
         super::super::thread::offset(&page)?;
-        let mut items = visible(runtime, page.space).await?;
-        // Whoever attached one that did not last reads why, where they look for it.
+        let items = listed(context, runtime, page.space).await?;
+        crate::api::completed(operation, super::super::thread::page(items, &page)?)
+    }
+    /// What stands in the spaces of this principal, and of what they attached themselves also what
+    /// does not stand yet, or did not last, with the reason.
+    async fn listed(
+        context: &DispatchContext,
+        runtime: &EndpointRuntime,
+        only: Option<SpaceId>,
+    ) -> Result<Vec<BridgeView>> {
+        let mut items = visible(runtime, only).await?;
         for record in records(context).await? {
-            if record.owner == runtime.principal()
-                && record.withdrawn.is_some()
-                && page.space.is_none_or(|space| record.space == space)
+            if record.owner != runtime.principal()
+                || only.is_some_and(|space| record.space != space)
             {
-                items.push(record.view()?);
+                continue;
+            }
+            let id = record.id();
+            let shown = items.iter().position(|view| view.registration == id);
+            let begins = !record.removed && !record.announced;
+            if shown.is_none() && record.withdrawn.is_none() && !begins {
+                continue;
+            }
+            let own = record
+                .view(context, runtime.endpoint(), shown.is_some())
+                .await?;
+            match shown {
+                Some(at) => items[at] = own,
+                None => items.push(own),
             }
         }
-        crate::api::completed(operation, super::super::thread::page(items, &page)?)
+        Ok(items)
     }
 
     /// The attachment `registration` names, among those this endpoint can see.

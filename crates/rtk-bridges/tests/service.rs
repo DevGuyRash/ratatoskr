@@ -178,6 +178,29 @@ async fn a_bridge_says_once_why_it_does_not_answer_an_invitation() {
     assert_eq!(lines(), 2);
 }
 
+/// The bridge runs a version that answers in another shape. The log of whoever attached it says once
+/// what to do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_that_cannot_be_read_is_told_once() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
+    let submit = rtk_broker::wire::BridgeHandoffSubmit {
+        space: s.space,
+        registration: s.id,
+        invitation: None,
+        offer: Some(vec![1]),
+        welcome: None,
+        recipient: None,
+    };
+    let _: rtk_broker::wire::Accepted = s.m.request(&submit, sdk::WAIT).await.unwrap();
+    let shown = Shown::default();
+    let _guard = tracing::subscriber::set_default(shown.clone());
+    for _ in 0..3 {
+        assert!(!drive(&s, &s.attacher).await.unwrap());
+        assert_eq!(shown.0.load(Ordering::SeqCst), 1);
+    }
+}
+
 /// What a bridge sends back in place of its own answer, or that answer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Sent {

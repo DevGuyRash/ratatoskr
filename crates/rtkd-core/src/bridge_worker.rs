@@ -227,6 +227,7 @@ async fn keep(
         if !attach::never_came(endpoint, &registration).await? {
             return attach::note_from_before(endpoint, &registration).await;
         }
+        record.stood = false;
         over = Some(NEVER_CAME);
     }
     // The journal does not go on naming an attachment that nobody else has. Whoever made it reads

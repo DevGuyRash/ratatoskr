@@ -800,10 +800,26 @@ pub struct BridgeView {
     pub mode: rtk_proto::BridgeMode,
     pub operator: String,
     pub infrastructure: String,
-    /// Only in the list of whoever attached it: the attachment is over although nobody detached it,
-    /// and why. `bridge.detach` takes it off the list.
+    pub state: BridgeState,
+    /// Why the state is `not-joined` or `ended`. `bridge.detach` takes such an attachment off the list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withdrawn: Option<String>,
+}
+
+/// How far an attachment is. Only the list of whoever made it has one that does not stand in its space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum BridgeState {
+    /// The space approved it and the bridge is invited. It has not answered yet.
+    Waiting,
+    /// The bridge is being let into the space. Nothing is carried yet.
+    Admitting,
+    /// The bridge is in the space, and the attachment stands there.
+    Joined,
+    /// It is over, and the bridge never joined for it.
+    NotJoined,
+    /// It is over although nobody detached it.
+    Ended,
 }
 
 /// A bridge attachment ended: the bridge carries nothing any more.

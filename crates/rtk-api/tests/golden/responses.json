@@ -262,6 +262,7 @@
     "reply": {
       "result": {
         "infrastructure": "test",
+        "state": "joined",
         "mode": "notify",
         "operator": "example",
         "platform": "slack",
@@ -313,6 +314,7 @@
         "items": [
           {
             "infrastructure": "test",
+            "state": "joined",
             "mode": "notify",
             "operator": "example",
             "platform": "slack",

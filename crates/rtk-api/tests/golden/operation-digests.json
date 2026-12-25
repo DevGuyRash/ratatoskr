@@ -158,7 +158,7 @@
   "bridge.attach": {
     "outcomes": "7c66d0973630f03031613a5631a25787a28e46a390f8d33efb46ca0f4a3c54bc",
     "request": "b8c977ab5467449894e731eaecd8b771ac4024daa4e2913b3fa83e7342bc3f5e",
-    "response": "978e530d40452a3fbb4c1c536e815c0d20f306ebbc56b3f237c9c6251fa33654",
+    "response": "f97263ecba52c9b5665bf67201356a567a52b9a7a6d2d5ed2847c9d534e8e10f",
     "schema": "cli.json.bridge.attach/3"
   },
   "bridge.confirm": {
@@ -182,7 +182,7 @@
   "bridge.list": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
     "request": "f4b57526a71e2724b47b3f3dde8f9bad604bf75a76013f15d10e0b3ba054553b",
-    "response": "c5c8220aa7fdf6219665b11751372955c5a4147bd941c0e4298099ec3dd11fab",
+    "response": "3ffa7020927e852bbdeff111679b5ebc3e9cd9f78d769f97abae126e80f9ce53",
     "schema": "cli.json.bridge.list/3"
   },
   "bridge.proposals": {

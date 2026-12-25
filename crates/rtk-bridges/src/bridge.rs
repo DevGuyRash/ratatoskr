@@ -611,7 +611,9 @@ impl<T> Bridge<T> {
                 Ok(true)
             })
             .await?;
-        if anew {
+        if anew && *outcome == Outcome::Malformed {
+            tracing::warn!(target: "rtk_service", %space, %registration, outcome = %reason, "this bridge was attached to a space and has not joined it: what was left for it cannot be read here, as when the daemon of whoever attached it or this service runs an older version. Update both, then attach the bridge again");
+        } else if anew {
             tracing::warn!(target: "rtk_service", %space, %registration, outcome = %reason, "this bridge was attached to a space and has not joined it");
         }
         Ok(())

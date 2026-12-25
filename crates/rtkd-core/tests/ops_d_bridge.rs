@@ -19,7 +19,7 @@ mod world;
 use member_daemon::Daemon;
 use rtk_api::{
     dto::{
-        BridgeAttachRequest, BridgeDetached, BridgeLinkRequest, BridgeView, Committed,
+        BridgeAttachRequest, BridgeDetached, BridgeLinkRequest, BridgeState, BridgeView, Committed,
         ConfirmRequest, ExplainRequest, ExplainTarget, PageRequest, PreflightAction,
         PreflightRequest, Rce, RegistrationKind, RegistrationMode, RegistrationRequest, Reply,
         Response,
@@ -298,12 +298,9 @@ async fn scenario() {
     assert_eq!(view.operator, OPERATOR);
     assert_eq!(view.infrastructure, "Acme Cloud");
     let id: RegistrationId = view.registration;
-    assert!(
-        completed(daemon.call::<ops::BridgeList>(&page()).await)
-            .items
-            .is_empty(),
-        "a bridge that is not yet a member is not yet an attachment of the space"
-    );
+    assert_eq!(view.state, BridgeState::Waiting);
+    let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
+    assert_eq!(listed, std::slice::from_ref(&view));
 
     // The bridge answers, the daemon admits it, the humans acknowledge the growth and the
     // attachment is announced (PRD §4.3).
@@ -318,7 +315,9 @@ async fn scenario() {
     }
     daemon.worker_pass().await;
     let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
-    assert_eq!(listed, std::slice::from_ref(&view));
+    assert_ne!(listed[0].state, BridgeState::Waiting);
+    let state = listed[0].state;
+    assert_eq!(listed, [BridgeView { state, ..view }]);
 
     // `explain bridge` shows what the member and the platform read.
     let explained = completed(
@@ -910,6 +909,7 @@ async fn void_attachment() {
 async fn withdrawn(base: &Base, daemon: &Daemon, view: &BridgeView, why: &str) {
     let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
     assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].state, BridgeState::NotJoined);
     let said = listed[0].withdrawn.as_deref().expect("it is over");
     assert!(said.contains(why), "{said}");
     held_by(&base.carol, base.space, &[]).await;
@@ -924,6 +924,72 @@ async fn journal_ended(base: &Base, registration: RegistrationId) -> bool {
     };
     let status: rtk_broker::wire::BridgeStatus = base.a.request(&read, sdk::WAIT).await.unwrap();
     status.removed
+}
+
+/// Alice reads in her list how far the attachment is, and nothing claims more than that. The others
+/// see it from when it stands in the space.
+#[test]
+fn the_list_says_how_far_an_attachment_is() {
+    world::on_large_stack(how_far);
+}
+async fn how_far() {
+    let _serial = SERIAL.lock().await;
+    let base = Base::build(Arc::new(rtk_env::SystemClock)).await;
+    let state = tempfile::tempdir().unwrap();
+    let (client, at) = (base.b.clone(), state.path().to_owned());
+    let bobs = Daemon::start_in(&base, &base.bob, client, at, false, None).await;
+    let daemon = Daemon::start(&base).await;
+    let state = async |daemon: &Daemon| {
+        let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
+        assert!(listed.len() < 2);
+        listed.first().map(|view| view.state)
+    };
+    let (space, bridge) = (base.space, base.member.principal);
+    let view = approved(&base, &daemon).await;
+    assert_eq!(view.state, BridgeState::Waiting);
+    base.bridge.serve_handoffs(space).await.unwrap();
+    assert_eq!(state(&daemon).await, Some(BridgeState::Waiting));
+    assert_eq!(state(&bobs).await, None);
+    // The daemon stops while it lets the bridge in.
+    let stop = "bridge.attach.added";
+    rtk_env::failpoints::set(stop, rtk_env::failpoints::Action::Error);
+    daemon.worker_pass().await;
+    rtk_env::failpoints::remove(stop);
+    assert_eq!(state(&daemon).await, Some(BridgeState::Admitting));
+    daemon.worker_pass().await;
+    for human in [&base.bob, &base.carol] {
+        world::acknowledge_growth(human, space, bridge).await;
+    }
+    daemon.worker_pass().await;
+    held_by(&base.bob, space, &[view.registration]).await;
+    held_by(&base.alice, space, &[view.registration]).await;
+    // It stands, and the service has not fetched its Welcome yet.
+    for daemon in [&daemon, &bobs] {
+        assert_eq!(state(daemon).await, Some(BridgeState::Admitting));
+    }
+    assert!(base.bridge.serve_handoffs(space).await.unwrap().joined);
+    base.m.flush();
+    for (member, daemon) in [(&base.alice, &daemon), (&base.bob, &bobs)] {
+        sdk::eventually(&member.endpoint, || async {
+            base.bridge.adopt().await.ok();
+            state(daemon).await == Some(BridgeState::Joined)
+        })
+        .await;
+    }
+    // Somebody takes the bridge out by hand.
+    let removal = base.alice.endpoint.remove_device(space, base.member.device);
+    base.a
+        .wait_accepted(removal.await.unwrap(), sdk::WAIT)
+        .await
+        .unwrap();
+    held_by(&base.bob, space, &[]).await;
+    daemon.worker_pass().await;
+    assert_eq!(state(&daemon).await, Some(BridgeState::Ended));
+    assert_eq!(state(&bobs).await, None);
+    detach(&daemon, view.registration).await;
+    assert_eq!(state(&daemon).await, None);
+    bobs.close().await;
+    daemon.close().await;
 }
 
 /// Alice detaches two attachments at once. The first detach waits for the bridge to leave, which it

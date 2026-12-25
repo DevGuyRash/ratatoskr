@@ -576,7 +576,9 @@ async fn admit_offer(
     if !still_approved(endpoint, held).await? {
         return Ok(false);
     }
-    let Answer { offer, card } = rtk_codec::from_slice(bytes).map_err(malformed)?;
+    let Ok(Answer { offer, card }) = rtk_codec::from_slice(bytes) else {
+        return tell_unreadable(held, bytes).await.map(|()| false);
+    };
     let bridge = held.bridge().await?.ok_or(Error(Outcome::NotFound))?;
     let invitation = &offer.invitation.statement;
     if invitation.invitee != bridge || invitation.space != held.config().space {
@@ -598,6 +600,20 @@ async fn admit_offer(
     };
     let_in(endpoint, client, held, &invitation, begun).await?;
     Ok(true)
+}
+
+/// Say once that the answer `bytes` of the bridge of `held` cannot be read. One of another version
+/// answers in another shape, and the attachment would end without anybody learning why.
+async fn tell_unreadable(held: &Registration, bytes: &[u8]) -> Result<()> {
+    const UNREADABLE: &str = "attachment-unreadable";
+    let digest = rtk_crypto::sha256(bytes);
+    if held.get(UNREADABLE).await? == Some(digest) {
+        return Ok(());
+    }
+    held.put(UNREADABLE, digest).await?;
+    let (space, registration) = (held.config().space, held.config().id);
+    tracing::warn!(target: "rtk_service", %space, %registration, "the answer of the bridge cannot be read here, as when its service or this daemon runs an older version. Update both, then attach the bridge again");
+    Ok(())
 }
 
 /// The invitation by which an attacher lets the bridge in, from before that begins.
@@ -707,16 +723,34 @@ pub async fn never_came(endpoint: &rtk_sdk::Endpoint, registration: &Registratio
         return Ok(false);
     };
     let kept = rtk_broker::wire::BRIDGE_HANDOFF_KEPT;
-    if endpoint.now() < welcomed.at.saturating_add(kept) {
-        return Ok(false);
-    }
+    Ok(endpoint.now() >= welcomed.at.saturating_add(kept)
+        && !has_come(endpoint, registration).await?)
+}
+
+/// Whether the bridge of `registration`, whose attachment stands, is in the space with a device that
+/// joined: it said something since it was let in, or was in before.
+pub async fn has_come(endpoint: &rtk_sdk::Endpoint, registration: &Registration) -> Result<bool> {
+    let Some(welcomed) = registration.get::<Welcomed>(WELCOMED).await? else {
+        return registration.admitted().await;
+    };
     let bridge = registration
         .bridge()
         .await?
         .ok_or(Error(Outcome::NotFound))?;
     let space = registration.config().space;
     let heard = endpoint.heard_from(space, bridge).await;
-    Ok(heard.map_err(mapped)? <= welcomed.heard)
+    Ok(heard.map_err(mapped)? > welcomed.heard)
+}
+
+/// Whether the bridge of `registration` was let in, or that has begun.
+pub async fn is_let_in(endpoint: &rtk_sdk::Endpoint, registration: &Registration) -> Result<bool> {
+    if registration.admitted().await? {
+        return Ok(true);
+    }
+    match registration.get(ADMITTING).await? {
+        Some(invitation) => Ok(under_way(endpoint, &invitation).await?.is_some()),
+        None => Ok(false),
+    }
 }
 
 /// Seal the attachment's announcement into the space, once the bridge is a member that can
