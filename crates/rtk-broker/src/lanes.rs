@@ -192,13 +192,14 @@ impl Lanes {
             }
             _ => spaces_of(frame)?,
         };
+        let device = (session.caller.principal, session.caller.device);
         for space in spaces {
             // What follows a request in a lane stays behind it, also where this broker has the space.
             if self.lanes.contains_key(&Lane::Space(space)) {
                 return Some(Lane::Space(space));
             }
             if !self.home.contains(&space) {
-                if !crate::space::lists(&server.shared, &session.caller, space).await {
+                if !crate::space::lists(&server.shared, device, space).await {
                     return Some(Lane::Space(space));
                 }
                 self.home.insert(space);
