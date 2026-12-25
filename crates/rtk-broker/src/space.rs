@@ -306,9 +306,13 @@ where
         .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
 }
 
-/// Whether the stored roster of `space` at this broker lists the caller's device. It does not wait for
+/// Whether the stored roster of `space` at this broker lists `device` of `principal`. It does not wait for
 /// the space's actor, which may itself wait for a peer.
-pub(crate) async fn lists<P, J>(shared: &Arc<Shared<P, J>>, caller: &Caller, space: SpaceId) -> bool
+pub(crate) async fn lists<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    (principal, device): (PrincipalId, DeviceId),
+    space: SpaceId,
+) -> bool
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -318,8 +322,8 @@ where
         return false;
     };
     decode::<Roster>(&bytes).is_ok_and(|roster| {
-        let entry = roster.members.get(&caller.device);
-        entry.is_some_and(|entry| entry.principal == caller.principal)
+        let entry = roster.members.get(&device);
+        entry.is_some_and(|entry| entry.principal == principal)
     })
 }
 

@@ -71,6 +71,11 @@ on_both! {
     a_peer_that_does_not_answer_tells_no_private_space_from_a_missing_one => silent_partner;
     a_peer_that_lost_a_space_is_asked_where_it_is_again => partner_restored;
     the_time_tells_no_private_space_at_a_peer_from_a_missing_one => partners_distance;
+    the_time_of_a_resume_tells_no_space_at_a_peer => resumes_distance;
+    the_time_tells_no_space_while_a_peer_says_nothing => silences_distance;
+    a_partner_in_doubt_about_somebody_tells_them_of_no_private_space => partner_in_doubt;
+    receipts_for_a_private_space_at_a_peer_find_nothing => receipts_nowhere;
+    many_spaces_at_a_stopped_partner_hold_up_no_message_at_home => many_spaces_away;
     a_silent_peer_holds_up_no_other_request_and_no_delivery => silent_peer;
     a_commit_that_waits_for_a_silent_home_holds_up_no_other_space => silent_home;
     what_a_silent_peer_leaves_open_leaves_room_for_others => room_beside_the_silent;
@@ -703,6 +708,250 @@ async fn partner_restored(env: Env) {
     pair.b.stop().await;
 }
 
+/// Play a peer that has the private spaces `there`, and whose every answer takes `away`. It says that it
+/// has no other space, or says nothing.
+async fn refuse_from_afar(fake: &mut FakePeer, away: Duration, there: &[SpaceId], denies: bool) {
+    let mut due = std::collections::VecDeque::new();
+    loop {
+        let next = due.front().map(|(at, _)| *at);
+        let message = tokio::select! {
+            () = tokio::time::sleep_until(next.unwrap_or_else(tokio::time::Instant::now)), if next.is_some() => {
+                let (_, answer) = due.pop_front().unwrap();
+                fake.send(&answer).await;
+                continue;
+            }
+            message = fake.recv(WAIT) => message,
+        };
+        let answer = match message {
+            Some(PeerMessage::Locate { id, space, .. }) => {
+                let relays = there.contains(&space).then_some(0);
+                if relays.is_none() && !denies {
+                    continue;
+                }
+                PeerMessage::Located { id, relays }
+            }
+            Some(PeerMessage::Request { id, frame, .. }) => {
+                let outcome = Outcome::NotFound;
+                PeerMessage::Response {
+                    id,
+                    frames: vec![Frame::wrap(frame.corr, &Refused { outcome }).unwrap()],
+                }
+            }
+            _ => continue,
+        };
+        due.push_back((tokio::time::Instant::now() + away, answer));
+    }
+}
+
+/// A device that resumes a space of its own hears `accepted`, whatever it names beside it. When it hears
+/// that must not tell whether the others are private at a peer, private here or missing (§13.9).
+async fn resumes_distance(env: Env) {
+    const AWAY: Duration = Duration::from_millis(50);
+    let f_org = Org::new(false);
+    let (_, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    let mut carol = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
+    let own = create_space(&mut bob).await;
+    let mut here = Vec::new();
+    for _ in 0..20 {
+        here.push(create_space(&mut carol).await);
+    }
+    let some = || -> Vec<_> { (0..20).map(|_| SpaceId::from_bytes(random16())).collect() };
+    let (there, missing) = (some(), some());
+    let asks = async {
+        let mut apart = Vec::new();
+        for count in [1, 20] {
+            let mut took = [Vec::new(), Vec::new(), Vec::new()];
+            for _ in 0..5 {
+                for (spaces, took) in [&here, &there, &missing].into_iter().zip(&mut took) {
+                    let named = [own].into_iter().chain(spaces[..count].iter().copied());
+                    let cursors = named
+                        .map(|space| Cursor {
+                            space,
+                            after: Seq(0),
+                        })
+                        .collect();
+                    let began = std::time::Instant::now();
+                    let answer = bob.call(&SessionResume { cursors }).await;
+                    assert!(answer.is::<rtk_broker::wire::Accepted>(), "{answer:?}");
+                    took.push(began.elapsed());
+                }
+            }
+            let medians = took.map(|mut all| {
+                all.sort();
+                all[all.len() / 2]
+            });
+            let most = *medians.iter().max().unwrap() - *medians.iter().min().unwrap();
+            apart.push((most, count, medians));
+        }
+        apart
+    };
+    let apart = tokio::select! {
+        apart = asks => apart,
+        () = refuse_from_afar(&mut fake, AWAY, &there, true) => unreachable!(),
+    };
+    for (most, _, _) in &apart {
+        assert!(*most < AWAY / 2, "here, there, missing: {apart:?}");
+    }
+    carol.close().await;
+    bob.close().await;
+    drop(fake);
+    a.stop().await;
+}
+
+/// The same for a read while a peer does not say of a space that it has none, so that the server waits for
+/// it as long as it may.
+async fn silences_distance(env: Env) {
+    const AWAY: Duration = Duration::from_millis(50);
+    let f_org = Org::new(false);
+    let (_, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    let mut carol = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
+    let here = create_space(&mut carol).await;
+    let there = [SpaceId::from_bytes(random16())];
+    let asks = async {
+        let mut took = Vec::new();
+        for space in [here, there[0], SpaceId::from_bytes(random16())] {
+            let began = std::time::Instant::now();
+            assert_eq!(
+                refused(&bob.call(&read(space)).await),
+                Outcome::TargetUnavailable
+            );
+            took.push(began.elapsed());
+        }
+        took
+    };
+    let took = tokio::select! {
+        took = asks => took,
+        () = refuse_from_afar(&mut fake, AWAY, &there, false) => unreachable!(),
+    };
+    let apart = *took.iter().max().unwrap() - *took.iter().min().unwrap();
+    assert!(apart < AWAY, "here, there, missing: {took:?}");
+    carol.close().await;
+    bob.close().await;
+    drop(fake);
+    a.stop().await;
+}
+
+/// A server that does not serve a partner's people for now, because their org's root is declared stolen or
+/// because it is closed after a restore, tells those who are not in a space of it only what it says of a
+/// missing one (§13.9). A member hears that it may not be reached.
+async fn partner_in_doubt(env: Env) {
+    let pair = Pair::new(&env).await;
+    let ids: [Identity; 3] = std::array::from_fn(|_| pair.b_org.identity());
+    let mut alice = Client::connect(pair.a.addr, &env.ca, &env.org.identity()).await;
+    let mut carol = Client::connect(pair.b.addr, &env.ca, &ids[0]).await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &ids[1]).await;
+    let there = create_space(&mut alice).await;
+    add_members(&mut alice, there, 0, &[&ids[2]]).await;
+    let spaces = [
+        there,
+        create_space(&mut carol).await,
+        SpaceId::from_bytes(random16()),
+    ];
+
+    let declared = Signed::sign(
+        rtk_identity::RootCompromiseStatement {
+            org: pair.b_org.id,
+            root: pair.b_org.root.verifying_key(),
+            compromised_since: rtk_types::Timestamp::UNIX_EPOCH,
+        },
+        &pair.b_org.root,
+    );
+    let statement = rtk_identity::OrgRootStatement::Compromise(declared.unwrap());
+    let told = alice.call(&OrgRootSubmit { statement }).await;
+    let _: AuthorityAck = open_or_refusal(&told).unwrap();
+    for space in spaces {
+        assert_eq!(hears(&mut bob, space).await, vec![Outcome::NotFound; 4]);
+    }
+    let mut dave = Client::connect(pair.b.addr, &env.ca, &ids[2]).await;
+    let answer = dave.call(&read(there)).await;
+    assert!(!answer.is::<Refused>() || refused(&answer) == Outcome::TargetUnavailable);
+
+    alice.close().await;
+    pair.a.stop().await;
+    let closed = Start {
+        witnessed: Some(missing_revocation(env.org.identity().principal)),
+        ..Pair::options(&env, &pair.b_org)
+    };
+    let peers = vec![pair.b_site.as_peer(&pair.ca)];
+    let a = pair.a_site.start(&env, peers, closed).await;
+    assert_eq!(a.mode, rtk_broker::ServingMode::FailClosed);
+    wait_peered(&pair.b, pair.a_site.id()).await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &ids[1]).await;
+    for space in spaces {
+        assert_eq!(hears(&mut bob, space).await, vec![Outcome::NotFound; 4]);
+    }
+    for client in [carol, bob, dave] {
+        client.close().await;
+    }
+    a.stop().await;
+    pair.b.stop().await;
+}
+
+/// A server that only took receipts for a private space at a peer would tell that the space exists.
+async fn receipts_nowhere(env: Env) {
+    let pair = Pair::new(&env).await;
+    let bob_id = pair.b_org.identity();
+    let mut alice = Client::connect(pair.a.addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &bob_id).await;
+    let there = create_space(&mut alice).await;
+    let posted = send_text(&mut alice, there, 0, b"private").await;
+    let known = posted.annotation.statement.message_ref();
+    for space in [there, SpaceId::from_bytes(random16())] {
+        let receipt = rtk_proto::Receipt::new(
+            rtk_proto::ReceiptKind::DeliveredToEndpoint,
+            rtk_proto::ReceiptSubject::Message(rtk_types::MessageRef { space, ..known }),
+            rtk_proto::Issuer::Device(bob_id.device),
+            now(),
+        );
+        let receipts = rtk_proto::Receipts {
+            receipts: vec![Signed::sign(receipt.unwrap(), &bob_id.key).unwrap()],
+        };
+        let answer = bob.call(&receipts).await;
+        assert_eq!(refused(&answer), Outcome::NotFound);
+    }
+    alice.close().await;
+    bob.close().await;
+    pair.stop().await;
+}
+
+/// A device in many spaces at a partner's server goes on at home when that server stops: every answer
+/// about them is late, and no request behind them is.
+async fn many_spaces_away(env: Env) {
+    let pair = Pair::new(&env).await;
+    let bob_id = pair.b_org.identity();
+    let mut alice = Client::connect(pair.a.addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &bob_id).await;
+    let mut away = Vec::new();
+    for _ in 0..12 {
+        away.push(space_with(&mut alice, &mut [&mut bob]).await.0);
+    }
+    let home = create_space(&mut bob).await;
+    alice.close().await;
+    pair.a.stop().await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &bob_id).await;
+    let mut frames = Vec::new();
+    for space in away {
+        let cursors = vec![Cursor {
+            space,
+            after: Seq(0),
+        }];
+        frames.push(bob.corr_frame(Frame::wrap(0, &SessionResume { cursors }).unwrap()));
+        frames.push(bob.corr_frame(Frame::wrap(0, &read(space)).unwrap()));
+    }
+    let asked = bob.send_frames(frames).await;
+    let began = std::time::Instant::now();
+    send_text(&mut bob, home, 0, b"at home").await;
+    assert!(began.elapsed() < PROMPT, "{:?}", began.elapsed());
+    for corr in asked {
+        let answer = bob.response(corr).await.unwrap();
+        assert_eq!(refused(&answer), Outcome::TargetUnavailable);
+    }
+    bob.close().await;
+    pair.b.stop().await;
+}
+
 /// A peer some way off has a private space. Finding it, asking for it and asking about the made-up one takes
 /// more round trips than a missing space does, and the answers leave at the same time (§13.9).
 async fn partners_distance(env: Env) {
@@ -713,32 +962,12 @@ async fn partners_distance(env: Env) {
     let mut carol = Client::connect(a.addr, &env.ca, &carol_id).await;
     let mut bob = Client::connect(a.addr, &env.ca, &bob_id).await;
     let here = create_space(&mut carol).await;
-    let there = SpaceId::from_bytes(random16());
-    let answers = async {
-        loop {
-            let answer = match fake.recv(WAIT).await {
-                Some(PeerMessage::Locate { id, space, .. }) => PeerMessage::Located {
-                    id,
-                    relays: (space == there).then_some(0),
-                },
-                Some(PeerMessage::Request { id, frame, .. }) => {
-                    let outcome = Outcome::NotFound;
-                    PeerMessage::Response {
-                        id,
-                        frames: vec![Frame::wrap(frame.corr, &Refused { outcome }).unwrap()],
-                    }
-                }
-                _ => continue,
-            };
-            tokio::time::sleep(AWAY).await;
-            fake.send(&answer).await;
-        }
-    };
+    let there = [SpaceId::from_bytes(random16())];
     let asks = async {
         let mut took = [Vec::new(), Vec::new(), Vec::new()];
         for _ in 0..7 {
             let missing = SpaceId::from_bytes(random16());
-            for (space, took) in [here, there, missing].into_iter().zip(&mut took) {
+            for (space, took) in [here, there[0], missing].into_iter().zip(&mut took) {
                 for request in [
                     Frame::wrap(0, &read(space)).unwrap(),
                     Frame::wrap(0, &JoinCardRead { space }).unwrap(),
@@ -757,7 +986,7 @@ async fn partners_distance(env: Env) {
     };
     let medians = tokio::select! {
         medians = asks => medians,
-        () = answers => unreachable!(),
+        () = refuse_from_afar(&mut fake, AWAY, &there, true) => unreachable!(),
     };
     let apart = *medians.iter().max().unwrap() - *medians.iter().min().unwrap();
     assert!(apart < AWAY / 2, "here, there, missing: {medians:?}");
@@ -1088,8 +1317,20 @@ async fn unsure_root(env: Env) {
     let relayed = alice.call(&OrgRootSubmit { statement }).await;
     let _: AuthorityAck = open_or_refusal(&relayed).unwrap();
 
-    let bob = f_org.identity();
+    let (bob, stranger) = (f_org.identity(), f_org.identity());
+    let foreigner = Org::new(false).identity();
     let space = create_space(&mut alice).await;
+    add_members(&mut alice, space, 0, &[&bob]).await;
+    // Who is not in the space hears nothing of it, also somebody of an org the peer does not speak for.
+    for (id, who) in (11..).zip([&stranger, &foreigner]) {
+        let route = route(fake.id, id);
+        let home = SessionId::from_bytes(random16());
+        let frame = Frame::wrap(7, &message(who, space, 0, &Spec::text(), b"hello?")).unwrap();
+        fake.send(&forwarded(id.into(), route, space, home, who, frame))
+            .await;
+        let answer = response(&mut fake, id.into()).await;
+        assert_eq!(refused(&answer[0]), Outcome::NotFound);
+    }
     let sends = [
         Frame::wrap(7, &message(&bob, space, 0, &Spec::text(), b"again")).unwrap(),
         Frame::wrap(8, &commit(&bob, space, 0, Generation(1), &[], &[])).unwrap(),

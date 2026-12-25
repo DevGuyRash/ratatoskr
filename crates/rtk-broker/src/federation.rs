@@ -91,7 +91,7 @@ const MAX_PATH: usize = 8;
 /// How long a forwarded request or query waits for its answer.
 const ANSWER_WAIT: Duration = Duration::from_secs(30);
 /// How long a locate query waits for each peer.
-const LOCATE_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const LOCATE_WAIT: Duration = Duration::from_secs(5);
 /// A link with nothing to say sends a ping this often; one silent for four times as long ends.
 const HEARTBEAT: Duration = Duration::from_secs(10);
 /// Messages queued on each of a link's lanes before senders wait.
@@ -939,14 +939,24 @@ impl Federation {
                     }
                 }
             });
-        let answers = futures::future::join_all(queries).await;
-        let all_answered = answers.iter().all(Option::is_some);
-        let Some(found) = answers
-            .into_iter()
-            .flatten()
-            .flatten()
-            .min_by_key(|(_, relays)| *relays)
-        else {
+        let mut queries: futures::stream::FuturesUnordered<_> = queries.collect();
+        let mut all_answered = true;
+        let mut found: Option<(BrokerId, u8)> = None;
+        while let Some(answer) = queries.next().await {
+            all_answered &= answer.is_some();
+            if let Some(Some(way)) = answer {
+                found = found
+                    .into_iter()
+                    .chain([way])
+                    .min_by_key(|(_, relays)| *relays);
+            }
+            // No way is shorter, so the others need not be waited for.
+            if matches!(found, Some((_, 0))) {
+                break;
+            }
+        }
+        drop(queries);
+        let Some(found) = found else {
             return (None, all_answered);
         };
         let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
@@ -2199,15 +2209,16 @@ where
             let recovery_read = crate::session::is_read(frame.cap.as_str(), &frame.op)
                 && frame.op != rtk_proto::ops::SESSION_RESUME;
             if !recovery_read && let Err(error) = shared.journals.require_not_fail_closed() {
-                let mut refusal = crate::session::refusal(&error);
-                refusal.corr = frame.corr;
-                federation.notify(
-                    peer,
-                    PeerMessage::Response {
-                        id,
-                        frames: vec![refusal],
-                    },
-                );
+                let corr = frame.corr;
+                let shared = shared.clone();
+                let federation = federation.clone();
+                shared.clone().tracker.spawn(async move {
+                    let error = to_members(&shared, space, &origin, error).await;
+                    let mut refusal = crate::session::refusal(&error);
+                    refusal.corr = corr;
+                    let frames = vec![refusal];
+                    federation.notify(peer, PeerMessage::Response { id, frames });
+                });
                 return true;
             }
             let Ok(permit) = budget.clone().try_acquire_owned() else {
@@ -2237,10 +2248,21 @@ where
                     Some(Some(frames)) => frames,
                     Some(None) => return,
                     None => {
-                        let frames = if crate::introduction::crosses(&frame)
+                        let crosses = crate::introduction::crosses(&frame);
+                        let frames = if crosses
                             || crate::space::exists(&shared, space).await.unwrap_or(false)
                         {
-                            serve_request(&shared, &federation, peer, session, &origin, frame).await
+                            let space = (!crosses).then_some(space);
+                            serve_request(
+                                &shared,
+                                &federation,
+                                peer,
+                                space,
+                                session,
+                                &origin,
+                                frame,
+                            )
+                            .await
                         } else {
                             relay_request(
                                 &shared,
@@ -2551,11 +2573,36 @@ where
     }
 }
 
-/// Run a peer-homed device's request in its proxied session here (created on first use).
+/// What a peer's device hears instead of `error`, with which its request about `space` was refused before
+/// anybody looked whether it is a member. Who is in the space hears the error. Others would learn from it
+/// that the space exists (§13.9), so they hear what they hear of a missing one.
+async fn to_members<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    space: SpaceId,
+    origin: &Origin,
+    error: BrokerError,
+) -> BrokerError
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let statement = &origin.certificate.statement;
+    let device = (statement.principal, statement.device);
+    // A forwarding broker has no roster to look at.
+    let here = crate::space::exists(shared, space).await.unwrap_or(false);
+    if here && !crate::space::lists(shared, device, space).await {
+        return BrokerError::not_found();
+    }
+    error
+}
+
+/// Run a peer-homed device's request about `space`, if it is about one, in its proxied session here
+/// (created on first use).
 async fn serve_request<P, J>(
     shared: &Arc<Shared<P, J>>,
     federation: &Arc<Federation>,
     peer: BrokerId,
+    space: Option<SpaceId>,
     home: SessionId,
     origin: &Origin,
     frame: Frame,
@@ -2579,6 +2626,10 @@ where
             let error = match passing {
                 true => BrokerError::refused(Outcome::TargetUnavailable),
                 false => error,
+            };
+            let error = match space {
+                Some(space) => to_members(shared, space, origin, error).await,
+                None => error,
             };
             let mut refusal = crate::session::refusal(&error);
             refusal.corr = corr;

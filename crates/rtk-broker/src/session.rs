@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use futures::StreamExt;
 use rtk_crypto::{OsRng, VerifyingKey};
 use rtk_proto::{
     AttemptAppend, BrokerChallenge, CapabilityOffer, CapabilitySelection, ClientHello, Cursor,
@@ -1606,12 +1607,16 @@ where
         true => BrokerError::refused(reason),
         false => unanswered(),
     };
-    // Whether the answer may take a question to a peer.
-    let mut abroad = matches!(
-        (frame.cap.as_str(), frame.op.as_str()),
-        (caps::SIGNATURE_BINDING, core_ops::SESSION_RESUME)
-            | (AUTHORITY_CAP, wire::ops::IDENTITY_LOG)
-    );
+    let mut held = Held {
+        abroad: matches!(
+            (frame.cap.as_str(), frame.op.as_str()),
+            (
+                caps::SIGNATURE_BINDING,
+                core_ops::SESSION_RESUME | core_ops::RECEIPTS
+            ) | (AUTHORITY_CAP, wire::ops::IDENTITY_LOG)
+        ),
+        refused: false,
+    };
     let started = tokio::time::Instant::now();
     let result = if let Err(error) = session.current(shared, read).await {
         Err(error)
@@ -1626,7 +1631,7 @@ where
         tokio::select! {
             // Give a completed self-revocation its acknowledgment before reporting closure.
             biased;
-            result = dispatch_inner(shared, sessions, router, session, frame, &mut abroad) => result,
+            result = dispatch_inner(shared, sessions, router, session, frame, &mut held) => result,
             () = session.closer.closed() => {
                 Err(interrupted(session.closer.reason().unwrap_or(Outcome::Failed)))
             }
@@ -1643,21 +1648,27 @@ where
         // It was not begun because the session had ended. That is no word about the message.
         return closed(outcome.clone());
     }
-    let abroad = abroad
+    let abroad = held.abroad
         && session.origin.is_none()
         && shared.federation.as_ref().is_some_and(|f| f.has_partners());
     // The uniform not-found also takes uniform time (§13.9): an identifier that does not
     // exist, one that is private, and one the caller may not see are answered alike.
     let elapsed = started.elapsed();
+    let floor = match elapsed < crate::federation::LOCATE_WAIT {
+        true => PEER_FLOOR,
+        // A peer that said nothing was waited for.
+        false => PEER_FLOOR + crate::federation::LOCATE_WAIT,
+    };
     let deadline = match &result {
-        Err(error) if abroad => refusal_floor(error, elapsed.max(PEER_FLOOR)),
+        Err(error) if abroad => refusal_floor(error, elapsed.max(floor)),
         Err(error) => refusal_floor(error, elapsed),
         // What a peer refused is as good as refused here.
+        Ok(_) if abroad && held.refused => Some(elapsed.max(floor)),
         Ok(frames) if abroad => frames
             .iter()
             .filter_map(|frame| frame.open::<Refused>().ok())
             .find_map(|Refused { outcome }| {
-                refusal_floor(&BrokerError::refused(outcome), elapsed.max(PEER_FLOOR))
+                refusal_floor(&BrokerError::refused(outcome), elapsed.max(floor))
             }),
         Ok(_) => None,
     };
@@ -1684,6 +1695,17 @@ pub(crate) const NOT_FOUND_FLOOR: std::time::Duration = std::time::Duration::fro
 /// and to hear that every partner answers ([`all_peers_answer`]). This covers partners up to about
 /// 90 ms there and back, as across an ocean.
 const PEER_FLOOR: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Spaces one resume asks for at once.
+const RESUMES: usize = 32;
+
+/// What the time of an answer must not tell (§13.9).
+struct Held {
+    /// Whether the request may take a question to a peer.
+    abroad: bool,
+    /// Whether some of what was asked was refused, although the answer does not say so.
+    refused: bool,
+}
 
 /// Earliest reply offset for a private or absent identifier (§13.9).
 pub fn refusal_floor(
@@ -1848,7 +1870,7 @@ async fn dispatch_inner<P, J>(
     router: &Router,
     session: &Arc<Session>,
     frame: Frame,
-    abroad: &mut bool,
+    held: &mut Held,
 ) -> BrokerResult<Vec<Frame>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -1870,16 +1892,17 @@ where
     // A request for a space a peer sequences goes toward that peer (§18.1, §18.7); a proxied
     // session's requests are never forwarded again (forwarding brokers relay below sessions).
     let asker = caller.clone();
-    match remote_target(shared, session, &frame, abroad).await? {
+    match remote_target(shared, session, &frame, &mut held.abroad).await? {
         Some((Reach::Peer(peer), space)) => {
             forward(shared, peer, space, session, frame, caller.probationary).await
         }
         Some((Reach::Here, space)) => {
-            let result = dispatch_here(shared, sessions, router, session, caller, frame).await;
+            let result =
+                dispatch_here(shared, sessions, router, session, caller, frame, held).await;
             unless_elsewhere(shared, &asker, space, result).await
         }
         Some((Reach::Nowhere, _)) | None => {
-            dispatch_here(shared, sessions, router, session, caller, frame).await
+            dispatch_here(shared, sessions, router, session, caller, frame, held).await
         }
     }
 }
@@ -1892,6 +1915,7 @@ async fn dispatch_here<P, J>(
     session: &Arc<Session>,
     caller: Caller,
     frame: Frame,
+    held: &mut Held,
 ) -> BrokerResult<Vec<Frame>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -2084,7 +2108,12 @@ where
                 let reach = remote_space(shared, session, space).await?;
                 if let Reach::Peer(peer) = reach {
                     let frame = Frame::wrap(frame.corr, &Receipts { receipts })?;
-                    forward(shared, peer, space, session, frame, caller.probationary).await?;
+                    let answers =
+                        forward(shared, peer, space, session, frame, caller.probationary).await?;
+                    let refusal = |answer: &Frame| answer.open::<Refused>().ok();
+                    if let Some(Refused { outcome }) = answers.iter().find_map(refusal) {
+                        return Err(BrokerError::refused(outcome));
+                    }
                     continue;
                 }
                 let handle = handle(shared, space);
@@ -2128,66 +2157,28 @@ where
             if resume.cursors.len() > 1_024 {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
-            // Each remote space's cursor goes toward its own sequencer, which a forwarding
-            // broker may stand before.
-            let mut remote: Vec<(rtk_proto::BrokerId, Cursor)> = Vec::new();
-            let mut local = Vec::new();
-            let (mut refused, mut resumed) = (None, false);
-            for cursor in resume.cursors {
-                match remote_space(shared, session, cursor.space).await {
-                    Ok(Reach::Peer(peer)) => remote.push((peer, cursor)),
-                    Ok(reach) => local.push((reach, cursor)),
-                    Err(error) => refused = Some(Err(error)),
-                }
+            let spaces: BTreeSet<_> = resume.cursors.iter().map(|cursor| cursor.space).collect();
+            if spaces.len() != resume.cursors.len() {
+                return Err(BrokerError::refused(Outcome::Malformed));
             }
             // A space that can't be resumed does not keep the session from the others: one whose
             // sequencer is away, and one this broker does not know the caller in, as after a restore
-            // from before it joined. A read of that space is what tells the caller.
-            for (peer, cursor) in remote {
-                // A remote resume opens a live stream. During recovery use explicit cursor
-                // reads; only local resumes can limit catch-up to stored data.
-                shared.journals.require_not_fail_closed()?;
-                let space = cursor.space;
-                let frame = Frame::wrap(
-                    frame.corr,
-                    &SessionResume {
-                        cursors: vec![cursor],
-                    },
-                )?;
-                match forward(shared, peer, space, session, frame, caller.probationary).await {
-                    Ok(answers) => {
-                        let unlike = |answer: &Frame| answer.open::<wire::Accepted>().is_err();
-                        match answers.into_iter().find(unlike) {
-                            Some(answer) => refused = Some(Ok(vec![answer])),
-                            None => resumed = true,
-                        }
-                    }
-                    Err(error) => refused = Some(Err(error)),
+            // from before it joined. A read of that space is what tells the caller. They are asked for
+            // side by side, so that the time does not add up what each one takes (§13.9).
+            let corr = frame.corr;
+            let resumes = resume
+                .cursors
+                .into_iter()
+                .map(|cursor| resume_space(shared, session, &caller, corr, cursor));
+            let mut resumes = futures::stream::iter(resumes.collect::<Vec<_>>()).buffered(RESUMES);
+            let (mut refused, mut resumed) = (None, false);
+            while let Some(result) = resumes.next().await {
+                match result? {
+                    Resumed::Yes => resumed = true,
+                    Resumed::No(answer) => refused = Some(answer),
                 }
             }
-            for (reach, cursor) in local {
-                let space = cursor.space;
-                // Deliveries need the outbox, so it is not held while a peer is asked.
-                let mut result = {
-                    let mut outbox = session.outbox.lock().await;
-                    outbox.subscribe(shared, session, cursor).await
-                };
-                if matches!(reach, Reach::Here) {
-                    result = unless_elsewhere(shared, &caller, space, result).await;
-                }
-                match result {
-                    Ok(()) => resumed = true,
-                    Err(error)
-                        if matches!(
-                            error.outcome(),
-                            Outcome::NotFound | Outcome::TargetUnavailable
-                        ) =>
-                    {
-                        refused = Some(Err(error));
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
+            held.refused |= refused.is_some();
             if let Some(refused) = refused
                 && !resumed
             {
@@ -3049,6 +3040,65 @@ where
         all_peers_answer(shared).await?;
     }
     Ok(frames)
+}
+
+/// What became of one space of a resume.
+enum Resumed {
+    Yes,
+    /// The answer, should no other space be resumed.
+    No(BrokerResult<Vec<Frame>>),
+}
+
+/// Resume the space of `cursor`, at this broker or toward its sequencer. An error ends the whole resume.
+async fn resume_space<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    session: &Session,
+    caller: &Caller,
+    corr: u64,
+    cursor: Cursor,
+) -> BrokerResult<Resumed>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let space = cursor.space;
+    let reach = match remote_space(shared, session, space).await {
+        Ok(reach) => reach,
+        Err(error) => return Ok(Resumed::No(Err(error))),
+    };
+    if let Reach::Peer(peer) = reach {
+        // A remote resume opens a live stream. During recovery use explicit cursor
+        // reads; only local resumes can limit catch-up to stored data.
+        shared.journals.require_not_fail_closed()?;
+        let cursors = vec![cursor];
+        let frame = Frame::wrap(corr, &SessionResume { cursors })?;
+        let answers = forward(shared, peer, space, session, frame, caller.probationary).await;
+        return Ok(match answers {
+            Ok(answers) => {
+                let unlike = |answer: &Frame| answer.open::<wire::Accepted>().is_err();
+                match answers.into_iter().find(unlike) {
+                    Some(answer) => Resumed::No(Ok(vec![answer])),
+                    None => Resumed::Yes,
+                }
+            }
+            Err(error) => Resumed::No(Err(error)),
+        });
+    }
+    // Deliveries need the outbox, so it is not held while a peer is asked.
+    let mut result = {
+        let mut outbox = session.outbox.lock().await;
+        outbox.subscribe(shared, session, cursor).await
+    };
+    if matches!(reach, Reach::Here) {
+        result = unless_elsewhere(shared, caller, space, result).await;
+    }
+    match result {
+        Ok(()) => Ok(Resumed::Yes),
+        Err(error) => match error.outcome() {
+            Outcome::NotFound | Outcome::TargetUnavailable => Ok(Resumed::No(Err(error))),
+            _ => Err(error),
+        },
+    }
 }
 
 /// Where a request about a space is answered (§18.1).
