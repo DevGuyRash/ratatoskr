@@ -975,6 +975,8 @@ impl Running {
                 .await
                 .reply,
         );
+        // Until it is answered, a post that was due may still go out.
+        let answered = self.fake.posts().len();
         let late = "said on Slack after the detach";
         if self.socket.is_some() {
             self.fake.slack_says("U0ANN", late, false);
@@ -982,11 +984,15 @@ impl Running {
         self.bob_says("after the detach").await;
         tokio::time::sleep(ROUND).await;
         assert!(!self.heard_texts().await.contains(&late.to_owned()));
-        let since: Vec<_> = self.fake.posts()[before..]
+        let since: Vec<_> = self.fake.posts()[answered..]
             .iter()
             .map(|post| post.text.clone())
             .collect();
-        assert!(since.is_empty(), "posted after the detach: {since:?}");
+        assert!(
+            since.is_empty(),
+            "posted after the detach was answered: {since:?}, and {} while it was not",
+            answered - before
+        );
     }
     /// Its attachment ended, so the bridge asks to leave, and somebody's device takes it out.
     async fn bridge_is_out(&self) {
