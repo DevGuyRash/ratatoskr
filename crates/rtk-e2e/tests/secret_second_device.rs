@@ -24,8 +24,14 @@ use support::{Daemon, WAIT};
 
 /// The tool's one request with the credential, on `device`.
 async fn uses(device: &Daemon, handle: SecretHandleId, origin: &str) -> Value {
+    runs(device, handle, origin, USE).await
+}
+const USE: &str =
+    "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"";
+
+/// The tool `script`, with the credential.
+async fn runs(device: &Daemon, handle: SecretHandleId, origin: &str, script: &str) -> Value {
     let mount = format!("CREDENTIAL={handle}@{origin}");
-    let script = "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"";
     rtk(
         device,
         &[
@@ -179,6 +185,23 @@ async fn a_credential_is_used_on_a_laptop_whose_clock_is_a_little_off() {
         let why = refused["reason"].as_str().unwrap();
         assert!(why.contains("clocks"), "{why}");
         assert_eq!(desk.api.authorized(), 1);
+
+        // So does whoever runs a tool that is at work when the clock goes wrong, between two uses.
+        clock.set_off(off);
+        let again = format!("{USE}; sleep 12; {USE}");
+        let goes_wrong = async {
+            while desk.api.authorized() < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            // The use that is under way is recorded first.
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+            clock.set_off(-120_000);
+        };
+        let (refused, ()) = tokio::join!(runs(&laptop, handle, &origin, &again), goes_wrong);
+        assert_eq!(refused["outcome"], "policy-input-stale", "{refused}");
+        let why = refused["reason"].as_str().unwrap();
+        assert!(why.contains("clocks"), "{why}");
+        assert_eq!(desk.api.authorized(), 2);
         drop(laptop);
         desk.stop().await;
     }
