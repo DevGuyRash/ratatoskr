@@ -1399,10 +1399,10 @@ impl Endpoint {
         }
     }
 
-    /// Join by the Welcome that `sender` answered `asked` with. `false` where the rules of this
-    /// device's controller do not allow that any more: this is all the device signs a refusal for, by
-    /// which it is removed (§4.3). Whatever else stands against the Welcome can be this machine's
-    /// clock, the log or somebody's card, and may pass. The device then tries again until the exchange
+    /// Join by the Welcome that `sender` answered `asked` with. `false` where a rule of this
+    /// device's controller forbids that ([`space::rules_out`]): this is all the device signs a refusal
+    /// for, by which it is removed (§4.3). Whatever else stands against the Welcome can be this
+    /// machine's clock, the log, somebody's card or a message on its way, and may pass. The device then tries again until the exchange
     /// lapses, and its inviter is told that it is not known to have joined.
     async fn join_by(
         &self,

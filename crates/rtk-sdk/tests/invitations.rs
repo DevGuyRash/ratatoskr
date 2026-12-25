@@ -2227,3 +2227,128 @@ async fn a_device_that_cannot_join_does_not_answer_for_the_others() {
     assert!(!team.is_in(BOB).await);
     team.close().await;
 }
+
+/// What stands against a space of Alice's for Bob only until the next message arrives.
+#[derive(Clone, Copy)]
+enum Passing {
+    /// He takes nobody he shares no space with, and she is out of the one they share.
+    Apart,
+    /// He takes nobody who holds a role that she was given.
+    Role,
+}
+/// Bob accepted an invitation of Alice's by hand. Her device added his, and before he reads his
+/// Welcome something about her changes for a moment in a space of Carol's that they are all in. His
+/// device removes nobody for that, and joins when it is over.
+async fn a_passing_state_is_waited_out(seed: u64, passing: Passing) {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(seed, 3).await;
+    let hers = team.space;
+    let carol = &team.members[CAROL];
+    let template = team.world.pki.template(SpaceTemplate::Team);
+    let shared = carol.endpoint.create_space(template, SpaceKind::Group);
+    let shared = shared.await.unwrap();
+    team.world
+        .publish(carol, &team.clients[CAROL], shared)
+        .await;
+    team.space = shared;
+    for who in [ALICE, BOB] {
+        team.invite(CAROL, who).await;
+        assert_eq!(team.settled(CAROL, who).await, IntroductionStatus::Accepted);
+        team.until("a join", async || team.is_in(who).await).await;
+    }
+    let abreast = async |team: &Team| team.at(BOB).await == team.at(CAROL).await;
+    sdk::eventually(&team.members[BOB].endpoint, async || abreast(&team).await).await;
+    let (ask, deny) = (ConsentDecision::Ask, ConsentDecision::Deny);
+    team.answer(BOB, ConsentAction::Admission, ask).await;
+    match passing {
+        Passing::Apart => team.answer(BOB, ConsentAction::Contact, deny).await,
+        Passing::Role => {
+            let bob = &team.members[BOB];
+            let held = bob.endpoint.consent_manifest(bob.principal).await;
+            let mut next = held.unwrap().unwrap().statement;
+            let role = ConsentSubject::Role {
+                space: shared,
+                role: "moderator".into(),
+            };
+            let global = ConsentScope::Global;
+            let admission = ConsentAction::Admission;
+            let rule =
+                ConsentRule::new(role, admission, deny, None, global, None, false, None, None);
+            next.rules.push(rule.unwrap());
+            team.narrow(BOB, next).await;
+        }
+    }
+
+    team.space = hers;
+    team.invite(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    team.pass(BOB).await.unwrap();
+    sdk::accept_from_airlock(&team.members[BOB], hers).await;
+    team.pass(BOB).await.unwrap();
+    team.until_alone(ALICE, async || team.size(ALICE).await == 2)
+        .await;
+    team.pass(ALICE).await.unwrap();
+
+    let moderators = async |team: &Team, before: u64, holders: &[usize]| {
+        let write = rtk_sdk::RoleWrite {
+            role: "moderator".into(),
+            expected: rtk_types::Generation(before),
+            rights: [rtk_policy::Right::new("invite").unwrap()].into(),
+            constraints: Default::default(),
+            holders: holders
+                .iter()
+                .map(|who| team.members[*who].principal)
+                .collect(),
+            parents: Vec::new(),
+            expires: None,
+            reason: "for a moment".into(),
+            stop: Default::default(),
+        };
+        let mutation = match before {
+            0 => rtk_sdk::RoleMutation::Create,
+            _ => rtk_sdk::RoleMutation::Edit,
+        };
+        let written = team.members[CAROL]
+            .endpoint
+            .write_role(shared, write, mutation);
+        let written = written.await.unwrap();
+        let accepted = team.clients[CAROL].wait_accepted(written, sdk::WAIT);
+        accepted.await.unwrap();
+    };
+    team.space = shared;
+    match passing {
+        Passing::Apart => team.remove(CAROL, ALICE).await,
+        Passing::Role => moderators(&team, 0, &[ALICE]).await,
+    }
+    sdk::eventually(&team.members[CAROL].endpoint, async || {
+        abreast(&team).await && (team.size(CAROL).await == 2) == matches!(passing, Passing::Apart)
+    })
+    .await;
+    team.space = hers;
+    assert!(team.pass(BOB).await.is_err(), "nothing stood against it");
+    team.nobody_goes_by(&[ALICE, BOB]).await;
+    assert!(!team.is_in(BOB).await);
+
+    team.space = shared;
+    match passing {
+        Passing::Apart => {
+            team.invite(CAROL, ALICE).await;
+            let again = async || team.size(BOB).await == 3;
+            team.until("her return", again).await;
+        }
+        Passing::Role => moderators(&team, 1, &[]).await,
+    }
+    team.space = hers;
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
+    team.say(BOB, &[ALICE]).await;
+    team.close().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_shares_no_space_with_the_inviter_for_a_moment_is_not_removed() {
+    a_passing_state_is_waited_out(7701, Passing::Apart).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_takes_nobody_of_a_role_is_not_removed_while_the_inviter_holds_it() {
+    a_passing_state_is_waited_out(7711, Passing::Role).await;
+}
