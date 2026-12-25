@@ -1768,6 +1768,7 @@ async fn resume<T: FrameTransport>(
         .filter(|(_, (due, _))| *due > now)
         .map(|(space, _)| *space)
         .collect();
+    let again: BTreeSet<SpaceId> = inflight.resume_later.keys().copied().collect();
     let initial_spaces = inflight.initial_spaces.clone();
     let mut cursors = endpoint
         .run(move |ctx| {
@@ -1801,29 +1802,34 @@ async fn resume<T: FrameTransport>(
                 }
                 let lost = crate::contradiction::lost_from(ctx.tx, record.space)?;
                 let after = read_from(record.cursor, record.joined_at, lost);
+                // All that is asked together gets one answer, which would hide that a partner's broker
+                // refused its space (§18.1).
+                let alone = again.contains(&record.space)
+                    || crate::sequencer::partner(ctx.tx, record.space)?.is_some();
                 cursors.push((
                     Cursor {
                         space: record.space,
                         after,
                     },
                     (record.cursor, record.joined_at),
+                    alone,
                 ));
             }
             Ok(cursors)
         })
         .await?;
     // One batch takes only so many frames. The others are still due at the next pass.
-    let mut alone = 0;
-    cursors.retain(|(cursor, _)| {
-        alone += usize::from(inflight.resume_later.contains_key(&cursor.space));
-        alone <= SEND_WINDOW || !inflight.resume_later.contains_key(&cursor.space)
+    let mut frames = 0;
+    cursors.retain(|(_, _, alone)| {
+        frames += usize::from(*alone);
+        !alone || frames <= SEND_WINDOW
     });
     if cursors.is_empty() && inflight.resumed {
         return Ok(());
     }
     // The first one says that this session listens, also when it names nothing.
     let first = !std::mem::replace(&mut inflight.resumed, true);
-    for (cursor, (held, joined_at)) in &cursors {
+    for (cursor, (held, joined_at), _) in &cursors {
         inflight.catching_up.insert(cursor.space, *held);
         inflight.subscribed.insert(cursor.space, *joined_at);
         inflight.read_after.insert(cursor.space, cursor.after);
@@ -1831,16 +1837,13 @@ async fn resume<T: FrameTransport>(
         // before. Resuming alone streams what is missing and never says so.
         inflight.read_next.insert(cursor.space, cursor.after);
     }
-    let (alone, together): (Vec<_>, Vec<_>) = cursors
-        .into_iter()
-        .map(|(cursor, _)| cursor)
-        .partition(|cursor| inflight.resume_later.contains_key(&cursor.space));
+    let (alone, together): (Vec<_>, Vec<_>) = cursors.into_iter().partition(|(_, _, alone)| *alone);
+    let cursor = |(cursor, _, _)| cursor;
+    let alone = alone.into_iter().map(cursor);
+    let together: Vec<_> = together.into_iter().map(cursor).collect();
     let together = (first || !together.is_empty()).then_some(together);
     let mut frames = Vec::new();
-    for cursors in together
-        .into_iter()
-        .chain(alone.into_iter().map(|cursor| vec![cursor]))
-    {
+    for cursors in together.into_iter().chain(alone.map(|cursor| vec![cursor])) {
         let corr = session.corr();
         let spaces = cursors.iter().map(|cursor| cursor.space).collect();
         inflight.resumes.insert(corr, spaces);

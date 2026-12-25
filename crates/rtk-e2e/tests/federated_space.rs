@@ -8,10 +8,10 @@ mod common;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
 
-use common::peers::{PeerCa, Site, wait_peered};
+use common::peers::{FakePeer, PeerCa, Site, wait_peered};
 use common::{Backend, Env, Start};
 use rtk_broker::TrustAnchor;
-use rtk_broker::federation::Peer;
+use rtk_broker::federation::{Peer, PeerMessage};
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_sdk::{BrokerClient, SpaceKind};
 use rtk_types::{HasOutcome, Outcome, SpaceId};
@@ -89,6 +89,7 @@ struct World {
     b: Option<common::TestBroker>,
     /// How A's and B's broker are started, and with whom each peers.
     sites: Option<[(Site, Peer); 2]>,
+    ca: PeerCa,
 }
 
 impl World {
@@ -124,6 +125,7 @@ impl World {
             a: Some(a),
             b: Some(b),
             sites: Some([(a_site, b_peer), (b_site, a_peer)]),
+            ca,
         }
     }
 
@@ -142,6 +144,7 @@ impl World {
             a: Some(a),
             b: None,
             sites: None,
+            ca: PeerCa::new(),
         }
     }
 
@@ -158,7 +161,7 @@ impl World {
     }
 
     fn bobs(&self) -> &common::TestBroker {
-        self.b.as_ref().unwrap_or(self.alices())
+        self.b.as_ref().unwrap_or_else(|| self.alices())
     }
 
     /// Start A's (0) or B's (1) broker again at `address`.
@@ -193,7 +196,7 @@ impl World {
             .collect()
     }
 
-    async fn close(self, seats: [Seat; 2]) {
+    async fn close(self, seats: impl IntoIterator<Item = Seat>) {
         for seat in seats {
             seat.client.close().await;
         }
@@ -800,6 +803,110 @@ async fn a_commit_a_partners_server_answers_too_late_is_made_once() {
     .await;
     has(&bob, space, &["from one org", "a new epoch", "for me too"]).await;
     world.close([alice, bob]).await;
+}
+
+/// Bob is in two spaces at A's broker, which refuses to stream one of them when he comes back and still
+/// reads it to him. His device asks for that one again, though the other was taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partners_space_refused_beside_another_is_asked_for_again() {
+    logged();
+    // The broker with the lower ID dials, and the scripted one can only do that.
+    let mut world = World::peered().await;
+    while let Some([(a, _), (b, _)]) = &world.sites
+        && a.id() > b.id()
+    {
+        world.close([]).await;
+        world = World::peered().await;
+    }
+    let (alice, bob, refused) = together(&world, true).await;
+    let kind = SpaceKind::Group;
+    let other = opened(&world, &alice, rtk_policy::SpaceTemplate::Team, kind).await;
+    joins(&alice, &bob, other).await;
+    bob.client.close().await;
+    alice.client.close().await;
+    world.a.take().unwrap().stop().await;
+
+    // From here on a scripted broker with A's key and certificate answers for A.
+    let [(a_site, _), (b_site, _)] = world.sites.as_ref().unwrap();
+    let key = broker_key(&a_site.seed);
+    let mut a = FakePeer::connect(b_site, &world.ca, &a_site.cert, key, None).await;
+    wait_peered(world.bobs(), a.id).await;
+    let bobs = client(&world.env, &world.b_pki, &bob.member, world.bobs().addr);
+    let bobs = std::sync::Arc::new(bobs);
+    // As his daemon does. A tells him nothing of its feeds, as one that removed him somewhere, so he
+    // reads on without them.
+    let follower = tokio::spawn({
+        let bobs = bobs.clone();
+        async move {
+            bobs.connected(sdk::WAIT).await.unwrap();
+            bobs.refresh_authority().await.unwrap();
+            loop {
+                let _ = bobs.follow_partners().await;
+                bobs.flush();
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+    });
+    let mut resumed = std::collections::BTreeMap::<SpaceId, u32>::new();
+    let deadline = tokio::time::Instant::now() + sdk::WAIT;
+    while resumed.get(&refused) < Some(&2) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "asked for {resumed:?}"
+        );
+        let message = a.recv(std::time::Duration::from_secs(1)).await;
+        a.send(&PeerMessage::Ping).await;
+        let answer = match message {
+            Some(PeerMessage::Locate { id, space, .. }) => PeerMessage::Located {
+                id,
+                relays: [refused, other].contains(&space).then_some(0),
+            },
+            Some(PeerMessage::Request {
+                id, space, frame, ..
+            }) => {
+                let refusal = |outcome| {
+                    let refusal = rtk_proto::Refused { outcome };
+                    rtk_proto::Frame::wrap(frame.corr, &refusal).unwrap()
+                };
+                let answer = if frame.is::<rtk_proto::SessionResume>() {
+                    let times = resumed.entry(space).or_default();
+                    *times += 1;
+                    match space == refused && *times == 1 {
+                        true => refusal(Outcome::TargetUnavailable),
+                        false => rtk_proto::Frame::wrap(
+                            frame.corr,
+                            &rtk_broker::wire::Accepted {
+                                seq: None,
+                                data: None,
+                            },
+                        )
+                        .unwrap(),
+                    }
+                } else if let Ok(read) = frame.open::<rtk_proto::CursorRead>() {
+                    let end = rtk_proto::CursorEnd {
+                        space,
+                        through: read.after,
+                    };
+                    rtk_proto::Frame::wrap(frame.corr, &end).unwrap()
+                } else {
+                    refusal(Outcome::NotFound)
+                };
+                PeerMessage::Response {
+                    id,
+                    frames: vec![answer],
+                }
+            }
+            _ => continue,
+        };
+        a.send(&answer).await;
+    }
+    // The one that was taken is not asked for again.
+    assert_eq!(resumed.get(&other), Some(&1));
+    follower.abort();
+    let _ = follower.await;
+    std::sync::Arc::into_inner(bobs).unwrap().close().await;
+    drop(a);
+    world.close([]).await;
 }
 
 /// Bob's program starts again on what it kept, and compares that with his own broker.
