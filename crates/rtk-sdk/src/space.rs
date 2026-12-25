@@ -3590,18 +3590,15 @@ fn consider_by(
             let waiting = ctx
                 .tx
                 .scan_after::<AirlockEntry>(kind::AIRLOCK, &[], None, 128)?;
-            // Behind one bridge stands everybody on its platform. They leave room for others.
-            let bridged = |told: &Invitation| {
-                told.inviter == invitation.statement.inviter
-                    && matches!(told.group.membership, MembershipLock::BridgedPair { .. })
-            };
+            // Behind one bridge stands everybody on its platform. They leave room for others, whatever
+            // kind of space the bridge says it invites into.
+            let inviter = invitation.statement.inviter;
+            let of_inviter = waiting
+                .iter()
+                .filter(|(_, held)| held.invitation.statement.inviter == inviter)
+                .count();
             if waiting.len() >= 128
-                || bridged(&invitation.statement)
-                    && waiting
-                        .iter()
-                        .filter(|(_, held)| bridged(&held.invitation.statement))
-                        .count()
-                        >= MAX_ASKED_THROUGH_A_BRIDGE
+                || of_inviter >= MAX_ASKED_THROUGH_A_BRIDGE && may_be_a_bridge(ctx, inviter)?
             {
                 return Err(Outcome::Overloaded.into());
             }
@@ -3867,9 +3864,17 @@ fn burn(ctx: &Ctx<'_>, key: &[u8], entry: &AirlockEntry) -> Result<()> {
     ctx.tx.delete(kind::AIRLOCK, key)
 }
 
-/// Conversations through one bridge that wait in the airlock at once. The bridge's other invitations
-/// wait outside until one of these is decided or ends.
+/// Invitations of one bridge that wait in the airlock at once. Its others wait outside until one of
+/// these is decided or ends.
 const MAX_ASKED_THROUGH_A_BRIDGE: usize = 16;
+
+/// Whether many people may stand behind `inviter`: a service, by the credential its organization
+/// signed, or whoever is attached as a bridge to a space of this device.
+fn may_be_a_bridge(ctx: &Ctx<'_>, inviter: PrincipalId) -> Result<bool> {
+    let kind = facts::load(ctx.tx, inviter)?.map(|facts| facts.credential.statement.kind);
+    Ok(kind == Some(rtk_proto::PrincipalKind::Service)
+        || crate::bridge_approval::is_attached(ctx, inviter)?)
+}
 
 /// When an invitation ends that was declined in the airlock, by its digest.
 const DECLINED: &str = "invitation-declined";

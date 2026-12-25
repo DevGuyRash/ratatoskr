@@ -30,6 +30,54 @@ use rtk_types::{
 use rtk_webhooks::workers::{WorkerLimits, Workers};
 use std::{collections::BTreeSet, sync::Arc};
 
+/// `member` is asked about everybody who wants to reach them or to have them in a space.
+pub async fn is_asked(member: &sdk::Member, pki: &sdk::Pki) {
+    let ask = |action| {
+        let until = pki.now().saturating_add(DurationMs::from_days(29));
+        ConsentRule::new(
+            ConsentSubject::Anyone,
+            action,
+            ConsentDecision::Ask,
+            None,
+            ConsentScope::Global,
+            Some(until),
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let rules = [ConsentAction::Contact, ConsentAction::Admission].map(ask);
+    let kept = [ConsentAction::Dispatch, ConsentAction::Wake];
+    member.narrow_consent(pki, rules.into(), &kept).await;
+}
+/// `host` invites `member` into `count` ordinary groups. How many of these wait for their answer; the
+/// others found too many waiting.
+pub async fn group_invitations_held(
+    host: &sdk::Member,
+    member: &sdk::Member,
+    pki: &sdk::Pki,
+    count: usize,
+) -> usize {
+    let mut held = 0;
+    for _ in 0..count {
+        let team = pki.template(rtk_policy::SpaceTemplate::Team);
+        let space = host.endpoint.create_space(team, rtk_sdk::SpaceKind::Group);
+        let space = space.await.unwrap();
+        let invitation = host
+            .endpoint
+            .invite_before_publishing(space, member.principal)
+            .await
+            .unwrap();
+        match member.endpoint.consider_invitation(invitation).await {
+            Ok(rtk_sdk::JoinDecision::Held { .. }) => held += 1,
+            Err(error) => assert_eq!(rtk_types::HasOutcome::outcome(&error), Outcome::Overloaded),
+            Ok(other) => panic!("{other:?}"),
+        }
+    }
+    held
+}
+
 pub static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub const OPERATOR: &str = "Acme Bridges";
 pub const BOB_HANDLE: &str = "bob@test.example";

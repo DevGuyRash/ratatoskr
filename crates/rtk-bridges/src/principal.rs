@@ -412,7 +412,10 @@ async fn last_invitations(
                 invitation,
             } if only_bridge(record.sender, bridge).is_ok()
                 && invitation.statement.invitee == me
-                && invitation.statement.space == pair =>
+                && invitation.statement.space == pair
+                && matches!(&invitation.statement.policy.kind, rtk_sdk::SpaceKind::BridgedPair {
+                    bridge: through, counterpart, ..
+                } if (*through, *counterpart) == (bridge, me)) =>
             {
                 let answered = answered.contains(&invitation);
                 Some((registration, (pair, invitation, answered)))
@@ -517,8 +520,6 @@ pub async fn serve_pairs(
 ) -> Result<PairReport> {
     let mut report = PairReport::default();
     let invited = last_invitations(endpoint, space, bridge).await?;
-    // No more is put before this principal in this pass. What they are not asked now waits.
-    let mut full = false;
     for (registration, (pair, invitation, answered)) in &invited {
         let (registration, pair, answered) = (*registration, *pair, *answered);
         let invitation = invitation.clone();
@@ -567,7 +568,6 @@ pub async fn serve_pairs(
                 }
             }
             Some(_) => continue,
-            None if full => continue,
             None => {
                 // If a standing rule about contact takes it, nobody is told where their words go, and
                 // they cross only if the manifest opts in to this bridge.
@@ -584,10 +584,8 @@ pub async fn serve_pairs(
                         report.held.push(registration);
                         Considered::Held
                     }
-                    Err(Error(Outcome::Overloaded)) => {
-                        full = true;
-                        continue;
-                    }
+                    // Enough waits before this principal. This one stays outside until there is room.
+                    Err(Error(Outcome::Overloaded)) => continue,
                     Err(Error(Outcome::DeclinedByRecipientPolicy)) => {
                         send(
                             endpoint,

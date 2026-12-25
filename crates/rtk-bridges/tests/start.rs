@@ -874,6 +874,36 @@ async fn many_strangers_world() {
     assert_eq!(j.counterpart(carol).await.held.len(), 16);
     // The other two wait and hold up nothing.
     assert_eq!(j.counterpart(carol).await, Default::default());
+    // What her rules decide needs no place, so it does not wait behind the other one.
+    let mut pairs = std::collections::BTreeMap::new();
+    for said in j.read_by_the_bridge().await {
+        if let Dialogue::PairInvitation {
+            registration,
+            space,
+            ..
+        } = said
+        {
+            pairs.insert(registration, space);
+        }
+    }
+    let waiting = carol.endpoint.airlock().await.unwrap();
+    pairs.retain(|_, pair| waiting.iter().all(|item| item.space != *pair));
+    let (last, pair) = pairs.pop_last().unwrap();
+    assert_eq!(pairs.len(), 1);
+    let refuse = ConsentRule::new(
+        ConsentSubject::Anyone,
+        ConsentAction::Contact,
+        ConsentDecision::Deny,
+        None,
+        ConsentScope::Space(pair),
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    also(carol, refuse).await;
+    assert_eq!(j.counterpart(carol).await.declined, [last]);
     let before = carol.endpoint.airlock().await.unwrap();
     assert_eq!(before.len(), 16);
     let refused = before[0].space;
@@ -885,6 +915,54 @@ async fn many_strangers_world() {
     let after = carol.endpoint.airlock().await.unwrap();
     assert_eq!(after.len(), 16);
     assert!(after.iter().all(|item| item.space != refused));
+}
+
+/// Nor can the bridge by inviting them into groups of its own. Others still reach them then, and a
+/// colleague has no such limit.
+#[test]
+fn a_bridge_does_not_fill_a_persons_airlock_with_groups() {
+    world::on_large_stack(groups_world);
+}
+async fn groups_world() {
+    let _serial = SERIAL.lock().await;
+    let j = Journey::new().await;
+    let (bridge, alice, carol) = (&j.s.member, &j.s.alice, &j.s.carol);
+    let pki = &j.s.world.pki;
+    world::is_asked(carol, pki).await;
+    let held = async |host, count| world::group_invitations_held(host, carol, pki, count).await;
+    assert_eq!(held(bridge, 18).await, 16);
+    assert_eq!(held(alice, 18).await, 18);
+}
+
+/// The bridge offers a conversation through itself, and nothing else in its place.
+#[test]
+fn a_group_is_not_taken_for_a_conversation_through_the_bridge() {
+    world::on_large_stack(not_a_pair_world);
+}
+async fn not_a_pair_world() {
+    let _serial = SERIAL.lock().await;
+    let j = Journey::new().await;
+    let (bridge, carol, pki) = (&j.s.member.endpoint, &j.s.carol, &j.s.world.pki);
+    world::is_asked(carol, pki).await;
+    let team = pki.template(rtk_policy::SpaceTemplate::Team);
+    let group = bridge.create_space(team, rtk_sdk::SpaceKind::Group);
+    let group = group.await.unwrap();
+    let invitation = bridge.invite_before_publishing(group, carol.principal);
+    let offered = Dialogue::PairInvitation {
+        registration: rtk_types::RegistrationId::from_bytes([77; 16]),
+        space: group,
+        invitation: invitation.await.unwrap(),
+    };
+    let sent = rtk_bridges::dialogue::send(bridge, &j.s.m, j.s.space, &offered).await;
+    sent.unwrap();
+    let said = bridge.space_info(j.s.space).await.unwrap().cursor;
+    until(&carol.endpoint, || async {
+        let read = carol.endpoint.space_info(j.s.space).await.unwrap().cursor;
+        (read >= said).then_some(())
+    })
+    .await;
+    assert_eq!(j.counterpart(carol).await, Default::default());
+    assert!(carol.endpoint.airlock().await.unwrap().is_empty());
 }
 
 /// One account cannot go on asking, and what it is told then says nothing of whom it asks for.

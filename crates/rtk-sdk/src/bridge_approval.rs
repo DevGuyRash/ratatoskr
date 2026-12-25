@@ -1008,6 +1008,14 @@ pub(crate) fn standing(
     Ok(standing)
 }
 
+/// Whether `principal` is attached as a bridge to any space this device knows.
+pub(crate) fn is_attached(ctx: &crate::endpoint::Ctx<'_>, principal: PrincipalId) -> Result<bool> {
+    let rows = ctx.tx.scan::<HeldAttachment>(ANNOUNCED, &[])?;
+    Ok(rows
+        .iter()
+        .any(|(_, row)| row.attachment.bridge == principal && row.stands(ctx.now)))
+}
+
 /// Whether `member` was let into `space` for an attachment that ended, by whatever ended it, while no
 /// other stands for it (PRD §17.6). One that this endpoint cannot judge now may stand. How a member
 /// came in that this endpoint did not see come is left to those who did ([`crate::let_in`]), and a
