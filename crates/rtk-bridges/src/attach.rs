@@ -368,7 +368,8 @@ pub struct Answer {
 }
 
 /// Invite the bridge endpoint and leave the invitation for it at the broker. The bridge
-/// answers with a signed offer of its own consent; nothing is admitted by this call.
+/// answers with a signed offer of its own consent; nothing is admitted by this call. Repeating it
+/// leaves the same invitation, unless that one ended meanwhile.
 ///
 /// The bridge may never have met this endpoint, so the invitation says who made it: `kt` is where
 /// this endpoint reads what the log shows of itself.
@@ -383,25 +384,141 @@ pub async fn invite(
         .bridge()
         .await?
         .ok_or(Error(Outcome::NotFound))?;
-    let invitation = endpoint
-        .invite_handoff(kt, config.space, bridge)
+    let left = match open_invitation(endpoint, registration).await? {
+        Some(left) => left,
+        None => {
+            let handoff = endpoint
+                .invite_handoff(kt, config.space, bridge)
+                .await
+                .map_err(mapped)?;
+            let left = Left {
+                handoff,
+                sent: false,
+            };
+            registration.put(INVITATION, left.clone()).await?;
+            left
+        }
+    };
+    let submit = rtk_broker::wire::BridgeHandoffSubmit {
+        space: config.space,
+        registration: config.id,
+        invitation: Some(rtk_codec::to_vec(&left.handoff).map_err(malformed)?),
+        offer: None,
+        welcome: None,
+        recipient: Some(bridge),
+    };
+    rtk_env::failpoint!("bridge.attach.inviting").map_err(|_| Error(Outcome::TargetUnavailable))?;
+    let sent: rtk_sdk::Result<rtk_broker::wire::Accepted> = client.request(&submit, WAIT).await;
+    match sent {
+        // The bridge has answered already, so an earlier one had arrived.
+        Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::CasConflict => {}
+        sent => drop(sent.map_err(mapped)?),
+    }
+    registration
+        .put(INVITATION, Left { sent: true, ..left })
         .await
-        .map_err(mapped)?;
-    let _: rtk_broker::wire::Accepted = client
-        .request(
-            &rtk_broker::wire::BridgeHandoffSubmit {
-                space: config.space,
-                registration: config.id,
-                invitation: Some(rtk_codec::to_vec(&invitation).map_err(malformed)?),
-                offer: None,
-                welcome: None,
-                recipient: Some(bridge),
-            },
-            WAIT,
-        )
+}
+
+/// The invitation of an attachment's bridge, as its attacher keeps it.
+const INVITATION: &str = "attachment-invitation";
+#[derive(Clone, Serialize, Deserialize)]
+struct Left {
+    handoff: rtk_sdk::JoinHandoff,
+    /// The broker has it.
+    sent: bool,
+}
+
+/// The invitation made for the bridge of `registration`, while it can still let the bridge in.
+async fn open_invitation(
+    endpoint: &rtk_sdk::Endpoint,
+    registration: &Registration,
+) -> Result<Option<Left>> {
+    let Some(left) = registration.get::<Left>(INVITATION).await? else {
+        return Ok(None);
+    };
+    let rtk_sdk::JoinHandoff::Invitation(invitation, _) = &left.handoff else {
+        return Ok(None);
+    };
+    let open = endpoint.invitation_is_open(invitation).await;
+    Ok(open.map_err(mapped)?.then_some(left))
+}
+
+/// Take the attachment of `registration`, whose bridge is not in the space yet, one step further:
+/// invite the bridge if no invitation of it waits at the broker, let it in once it answered, and find
+/// it in the space if it came there otherwise. Whoever attached the bridge does this until it returns
+/// `true`: the bridge is in.
+pub async fn drive(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    kt: Option<&rtk_sdk::KtSource>,
+    store: &BridgeStore,
+    registration: &Registration,
+) -> Result<bool> {
+    let space = registration.config().space;
+    // One call admits every bridge that has answered in the space. A fault with another one's answer
+    // does not hold up this one.
+    let offers = admit_offers(endpoint, client, kt, store, space).await;
+    if registration.admitted().await? {
+        return Ok(true);
+    }
+    // This device stopped while it let the bridge in: before the Welcome was left, or just after.
+    if let Some(invitation) = registration.get(ADMITTING).await?
+        && let Some(begun) = under_way(endpoint, &invitation).await?
+    {
+        let_in(endpoint, client, registration, &invitation, begun).await?;
+        return Ok(true);
+    }
+    let bridge = registration
+        .bridge()
+        .await?
+        .ok_or(Error(Outcome::NotFound))?;
+    let info = endpoint.space_info(space).await.map_err(mapped)?;
+    if info.members.contains(&bridge) {
+        // One that is on its way out, as after a detach, is let in again when it is out.
+        if endpoint.is_departing(space, bridge).await.map_err(mapped)? {
+            return Ok(false);
+        }
+        registration.put(FOUND_INSIDE, true).await?;
+        registration.mark_admitted().await?;
+        return Ok(true);
+    }
+    offers?;
+    if !open_invitation(endpoint, registration)
+        .await?
+        .is_some_and(|left| left.sent)
+    {
+        invite(endpoint, client, kt, registration).await?;
+    }
+    Ok(false)
+}
+
+/// The bridge was in the space before its attachment needed it there: a member before, or let in for
+/// another attachment.
+const FOUND_INSIDE: &str = "attachment-found-inside";
+/// Whether the bridge of `registration` was in the space already, and not let in for this attachment. The
+/// end of the attachment leaves it there.
+pub async fn found_inside(registration: &Registration) -> Result<bool> {
+    Ok(registration.get(FOUND_INSIDE).await?.unwrap_or(false))
+}
+
+/// Whether the space would still take the attachment of `registration` if it were announced now.
+pub async fn still_approved(
+    endpoint: &rtk_sdk::Endpoint,
+    registration: &Registration,
+) -> Result<bool> {
+    let bridge = registration
+        .bridge()
+        .await?
+        .ok_or(Error(Outcome::NotFound))?;
+    let Some(approved) = registration.approved().await? else {
+        return Ok(false);
+    };
+    let declaration = registration.declaration()?;
+    let attachment = attachment_of(&declaration, bridge, approved.reach_bound)?;
+    endpoint
+        .approval_still_counts(registration.config().space, attachment, approved.approval)
         .await
-        .map_err(mapped)?;
-    Ok(())
+        .map_err(mapped)
 }
 
 /// Admit every bridge that has answered an invitation of this endpoint in `space`, through the
@@ -455,6 +572,10 @@ async fn admit_offer(
     bytes: &[u8],
 ) -> Result<bool> {
     held.admit(endpoint.now()).await?;
+    // Nobody is let in for an attachment that the space would not take.
+    if !still_approved(endpoint, held).await? {
+        return Ok(false);
+    }
     let Answer { offer, card } = rtk_codec::from_slice(bytes).map_err(malformed)?;
     let bridge = held.bridge().await?.ok_or(Error(Outcome::NotFound))?;
     let invitation = &offer.invitation.statement;
@@ -471,32 +592,16 @@ async fn admit_offer(
             if endpoint.is_known_person(bridge).await.map_err(mapped)? {
                 return Err(Outcome::PolicyDenied.into());
             }
+            held.put(ADMITTING, invitation.clone()).await?;
             begin_admission(endpoint, client, kt, offer).await?
         }
     };
-    let welcome = finish_admission(endpoint, client, begun).await?;
-    boundary("bridge.attach.added")?;
-    let (space, id) = (held.config().space, held.config().id);
-    endpoint
-        .note_let_in(space, id, bridge)
-        .await
-        .map_err(mapped)?;
-    let submit = rtk_broker::wire::BridgeHandoffSubmit {
-        space: held.config().space,
-        registration: held.config().id,
-        invitation: None,
-        offer: None,
-        welcome: Some(rtk_codec::to_vec(&welcome).map_err(malformed)?),
-        recipient: None,
-    };
-    let _: rtk_broker::wire::Accepted = client.request(&submit, WAIT).await.map_err(mapped)?;
-    held.mark_admitted().await?;
-    endpoint
-        .forget_native_admission(&invitation)
-        .await
-        .map_err(mapped)?;
+    let_in(endpoint, client, held, &invitation, begun).await?;
     Ok(true)
 }
+
+/// The invitation by which an attacher lets the bridge in, from before that begins.
+const ADMITTING: &str = "attachment-admitting";
 
 /// The admission begun with `invitation`, unless the broker refused it for good.
 pub(crate) async fn under_way(
@@ -520,6 +625,98 @@ pub(crate) async fn has_failed(
         status.map_err(mapped)?,
         rtk_sdk::OutboxStatus::Failed(_)
     ))
+}
+
+/// Finish the admission `begun` of the bridge of `held`, and leave its Welcome at the broker. What was
+/// done before is not done again, so whoever stopped in between repeats it.
+async fn let_in(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    held: &Registration,
+    invitation: &rtk_proto::Signed<rtk_sdk::Invitation>,
+    begun: rtk_sdk::PendingAdmission,
+) -> Result<()> {
+    let welcome = finish_admission(endpoint, client, begun).await?;
+    boundary("bridge.attach.added")?;
+    let (space, bridge) = (held.config().space, invitation.statement.invitee);
+    endpoint
+        .note_let_in(space, held.config().id, bridge)
+        .await
+        .map_err(mapped)?;
+    let submit = rtk_broker::wire::BridgeHandoffSubmit {
+        space: held.config().space,
+        registration: held.config().id,
+        invitation: None,
+        offer: None,
+        welcome: Some(rtk_codec::to_vec(&welcome).map_err(malformed)?),
+        recipient: None,
+    };
+    let _: rtk_broker::wire::Accepted = client.request(&submit, WAIT).await.map_err(mapped)?;
+    boundary("bridge.attach.welcomed")?;
+    let heard = endpoint.heard_from(space, bridge).await.map_err(mapped)?;
+    let welcomed = Welcomed {
+        at: endpoint.now(),
+        heard,
+    };
+    held.put(WELCOMED, welcomed).await?;
+    held.mark_admitted().await?;
+    endpoint
+        .forget_native_admission(invitation)
+        .await
+        .map_err(mapped)
+}
+
+/// When a bridge's Welcome was left at the broker, and how much the space had heard of the bridge.
+const WELCOMED: &str = "attachment-welcomed";
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Welcomed {
+    at: Timestamp,
+    heard: u64,
+}
+
+/// Whoever attached a bridge with a version before this one did not write down whom the attachment let
+/// in. Its bridge is in and the attachment stands: note that it was for this one. Once is enough. Should
+/// this device lose later what it knew, somebody else may have let the agent in since.
+pub async fn note_from_before(
+    endpoint: &rtk_sdk::Endpoint,
+    registration: &Registration,
+) -> Result<()> {
+    if registration.get::<Welcomed>(WELCOMED).await?.is_some()
+        || found_inside(registration).await?
+        || registration.get(NOTED).await? == Some(true)
+    {
+        return Ok(());
+    }
+    let bridge = registration
+        .bridge()
+        .await?
+        .ok_or(Error(Outcome::NotFound))?;
+    let (space, id) = (registration.config().space, registration.config().id);
+    endpoint
+        .note_let_in(space, id, bridge)
+        .await
+        .map_err(mapped)?;
+    registration.put(NOTED, true).await
+}
+const NOTED: &str = "attachment-noted";
+
+/// Whether the bridge of `registration` was let in and will not come any more: it said nothing, and
+/// the broker keeps its Welcome no longer.
+pub async fn never_came(endpoint: &rtk_sdk::Endpoint, registration: &Registration) -> Result<bool> {
+    let Some(welcomed) = registration.get::<Welcomed>(WELCOMED).await? else {
+        return Ok(false);
+    };
+    let kept = rtk_broker::wire::BRIDGE_HANDOFF_KEPT;
+    if endpoint.now() < welcomed.at.saturating_add(kept) {
+        return Ok(false);
+    }
+    let bridge = registration
+        .bridge()
+        .await?
+        .ok_or(Error(Outcome::NotFound))?;
+    let space = registration.config().space;
+    let heard = endpoint.heard_from(space, bridge).await;
+    Ok(heard.map_err(mapped)? <= welcomed.heard)
 }
 
 /// Seal the attachment's announcement into the space, once the bridge is a member that can
@@ -561,6 +758,39 @@ pub async fn publish(
     Ok(())
 }
 
+/// The attachment of `registration` is over: whom it let in has to leave. This device may have stopped
+/// between letting the bridge in and noting it, or the broker may take the admission only now, so
+/// whoever attached the bridge repeats this until the bridge is out.
+pub async fn over(endpoint: &rtk_sdk::Endpoint, registration: &Registration) -> Result<()> {
+    let (space, id) = (registration.config().space, registration.config().id);
+    let mut noted = None;
+    if let Some(invitation) = registration
+        .get::<rtk_proto::Signed<rtk_sdk::Invitation>>(ADMITTING)
+        .await?
+        && let Some(begun) = under_way(endpoint, &invitation).await?
+        && let rtk_sdk::OutboxStatus::Accepted { .. } =
+            endpoint.outbox_status(begun.commit).await.map_err(mapped)?
+    {
+        endpoint
+            .note_let_in(space, id, invitation.statement.invitee)
+            .await
+            .map_err(mapped)?;
+        noted = Some(invitation);
+    }
+    endpoint
+        .note_attachment_over(space, id)
+        .await
+        .map_err(mapped)?;
+    // Whoever invites the same agent by hand from now on is not undone by this.
+    if let Some(invitation) = noted {
+        endpoint
+            .forget_native_admission(&invitation)
+            .await
+            .map_err(mapped)?;
+    }
+    Ok(())
+}
+
 /// Detach: journal-first. Once this returns the authority journal records the removal; the
 /// bridge endpoint observes it before its next post, and queued work never reaches the platform.
 /// The members read what the bridge seals and none of them reads that journal, so the caller then
@@ -577,16 +807,16 @@ pub async fn detach(
         registration.config().id,
     );
     registration.remove(&journal).await?;
-    endpoint
-        .note_attachment_over(registration.config().space, registration.config().id)
-        .await
-        .map_err(mapped)?;
-    // Nothing the bridge still answers lets it in. Should it be coming in right now, it leaves again.
-    if let Some(bridge) = registration.bridge().await? {
-        match endpoint
-            .end_invitations(registration.config().space, bridge)
-            .await
-        {
+    over(endpoint, registration).await?;
+    // Nothing the bridge still answers for this attachment lets it in. Should it be coming in right
+    // now, it leaves again. Another attachment of the same bridge has an invitation of its own.
+    let left = registration.get::<Left>(INVITATION).await?;
+    let invited = left.and_then(|left| match left.handoff {
+        rtk_sdk::JoinHandoff::Invitation(invitation, _) => Some(invitation),
+        _ => None,
+    });
+    for invitation in invited.iter().chain(&registration.get(ADMITTING).await?) {
+        match endpoint.end_invitation(invitation).await {
             Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::CasConflict => {}
             ended => ended.map_err(mapped)?,
         }

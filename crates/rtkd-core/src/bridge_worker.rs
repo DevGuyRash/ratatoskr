@@ -174,6 +174,7 @@ async fn keep(
         let attacher = (record.owner, endpoint.device());
         record.removed = rtk_bridges::bridge::journal_ended(client, space, id, attacher).await?;
     }
+    let registration = Registration::open(store.clone(), id).await?;
     if record.removed {
         if enabled::end_in_space(endpoint, record)
             .await
@@ -181,27 +182,27 @@ async fn keep(
         {
             client.flush();
         }
-        endpoint
-            .note_attachment_over(space, id)
-            .await
-            .map_err(refused)?;
+        attach::over(endpoint, &registration).await?;
         take_out(endpoint, client, record).await;
         return Ok(());
     }
-    let registration = Registration::open(store.clone(), id).await?;
+    let mut over = None;
     if !record.admitted {
-        // One call admits every bridge that has answered in the space. A fault with another one's
-        // answer does not hold up this one.
-        let offers = attach::admit_offers(endpoint, client, kt, store, space).await;
-        record.admitted = registration.admitted().await?;
-        if !record.admitted {
-            offers?;
-            return Ok(());
+        // Nobody is let in for an attachment that the space would not take. One that this daemon had
+        // begun to let in is taken out again.
+        if attach::still_approved(endpoint, &registration).await? {
+            let driven = attach::drive(endpoint, client, kt, store, &registration).await;
+            record.admitted = registration.admitted().await?;
+            if !record.admitted {
+                return driven.map(drop);
+            }
+            rtk_env::failpoint!("bridge.worker.admitted")
+                .map_err(|_| rtk_bridges::Error(rtk_types::Outcome::TargetUnavailable))?;
+        } else {
+            over = Some(NOT_TAKEN);
         }
-        rtk_env::failpoint!("bridge.worker.admitted")
-            .map_err(|_| rtk_bridges::Error(rtk_types::Outcome::TargetUnavailable))?;
     }
-    if !record.announced {
+    if over.is_none() && !record.announced {
         use rtk_sdk::OutboxStatus::{Accepted, Failed, Held, Queued};
         let status = match record.announcing {
             Some(queued) => endpoint.outbox_status(queued).await.ok(),
@@ -221,29 +222,26 @@ async fn keep(
             }
         }
     }
-    if enabled::stands(endpoint, record).await.map_err(refused)? {
+    if over.is_none() && enabled::stands(endpoint, record).await.map_err(refused)? {
         record.stood = true;
-        // An attachment from before this version did not say whom it let in.
-        return endpoint
-            .note_let_in(space, id, record.attachment.bridge)
-            .await
-            .map_err(refused);
+        if !attach::never_came(endpoint, &registration).await? {
+            return attach::note_from_before(endpoint, &registration).await;
+        }
+        over = Some(NEVER_CAME);
     }
     // The journal does not go on naming an attachment that nobody else has. Whoever made it reads
     // why in their list, and attaches anew.
     attach::detach(endpoint, client, &registration).await?;
     record.removed = true;
-    record.withdrawn = Some(
-        if record.stood {
-            "This attachment ended by itself: it ran out, you lost the right to attach bridges, or the bridge left the space. Attach the bridge again to go on using it."
-        } else {
-            "The space did not take this attachment, and nothing was ever carried over it. Its approval was no longer good when the bridge had joined: an approval counts for ten minutes, and an approver who left does not count. Ask for it again with the bridge's service running."
-        }
-        .into(),
-    );
+    let why = over.unwrap_or(if record.stood { ENDED } else { NOT_TAKEN });
+    record.withdrawn = Some(why.into());
     take_out(endpoint, client, record).await;
     Ok(())
 }
+
+const ENDED: &str = "This attachment ended by itself: it ran out, you lost the right to attach bridges, or the bridge left the space. Attach the bridge again to go on using it.";
+const NOT_TAKEN: &str = "The space did not take this attachment, and nothing was ever carried over it. Its approval was no longer good by the time the bridge could join, or the bridge was taken out of the space before that. An approval counts for ten minutes, and an approver who left does not count. Ask for it again with the bridge's service running. If the service refuses to join, its own log says why.";
+const NEVER_CAME: &str = "The bridge was let into the space, but its service has said nothing there for a day, and it can no longer join. Nothing was carried over this attachment. Start the bridge's service and attach it again.";
 
 /// Take the bridge of `record` out again, if it is in for an attachment that ended. Of one that the
 /// space never held no other member knows, and the bridge may not have come in to know it itself. What

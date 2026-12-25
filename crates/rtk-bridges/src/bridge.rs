@@ -511,7 +511,29 @@ impl<T> Bridge<T> {
         let listed = handoffs.invitations.iter().chain(&handoffs.welcomes);
         self.forget_refusals(space, listed.map(|(id, _)| *id).collect())
             .await?;
-        for (registration, bytes) in handoffs.invitations {
+        // A bridge that is in the space needs no invitation: whoever attaches it finds it there. One that
+        // is on its way out answers when it is out.
+        let inside = async || {
+            let info = self.endpoint.space_info(space).await;
+            info.is_ok_and(|info| info.state != rtk_sdk::SpaceState::Removed)
+        };
+        let invitations = if inside().await {
+            Vec::new()
+        } else {
+            handoffs.invitations
+        };
+        // A question to the bridge's controller ends with the invitation it is about.
+        let waiting = invitations.iter().filter_map(|(_, bytes)| {
+            match rtk_codec::from_slice(bytes).ok()? {
+                rtk_sdk::JoinHandoff::Invitation(invitation, _) => Some(invitation),
+                _ => None,
+            }
+        });
+        self.endpoint
+            .keep_named_questions(space, waiting.collect())
+            .await
+            .map_err(mapped)?;
+        for (registration, bytes) in invitations {
             match self.answer(space, registration, &bytes).await {
                 Ok(()) => report.answered.push(registration),
                 Err(error) => {
@@ -526,8 +548,7 @@ impl<T> Bridge<T> {
         for (registration, bytes) in handoffs.welcomes {
             // A welcome is applied once: a bridge that is already in the space has it, and one that
             // was taken out again waits for the next.
-            let inside = self.endpoint.space_info(space).await;
-            if inside.is_ok_and(|info| info.state != rtk_sdk::SpaceState::Removed) {
+            if inside().await {
                 break;
             }
             let brought: Option<RegistrationId> = self.store.get(key("joined-by", &space)?).await?;

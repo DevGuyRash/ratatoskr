@@ -641,8 +641,6 @@ fn bridge_handoff_key(registration: rtk_types::RegistrationId) -> rtk_proto::Ded
 fn bridge_handoff_index_key() -> rtk_proto::DedupKey {
     state_key("bridge-handoff-index", &[])
 }
-/// A handoff awaits its bridge this long.
-const BRIDGE_HANDOFF_LIFETIME: DurationMs = DurationMs::from_hours(24);
 /// At most this many handoffs wait in one space.
 const BRIDGE_HANDOFF_LIMIT: usize = 16;
 
@@ -5019,7 +5017,7 @@ where
                     invitation,
                     offer: None,
                     welcome: None,
-                    expires: now.saturating_add(BRIDGE_HANDOFF_LIFETIME),
+                    expires: now.saturating_add(crate::wire::BRIDGE_HANDOFF_KEPT),
                 });
             }
             (None, Some(offer), None) => {

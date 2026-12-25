@@ -517,6 +517,20 @@ impl Registration {
             })
             .await
     }
+    /// What its attacher keeps about this registration under `name`.
+    pub(crate) async fn get<T: Serialize + serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        name: &'static str,
+    ) -> Result<Option<T>> {
+        self.store.get(key(name, &self.config.id)?).await
+    }
+    pub(crate) async fn put<T: Serialize + Send + 'static>(
+        &self,
+        name: &'static str,
+        value: T,
+    ) -> Result<()> {
+        self.store.put(key(name, &self.config.id)?, value).await
+    }
     /// Whether the bridge of this attachment has been admitted to the space.
     pub async fn admitted(&self) -> Result<bool> {
         Ok(self

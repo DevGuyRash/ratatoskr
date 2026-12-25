@@ -1864,6 +1864,27 @@ impl Endpoint {
         self.run(move |ctx| ctx.tx.exists(DECLINED, &digest)).await
     }
 
+    /// Withdraw the questions about invitations to `space` that
+    /// [`consider_handoff`](Self::consider_handoff) put, except those about `waiting`: an answer to
+    /// any other lets nobody in.
+    pub async fn keep_named_questions(
+        &self,
+        space: SpaceId,
+        waiting: Vec<Signed<Invitation>>,
+    ) -> Result<()> {
+        self.run(move |ctx| {
+            for (key, entry) in airlock_entries(ctx, space)? {
+                if key == airlock_key(&entry.invitation, Asked::ForNamed)?
+                    && !waiting.contains(&entry.invitation)
+                {
+                    burn(ctx, &key, &entry)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Decline the one invitation `proposal` asks about. Others to the same space, from other
     /// members, go on waiting.
     pub async fn decline_invitation(
@@ -3524,8 +3545,11 @@ pub(crate) fn consider_named(
         return Ok(JoinDecision::Offer(Box::new(offer)));
     }
     if decision == rtk_proto::ConsentDecision::Ask {
+        if ctx.tx.exists(DECLINED, &digest)? {
+            return Ok(JoinDecision::Declined);
+        }
         burn_lapsed_airlock(ctx)?;
-        let key = airlock_key(&invitation.statement);
+        let key = airlock_key(&invitation, Asked::ForNamed)?;
         if let Some(held) = ctx.tx.get::<AirlockEntry>(kind::AIRLOCK, &key)?
             && held.invitation == invitation
         {
@@ -3550,7 +3574,7 @@ fn consider_by(
     crate::withdrawal::require_mandatory(ctx.tx)?;
     crate::withdrawal::require_usable(ctx.tx, &invitation.statement.group.required)?;
     burn_lapsed_airlock(ctx)?;
-    let key = airlock_key(&invitation.statement);
+    let key = airlock_key(&invitation, asked)?;
     let previous: Option<AirlockEntry> = ctx.tx.get(kind::AIRLOCK, &key)?;
     let now = ctx.now;
     let (decision, introduction) = admission_consent_at(ctx, &invitation.statement, now, asked)?;
@@ -3810,13 +3834,20 @@ pub(crate) fn invitation_digest(invitation: &Signed<Invitation>) -> Result<Invit
 }
 
 /// Each inviting device holds one place in the airlock for a space, so invitations of two members
-/// wait side by side and a newer one of the same device replaces its older one.
-fn airlock_key(invitation: &Invitation) -> Vec<u8> {
-    [
-        invitation.space.as_bytes().as_slice(),
-        invitation.inviter_device.as_bytes(),
+/// wait side by side and a newer one of the same device replaces its older one. An invitation to a
+/// space that the caller named has a place of its own: one device may attach a bridge there twice, and
+/// each attachment waits for its own answer ([`Endpoint::keep_named_questions`]).
+fn airlock_key(invitation: &Signed<Invitation>, asked: Asked) -> Result<Vec<u8>> {
+    let told = &invitation.statement;
+    let mut key = [
+        told.space.as_bytes().as_slice(),
+        told.inviter_device.as_bytes(),
     ]
-    .concat()
+    .concat();
+    if matches!(asked, Asked::ForNamed) {
+        key.extend(invitation_digest(invitation)?);
+    }
+    Ok(key)
 }
 fn airlock_entries(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<(Vec<u8>, AirlockEntry)>> {
     ctx.tx.scan(kind::AIRLOCK, space.as_bytes())
@@ -3927,7 +3958,7 @@ fn burn_lapsed_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
 /// what it denies burns. What still asks goes on waiting under the proposal it was shown as.
 fn reconsider_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
     burn_lapsed_airlock(ctx)?;
-    for (_, entry) in ctx.tx.scan::<AirlockEntry>(kind::AIRLOCK, &[])? {
+    for (key, entry) in ctx.tx.scan::<AirlockEntry>(kind::AIRLOCK, &[])? {
         let (decision, _) = admission_consent(ctx, &entry.invitation.statement)?;
         if decision == rtk_proto::ConsentDecision::Ask {
             continue;
@@ -3936,7 +3967,8 @@ fn reconsider_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
         // A decision that fails halfway leaves the invitation as it was: it goes on waiting, and
         // neither it nor what it had begun is lost. The others are decided all the same.
         ctx.tx.raw().execute_batch("SAVEPOINT airlock_item")?;
-        let decided = consider(ctx, entry.invitation);
+        let decided =
+            burn(ctx, &key, &entry).and_then(|()| consider(ctx, entry.invitation).map(drop));
         if decided.is_err() {
             ctx.tx.raw().execute_batch("ROLLBACK TO airlock_item")?;
         }

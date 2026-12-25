@@ -357,6 +357,35 @@ impl Endpoint {
         .await
     }
 
+    /// Whether `member` is on its way out of `space`: it asked to leave, or one of its devices has to.
+    pub async fn is_departing(&self, space: SpaceId, member: PrincipalId) -> Result<bool> {
+        let asked = self
+            .run(move |ctx| {
+                Ok(crate::space_management::leaving(ctx.tx, space)?.contains_key(&member))
+            })
+            .await?;
+        let departures = self.departures(space).await?;
+        Ok(asked || departures.iter().any(|gone| gone.principal == member))
+    }
+
+    /// How much `member` has said in `space` as far as this device knows, in any stay there. It only
+    /// grows, and only a device that joined can make it grow.
+    pub async fn heard_from(&self, space: SpaceId, member: PrincipalId) -> Result<u64> {
+        self.run(move |ctx| {
+            let roster = space::roster(ctx, space)?;
+            let heads = crate::chain::heads(ctx.tx, space)?;
+            Ok(heads
+                .iter()
+                .filter(|head| {
+                    let of =
+                        |of: &DeviceCertificate| of.principal == member && of.device == head.sender;
+                    roster.iter().any(of)
+                })
+                .fold(0u64, |sum, head| sum.saturating_add(head.position)))
+        })
+        .await
+    }
+
     /// Remove from every space of this device whoever has to leave it, where this device may and it
     /// is its turn. A removal that another member's commit overtook is looked at again in the next
     /// round. So is what is left after [`ROUND`], so that a slow broker holds up nothing else.

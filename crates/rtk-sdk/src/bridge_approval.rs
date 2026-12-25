@@ -754,6 +754,23 @@ impl Endpoint {
         .await
     }
 
+    /// Whether the members of `space` would hold `attachment` as approved by `standing` if it were
+    /// announced now. An approval counts for minutes, and only from who is still an approver.
+    pub async fn approval_still_counts(
+        &self,
+        space: SpaceId,
+        attachment: BridgeAttachment,
+        standing: StandingApproval,
+    ) -> Result<bool> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let roster = space::roster(ctx, space)?;
+            let judged = judge_in_space(ctx, &record, &roster, &attachment, &standing);
+            Ok(crate::receive::verdict(judged)?.is_ok())
+        })
+        .await
+    }
+
     /// Whether this endpoint, the bridge of `registration`, is attached to `space` as far as it can
     /// tell: the space's state says so, and the device that attached it is still its attacher's
     /// (§4.7). `false` is a definite no. What cannot be decided now, such as under stale authority,
