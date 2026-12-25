@@ -2118,21 +2118,19 @@ where
             // waits for nobody. A stranger's commit asks nobody: the actor refuses it.
             let id = commit.header.statement.space;
             let from = (caller.principal, caller.device);
-            let abroad = |permission: &Signed<_>| {
-                let permission: &crate::identity_admission::JournalPermission =
-                    &permission.statement;
-                Vouched::abroad(shared, permission.org)
-            };
-            let vouched = match commit.permissions.iter().any(abroad) {
-                true if matches!(crate::space::listed(shared, from, id).await, Ok(Some(_))) => {
+            let mut permissions = commit.permissions.iter();
+            let abroad =
+                permissions.any(|permission| Vouched::abroad(shared, permission.statement.org));
+            let vouched =
+                if abroad && matches!(crate::space::listed(shared, from, id).await, Ok(Some(_))) {
                     let adds = commit.adds.iter().zip(&commit.permissions);
                     let adds = adds.map(|(added, permission)| {
                         (permission.statement.org, added.clone(), permission.clone())
                     });
                     Vouched::by_homes(shared, session, adds.collect()).await
-                }
-                _ => Vouched::default(),
-            };
+                } else {
+                    Vouched::default()
+                };
             let accepted = sequence(session, retry, handle(shared, id), |reply| {
                 Command::Commit {
                     caller,
