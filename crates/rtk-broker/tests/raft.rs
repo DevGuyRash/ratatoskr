@@ -6,7 +6,7 @@ mod common;
 use common::peers::PeerCa;
 use common::*;
 use rtk_broker::wire::{SpaceCreate, SpaceCreated};
-use rtk_proto::{BrokerId, SendAccepted};
+use rtk_proto::{BrokerId, CursorRead, SendAccepted};
 use rtk_types::{Outcome, SpaceId};
 use std::sync::{
     Arc,
@@ -279,6 +279,13 @@ async fn cluster(env: Env) {
         "the restarted member rejoins the quorum",
     )
     .await;
+    // The three share one store, so the stopped one has no space that the others do not know (§13.9).
+    let missing = CursorRead {
+        space: SpaceId::from_bytes(random16()),
+        after: rtk_types::Seq(0),
+        max: 1,
+    };
+    assert_eq!(refused(&next.call(&missing).await), Outcome::NotFound);
     let (holder, author, latest) = match regained {
         Some(accepted) => (&mut restarted, &owner, accepted),
         None => (&mut next, &successor, after),

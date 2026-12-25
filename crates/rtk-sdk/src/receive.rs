@@ -2121,8 +2121,11 @@ pub(crate) fn accept_entry(
         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
     }
     observe_generation(ctx.tx, statement.space, statement.generation)?;
-    // The broker records it with everything it accepts (§4.6).
-    crate::recovery_evidence::confirmed(ctx.tx, generation)?;
+    // The broker records it with everything it accepts (§4.6). A partner's does so for itself, and
+    // the own one hears nothing of it (§18.1).
+    if crate::sequencer::partner(ctx.tx, statement.space)?.is_none() {
+        crate::recovery_evidence::confirmed(ctx.tx, generation)?;
+    }
     let message = statement.message_ref();
     let identity = ctx.identity()?;
     let mls = match &entry.state {

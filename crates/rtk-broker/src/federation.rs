@@ -53,7 +53,7 @@
 //!   current roster; the home signs the journal receipts and page progress.
 //!
 //! Every queue here is bounded: a link's lanes, the work a link runs at once (a request past it
-//! is answered `overloaded`), the pending-request table (requests time out), the located-space
+//! is answered `overloaded`), the questions open at each peer (further ones wait), the located-space
 //! cache and the message-ID memory.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -61,7 +61,7 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
@@ -91,7 +91,7 @@ const MAX_PATH: usize = 8;
 /// How long a forwarded request or query waits for its answer.
 const ANSWER_WAIT: Duration = Duration::from_secs(30);
 /// How long a locate query waits for each peer.
-const LOCATE_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const LOCATE_WAIT: Duration = Duration::from_secs(5);
 /// A link with nothing to say sends a ping this often; one silent for four times as long ends.
 const HEARTBEAT: Duration = Duration::from_secs(10);
 /// Messages queued on each of a link's lanes before senders wait.
@@ -106,9 +106,15 @@ const RELAYS: usize = 65_536;
 const MAX_MESSAGE: usize = 8 << 20;
 /// Requests, locate queries and lookups one link runs at once.
 const IN_FLIGHT: usize = 256;
-/// Questions this broker waits on answers to at once, across its links; past it a question is
-/// not asked (the caller gets no answer at once).
-const PENDING: usize = 4_096;
+/// What else a link runs at once, for the agreement of an own cluster. The asker holds back everything
+/// else at [`IN_FLIGHT`], so nothing takes this room.
+const AGREEMENT: usize = 64;
+/// Questions, of those [`IN_FLIGHT`], other than where a space is that this broker has open at one peer.
+/// They may take as long as [`ANSWER_WAIT`]. The rest is for the question where a space is: without its
+/// answer nobody hears that a space does not exist.
+const OTHERS: usize = 192;
+/// Home sessions of a peer's device that this broker knows apart, by the order in which they began.
+const HOME_SESSIONS: usize = 4;
 
 /// The statement class of a peer hello, signed with the broker key.
 pub const PEER_HELLO: StatementClass =
@@ -512,6 +518,7 @@ pub(crate) struct Federation {
     /// answer arrives, when its asker stops waiting (whatever the reason), or when the link to
     /// that peer goes down.
     pending: Mutex<HashMap<u64, (BrokerId, oneshot::Sender<PeerMessage>)>>,
+    rooms: BTreeMap<BrokerId, Room>,
     /// Located spaces: the next broker toward each one's sequencer, and the forwarding brokers
     /// beyond it.
     routes: Mutex<HashMap<SpaceId, (BrokerId, u8)>>,
@@ -519,11 +526,16 @@ pub(crate) struct Federation {
     relayed: Mutex<HashMap<(BrokerId, DeviceId), Relay>>,
     /// Proxied sessions of peer-homed devices, by peer and device.
     proxied: Mutex<HashMap<(BrokerId, DeviceId), Proxied>>,
+    /// The home sessions of peers' devices, the latest first.
+    homes: Mutex<HashMap<(BrokerId, DeviceId), VecDeque<SessionId>>>,
     /// Serializes proxied-session creation.
     creating: tokio::sync::Mutex<()>,
     /// The peers each homed device's session forwarded to, with that session.
     forwarded: Mutex<HashMap<DeviceId, BTreeMap<BrokerId, SessionId>>>,
     seen: Mutex<Seen>,
+    /// The other members of this broker's cluster. They share its store, so none has a space that it
+    /// does not know.
+    cluster: OnceLock<BTreeSet<BrokerId>>,
 }
 
 /// Resolves only the configured peers' names, to their pinned addresses.
@@ -570,6 +582,20 @@ impl Federation {
         self.peers.contains_key(&peer)
     }
 
+    /// Whether this broker peers with any other than the members of its own cluster.
+    pub(crate) fn has_partners(&self) -> bool {
+        let cluster = self.cluster.get();
+        self.peers
+            .keys()
+            .any(|peer| cluster.is_none_or(|members| !members.contains(peer)))
+    }
+
+    /// The peers of this broker that share its store.
+    #[cfg(feature = "raft")]
+    pub(crate) fn set_cluster(&self, members: BTreeSet<BrokerId>) {
+        let _ = self.cluster.set(members);
+    }
+
     #[cfg(feature = "raft")]
     pub(crate) async fn raft_call(
         &self,
@@ -584,7 +610,7 @@ impl Federation {
             .ask(peer, |id| PeerMessage::RaftRequest { id, body })
             .await
         {
-            Some(PeerMessage::RaftAnswer { body, .. }) => crate::wire::decode(&body).ok(),
+            Ok(PeerMessage::RaftAnswer { body, .. }) => crate::wire::decode(&body).ok(),
             _ => None,
         }
     }
@@ -651,6 +677,14 @@ impl Federation {
             clock.clone(),
         )
         .map_err(|_| config("unusable TLS identity or peer CA"))?;
+        let room = |peer: &BrokerId| {
+            let room = Room {
+                all: Semaphore::new(IN_FLIGHT),
+                others: Semaphore::new(OTHERS),
+            };
+            (*peer, room)
+        };
+        let rooms = peers.keys().map(room).collect();
         Ok(Self {
             id,
             clock,
@@ -666,12 +700,15 @@ impl Federation {
             link_epoch: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
+            rooms,
             routes: Mutex::new(HashMap::new()),
             relayed: Mutex::new(HashMap::new()),
             proxied: Mutex::new(HashMap::new()),
+            homes: Mutex::new(HashMap::new()),
             creating: tokio::sync::Mutex::new(()),
             forwarded: Mutex::new(HashMap::new()),
             seen: Mutex::new(Seen::default()),
+            cluster: OnceLock::new(),
         })
     }
 
@@ -785,15 +822,6 @@ impl Federation {
         self.link(peer).is_some()
     }
 
-    fn connected(&self) -> Vec<BrokerId> {
-        self.links
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .copied()
-            .collect()
-    }
-
     /// Queue `message` for `peer` on its ordinary lane, waiting for room; false when there is
     /// no link.
     async fn send(&self, peer: BrokerId, message: PeerMessage) -> bool {
@@ -810,37 +838,47 @@ impl Federation {
         }
     }
 
-    /// Ask `peer` and wait for the answer: within one deadline for queueing the question and
-    /// waiting for its answer, `None` when there is no answer by then, the link goes down, or
-    /// too many questions are already waiting.
+    /// Ask `peer` and wait for the answer: within one deadline for finding room, queueing the
+    /// question and waiting for its answer. An error when there is no answer by then or the link goes
+    /// down. It says whether the question may have left.
     async fn ask(
         &self,
         peer: BrokerId,
         build: impl FnOnce(u64) -> PeerMessage,
-    ) -> Option<PeerMessage> {
+    ) -> Result<PeerMessage, Silence> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let question = build(id);
+        let until = tokio::time::Instant::now() + ANSWER_WAIT;
+        let room = self.rooms.get(&peer).ok_or(Silence::NotAsked)?;
+        let found = tokio::time::timeout_at(until, async {
+            let other = match question {
+                // The own cluster's agreement waits behind nothing that its devices ask for.
+                #[cfg(feature = "raft")]
+                PeerMessage::RaftRequest { .. } => return None,
+                PeerMessage::Locate { .. } => None,
+                _ => Some(room.others.acquire().await),
+            };
+            Some((other, room.all.acquire().await))
+        });
+        let _room = found.await.map_err(|_| Silence::NotAsked)?;
         let (reply, answer) = oneshot::channel();
-        {
-            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            if pending.len() >= PENDING {
-                return None;
-            }
-            pending.insert(id, (peer, reply));
-        }
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, (peer, reply));
         // Forget the question however this ends, including when the asker is cancelled.
         let _forget = Forget {
             federation: self,
             id,
         };
-        tokio::time::timeout(ANSWER_WAIT, async {
-            if !self.send(peer, build(id)).await {
-                return None;
-            }
-            answer.await.ok()
-        })
-        .await
-        .ok()
-        .flatten()
+        match tokio::time::timeout_at(until, self.send(peer, question)).await {
+            Ok(true) => {}
+            _ => return Err(Silence::NotAsked),
+        }
+        match tokio::time::timeout_at(until, answer).await {
+            Ok(Ok(answer)) => Ok(answer),
+            _ => Err(Silence::NoAnswer),
+        }
     }
 
     fn answer(&self, peer: BrokerId, id: u64, message: PeerMessage) {
@@ -854,17 +892,26 @@ impl Federation {
         }
     }
 
-    /// The peer through which this broker reaches `space`'s sequencer, asking every connected
-    /// peer when it is not known.
-    pub(crate) async fn locate(&self, space: SpaceId) -> Option<BrokerId> {
-        self.locate_from(space, &[]).await.map(|(peer, _)| peer)
+    /// The peer through which this broker reaches `space`'s sequencer, asking every peer when it
+    /// is not known. `target-unavailable` when none has it and one could not be asked: that one may.
+    pub(crate) async fn locate(&self, space: SpaceId) -> BrokerResult<Option<BrokerId>> {
+        match self.locate_from(space, &[]).await {
+            (Some((peer, _)), _) => Ok(Some(peer)),
+            (None, true) => Ok(None),
+            (None, false) => Err(BrokerError::refused(Outcome::TargetUnavailable)),
+        }
     }
 
     /// The next broker toward `space`'s sequencer and the forwarding brokers beyond it, for a
     /// question that already passed through `path`: never one of those brokers, and the answer
     /// with the fewest forwarding brokers. Each level of a nested question waits half as long
-    /// as the one that asked it.
-    async fn locate_from(&self, space: SpaceId, path: &[BrokerId]) -> Option<(BrokerId, u8)> {
+    /// as the one that asked it. With it, whether every peer asked has answered; one of the own
+    /// cluster need not.
+    async fn locate_from(
+        &self,
+        space: SpaceId,
+        path: &[BrokerId],
+    ) -> (Option<(BrokerId, u8)>, bool) {
         let known = self
             .routes
             .lock()
@@ -875,16 +922,18 @@ impl Federation {
             && !path.contains(&peer)
             && self.is_linked(peer)
         {
-            return Some((peer, relays));
+            return (Some((peer, relays)), true);
         }
         let mut asked = path.to_vec();
         asked.push(self.id);
         let wait = LOCATE_WAIT / 2u32.saturating_pow(path.len().min(8) as u32);
         let queries = self
-            .connected()
-            .into_iter()
+            .peers
+            .keys()
+            .copied()
             .filter(|peer| !path.contains(peer))
             .map(|peer| {
+                let shares = self.cluster.get().is_some_and(|all| all.contains(&peer));
                 let path = asked.clone();
                 async move {
                     let answer = tokio::time::timeout(
@@ -893,25 +942,40 @@ impl Federation {
                     )
                     .await;
                     match answer {
-                        Ok(Some(PeerMessage::Located {
-                            relays: Some(relays),
-                            ..
-                        })) => Some((peer, relays)),
-                        _ => None,
+                        Ok(Ok(PeerMessage::Located { relays, .. })) => {
+                            Some(relays.map(|relays| (peer, relays)))
+                        }
+                        // It is not linked, or it did not say.
+                        _ => shares.then_some(None),
                     }
                 }
             });
-        let found = futures::future::join_all(queries)
-            .await
-            .into_iter()
-            .flatten()
-            .min_by_key(|(_, relays)| *relays)?;
+        let mut queries: futures::stream::FuturesUnordered<_> = queries.collect();
+        let mut all_answered = true;
+        let mut found: Option<(BrokerId, u8)> = None;
+        while let Some(answer) = queries.next().await {
+            all_answered &= answer.is_some();
+            if let Some(Some(way)) = answer {
+                found = found
+                    .into_iter()
+                    .chain([way])
+                    .min_by_key(|(_, relays)| *relays);
+            }
+            // No way is shorter, so the others need not be waited for.
+            if matches!(found, Some((_, 0))) {
+                break;
+            }
+        }
+        drop(queries);
+        let Some(found) = found else {
+            return (None, all_answered);
+        };
         let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         if routes.len() >= ROUTES {
             routes.clear();
         }
         routes.insert(space, found);
-        Some(found)
+        (Some(found), all_answered)
     }
 
     /// Forget that `space` is reached through `peer` (its link failed it).
@@ -961,6 +1025,7 @@ impl Federation {
             .entry(device)
             .or_default()
             .insert(peer, session.id);
+        let sequenced = crate::session::is_sequenced(frame.cap.as_str(), &frame.op);
         match self
             .ask(peer, |id| PeerMessage::Request {
                 id,
@@ -972,11 +1037,50 @@ impl Federation {
             })
             .await
         {
-            Some(PeerMessage::Response { frames, .. }) => Ok(frames),
-            _ => {
+            Ok(PeerMessage::Response { frames, .. }) => {
+                if frames.iter().any(out_of_reach) {
+                    self.forget_route(space, peer);
+                }
+                Ok(frames)
+            }
+            other => {
                 // The next request locates the space afresh, perhaps through another peer.
                 self.forget_route(space, peer);
-                Err(BrokerError::refused(Outcome::TargetUnavailable))
+                Err(unanswered(other.err(), sequenced))
+            }
+        }
+    }
+
+    /// A request of `device`'s home session `home` arrived from `peer`. One that was not heard of before
+    /// is the device's latest.
+    fn arrived(&self, peer: BrokerId, device: DeviceId, home: SessionId) {
+        let mut homes = self.homes.lock().unwrap_or_else(|e| e.into_inner());
+        if homes.len() >= RELAYS && !homes.contains_key(&(peer, device)) {
+            homes.clear();
+        }
+        let known = homes.entry((peer, device)).or_default();
+        if !known.contains(&home) {
+            known.push_front(home);
+            known.truncate(HOME_SESSIONS);
+        }
+    }
+
+    /// Whether a later home session of `device` than `home` is known.
+    fn is_past(&self, peer: BrokerId, device: DeviceId, home: SessionId) -> bool {
+        let homes = self.homes.lock().unwrap_or_else(|e| e.into_inner());
+        let latest = homes.get(&(peer, device)).and_then(VecDeque::front);
+        latest.is_some_and(|latest| *latest != home)
+    }
+
+    /// `device`'s home session `home` ended. If it was the latest, one before it may still be there.
+    fn left(&self, peer: BrokerId, device: DeviceId, home: SessionId) {
+        let mut homes = self.homes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(known) = homes.get_mut(&(peer, device))
+            && known.front() == Some(&home)
+        {
+            known.pop_front();
+            if known.is_empty() {
+                homes.remove(&(peer, device));
             }
         }
     }
@@ -1117,10 +1221,10 @@ impl Federation {
             })
             .await
         {
-            Some(PeerMessage::Journal {
+            Ok(PeerMessage::Journal {
                 page: Some(page), ..
             }) => Ok(*page),
-            Some(PeerMessage::Journal {
+            Ok(PeerMessage::Journal {
                 refused: Some(outcome),
                 ..
             }) => Err(BrokerError::refused(outcome)),
@@ -1139,15 +1243,17 @@ impl Federation {
         match self
             .ask(peer, |id| PeerMessage::ValidateAdmission {
                 id,
-                certificate: Box::new(certificate),
-                permission: Box::new(permission),
+                certificate: Box::new(certificate.clone()),
+                permission: Box::new(permission.clone()),
             })
             .await
         {
-            Some(PeerMessage::AdmissionValidated {
+            Ok(PeerMessage::AdmissionValidated {
                 validation: Some(validation),
                 ..
-            }) => {
+            }) if validation.statement.certificate == certificate
+                && validation.statement.permission == permission =>
+            {
                 validation.verify(&self.peers[&peer].key)?;
                 Ok(*validation)
             }
@@ -1165,7 +1271,7 @@ impl Federation {
             .ask(peer, |id| PeerMessage::Lookup { id, identifier })
             .await
         {
-            Some(PeerMessage::Found { response, .. }) => response,
+            Ok(PeerMessage::Found { response, .. }) => response,
             _ => None,
         }
     }
@@ -1199,6 +1305,40 @@ impl Federation {
             }
         }
     }
+}
+
+/// What this broker may have open at one peer: as much as the peer works on at once, for past that it
+/// answers nothing. Further questions wait for room, so a silent peer holds up only its own.
+struct Room {
+    all: Semaphore,
+    /// All but [`PeerMessage::Locate`] ([`OTHERS`]).
+    others: Semaphore,
+}
+
+/// Why a peer's answer to a question is missing.
+enum Silence {
+    /// The question never left.
+    NotAsked,
+    /// It may have arrived.
+    NoAnswer,
+}
+
+/// Whether the answer says that the space can't be reached that way. The peer may have lost it, as after
+/// a restore, so the next request asks where it is.
+fn out_of_reach(answer: &Frame) -> bool {
+    answer
+        .open::<rtk_proto::Refused>()
+        .is_ok_and(|refused| refused.outcome == Outcome::TargetUnavailable)
+}
+
+/// What a device hears of a request without an answer. A peer that may have a message or a commit may
+/// have stored it, and nobody knows (§10.1, §19).
+fn unanswered(silence: Option<Silence>, sequenced: bool) -> BrokerError {
+    BrokerError::refused(match silence {
+        Some(Silence::NotAsked) => Outcome::TargetUnavailable,
+        _ if sequenced => Outcome::OutcomeUnknown { reason: None },
+        _ => Outcome::TargetUnavailable,
+    })
 }
 
 /// Removes a question from the pending table when its asker stops waiting.
@@ -1818,7 +1958,7 @@ where
             }
         }
     });
-    let budget = Arc::new(Semaphore::new(IN_FLIGHT));
+    let budget = Arc::new(Semaphore::new(IN_FLIGHT + AGREEMENT));
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     let mut last_heard = tokio::time::Instant::now();
     loop {
@@ -2079,13 +2219,18 @@ where
             let shared = shared.clone();
             let federation = federation.clone();
             shared.clone().tracker.spawn(async move {
-                let relays = if crate::space::exists(&shared, space).await {
+                // A broker that cannot tell now does not deny the space: it stays silent.
+                let Ok(here) = crate::space::exists(&shared, space).await else {
+                    return;
+                };
+                let relays = if here {
                     Some(0)
                 } else if path.len() < usize::from(MAX_HOPS) {
                     // A request reaching here could still take another hop: look further.
                     federation
                         .locate_from(space, &path)
                         .await
+                        .0
                         .map(|(_, relays)| relays.saturating_add(1))
                 } else {
                     None
@@ -2112,15 +2257,16 @@ where
             let recovery_read = crate::session::is_read(frame.cap.as_str(), &frame.op)
                 && frame.op != rtk_proto::ops::SESSION_RESUME;
             if !recovery_read && let Err(error) = shared.journals.require_not_fail_closed() {
-                let mut refusal = crate::session::refusal(&error);
-                refusal.corr = frame.corr;
-                federation.notify(
-                    peer,
-                    PeerMessage::Response {
-                        id,
-                        frames: vec![refusal],
-                    },
-                );
+                let corr = frame.corr;
+                let shared = shared.clone();
+                let federation = federation.clone();
+                shared.clone().tracker.spawn(async move {
+                    let error = to_members(&shared, space, &origin, error).await;
+                    let mut refusal = crate::session::refusal(&error);
+                    refusal.corr = corr;
+                    let frames = vec![refusal];
+                    federation.notify(peer, PeerMessage::Response { id, frames });
+                });
                 return true;
             }
             let Ok(permit) = budget.clone().try_acquire_owned() else {
@@ -2142,6 +2288,8 @@ where
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .check(route.message);
+            // Here, where requests come in their order. What serves them runs side by side.
+            federation.arrived(peer, origin.certificate.statement.device, session);
             let shared = shared.clone();
             let federation = federation.clone();
             shared.clone().tracker.spawn(async move {
@@ -2150,10 +2298,21 @@ where
                     Some(Some(frames)) => frames,
                     Some(None) => return,
                     None => {
-                        let frames = if crate::introduction::crosses(&frame)
-                            || crate::space::exists(&shared, space).await
+                        let crosses = crate::introduction::crosses(&frame);
+                        let frames = if crosses
+                            || crate::space::exists(&shared, space).await.unwrap_or(false)
                         {
-                            serve_request(&shared, &federation, peer, session, &origin, frame).await
+                            let space = (!crosses).then_some(space);
+                            serve_request(
+                                &shared,
+                                &federation,
+                                peer,
+                                space,
+                                session,
+                                &origin,
+                                frame,
+                            )
+                            .await
                         } else {
                             relay_request(
                                 &shared,
@@ -2263,6 +2422,7 @@ where
                 federation.notify(other, PeerMessage::Ended { device, session });
             }
             // As the sequencer: the device's home session ended, and so does its proxied one.
+            federation.left(peer, device, session);
             let proxied = {
                 let mut proxied = federation.proxied.lock().unwrap_or_else(|e| e.into_inner());
                 match proxied.get(&(peer, device)) {
@@ -2419,7 +2579,7 @@ where
     if route.hops_left <= 1 {
         return refused(BrokerError::refused(Outcome::TargetUnavailable));
     }
-    let next = match federation.locate_from(space, &route.path).await {
+    let next = match federation.locate_from(space, &route.path).await.0 {
         Some((next, relays)) if u16::from(relays) + 2 <= u16::from(route.hops_left) => next,
         _ => return refused(BrokerError::refused(Outcome::TargetUnavailable)),
     };
@@ -2439,6 +2599,7 @@ where
         path,
         hops_left: route.hops_left - 1,
     };
+    let sequenced = crate::session::is_sequenced(frame.cap.as_str(), &frame.op);
     match federation
         .ask(next, |id| PeerMessage::Request {
             id,
@@ -2450,19 +2611,55 @@ where
         })
         .await
     {
-        Some(PeerMessage::Response { frames, .. }) => frames,
-        _ => {
+        Ok(PeerMessage::Response { frames, .. }) => {
+            if frames.iter().any(out_of_reach) {
+                federation.forget_route(space, next);
+            }
+            frames
+        }
+        other => {
             federation.forget_route(space, next);
-            refused(BrokerError::refused(Outcome::TargetUnavailable))
+            refused(unanswered(other.err(), sequenced))
         }
     }
 }
 
-/// Run a peer-homed device's request in its proxied session here (created on first use).
+/// What a peer's device hears instead of `error`, with which its request about `space` was refused before
+/// anybody looked whether it is a member. Who is in the space hears the error. Others would learn from it
+/// that the space exists (§13.9), so they hear what they hear of a missing one.
+async fn to_members<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    space: SpaceId,
+    origin: &Origin,
+    error: BrokerError,
+) -> BrokerError
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let statement = &origin.certificate.statement;
+    let device = (statement.principal, statement.device);
+    // A forwarding broker has no roster to look at.
+    let here = crate::space::exists(shared, space).await.unwrap_or(false);
+    // Everybody may know of a listed one.
+    let public = rtk_proto::CardSubject::Space(space);
+    if !here || shared.directory.get(public).is_some() {
+        return error;
+    }
+    match crate::space::listed(shared, device, space).await {
+        Ok(Some(_)) => error,
+        Ok(None) => BrokerError::not_found(),
+        Err(_) => BrokerError::refused(Outcome::TargetUnavailable),
+    }
+}
+
+/// Run a peer-homed device's request about `space`, if it is about one, in its proxied session here
+/// (created on first use).
 async fn serve_request<P, J>(
     shared: &Arc<Shared<P, J>>,
     federation: &Arc<Federation>,
     peer: BrokerId,
+    space: Option<SpaceId>,
     home: SessionId,
     origin: &Origin,
     frame: Frame,
@@ -2475,6 +2672,22 @@ where
     let session = match proxied_session(shared, federation, peer, home, origin).await {
         Ok(session) => session,
         Err(error) => {
+            // Nothing began. What is only for now is no word about the request (§10.1).
+            let passing = matches!(
+                rtk_types::HasOutcome::outcome(&error),
+                Outcome::PolicyInputStale
+                    | Outcome::Failed
+                    | Outcome::TimedOut
+                    | Outcome::JournalUnavailable
+            );
+            let error = match passing {
+                true => BrokerError::refused(Outcome::TargetUnavailable),
+                false => error,
+            };
+            let error = match space {
+                Some(space) => to_members(shared, space, origin, error).await,
+                None => error,
+            };
             let mut refusal = crate::session::refusal(&error);
             refusal.corr = corr;
             return vec![refusal];
@@ -2494,7 +2707,8 @@ where
 /// by it), creating it on first use: its credential must chain to a pinned org root, its org
 /// must be one `peer` is pinned to speak for, its certificate must verify, and it must not be
 /// revoked. A proxied session of an earlier home session of the device ends; the new one starts
-/// from the cursors the device resumes with.
+/// from the cursors the device resumes with. A request of an earlier one may arrive late. It does not
+/// end what serves the later one.
 async fn proxied_session<P, J>(
     shared: &Arc<Shared<P, J>>,
     federation: &Arc<Federation>,
@@ -2508,6 +2722,9 @@ where
 {
     let device = origin.certificate.statement.device;
     let _creating = federation.creating.lock().await;
+    if federation.is_past(peer, device, home) {
+        return Err(BrokerError::refused(Outcome::TargetUnavailable));
+    }
     let existing = federation
         .proxied
         .lock()

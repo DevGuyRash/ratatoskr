@@ -1,5 +1,5 @@
-//! A server is stopped, as for an update, while it stores somebody's message or commit, and
-//! starts again (PRD §10.1, §19). The client every shipped daemon runs then has it once, and so has
+//! A server, or its database, is stopped, as for an update, while it stores somebody's message or
+//! commit, and starts again (PRD §10.1, §19). The client every shipped daemon runs then has it once, and so has
 //! everybody else. The tests set a failpoint, which counts for the whole process, so they run one at
 //! a time in a binary of their own.
 #![cfg(unix)]
@@ -35,6 +35,9 @@ impl Drop for Held {
     }
 }
 
+/// The pauses between tries grow, so the one that gets the answer may be some way off.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(90);
+
 struct Seat {
     member: sdk::Member,
     client: BrokerClient,
@@ -51,8 +54,7 @@ struct World {
 }
 
 impl World {
-    async fn new() -> Self {
-        let env = Env::new(Backend::Sqlite).await.unwrap();
+    async fn new(env: Env) -> Self {
         let mut pki = sdk::system_pki();
         // The endpoints pin the key that the broker derives from its seed.
         let mut signing = zeroize::Zeroizing::new([0; 32]);
@@ -157,6 +159,52 @@ impl World {
         id
     }
 
+    /// The server's PostgreSQL is restarted, as for an update, when what `act` sends is on its disk
+    /// and it has not said so yet. It stays away long enough for the device to send that again.
+    async fn database_restarted_in_the_gap(
+        &mut self,
+        act: impl AsyncFnOnce(&Self) -> OutboxId,
+    ) -> OutboxId {
+        let before = self.held().await;
+        let pg = self.env.pg.as_ref().unwrap();
+        let database = pg.cluster.connect(&pg.primary).await;
+        // What stores the message waits here before its commit, so that nothing else is held up.
+        let gate = "CREATE FUNCTION gate() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_advisory_xact_lock_shared(1); RETURN NULL; END $$; \
+             CREATE TRIGGER gate AFTER INSERT ON space_log EXECUTE FUNCTION gate(); \
+             SELECT pg_advisory_lock(1)";
+        database.batch_execute(gate).await.unwrap();
+        let id = act(self).await;
+        let gated =
+            "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)";
+        comes_true(&database, gated).await;
+        // A commit that waits for a standby is on the disk, and nobody has heard of it.
+        for change in [
+            "ALTER SYSTEM SET synchronous_standby_names = 'nobody'",
+            "SELECT pg_reload_conf()",
+        ] {
+            database.batch_execute(change).await.unwrap();
+        }
+        let expected = "SELECT current_setting('synchronous_standby_names') = 'nobody'";
+        comes_true(&database, expected).await;
+        // The other connection has the signal too, and reads the change before its next statement.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let open = "SELECT pg_advisory_unlock(1)";
+        database.batch_execute(open).await.unwrap();
+        let committed = "SELECT EXISTS (SELECT FROM pg_stat_activity a JOIN pg_locks l USING (pid) \
+             WHERE a.wait_event = 'SyncRep' AND l.relation = 'space_log'::regclass)";
+        comes_true(&database, committed).await;
+        let reset = "ALTER SYSTEM RESET synchronous_standby_names";
+        database.batch_execute(reset).await.unwrap();
+        let cluster = &mut self.env.pg.as_mut().unwrap().cluster;
+        cluster.stop("primary").await;
+        // The first repeat comes within five seconds.
+        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+        cluster.restart("primary").await;
+        assert_eq!(self.held().await, before + 1);
+        id
+    }
+
     /// `people` hold these texts and no others, in this order.
     async fn all_have(&self, people: &[usize], expected: &[&str]) {
         for person in people {
@@ -187,6 +235,19 @@ impl World {
             person.client.close().await;
         }
         self.broker.unwrap().stop().await;
+    }
+}
+
+async fn comes_true(database: &tokio_postgres::Client, question: &str) {
+    let deadline = tokio::time::Instant::now() + sdk::WAIT;
+    while !database
+        .query_one(question, &[])
+        .await
+        .unwrap()
+        .get::<_, bool>(0)
+    {
+        assert!(tokio::time::Instant::now() < deadline, "never: {question}");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
 }
 
@@ -231,23 +292,19 @@ fn trusting(pki: &sdk::Pki) -> Start {
     }
 }
 
+const ONCE: &str = "stored, not answered";
+
 /// Everybody has the message once, the sender's next one follows it, and the others go on.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_message_stored_while_the_server_stops_is_there_once() {
-    let _alone = ONE_AT_A_TIME.lock().await;
-    let mut world = World::new().await;
-    let id = world
-        .stopped_in_the_gap(async |world| world.send(1, "stored, not answered").await)
-        .await;
+async fn is_there_once(world: World, id: OutboxId) {
     let sender = &world.people[1].client;
-    sender.wait_accepted(id, sdk::WAIT).await.unwrap();
+    sender.wait_accepted(id, PATIENCE).await.unwrap();
     world.says(1, "the next one").await;
     world.says(0, "and another's").await;
     let expected = [
         "0 is here",
         "1 is here",
         "2 is here",
-        "stored, not answered",
+        ONCE,
         "the next one",
         "and another's",
     ];
@@ -255,23 +312,16 @@ async fn a_message_stored_while_the_server_stops_is_there_once() {
     world.close().await;
 }
 
-/// Alice's removal of Carol takes effect once. She and Bob are in the same epoch, and both write.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_commit_stored_while_the_server_stops_is_made_once() {
-    let _alone = ONE_AT_A_TIME.lock().await;
-    let mut world = World::new().await;
-    let id = world
-        .stopped_in_the_gap(async |world| {
-            let (alice, carol) = (&world.people[0].member, &world.people[2].member);
-            let removal = alice
-                .endpoint
-                .remove_device(world.space, carol.device)
-                .await;
-            removal.unwrap()
-        })
-        .await;
+async fn remove_carol(world: &World) -> OutboxId {
+    let (alice, carol) = (&world.people[0].member, &world.people[2].member);
+    let removal = alice.endpoint.remove_device(world.space, carol.device);
+    removal.await.unwrap()
+}
+
+/// Carol's removal took effect once. Alice and Bob are in the same epoch, and both write.
+async fn is_made_once(world: World, id: OutboxId) {
     let alice = &world.people[0].client;
-    alice.wait_accepted(id, sdk::WAIT).await.unwrap();
+    alice.wait_accepted(id, PATIENCE).await.unwrap();
     world.says(0, "without her").await;
     world.says(1, "yes").await;
     let expected = ["0 is here", "1 is here", "2 is here", "without her", "yes"];
@@ -285,4 +335,44 @@ async fn a_commit_stored_while_the_server_stops_is_made_once() {
     }
     assert_eq!(states[0], states[1]);
     world.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_stored_while_the_server_stops_is_there_once() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let mut world = World::new(Env::new(Backend::Sqlite).await.unwrap()).await;
+    let sent = world.stopped_in_the_gap(async |world| world.send(1, ONCE).await);
+    let id = sent.await;
+    is_there_once(world, id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_stored_while_the_server_stops_is_made_once() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let mut world = World::new(Env::new(Backend::Sqlite).await.unwrap()).await;
+    let id = world.stopped_in_the_gap(remove_carol).await;
+    is_made_once(world, id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_stored_while_the_database_restarts_is_there_once() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let mut world = World::new(env).await;
+    let sent = world.database_restarted_in_the_gap(async |world| world.send(1, ONCE).await);
+    let id = sent.await;
+    is_there_once(world, id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_stored_while_the_database_restarts_is_made_once() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let mut world = World::new(env).await;
+    let id = world.database_restarted_in_the_gap(remove_carol).await;
+    is_made_once(world, id).await;
 }

@@ -1168,13 +1168,6 @@ pub(crate) fn queue_receipt(ctx: &mut Ctx<'_>, receipt: Signed<rtk_proto::Receip
     ctx.tx.put(kind::RECEIPT_OUT, &id, &receipt)
 }
 
-pub(crate) fn take_receipts(
-    tx: &Tx<'_>,
-    limit: usize,
-) -> Result<Vec<(Vec<u8>, Signed<rtk_proto::Receipt>)>> {
-    tx.scan_after(kind::RECEIPT_OUT, &[], None, limit)
-}
-
 /// Whether agent automation in a space is paused: a warning never coexists with unrestricted
 /// automation (§20). The space is contradicted, its membership grew since this device last
 /// acknowledged it (the change is shown first), or this endpoint's KT view is stale.
@@ -1773,9 +1766,48 @@ pub(crate) type PendingReports = (
     Vec<(Vec<u8>, rtk_proto::Denial)>,
 );
 
-/// Receipts and typed denials waiting to be reported to the broker, oldest first. They are
-/// deleted only after the session has sent them.
-pub(crate) fn pending_reports(tx: &Tx<'_>, limit: usize) -> Result<PendingReports> {
-    let denials = tx.scan_after(kind::DENIAL_OUT, &[], None, limit)?;
-    Ok((take_receipts(tx, limit)?, denials))
+/// The space a queued receipt is about.
+pub(crate) fn receipt_space(receipt: &Signed<rtk_proto::Receipt>) -> Option<SpaceId> {
+    match receipt.statement.subject() {
+        rtk_proto::ReceiptSubject::Message(message) => Some(message.space),
+        _ => None,
+    }
+}
+
+/// Up to `limit` receipts and as many typed denials waiting to be reported to the broker, none of them
+/// about a `busy` space.
+pub(crate) fn pending_reports(
+    tx: &Tx<'_>,
+    limit: usize,
+    busy: &std::collections::BTreeSet<Option<SpaceId>>,
+) -> Result<PendingReports> {
+    Ok((
+        queued(tx, kind::RECEIPT_OUT, limit, |receipt| {
+            !busy.contains(&receipt_space(receipt))
+        })?,
+        queued(tx, kind::DENIAL_OUT, limit, |denial: &rtk_proto::Denial| {
+            !busy.contains(&Some(denial.message.space))
+        })?,
+    ))
+}
+
+/// The first `limit` records of `kind` that `wanted` takes, with their keys.
+fn queued<T: serde::Serialize + serde::de::DeserializeOwned>(
+    tx: &Tx<'_>,
+    kind: &str,
+    limit: usize,
+    wanted: impl Fn(&T) -> bool,
+) -> Result<Vec<(Vec<u8>, T)>> {
+    let mut found: Vec<(Vec<u8>, T)> = Vec::new();
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let page: Vec<(Vec<u8>, T)> = tx.scan_after(kind, &[], after.as_deref(), limit)?;
+        let whole = page.len() == limit;
+        after = page.last().map(|(key, _)| key.clone());
+        found.extend(page.into_iter().filter(|(_, record)| wanted(record)));
+        if found.len() >= limit || !whole {
+            found.truncate(limit);
+            return Ok(found);
+        }
+    }
 }

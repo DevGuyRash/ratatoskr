@@ -4,10 +4,13 @@
 
 use std::sync::Arc;
 
+use futures::{StreamExt as _, TryStreamExt as _};
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_proto::{BrokerId, DeviceCertificate, JoinConsent, Signed, Statement};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
-use rtk_types::{DeviceId, DurationMs, Generation, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
+use rtk_types::{
+    DeviceId, DurationMs, Generation, OrgId, Outcome, PrincipalId, Seq, SpaceId, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::context::Shared;
@@ -96,6 +99,86 @@ pub(crate) fn check_join(
         return Err(BrokerError::refused(Outcome::PolicyInputStale));
     }
     Ok(())
+}
+
+/// Questions to homes that one request may have under way.
+const QUESTIONS: usize = 16;
+/// How long a home's answer holds.
+const ANSWER_HOLDS: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What the homes of devices answered about them, asked before a space's actor has the request that is
+/// judged by it.
+pub(crate) struct Vouched {
+    answers: BrokerResult<Vec<Signed<ValidatedAdmission>>>,
+    at: tokio::time::Instant,
+}
+
+impl Default for Vouched {
+    /// Nobody was asked.
+    fn default() -> Self {
+        Self {
+            answers: Ok(Vec::new()),
+            at: tokio::time::Instant::now(),
+        }
+    }
+}
+
+impl Vouched {
+    /// Ask the home of each device whose org is a peer's.
+    pub(crate) async fn by_homes<P, J>(
+        shared: &Arc<Shared<P, J>>,
+        devices: Vec<(OrgId, Signed<DeviceCertificate>, Signed<JournalPermission>)>,
+    ) -> Self
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let Some(federation) = &shared.federation else {
+            return Self::default();
+        };
+        let questions: Vec<_> = devices
+            .into_iter()
+            .filter(|(org, _, permission)| {
+                federation.home_of(*org).is_some()
+                    && permission.statement.sequencer == shared.broker_id()
+            })
+            .map(|(org, certificate, permission)| {
+                federation.validate_admission(org, certificate, permission)
+            })
+            .collect();
+        let answers = futures::stream::iter(questions)
+            .buffer_unordered(QUESTIONS)
+            .try_collect()
+            .await;
+        Self {
+            answers,
+            at: tokio::time::Instant::now(),
+        }
+    }
+
+    /// The answer about exactly this certificate and permission. One that is missing or too old is to be
+    /// asked for again, after `retry_after`.
+    pub(crate) fn take(
+        &mut self,
+        certificate: &Signed<DeviceCertificate>,
+        permission: &Signed<JournalPermission>,
+        retry_after: DurationMs,
+    ) -> BrokerResult<Signed<ValidatedAdmission>> {
+        let again = BrokerError::Overloaded { retry_after };
+        if self.at.elapsed() > ANSWER_HOLDS {
+            return Err(again);
+        }
+        let answers = match &mut self.answers {
+            Ok(answers) => answers,
+            refused => return std::mem::replace(refused, Ok(Vec::new())).and(Err(again)),
+        };
+        let about = |answer: &Signed<ValidatedAdmission>| {
+            answer.statement.certificate == *certificate
+                && answer.statement.permission == *permission
+        };
+        let at = answers.iter().position(about).ok_or(again)?;
+        Ok(answers.swap_remove(at))
+    }
 }
 
 /// Authenticate before issuing any historical proof. A captured permission is usable only by
