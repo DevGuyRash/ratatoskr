@@ -61,7 +61,7 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
@@ -524,6 +524,9 @@ pub(crate) struct Federation {
     /// The peers each homed device's session forwarded to, with that session.
     forwarded: Mutex<HashMap<DeviceId, BTreeMap<BrokerId, SessionId>>>,
     seen: Mutex<Seen>,
+    /// The other members of this broker's cluster. They share its store, so none has a space that it
+    /// does not know.
+    cluster: OnceLock<BTreeSet<BrokerId>>,
 }
 
 /// Resolves only the configured peers' names, to their pinned addresses.
@@ -568,6 +571,12 @@ impl Federation {
     #[cfg(feature = "raft")]
     pub(crate) fn is_pinned(&self, peer: BrokerId) -> bool {
         self.peers.contains_key(&peer)
+    }
+
+    /// The peers of this broker that share its store.
+    #[cfg(feature = "raft")]
+    pub(crate) fn set_cluster(&self, members: BTreeSet<BrokerId>) {
+        let _ = self.cluster.set(members);
     }
 
     #[cfg(feature = "raft")]
@@ -672,6 +681,7 @@ impl Federation {
             creating: tokio::sync::Mutex::new(()),
             forwarded: Mutex::new(HashMap::new()),
             seen: Mutex::new(Seen::default()),
+            cluster: OnceLock::new(),
         })
     }
 
@@ -858,7 +868,8 @@ impl Federation {
     /// The next broker toward `space`'s sequencer and the forwarding brokers beyond it, for a
     /// question that already passed through `path`: never one of those brokers, and the answer
     /// with the fewest forwarding brokers. Each level of a nested question waits half as long
-    /// as the one that asked it. With it, whether every peer asked has answered.
+    /// as the one that asked it. With it, whether every peer asked has answered; one of the own
+    /// cluster need not.
     async fn locate_from(
         &self,
         space: SpaceId,
@@ -885,6 +896,7 @@ impl Federation {
             .copied()
             .filter(|peer| !path.contains(peer))
             .map(|peer| {
+                let shares = self.cluster.get().is_some_and(|all| all.contains(&peer));
                 let path = asked.clone();
                 async move {
                     let answer = tokio::time::timeout(
@@ -897,7 +909,7 @@ impl Federation {
                             Some(relays.map(|relays| (peer, relays)))
                         }
                         // It is not linked, or it did not say.
-                        _ => None,
+                        _ => shares.then_some(None),
                     }
                 }
             });
