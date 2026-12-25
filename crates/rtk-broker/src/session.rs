@@ -1587,25 +1587,29 @@ where
     J: JournalStore + Clone + 'static,
 {
     let corr = frame.corr;
+    let closed = |reason| {
+        let close = close_frame(reason).map(|mut close| {
+            close.corr = corr;
+            close
+        });
+        close.into_iter().collect()
+    };
     if let Some(reason) = session.ended(shared.now()) {
         // The session ended before this request: nothing runs on it.
-        return close_frame(reason)
-            .map(|mut close| {
-                close.corr = corr;
-                close
-            })
-            .into_iter()
-            .collect();
+        return closed(reason);
     }
+    let sequenced = is_sequenced(frame.cap.as_str(), &frame.op);
+    // Whoever took the request finishes it, whatever becomes of the session. Only a read is over with
+    // it. The connection still ends with the reason.
+    let read = is_read(frame.cap.as_str(), &frame.op);
+    let interrupted = |reason| match read {
+        true => BrokerError::refused(reason),
+        false => unanswered(),
+    };
     let started = tokio::time::Instant::now();
-    let result = if let Err(error) = session
-        .current(shared, is_read(frame.cap.as_str(), &frame.op))
-        .await
-    {
+    let result = if let Err(error) = session.current(shared, read).await {
         Err(error)
-    } else if shared.journals.mode() == crate::journal::ServingMode::FailClosed
-        && !is_read(frame.cap.as_str(), &frame.op)
-    {
+    } else if shared.journals.mode() == crate::journal::ServingMode::FailClosed && !read {
         // Fail-closed (§19 step 3): cursor reads only. Nothing is dispatched, admitted,
         // forwarded, registered or handed to a service.
         Err(BrokerError::refused(shared.journals.restore_refusal()))
@@ -1617,13 +1621,22 @@ where
             // Give a completed self-revocation its acknowledgment before reporting closure.
             biased;
             result = dispatch_inner(shared, sessions, router, session, frame) => result,
-            () = session.closer.closed() => Err(BrokerError::refused(session.closer.reason().unwrap_or(Outcome::Failed))),
+            () = session.closer.closed() => {
+                Err(interrupted(session.closer.reason().unwrap_or(Outcome::Failed)))
+            }
             () = tokio::time::sleep(remaining) => {
                 session.closer.close(Outcome::TimedOut);
-                Err(BrokerError::refused(Outcome::TimedOut))
+                Err(interrupted(Outcome::TimedOut))
             }
         }
     };
+    if sequenced
+        && let Err(BrokerError::Refused(outcome)) = &result
+        && session.closer.reason().as_ref() == Some(outcome)
+    {
+        // It was not begun because the session had ended. That is no word about the message.
+        return closed(outcome.clone());
+    }
     if let Err(error) = &result
         && let Some(deadline) = refusal_floor(error, started.elapsed())
     {
@@ -1761,6 +1774,43 @@ async fn ask_session<T>(
     .await
 }
 
+/// Hand the actor a message or a commit to sequence. An actor that ends without answering, as when
+/// the broker shuts down, may have stored it.
+async fn sequence(
+    session: &Arc<Session>,
+    retry: DurationMs,
+    space: crate::space::SpaceHandle,
+    build: impl FnOnce(oneshot::Sender<BrokerResult<rtk_proto::SendAccepted>>) -> Command,
+) -> BrokerResult<rtk_proto::SendAccepted> {
+    let (reply, response) = oneshot::channel();
+    let command = Command::Session {
+        session: session.clone(),
+        command: Box::new(build(reply)),
+    };
+    space.submit(command, retry).map_err(|error| match error {
+        // The actor just ended. That says nothing about an earlier try of the same bytes.
+        BrokerError::Refused(_) => unanswered(),
+        error => error,
+    })?;
+    response.await.map_err(|_| unanswered())?
+}
+
+/// The answer to a request that may have taken effect without anybody hearing of it (§10.1, §19). It is
+/// no refusal: a device sends the same message or commit again and gets the first answer.
+fn unanswered() -> BrokerError {
+    BrokerError::refused(Outcome::OutcomeUnknown { reason: None })
+}
+
+/// Whether the request carries a message or a commit. The device signed it once, and gives it up
+/// when it is refused.
+fn is_sequenced(cap: &str, op: &str) -> bool {
+    cap == caps::SIGNATURE_BINDING
+        && matches!(
+            op,
+            core_ops::SEND | wire::ops::SEND_RELAYED | wire::ops::SEND_CHILD | wire::ops::COMMIT
+        )
+}
+
 async fn dispatch_inner<P, J>(
     shared: &Arc<Shared<P, J>>,
     sessions: &Sessions,
@@ -1888,7 +1938,7 @@ where
             check_header(shared, &caller, &message.header).await?;
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
             let space = handle(shared, message.header.statement.space);
-            let accepted = ask_session(session, retry, space, |reply| Command::Send {
+            let accepted = sequence(session, retry, space, |reply| Command::Send {
                 caller,
                 message,
                 parent: None,
@@ -1904,7 +1954,7 @@ where
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
             let parent = verify_parent(shared, &message.header.statement, child.parent).await?;
             let space = handle(shared, message.header.statement.space);
-            let accepted = ask_session(session, retry, space, |reply| Command::Send {
+            let accepted = sequence(session, retry, space, |reply| Command::Send {
                 caller,
                 message,
                 parent: Some(parent),
@@ -1941,7 +1991,7 @@ where
             check_consents(shared, &commit).await?;
             crate::endpoint_state::observe(shared, &caller, commit.device_generation).await?;
             let space = handle(shared, commit.header.statement.space);
-            let accepted = ask_session(session, retry, space, |reply| Command::Commit {
+            let accepted = sequence(session, retry, space, |reply| Command::Commit {
                 caller,
                 commit,
                 envelope,
