@@ -46,8 +46,9 @@ fn ks_statistic(a: &[Duration], b: &[Duration]) -> f64 {
 
 /// How likely pairs whose order was drawn at random are to lie at least as far apart as `a` and `b`
 /// if it does not matter which half is which. The limit of a KS table asks for independent samples.
-/// A shared machine gives none: there it called equal lookups apart in 28 of 800 comparisons, not in
-/// one. This holds however the machine's load drifts, because only the drawn order decides.
+/// Taken in a fixed order on a shared machine they were none: equal lookups seemed apart in 28 of 800
+/// comparisons, not in one. This holds whatever the machine does, because only the drawn order
+/// decides.
 fn chance(a: &[Duration], b: &[Duration]) -> f64 {
     assert_eq!(a.len(), b.len());
     let observed = ks_statistic(a, b);
