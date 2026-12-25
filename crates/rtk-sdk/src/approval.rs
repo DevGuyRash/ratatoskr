@@ -337,7 +337,8 @@ pub(crate) fn named_approvers(
 }
 
 /// Those of [`named_approvers`] whose decision counts where a person has to decide (§6.9, §17.6): an
-/// agent that holds `approval:sign` is none of them.
+/// agent that holds `approval:sign` is none of them. Somebody this device has not learned to know may
+/// be a person.
 fn named_people(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
@@ -345,16 +346,11 @@ fn named_people(
 ) -> Result<BTreeSet<PrincipalId>> {
     let mut people = named_approvers(record, excluded, ctx.now);
     for named in people.clone() {
-        let facts = facts::load(ctx.tx, named)?;
-        if !facts.is_some_and(|facts| is_person(&facts)) {
+        if crate::let_in::is_person(ctx, named)? == Some(false) {
             people.remove(&named);
         }
     }
     Ok(people)
-}
-
-fn is_person(facts: &facts::PrincipalFacts) -> bool {
-    facts.credential.statement.kind == rtk_proto::PrincipalKind::Human
 }
 
 /// Whether this member's own decision counts where a person has to decide. It is refused with
@@ -567,7 +563,7 @@ pub(crate) fn judge(
         else {
             continue;
         };
-        let human = is_person(&approver);
+        let human = approver.credential.statement.kind == rtk_proto::PrincipalKind::Human;
         let (ceremony_confirmed, separation) = match evidence {
             Some(evidence)
                 if (!decision.posture

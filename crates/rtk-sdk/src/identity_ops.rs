@@ -612,6 +612,7 @@ impl Endpoint {
             };
             for member in members {
                 let Some(facts) = crate::facts::load(ctx.tx, member)? else {
+                    named.complete = false;
                     continue;
                 };
                 let trust = &ctx.inner.trust;
@@ -631,7 +632,11 @@ impl Endpoint {
                     named.complete = false;
                     continue;
                 };
-                let entry = rtk_kt::verify_lookup(&proof.lookup, log.kt.vrf)?;
+                // An entry that cannot be read says nothing of this member, and nothing of the others.
+                let Ok(entry) = rtk_kt::verify_lookup(&proof.lookup, log.kt.vrf) else {
+                    named.complete = false;
+                    continue;
+                };
                 if entry.principal == member
                     && crate::facts::handles_of(entry).any(|name| name == handle.as_str())
                 {
