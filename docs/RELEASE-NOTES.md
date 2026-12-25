@@ -125,7 +125,7 @@ Do not rely on these.
 **Installing and running**
 
 - **Keeping your keys from your agents on macOS and Windows.** The system install for them is written, and nobody has shown that it does what it promises there. For secrets a custodian on another machine is meant to do it, and [nobody has tried that there](#written-but-not-shown-to-work).
-- **A server that loses nothing with its disk.** Set up with an object store it [comes back](operations.md#come-back-after-the-disk-is-lost) from a backup and keeps every removal, but the messages since that backup are gone. An existing server cannot be changed to that.
+- **A server that loses nothing with its disk.** Set up with an object store it [comes back](operations.md#come-back-after-the-disk-is-lost) from a backup and keeps every removal, but the messages since that backup are gone, and conversations in which anything was written since have to start anew. Members' devices write into each by themselves about every half hour, so that is nearly every one unless the backup is minutes old. An existing server cannot be changed to that.
 - **A separate authority service with everything a server's own can do.** No shipped command enrolls a person there or revokes one, and its members cannot meet by link or by request.
 - **Changing the log key or a witness of the releases.** It takes a new installation by hand, and a system install cannot take on new release keys at all.
 - **A new recovery code for somebody who only lost the paper,** and a hardware key that recovers you without the code.
