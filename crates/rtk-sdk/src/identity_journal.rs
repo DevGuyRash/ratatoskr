@@ -902,8 +902,9 @@ fn settle_device_set_through(ctx: &Ctx<'_>, principal: PrincipalId, through: u64
 
 /// Take on `notice`, which uses the recovery code of `principal` and was left out, where it counts
 /// without what is held of the entries `behind` it in the journal, and then those again, as far as they
-/// still count: they may have been heard of first, and have used the code or a later date. Whether it
-/// did. Otherwise, and where a removed device would come back, nothing changes.
+/// still count: they may have been heard of first, and have used the code, a later date or a later key.
+/// Whether it did. Otherwise, and where a removed device or a replaced key would come back, nothing
+/// changes.
 fn learn_in_its_place(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
@@ -939,7 +940,11 @@ fn learn_in_its_place(
         };
         for change in changes {
             if matches!(change, DeviceSetChange::RecoveryRotated { .. })
-                || dated && matches!(change, DeviceSetChange::Removed { .. })
+                || dated
+                    && matches!(
+                        change,
+                        DeviceSetChange::Removed { .. } | DeviceSetChange::KeyRotated { .. }
+                    )
             {
                 forgot |= before.forget(&change);
             }
@@ -958,8 +963,14 @@ fn learn_in_its_place(
             let mut removals = facts.removals.iter();
             removals.any(|removal| removal.removal.statement.device == device)
         };
-        let mut before = held.removals.iter();
-        has(&facts) && before.all(|removal| gone(removal.removal.statement.device))
+        let mut removals = held.removals.iter();
+        let mut keys = held.rotations.iter();
+        has(&facts)
+            && removals.all(|removal| gone(removal.removal.statement.device))
+            && keys.all(|key| {
+                let mut rotations = facts.rotations.iter();
+                rotations.any(|rotated| rotated.rotation == key.rotation)
+            })
     });
     if !counts {
         ctx.tx.put(kind::PEER, principal.as_bytes(), &held)?;

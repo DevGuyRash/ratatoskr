@@ -627,7 +627,12 @@ impl PrincipalFacts {
                     .retain(|held| held.rotation != *rotation);
                 self.recovery_changes.len() != before
             }
-            DeviceSetChange::KeyRotated { .. } | DeviceSetChange::RecoveryBound { .. } => false,
+            DeviceSetChange::KeyRotated { rotation, .. } => {
+                let before = self.rotations.len();
+                self.rotations.retain(|held| held.rotation != *rotation);
+                self.rotations.len() != before
+            }
+            DeviceSetChange::RecoveryBound { .. } => false,
         }
     }
 

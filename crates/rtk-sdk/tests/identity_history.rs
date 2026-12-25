@@ -957,12 +957,12 @@ async fn whoever_reads_the_journal_knows_the_same_whatever_they_heard_before() {
     }
 }
 
-/// §4.6, §12.9: Alice's first device and her code settle that her phone goes, and the removal alone
-/// follows in her journal. Whoever hears of that one first holds the new code all the same, so Alice's
-/// next recovery counts for them.
+/// §4.5, §4.6, §12.9: Alice's first device and her code settle that her phone goes. The removal alone
+/// follows in her journal, and then a new key of that device. Whoever hears of these first holds the new
+/// code all the same, so Alice's next recovery counts for them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removal_heard_of_before_its_settlement_does_not_keep_the_old_code() {
-    let orders: [&[usize]; 5] = [&[], &[0], &[1], &[0, 1], &[1, 0]];
+    let orders: [&[usize]; 7] = [&[], &[0], &[1], &[2], &[0, 1], &[1, 2], &[2, 1, 0]];
     let mut met = Met::new([9_770]).await;
     let principal = met.alice.principal;
     let phone = met.alice.link_device(&met.pki, 9_771).await;
@@ -1003,12 +1003,18 @@ async fn a_removal_heard_of_before_its_settlement_does_not_keep_the_old_code() {
             .unwrap(),
         rotation: signed(rotation, &code),
     };
+    let (first, own) = (met.alice.device, device_key(67).verifying_key());
+    let rotated = DeviceKeyRotation::sign(first, &key, own, now().await).unwrap();
     let new = Device::new(66);
     let records = [
         IdentityRecord::Settlement(Box::new(settlement)),
         IdentityRecord::DeviceSet(DeviceSetChange::Removed {
             removal,
             signer: key.verifying_key(),
+        }),
+        IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated {
+            principal,
+            rotation: rotated,
         }),
         new.announcement(&new.recovered(principal, &next, now().await), &next),
     ];
@@ -1029,6 +1035,7 @@ async fn a_removal_heard_of_before_its_settlement_does_not_keep_the_old_code() {
         assert_eq!(devices(&held), all, "{order:?}");
         let changed = (held.removals.len(), held.recovery_changes.len());
         assert_eq!(changed, (1, 2), "{order:?}");
+        assert_eq!(held.rotations.len(), 1, "{order:?}");
     }
 }
 
