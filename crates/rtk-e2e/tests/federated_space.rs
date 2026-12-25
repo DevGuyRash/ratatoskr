@@ -543,6 +543,47 @@ async fn a_partner_taken_off_the_list_is_followed_no_longer() {
     world.close([alice, bob]).await;
 }
 
+/// Bob's administrator ends the partnership as `docs/operations.md` says: first the new list for every
+/// device, then the server without the partner. His client runs through the server's restart, and nobody
+/// takes the partner's space, which his server no longer finds, for a loss at home.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partnership_that_ends_is_no_loss_at_home() {
+    logged();
+    let mut world = World::peered().await;
+    let (alice, mut bob, space) = together(&world, true).await;
+    talk(&alice, &bob, space).await;
+    let home = own_space(&world, &bob).await;
+
+    bob.client.close().await;
+    bob.member.endpoint.trust_partners(None).await.unwrap();
+    bob.client = client(&world.env, &world.b_pki, &bob.member, world.bobs().addr);
+    bob.client.connected(sdk::WAIT).await.unwrap();
+    bob.client.refresh_authority().await.unwrap();
+
+    let b = world.b.take().unwrap();
+    let address = b.addr;
+    b.stop().await;
+    let again = Start {
+        listen: Some(address),
+        ..trusting(&world.a_pki, &world.b_pki)
+    };
+    let site = &world.sites.as_ref().unwrap()[1].0;
+    let alone = world.env.start_with(&site.stores, site.seed, again, None);
+    world.b = Some(alone.await);
+
+    say(&bob.member, &bob.client, home, "as before").await;
+    for _ in 0..30 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!bob.member.endpoint.broker_regressed());
+    }
+    assert_eq!(
+        texts(&bob.member, space).await,
+        ["from one org", "from the other"]
+    );
+    say(&bob.member, &bob.client, home, "and after").await;
+    world.close([alice, bob]).await;
+}
+
 /// The administrator of the space's own org ends the partnership. The space goes on, and what the
 /// former partner's person writes there is no longer taken in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -413,7 +413,15 @@ People of two organizations can share spaces once their servers peer and each or
 
 `rtk daemon status` then shows the partner. Your people write to somebody there by their handle or ID with `rtk dm`, and invite them with `rtk invite`. A person is always asked before they enter a space of another organization, and an agent enters none by itself.
 
-To end it, first run `rtkd server peer remove --dir /srv/ratatoskr/server --organization ORG` and restart the server: from then on nothing passes between the two servers. Then sign a list without that partner and install it everywhere. A list without any connection file removes them all. From its next start a daemon takes in no message of that organization's people. In a space that your own server runs they stay members until somebody removes them with `rtk space remove`. If you leave the link between the servers in place, they can read on there.
+To end it, begin with the devices and take the partner's server out last:
+
+1. Sign a list without that partner, as in step 4. A list without any connection file removes them all.
+2. Install it on every machine of your organization and restart its daemon, as in step 5. From then on that daemon takes in no message of that organization's people and asks for nothing in the spaces their server runs. What it has of them stays readable.
+3. Run `rtkd server peer remove --dir /srv/ratatoskr/server --organization ORG` and restart the server. Now nothing passes between the two servers.
+
+Keep this order, also when the partner's server is gone for good. A daemon that still has the old list looks for the partner's spaces at your server. Once that one no longer peers, it answers that they do not exist, and the daemon reports that your server lost its record and starts no work with outside effects in any space until somebody has looked into it.
+
+In a space that your own server runs, the partner's people stay members until somebody removes them with `rtk space remove`. If you leave the link between the servers in place, they can read on there.
 
 When a partner changes its root, its witnesses or its address, repeat steps 3 to 5 with its new files.
 
