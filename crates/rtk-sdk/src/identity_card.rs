@@ -538,24 +538,6 @@ impl Endpoint {
         .await
     }
 
-    /// Who operates the service `principal`, as the certificates of its devices say.
-    pub async fn certified_operators(
-        &self,
-        principal: PrincipalId,
-    ) -> Result<Vec<rtk_types::OperatingParty>> {
-        let facts = self.run(move |ctx| facts::load(ctx.tx, principal)).await?;
-        let chain = facts.map(|facts| facts.chain).unwrap_or_default();
-        let custody = chain
-            .into_iter()
-            .map(|entry| entry.certificate.statement.key_custody);
-        Ok(custody
-            .filter_map(|custody| match custody {
-                rtk_types::KeyCustody::OperatedBy(operator) => Some(operator),
-                _ => None,
-            })
-            .collect())
-    }
-
     /// Meet `invitee` by the card it sent with its answer. A card of anybody else introduces nobody.
     pub async fn meet_invitee(&self, invitee: PrincipalId, card: IdentityCard) -> Result<()> {
         if card.principal() != invitee {

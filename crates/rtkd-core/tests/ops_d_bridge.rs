@@ -951,6 +951,69 @@ async fn other_operator() {
     daemon.close().await;
 }
 
+/// Alice names an operator, and no certificate the bridge has now says that anybody operates it. So
+/// what Bob approved is not true either, also where a device it lost had that operator.
+#[test]
+fn a_bridge_that_names_no_operator_is_not_let_in_as_somebodys() {
+    world::on_large_stack(no_operator);
+}
+async fn no_operator() {
+    let _serial = SERIAL.lock().await;
+    for lost_device in [false, true] {
+        let base = Base::build(Arc::new(rtk_env::SystemClock)).await;
+        let (agent, _client) = base.admits_agent(9401).await;
+        if lost_device {
+            let facts = with_a_lost_device(&base, &agent, OPERATOR).await;
+            base.alice.endpoint.record_principal(facts).await.unwrap();
+        }
+        let daemon = Daemon::start(&base).await;
+        let request = BridgeAttachRequest {
+            principal: agent.principal,
+            ..attach_request(&base)
+        };
+        let (_, view) = approved_after(&base, &daemon, request).await;
+        daemon.worker_pass().await;
+        withdrawn(&base, &daemon, &view, "does not say who operates it").await;
+        daemon.close().await;
+    }
+}
+/// What is known of `member` once a second device of theirs, which `operator` operated, came and went.
+async fn with_a_lost_device(
+    base: &Base,
+    member: &sdk::Member,
+    operator: &str,
+) -> rtk_sdk::PrincipalFacts {
+    let (now, signer) = (base.world.pki.now(), member.endpoint.device_key());
+    let mut rng = rtk_crypto::SeededRng::from_u64(9402);
+    let key = rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Device);
+    let second = rtk_proto::DeviceCertificate {
+        device: rtk_types::DeviceId::from_bytes([94; 16]),
+        device_key: key.verifying_key(),
+        admitted_by: rtk_proto::Admitter::Device(member.device),
+        key_custody: rtk_types::KeyCustody::OperatedBy(operator.parse().unwrap()),
+        issued_at: now,
+        ..member.facts.chain[0].certificate.statement.clone()
+    };
+    let removal = rtk_identity::DeviceSetRemoval {
+        principal: member.principal,
+        device: second.device,
+        removed_at: now,
+    };
+    let first = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY);
+    let mut facts = member.facts.clone();
+    facts.kt.push(base.world.pki.kt(second.clone()));
+    facts.chain.push(rtk_sdk::ChainEntry {
+        certificate: member.endpoint.certify_device(second).await.unwrap(),
+        signer,
+    });
+    facts.removals.push(rtk_sdk::DeviceRemoval {
+        after_certificates: 2,
+        removal: Signed::sign(removal, &first.unwrap().unwrap()).unwrap(),
+        signer,
+    });
+    facts
+}
+
 /// Alice reads in her list how far the attachment is, and nothing claims more than that. The others
 /// see it from when it stands in the space.
 #[test]

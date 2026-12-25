@@ -608,8 +608,9 @@ async fn admit_offer(
     Ok(true)
 }
 
-/// Whether the approvers of `held` were shown whoever operates `bridge` by its own certificate. An
-/// attachment that names nobody was shown as the host's, which is the most cautious reading.
+/// Whether the approvers of `held` were shown whoever operates `bridge` by the certificate of a device
+/// it has now. A bridge whose certificates name nobody counts as the host's (PRD §17.6), so an
+/// operator that was shown is not true of it. An attachment that names nobody was shown as the host's.
 async fn same_operator(
     endpoint: &rtk_sdk::Endpoint,
     held: &Registration,
@@ -622,21 +623,31 @@ async fn same_operator(
     else {
         return Ok(true);
     };
-    let certified = endpoint.certified_operators(bridge).await.map_err(mapped)?;
-    match certified.first() {
-        Some(other) if !certified.contains(shown) => {
-            held.put(OTHER_OPERATOR, other.clone()).await?;
-            Ok(false)
-        }
-        _ => Ok(true),
+    let devices = endpoint.identity_devices(bridge).await.map_err(mapped)?;
+    let certified: Vec<_> = devices
+        .into_iter()
+        .filter_map(|device| match device.statement.key_custody {
+            rtk_types::KeyCustody::OperatedBy(operator) => Some(operator),
+            _ => None,
+        })
+        .collect();
+    if certified.contains(shown) {
+        return Ok(true);
     }
+    let operator = certified.into_iter().next();
+    held.put(OTHER_OPERATOR, CertifiedOperator { operator })
+        .await?;
+    Ok(false)
 }
 const OTHER_OPERATOR: &str = "attachment-other-operator";
-/// Who operates the bridge of `registration` by its own certificate, once that turned out to be
-/// somebody else than its approvers were shown. It is not let in for this attachment.
-pub async fn other_operator(
-    registration: &Registration,
-) -> Result<Option<rtk_types::OperatingParty>> {
+/// Who operates a bridge by its own certificate, if that names anybody.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertifiedOperator {
+    pub operator: Option<rtk_types::OperatingParty>,
+}
+/// What the certificate of the bridge of `registration` says of its operator, once that turned out to
+/// be something else than its approvers were shown. The bridge is not let in for this attachment.
+pub async fn other_operator(registration: &Registration) -> Result<Option<CertifiedOperator>> {
     registration.get(OTHER_OPERATOR).await
 }
 

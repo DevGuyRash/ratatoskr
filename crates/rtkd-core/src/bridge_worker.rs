@@ -193,10 +193,13 @@ async fn keep(
         if attach::still_approved(endpoint, &registration).await? {
             let driven = attach::drive(endpoint, client, kt, store, &registration).await;
             record.admitted = registration.admitted().await?;
-            if let Some(operator) = attach::other_operator(&registration).await? {
-                over = Some(format!(
-                    "The bridge's own certificate says that {operator} operates it, and the approvers were shown somebody else. So the attachment does not count, and nothing was carried over it. Attach the bridge again and name this operator."
-                ));
+            if let Some(certified) = attach::other_operator(&registration).await? {
+                over = Some(match certified.operator {
+                    Some(operator) => format!(
+                        "The bridge's own certificate says that {operator} operates it, and the approvers were shown somebody else. So the attachment does not count, and nothing was carried over it. Attach the bridge again and name this operator."
+                    ),
+                    None => NO_OPERATOR.to_owned(),
+                });
             } else if !record.admitted {
                 return driven.map(drop);
             }
@@ -245,6 +248,7 @@ async fn keep(
 }
 
 const ENDED: &str = "This attachment ended by itself: it ran out, you lost the right to attach bridges, or the bridge left the space. Attach the bridge again to go on using it.";
+const NO_OPERATOR: &str = "The bridge's own certificate does not say who operates it, and the approvers were shown an operator. So the attachment does not count, and nothing was carried over it. A bridge needs an identity that names its operator, as one enrolled as a service has. Attach it again with such an identity.";
 const NOT_TAKEN: &str = "The space did not take this attachment, and nothing was ever carried over it. Its approval was no longer good by the time the bridge could join, or the bridge was taken out of the space before that. An approval counts for ten minutes, and an approver who left does not count. Ask for it again with the bridge's service running. If the service refuses to join, its own log says why.";
 const NEVER_CAME: &str = "The bridge was let into the space, but its service has said nothing there for a day, and it can no longer join. Nothing was carried over this attachment. Start the bridge's service and attach it again.";
 
