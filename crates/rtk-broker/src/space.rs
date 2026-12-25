@@ -17,7 +17,8 @@
 //! instead of queueing. The sequencer machine's schedule is the fan-out backlog: when fan-out
 //! falls behind by the configured queue limit, new sends get `overloaded`.
 //!
-//! Failpoints: `broker.before_send_commit`, `broker.after_send_commit`.
+//! Failpoints: `broker.before_send_commit`, `broker.after_send_commit`, and
+//! `broker.before_membership_commit` for a commit of the space's group.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -3498,6 +3499,8 @@ where
             )
             .await?;
         }
+        rtk_env::failpoint!("broker.before_membership_commit")
+            .map_err(|_| BrokerError::refused(Outcome::Failed))?;
         txn.commit().await?;
         if !removed.is_empty() {
             self.retention_next = Some(now);

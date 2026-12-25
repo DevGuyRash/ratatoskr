@@ -4723,6 +4723,30 @@ pub(crate) fn remove_device(
     Ok(id)
 }
 
+/// Whether this device's controller forbids the join by `welcome` in so many words, although it was
+/// consented to (§4.3): a live `deny` covers it, whatever else this device may come to know. It may
+/// not have read yet that it shares a space with the inviter or what roles they hold, so neither
+/// decides here. An allowance that ended may be renewed, and an `ask` answered. Rules end on a date
+/// and this device's clock may be wrong, so the rule has to be live at the time as well at which the
+/// sequencer took the Add: that stays true.
+pub(crate) fn rules_out(ctx: &Ctx<'_>, welcome: &Welcome) -> Result<bool> {
+    let Some(manifest) = crate::ops::consent_config(ctx.tx)?.0 else {
+        return Ok(false);
+    };
+    let invitation = &welcome.invitation.statement;
+    let (action, mut world) = admission_world(
+        ctx,
+        invitation.space,
+        invitation.inviter,
+        &invitation.policy,
+        &invitation.group,
+    )?;
+    world.sender_roles.clear();
+    let added_at = welcome.commit.statement.delivered_at;
+    let live = |at| rtk_policy::withdraws(at, &manifest, action, &world);
+    Ok(live(added_at) && live(ctx.now))
+}
+
 pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<SpaceId> {
     accept_welcome_by(ctx, welcome, Asked::Anyhow)
 }

@@ -105,4 +105,24 @@ async fn a_person_with_two_daemons_views_a_view_once_message_once() {
     assert_eq!(refused["outcome"], "target-burned", "{refused}");
     let again = reply(&bob, &read).await;
     assert_eq!(again["outcome"], "view-consumed-unconfirmed", "{again}");
+
+    // They take one of their daemons out of the space, and the other one goes on there.
+    let up = done(&laptop, &["up", "--broker", &endpoint]).await;
+    let (place, person) = (space.as_str().unwrap(), up["principal"].as_str().unwrap());
+    let device = up["device"].as_str().unwrap();
+    let remove = ["space", "remove", place, person, "--device", device];
+    let refused = reply(&laptop, &remove).await;
+    assert_eq!(refused["outcome"], "policy-denied", "{refused}");
+    done(&bob, &remove).await;
+    let ask = json!({ "space": space }).to_string();
+    eventually("the laptop is out", async || {
+        let seen = done(&laptop, &["space", "get", "--args", &ask]).await;
+        match seen["removed"] == true {
+            true => Ok(()),
+            false => Err(seen),
+        }
+    })
+    .await;
+    let seen = done(&bob, &["space", "get", "--args", &ask]).await;
+    assert_ne!(seen["removed"], true, "{seen}");
 }

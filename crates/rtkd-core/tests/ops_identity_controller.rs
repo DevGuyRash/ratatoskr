@@ -11,7 +11,8 @@ mod identity;
 mod support;
 
 use identity::{
-    confirmation, enroll, install, new_device, new_device_with_key, posture, proposed, reported,
+    approve_link, confirmation, enroll, install, new_device, new_device_with_key, posture,
+    proposed, reported,
 };
 use rtk_api::{dto::*, ops};
 use rtk_broker::wire::{KtCurrent, KtRead};
@@ -874,41 +875,6 @@ async fn a_consent_replacement_from_another_devices_version_applies_where_nobody
     a.close().await;
     drop(daemon.runtime);
     daemon.broker.shutdown().await;
-}
-
-/// Run the out-of-band link between member 0's daemon `a` and the new device's daemon `d`:
-/// invitation, offer, and the device-linking ceremony confirmed on the approving device.
-async fn approve_link(f: &Fixture, a: &api::Api, d: &api::Api) -> Rce<rtk_identity::LinkApproval> {
-    let invitation = api::completed(a.call::<ops::Enroll>(&enroll(EnrollLink::Invite)).await)
-        .invitation
-        .unwrap();
-    let offer = api::completed(
-        d.call::<ops::Enroll>(&enroll(EnrollLink::Offer {
-            invitation: invitation.clone(),
-        }))
-        .await,
-    )
-    .offer
-    .unwrap();
-    let approve = enroll(EnrollLink::Approve { invitation, offer });
-    let proposal = proposed(
-        a.call::<ops::Enroll>(&approve).await,
-        Outcome::CeremonyRequired,
-    );
-    reported(
-        a.call::<ops::Confirm>(&ConfirmRequest {
-            secret_grants: vec![],
-            confirmation: Some(
-                confirmation(a, f.members[0].endpoint(), &f.devices[0], proposal).await,
-            ),
-            proposal,
-        })
-        .await,
-        Outcome::DurablyQueued,
-    );
-    api::completed(a.call::<ops::Enroll>(&approve).await)
-        .approval
-        .unwrap()
 }
 
 fn invite(f: &Fixture) -> InviteRequest {

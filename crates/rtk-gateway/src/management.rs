@@ -151,9 +151,10 @@ async fn carry_out(
             let info = gateway.endpoint.space_info(input.space).await?;
             if info.state == rtk_sdk::SpaceState::Removed {
                 let me = gateway.principal;
-                let shared = gateway
-                    .endpoint
-                    .shared_secrets(input.space, me, Default::default());
+                let shared =
+                    gateway
+                        .endpoint
+                        .shared_secrets(input.space, me, None, Default::default());
                 return serde_json::to_value(dto::Departure {
                     generation: info.policy_generation,
                     seq: info.cursor,

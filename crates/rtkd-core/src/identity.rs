@@ -33,6 +33,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 /// How long after start the first round runs, once the broker session had time to attach.
 const FIRST_MAINTENANCE: Duration = Duration::from_secs(5);
+/// How long a round of maintenance may keep the answer to a decision waiting.
+const AFTER_DECISION: Duration = Duration::from_secs(20);
 
 /// The adopted WebAuthn verifier for the relying party this daemon is configured with (§4.2,
 /// §4.11): a human's first device enrolls only with a passkey assertion it verifies, made with
@@ -253,7 +255,19 @@ pub async fn maintain_with(
     client: &BrokerClient,
     authority: Option<&SigningKey>,
 ) -> Result<Option<KtPublished>> {
+    // What people decided about this principal goes first: no space whose broker does not answer
+    // holds it up. The spaces follow whatever became of it, since a journal may stay unreadable.
     let published = publish_with(endpoint, client, authority).await;
+    // A change of a space whose answer never came holds up everything else there, the removals below
+    // among it.
+    if let Err(error) = endpoint.finish_native_changes(client).await {
+        tracing::warn!(target: "rtk_service", outcome = %rtk_types::HasOutcome::outcome(&error), "unanswered changes of spaces were not looked for");
+    }
+    // A member that the journals say was revoked leaves the spaces this device may remove it from
+    // (§4.7). What stops that now is tried again next round.
+    if let Err(error) = endpoint.remove_departed(client).await {
+        tracing::warn!(target: "rtk_service", outcome = %rtk_types::HasOutcome::outcome(&error), "revoked members were not looked for");
+    }
     let _ = endpoint.finish_device_rotation(client).await;
     // A space whose state only one member has vouched for to this device is asked for a second
     // (PRD §7.7), so a holder that was away or is silent does not leave it unconfirmed.
@@ -264,6 +278,8 @@ pub async fn maintain_with(
     let _ = endpoint.publish_quiet_hours(client).await;
     // And what members were shown of them, where that could not change yet (§13.1).
     let _ = endpoint.refresh_availability().await;
+    // A policy that the broker took late, or whose publication was cut off (§12.2).
+    let _ = endpoint.publish_finished_changes(client).await;
     // Rights that a role, a grant or its expiry changed since the sequencer was last told (§11.3).
     for space in endpoint.spaces().await.unwrap_or_default() {
         let _ = endpoint.align_broker_rights(client, space).await;
@@ -299,11 +315,6 @@ async fn publish_with(
         .sync_member_identities(client)
         .await
         .map_err(domain)?;
-    // A member that those journals say was revoked leaves the spaces this device may remove it from
-    // (§4.7). What stops that now is tried again next round.
-    if let Err(error) = endpoint.remove_departed(client).await {
-        tracing::warn!(target: "rtk_service", outcome = %rtk_types::HasOutcome::outcome(&error), "revoked members were not looked for");
-    }
     let Some(authority) = authority else {
         return journaled.map(|()| None);
     };
@@ -681,8 +692,9 @@ pub(crate) async fn confirm(
         expel(runtime, &org_authority(runtime).await?, member).await?;
     }
     // Publish the grown or shrunk device set, or the binding, at once; a failed publication is
-    // retried by the next maintenance round, so it does not undo the completed decision.
-    let _ = maintain(runtime).await;
+    // retried by the next maintenance round, so it does not undo the completed decision. A space
+    // whose broker does not answer does not keep whoever decided it waiting either.
+    let _ = tokio::time::timeout(AFTER_DECISION, maintain(runtime)).await;
     match outcome {
         IdentityOutcome::Bound(ControllerWrite::Pending(change)) => reported(
             OperationId::Confirm,

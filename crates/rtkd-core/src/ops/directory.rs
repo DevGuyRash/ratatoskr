@@ -194,7 +194,7 @@ async fn of_space(
         .await
         .map_err(domain)?
         .policy_generation;
-    super::space::apply_policy(operation, space, base, change, runtime).await?;
+    super::space::apply_policy(space, base, change, runtime).await?;
     runtime
         .endpoint()
         .space_listing(space)

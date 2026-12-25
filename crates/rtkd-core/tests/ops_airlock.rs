@@ -363,3 +363,83 @@ async fn a_declined_introduction_burns_and_cannot_be_repeated() {
     drop((alice, carol, client, bob));
     fixture.close().await;
 }
+
+/// Carol's device agrees to join a space, is added to it, and is off before it hears so. The one who
+/// invited her reads that it is not known whether the device joined, and the command that takes it
+/// out, which does that and nothing else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_that_is_not_known_to_have_joined_is_shown_with_the_command_that_removes_it() {
+    let fixture = governance::Fixture::new().await;
+    let (alice, bob, carol) = (
+        fixture.members[0].clone(),
+        fixture.members[1].clone(),
+        fixture.members[2].clone(),
+    );
+    let a = api::Api::start(fixture.dirs[0].path(), alice.clone()).await;
+    let upkeep = tokio::spawn(a.context().run_introductions());
+    let client = carol.sequencer().await.unwrap();
+    let look = async || carol.endpoint().drive_introductions(&client, None).await;
+    // The first look leaves her card at the broker.
+    look().await.unwrap();
+    reachable(&alice, &carol).await;
+    let invite = InviteRequest {
+        space: fixture.space,
+        target: PrincipalTarget::Id {
+            principal: carol.principal(),
+        },
+        note: None,
+    };
+    let invited = api::completed(a.call::<ops::SpaceInvite>(&invite).await);
+    assert!(!invited.accepted && invited.notice.is_none(), "{invited:?}");
+    let sent = async || airlock(&a).await.sent.into_iter().next();
+    eventually(async || {
+        let list = rtk_broker::wire::IntroductionList {};
+        let listed: rtk_broker::wire::Introductions =
+            client.request(&list, governance::WAIT).await.ok()?;
+        listed.introductions.into_iter().next()
+    })
+    .await;
+    // The second one agrees, and she never looks for the Welcome.
+    look().await.unwrap();
+    let accepted = eventually(async || sent().await.filter(|sent| sent.accepted)).await;
+    let notice = accepted.notice.unwrap();
+    let (space, person, device) = (fixture.space, carol.principal(), carol.device());
+    assert!(
+        notice.contains(&format!("not known whether device {device}")),
+        "{notice}"
+    );
+    let command = format!("rtk space remove {space} {person} --device {device}");
+    assert!(notice.contains(&command), "{notice}");
+
+    let remove = |principal, device| RemoveRequest {
+        space,
+        principal,
+        device: Some(device),
+    };
+    let members = async || {
+        let info = alice.endpoint().space_info(space).await.unwrap();
+        info.members.len()
+    };
+    let before = members().await;
+    for (request, outcome) in [
+        // Her device is none of Bob's, and Alice's own is the one she uses.
+        (remove(bob.principal(), device), Outcome::NotFound),
+        (
+            remove(alice.principal(), alice.device()),
+            Outcome::PolicyDenied,
+        ),
+    ] {
+        let reply = a.call::<ops::SpaceRemove>(&request).await.reply;
+        assert_eq!(reply.outcome(), Some(&outcome));
+    }
+    assert_eq!(members().await, before);
+    api::completed(a.call::<ops::SpaceRemove>(&remove(person, device)).await);
+    eventually(async || (members().await == before - 1).then_some(())).await;
+    assert!(sent().await.is_none_or(|sent| sent.notice.is_none()));
+
+    a.context().lifecycle.shutdown.cancel();
+    upkeep.await.unwrap();
+    a.close().await;
+    drop((alice, bob, carol, client));
+    fixture.close().await;
+}

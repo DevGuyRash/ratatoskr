@@ -346,6 +346,8 @@ pub enum JoinHandoff {
     Offer(JoinOffer),
     Welcome(Welcome),
     Declined,
+    /// The device was added and does not take its Welcome.
+    Refused(Signed<crate::WelcomeRefusal>),
 }
 
 impl Endpoint {

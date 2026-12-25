@@ -698,8 +698,7 @@ fn persist_log(ctx: &Ctx<'_>, log: &mut AttemptLog) -> Result<()> {
 
 /// The per-request execution lock: every runner and clone of one endpoint shares it, so one
 /// effect is driven by at most one caller at a time.
-pub(crate) type EffectLocks =
-    std::sync::Mutex<BTreeMap<(SpaceId, RequestId), Weak<tokio::sync::Mutex<()>>>>;
+pub(crate) type EffectLocks = crate::endpoint::SharedLocks<(SpaceId, RequestId)>;
 
 /// What tells the members of a space of a disclosure (§7.10).
 pub(crate) const DISCLOSURE_CONTROL: &str = "rtk-sdk.disclosure";
@@ -767,19 +766,7 @@ impl EffectRunner {
     }
 
     fn effect_lock(&self, space: SpaceId, request: RequestId) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self
-            .endpoint
-            .inner
-            .effect_locks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        locks.retain(|_, lock| lock.strong_count() != 0);
-        if let Some(lock) = locks.get(&(space, request)).and_then(Weak::upgrade) {
-            return lock;
-        }
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
-        locks.insert((space, request), Arc::downgrade(&lock));
-        lock
+        crate::endpoint::shared_lock(&self.endpoint.inner.effect_locks, (space, request))
     }
 
     /// Claim a held request for execution at fencing generation `generation` (§14.2): the claim

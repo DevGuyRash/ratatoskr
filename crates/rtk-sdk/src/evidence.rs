@@ -6,32 +6,16 @@ use rtk_proto::{EvidenceEvent, JournalEntry, JournalHead, Scope, Signed, Stateme
 use rtk_types::{Generation, HasOutcome, Outcome, RequestId, SpaceId, Timestamp, UnknownReason};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::{Arc, PoisonError, Weak};
 
-pub(crate) type ReplayLocks = std::sync::Mutex<BTreeMap<SpaceId, Weak<tokio::sync::Mutex<()>>>>;
+pub(crate) type ReplayLocks = crate::endpoint::SharedLocks<SpaceId>;
 
 impl crate::BrokerClient {
     /// Replay a space's journal from genesis through its authenticated head (§10.3, §19).
     /// This is O(space history) and writes recovered evidence and approval consumption to
     /// the endpoint store. Concurrent replays of a space share a lock.
     pub async fn synchronize_evidence(&self, space: SpaceId) -> Result<()> {
-        let lock = {
-            let mut locks = self
-                .endpoint
-                .inner
-                .evidence_locks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            locks.retain(|_, lock| lock.strong_count() != 0);
-            match locks.get(&space).and_then(Weak::upgrade) {
-                Some(lock) => lock,
-                None => {
-                    let lock = Arc::new(tokio::sync::Mutex::new(()));
-                    locks.insert(space, Arc::downgrade(&lock));
-                    lock
-                }
-            }
-        };
+        let locks = &self.endpoint.inner.evidence_locks;
+        let lock = crate::endpoint::shared_lock(locks, space);
         let _replay = lock.lock().await;
         let nonce = self.endpoint.begin_evidence_replay(space).await?;
         let mut after = 0;

@@ -310,6 +310,7 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
         match issuer {
             Some(certificate) if receipt.verify(&certificate.device_key).is_ok() => {
                 keep_receipt(ctx.tx, &receipt)?;
+                crate::contact::heard(ctx, message.space, device, message.seq)?;
             }
             _ => {
                 tracing::warn!(target: "rtk_sdk", "dropped a receipt no member of its space signed");

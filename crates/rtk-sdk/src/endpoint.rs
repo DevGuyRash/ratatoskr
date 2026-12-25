@@ -2,7 +2,7 @@
 //! §4.2, §4.4), and the one way work runs: a transaction on the compute pool.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use rtk_crypto::{ComputePool, KeyStore, Rng, SigningKey, VerifyingKey};
 use rtk_env::Clock;
@@ -96,6 +96,21 @@ const CREATING_KEY: &str = "rtk-sdk.creating-device";
 type VerifiedEgressCache =
     BTreeMap<(SpaceId, DeviceId), ([u8; 32], rtk_labels::inventory::SequencedDeclaration)>;
 
+/// Locks by what they guard, each there while somebody holds or awaits it.
+pub(crate) type SharedLocks<K> = Mutex<BTreeMap<K, Weak<tokio::sync::Mutex<()>>>>;
+
+/// The lock of `key`, which everybody who asks for it meanwhile shares.
+pub(crate) fn shared_lock<K: Ord>(locks: &SharedLocks<K>, key: K) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = locks.lock().unwrap_or_else(PoisonError::into_inner);
+    locks.retain(|_, lock| lock.strong_count() != 0);
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
 pub(crate) struct Inner {
     pub db: Db,
     pub keystore: Arc<dyn KeyStore>,
@@ -125,6 +140,8 @@ pub(crate) struct Inner {
     pub effect_locks: crate::effect::EffectLocks,
     /// One complete evidence replay per space, shared by every endpoint client.
     pub evidence_locks: crate::evidence::ReplayLocks,
+    /// One sender at a time for each commit that `commit_native_change` sends.
+    pub commit_locks: SharedLocks<crate::OutboxId>,
     /// Wake state that lasts across dispatches.
     pub wake: Mutex<crate::dispatch::WakeRuntime>,
     /// The spaces whose agent was told that they are public and has not written there since. After
@@ -613,6 +630,7 @@ impl Endpoint {
                 duplicate: std::sync::atomic::AtomicBool::new(false),
                 effect_locks: Default::default(),
                 evidence_locks: Default::default(),
+                commit_locks: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
                 told_public: Default::default(),
                 quorum: Default::default(),

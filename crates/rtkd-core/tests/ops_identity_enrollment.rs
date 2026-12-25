@@ -13,8 +13,8 @@ mod identity;
 mod support;
 
 use identity::{
-    ORIGIN, PRESENT, Passkey, RP_ID, VERIFIED, classified, confirmation, enroll, install,
-    new_device, new_device_with_key, new_device_with_keys, posture, proposed, reported,
+    ORIGIN, PRESENT, Passkey, RP_ID, VERIFIED, approve_link, classified, confirmation, enroll,
+    install, new_device, new_device_with_key, new_device_with_keys, posture, proposed, reported,
 };
 use rtk_api::{dto::*, ops};
 use rtk_broker::wire::{KtCurrent, KtRead};
@@ -60,6 +60,7 @@ on_daemon_stack! {
     nothing_an_agent_changes_in_a_carried_text_is_taken
     a_key_an_agent_left_among_the_controllers_is_named
     a_peer_accepts_a_member_by_the_declaration_it_reads_in_the_members_journal
+    a_lost_device_that_cannot_be_revoked_keeps_no_other_in
 }
 
 fn run<F: Future<Output = ()> + 'static>(test: fn() -> F) {
@@ -2732,6 +2733,63 @@ async fn a_key_an_agent_left_among_the_controllers_is_named() {
     let (_third_dir, _third, admitted) = move_controllers(&f, &b, elsewhere(member)).await;
     let note = admitted.note.unwrap();
     assert!(!note.contains("stay in force"), "{note}");
+}
+
+/// The device that holds the controllers is among the lost ones. The broker removes it for nobody who
+/// only confirmed a recovery (§4.6), which is no reason to leave the one after it in.
+async fn a_lost_device_that_cannot_be_revoked_keeps_no_other_in() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let alice = f.members[0].endpoint();
+    let principal = f.members[0].principal();
+    let mut linked = Vec::new();
+    for _ in 0..2 {
+        let (dir, runtime) = new_device(&f).await;
+        let d = api::Api::start(dir.path(), runtime.clone()).await;
+        let approval = approve_link(&f, &a, &d).await;
+        linked.push(approval.decode().unwrap().certificate.statement.device);
+        d.close().await;
+    }
+    // The org's classifier found the controllers on the agents' machine, so they move.
+    let set = alice.controller_set().await.unwrap();
+    let reachable = rtk_types::ControllerSeparation::Cc3;
+    let device = f.members[0].device();
+    let found = classified(&f, principal, device, &set, alice.now(), reachable);
+    alice.record_posture(found).await.unwrap();
+    let (dir, holder, admitted) = move_controllers(&f, &a, elsewhere(principal)).await;
+    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    rtkd_core::second_device::take_on(&holder, &admitted.handover.unwrap())
+        .await
+        .unwrap();
+    drop(holder);
+    let store = support::keys(dir.path()).await;
+    let key = rtk_crypto::KeyStore::signing_key(store.as_ref(), rtk_sdk::DEVICE_KEY);
+    let key = key.unwrap().unwrap();
+    drop(store);
+    let holder = support::open_runtime(dir.path()).await;
+
+    let proposal = proposed(
+        a.call::<ops::Recover>(&RecoverRequest {
+            principal,
+            lost_devices: vec![holder.device(), linked[0]],
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    );
+    let confirm = ConfirmRequest {
+        secret_grants: vec![],
+        confirmation: Some(confirmation(&a, holder.endpoint(), &key, proposal).await),
+        proposal,
+    };
+    reported(
+        a.call::<ops::Confirm>(&confirm).await,
+        Outcome::SeparationRequired,
+    );
+    let devices = alice.identity_devices(principal).await.unwrap();
+    let is_held = |device| devices.iter().any(|held| held.statement.device == device);
+    assert!(is_held(holder.device()) && is_held(linked[1]));
+    assert!(!is_held(linked[0]), "a device after the refused one stayed");
+    a.close().await;
 }
 
 /// The other member of a shared space reads the change of the set and the declaration from the

@@ -427,6 +427,21 @@ pub struct MemberRequest {
     pub principal: PrincipalId,
 }
 
+/// Remove a principal from a space, or one of its devices.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    /// Remove this device of the principal and leave its others in, as for one that `airlock.list`
+    /// says is not known to have joined.
+    #[schemars(with = "Option<Via<DeviceId>>")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceId>,
+}
+
 /// Invite a principal to a group space (§4.3).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

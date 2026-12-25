@@ -261,6 +261,7 @@ pub struct SentIntroductionView {
     /// Who ended it through the space: its administrator, or the sender on another device.
     #[schemars(with = "Option<Via<PrincipalId>>")]
     pub ended_by: Option<PrincipalId>,
-    /// What happens to the recipient before it is asked, where that is more than the invitation.
+    /// What to know about a device of the recipient that was added to the space: that it is not known
+    /// whether it joined, or that it refused to, and how it is taken out.
     pub notice: Option<String>,
 }

@@ -15735,6 +15735,34 @@
         ],
         "type": "object"
       },
+      "RemoveRequest": {
+        "additionalProperties": false,
+        "description": "Remove a principal from a space, or one of its devices.",
+        "properties": {
+          "device": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeviceId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Remove this device of the principal and leave its others in, as for one that `airlock.list`\nsays is not known to have joined."
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "principal"
+        ],
+        "type": "object"
+      },
       "ReplyTargetState": {
         "enum": [
           "resolved",
@@ -31298,7 +31326,7 @@
             "description": "Who ended it through the space: its administrator, or the sender on another device."
           },
           "notice": {
-            "description": "What happens to the recipient before it is asked, where that is more than the invitation.",
+            "description": "What to know about a device of the recipient that was added to the space: that it is not known\nwhether it joined, or that it refused to, and how it is taken out.",
             "type": [
               "string",
               "null"
@@ -48592,6 +48620,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "epoch-stale",
           "failed",
           "fenced",
           "handle-retired",
@@ -48745,6 +48774,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "epoch-stale",
           "failed",
           "fenced",
           "handle-retired",
@@ -49042,6 +49072,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "epoch-stale",
           "failed",
           "fenced",
           "handle-retired",
@@ -69536,6 +69567,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "epoch-stale",
           "failed",
           "fenced",
           "handle-retired",
@@ -71853,7 +71885,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/MemberRequest"
+                "$ref": "#/components/schemas/RemoveRequest"
               }
             }
           },
@@ -71938,7 +71970,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.remove/3"
+                          "const": "cli.json.space.remove/4"
                         }
                       }
                     }
@@ -71961,9 +71993,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Remove a principal under membership policy. It ends the principal's invitations and approved requests; the secrets it shared there end for everybody; there is no ban, so a rule set with space.auto_admit that covers its org lets it in again, and the reply says so.",
+        "summary": "Remove a principal under membership policy, or only the one device of it that `device` names. It ends the principal's invitations and approved requests; the secrets it shared there end for everybody; there is no ban, so a rule set with space.auto_admit that covers its org lets it in again, and the reply says so.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.remove/3",
+        "x-rtk-json-capability": "cli.json.space.remove/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -71973,6 +72005,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "epoch-stale",
           "failed",
           "fenced",
           "handle-retired",
@@ -72272,6 +72305,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "epoch-stale",
           "failed",
           "fenced",
           "handle-retired",

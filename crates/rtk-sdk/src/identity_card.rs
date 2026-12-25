@@ -15,7 +15,7 @@
 use crate::attachment::BlobTransport;
 use crate::endpoint::Ctx;
 use crate::facts::{self, PrincipalFacts};
-use crate::{BrokerClient, Endpoint, KtSource, MemberPosture, Result};
+use crate::{BrokerClient, Endpoint, KtSource, MemberPosture, Result, SdkError};
 use rtk_proto::{DeviceCertificate, Signed};
 use rtk_types::{DeviceId, DurationMs, HasOutcome, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -156,6 +156,22 @@ impl IdentityCard {
     /// Check the card and keep what it proves.
     pub(crate) fn learn(self, ctx: &Ctx<'_>) -> Result<()> {
         self.learn_at(ctx, ctx.now)
+    }
+
+    /// Whether this device's clock has come to the dates from which on the card counts. By a clock that
+    /// is behind, nothing in it holds: whoever needs the card judges it later, and it says nothing
+    /// against anybody until then.
+    pub(crate) fn begun(&self, now: Timestamp) -> Result<()> {
+        let of_person = [
+            self.facts.credential.statement.issued_at,
+            self.facts.authority.issued_at,
+        ];
+        let of_devices = self.postures.iter().map(|posture| posture.statement.at);
+        match of_person.into_iter().chain(of_devices).max() {
+            Some(date) if date.is_ahead_of(now) => Err(SdkError::ClocksApart),
+            Some(date) if date > now => Err(SdkError::DatedAhead),
+            _ => Ok(()),
+        }
     }
 
     /// [`learn`](Self::learn) from an item sequenced at `at`: the credential is judged as it stood
@@ -484,8 +500,14 @@ impl Endpoint {
         if cards.len() > MAX_INVITATION {
             return Err(Outcome::Malformed.into());
         }
-        self.run_changed(move |ctx| cards.into_iter().try_for_each(|card| card.take(ctx)))
-            .await?;
+        self.run_changed(move |ctx| {
+            for card in cards {
+                card.begun(ctx.now)?;
+                card.take(ctx)?;
+            }
+            Ok(())
+        })
+        .await?;
         let Some(kt) = kt else {
             return Ok(());
         };
@@ -725,7 +747,8 @@ impl Endpoint {
     /// them may hold an old word of the log's, so with `kt` the log is asked itself about every member
     /// whose lookup is older than an admission may rest on (§4.3 check (b)).
     ///
-    /// `policy-input-stale` while the log does not answer for all of them. `not-admitted` when it no
+    /// `policy-input-stale` while the log does not answer for all of them, and while the card of one
+    /// this device never met is dated ahead of its clock. `not-admitted` when it no
     /// longer lists a device a card shows as active: the Welcome is for a group that had it, so asking
     /// again helps once the space has removed that device. One it lists under another key changed its
     /// key since the card was made, which the space tells its members.
@@ -735,7 +758,7 @@ impl Endpoint {
         blobs: &B,
         kt: Option<&KtSource>,
     ) -> Result<()> {
-        let mut met = self.meet(welcome.introductions.clone()).await?;
+        let mut met = self.meet_begun(welcome.introductions.clone()).await?;
         if let Some(place) = welcome.stored.clone() {
             let hash = place.hash;
             // A step that waited for the log is taken again, and what was read is known by then.
@@ -744,9 +767,8 @@ impl Endpoint {
                 Some(known) => known,
                 None => {
                     let space = welcome.invitation.statement.space;
-                    let met = self
-                        .meet(self.fetch_cards(space, place, blobs).await?)
-                        .await?;
+                    let cards = self.fetch_cards(space, place, blobs).await?;
+                    let met = self.meet_begun(cards).await?;
                     let shown = met.clone();
                     self.run(move |ctx| ctx.tx.put(MET, &hash, &shown)).await?;
                     met
@@ -781,6 +803,25 @@ impl Endpoint {
             Ok(())
         })
         .await
+    }
+
+    /// [`meet`](Self::meet) once every card of somebody new counts by this device's clock. One left out
+    /// for its date would be missing for good, since what was met is noted.
+    async fn meet_begun(
+        &self,
+        cards: Vec<IdentityCard>,
+    ) -> Result<Vec<(PrincipalId, Vec<DeviceId>)>> {
+        let cards = self
+            .run(move |ctx| {
+                for card in &cards {
+                    if facts::load(ctx.tx, card.principal())?.is_none() {
+                        card.begun(ctx.now)?;
+                    }
+                }
+                Ok(cards)
+            })
+            .await?;
+        self.meet(cards).await
     }
 
     async fn fetch_cards<B: BlobTransport>(

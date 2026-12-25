@@ -208,7 +208,7 @@ async fn a_secret_ends_with_the_stay_of_the_device_that_made_it() {
     let shared = async || {
         owner
             .endpoint
-            .shared_secrets(space, creator.principal, Default::default())
+            .shared_secrets(space, creator.principal, None, Default::default())
             .await
             .unwrap()
     };

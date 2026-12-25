@@ -229,9 +229,10 @@ impl Pair {
         self.alice.call::<ops::RoleCreate>(&role).await;
         self.alice_says(&format!("written in night {night}"), night)
             .await;
-        let gone = MemberRequest {
+        let gone = RemoveRequest {
             space: self.space,
             principal: *principal,
+            device: None,
         };
         completed(self.alice.call::<ops::SpaceRemove>(&gone).await);
     }
@@ -694,9 +695,10 @@ async fn a_removed_members_custodian_loses_what_was_deposited_for_it() {
         .await;
         let handle = deposited(&pair.bob)[0];
         tokio::time::sleep(Duration::from_secs(5)).await;
-        let target = MemberRequest {
+        let target = RemoveRequest {
             space: pair.space,
             principal: bob,
+            device: None,
         };
         completed(pair.alice.call::<ops::SpaceRemove>(&target).await);
         until("Bob's daemon gives the secret up", || async {

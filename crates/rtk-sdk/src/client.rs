@@ -622,6 +622,44 @@ impl BrokerClient {
         }
     }
 
+    /// Wait until this device has applied everything that the sequencer has of `space` when it answers.
+    /// `timed-out` after `timeout`.
+    pub async fn read_through(&self, space: SpaceId, timeout: Duration) -> Result<()> {
+        let mut changes = self.endpoint.changes();
+        tokio::time::timeout(timeout, async {
+            loop {
+                let applied = self.endpoint.space_info(space).await?.cursor;
+                if self.is_last(space, applied, timeout).await? {
+                    return Ok(());
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(250), changes.changed()).await;
+            }
+        })
+        .await
+        .unwrap_or(Err(SdkError::Outcome(Outcome::TimedOut)))
+    }
+
+    /// Whether the sequencer has nothing for this device in `space` after `seq`.
+    async fn is_last(&self, space: SpaceId, mut seq: Seq, timeout: Duration) -> Result<bool> {
+        loop {
+            let read = CursorRead {
+                space,
+                after: seq,
+                max: 256,
+            };
+            match self.request::<_, CursorEnd>(&read, timeout).await {
+                Ok(end) if end.through <= seq => return Ok(true),
+                // What lies between is not for this device.
+                Ok(end) => seq = end.through,
+                // An item comes before the end. The session delivers it as well.
+                Err(SdkError::Proto(rtk_proto::ProtoError::UnexpectedOperation)) => {
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// Append an execution-evidence event to the broker's journal and wait for its durable
     /// acknowledgment (§10.3). Without a session the answer is `journal-unavailable`.
     pub async fn append_evidence(
