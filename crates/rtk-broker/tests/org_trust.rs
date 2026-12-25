@@ -862,7 +862,8 @@ async fn put_out(env: Env) {
 
     let (address, stop) = started_beside(&env, &beside).await;
     let refused = Client::establish(address, &env.ca, &alice, Binding::Exporter).await;
-    assert_eq!(refused.err(), Some(Outcome::PolicyDenied));
+    // The log lists no device of it any more, and is asked first.
+    assert_eq!(refused.err(), Some(Outcome::NotAdmitted));
     let mut other = Client::connect(address, &env.ca, &bob).await;
     // Longer than a round in which the broker asks from the beginning.
     tokio::time::sleep(std::time::Duration::from_secs(7)).await;
