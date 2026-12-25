@@ -867,23 +867,205 @@ async fn a_device_told_with_a_code_does_not_make_the_code_count() {
     assert_eq!(devices(&met.read_by(0).await), own);
 }
 
-/// §4.6: a recovery uses Alice's code up, and a change of that code stands behind it in her journal. Bob
-/// hears of the change first. The recovery counts for him all the same, as for everybody who read it
-/// in its place.
+/// §4.6: Alice's journal has a recovery, a change of her code and the removal of her phone. In one, the
+/// recovery is made with the code she changed to. In the other the recovery stands before that change
+/// and used the code up, so the change counts for nothing. Whoever hears of the three in their space, in
+/// whatever order, and then reads the journal knows the same as somebody who only read it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_change_of_the_code_heard_of_early_does_not_stop_the_recovery_before_it() {
-    let mut met = Met::new([9_671]).await;
-    let code = other_code(9_672);
-    let space = met.told(9_673, &code).await;
-    let new = Device::new(55);
-    let certificate = new.recovered(met.alice.principal, &code, met.pki.now());
-    let recovery = new.announcement(&certificate, &code);
-    let recovery = journaled(&met.pki, 2, met.pki.now(), recovery);
+async fn whoever_reads_the_journal_knows_the_same_whatever_they_heard_before() {
+    let orders: [&[usize]; 8] = [
+        &[],
+        &[2],
+        &[0, 1, 2],
+        &[0, 2, 1],
+        &[1, 0, 2],
+        &[1, 2, 0],
+        &[2, 0, 1],
+        &[2, 1, 0],
+    ];
+    for (seed, change_first) in [(9_710, true), (9_730, false)] {
+        let mut met = Met::new([seed]).await;
+        let principal = met.alice.principal;
+        let phone = met.alice.link_device(&met.pki, seed + 1).await;
+        let (code, next) = (other_code(9_750), other_code(9_751));
+        let mut spaces = Vec::new();
+        for other in 0..orders.len() as u64 {
+            spaces.push(met.told(seed + 2 + other, &code).await);
+        }
+
+        // No two changes share a date.
+        let now = async || {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            met.pki.now()
+        };
+        let (key, _) = met.first_device();
+        let new = Device::new(55);
+        let recovery = async |code: &RecoveryCode| {
+            new.announcement(&new.recovered(principal, code, now().await), code)
+        };
+        let early = if change_first {
+            None
+        } else {
+            Some(recovery(&code).await)
+        };
+        let rotation = RecoveryKeyRotation {
+            principal,
+            new_key: next.verifying_key(),
+            rotated_at: now().await,
+        };
+        let change = IdentityRecord::DeviceSet(DeviceSetChange::RecoveryRotated {
+            device_signature: key
+                .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+                .unwrap(),
+            rotation: signed(rotation, &code),
+            signer: key.verifying_key(),
+        });
+        let removal = rtk_identity::DeviceSetRemoval {
+            principal,
+            device: phone.device,
+            removed_at: now().await,
+        };
+        let removal = IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+            removal: Signed::sign(removal, &key).unwrap(),
+            signer: key.verifying_key(),
+        });
+        let records = match early {
+            Some(recovery) => [recovery, change, removal],
+            None => [change, removal, recovery(&next).await],
+        };
+        let mut journal = Vec::new();
+        for (index, record) in records.into_iter().enumerate() {
+            let position = 2 * (index as u64 + 1);
+            journal.push(journaled(&met.pki, position, now().await, record));
+        }
+
+        for (other, order) in orders.iter().enumerate() {
+            for index in *order {
+                let heard = met.say_to(other, spaces[other], &journal[*index]).await;
+                assert_eq!(heard, [met.alice.device, phone.device], "{order:?}");
+            }
+        }
+        met.broker.keep_journal(journal);
+        for (other, order) in orders.iter().enumerate() {
+            let held = met.read_by(other).await;
+            let recovered = [met.alice.device, phone.device, new.id];
+            assert_eq!(devices(&held), recovered, "{change_first} {order:?}");
+            let changes = held.recovery_changes.len();
+            let changed = (held.removals.len(), changes);
+            assert_eq!(changed, (1, 1 + usize::from(change_first)), "{order:?}");
+        }
+    }
+}
+
+/// §4.6, §12.9: Alice's first device and her code settle that her phone goes, and the removal alone
+/// follows in her journal. Whoever hears of that one first holds the new code all the same, so Alice's
+/// next recovery counts for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_heard_of_before_its_settlement_does_not_keep_the_old_code() {
+    let orders: [&[usize]; 5] = [&[], &[0], &[1], &[0, 1], &[1, 0]];
+    let mut met = Met::new([9_770]).await;
+    let principal = met.alice.principal;
+    let phone = met.alice.link_device(&met.pki, 9_771).await;
+    let (code, next) = (other_code(9_780), other_code(9_781));
+    let mut spaces = Vec::new();
+    for other in 0..orders.len() as u64 {
+        spaces.push(met.told(9_772 + other, &code).await);
+    }
+
+    // No two changes share a date.
+    let now = async || {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        met.pki.now()
+    };
     let (key, _) = met.first_device();
+    let consent = rtk_identity::DeviceSetRecoveryRemoval {
+        principal,
+        device: phone.device,
+        removed_at: now().await,
+    };
     let rotation = RecoveryKeyRotation {
-        principal: met.alice.principal,
-        new_key: other_code(9_674).verifying_key(),
-        rotated_at: met.pki.now(),
+        principal,
+        new_key: next.verifying_key(),
+        rotated_at: now().await,
+    };
+    let removal = rtk_identity::DeviceSetRemoval {
+        principal,
+        device: phone.device,
+        removed_at: now().await,
+    };
+    let removal = Signed::sign(removal, &key).unwrap();
+    let settlement = rtk_identity::RecoverySettlement {
+        removal: removal.clone(),
+        signer: key.verifying_key(),
+        consent: signed(consent, &code),
+        device_signature: key
+            .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+            .unwrap(),
+        rotation: signed(rotation, &code),
+    };
+    let new = Device::new(66);
+    let records = [
+        IdentityRecord::Settlement(Box::new(settlement)),
+        IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+            removal,
+            signer: key.verifying_key(),
+        }),
+        new.announcement(&new.recovered(principal, &next, now().await), &next),
+    ];
+    let mut journal = Vec::new();
+    for (index, record) in records.into_iter().enumerate() {
+        let position = 2 * (index as u64 + 1);
+        journal.push(journaled(&met.pki, position, now().await, record));
+    }
+    for (other, order) in orders.iter().enumerate() {
+        for index in *order {
+            met.say_to(other, spaces[other], &journal[*index]).await;
+        }
+    }
+    met.broker.keep_journal(journal);
+    for (other, order) in orders.iter().enumerate() {
+        let held = met.read_by(other).await;
+        let all = [met.alice.device, phone.device, new.id];
+        assert_eq!(devices(&held), all, "{order:?}");
+        let changed = (held.removals.len(), held.recovery_changes.len());
+        assert_eq!(changed, (1, 2), "{order:?}");
+    }
+}
+
+/// §4.5, §4.6: the same where Bob hears of much that stands behind the recovery first: a change of the
+/// code, a removal, a new key of the device that signed the removal, and one more device. The recovery
+/// counts, the change does not, and the removed device stays out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovery_read_late_brings_no_removed_device_back() {
+    let mut met = Met::new([9_760]).await;
+    let principal = met.alice.principal;
+    let (key, _) = met.first_device();
+    let [phone, tablet, desk] = [61, 62, 63].map(Device::new);
+    let admitted_by = Admitter::Device(met.alice.device);
+    let linked = |device: &Device, at| {
+        let certificate = device.certificate(principal, admitted_by, at);
+        ChainEntry {
+            certificate: Signed::sign(certificate, &key).unwrap(),
+            signer: key.verifying_key(),
+        }
+    };
+    let at = met.pki.now();
+    let known = [linked(&phone, at), linked(&tablet, at)];
+    met.alice.facts.chain.extend(known);
+    let code = other_code(9_761);
+    let space = met.told(9_762, &code).await;
+
+    let now = async || {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        met.pki.now()
+    };
+    let new = Device::new(64);
+    let certificate = new.recovered(principal, &code, now().await);
+    let recovery = new.announcement(&certificate, &code);
+    let rotation = RecoveryKeyRotation {
+        principal,
+        new_key: other_code(9_763).verifying_key(),
+        rotated_at: now().await,
     };
     let change = DeviceSetChange::RecoveryRotated {
         device_signature: key
@@ -892,12 +1074,45 @@ async fn a_change_of_the_code_heard_of_early_does_not_stop_the_recovery_before_i
         rotation: signed(rotation, &code),
         signer: key.verifying_key(),
     };
-    let change = IdentityRecord::DeviceSet(change);
-    let change = journaled(&met.pki, 4, met.pki.now(), change);
-    met.say_to(0, space, &change).await;
-    met.broker.keep_journal(vec![recovery, change]);
-    let recovered = [met.alice.device, new.id];
-    assert_eq!(devices(&met.read_by(0).await), recovered);
+    let removal = rtk_identity::DeviceSetRemoval {
+        principal,
+        device: phone.id,
+        removed_at: now().await,
+    };
+    let removal = DeviceSetChange::Removed {
+        removal: Signed::sign(removal, &tablet.key).unwrap(),
+        signer: tablet.key.verifying_key(),
+    };
+    let next = device_key(65).verifying_key();
+    let rotation = DeviceKeyRotation::sign(tablet.id, &tablet.key, next, now().await).unwrap();
+    let rotated = DeviceSetChange::KeyRotated {
+        principal,
+        rotation,
+    };
+    let ChainEntry {
+        certificate,
+        signer,
+    } = linked(&desk, now().await);
+    let admitted = DeviceSetChange::Admitted {
+        certificate,
+        signer,
+    };
+    let behind = [change, removal, rotated, admitted].map(IdentityRecord::DeviceSet);
+    let mut journal = Vec::new();
+    for (index, record) in std::iter::once(recovery).chain(behind).enumerate() {
+        let position = 2 * (index as u64 + 1);
+        journal.push(journaled(&met.pki, position, now().await, record));
+    }
+    for notice in &journal[1..] {
+        met.say_to(0, space, notice).await;
+    }
+    met.broker.keep_journal(journal);
+    let held = met.read_by(0).await;
+    let all = [met.alice.device, phone.id, tablet.id, desk.id, new.id];
+    assert_eq!(devices(&held), all);
+    assert_eq!(held.recovery_changes.len(), 1);
+    assert_eq!(held.removals.len(), 1);
+    assert_eq!(held.removals[0].removal.statement.device, phone.id);
 }
 
 /// §4.6: Alice's phone hears of a recovery in a space before it has read their journal as far. It shows

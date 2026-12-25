@@ -179,16 +179,19 @@ impl Ignored {
     }
 }
 
-/// Whether `record` counts only by the recovery code in force at its place in the journal.
-pub(crate) fn rests_on_code(record: &IdentityRecord) -> bool {
-    matches!(
-        record,
+/// The change to the next recovery code that `record` makes with the one in force, if it makes one.
+pub(crate) fn change_of_code(record: &IdentityRecord) -> Option<&Signed<RecoveryKeyRotation>> {
+    match record {
         IdentityRecord::Recovery {
-            certificate: Some(_),
+            code: Some(code), ..
+        } => Some(&code.rotation),
+        IdentityRecord::Settlement(settlement) => Some(&settlement.rotation),
+        IdentityRecord::DeviceSet(rtk_identity::DeviceSetChange::RecoveryRotated {
+            rotation,
             ..
-        } | IdentityRecord::Settlement(_)
-            | IdentityRecord::DeviceSet(rtk_identity::DeviceSetChange::RecoveryRotated { .. })
-    )
+        }) => Some(rotation),
+        _ => None,
+    }
 }
 
 /// `facts` with the device that `signer`, the recovery code, admitted, and with the next code.
