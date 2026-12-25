@@ -1087,11 +1087,15 @@ async fn remove(
             }
         }
     }
+    // An order without a device is about all of theirs that are in now, also one that came back.
     let left = async || {
-        let inside = sdk.space_info(space).await.map_err(domain)?;
-        let mut left: Vec<_> = members.iter().map(|(device, _)| *device).collect();
-        left.retain(|device| inside.devices.contains(device));
-        Ok::<_, Error>((left, inside.cursor))
+        let seq = sdk.space_info(space).await.map_err(domain)?.cursor;
+        let mut left = match sdk.managed_member_devices(space, principal, false).await {
+            Err(error) if error.outcome() == Outcome::NotFound => Vec::new(),
+            theirs => theirs.map_err(domain)?,
+        };
+        left.retain(|member| device.is_none_or(|device| device == *member));
+        Ok::<_, Error>((left, seq))
     };
     let (mut inside, mut seq) = left().await?;
     if inside.is_empty() {

@@ -346,7 +346,7 @@ async fn a_removal_that_another_commit_overtook_is_made_again() {
 async fn a_device_that_was_let_in_again_after_the_order_to_remove_it_stays() {
     let _serial = FAILPOINTS.lock().await;
     let lost = Lost::new().await;
-    let (f, alice, first) = (&lost.f, lost.alice(), &lost.first);
+    let (f, first) = (&lost.f, &lost.first);
     let bob = f.members[1].endpoint();
     let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
     let has = async |who: &rtk_sdk::Endpoint, device| {
@@ -428,6 +428,42 @@ async fn whoever_was_let_in_again_unheard_is_not_said_to_be_out() {
     assert!(!info.members.contains(&order.principal));
     a.close().await;
     f.close().await;
+}
+
+/// Alice's other device took her main one out and let it in again. Bob, who orders her removal, has
+/// heard of the first step alone: her main device is not among those he takes out, and he is not told
+/// that she is out while it is in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_came_back_with_another_device_is_not_said_to_be_out() {
+    let _serial = FAILPOINTS.lock().await;
+    let lost = Lost::new().await;
+    let (f, first) = (&lost.f, &lost.first);
+    let main = &f.members[0];
+    let bob = f.members[1].endpoint();
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let has = async |who: &rtk_sdk::Endpoint, device| {
+        let info = who.space_info(f.space).await.unwrap();
+        info.devices.contains(&device)
+    };
+    until(async || has(bob, first.device()).await).await;
+    until(async || has(first.endpoint(), main.device()).await).await;
+    let order = RemoveRequest {
+        space: f.space,
+        principal: main.principal(),
+        device: None,
+    };
+    // Bob hears of the two steps one after the other, and tries for five seconds.
+    let unheard = Held::until(Held::UNHEARD, 1500);
+    removed_and_let_in_again(first, main, f.space).await;
+    until(async || !has(bob, main.device()).await).await;
+    let answer = b.client.call::<ops::SpaceRemove>(&order, WAIT * 3).await;
+    drop(unheard);
+    reported(answer.unwrap(), Outcome::CasConflict);
+    assert!(has(bob, main.device()).await && !has(bob, first.device()).await);
+    api::completed(b.call::<ops::SpaceRemove>(&order).await);
+    assert!(!has(bob, main.device()).await);
+    b.close().await;
+    lost.close().await;
 }
 
 /// Bob removes Alice, who has two devices in the space. The broker does not answer about the first:
