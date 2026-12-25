@@ -307,9 +307,9 @@ pub(crate) fn receive(ctx: &Ctx<'_>, sender: PrincipalId, bytes: &[u8]) -> Resul
         return Err(Outcome::PolicyDenied.into());
     }
     notice.rotation.verify()?;
-    crate::identity_journal::apply_device_set(
+    crate::device_history::hear(
         ctx,
-        &DeviceSetChange::KeyRotated {
+        DeviceSetChange::KeyRotated {
             principal: notice.principal,
             rotation: notice.rotation,
         },
@@ -388,6 +388,8 @@ impl Endpoint {
         rotation: DeviceKeyRotation,
     ) -> Result<()> {
         let principal = self.run(|ctx| ctx.principal()).await?;
+        // What this device signed with the key before counts only ahead of the new one.
+        self.submit_device_set_changes(client).await?;
         self.submit_identity_record(
             client,
             IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated {

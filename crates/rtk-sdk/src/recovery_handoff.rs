@@ -278,7 +278,7 @@ impl Endpoint {
                     device_signature,
                     signer: keys.verifying_key(),
                 };
-                crate::identity_journal::apply_device_set(ctx, &change)?;
+                crate::device_history::hear(ctx, change.clone())?;
                 if in_force(ctx, principal)? != Some(next) {
                     return Err(Outcome::PolicyInputStale.into());
                 }

@@ -612,12 +612,10 @@ fn restore_contacts(
         let before = crate::facts::load(ctx.tx, principal)?;
         // The facts are verified as if just received: an older chain than the one held here, or
         // one this endpoint's trust anchors do not certify, is refused.
-        let recorded = crate::receive::verdict(crate::facts::record(
-            ctx.tx,
-            &ctx.inner.trust,
-            ctx.now,
-            facts,
-        ))?;
+        let taken = crate::device_history::take_card(ctx, facts, |facts| {
+            crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)
+        });
+        let recorded = crate::receive::verdict(taken)?;
         match recorded {
             Ok(()) if crate::facts::load(ctx.tx, principal)? != before => restored += 1,
             Ok(()) => {}

@@ -159,9 +159,9 @@ pub(crate) fn receive(ctx: &Ctx<'_>, sender: PrincipalId, bytes: &[u8]) -> Resul
     if principal != sender {
         return Err(Outcome::PolicyDenied.into());
     }
-    crate::identity_journal::apply_device_set(
+    crate::device_history::hear(
         ctx,
-        &rtk_identity::DeviceSetChange::Admitted {
+        rtk_identity::DeviceSetChange::Admitted {
             certificate: notice.entry.certificate,
             signer: notice.entry.signer,
         },

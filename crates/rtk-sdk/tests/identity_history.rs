@@ -1910,7 +1910,7 @@ async fn what_an_earlier_version_kept_is_put_right_once_the_root_is_usable() {
     );
     in_store(
         &bob.db,
-        "DELETE FROM sdk_records WHERE kind = 'identity-in-order' AND key = ?1",
+        "DELETE FROM sdk_records WHERE kind = 'device-history-derived' AND key = ?1",
         &[principal.as_bytes()],
     );
     bob.reopen(&met.pki).await;
@@ -2014,6 +2014,10 @@ async fn a_key_that_was_told_keeps_nobody_out_of_a_later_page() {
             binding: binding(principal, &code, &key, since),
         },
         DeviceSetChange::Admitted {
+            certificate: phone_in.certificate.clone(),
+            signer: phone_in.signer,
+        },
+        DeviceSetChange::Admitted {
             certificate: desk_in.certificate,
             signer: desk_in.signer,
         },
@@ -2031,8 +2035,8 @@ async fn a_key_that_was_told_keeps_nobody_out_of_a_later_page() {
         rotation: DeviceKeyRotation::sign(phone.id, &phone.key, next, at).unwrap(),
     });
     let space = met.told(9_922, &code).await;
-    met.say_to(0, space, &journal[1]).await;
-    for read in 1..=2 {
+    met.say_to(0, space, &journal[2]).await;
+    for read in 2..=3 {
         met.broker.keep_journal(journal[..read].to_vec());
         met.read_by(0).await;
     }
@@ -2819,11 +2823,11 @@ async fn an_objection_that_counts_only_later_takes_back_what_came_after_it() {
 }
 
 /// §4.5, §4.11: whoever has Alice's phone tells Bob of one new key and one device after the other, and
-/// journals none. An entry that has no say about her devices makes Bob go through nothing again. The
-/// next one that has leaves only so much of it, and what another device told stays. What was left out
-/// is no loss: once the journal has it, all of it counts.
+/// journals none. All of it counts for him behind what the journal says, and what another device told
+/// stays. Once the journal says that the phone is gone, the devices that it let in are gone too: nobody
+/// can tell any more whether it did that before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn what_a_device_can_tell_without_the_journal_is_limited() {
+async fn what_a_device_tells_without_the_journal_stands_behind_it() {
     const TOLD: u8 = 20;
     let mut journal = Journal::new(10_490, |_| Vec::new()).await;
     let (phone, tablet) = (&journal.phone, &journal.tablet);
@@ -2894,16 +2898,14 @@ async fn what_a_device_can_tell_without_the_journal_is_limited() {
     let other = add(objection(&lost, journal.at(1), &journal.key));
     assert_eq!(read(&journal, &other).await, all);
     let changed = add(IdentityRecord::DeviceSet(desk));
-    assert_eq!(read(&journal, &changed).await, (3 + 8 + 1, 8 + 1));
+    assert_eq!(read(&journal, &changed).await, (all.0 + 1, all.1));
     let held = bob.identity_facts(journal.met.alice.principal).await;
     let mut held = held.unwrap().rotations.into_iter();
     assert!(held.any(|held| held.rotation.device == tablet.id));
 
-    let mut whole = changed;
-    for change in linked.into_iter().map(admitted).chain(keys) {
-        whole = add(IdentityRecord::DeviceSet(change));
-    }
-    assert_eq!(read(&journal, &whole).await, (all.0 + 1, all.1));
+    let gone = journal.removed(&journal.phone, &journal.key, 60);
+    let gone = add(IdentityRecord::DeviceSet(gone));
+    assert_eq!(read(&journal, &gone).await, (4, all.1));
 }
 
 /// §4.6: the journal ends with Alice's objection to a recovery with a stolen code. Whoever reads all of
@@ -2964,7 +2966,6 @@ async fn an_objection_counts_as_soon_as_it_is_heard_of() {
     }
 }
 
-
 /// Alice's journal has a phone, a tablet, and the tablet's removal, signed by a device that the
 /// journal never lets in. Bob was told nothing of that device, Carol was shown it. Both read the whole
 /// journal, in one page and in several.
@@ -3000,9 +3001,19 @@ async fn a_void_admission_told_after_the_objection_counts_for_nothing() {
     let pki = &journal.met.pki;
     let (thief, let_in) = (Device::new(101), Device::new(102));
     let certificate = thief.recovered(principal, &journal.code, journal.at(10));
-    entries.push(journaled(pki, 3, pki.now(), thief.announcement(&certificate, &journal.code)));
+    entries.push(journaled(
+        pki,
+        3,
+        pki.now(),
+        thief.announcement(&certificate, &journal.code),
+    ));
     let recovered_at = entries[2].receipt.statement.sequenced_at;
-    entries.push(journaled(pki, 4, pki.now(), objection(&certificate, recovered_at, &journal.key)));
+    entries.push(journaled(
+        pki,
+        4,
+        pki.now(),
+        objection(&certificate, recovered_at, &journal.key),
+    ));
     journal.met.broker.keep_journal(entries);
     journal.met.read_by(0).await;
     let entry = journal.linked(&let_in, (thief.id, &thief.key), 20);
@@ -3012,10 +3023,22 @@ async fn a_void_admission_told_after_the_objection_counts_for_nothing() {
         name: "rtk-sdk.device-set".into(),
         body: rtk_codec::to_vec(&DeviceSetNotice { entry }).unwrap(),
     };
-    let said = alice.send(Compose::new(journal.space, thread, Payload::Control(control)));
-    let seq = journal.met.a.wait_accepted(said.await.unwrap(), WAIT).await.unwrap();
+    let said = alice.send(Compose::new(
+        journal.space,
+        thread,
+        Payload::Control(control),
+    ));
+    let seq = journal
+        .met
+        .a
+        .wait_accepted(said.await.unwrap(), WAIT)
+        .await
+        .unwrap();
     let bob = &journal.met.others[0].0.endpoint;
-    eventually(bob, || async { bob.space_info(journal.space).await.unwrap().cursor >= seq }).await;
+    eventually(bob, || async {
+        bob.space_info(journal.space).await.unwrap().cursor >= seq
+    })
+    .await;
     let told = devices(&bob.identity_facts(principal).await.unwrap());
     let read = devices(&journal.met.read_by(0).await);
     assert!(!told.contains(&let_in.id) && !read.contains(&let_in.id));

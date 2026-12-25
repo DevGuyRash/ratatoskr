@@ -562,6 +562,18 @@ impl DeviceSetChange {
         }
     }
 
+    /// The device key that signed this, where it lets another device in, removes one or changes the
+    /// recovery code. None of these counts from a device whose recovery is contested
+    /// ([`ContestedDevices`]).
+    pub fn decided_with(&self) -> Option<&rtk_crypto::VerifyingKey> {
+        match self {
+            Self::Admitted { signer, .. }
+            | Self::Removed { signer, .. }
+            | Self::RecoveryRotated { signer, .. } => Some(signer),
+            Self::KeyRotated { .. } | Self::RecoveryBound { .. } => None,
+        }
+    }
+
     /// Whether this journals the device-set chain entry `kind`: the same admission, key rotation,
     /// removal or recovery-signer rotation.
     fn journals(&self, kind: &DeviceSetEntryKind) -> bool {
@@ -1973,55 +1985,65 @@ fn recovery_record(
     }
 }
 
-/// The positions in `owner`'s journal whose device-set change counts for nothing, because a device
-/// that a recovery brought signed it after somebody objected to that recovery (§4.6): it removes,
-/// links and replaces nothing from then on. What it changed before stands. Its own new key is no such
-/// change.
-pub fn void_changes(
-    entries: &[JournaledIdentity],
-    owner: PrincipalId,
-    device_set: &DeviceSet,
-    root: Option<&OrgRoot>,
-    window: DurationMs,
-    now: Timestamp,
-) -> Result<BTreeSet<u64>, IdentityError> {
-    let contested: Vec<(DeviceId, JournalPoint)> =
-        replay_recoveries(entries, owner, device_set, root, window, now)?
-            .into_iter()
-            .filter(|record| {
-                record.announcement.statement.kind == RecoveryEventKind::RecoveredWithRecoveryKey
-            })
-            .filter_map(|record| Some((record.announcement.statement.device?, record.objected?)))
-            .collect();
-    if contested.is_empty() {
-        return Ok(BTreeSet::new());
+/// The devices that a recovery brought and that somebody objected to, each with the position of the
+/// first objection that counts. From there on neither such a device nor one it let in removes, links or
+/// replaces anything (§4.6). What it changed before stands, and its own new key is no such change.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContestedDevices(BTreeMap<DeviceId, u64>);
+
+impl ContestedDevices {
+    /// What `owner`'s journal `entries` say about that at `now`, with the devices of `device_set`.
+    pub fn of_journal(
+        entries: &[JournaledIdentity],
+        owner: PrincipalId,
+        device_set: &DeviceSet,
+        root: Option<&OrgRoot>,
+        window: DurationMs,
+        now: Timestamp,
+    ) -> Result<Self, IdentityError> {
+        let mut contested = Self::default();
+        for record in replay_recoveries(entries, owner, device_set, root, window, now)? {
+            let recovered = &record.announcement.statement;
+            if recovered.kind == RecoveryEventKind::RecoveredWithRecoveryKey
+                && let (Some(device), Some(objected)) = (recovered.device, record.objected)
+            {
+                contested.add(device, objected.position);
+            }
+        }
+        Ok(contested)
     }
-    Ok(in_effect(entries, now)?
-        .into_iter()
-        .filter(|entry| {
-            let IdentityEvent::Record(IdentityRecord::DeviceSet(change)) = &entry.event else {
-                return false;
-            };
-            let signer = match change {
-                DeviceSetChange::Admitted { signer, .. }
-                | DeviceSetChange::Removed { signer, .. }
-                | DeviceSetChange::RecoveryRotated { signer, .. } => signer,
-                DeviceSetChange::KeyRotated { .. } | DeviceSetChange::RecoveryBound { .. } => {
-                    return false;
-                }
-            };
-            change.principal() == owner
-                && device_set
-                    .device_with(signer)
-                    .and_then(|device| device_set.recovered_through(device))
-                    .is_some_and(|through| {
-                        contested
-                            .iter()
-                            .any(|(device, since)| *device == through && *since < entry.point())
-                    })
-        })
-        .map(|entry| entry.position)
-        .collect())
+
+    /// Take on what `other` knows, and return the earliest position of what was not known here yet.
+    pub fn merge(&mut self, other: Self) -> Option<u64> {
+        let new = other.0.into_iter();
+        new.filter(|(device, since)| self.add(*device, *since))
+            .map(|(_, since)| since)
+            .min()
+    }
+
+    fn add(&mut self, device: DeviceId, since: u64) -> bool {
+        let earlier = self.0.get(&device).is_none_or(|known| since < *known);
+        if earlier {
+            self.0.insert(device, since);
+        }
+        earlier
+    }
+
+    /// Whether there is none.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether `change` counts for nothing at `position` of the journal, where `device_set` holds the
+    /// devices that count there.
+    pub fn void(&self, change: &DeviceSetChange, position: u64, device_set: &DeviceSet) -> bool {
+        change
+            .decided_with()
+            .and_then(|signer| device_set.device_with(signer))
+            .and_then(|device| device_set.recovered_through(device))
+            .and_then(|through| self.0.get(&through))
+            .is_some_and(|since| *since < position)
+    }
 }
 
 /// The entries in effect at `now`, in journal-position order: what was sequenced by then, and what

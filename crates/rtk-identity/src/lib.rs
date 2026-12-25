@@ -92,11 +92,11 @@ pub use handles::{
 };
 pub use join::{JoinState, VerifiedJoinConsent, WelcomeAuthorization, sign_join_consent};
 pub use journal::{
-    AnnouncementSigner, BindingRevocationRecord, DeviceSetChange, EXPULSION, Expulsion,
-    IdentityContext, IdentityEvent, IdentityRecord, IdentityState, JournaledIdentity,
+    AnnouncementSigner, BindingRevocationRecord, ContestedDevices, DeviceSetChange, EXPULSION,
+    Expulsion, IdentityContext, IdentityEvent, IdentityRecord, IdentityState, JournaledIdentity,
     RECOVERY_ANNOUNCEMENT_AUTHORITY, RECOVERY_ANNOUNCEMENT_DEVICE, RecoveryAnnouncement,
     RecoveryContest, RecoveryRecord, RecoveryState, RevocationState, SpentCode, StatementRecord,
-    StatementState, replay_custody, replay_identity, replay_recoveries, void_changes,
+    StatementState, replay_custody, replay_identity, replay_recoveries,
 };
 pub use markings::*;
 pub use openpgp::OpenPgpCert;

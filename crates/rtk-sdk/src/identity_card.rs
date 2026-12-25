@@ -211,11 +211,11 @@ impl IdentityCard {
             return Err(Outcome::NotAdmitted.into());
         }
         let facts = match &held {
-            Some(held) => self.facts.joined(held, ctx.now),
+            Some(held) => self.facts.with_last_issued(held, ctx.now),
             None => self.facts,
         };
-        match record(facts) {
-            // A history that parts from the one held proves nothing against it.
+        match crate::device_history::take_card(ctx, facts, record) {
+            // One that says less than what is held, or another first code, proves nothing against it.
             Err(error) if held.is_some() && error.outcome() == Outcome::PolicyInputStale => {}
             result => result?,
         }

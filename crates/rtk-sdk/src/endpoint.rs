@@ -897,12 +897,15 @@ impl Endpoint {
     }
 
     /// Record authenticated identity facts about a principal (its credential and device-set
-    /// chain from KT, with KT inclusion evidence for its devices). The chain is append-only: a
-    /// shorter or diverging chain than the one recorded is refused.
+    /// chain from KT, with KT inclusion evidence for its devices). What they say beyond what is
+    /// recorded counts behind the principal's identity journal, as far as it checks there. Facts that
+    /// say only less are refused, and those with another first device or first recovery code.
     pub async fn record_principal(&self, facts: PrincipalFacts) -> Result<()> {
         let org = facts.credential.statement.org;
-        self.run_changed(
-            move |ctx| match facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts) {
+        self.run_changed(move |ctx| {
+            match crate::device_history::take_card(ctx, facts, |facts| {
+                facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)
+            }) {
                 Ok(()) => {
                     crate::receive::retry_waiting(ctx)?;
                     Ok(Ok(()))
@@ -912,8 +915,8 @@ impl Endpoint {
                     Ok(Err(Outcome::PolicyDenied))
                 }
                 Err(error) => Err(error),
-            },
-        )
+            }
+        })
         .await?
         .map_err(SdkError::Outcome)
     }
