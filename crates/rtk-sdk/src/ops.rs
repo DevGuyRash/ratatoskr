@@ -2848,12 +2848,18 @@ impl Endpoint {
     /// this one included, deletes its copy when it applies the feed.
     pub async fn request_burn(&self, message: MessageRef) -> Result<Signed<BurnRequest>> {
         self.run(move |ctx| {
-            check_burn(ctx, message)?;
+            let sequenced_at = check_burn(ctx, message)?;
+            // Members hold it against the sequencer when a burn was asked for before the message or
+            // after the burn, by the sequencer's own time. Whatever this device's clock says (§3.9),
+            // what it read last in the space came between the two.
+            let cursor = space::load(ctx.tx, message.space)?.cursor;
+            let latest = receive::shown(ctx.tx, message.space, cursor)?
+                .map_or(sequenced_at, |item| item.statement.delivered_at);
             Ok(Signed::sign(
                 BurnRequest {
                     target: message,
                     requester: ctx.inner.device,
-                    requested_at: ctx.now,
+                    requested_at: ctx.now.min(latest).max(sequenced_at),
                 },
                 ctx.inner.keys().signing(),
             )?)
@@ -2915,8 +2921,9 @@ fn owner_role(ctx: &mut Ctx<'_>, record: &space::SpaceRecord) -> Result<BTreeSet
 }
 
 /// Whether this principal may burn `message` now: its own, or any with `burn` in the space, once
-/// the retention floor of the space and of the message has passed (§6.10, §8.3).
-pub(crate) fn check_burn(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
+/// the retention floor of the space and of the message has passed (§6.10, §8.3). Returns when the
+/// sequencer took the message; this device's clock may be behind that (§3.9).
+pub(crate) fn check_burn(ctx: &Ctx<'_>, message: MessageRef) -> Result<Timestamp> {
     let record = space::load(ctx.tx, message.space)?;
     let held = receive::message(ctx.tx, message.space, message.seq)?
         .filter(|held| held.reference() == message)
@@ -2930,13 +2937,15 @@ pub(crate) fn check_burn(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
     // The notice of a burn takes a position, too.
     crate::contradiction::require_whole(ctx.tx, message.space)?;
     let mut envelope = record.policy.envelope()?;
-    let current_floor = envelope.floor_at(held.annotation.statement.delivered_at)?;
+    let sequenced_at = held.annotation.statement.delivered_at;
+    let now = ctx.now.max(sequenced_at);
+    let current_floor = envelope.floor_at(sequenced_at)?;
     envelope.retention = held.header.statement.retention_class;
-    let message_floor = envelope.floor_at(held.annotation.statement.delivered_at)?;
-    if ctx.now < current_floor.max(message_floor) {
+    let message_floor = envelope.floor_at(sequenced_at)?;
+    if now < current_floor.max(message_floor) {
         return Err(Outcome::BurnConflictsRetentionFloor.into());
     }
-    Ok(())
+    Ok(sequenced_at)
 }
 
 /// A notice as members hold it.

@@ -44,6 +44,16 @@ impl SourceClass {
     }
 }
 
+/// When something made of `sources` at `now` is made. The sequencer dated them, and by the clock of
+/// whoever makes it they may lie ahead (§3.9). Nothing is older than what it is made of, so it is
+/// made no earlier than the latest of them. That needs no limit: the time only says how long the
+/// source still lasts, whose end the sequencer's date decides either way.
+pub fn made_at(sources: &[SourceClass], now: Timestamp) -> Timestamp {
+    sources
+        .iter()
+        .fold(now, |latest, source| latest.max(source.sequenced_at))
+}
+
 /// Normalize relative source times against their original sequencing time. This prevents a
 /// newly created quote, summary or cross-post from resetting an older object's lifetime.
 pub fn inherit(

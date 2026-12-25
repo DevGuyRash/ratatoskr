@@ -1293,7 +1293,8 @@ fn prepare(
             body.payload
         });
     }
-    let (triggers, retention) = rtk_retention::derivatives::inherit(&classes, ctx.now)?;
+    let at = rtk_retention::derivatives::made_at(&classes, ctx.now);
+    let (triggers, retention) = rtk_retention::derivatives::inherit(&classes, at)?;
     if retention
         .ceiling()
         .is_some_and(|c| dest.policy.retention_floor > c)
@@ -1303,14 +1304,14 @@ fn prepare(
     let mut inherited = triggers.triggers().to_vec();
     if let Some(ceiling) = retention.ceiling() {
         inherited.push(rtk_types::BurnTrigger::AtTime {
-            at: ctx.now.saturating_add(ceiling),
+            at: at.saturating_add(ceiling),
         });
     }
     let burn = HeaderBurnClass {
         triggers: rtk_types::BurnClass::new(inherited),
         hide_until_floor: false,
     };
-    rtk_retention::policy::check_send(&dest.policy.envelope()?, &burn, ctx.now)?;
+    rtk_retention::policy::check_send(&dest.policy.envelope()?, &burn, at)?;
     let manifest = ProjectionManifest { selection: plan.clone(), projector: ctx.inner.device, source_policy: record.policy.generation, destination_policy: dest.policy.generation, retention, burn,
         at: ctx.now, content_digest: rtk_proto::tagged_digest("ratatoskr.sdk.derivative-content", &payloads)?, attachments, declassified: weaker, host_operated,
         limitation: "The projector is a declassification authority. Recipients cannot detect leaks of excluded source content.".into() };

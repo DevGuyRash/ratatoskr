@@ -708,9 +708,14 @@ async fn check_burn_correlation(
     };
     if !authorization_matches {
         // Both authorizations are valid, but only the submitted one can complete this call.
-        // Distinct signed timestamps keep this test independent of apply-time validation.
+        // They differ in the date, which any time between the message and the burn may be.
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        request = member.endpoint.request_burn(target).await.unwrap();
+        let key = member.keystore.signing_key(rtk_sdk::DEVICE_KEY);
+        let later = rtk_proto::BurnRequest {
+            requested_at: pki.now(),
+            ..request.statement
+        };
+        request = Signed::sign(later, &key.unwrap().unwrap()).unwrap();
         assert_ne!(request, proof_request);
     }
     let delivery = broker

@@ -11,7 +11,8 @@ use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{ControlPayload, DerivativeValue, Payload, PrincipalKind, Signed};
 use rtk_sdk::{BrokerClient, Compose, RequestSpec, SpaceKind};
 use rtk_types::{
-    DurationMs, Generation, HasOutcome, MessageRef, Outcome, RequestId, SpaceId, WakeLevel,
+    BurnTrigger, DurationMs, Generation, HasOutcome, MessageRef, Outcome, RequestId, SpaceId,
+    Timestamp, WakeLevel,
 };
 
 const FOUR: DurationMs = DurationMs::from_mins(4);
@@ -194,6 +195,23 @@ impl Room {
         client.wait_accepted(sent, WAIT).await.unwrap();
         self.level().await;
         (sender.sent_ref(sent).await.unwrap(), request)
+    }
+
+    /// When `message` burns at the latest, by its header and the server's date.
+    async fn ends(&self, message: MessageRef) -> Option<Timestamp> {
+        let log = self.broker.log(self.space).await;
+        let item = log
+            .iter()
+            .find(|item| item.annotation.statement.seq == message.seq);
+        let item = item.unwrap();
+        let sent = item.annotation.statement.delivered_at;
+        let triggers = &item.header.statement.burn_class.triggers;
+        let ends = triggers.triggers().iter().map(|trigger| match trigger {
+            BurnTrigger::AtTime { at } => *at,
+            BurnTrigger::AfterDuration { after } => sent.saturating_add(*after),
+            other => panic!("{other:?}"),
+        });
+        ends.min()
     }
 
     async fn close(self) {
@@ -485,5 +503,108 @@ async fn a_right_that_had_ended_when_the_server_took_the_request_starts_no_work(
     let (_, request) = room.asks_under(bob, DurationMs::from_mins(5)).await;
     let begun = room.bob.endpoint.begin_handling(room.space, request).await;
     begun.unwrap();
+    room.close().await;
+}
+
+/// Whatever Bob makes of a message goes out at once though his clock is behind the server's, and
+/// ends when the message does (PRD §3.9, §6.7, §8.8): a reply with a quote, a summary, a
+/// copy for another space. Two minutes is more than two clocks may differ by, but nothing made of a
+/// message is older than the message for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_made_of_a_message_goes_out_though_the_clock_is_behind() {
+    let room = Room::open(9_891).await;
+    let (bob, client) = (&room.bob.endpoint, &room.clients[1]);
+    let thread = bob.space_info(room.space).await.unwrap().main_thread;
+    let lasts = DurationMs::from_mins(10);
+    let words = |space, thread, text: &str| {
+        let (text, supersedes) = (text.to_owned(), None);
+        let mut compose = Compose::new(
+            space,
+            thread,
+            Payload::Text(rtk_proto::TextPayload { text, supersedes }),
+        );
+        compose.derivative_policy.cross_post = DerivativeValue::Allow;
+        compose.derivative_policy.project = DerivativeValue::Allow;
+        compose.burn = Some(rtk_proto::HeaderBurnClass {
+            triggers: rtk_types::BurnClass::new(vec![BurnTrigger::AfterDuration { after: lasts }]),
+            hide_until_floor: false,
+        });
+        compose
+    };
+    let mut own = Vec::new();
+    for _ in 0..2 {
+        let template = room.pki.template(SpaceTemplate::Team);
+        let space = bob.create_space(template, SpaceKind::Group).await.unwrap();
+        own.push((space, bob.space_info(space).await.unwrap().main_thread));
+    }
+    let [(from, there), (to, here)] = own[..] else {
+        unreachable!()
+    };
+
+    let grant = rtk_sdk::ExportGrant {
+        right: Right::new("declassify").unwrap(),
+        source_thread: None,
+        destination: to,
+        audience: [room.bob.principal].into(),
+        issued_at: room.pki.now(),
+        expiry: room.pki.now().saturating_add(DurationMs::from_mins(10)),
+    };
+    let rules = rtk_sdk::AuthorityRules {
+        export_grants: vec![grant],
+        ..Default::default()
+    };
+    let granted = bob.publish_authority(from, room.bob.principal, rules);
+    let granted = granted.await.unwrap();
+    client.wait_accepted(granted, WAIT).await.unwrap();
+    // Alice lets others summarize what she writes, and Bob lets it be copied. That was three minutes ago.
+    let alice = &room.alice.endpoint;
+    let allowed = alice.publish_derivative_consent(room.space, DerivativeValue::Allow);
+    let allowed = allowed.await.unwrap();
+    room.clients[0].wait_accepted(allowed, WAIT).await.unwrap();
+    let allowed = bob.publish_derivative_consent(from, DerivativeValue::Allow);
+    let allowed = allowed.await.unwrap();
+    client.wait_accepted(allowed, WAIT).await.unwrap();
+    room.level().await;
+    room.theirs.set(180_000);
+    for behind in [5_000, 50_000, 120_000] {
+        room.his.set(180_000 - behind);
+        let sent = alice.send(words(room.space, thread, "the plan is ready"));
+        let sent = sent.await.unwrap();
+        room.clients[0].wait_accepted(sent, WAIT).await.unwrap();
+        room.level().await;
+        let message = alice.sent_ref(sent).await.unwrap();
+        let excerpt = rtk_proto::Excerpt::Text("plan".into());
+        let mut reply = words(room.space, thread, "which one?");
+        reply.reply_to = Some(message);
+        reply.quote = Some(rtk_proto::Quote {
+            excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
+            excerpt,
+        });
+        let mut made = vec![bob.send(reply).await.unwrap()];
+        let summary = bob.summarize(room.space, thread, vec![message], "a plan".into());
+        made.push(summary.await.unwrap());
+        for made in made {
+            client.wait_accepted(made, WAIT).await.unwrap();
+            let made = bob.sent_ref(made).await.unwrap();
+            room.level().await;
+            // It ends with the message, by the server's time, to the millisecond.
+            let ends = room.ends(message).await;
+            assert_eq!(room.ends(made).await, ends, "{behind} ms behind");
+        }
+
+        let sent = bob.send(words(from, there, "for the others"));
+        let sent = sent.await.unwrap();
+        client.wait_accepted(sent, WAIT).await.unwrap();
+        let sources = vec![bob.sent_ref(sent).await.unwrap()];
+        let copy = bob.export_system(rtk_sdk::ExportSelection {
+            sources,
+            destination: to,
+            thread: here,
+            selection_rule: "this one".into(),
+            audience: [room.bob.principal].into(),
+            projection: false,
+        });
+        copy.await.map(drop).unwrap();
+    }
     room.close().await;
 }

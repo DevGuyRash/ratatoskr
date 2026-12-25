@@ -673,3 +673,100 @@ async fn news_too_old_from_the_start_names_the_clocks() {
     bob.endpoint.require_fresh_authority().await.unwrap();
     close_broker_client(b).await;
 }
+
+/// Bob deletes what he just wrote, and it is gone for Alice too, though his clock differs from the
+/// server's by up to a minute (PRD §3.9, §6.10, §8.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_is_deleted_for_everybody_though_the_clock_of_its_author_is_off() {
+    let mut world = Deployment::start().await;
+    let alice = member(&world, 7391).await;
+    let his = sdk::OffClock::default();
+    let right = std::mem::replace(&mut world.pki.clock, std::sync::Arc::new(his.clone()));
+    let bob = member(&world, 7392).await;
+    let b = world.client(&bob).await;
+    world.pki.clock = right;
+    introduce(&alice, &bob).await;
+    let a = world.client(&alice).await;
+    let template = world.pki.template(SpaceTemplate::Team);
+    let created = alice.endpoint.create_space(template, SpaceKind::Group);
+    let space = created.await.unwrap();
+    world.publish(&alice, &a, space).await;
+    b.flush();
+    world.join(&alice, &a, &bob, space).await;
+    let grown = alice.endpoint.acknowledge_membership(space, None);
+    grown.await.unwrap();
+    for off in [-50_000, -5_000, 5_000, 50_000] {
+        his.set(off);
+        let target = sent(&bob, &b, space).await;
+        eventually(&alice.endpoint, || async {
+            alice.endpoint.body(target).await.is_ok()
+        })
+        .await;
+        let asked = bob.endpoint.request_burn(target).await;
+        let asked = asked.unwrap_or_else(|error| panic!("{off} ms: {error:?}"));
+        let burned = b.burn(asked).await;
+        for member in [&alice, &bob] {
+            let state = member.endpoint.space_info(space).await.unwrap().state;
+            assert_eq!(state, rtk_sdk::SpaceState::Active, "{off} ms");
+        }
+        burned.unwrap_or_else(|error| panic!("{off} ms: {error:?}"));
+        for member in [&alice, &bob] {
+            eventually(&member.endpoint, || async {
+                let gone = member.endpoint.body(target).await;
+                gone.is_err_and(|error| error.outcome() == Outcome::TargetBurned)
+            })
+            .await;
+        }
+    }
+    close_broker_client(a).await;
+    close_broker_client(b).await;
+}
+
+/// A member can put any date on the burn it asks for. One the others would hold against the broker
+/// is refused before anybody hears of it (§8.6), and the space goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_cannot_stop_a_space_with_the_date_of_a_deletion() {
+    let world = Deployment::start().await;
+    let (alice, bob) = (member(&world, 7393).await, member(&world, 7394).await);
+    let carol = member(&world, 7395).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+    introduce(&bob, &carol).await;
+    let (a, b) = (world.client(&alice).await, world.client(&bob).await);
+    let c = world.client(&carol).await;
+    let space = world.team((&alice, &a), &[(&bob, &b), (&carol, &c)]).await;
+    let target = sent(&bob, &b, space).await;
+    let honest = bob.endpoint.request_burn(target).await.unwrap();
+    let key = rtk_crypto::KeyStore::signing_key(&*bob.keystore, rtk_sdk::DEVICE_KEY);
+    let key = key.unwrap().unwrap();
+    let minute = DurationMs::from_mins(1);
+    let at = honest.statement.requested_at;
+    let before = rtk_types::Timestamp::from_millis(at.as_millis() - minute.as_millis());
+    for requested_at in [before, at.saturating_add(minute)] {
+        let request = rtk_proto::BurnRequest {
+            requested_at,
+            ..honest.statement.clone()
+        };
+        let request = rtk_proto::Signed::sign(request, &key).unwrap();
+        let refused = b.burn(request).await.map(drop).unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::PolicyInputStale);
+    }
+    // What the others write and delete afterwards comes after everything the broker took before.
+    let later = sent(&alice, &a, space).await;
+    burn(&alice, &a, later).await;
+    let last = sent(&carol, &c, space).await;
+    for member in [&alice, &carol] {
+        eventually(&member.endpoint, || async {
+            let gone = member.endpoint.body(later).await;
+            gone.is_err_and(|error| error.outcome() == Outcome::TargetBurned)
+                && member.endpoint.body(last).await.is_ok()
+        })
+        .await;
+        assert!(member.endpoint.body(target).await.is_ok());
+        let state = member.endpoint.space_info(space).await.unwrap().state;
+        assert_eq!(state, rtk_sdk::SpaceState::Active);
+    }
+    for client in [a, b, c] {
+        close_broker_client(client).await;
+    }
+}
