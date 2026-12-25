@@ -168,7 +168,7 @@ pub(crate) fn take_on_reissued(
 }
 
 /// Why `member` of `space` has to leave it, if it has to.
-fn reason(
+pub(crate) fn reason(
     ctx: &Ctx<'_>,
     space: SpaceId,
     member: &DeviceCertificate,

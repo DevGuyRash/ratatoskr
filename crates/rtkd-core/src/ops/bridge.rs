@@ -702,18 +702,28 @@ pub(crate) mod enabled {
         )
     }
 
-    /// Remove the devices of `bridge` from `space`, where this principal administers it.
-    pub(crate) async fn remove(
+    /// Remove the devices of `bridge` that are in `space` for an attachment that ended, where this
+    /// principal administers it. Returns whether there were any.
+    pub(crate) async fn remove_ended(
         endpoint: &rtk_sdk::Endpoint,
         client: &rtk_sdk::BrokerClient,
         space: SpaceId,
         bridge: PrincipalId,
-    ) -> rtk_sdk::Result<()> {
-        for device in endpoint.managed_member_devices(space, bridge, true).await? {
-            let commit = endpoint.queue_native_removal(space, device).await?;
+    ) -> rtk_sdk::Result<bool> {
+        let ended = endpoint.departures(space).await?;
+        let ended = ended.iter().filter(|departure| {
+            departure.principal == bridge
+                && departure.reason == rtk_sdk::DepartureReason::AttachmentEnded
+        });
+        let mut any = false;
+        for departure in ended {
+            any = true;
+            let commit = endpoint
+                .queue_native_removal(space, departure.device)
+                .await?;
             endpoint.commit_native_change(client, commit).await?;
         }
-        Ok(())
+        Ok(any)
     }
     /// Take `bridge`, whose attachment to `space` was just ended, out of the space, as far as that
     /// goes within [`TAKING_OUT`]: it asks to leave by itself, and this device removes it where it
@@ -730,7 +740,10 @@ pub(crate) mod enabled {
                 "The bridge is still a member and can read the space, because it is attached there a second time, or because the space has not yet taken note that this attachment ended. `rtk bridge list` shows which.".to_owned()
             }
             Ok(Out::Waits) => {
-                format!("The bridge carries nothing any more, but it is still a member and can read the space. It leaves when its service or the device of a space administrator is next online. An administrator takes it out by hand with `rtk space remove {space} {bridge}`.")
+                format!("The bridge carries nothing any more, but it is still a member and can read the space. It leaves once its service is online, or the device of a space administrator who was there when it came in. Any administrator takes it out at once with `rtk space remove {space} {bridge}`.")
+            }
+            Ok(Out::Stays) => {
+                format!("The bridge carries nothing any more, but it stays a member and can read the space: as far as this device knows, it is not in the space because of this attachment. If it should go, an administrator takes it out with `rtk space remove {space} {bridge}`.")
             }
             Err(error) => {
                 tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "whether a detached bridge is out is not known");
@@ -745,6 +758,9 @@ pub(crate) mod enabled {
         /// An attachment still stands for it.
         Attached,
         Waits,
+        /// This device does not know that the attachment let it in: it was a member before, or came
+        /// in before this device did.
+        Stays,
     }
     async fn taken_out(
         endpoint: &rtk_sdk::Endpoint,
@@ -761,16 +777,24 @@ pub(crate) mod enabled {
             }
             let held = endpoint.bridge_attachments(space).await?;
             let stands = held.iter().any(|row| row.attachment.bridge == bridge);
+            let mut leaves = true;
             if !stands && may_remove {
-                let removal = remove(endpoint, client, space, bridge);
+                let removal = remove_ended(endpoint, client, space, bridge);
                 match tokio::time::timeout_at(deadline, removal).await {
-                    Ok(Ok(_)) => continue,
+                    Ok(Ok(true)) => continue,
+                    Ok(Ok(false)) => leaves = false,
                     Ok(Err(error)) => {
                         may_remove =
                             rtk_types::HasOutcome::outcome(&error) != Outcome::PolicyDenied;
                     }
                     Err(_) => {}
                 }
+            }
+            if !leaves {
+                // It may have gone meanwhile.
+                let info = endpoint.space_info(space).await?;
+                let inside = info.members.contains(&bridge);
+                return Ok(if inside { Out::Stays } else { Out::Yes });
             }
             if tokio::time::Instant::now() >= deadline {
                 return Ok(if stands { Out::Attached } else { Out::Waits });

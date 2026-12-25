@@ -988,6 +988,15 @@ impl Running {
             .collect();
         assert!(since.is_empty(), "posted after the detach: {since:?}");
     }
+    /// Its attachment ended, so the bridge asks to leave, and somebody's device takes it out.
+    async fn bridge_is_out(&self) {
+        let (bob, bridge) = (&self.base.bob.endpoint, self.base.member.principal);
+        sdk::eventually(bob, || async {
+            let info = bob.space_info(self.base.space).await.unwrap();
+            !info.members.contains(&bridge)
+        })
+        .await;
+    }
     async fn close(self) {
         self.alice_worker.shutdown().await;
         self.bob_worker.shutdown().await;
@@ -1393,10 +1402,7 @@ async fn github() {
     assert!(told.starts_with("member-verified"), "{told}");
     world::vouched_as(&late, r.base.space, "pay the invoice", &told).await;
     r.detach().await;
-    // The bridge is still a member of the space, and speaks for GitHub no more.
-    let signed = serde_json::json!({"MemberVerified": {"principal": r.base.bob.principal}});
-    let after = said_as(&r, &r.base.member, &r.base.m, "github", "42", &signed).await;
-    assert_eq!(after, NOBODY);
+    r.bridge_is_out().await;
     // Nothing is taken in either: there is nowhere for it to go.
     let late = r.fake.comment("created", known::ISSUE, 505, 42, "too late");
     assert_eq!(late.deliver(&r.ca, &r.url).await, 503);
@@ -1540,10 +1546,7 @@ async fn attacher_goes(how: Gone) {
     assert_eq!(r.fake.posts().len(), before, "nothing is posted any more");
     assert!(listed(&r.bob).await.is_empty());
     if how == Gone::Removed {
-        world::seals_as_bridge(&base.member, &base.m, space, base.platform, "an echo").await;
-        for reader in [&base.bob, &base.carol] {
-            world::vouched_as(reader, space, "an echo", NOBODY).await;
-        }
+        r.bridge_is_out().await;
     }
     r.close().await;
 }

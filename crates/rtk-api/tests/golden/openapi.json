@@ -32272,7 +32272,7 @@
           },
           "leaving": {
             "default": [],
-            "description": "Who has to leave and is still a member: whoever was revoked (PRD §4.7), and a bridge whose\nattachment ended (§17.6). A member who may remove them does so by itself once its daemon is\nonline. Until then nobody who never met somebody revoked can join. Empty in\nthe answer to a change of the space.",
+            "description": "Who has to leave and is still a member: whoever was revoked (PRD §4.7), and a bridge whose\nattachment ended (§17.6), if this device was there when that let it in. A member who may\nremove them does so by itself once its daemon is online, and a bridge only where it was there\ntoo. Until then nobody who never met somebody revoked can join. Empty in\nthe answer to a change of the space.",
             "items": {
               "$ref": "#/components/schemas/RevokedMember"
             },

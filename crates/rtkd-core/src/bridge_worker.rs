@@ -181,9 +181,11 @@ async fn keep(
         {
             client.flush();
         }
-        if record.withdrawn.is_some() && !record.stood {
-            take_out(endpoint, client, record).await;
-        }
+        endpoint
+            .note_attachment_over(space, id)
+            .await
+            .map_err(refused)?;
+        take_out(endpoint, client, record).await;
         return Ok(());
     }
     let registration = Registration::open(store.clone(), id).await?;
@@ -196,6 +198,8 @@ async fn keep(
             offers?;
             return Ok(());
         }
+        rtk_env::failpoint!("bridge.worker.admitted")
+            .map_err(|_| rtk_bridges::Error(rtk_types::Outcome::TargetUnavailable))?;
     }
     if !record.announced {
         use rtk_sdk::OutboxStatus::{Accepted, Failed, Held, Queued};
@@ -219,7 +223,11 @@ async fn keep(
     }
     if enabled::stands(endpoint, record).await.map_err(refused)? {
         record.stood = true;
-        return Ok(());
+        // An attachment from before this version did not say whom it let in.
+        return endpoint
+            .note_let_in(space, id, record.attachment.bridge)
+            .await
+            .map_err(refused);
     }
     // The journal does not go on naming an attachment that nobody else has. Whoever made it reads
     // why in their list, and attaches anew.
@@ -233,30 +241,21 @@ async fn keep(
         }
         .into(),
     );
-    if !record.stood {
-        take_out(endpoint, client, record).await;
-    }
+    take_out(endpoint, client, record).await;
     Ok(())
 }
 
-/// Take the bridge of `record` out again, which was let in for an attachment that the space never held.
-/// So no other member knows that it has no business there, and it may not have come in to know it
-/// itself. What stops that now is tried again with the next pass.
+/// Take the bridge of `record` out again, if it is in for an attachment that ended. Of one that the
+/// space never held no other member knows, and the bridge may not have come in to know it itself. What
+/// stops that now is tried again with the next pass.
 async fn take_out(
     endpoint: &rtk_sdk::Endpoint,
     client: &rtk_sdk::BrokerClient,
     record: &enabled::Record,
 ) {
     let (space, bridge) = (record.space, record.attachment.bridge);
-    let inside = endpoint.space_info(space).await;
-    let held = endpoint.bridge_attachments(space).await;
-    if !inside.is_ok_and(|info| info.members.contains(&bridge))
-        || !held.is_ok_and(|held| held.iter().all(|row| row.attachment.bridge != bridge))
-    {
-        return;
-    }
-    if let Err(error) = enabled::remove(endpoint, client, space, bridge).await {
-        tracing::debug!(outcome = %error.outcome(), "a bridge that was not attached stays in the space for now");
+    if let Err(error) = enabled::remove_ended(endpoint, client, space, bridge).await {
+        tracing::debug!(outcome = %error.outcome(), "a bridge that has to leave stays in the space for now");
     }
 }
 

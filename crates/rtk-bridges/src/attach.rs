@@ -215,6 +215,14 @@ async fn guards(
             .map_err(mapped)?;
         crate::email::BoundEncryptionKey::from_binding(certificate, &binding, endpoint.now())?;
     }
+    // The end of an attachment takes its bridge out of the space, and no person is anybody's bridge.
+    if endpoint
+        .is_known_person(plan.bridge)
+        .await
+        .map_err(mapped)?
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     let identity = endpoint.identity().await.map_err(mapped)?;
     let me = identity.certificate.statement.principal;
     let info = endpoint.space_info(plan.space).await.map_err(mapped)?;
@@ -453,7 +461,15 @@ async fn admit_offer(
         return Ok(false);
     }
     endpoint.meet_invitee(bridge, card).await.map_err(mapped)?;
+    if endpoint.is_known_person(bridge).await.map_err(mapped)? {
+        return Err(Outcome::PolicyDenied.into());
+    }
     let welcome = admit(endpoint, client, kt, offer).await?;
+    let (space, id) = (held.config().space, held.config().id);
+    endpoint
+        .note_let_in(space, id, bridge)
+        .await
+        .map_err(mapped)?;
     let submit = rtk_broker::wire::BridgeHandoffSubmit {
         space: held.config().space,
         registration: held.config().id,
@@ -522,6 +538,10 @@ pub async fn detach(
         registration.config().id,
     );
     registration.remove(&journal).await?;
+    endpoint
+        .note_attachment_over(registration.config().space, registration.config().id)
+        .await
+        .map_err(mapped)?;
     // Nothing the bridge still answers lets it in. Should it be coming in right now, it leaves again.
     if let Some(bridge) = registration.bridge().await? {
         match endpoint

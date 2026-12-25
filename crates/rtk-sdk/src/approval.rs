@@ -253,6 +253,29 @@ pub(crate) fn record(
     )
 }
 
+/// Where the last of `approvals` of `request` was sequenced first. `None` without one, or while this
+/// endpoint does not hold them all.
+pub(crate) fn all_sequenced(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    approvals: &BTreeSet<ApprovalDigest>,
+) -> Result<Option<rtk_types::Seq>> {
+    let mut first = std::collections::BTreeMap::new();
+    let key = crate::request::key(space, request);
+    for (_, held) in tx.scan::<HeldApproval>(kind::APPROVAL, &key)? {
+        let digest = held.approval.digest()?;
+        if approvals.contains(&digest) {
+            // The rows come in the order of their positions.
+            first.entry(digest).or_insert(held.message.seq);
+        }
+    }
+    if first.len() < approvals.len() {
+        return Ok(None);
+    }
+    Ok(first.into_values().max())
+}
+
 /// Record the ceremony evidence of a human-required approval; it is checked when used.
 pub(crate) fn record_ceremony(
     ctx: &Ctx<'_>,

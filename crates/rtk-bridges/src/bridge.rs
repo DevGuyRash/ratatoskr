@@ -447,10 +447,11 @@ impl<T> Bridge<T> {
         Ok(())
     }
 
-    /// Leave `space` once the attachment that brought this bridge there ended (PRD §17.6): it has
-    /// nothing to do there and still holds the keys. Any member's device then takes it out. Returns
-    /// whether it is leaving. An attachment that ended before the space heard of it is known to the
-    /// authority journal alone.
+    /// Leave `space` once the attachment that let this bridge in ended (PRD §17.6): it has nothing to
+    /// do there and still holds the keys. Any member's device then takes it out. Returns whether it is
+    /// leaving. An attachment that ended before the space heard of it is known to the authority
+    /// journal alone. That is the server's word: one that lies can make a bridge leave before it was
+    /// announced, as it can keep it out by not handing it the Welcome.
     pub async fn leave_where_ended(&self, space: SpaceId) -> Result<bool> {
         match self.endpoint.space_info(space).await {
             Ok(info) if info.state == rtk_sdk::SpaceState::Active => {}
@@ -464,7 +465,7 @@ impl<T> Bridge<T> {
                 && departure.reason == rtk_sdk::DepartureReason::AttachmentEnded
         });
         if !over {
-            let brought: Option<RegistrationId> = self.store.get(key("joined-by", &space)?).await?;
+            let brought = self.endpoint.let_in_by(space).await.map_err(mapped)?;
             let held = self.endpoint.bridge_attachments(space).await;
             let stands = held.map_err(mapped)?;
             over = match brought {
@@ -542,6 +543,10 @@ impl<T> Bridge<T> {
                     report.joined = true;
                     let joined_by = key("joined-by", &space)?;
                     self.store.put(joined_by, registration).await?;
+                    let me = self.endpoint.identity().await.map_err(mapped)?;
+                    let me = me.certificate.statement.principal;
+                    let noted = self.endpoint.note_let_in(space, registration, me).await;
+                    noted.map_err(mapped)?;
                 }
                 Err(error) => {
                     self.tell_refusal(space, registration, &bytes, &error.0)

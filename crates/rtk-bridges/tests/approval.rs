@@ -707,6 +707,12 @@ async fn a_revoked_attachers_bridge_vouches_for_nothing_new() {
             world::vouched_as(reader, space, "in time", &bridges).await;
             let standing = reader.endpoint.bridge_attachments(space).await.unwrap();
             assert!(standing.is_empty());
+            // It was let in for that alone, so it has to leave as Alice has.
+            let leaving = reader.endpoint.departures(space).await.unwrap();
+            assert!(leaving.iter().any(|departure| {
+                departure.device == s.member.device
+                    && departure.reason == rtk_sdk::DepartureReason::AttachmentEnded
+            }));
         }
     }
 }

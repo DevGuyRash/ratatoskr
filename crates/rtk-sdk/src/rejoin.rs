@@ -674,6 +674,21 @@ fn readmitter(
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
 }
 
+/// Whether `device` is still a member of `space` in this endpoint's view, and one that may stay: whoever
+/// has to leave gets no fresh leaf.
+fn may_return(
+    ctx: &mut crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    device: rtk_types::DeviceId,
+) -> Result<bool> {
+    let roster = space::roster(ctx, space)?;
+    let Some(member) = roster.iter().find(|member| member.device == device) else {
+        return Ok(false);
+    };
+    let leaves = crate::receive::verdict(crate::departure::reason(ctx, space, member))?;
+    Ok(!matches!(leaves, Ok(Some(_))))
+}
+
 /// Record a restored device's request to be readmitted, when this endpoint is the readmitter it
 /// names (§4.6 step 4). Returns false for a payload that is not a readmission request.
 pub(crate) fn receive_rejoin_notice(
@@ -715,10 +730,7 @@ pub(crate) fn receive_rejoin_notice(
         return Err(Outcome::PolicyDenied.into());
     }
     rejoin.consent.verify(&key)?;
-    if !space::roster(ctx, space)?
-        .iter()
-        .any(|member| member.device == certificate.device)
-    {
+    if !may_return(ctx, space, certificate.device)? {
         return Err(Outcome::NotAdmitted.into());
     }
     let at = readmit_key(space, request);
@@ -740,16 +752,6 @@ pub(crate) fn receive_rejoin_notice(
 }
 
 impl Endpoint {
-    /// Whether `device` still holds a leaf in this endpoint's view of `space`.
-    async fn holds_leaf(&self, space: SpaceId, device: rtk_types::DeviceId) -> Result<bool> {
-        self.run(move |ctx| {
-            Ok(space::roster(ctx, space)?
-                .iter()
-                .any(|member| member.device == device))
-        })
-        .await
-    }
-
     /// Drive safe rejoin (§4.6 steps 4–5) on the restored device's side: ask a member that may to
     /// readmit it to each rejoining space with a fresh leaf through the broker's admission handoff,
     /// join through the Welcome it returns, and once no space is still rejoining and the burn
@@ -1031,8 +1033,10 @@ impl Endpoint {
                     .await;
             }
             match readmission.phase.clone() {
-                // A device that was removed meanwhile is no member to readmit.
-                ReadmitPhase::Commit if !self.holds_leaf(space, device).await? => {
+                // A device that was removed meanwhile, or has to leave, is no member to readmit.
+                ReadmitPhase::Commit
+                    if !self.run(move |ctx| may_return(ctx, space, device)).await? =>
+                {
                     return self
                         .run_changed(move |ctx| ctx.tx.delete(READMIT, &key))
                         .await;
