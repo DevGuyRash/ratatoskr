@@ -253,7 +253,13 @@ impl Site {
         write("peer-org.rce", &rtk_codec::to_vec(&other.anchor).unwrap());
         let logs = common::peer_kt([other.anchor.org]);
         write("peer-kt.rce", &rtk_codec::to_vec(&logs).unwrap());
-        let config = std::fs::read_to_string(&self.config).unwrap();
+        // Its log took the operator's first entries when it started, and its people have written
+        // newer ones of themselves since. A broker does not start over such a difference.
+        let config: String = std::fs::read_to_string(&self.config)
+            .unwrap()
+            .split_inclusive('\n')
+            .filter(|line| !line.starts_with("bootstrap_kt = "))
+            .collect();
         let replaced = config
             .replacen(
                 "listen = \"127.0.0.1:0\"",
