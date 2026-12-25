@@ -124,6 +124,8 @@ struct Inner<P, J> {
     withhold_evidence: AtomicBool,
     /// Whether it answers for the authority feeds, and then as if nothing had ended.
     silent_feeds: AtomicBool,
+    /// Whether what it says of the feeds leaves out the head of the burns.
+    halved_feeds: AtomicBool,
     /// The devices whose own clock dates what they are told of the feeds.
     flattered: StdMutex<BTreeMap<DeviceId, rtk_env::ManualClock>>,
     /// Whether endpoints may replay the journal in their session, and the requests a restore
@@ -235,6 +237,7 @@ where
                 unknown_next_acceptance: AtomicBool::new(false),
                 withhold_evidence: AtomicBool::new(false),
                 silent_feeds: AtomicBool::new(false),
+                halved_feeds: AtomicBool::new(false),
                 flattered: StdMutex::default(),
                 serve_evidence: AtomicBool::new(false),
                 gaps: StdMutex::new(BTreeSet::new()),
@@ -504,6 +507,12 @@ where
         self.inner.silent_feeds.store(true, Ordering::SeqCst);
     }
 
+    /// Leave the head of the burns out of the feeds, or put it in again.
+    #[allow(dead_code)]
+    pub fn halve_feeds(&self, halved: bool) {
+        self.inner.halved_feeds.store(halved, Ordering::SeqCst);
+    }
+
     /// `client`'s device asks for the authority feeds of its spaces and applies the answer, by which
     /// nothing ended. Unless this broker serves its evidence journal, a hold then goes on for want of
     /// that.
@@ -566,7 +575,7 @@ where
         let feeds = self.signs(rtk_broker::endpoint_feeds::AuthorityFeeds {
             revocation_head: head,
             revoked_tokens: Vec::new(),
-            burn_head: head,
+            burn_head: head.filter(|_| !self.inner.halved_feeds.load(Ordering::SeqCst)),
             tombstones: Vec::new(),
             kt_head: None,
             kt_at: None,

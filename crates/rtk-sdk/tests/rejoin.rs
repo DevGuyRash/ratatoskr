@@ -1028,6 +1028,10 @@ async fn read_before_the_second_return(seed: u64, feeds_last: bool) {
         }
         bob.endpoint.accept_welcome(welcome).await.unwrap();
     }
+    // An answer about one of the two feeds is none about the other.
+    broker.halve_feeds(true);
+    broker.read_feeds(&b, &spaces).await;
+    broker.halve_feeds(false);
     broker.replay_evidence(&bob.endpoint, spaces[1]).await;
     let early = bob.endpoint.complete_resync().await.unwrap_err();
     assert_eq!(early.outcome(), Outcome::PolicyInputStale, "old feeds");

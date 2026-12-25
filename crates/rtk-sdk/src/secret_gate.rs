@@ -567,8 +567,9 @@ fn apply_feed_snapshot(
             return Ok(FeedRound::Raced);
         }
         let read_at = feeds.statement.revocation_head.map(|(_, at)| at);
+        let both = read_at.is_some() && feeds.statement.burn_head.is_some();
         crate::facts::apply_scoped_feeds(ctx, feeds, at)?;
-        if at.is_none() {
+        if at.is_none() && both {
             crate::rejoin::feeds_read(ctx.tx)?;
         }
         if snapshot
