@@ -64,9 +64,25 @@ pub(crate) fn require_last(directory: &Path, journaled: Generation) -> BrokerRes
     }
 }
 
-/// Become the one broker of this state's journals, before anything is served. A `restored` one
-/// goes past what the original may have noted without the journal knowing.
-pub(crate) async fn begin<P, J>(shared: &Arc<Shared<P, J>>, restored: bool) -> BrokerResult<()>
+/// Become the one broker of this state's journals, before anything is served, and say whether that
+/// is done. A cluster grants a generation only by its majority, which no broker can wait for before
+/// it starts: [`watch`] then takes the generation once the majority is there. Nothing is journaled
+/// before that either.
+pub(crate) async fn begin<P, J>(shared: &Arc<Shared<P, J>>, restored: bool) -> BrokerResult<bool>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    match claim(shared, restored).await {
+        Ok(()) => Ok(true),
+        Err(BrokerError::Refused(Outcome::Fenced)) if shared.leases.is_cluster() => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Take the next generation. A `restored` broker goes past what the original may have noted without
+/// the journal knowing.
+async fn claim<P, J>(shared: &Arc<Shared<P, J>>, restored: bool) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -90,9 +106,13 @@ where
 
 /// Close this broker, except for reads, once another one took over while it ran. Every session
 /// ends, so that members look for the server again. They hold what they send until they reach the
-/// one that goes on.
-pub(crate) fn watch<P, J>(shared: &Arc<Shared<P, J>>, sessions: &Arc<crate::session::Sessions>)
-where
+/// one that goes on. `begun` is what [`begin`] said.
+pub(crate) fn watch<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    sessions: &Arc<crate::session::Sessions>,
+    restored: bool,
+    mut begun: bool,
+) where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
@@ -124,6 +144,18 @@ where
                 owner.journals.close(Outcome::Fenced);
                 sessions.end_all(&owner);
                 return;
+            }
+            if !begun {
+                begun = tokio::select! {
+                    begun = begin(&owner, restored) => match begun {
+                        Ok(begun) => begun,
+                        Err(error) => {
+                            tracing::warn!(%error, "this broker did not take its next generation yet");
+                            false
+                        }
+                    },
+                    () = owner.cancel.cancelled() => return,
+                };
             }
         }
     });

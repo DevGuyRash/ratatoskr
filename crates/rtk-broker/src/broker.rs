@@ -550,13 +550,16 @@ where
             shared.tracker.wait().await;
             return Err(error);
         }
-        if let Err(error) = crate::tenure::begin(&shared, self.restored).await {
-            shared.cancel.cancel();
-            shared.tracker.close();
-            shared.tracker.wait().await;
-            return Err(error);
-        }
-        crate::tenure::watch(&shared, &sessions);
+        let begun = match crate::tenure::begin(&shared, self.restored).await {
+            Ok(begun) => begun,
+            Err(error) => {
+                shared.cancel.cancel();
+                shared.tracker.close();
+                shared.tracker.wait().await;
+                return Err(error);
+            }
+        };
+        crate::tenure::watch(&shared, &sessions, self.restored, begun);
         report.kt_complete = crate::kt::recover(&shared).await;
         crate::witnessing::start(&shared);
         rebuild_directory(&shared).await;

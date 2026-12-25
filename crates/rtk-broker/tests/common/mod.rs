@@ -597,6 +597,12 @@ pub trait Running: Send + Sync {
         identifier: rtk_kt::LookupIdentifier,
         entry: rtk_kt::KtEntry,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+    /// [`Self::kt_append`] of a broker that another one may have replaced.
+    fn try_kt_append(
+        &self,
+        identifier: rtk_kt::LookupIdentifier,
+        entry: rtk_kt::KtEntry,
+    ) -> Pin<Box<dyn Future<Output = Result<(), rtk_broker::BrokerError>> + Send + '_>>;
     fn attach_sink(
         &self,
         class: rtk_broker::PoolClass,
@@ -673,9 +679,19 @@ where
         entry: rtk_kt::KtEntry,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
+            self.try_kt_append(identifier, entry).await.unwrap();
+        })
+    }
+
+    fn try_kt_append(
+        &self,
+        identifier: rtk_kt::LookupIdentifier,
+        entry: rtk_kt::KtEntry,
+    ) -> Pin<Box<dyn Future<Output = Result<(), rtk_broker::BrokerError>> + Send + '_>> {
+        Box::pin(async move {
             Broker::kt_append(self, identifier, entry, now())
                 .await
-                .unwrap();
+                .map(drop)
         })
     }
 
@@ -1219,6 +1235,7 @@ impl Env {
     pub async fn append_after_last(
         &self,
         scope: rtk_proto::Scope,
+        holder: BrokerId,
         body: impl FnOnce(&[u8]) -> Vec<u8>,
     ) {
         match self.backend {
@@ -1227,10 +1244,10 @@ impl Env {
                     self.path(Self::sqlite_file(Db::Authority)),
                 )
                 .unwrap();
-                append_after_last(&journal, scope, body).await;
+                append_after_last(&journal, scope, holder, body).await;
             }
             Backend::Postgres => {
-                append_after_last(&self.pg_journal(Db::Authority).await, scope, body).await;
+                append_after_last(&self.pg_journal(Db::Authority).await, scope, holder, body).await;
             }
         }
     }
@@ -1239,18 +1256,12 @@ impl Env {
 async fn append_after_last<J: rtk_store::JournalStore>(
     journal: &J,
     scope: rtk_proto::Scope,
+    holder: BrokerId,
     body: impl FnOnce(&[u8]) -> Vec<u8>,
 ) {
     let head = journal.head(scope).await.unwrap();
     let last = journal.read_from(scope, head.position, 1).await.unwrap();
-    let lease = rtk_store::SequencerLease::new(
-        head.generation.next().unwrap(),
-        BrokerId::from_bytes([0xee; 32]),
-    );
-    journal
-        .advance_generation(scope, lease.generation, lease.holder)
-        .await
-        .unwrap();
+    let lease = rtk_store::SequencerLease::new(head.generation, holder);
     journal
         .append_cas(
             scope,
