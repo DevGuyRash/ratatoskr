@@ -584,7 +584,7 @@ impl Federation {
             .ask(peer, |id| PeerMessage::RaftRequest { id, body })
             .await
         {
-            Some(PeerMessage::RaftAnswer { body, .. }) => crate::wire::decode(&body).ok(),
+            Ok(PeerMessage::RaftAnswer { body, .. }) => crate::wire::decode(&body).ok(),
             _ => None,
         }
     }
@@ -802,19 +802,19 @@ impl Federation {
     }
 
     /// Ask `peer` and wait for the answer: within one deadline for queueing the question and
-    /// waiting for its answer, `None` when there is no answer by then, the link goes down, or
-    /// too many questions are already waiting.
+    /// waiting for its answer. An error when there is no answer by then, the link goes down, or too
+    /// many questions are already waiting. It says whether the question may have left.
     async fn ask(
         &self,
         peer: BrokerId,
         build: impl FnOnce(u64) -> PeerMessage,
-    ) -> Option<PeerMessage> {
+    ) -> Result<PeerMessage, Silence> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply, answer) = oneshot::channel();
         {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             if pending.len() >= PENDING {
-                return None;
+                return Err(Silence::NotAsked);
             }
             pending.insert(id, (peer, reply));
         }
@@ -823,15 +823,15 @@ impl Federation {
             federation: self,
             id,
         };
-        tokio::time::timeout(ANSWER_WAIT, async {
-            if !self.send(peer, build(id)).await {
-                return None;
-            }
-            answer.await.ok()
-        })
-        .await
-        .ok()
-        .flatten()
+        let until = tokio::time::Instant::now() + ANSWER_WAIT;
+        match tokio::time::timeout_at(until, self.send(peer, build(id))).await {
+            Ok(true) => {}
+            _ => return Err(Silence::NotAsked),
+        }
+        match tokio::time::timeout_at(until, answer).await {
+            Ok(Ok(answer)) => Ok(answer),
+            _ => Err(Silence::NoAnswer),
+        }
     }
 
     fn answer(&self, peer: BrokerId, id: u64, message: PeerMessage) {
@@ -893,7 +893,7 @@ impl Federation {
                     )
                     .await;
                     match answer {
-                        Ok(Some(PeerMessage::Located { relays, .. })) => {
+                        Ok(Ok(PeerMessage::Located { relays, .. })) => {
                             Some(relays.map(|relays| (peer, relays)))
                         }
                         // It is not linked, or it did not say.
@@ -966,6 +966,7 @@ impl Federation {
             .entry(device)
             .or_default()
             .insert(peer, session.id);
+        let sequenced = crate::session::is_sequenced(frame.cap.as_str(), &frame.op);
         match self
             .ask(peer, |id| PeerMessage::Request {
                 id,
@@ -977,11 +978,11 @@ impl Federation {
             })
             .await
         {
-            Some(PeerMessage::Response { frames, .. }) => Ok(frames),
-            _ => {
+            Ok(PeerMessage::Response { frames, .. }) => Ok(frames),
+            other => {
                 // The next request locates the space afresh, perhaps through another peer.
                 self.forget_route(space, peer);
-                Err(BrokerError::refused(Outcome::TargetUnavailable))
+                Err(unanswered(other.err(), sequenced))
             }
         }
     }
@@ -1122,10 +1123,10 @@ impl Federation {
             })
             .await
         {
-            Some(PeerMessage::Journal {
+            Ok(PeerMessage::Journal {
                 page: Some(page), ..
             }) => Ok(*page),
-            Some(PeerMessage::Journal {
+            Ok(PeerMessage::Journal {
                 refused: Some(outcome),
                 ..
             }) => Err(BrokerError::refused(outcome)),
@@ -1149,7 +1150,7 @@ impl Federation {
             })
             .await
         {
-            Some(PeerMessage::AdmissionValidated {
+            Ok(PeerMessage::AdmissionValidated {
                 validation: Some(validation),
                 ..
             }) => {
@@ -1170,7 +1171,7 @@ impl Federation {
             .ask(peer, |id| PeerMessage::Lookup { id, identifier })
             .await
         {
-            Some(PeerMessage::Found { response, .. }) => response,
+            Ok(PeerMessage::Found { response, .. }) => response,
             _ => None,
         }
     }
@@ -1204,6 +1205,24 @@ impl Federation {
             }
         }
     }
+}
+
+/// Why a peer's answer to a question is missing.
+enum Silence {
+    /// The question never left.
+    NotAsked,
+    /// It may have arrived.
+    NoAnswer,
+}
+
+/// What a device hears of a request without an answer. A peer that may have a message or a commit may
+/// have stored it, and nobody knows (§10.1, §19).
+fn unanswered(silence: Option<Silence>, sequenced: bool) -> BrokerError {
+    BrokerError::refused(match silence {
+        Some(Silence::NotAsked) => Outcome::TargetUnavailable,
+        _ if sequenced => Outcome::OutcomeUnknown { reason: None },
+        _ => Outcome::TargetUnavailable,
+    })
 }
 
 /// Removes a question from the pending table when its asker stops waiting.
@@ -2449,6 +2468,7 @@ where
         path,
         hops_left: route.hops_left - 1,
     };
+    let sequenced = crate::session::is_sequenced(frame.cap.as_str(), &frame.op);
     match federation
         .ask(next, |id| PeerMessage::Request {
             id,
@@ -2460,10 +2480,10 @@ where
         })
         .await
     {
-        Some(PeerMessage::Response { frames, .. }) => frames,
-        _ => {
+        Ok(PeerMessage::Response { frames, .. }) => frames,
+        other => {
             federation.forget_route(space, next);
-            refused(BrokerError::refused(Outcome::TargetUnavailable))
+            refused(unanswered(other.err(), sequenced))
         }
     }
 }
@@ -2485,6 +2505,18 @@ where
     let session = match proxied_session(shared, federation, peer, home, origin).await {
         Ok(session) => session,
         Err(error) => {
+            // Nothing began. What is only for now is no word about the request (§10.1).
+            let passing = matches!(
+                rtk_types::HasOutcome::outcome(&error),
+                Outcome::PolicyInputStale
+                    | Outcome::Failed
+                    | Outcome::TimedOut
+                    | Outcome::JournalUnavailable
+            );
+            let error = match passing {
+                true => BrokerError::refused(Outcome::TargetUnavailable),
+                false => error,
+            };
             let mut refusal = crate::session::refusal(&error);
             refusal.corr = corr;
             return vec![refusal];

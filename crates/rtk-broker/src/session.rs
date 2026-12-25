@@ -1808,7 +1808,7 @@ fn unanswered() -> BrokerError {
 
 /// Whether the request carries a message or a commit. The device signed it once, and gives it up
 /// when it is refused.
-fn is_sequenced(cap: &str, op: &str) -> bool {
+pub(crate) fn is_sequenced(cap: &str, op: &str) -> bool {
     cap == caps::SIGNATURE_BINDING
         && matches!(
             op,

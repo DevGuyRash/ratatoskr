@@ -18,8 +18,9 @@ use futures::FutureExt;
 use rtk_broker::federation::{MAX_HOPS, Origin, Peer, PeerMessage, Route};
 use rtk_broker::wire::{
     Accepted, AuthorityAck, ChildSend, IdentityLog, IdentityLogRead, IdentityReceipt,
-    IdentitySubmit, JoinCardRead, JoinEvidence, KtPublication, KtPublish, KtPublished, ParentProof,
-    PeerDirectoryRead, PeerDirectoryResult, PostModeration, RevokeSubmit, SecretRevocationAck,
+    IdentitySubmit, JoinCardRead, JoinEvidence, KtPublication, KtPublish, KtPublished,
+    OrgRootSubmit, ParentProof, PeerDirectoryRead, PeerDirectoryResult, PostModeration,
+    RevokeSubmit, SecretRevocationAck,
 };
 use rtk_crypto::{KeyClass, OsRng, SigningKey, VerifyingKey};
 use rtk_proto::{
@@ -68,6 +69,8 @@ on_both! {
     a_secrets_revocation_stays_at_the_broker_of_its_space => secret_stays_home;
     a_space_is_not_missing_while_a_peer_that_may_have_it_is_away => partner_away;
     a_peer_that_does_not_answer_tells_no_private_space_from_a_missing_one => silent_partner;
+    a_message_or_commit_a_peer_does_not_answer_for_is_not_refused => unanswered_send;
+    a_peers_device_waits_while_its_orgs_root_is_unsure => unsure_root;
 }
 
 /// PRD §18.6: replay completion, rather than elapsed storage time, gates peer readiness.
@@ -709,6 +712,116 @@ async fn silent_partner(env: Env) {
     }
     carol.close().await;
     bob.close().await;
+    a.stop().await;
+}
+
+/// A peer that has a space takes a message, a commit and a read and says nothing. It may have stored
+/// the first two, so the device hears that nobody knows. Once the peer's link is down, a message
+/// surely did not leave, and the device hears that too.
+async fn unanswered_send(env: Env) {
+    let f_org = Org::new(false);
+    let (_, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    let space = SpaceId::from_bytes(random16());
+    let ids = [env.org.identity(), env.org.identity(), env.org.identity()];
+    let send = |id: &Identity| {
+        Frame::wrap(0, &message(id, space, 0, &Spec::text(), b"anybody there?")).unwrap()
+    };
+    let requests = [
+        (send(&ids[0]), Outcome::OutcomeUnknown { reason: None }),
+        (
+            Frame::wrap(0, &commit(&ids[1], space, 0, Generation(1), &[], &[])).unwrap(),
+            Outcome::OutcomeUnknown { reason: None },
+        ),
+        (
+            Frame::wrap(0, &read(space)).unwrap(),
+            Outcome::TargetUnavailable,
+        ),
+    ];
+    let mut waiting = Vec::new();
+    for (id, (request, expected)) in ids.iter().zip(requests) {
+        let mut client = Client::connect(a.addr, &env.ca, id).await;
+        let frame = client.corr_frame(request);
+        let corr = client.send_frames(vec![frame]).await[0];
+        waiting.push(async move {
+            let answer = client.response_within(corr, Duration::from_secs(45)).await;
+            assert_eq!(refused(&answer.unwrap()), expected);
+            client
+        });
+    }
+    let hears = async {
+        let mut taken = 0;
+        while taken < 3 {
+            match fake.recv(WAIT).await {
+                Some(PeerMessage::Locate { id, .. }) => {
+                    let relays = Some(0);
+                    fake.send(&PeerMessage::Located { id, relays }).await;
+                }
+                Some(PeerMessage::Request { .. }) => taken += 1,
+                Some(_) => {}
+                None => panic!("the link stays"),
+            }
+        }
+        // It lives, and says nothing of what it took.
+        loop {
+            fake.send(&PeerMessage::Ping).await;
+            fake.recv(Duration::from_secs(1)).await;
+        }
+    };
+    let mut clients = tokio::select! {
+        clients = futures::future::join_all(waiting) => clients,
+        () = hears => unreachable!(),
+    };
+    drop(fake);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let mut client = clients.remove(2);
+    // The link's end closes the sessions that used it, so this is a new one.
+    client.close().await;
+    client = Client::connect(a.addr, &env.ca, &ids[2]).await;
+    loop {
+        let frame = client.corr_frame(send(&ids[2]));
+        let answer = refused(&client.call_frame(frame).await);
+        if answer == Outcome::TargetUnavailable {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{answer}");
+    }
+    a.stop().await;
+}
+
+/// The root of a peer's org is declared stolen, so nobody of it gets a new session here for now. That is
+/// no word about what the device sends: an earlier try of the same bytes may have been stored.
+async fn unsure_root(env: Env) {
+    let f_org = Org::new(false);
+    let (_, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    let declared = Signed::sign(
+        rtk_identity::RootCompromiseStatement {
+            org: f_org.id,
+            root: f_org.root.verifying_key(),
+            compromised_since: rtk_types::Timestamp::UNIX_EPOCH,
+        },
+        &f_org.root,
+    );
+    let statement = rtk_identity::OrgRootStatement::Compromise(declared.unwrap());
+    let mut alice = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
+    let relayed = alice.call(&OrgRootSubmit { statement }).await;
+    let _: AuthorityAck = open_or_refusal(&relayed).unwrap();
+
+    let bob = f_org.identity();
+    let space = create_space(&mut alice).await;
+    let sends = [
+        Frame::wrap(7, &message(&bob, space, 0, &Spec::text(), b"again")).unwrap(),
+        Frame::wrap(8, &commit(&bob, space, 0, Generation(1), &[], &[])).unwrap(),
+    ];
+    for (id, frame) in (1..).zip(sends) {
+        let route = route(fake.id, id);
+        let home = SessionId::from_bytes(random16());
+        fake.send(&forwarded(id.into(), route, space, home, &bob, frame))
+            .await;
+        let answer = response(&mut fake, id.into()).await;
+        assert_eq!(refused(&answer[0]), Outcome::TargetUnavailable);
+    }
+    drop(fake);
+    alice.close().await;
     a.stop().await;
 }
 
