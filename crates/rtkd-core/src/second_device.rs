@@ -200,6 +200,7 @@ pub struct Handover {
     pub pending: Option<rtk_types::Timestamp>,
     /// The first recovery code that counts and that nobody confirmed, for the person to decide about
     /// on the device this goes to (§4.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unconfirmed: Option<rtk_kt::MonitorAlert>,
 }
 impl Statement for Handover {

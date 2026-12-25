@@ -26,6 +26,7 @@ pub struct ReleaseConfiguration {
 pub struct ReleasePackage {
     pub update: rtk_kt::ReleaseUpdate,
     pub rotations: Vec<(rtk_kt::ReleaseSignerSet, Vec<rtk_kt::ReleaseSignature>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trust_changes: Vec<rtk_kt::TrustChange>,
     /// As in [`ReleaseRecord`]: installations that skipped releases need another proof each.
     pub consistency: BTreeMap<u64, Vec<u8>>,
@@ -42,6 +43,7 @@ pub struct ReleaseRecord {
     pub update: rtk_kt::ReleaseUpdate,
     pub rotations: Vec<(rtk_kt::ReleaseSignerSet, Vec<rtk_kt::ReleaseSignature>)>,
     /// Every change of the log or its witnesses there was, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trust_changes: Vec<rtk_kt::TrustChange>,
     /// The proof that the log grew from an earlier head, by that head's size: an installation may
     /// have seen any release before this one last.
@@ -55,6 +57,7 @@ pub struct Verified {
     pub artifact: rtk_kt::ReleaseArtifact,
     pub evidence: rtk_kt::ReleaseEvidence,
     /// The log that this installation trusts from now on, where the release changed that.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub new_trust: Option<String>,
 }
 impl Verified {

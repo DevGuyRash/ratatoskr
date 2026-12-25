@@ -5447,15 +5447,15 @@ pub(crate) fn record_commit(
     let mut ended_by = None;
     if matches!(record.group.membership, MembershipLock::Pair(..)) {
         for removed in &summary.removes {
-            if let Some(principal) = facts::principal_of(ctx.tx, removed.device)? {
-                if crate::space_management::self_remove_requested(
+            if let Some(principal) = facts::principal_of(ctx.tx, removed.device)?
+                && crate::space_management::self_remove_requested(
                     ctx.tx,
                     space,
                     principal,
                     removed.device,
-                )? {
-                    ended_by = Some(principal);
-                }
+                )?
+            {
+                ended_by = Some(principal);
             }
         }
     }

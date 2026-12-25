@@ -270,7 +270,7 @@ pub(crate) async fn widen(
     };
     match sign_shown(runtime, body, &(space, value), code).await? {
         Loosening::Shown(id, text) => return Ok(Some((id, text))),
-        Loosening::Signed(decision) => loosen(runtime, decision).await?,
+        Loosening::Signed(decision) => loosen(runtime, *decision).await?,
     };
     Ok(None)
 }
@@ -295,7 +295,7 @@ pub(crate) async fn allow_pull(
     let body = body.map_err(domain)?;
     match sign_shown(runtime, body, &(space, sender), code).await? {
         Loosening::Shown(id, text) => return Ok(Some((id, text))),
-        Loosening::Signed(decision) => loosen(runtime, decision).await?,
+        Loosening::Signed(decision) => loosen(runtime, *decision).await?,
     };
     Ok(None)
 }
@@ -305,7 +305,7 @@ enum Loosening {
     /// What it means, under the ID and with the code or the way to sign it.
     Shown(rtk_types::ProposalId, String),
     /// They repeated it with the code: signed with the controller keys this machine holds.
-    Signed(SignedControllerStatement),
+    Signed(Box<SignedControllerStatement>),
 }
 
 /// Show `body`, or sign it once `code` names it. The code also holds for the same decision with a
@@ -369,7 +369,7 @@ async fn sign_shown(
         ));
     }
     SignedControllerStatement::sign_ed25519(statement, &keys.iter().collect::<Vec<_>>())
-        .map(Loosening::Signed)
+        .map(|decision| Loosening::Signed(Box::new(decision)))
         .map_err(domain)
 }
 

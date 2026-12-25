@@ -55,6 +55,7 @@ pub struct OperationDescriptor {
     /// prefix with the key appended answers 200 when the key was acted on and 404 when it was
     /// not. The operation's effects go to this origin and no other, so that the system that is
     /// asked is the system that was called.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome_lookup: Option<String>,
     pub approval_required: bool,
     pub human_ceremony: bool,
