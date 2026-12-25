@@ -147,30 +147,48 @@ async fn carry_out(
         Request::DelegateRevoke(input) => revoke(gateway, input.principal).await,
         Request::Join(input) => join(gateway, input).await,
         Request::RequestGet(input) => joining(gateway, input).await,
-        Request::SpaceLeave(input) => {
-            let info = gateway.endpoint.space_info(input.space).await?;
-            if info.state == rtk_sdk::SpaceState::Removed {
-                let me = gateway.principal;
-                let shared =
-                    gateway
-                        .endpoint
-                        .shared_secrets(input.space, me, None, Default::default());
-                return serde_json::to_value(dto::Departure {
-                    generation: info.policy_generation,
-                    seq: info.cursor,
-                    ended_secrets: shared.await?,
-                })
-                .map_err(|_| Error::from(Outcome::Malformed));
-            }
-            gateway.endpoint.request_space_leave(input.space).await?;
-            gateway.broker.flush();
-            Err(Error::new(
-                Outcome::LeavePending,
-                "another member still has to commit the removal",
-            ))
-        }
+        Request::SpaceLeave(input) => leave(gateway, input.space).await,
         _ => Err(Outcome::PolicyDenied.into()),
     }
+}
+
+/// Leave a space: another member has to carry it out, and asked again after that it is done.
+async fn leave(gateway: &Gateway, space: SpaceId) -> Result<serde_json::Value> {
+    if let Some(departure) = departed(gateway, space).await? {
+        return Ok(departure);
+    }
+    if let Err(refusal) = gateway.endpoint.request_space_leave(space).await {
+        // The other member's removal may have come in since the look above, and a space that this
+        // gateway is out of takes no further leave.
+        return match departed(gateway, space).await {
+            Ok(Some(departure)) => Ok(departure),
+            _ => Err(refusal.into()),
+        };
+    }
+    gateway.broker.flush();
+    Err(Error::new(
+        Outcome::LeavePending,
+        "another member still has to commit the removal",
+    ))
+}
+
+/// What the gateway left behind in `space`, once it is out of it.
+async fn departed(gateway: &Gateway, space: SpaceId) -> Result<Option<serde_json::Value>> {
+    let info = gateway.endpoint.space_info(space).await?;
+    if info.state != rtk_sdk::SpaceState::Removed {
+        return Ok(None);
+    }
+    let ended_secrets = gateway
+        .endpoint
+        .shared_secrets(space, gateway.principal, None, Default::default())
+        .await?;
+    serde_json::to_value(dto::Departure {
+        generation: info.policy_generation,
+        seq: info.cursor,
+        ended_secrets,
+    })
+    .map(Some)
+    .map_err(|_| Error::from(Outcome::Malformed))
 }
 
 /// Ask to join a space as an ordinary member (§13.9). Whoever approves sees what this gateway is
