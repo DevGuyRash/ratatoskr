@@ -935,6 +935,27 @@ fn register_writers(
         .collect()
 }
 
+/// Ask the other members to take this principal out of `space`, and give the broker a moment to
+/// take that.
+async fn ask_to_leave(endpoint: &EndpointRuntime, space: rtk_types::SpaceId) -> Result<()> {
+    let outbox = endpoint
+        .endpoint()
+        .request_space_leave(space)
+        .await
+        .map_err(domain)?;
+    let Ok(client) = endpoint.sequencer().await else {
+        return Ok(());
+    };
+    client.flush();
+    match client
+        .wait_accepted(outbox, std::time::Duration::from_secs(20))
+        .await
+    {
+        Err(error) if error.outcome() != Outcome::DurablyQueued => Err(domain(error)),
+        _ => Ok(()),
+    }
+}
+
 /// Take `principal` out of a space, or only `device` of it. This principal itself leaves.
 async fn remove(
     operation: OperationId,
@@ -956,12 +977,16 @@ async fn remove(
     } else {
         Default::default()
     };
-    let ended_secrets = endpoint
-        .endpoint()
-        .shared_secrets(space, principal, device, ending)
-        .await
-        .map_err(domain)?;
+    let shared = async |device| {
+        let shared = endpoint
+            .endpoint()
+            .shared_secrets(space, principal, device, ending.clone())
+            .await;
+        shared.map_err(domain)
+    };
+    let ended_secrets = shared(device).await?;
     if leaves {
+        let from_here = shared(Some(endpoint.device())).await?;
         let info = endpoint
             .endpoint()
             .space_info(space)
@@ -1015,23 +1040,27 @@ async fn remove(
         }
         // While this principal is still in the space, its journal takes the ends of what it gave.
         crate::secret_ends::end_all_in(context, endpoint, space).await??;
-        if info.state != rtk_sdk::SpaceState::Leaving {
-            let outbox = endpoint
-                .endpoint()
-                .request_space_leave(space)
-                .await
-                .map_err(domain)?;
-            if let Ok(client) = endpoint.sequencer().await {
-                client.flush();
-                match client
-                    .wait_accepted(outbox, std::time::Duration::from_secs(20))
-                    .await
+        if info.state != rtk_sdk::SpaceState::Leaving
+            && let Err(refusal) = ask_to_leave(endpoint, space).await
+        {
+            // Somebody may have taken this device out since the look above, and a space that it is
+            // out of takes no leave. With that, what this device gave ended for everybody. What
+            // another device of this principal gave may go on, so then the refusal stands.
+            return match endpoint.endpoint().space_info(space).await {
+                Ok(info)
+                    if info.state == rtk_sdk::SpaceState::Removed && from_here == ended_secrets =>
                 {
-                    Ok(_) => {}
-                    Err(error) if error.outcome() == Outcome::DurablyQueued => {}
-                    Err(error) => return Err(domain(error)),
+                    crate::api::completed(
+                        operation,
+                        rtk_api::dto::Departure {
+                            generation: info.policy_generation,
+                            seq: info.cursor,
+                            ended_secrets,
+                        },
+                    )
                 }
-            }
+                _ => Err(refusal),
+            };
         }
         return crate::api::reported(
             operation,
