@@ -2123,7 +2123,15 @@
             "$ref": "#/components/schemas/SpaceId"
           },
           "state": {
-            "$ref": "#/components/schemas/BridgeState"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BridgeState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Absent in the answer of a daemon from before this field: then nothing is known of it."
           },
           "withdrawn": {
             "description": "Why the state is `not-joined` or `ended`. `bridge.detach` takes such an attachment off the list.",
@@ -2140,8 +2148,7 @@
           "platform",
           "mode",
           "operator",
-          "infrastructure",
-          "state"
+          "infrastructure"
         ],
         "type": "object"
       },

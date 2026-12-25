@@ -263,7 +263,7 @@ pub(crate) mod enabled {
             mode: attachment.mode,
             operator: attachment.operator,
             infrastructure: attachment.infrastructure,
-            state,
+            state: Some(state),
             withdrawn: None,
         })
     }
