@@ -61,11 +61,13 @@ async fn pair() -> Pair {
 
 /// [`pair`], with `more` daemons of the same org that are in no space of theirs.
 async fn pair_and(more: usize) -> (Pair, Vec<(Daemon, PrincipalId)>) {
-    pair_calling("", more).await
+    paired("", more, true).await
 }
 
-/// [`pair_and`], with these further `calls` settings in every daemon's configuration.
-async fn pair_calling(calls: &str, more: usize) -> (Pair, Vec<(Daemon, PrincipalId)>) {
+/// [`pair_and`], with these further `calls` settings in every daemon's configuration. Without
+/// `introduced` they know each other by the broker's own log alone, which `rtk connect` gives a
+/// person as well and whoever posts into a link's box needs.
+async fn paired(calls: &str, more: usize, introduced: bool) -> (Pair, Vec<(Daemon, PrincipalId)>) {
     let media = support::binary("rtk-calls", "rtk-calls-media").await;
     support::binary("rtk-calls", "rtk-forwarder").await;
     let env = Env::new(Backend::Sqlite).await.unwrap();
@@ -74,7 +76,11 @@ async fn pair_calling(calls: &str, more: usize) -> (Pair, Vec<(Daemon, Principal
         media.parent().unwrap()
     );
     let configs = vec![config.as_str(); 2 + more];
-    let (mut daemons, broker, remote) = provisioned::team(&env, &configs).await;
+    let (mut daemons, broker, remote) = if introduced {
+        provisioned::team(&env, &configs).await
+    } else {
+        provisioned::strangers(&env, &configs).await
+    };
     let mut others = Vec::new();
     for other in daemons.split_off(2) {
         let principal = up(&other, &remote).await.principal;
@@ -226,9 +232,10 @@ impl Pair {
         self.alice.call::<ops::RoleCreate>(&role).await;
         self.alice_says(&format!("written in night {night}"), night)
             .await;
-        let gone = MemberRequest {
+        let gone = RemoveRequest {
             space: self.space,
             principal: *principal,
+            device: None,
         };
         completed(self.alice.call::<ops::SpaceRemove>(&gone).await);
     }
@@ -482,7 +489,7 @@ async fn a_call_is_forwarded_by_somebody_who_is_not_in_it() {
     let program = support::binary("rtk-calls", "rtk-forwarder").await;
     let mut service = forwarder::Service::start(&program, None);
     let access = service.grant("alice");
-    let (pair, _) = pair_calling(&format!("forwarder_access={access:?}\n"), 0).await;
+    let (pair, _) = paired(&format!("forwarder_access={access:?}\n"), 0, true).await;
     let [(alice, alice_device), (bob, bob_device)] = pair.people;
     pair.bob_joins().await;
     let role = serde_json::json!({
@@ -727,7 +734,7 @@ async fn custodian_ledger(
 /// is told of the secret in no space, so its custodian does not keep it either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removed_members_custodian_loses_what_was_deposited_for_it() {
-    let mut pair = pair().await;
+    let (mut pair, _) = paired("", 0, false).await;
     pair.bob_joins().await;
     let (bob, _) = pair.people[1];
     let role = serde_json::json!({
@@ -752,18 +759,19 @@ async fn a_removed_members_custodian_loses_what_was_deposited_for_it() {
         pair.may(bob, "secret:create", &pair.bob)
     })
     .await;
-    // His custodian holds an import for a while before it says so.
+    // His custodian holds an import for a while before his daemon takes it for the space.
     pair.bob
-        .restart_with_failpoints("custodian.ingest.after_register=sleep(20000)")
+        .restart_with_failpoints("secret.deposit.imported=sleep(20000)")
         .await;
     up(&pair.bob, &pair.remote).await;
     let url = secret_box(&pair, &pair.bob, bob).await;
 
-    // As strong as the box declares: a weaker value is refused.
-    let secret = rtk_testkit::canary::Canary::generate(&mut rand_core::OsRng);
-    let secret = secret.value();
-    let args = ["link", "post", &url];
-    let post = pair.alice.cli(&args, Some(secret));
+    // PRD §7.11: as strong as the box declares, or his custodian refuses it for its `Q_L`.
+    let secret = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(b"a credential for Bob"));
+    // The command checks the box itself, against the log its person's installation trusts.
+    let state = pair.alice.state.path().to_str().unwrap();
+    let args = ["--state-dir", state, "link", "post", &url];
+    let post = pair.alice.cli(&args, Some(secret.as_bytes()));
     let removal = async {
         until("Bob's custodian is given the secret", || async {
             !deposited(&pair.bob).is_empty()
@@ -771,9 +779,10 @@ async fn a_removed_members_custodian_loses_what_was_deposited_for_it() {
         .await;
         let handle = deposited(&pair.bob)[0];
         tokio::time::sleep(Duration::from_secs(5)).await;
-        let target = MemberRequest {
+        let target = RemoveRequest {
             space: pair.space,
             principal: bob,
+            device: None,
         };
         completed(pair.alice.call::<ops::SpaceRemove>(&target).await);
         until("Bob's daemon gives the secret up", || async {
@@ -842,9 +851,10 @@ async fn a_daemon_that_was_off_tells_what_arrived_and_who_removed_it() {
     })
     .await;
 
-    let gone = MemberRequest {
+    let gone = RemoveRequest {
         space: pair.space,
         principal: pair.people[1].0,
+        device: None,
     };
     completed(pair.alice.call::<ops::SpaceRemove>(&gone).await);
     pair.bob.restart().await;

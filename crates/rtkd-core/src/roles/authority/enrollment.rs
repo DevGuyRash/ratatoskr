@@ -377,8 +377,8 @@ async fn recover<P: JournalApplier, J: JournalStore>(
                     rotation,
                     device_signature,
                 }),
-                // A certificate is in the record.
-                Change::Admitted { .. } => return Err(denied()),
+                // A certificate and the first recovery code are in the record.
+                Change::Admitted { .. } | Change::RecoveryBound { .. } => return Err(denied()),
             }
         }
     }

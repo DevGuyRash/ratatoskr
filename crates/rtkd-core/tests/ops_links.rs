@@ -112,11 +112,6 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
         .await
         .unwrap();
     let sent = runtime.endpoint().sent_ref(id).await.unwrap();
-    runtime
-        .endpoint()
-        .publish_derivative_consent(space, rtk_proto::DerivativeValue::Allow)
-        .await
-        .unwrap();
     let expiry = runtime
         .endpoint()
         .now()
@@ -139,6 +134,25 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
         join: None,
         enroll: None,
     };
+    // Until its author decided that it may leave the space, they are told how to.
+    let undecided = api.call::<ops::LinkCreate>(&request).await;
+    assert!(
+        matches!(
+            &undecided.reply,
+            rtk_api::dto::Reply::Reported {
+                outcome: Outcome::PolicyStaleSyncRequired,
+                reason: Some(reason),
+                ..
+            } if reason.contains("rtk consent publish-derivatives")
+        ),
+        "{:?}",
+        undecided.reply
+    );
+    runtime
+        .endpoint()
+        .publish_derivative_consent(space, rtk_proto::DerivativeValue::Allow)
+        .await
+        .unwrap();
     // The author's published consent is applied when the broker's delivery reaches the endpoint.
     let mut created = None;
     for _ in 0..200 {
@@ -972,7 +986,12 @@ mod shortening {
                         verb: rtk_policy::LinkVerb::Post,
                         mode: rtk_policy::RetrievalMode::Repeatable,
                         messages: vec![],
-                        expiry: now.saturating_add(rtk_types::DurationMs::from_hours(2)),
+                        // Preparing the very same link again returns the one there is, also once
+                        // it was revoked: a new link has a lifetime of its own.
+                        expiry: runtime
+                            .endpoint()
+                            .now()
+                            .saturating_add(rtk_types::DurationMs::from_hours(2)),
                         rights: Default::default(),
                         paste: false,
                         drop: Some(DropSpec {
@@ -1029,7 +1048,9 @@ mod shortening {
 
         // §10.6: the shortener acts and its answer is lost. The daemon looks for the name derived
         // from the call's own key, and what is there or gone settles the call. It is not repeated.
+        let removed = link;
         let link = create().await;
+        assert_ne!(link, removed);
         let losing = Shortener::new(
             FakeCustody {
                 loses_answers: true,
@@ -1038,24 +1059,13 @@ mod shortening {
             origin.clone(),
         );
         let runner = rtk_sdk::EffectRunner::new(runtime.endpoint().clone());
-        // Before the call an endpoint may first have to read current authority again, and then
-        // nothing was attempted. Every other refusal is the call's own.
         let lose = async |create: bool| {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-            loop {
-                let lost = if create {
-                    client.shorten_link(link, &losing).await.map(|_| ())
-                } else {
-                    client.unshorten_link(link, &losing).await
-                }
-                .expect_err("the answer is lost");
-                let outcome = rtk_types::HasOutcome::outcome(&lost);
-                if outcome != Outcome::PolicyInputStale || tokio::time::Instant::now() >= deadline {
-                    break outcome;
-                }
-                client.refresh_authority().await.ok();
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
+            let lost = if create {
+                client.shorten_link(link, &losing).await.map(|_| ())
+            } else {
+                client.unshorten_link(link, &losing).await
+            };
+            rtk_types::HasOutcome::outcome(&lost.expect_err("the answer is lost"))
         };
         let unknown = Outcome::OutcomeUnknown { reason: None };
         assert_eq!(lose(true).await, unknown);

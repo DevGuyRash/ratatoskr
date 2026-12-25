@@ -188,6 +188,7 @@ impl Custodian {
         let bundle = PolicyBundle::decode(&payload.policy)?;
         let policy = bundle.policy.clone();
         policy.validate(now)?;
+        crate::adapter::slack_sockets::check(&policy.uses)?;
         if payload.handle.id() != policy.handle {
             return Err(Error::malformed("handle and policy disagree"));
         }

@@ -18,7 +18,7 @@ pub(crate) async fn run(
         match Box::pin(implementation::run(input, context, behalf)).await {
             Ok(reply) => Ok(reply),
             Err(error) => {
-                crate::api::reported(OperationId::Run, error.outcome(), None, error.context())
+                crate::api::reported(OperationId::Run, error.outcome(), None, error.reason())
             }
         }
     }
@@ -98,6 +98,10 @@ mod implementation {
         budget: Option<rtk_delivery::BudgetId>,
         /// The delegate the tool runs for.
         behalf: Option<Arc<Live>>,
+        /// Whether a use was permitted and the custodian did not refuse it: it may have happened.
+        begun: Arc<AtomicBool>,
+        /// Whether that was so of a use before the latest one.
+        used: Arc<AtomicBool>,
     }
     impl Binding {
         /// The mounted clause a request names.
@@ -429,6 +433,7 @@ mod implementation {
             }
             let started = ledger.is_some();
             self.decided.store(true, Ordering::SeqCst);
+            self.binding.begun.store(true, Ordering::SeqCst);
             let answer = match self.proxy.authorize(call).await {
                 Ok(answer) => answer,
                 // The custodian's reply was lost: whether it reached the provider is unknown.
@@ -462,7 +467,10 @@ mod implementation {
             let result = match answer.result {
                 UseResult::Done { .. } => CallResult::Done(response),
                 _ if answer.in_doubt() => CallResult::Ambiguous(response),
-                _ => CallResult::Refused(response),
+                _ => {
+                    self.binding.begun.store(false, Ordering::SeqCst);
+                    CallResult::Refused(response)
+                }
             };
             (result, Some(answer), started)
         }
@@ -507,6 +515,10 @@ mod implementation {
         request: crate::secret_proxy::ProxyUse,
         client: &rtk_sdk::BrokerClient,
     ) -> Result<()> {
+        // What ends the run from here on is said of this use, not of one before it.
+        if binding.begun.swap(false, Ordering::SeqCst) {
+            binding.used.store(true, Ordering::SeqCst);
+        }
         // The gate's own check: only a mounted clause is ever authorized.
         let clause = match binding.clause(&request.use_name) {
             Ok(clause) => clause,
@@ -593,16 +605,22 @@ mod implementation {
                     proxy.refuse(outcome).await?;
                     answer
                 }
-                None => proxy.authorize(call).await?,
+                None => {
+                    binding.begun.store(true, Ordering::SeqCst);
+                    let answer = proxy.authorize(call).await?;
+                    let refused = matches!(answer.result, UseResult::Refused(_));
+                    if refused && !answer.in_doubt() {
+                        binding.begun.store(false, Ordering::SeqCst);
+                    }
+                    answer
+                }
             };
             if let Some(ledger) = answer.ledger.clone() {
                 binding.ledger(ledger, client).await?;
             }
             match answer.result {
                 UseResult::Done { .. } => Ok(()),
-                UseResult::Refused(outcome) => {
-                    Err(Error::refused(outcome, "custodian refused the secret use"))
-                }
+                UseResult::Refused(outcome) => Err(binding.peer.refusal(outcome)),
             }
         }
         .await;
@@ -636,10 +654,13 @@ mod implementation {
             .space_position(binding.record.space)
             .await
             .map_err(domain)?;
+        // The request is judged no earlier than the sequencer dated it, whose clock may be ahead of
+        // this one (§3.9).
         let mut deadline = binding
             .endpoint
             .now()
             .saturating_add(DurationMs::from_secs(30))
+            .saturating_add(rtk_types::defaults::CLOCK_LEAD)
             .min(binding.record.policy.expires);
         let mut thread = position.main_thread;
         if let Some(live) = &binding.behalf {
@@ -736,9 +757,7 @@ mod implementation {
                     rtk_codec::from_slice(&response.body)
                         .map_err(|_| Error::malformed("secret effect answer"))?;
                 match answer.result {
-                    UseResult::Refused(outcome) => {
-                        Err(Error::refused(outcome, "custodian refused the secret use"))
-                    }
+                    UseResult::Refused(outcome) => Err(binding.peer.refusal(outcome)),
                     UseResult::Done { .. } => Err(Error::malformed("secret effect answer")),
                 }
             }
@@ -781,6 +800,14 @@ mod implementation {
             endpoint.endpoint(),
         )
         .await?;
+        let (clauses, origin, parameters) = mount_clauses(&record.policy, &mount.destination)?;
+        // Before anybody is asked to confirm a use that stays refused.
+        crate::secret_state::require_bound(
+            endpoint.enrolls_as(),
+            clauses
+                .iter()
+                .all(|clause| matches!(clause.form, UseForm::Bound { .. })),
+        )?;
         let Some(payload) = record.payload.clone() else {
             return crate::api::reported(
                 OperationId::Run,
@@ -789,7 +816,6 @@ mod implementation {
                 Some("secret import activation"),
             );
         };
-        let (clauses, origin, parameters) = mount_clauses(&record.policy, &mount.destination)?;
         let pass_through = |clause: &&UseClause| clause.class == UseClass::Mediated(MraClass::Mra4);
         let policy_keys = endpoint.policy_keys(false).await?;
         if clauses
@@ -808,12 +834,7 @@ mod implementation {
             .filter(pass_through)
             .all(|clause| record.grant(&clause.name).is_some())
         {
-            return crate::api::reported(
-                OperationId::Run,
-                Outcome::CeremonyRequired,
-                record.proposal,
-                Some("creator pass-through grant"),
-            );
+            return crate::custody::ungranted(OperationId::Run, record.proposal);
         }
         let peer = context
             .custodian
@@ -912,16 +933,18 @@ mod implementation {
             )
             .await?;
         let run_id = random_id();
+        let begun = Arc::new(AtomicBool::new(false));
+        let used = Arc::new(AtomicBool::new(false));
         let result = async {
             peer.accept_in_cell(payload, record.facts.clone(), cell).await?;
             crate::secret_state::note_held(&context.state_dir, mount.handle, record.policy.generation).await?;
-            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), policy_keys, principal, record, state_dir: context.state_dir.clone(), revoked, clauses, key, attestation, parameters, enforcement: report.x.class, budget, behalf };
+            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), policy_keys, principal, record, state_dir: context.state_dir.clone(), revoked, clauses, key, attestation, parameters, enforcement: report.x.class, budget, behalf, begun: begun.clone(), used: used.clone() };
             // D4: each mounted pass-through clause's grant is recorded before any use.
             for clause in binding.clauses.iter().filter(pass_through) {
                 let grant_call = binding.call(random_id(), UseEffect::Internal, &clause.name, None, None, None).await?;
                 match peer.gate(GateCall::RecordGrant(Box::new(grant_call))).await? {
                     GateAnswer::Grant(ledger) => binding.ledger(ledger, &client).await?,
-                    GateAnswer::Refused(outcome) => return Err(Error::refused(outcome, "creator pass-through grant")),
+                    GateAnswer::Refused(outcome) => return Err(peer.refusal(outcome)),
                     _ => return Err(Error::malformed("controller grant ledger")),
                 }
             }
@@ -972,15 +995,41 @@ mod implementation {
         }.await;
         let terminated = child.terminate();
         let destroyed = peer.gate(GateCall::DestroyCell { cell }).await;
-        let (exit, output) = result?;
-        terminated?;
-        match destroyed? {
-            GateAnswer::Done => {}
-            GateAnswer::Refused(outcome) => {
-                return Err(Error::refused(outcome, "execution cell cleanup"));
+        let ended = result.and_then(|ended| {
+            terminated?;
+            match destroyed? {
+                GateAnswer::Done => Ok(ended),
+                GateAnswer::Refused(outcome) => {
+                    Err(Error::refused(outcome, "execution cell cleanup"))
+                }
+                _ => Err(Error::malformed("execution cell cleanup")),
             }
-            _ => return Err(Error::malformed("execution cell cleanup")),
-        }
+        });
+        // Whoever reads a refusal runs the tool again. After a use that may have happened, that would
+        // be a second one (§10.2).
+        let (exit, output) = ended.map_err(|error| {
+            let known = matches!(error.outcome(), Outcome::OutcomeUnknown { .. });
+            if known {
+                return error;
+            }
+            if !begun.load(Ordering::SeqCst) {
+                if !used.load(Ordering::SeqCst) {
+                    return error;
+                }
+                let why = error.reason().unwrap_or("the run failed");
+                return Error::Explained {
+                    outcome: error.outcome(),
+                    reason: format!(
+                        "{why}. An earlier use of the secret in this run was made, and running the tool again makes it again"
+                    ),
+                };
+            }
+            tracing::warn!(target: "rtk_service", %error, "a run failed after a use of its secret began");
+            Error::refused(
+                Outcome::OutcomeUnknown { reason: None },
+                "a use of the secret began, and the run failed afterwards",
+            )
+        })?;
         crate::api::completed(
             OperationId::Run,
             rtk_api::dto::RunResult {

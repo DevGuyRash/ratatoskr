@@ -3,6 +3,8 @@
 //! §19, §20.1): what `docs/operations.md` tells an operator to type, typed. Each machine is its own
 //! state directory and working directory. This test writes no state file itself: everything on a
 //! machine was made there by a command or carried to it as a person would carry it.
+#[path = "support/first_device.rs"]
+mod first_device;
 #[cfg(target_os = "linux")]
 #[path = "support/lost_server.rs"]
 mod lost_server;
@@ -12,6 +14,7 @@ mod second_device;
 #[path = "support/server_copies.rs"]
 mod server_copies;
 
+use first_device::Enrolling;
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -385,7 +388,7 @@ impl Server {
     fn enroll_person(&self) -> (Machine, Service, String, String) {
         let machine = self.join();
         std::fs::write(machine.invitation(), self.invitation(&["--human"])).unwrap();
-        let mut client = Enrolling::start(&machine);
+        let (_page, mut client) = enrolling(&machine);
         client.confirm();
         let code = client.finish();
         let (service, principal) = machine.up();
@@ -393,171 +396,21 @@ impl Server {
     }
 }
 
-/// `rtkd device enroll`, as a person answers it.
-struct Enrolling {
-    client: Child,
-    said: std::io::Lines<BufReader<std::process::ChildStdout>>,
-    /// The page has one port on a computer, and these machines share one.
-    _page: std::fs::File,
-}
-impl Enrolling {
-    fn start(machine: &Machine) -> Self {
-        let page = std::fs::File::create(
-            Path::new(env!("CARGO_TARGET_TMPDIR")).join("first-device-page.lock"),
-        )
-        .unwrap();
-        page.lock().unwrap();
-        let mut client = machine
-            .command(rtkd())
-            .args(["device", "enroll", "--state-dir"])
-            .arg(&machine.state)
-            .arg("--invitation")
-            .arg(machine.invitation())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let said = BufReader::new(client.stdout.take().unwrap()).lines();
-        Self {
-            client,
-            said,
-            _page: page,
-        }
-    }
-    /// Read on until a line with `start`: everything up to it, and what follows it there.
-    fn line_with(&mut self, start: &str) -> (String, String) {
-        let mut all = String::new();
-        for line in self.said.by_ref() {
-            let line = line.unwrap();
-            all.push_str(&line);
-            all.push('\n');
-            if let Some((_, rest)) = line.split_once(start) {
-                return (all, rest.trim().to_owned());
-            }
-        }
-        panic!("the client never said {start:?}: {all}");
-    }
-    /// Read the decision, type its code and use the passkey.
-    fn confirm(&mut self) {
-        let (decision, code) = self.line_with("type: CONFIRM ");
-        assert!(
-            decision.contains("Losing every device and the recovery code loses this identity"),
-            "{decision}"
-        );
-        let typed = self.client.stdin.as_mut().unwrap();
-        writeln!(typed, "CONFIRM {code}").unwrap();
-        let (_, page) = self.line_with("http://localhost:47654/");
-        Passkey::new().use_at(&format!("http://localhost:47654/{page}"), &code);
-    }
-    /// The recovery code it shows at the end.
-    fn finish(mut self) -> String {
-        let (_, code) = self.line_with("Recovery code");
-        for line in self.said.by_ref() {
-            line.unwrap();
-        }
-        assert!(self.client.wait().unwrap().success());
-        code
-    }
-}
-
-/// A person's authenticator behind their browser, as the enrollment page drives it.
-struct Passkey(rcgen::KeyPair);
-impl Passkey {
-    const ID: [u8; 32] = [0x5a; 32];
-
-    fn new() -> Self {
-        Self(rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap())
-    }
-    fn authenticator_data(flags: u8, credential: &[u8]) -> Vec<u8> {
-        [
-            rtk_crypto::sha256(b"localhost").as_slice(),
-            &[flags],
-            &1u32.to_be_bytes(),
-            credential,
-        ]
-        .concat()
-    }
-    /// Make a passkey with the options in the page at `url`, sign its challenge, and answer.
-    fn use_at(&self, url: &str, code: &str) {
-        let base64 = |bytes: &[u8]| data_encoding::BASE64URL_NOPAD.encode(bytes);
-        let http = reqwest::blocking::Client::new();
-        let page = http.get(url).send().unwrap().text().unwrap();
-        let after = |start: &str, end: &str| {
-            let rest = page.split_once(start).unwrap().1;
-            rest.split_once(end).unwrap().0.to_owned()
-        };
-        assert!(page.contains(&format!("<strong>{code}</strong>")), "{page}");
-        let options: Value = serde_json::from_str(&after("const registration = ", ";\n")).unwrap();
-        assert_eq!(options["rp"]["id"], "localhost");
-        assert_eq!(
-            options["authenticatorSelection"]["userVerification"],
-            "required"
-        );
-        let client_data = |kind: &str, challenge: &str| {
-            json!({"type": kind, "challenge": challenge, "origin": "http://localhost:47654", "crossOrigin": false})
-                .to_string()
-                .into_bytes()
-        };
-        let point = self.0.public_key_raw();
-        let credential = [
-            &[0; 16][..],
-            &(Self::ID.len() as u16).to_be_bytes(),
-            &Self::ID,
-            // The canonical COSE form of an ES256 key.
-            &[0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20],
-            &point[1..33],
-            &[0x22, 0x58, 0x20],
-            &point[33..65],
-        ]
-        .concat();
-        let made = Self::authenticator_data(0x45, &credential);
-        // {"fmt": "none", "attStmt": {}, "authData": …}
-        let attestation = [
-            b"\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x58".as_slice(),
-            &[u8::try_from(made.len()).unwrap()],
-            &made,
-        ]
-        .concat();
-        let created = client_data("webauthn.create", options["challenge"].as_str().unwrap());
-        let signed = Self::authenticator_data(0x05, &[]);
-        let asserted = client_data("webauthn.get", &after("const challenge = \"", "\""));
-        let signature = rcgen::SigningKey::sign(
-            &self.0,
-            &[signed.as_slice(), &rtk_crypto::sha256(&asserted)].concat(),
-        )
-        .unwrap();
-        let answer = json!({
-            "registration": {
-                "id": base64(&Self::ID),
-                "attestationObject": base64(&attestation),
-                "clientDataJSON": base64(&created),
-            },
-            "assertion": {
-                "authenticatorData": base64(&signed),
-                "clientDataJSON": base64(&asserted),
-                "signature": base64(&signature),
-            },
-        });
-        let post = |origin: &str, url: &str, answer: &Value| {
-            http.post(url)
-                .header("origin", origin)
-                .header("content-type", "application/json")
-                .body(answer.to_string())
-                .send()
-                .unwrap()
-                .status()
-        };
-        let here = "http://localhost:47654";
-        // Neither another site open in the same browser, nor a program that does not know the
-        // page's address, nor a passkey that signed something else answers in their place.
-        assert_eq!(post("https://elsewhere.example", url, &answer), 403);
-        assert_eq!(http.get(here).send().unwrap().status(), 404);
-        let mut other = answer.clone();
-        other["assertion"]["clientDataJSON"] =
-            base64(&client_data("webauthn.get", &base64(&[7; 32]))).into();
-        assert_eq!(post(here, url, &other), 400);
-        assert_eq!(post(here, url, &answer), 204);
-    }
+/// `rtkd device enroll` on `machine`. The page has one port on a computer, and these machines share
+/// one: it is this person's as long as the file is held.
+fn enrolling(machine: &Machine) -> (std::fs::File, Enrolling) {
+    let page = std::fs::File::create(
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join("first-device-page.lock"),
+    )
+    .unwrap();
+    page.lock().unwrap();
+    let mut command = machine.command(rtkd());
+    command
+        .args(["device", "enroll", "--state-dir"])
+        .arg(&machine.state)
+        .arg("--invitation")
+        .arg(machine.invitation());
+    (page, Enrolling::start(command))
 }
 
 /// Ask for a direct space. The other machine answers by the consent its owner approved, and the
@@ -944,15 +797,17 @@ fn a_person_enrolls_their_computer_and_writes_to_an_agent() {
     let petra = server.join();
     std::fs::write(petra.invitation(), server.invitation(&["--human"])).unwrap();
     running.stop();
-    let mut unanswered = Enrolling::start(&petra);
+    let (page, mut unanswered) = enrolling(&petra);
     unanswered.confirm();
     for line in unanswered.said.by_ref() {
         assert!(!line.unwrap().contains("Recovery code"));
     }
     assert!(!unanswered.client.wait().unwrap().success());
-    drop(unanswered);
+    drop(page);
     let running = server.run();
-    let code = Enrolling::start(&petra).finish();
+    let (page, client) = enrolling(&petra);
+    let code = client.finish();
+    drop(page);
     // 128 bits and a check, in groups a person can copy.
     assert_eq!(code.split('-').count(), 7, "{code}");
     let (petra_daemon, _) = petra.up();
@@ -1453,7 +1308,7 @@ fn a_link_brings_an_agent_a_person_and_a_guest_onto_a_server() {
     let (made, url) = link(&["--enroll", "person"]);
     let petra = server.join();
     std::fs::write(petra.invitation(), url).unwrap();
-    let mut client = Enrolling::start(&petra);
+    let (_page, mut client) = enrolling(&petra);
     client.confirm();
     let (_, code) = client.line_with("Code ");
     say_yes(&made, "/enrolling", &code);

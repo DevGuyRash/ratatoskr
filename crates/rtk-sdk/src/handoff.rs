@@ -261,7 +261,7 @@ fn queue_ingest(
     Ok(id)
 }
 fn secret(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     message: MessageRef,
     custodian: X25519Public,
 ) -> Result<(VerifiedSecret, bool)> {

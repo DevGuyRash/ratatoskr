@@ -93,8 +93,7 @@ pub struct KtStatus {
 impl KtStatus {
     pub fn fresh(&self, now: Timestamp) -> bool {
         self.head_at
-            .and_then(|at| now.checked_since(at))
-            .is_some_and(|age| age <= self.max_staleness)
+            .is_some_and(|at| at.is_fresh(now, self.max_staleness))
     }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

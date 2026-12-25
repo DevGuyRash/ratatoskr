@@ -94,40 +94,46 @@ fn progress_key(bundle: &[u8; 32], index: usize) -> Vec<u8> {
     key
 }
 
-fn zero_head() -> FeedHead {
+pub(crate) fn zero_head() -> FeedHead {
     FeedHead {
         position: 0,
         hash: [0; 32],
     }
 }
 
+/// How far this endpoint is in what a file about `space` is compared on.
+///
+/// The broker's one signed head covers every journal it reads for a device, that of the device's own
+/// principal among them. So it says nothing to another member: at the same position each has another
+/// hash. A space's own journal is the same for all of its members, and holds every burn and every
+/// revocation that this feed brings about the space.
 fn high_water(ctx: &Ctx<'_>, space: SpaceId) -> Result<HighWaterMarks> {
     let marks = facts::marks_in(ctx, space)?;
+    let read = crate::secret_gate::space_feed_head(ctx, space)?;
     let record = space::find(ctx.tx, space)?;
     Ok(HighWaterMarks {
         sequencer_generation: facts::sequencer_generation(ctx.tx, space)?,
         policy_generation: record.map(|r| r.policy.generation),
-        burn_feed_head: marks.burn.map(|(head, _)| head),
-        revocation_feed_head: marks.revocation.map(|(head, _)| head),
+        burn_feed_head: marks.burn.map(|(head, _)| read.unwrap_or(head)),
+        revocation_feed_head: marks.revocation.map(|(head, _)| read.unwrap_or(head)),
         kt_head: marks.kt,
     })
 }
 
 fn stamp(ctx: &Ctx<'_>, space: SpaceId) -> Result<FreshnessStamp> {
     let record = space::load(ctx.tx, space)?;
-    let marks = facts::marks_in(ctx, space)?;
-    let stamp = FreshnessStamp {
-        sequencer_generation: facts::sequencer_generation(ctx.tx, space)?.unwrap_or(Generation(0)),
+    let marks = high_water(ctx, space)?;
+    Ok(FreshnessStamp {
+        sequencer_generation: marks.sequencer_generation.unwrap_or(Generation(0)),
         policy_generation: record.policy.generation,
-        burn_feed_head: marks.burn.map_or_else(zero_head, |(head, _)| head),
-        revocation_feed_head: marks.revocation.map_or_else(zero_head, |(head, _)| head),
-        kt_head: marks.kt.unwrap_or(KtTreeHead {
+        burn_feed_head: marks.burn_feed_head.unwrap_or_else(zero_head),
+        revocation_feed_head: marks.revocation_feed_head.unwrap_or_else(zero_head),
+        kt_head: marks.kt_head.unwrap_or(KtTreeHead {
             tree_size: 0,
             root_hash: [0; 32],
         }),
         exported_at: ctx.now,
-    };
-    Ok(stamp)
+    })
 }
 
 fn export(

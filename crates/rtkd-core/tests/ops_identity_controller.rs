@@ -11,7 +11,8 @@ mod identity;
 mod support;
 
 use identity::{
-    confirmation, enroll, install, new_device, new_device_with_key, posture, proposed, reported,
+    approve_link, confirmation, enroll, install, new_device, new_device_with_key, posture,
+    proposed, reported,
 };
 use rtk_api::{dto::*, ops};
 use rtk_broker::wire::{KtCurrent, KtRead};
@@ -378,27 +379,26 @@ impl Clocked {
         }
     }
 
-    /// Endorse fresh authority heads at the clock's time, as the broker serves them: a binding
-    /// is installed only at a fresh KT head (§4.11).
-    async fn endorse_feeds(&self) {
-        let endpoint = self.runtime.endpoint();
-        endpoint
-            .apply_feeds(
-                Signed::sign(
-                    rtk_sdk::AuthorityFeeds {
-                        kt_head: Some(rtk_proto::KtTreeHead {
-                            tree_size: 1,
-                            root_hash: [0; 32],
-                        }),
-                        kt_at: Some(endpoint.now()),
-                        ..Default::default()
-                    },
-                    &self.broker_signer,
-                )
-                .unwrap(),
-            )
-            .await
-            .unwrap();
+    /// Read the broker's authority heads as they are at the clock's time: a binding is installed
+    /// only at a fresh KT head (§4.11). The daemon reads them by itself too, so a head that a test
+    /// made up would be a step back behind what it already holds. A clock set on by more than the
+    /// broker's session lasts ends the session, and what was asked in it is asked again.
+    async fn read_feeds(&self) {
+        tokio::time::timeout(WAIT, async {
+            while let Err(error) = self.client.refresh_authority().await {
+                assert!(
+                    matches!(
+                        error.outcome(),
+                        Outcome::OutcomeUnknown { .. } | Outcome::TargetUnavailable
+                    ),
+                    "{error}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!self.runtime.endpoint().authority_due().await.unwrap());
     }
 
     /// Record the daemon's device as its org declares it with the controllers it has now: separated
@@ -874,41 +874,6 @@ async fn a_consent_replacement_from_another_devices_version_applies_where_nobody
     a.close().await;
     drop(daemon.runtime);
     daemon.broker.shutdown().await;
-}
-
-/// Run the out-of-band link between member 0's daemon `a` and the new device's daemon `d`:
-/// invitation, offer, and the device-linking ceremony confirmed on the approving device.
-async fn approve_link(f: &Fixture, a: &api::Api, d: &api::Api) -> Rce<rtk_identity::LinkApproval> {
-    let invitation = api::completed(a.call::<ops::Enroll>(&enroll(EnrollLink::Invite)).await)
-        .invitation
-        .unwrap();
-    let offer = api::completed(
-        d.call::<ops::Enroll>(&enroll(EnrollLink::Offer {
-            invitation: invitation.clone(),
-        }))
-        .await,
-    )
-    .offer
-    .unwrap();
-    let approve = enroll(EnrollLink::Approve { invitation, offer });
-    let proposal = proposed(
-        a.call::<ops::Enroll>(&approve).await,
-        Outcome::CeremonyRequired,
-    );
-    reported(
-        a.call::<ops::Confirm>(&ConfirmRequest {
-            secret_grants: vec![],
-            confirmation: Some(
-                confirmation(a, f.members[0].endpoint(), &f.devices[0], proposal).await,
-            ),
-            proposal,
-        })
-        .await,
-        Outcome::DurablyQueued,
-    );
-    api::completed(a.call::<ops::Enroll>(&approve).await)
-        .approval
-        .unwrap()
 }
 
 fn invite(f: &Fixture) -> InviteRequest {
@@ -4255,16 +4220,14 @@ async fn a_stale_bundle_carries_a_member_across_a_key_rotation() {
         )
         .await
         .unwrap();
-    // Only the revocations are ahead: bob holds a later head of the log than the fixture's first.
+    // Bob has heard since of a log that went on without the file's author.
     let mut feeds = f.feeds.clone();
-    (feeds.kt_head, feeds.kt_at, feeds.burn_head) = (None, None, None);
-    feeds.revocation_head = Some((
-        rtk_proto::FeedHead {
-            position: 1_000,
-            hash: [9; 32],
-        },
-        bob.now(),
-    ));
+    (feeds.revocation_head, feeds.burn_head) = (None, None);
+    feeds.kt_at = Some(bob.now());
+    feeds.kt_head = Some(rtk_proto::KtTreeHead {
+        tree_size: 1_000,
+        root_hash: [9; 32],
+    });
     bob.apply_feeds(Signed::sign(feeds, &f.broker_signer).unwrap())
         .await
         .unwrap();
@@ -4714,13 +4677,13 @@ async fn bindings_of(daemon: &Clocked) -> Vec<(KeyMaterial, bool, rtk_types::Tim
 async fn a_binding_one_key_signs_takes_effect_only_after_an_unvetoed_window() {
     let daemon = Clocked::start().await;
     daemon.declare_separated().await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     let principal = daemon.runtime.principal();
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
     let window = async || {
         daemon.clock.advance(DurationMs::from_hours(72));
         daemon.clock.advance(DurationMs::from_mins(1));
-        daemon.endorse_feeds().await;
+        daemon.read_feeds().await;
         maintain_clocked(&daemon).await;
     };
 
@@ -4808,7 +4771,7 @@ async fn a_binding_one_key_signs_takes_effect_only_after_an_unvetoed_window() {
 async fn a_renewal_a_later_binding_co_signs_keeps_the_binding_that_authorized_it() {
     let daemon = Clocked::start().await;
     daemon.declare_separated().await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     let principal = daemon.runtime.principal();
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
     let (first, second) = (external_controller(321), external_controller(322));
@@ -4875,7 +4838,7 @@ async fn a_renewal_a_later_binding_co_signs_keeps_the_binding_that_authorized_it
 async fn a_binding_granted_through_a_compromised_key_counts_for_nothing() {
     let daemon = Clocked::start().await;
     daemon.declare_separated().await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     let principal = daemon.runtime.principal();
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
     let (e, t) = (external_controller(331), external_controller(332));
@@ -4884,7 +4847,7 @@ async fn a_binding_granted_through_a_compromised_key_counts_for_nothing() {
     let day = start.saturating_add(DurationMs::from_days(1));
     let second = async || {
         daemon.clock.advance(DurationMs::from_secs(1));
-        daemon.endorse_feeds().await;
+        daemon.read_feeds().await;
     };
     in_force(
         confirm_binding(
@@ -4921,7 +4884,7 @@ async fn a_binding_granted_through_a_compromised_key_counts_for_nothing() {
         Some(start.saturating_add(DurationMs::from_millis(1))),
     )
     .await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     maintain_clocked(&daemon).await;
 
     let digest = t_request.statement.decode().unwrap().digest().unwrap();
@@ -4991,7 +4954,7 @@ async fn a_binding_granted_through_a_compromised_key_counts_for_nothing() {
         bindings_of(&daemon).await,
         vec![(external_material(&e), true, day)]
     );
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     maintain_clocked(&daemon).await;
     assert_eq!(published(&daemon, &t).await, None);
     drop(daemon.runtime);
@@ -5008,7 +4971,7 @@ async fn a_binding_granted_through_a_compromised_key_counts_for_nothing() {
 async fn a_renewal_caught_up_after_the_old_expiry_holds_where_the_journal_put_it() {
     let daemon = Clocked::start().await;
     daemon.declare_separated().await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     let principal = daemon.runtime.principal();
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
     let e = external_controller(341);
@@ -5052,7 +5015,7 @@ async fn a_renewal_caught_up_after_the_old_expiry_holds_where_the_journal_put_it
         vec![(external_material(&e), false, day4)]
     );
     daemon.clock.advance(DurationMs::from_days(5));
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     maintain_clocked(&daemon).await;
     assert_eq!(
         bindings_of(&daemon).await,
@@ -5269,7 +5232,7 @@ mod before_journal_points {
 async fn bindings_stored_before_journal_points_were_kept_reopen_in_journal_order() {
     let daemon = Clocked::start().await;
     daemon.declare_separated().await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     let principal = daemon.runtime.principal();
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
     let (external, target) = (external_controller(331), external_controller(332));
@@ -5339,7 +5302,7 @@ async fn bindings_stored_before_journal_points_were_kept_reopen_in_journal_order
 async fn a_transitively_voided_key_cannot_remain_a_second_controller() {
     let daemon = Clocked::start().await;
     daemon.declare_separated().await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     let principal = daemon.runtime.principal();
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
     let (e, t, u, r) = (
@@ -5364,7 +5327,7 @@ async fn a_transitively_voided_key_cannot_remain_a_second_controller() {
     }
     add_controller(&a, &daemon, &e, 1).await;
     daemon.clock.advance(DurationMs::from_hours(1));
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     maintain_clocked(&daemon).await;
     let at = daemon.runtime.endpoint().now();
     in_force(
@@ -5385,7 +5348,7 @@ async fn a_transitively_voided_key_cannot_remain_a_second_controller() {
     );
     add_controller(&a, &daemon, &t, 2).await;
     daemon.clock.advance(DurationMs::from_hours(1));
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     maintain_clocked(&daemon).await;
     let at = daemon.runtime.endpoint().now();
     in_force(
@@ -5430,7 +5393,7 @@ async fn a_transitively_voided_key_cannot_remain_a_second_controller() {
         day20
     );
     daemon.clock.advance(DurationMs::from_days(4));
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     maintain_clocked(&daemon).await;
     add_controller(&a, &daemon, &u, 3).await;
     maintain_clocked(&daemon).await;
@@ -5442,7 +5405,7 @@ async fn a_transitively_voided_key_cannot_remain_a_second_controller() {
         Some(start.saturating_add(DurationMs::from_mins(30))),
     )
     .await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     maintain_clocked(&daemon).await;
     let held = bindings_of(&daemon).await;
     assert!(
@@ -5496,7 +5459,7 @@ async fn a_transitively_voided_key_cannot_remain_a_second_controller() {
     a.close().await;
     let daemon = daemon.restart().await;
     assert_eq!(bindings_of(&daemon).await, held);
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     maintain_clocked(&daemon).await;
     assert_eq!(published(&daemon, &u).await, None);
     drop(daemon.runtime);
@@ -5509,7 +5472,7 @@ async fn a_transitively_voided_key_cannot_remain_a_second_controller() {
 async fn a_binding_with_a_suspect_attestation_is_removed_from_kt() {
     let daemon = Clocked::start().await;
     daemon.declare_separated().await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     let principal = daemon.runtime.principal();
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
     let (e, target) = (external_controller(911), external_controller(912));
@@ -5526,7 +5489,7 @@ async fn a_binding_with_a_suspect_attestation_is_removed_from_kt() {
     );
     add_controller(&a, &daemon, &e, 1).await;
     daemon.clock.advance(DurationMs::from_secs(1));
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     let at = daemon.runtime.endpoint().now();
     in_force(
         confirm_binding(
@@ -5542,7 +5505,7 @@ async fn a_binding_with_a_suspect_attestation_is_removed_from_kt() {
         Some((false, Some(expiry)))
     );
     daemon.clock.advance(DurationMs::from_secs(1));
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     revoke_compromised(
         &a,
         &daemon,
@@ -5550,7 +5513,7 @@ async fn a_binding_with_a_suspect_attestation_is_removed_from_kt() {
         Some(start.saturating_add(DurationMs::from_millis(1))),
     )
     .await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     maintain_clocked(&daemon).await;
     assert!(
         !bindings_of(&daemon)
@@ -5561,7 +5524,7 @@ async fn a_binding_with_a_suspect_attestation_is_removed_from_kt() {
     assert_eq!(published(&daemon, &target).await, None);
     a.close().await;
     let daemon = daemon.restart().await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     maintain_clocked(&daemon).await;
     assert_eq!(published(&daemon, &target).await, None);
     drop(daemon.runtime);
@@ -5574,7 +5537,7 @@ async fn a_binding_with_a_suspect_attestation_is_removed_from_kt() {
 async fn a_renewals_self_attesting_controller_cannot_escape_its_compromise() {
     let daemon = Clocked::start().await;
     daemon.declare_separated().await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     let principal = daemon.runtime.principal();
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
     let e = external_controller(921);
@@ -5592,7 +5555,7 @@ async fn a_renewals_self_attesting_controller_cannot_escape_its_compromise() {
     );
     add_controller(&a, &daemon, &e, 1).await;
     daemon.clock.advance(DurationMs::from_secs(1));
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     let at = daemon.runtime.endpoint().now();
     in_force(
         confirm_binding(
@@ -5607,7 +5570,7 @@ async fn a_renewals_self_attesting_controller_cannot_escape_its_compromise() {
         vec![(external_material(&e), false, next)]
     );
     daemon.clock.advance(DurationMs::from_secs(1));
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     revoke_compromised(
         &a,
         &daemon,
@@ -5635,7 +5598,7 @@ async fn a_renewals_self_attesting_controller_cannot_escape_its_compromise() {
 async fn a_legacy_renewal_keeps_its_authority_before_same_instant_revocation() {
     let daemon = Clocked::start().await;
     daemon.declare_separated().await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     let principal = daemon.runtime.principal();
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
     let (e, f) = (external_controller(931), external_controller(932));
@@ -5712,7 +5675,7 @@ async fn a_legacy_renewal_keeps_its_authority_before_same_instant_revocation() {
 async fn maintenance_upgrades_a_legacy_membership_before_device_loss() {
     let daemon = Clocked::start().await;
     daemon.declare_separated().await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     // This identity-only fixture starts a fresh broker after local enrollment. Publish its
     // pre-existing local spaces and register the initial state, as ordinary startup does.
     for space in daemon.runtime.endpoint().spaces().await.unwrap() {
@@ -5980,4 +5943,59 @@ async fn an_evidence_gap_is_settled_only_by_a_confirmed_decision() {
     .expect("the reason is in the space once the decision was confirmed");
     a.close().await;
     f.close().await;
+}
+
+/// A custodian whose class changed changes what the authority declares of its device, and the
+/// declaration goes to the journal that the log's entry has to reflect (§7.11, §12.9). A round that
+/// left it out would be refused, and SC-2 would wait for the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_round_declares_a_device_and_publishes_its_custodian() {
+    let daemon = Clocked::start().await;
+    let (endpoint, client) = (daemon.runtime.endpoint(), &daemon.client);
+    let principal = daemon.runtime.principal();
+    let carried = async || {
+        let kt: KtCurrent = client
+            .request(&KtRead { principal }, REQUEST)
+            .await
+            .unwrap();
+        endpoint
+            .custodian_published(kt.entry.unwrap())
+            .await
+            .unwrap()
+    };
+    for (round, class) in [
+        rtk_types::CustodianClass::Sc3,
+        rtk_types::CustodianClass::Sc2,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        endpoint
+            .state_standing(
+                client,
+                rtkd_core::second_device::host_mark(principal),
+                rtkd_core::platform::device_classes(endpoint.device()),
+                vec![daemon.working.clone()],
+            )
+            .await
+            .unwrap();
+        endpoint
+            .certify_custodian(
+                rtk_crypto::X25519Public::from_bytes([9; 32]),
+                endpoint.device_key(),
+                Vec::new(),
+                class,
+                [round as u8; 32],
+            )
+            .await
+            .unwrap();
+        endpoint.state_custodian(client).await.unwrap();
+        assert!(!carried().await);
+        rtkd_core::identity::maintain_with(endpoint, client, Some(&daemon.authority))
+            .await
+            .unwrap();
+        assert!(carried().await, "{class:?}");
+    }
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
 }

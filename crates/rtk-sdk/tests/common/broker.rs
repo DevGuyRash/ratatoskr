@@ -136,6 +136,7 @@ struct Inner<P, J> {
     /// A broker that does not fence results (hostile or faulty), so endpoints' own checks show.
     unfenced_results: AtomicBool,
     accepted: AtomicU64,
+    searches: AtomicU64,
     receipts: AtomicU64,
     /// Whether receipts reach the sender of the message they are about, as a real broker has it.
     forward_receipts: AtomicBool,
@@ -189,6 +190,9 @@ pub enum JournalPage {
     /// What the devices of one principal submitted, in that order. Only here this broker takes any of
     /// it, and like the shipped one it does not judge whether a change counts.
     Kept,
+    /// Like [`JournalPage::Kept`], but the pages stay empty: it takes what the devices submit, and
+    /// shows it to nobody.
+    Withheld,
 }
 
 /// The in-test broker.
@@ -242,6 +246,7 @@ where
                 after_attempt: StdMutex::new(None),
                 unfenced_results: AtomicBool::new(false),
                 accepted: AtomicU64::new(0),
+                searches: AtomicU64::new(0),
                 receipts: AtomicU64::new(0),
                 forward_receipts: AtomicBool::new(false),
                 overload_sends: AtomicU64::new(0),
@@ -380,6 +385,18 @@ where
         *self.inner.journal_pages.lock().unwrap() = pages;
     }
 
+    /// Hold these entries of one principal's journal, and answer reads of it with them.
+    pub fn keep_journal(&self, notices: Vec<rtk_sdk::IdentityNotice>) {
+        self.serve_journal_pages(JournalPage::Kept);
+        let entries = notices
+            .into_iter()
+            .map(|notice| rtk_broker::wire::IdentityLogEntry {
+                receipt: notice.receipt,
+                event: notice.event,
+            });
+        *self.inner.kept_journal.lock().unwrap() = entries.collect();
+    }
+
     /// Journal `event` behind what it holds. The same event again gets its first receipt.
     fn keep_event(
         &self,
@@ -415,11 +432,12 @@ where
         Some(receipt)
     }
 
-    /// The page of that journal behind the position `after`.
+    /// The page of that journal behind the position `after`, with what stands behind `shown_after`.
     fn kept_after(
         &self,
         principal: rtk_types::PrincipalId,
         after: u64,
+        shown_after: u64,
     ) -> Option<rtk_broker::wire::IdentityLog> {
         let entries: Vec<_> = self
             .inner
@@ -427,7 +445,7 @@ where
             .lock()
             .unwrap()
             .iter()
-            .filter(|held| held.receipt.statement.position > after)
+            .filter(|held| held.receipt.statement.position > shown_after)
             .cloned()
             .collect();
         let through = entries
@@ -459,6 +477,11 @@ where
     /// What every search of a transparent space finds from now on, genuine or not.
     pub fn set_found(&self, posts: Vec<rtk_broker::wire::FoundPost>) {
         *self.inner.found.lock().unwrap() = posts;
+    }
+
+    /// How many searches reached it.
+    pub fn searches(&self) -> u64 {
+        self.inner.searches.load(Ordering::SeqCst)
     }
 
     /// The peers named in the directory this broker signs.
@@ -1173,6 +1196,7 @@ where
             }]);
         }
         if frame.is::<rtk_broker::wire::SpaceSearch>() {
+            self.inner.searches.fetch_add(1, Ordering::SeqCst);
             let results = rtk_broker::wire::SpaceSearchResults {
                 posts: self.inner.found.lock().unwrap().clone(),
                 continue_before: None,
@@ -1399,7 +1423,8 @@ where
             }
             return Some(vec![reply]);
         }
-        if *self.inner.journal_pages.lock().unwrap() == JournalPage::Kept {
+        let pages = *self.inner.journal_pages.lock().unwrap();
+        if matches!(pages, JournalPage::Kept | JournalPage::Withheld) {
             if frame.is::<rtk_broker::wire::IdentitySubmit>() {
                 let submit: rtk_broker::wire::IdentitySubmit = frame.open().ok()?;
                 let receipt = self.keep_event(submit.event)?;
@@ -1408,7 +1433,11 @@ where
             }
             if frame.is::<rtk_broker::wire::IdentityLogRead>() {
                 let read: rtk_broker::wire::IdentityLogRead = frame.open().ok()?;
-                let log = self.kept_after(read.principal, read.after)?;
+                let after = match pages {
+                    JournalPage::Withheld => u64::MAX,
+                    _ => read.after,
+                };
+                let log = self.kept_after(read.principal, read.after, after)?;
                 return Some(vec![Frame::wrap(frame.corr, &log).ok()?]);
             }
         }
@@ -1473,7 +1502,7 @@ where
             let pages = *self.inner.journal_pages.lock().unwrap();
             let log = match pages {
                 // Answered above.
-                JournalPage::Kept => return None,
+                JournalPage::Kept | JournalPage::Withheld => return None,
                 JournalPage::Genuine => rtk_broker::wire::IdentityLog {
                     progress: Some(progress(position, &signer)?),
                     entries,

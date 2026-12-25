@@ -668,7 +668,7 @@ pub(crate) fn record_link_declaration(
         || declaration.creator != sender
         || declaration.device != device
         || declaration.expiry <= declaration.created_at
-        || declaration.created_at > ctx.now
+        || declaration.created_at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
     {
         return Err(Outcome::PolicyDenied.into());
     }

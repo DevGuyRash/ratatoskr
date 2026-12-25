@@ -38,6 +38,9 @@ pub fn binary() -> PathBuf {
 /// The org: its offline root, its operator and the authority's provisioned state directory.
 pub struct Org {
     pub state: tempfile::TempDir,
+    /// Read by the target in which the org classifies a machine itself.
+    #[allow(dead_code)]
+    pub root: SigningKey,
     pub operator: SigningKey,
     /// A broker key the org lets read its private replication feed.
     pub feed_reader: SigningKey,
@@ -100,6 +103,7 @@ impl Org {
         };
         let org = Self {
             state,
+            root,
             operator,
             feed_reader,
             org,

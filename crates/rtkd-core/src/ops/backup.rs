@@ -206,6 +206,11 @@ async fn restore(
         }
     }
     .map_err(domain)?;
+    if opened.metadata.identity.credential.statement.principal_id != endpoint.principal() {
+        return Err(Error::denied(
+            "this backup belongs to another identity, and nothing was taken from it: it goes back only to the one that made it. If the device of that one is lost, bring the identity back first, with `rtk --start-daemon enroll --recover PRINCIPAL` in a new state directory, and restore the backup there",
+        ));
+    }
     let restored = sdk.restore_backup(opened).await.map_err(domain)?;
     context
         .changes

@@ -17,7 +17,8 @@
 //! instead of queueing. The sequencer machine's schedule is the fan-out backlog: when fan-out
 //! falls behind by the configured queue limit, new sends get `overloaded`.
 //!
-//! Failpoints: `broker.before_send_commit`, `broker.after_send_commit`.
+//! Failpoints: `broker.before_send_commit`, `broker.after_send_commit`, and
+//! `broker.before_membership_commit` for a commit of the space's group.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -3543,6 +3544,8 @@ where
             )
             .await?;
         }
+        rtk_env::failpoint!("broker.before_membership_commit")
+            .map_err(|_| BrokerError::refused(Outcome::Failed))?;
         txn.commit().await?;
         if !removed.is_empty() {
             self.retention_next = Some(now);
@@ -4405,6 +4408,13 @@ where
                 {
                     return Err(BrokerError::refused(Outcome::BurnConflictsRetentionFloor));
                 }
+                if !rtk_retention::integrity::asked_in_time(
+                    &request.statement,
+                    record.accepted_at(),
+                    now,
+                ) {
+                    return Err(BrokerError::refused(Outcome::PolicyInputStale));
+                }
                 let tombstone = Signed::sign(
                     rtk_proto::Tombstone {
                         seq: target.seq,
@@ -4499,9 +4509,27 @@ where
         commit: &MembershipCommit,
         now: Timestamp,
     ) -> BrokerResult<BTreeMap<DeviceId, crate::wire::Guest>> {
+        // Read once for the whole commit: a large one names as many packages as it adds devices.
         #[cfg(feature = "gateway-links")]
-        let packages = crate::mls::welcome_references(&commit.welcome)
-            .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
+        let mut redeemed: Vec<(
+            rtk_links::tickets::PackageUse,
+            rtk_links::machine::LinkRecord,
+        )> = Vec::new();
+        #[cfg(feature = "gateway-links")]
+        for package in crate::mls::welcome_references(&commit.welcome)
+            .map_err(|_| BrokerError::refused(Outcome::Malformed))?
+        {
+            let package = rtk_links::tickets::package_key(package);
+            let Some(held) = txn.get(StateTable::Registers, package).await? else {
+                continue;
+            };
+            let held: rtk_links::tickets::PackageUse = decode(&held)?;
+            let row = txn
+                .get(StateTable::Registers, held.link_row())
+                .await?
+                .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
+            redeemed.push((held, decode(&row)?));
+        }
         #[cfg(not(feature = "gateway-links"))]
         let _ = txn;
         let mut guests = BTreeMap::new();
@@ -4514,24 +4542,9 @@ where
                 guests.insert(device, guest.clone());
             }
             #[cfg(feature = "gateway-links")]
-            for package in &packages {
-                let Some(held) = txn
-                    .get(
-                        StateTable::Registers,
-                        rtk_links::tickets::package_key(*package),
-                    )
-                    .await?
-                else {
-                    continue;
-                };
-                let held: rtk_links::tickets::PackageUse = decode(&held)?;
-                let row = txn
-                    .get(StateTable::Registers, held.link_row())
-                    .await?
-                    .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
-                let link: rtk_links::machine::LinkRecord = decode(&row)?;
+            for (held, link) in &redeemed {
                 let Some(guest) = held
-                    .admits(principal, device, &link, now)
+                    .admits(principal, device, link, now)
                     .map_err(|e| BrokerError::from_outcome(&e))?
                 else {
                     continue;
@@ -5144,8 +5157,8 @@ where
         })
     }
 
-    /// What waits for the caller: invitations when it is the bridge, offers when it is the
-    /// registrant. Nothing else about any handoff is visible.
+    /// What waits for the caller: invitations to attachments that stand when it is the bridge,
+    /// offers when it is the registrant. Nothing else about any handoff is visible.
     async fn bridge_handoffs(&self, caller: &Caller) -> BrokerResult<crate::wire::BridgeHandoffs> {
         if !self.exists() {
             return Err(BrokerError::not_found());
@@ -5169,6 +5182,7 @@ where
             return Ok(handoffs);
         };
         let index: BTreeMap<rtk_types::RegistrationId, Timestamp> = decode(&bytes)?;
+        let authority = crate::context::authority(&self.shared);
         for (registration, expires) in index {
             if expires <= now {
                 continue;
@@ -5186,7 +5200,14 @@ where
             if state.expires <= now {
                 continue;
             }
-            if state.bridge == caller.principal && state.offer.is_none() {
+            // An answer for an attachment that was removed would be refused.
+            if state.bridge == caller.principal
+                && state.offer.is_none()
+                && authority
+                    .registration_removed(self.space, registration)
+                    .await?
+                    .is_none()
+            {
                 handoffs
                     .invitations
                     .push((registration, serde_bytes::ByteBuf::from(state.invitation)));

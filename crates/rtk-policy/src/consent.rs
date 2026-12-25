@@ -558,9 +558,21 @@ pub fn evaluate_consent(
     let Some(published) = published else {
         return ConsentResult::Unknown;
     };
-    let Some(manifest) = published.0 else {
-        return default_consent(action, principal_kind, world, policy);
-    };
+    published
+        .0
+        .and_then(|manifest| ruled_consent(now, manifest, action, world, principal_kind, policy))
+        .unwrap_or_else(|| default_consent(action, principal_kind, world, policy))
+}
+
+/// What the rules of `manifest` say. `None` when none of them decides this and the default does.
+pub fn ruled_consent(
+    now: Timestamp,
+    manifest: &ConsentManifest,
+    action: ConsentAction,
+    world: &ConsentWorld,
+    principal_kind: PrincipalKind,
+    policy: Option<&AgentConsentPolicy>,
+) -> Option<ConsentResult> {
     let mut deny = false;
     let mut ask = false;
     let mut allow = false;
@@ -606,15 +618,12 @@ pub fn evaluate_consent(
         }
     }
     if deny {
-        return ConsentResult::Deny { revealed_rule };
+        return Some(ConsentResult::Deny { revealed_rule });
     }
     if ask {
-        return ConsentResult::Ask;
+        return Some(ConsentResult::Ask);
     }
-    if allow {
-        return ConsentResult::Allow { ceiling };
-    }
-    default_consent(action, principal_kind, world, policy)
+    allow.then_some(ConsentResult::Allow { ceiling })
 }
 
 /// Evaluate a manifest held privately at the recipient endpoint. This path may use unpublished
@@ -749,6 +758,13 @@ pub fn default_consent(
                         revealed_rule: None,
                     }
                 }
+            } else if principal_kind == PrincipalKind::Service
+                && world.secret_class.as_deref() == Some("S1")
+                && world.shared_space
+            {
+                // It only carries what is sealed to somebody else. A bridge has to receive it to
+                // say on its platform that a secret was shared (§7.11, §17.6).
+                ConsentResult::Allow { ceiling: None }
             } else {
                 ConsentResult::Ask
             }
@@ -1691,6 +1707,19 @@ pub struct ConsentProjection {
     pub published_at: Timestamp,
 }
 
+impl ConsentProjection {
+    /// Whether this decision, which the members took, still counts at `now` (§3.9, §12.9). It counts
+    /// from when it was taken. Its date may lie ahead by [`SIGNER_LEAD`](rtk_types::defaults::SIGNER_LEAD),
+    /// and the sequencer's clock, by which that was judged, ahead of the reader's by
+    /// [`CLOCK_LEAD`](rtk_types::defaults::CLOCK_LEAD).
+    pub fn is_fresh(&self, now: Timestamp, freshness: rtk_types::DurationMs) -> bool {
+        let latest = now
+            .saturating_add(rtk_types::defaults::SIGNER_LEAD)
+            .saturating_add(rtk_types::defaults::CLOCK_LEAD);
+        self.published_at <= latest && now.saturating_since(self.published_at) <= freshness
+    }
+}
+
 /// Highest-generation memory for projections at a deriving endpoint.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectionStore {
@@ -1721,10 +1750,9 @@ impl ProjectionStore {
         now: Timestamp,
         freshness: rtk_types::DurationMs,
     ) -> Option<&ConsentProjection> {
-        self.entries.get(&(principal, space)).filter(|projection| {
-            projection.published_at <= now
-                && now.saturating_since(projection.published_at) <= freshness
-        })
+        self.entries
+            .get(&(principal, space))
+            .filter(|projection| projection.is_fresh(now, freshness))
     }
 
     /// Highest generation seen for an author in a space.

@@ -1,4 +1,5 @@
 use super::*;
+use crate::adapter::slack_sockets;
 use rtk_net::{HttpRequest, Limits, SendProgress, WebSocket, WebSocketMessage};
 use serde_json::{Value, json};
 
@@ -394,10 +395,20 @@ impl Custodian {
         received: &crate::usepath::Received,
         resume: Option<&Cursor>,
     ) -> Result<Session> {
-        let gateway = rtk_net::Destination::parse(&plan.gateway)?;
-        if gateway.protocol() != rtk_net::Protocol::Wss {
-            return Err(outside());
-        }
+        // The one address the policy names, or none where Slack may name any host of its own. That
+        // host is good only under a certificate valid for its name.
+        let gateway = if plan.platform == "slack" && plan.gateway == slack_sockets::SLACK_SOCKETS {
+            if plan.gateway_pin != [0; 32] {
+                return Err(outside());
+            }
+            None
+        } else {
+            let gateway = rtk_net::Destination::parse(&plan.gateway)?;
+            if gateway.protocol() != rtk_net::Protocol::Wss {
+                return Err(outside());
+            }
+            Some(gateway)
+        };
         let url = if plan.platform == "slack" {
             let (status, body) = self
                 .platform_http(
@@ -423,7 +434,14 @@ impl Custodian {
                 .and_then(Value::as_str)
                 .ok_or_else(fixed_error)?;
             let actual = rtk_net::Destination::parse(url)?;
-            if actual.origin() != gateway.origin() || actual.protocol() != rtk_net::Protocol::Wss {
+            let allowed = match &gateway {
+                Some(gateway) => {
+                    actual.origin() == gateway.origin()
+                        && actual.protocol() == rtk_net::Protocol::Wss
+                }
+                None => slack_sockets::named(&actual),
+            };
+            if !allowed {
                 return Err(outside());
             }
             url.to_owned()

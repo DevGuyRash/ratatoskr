@@ -128,6 +128,12 @@ pub(crate) fn complete_link(
     )?;
     let body = rtk_codec::to_vec(&DeviceSetNotice { entry })?;
     crate::identity_journal::broadcast(ctx, DEVICE_SET_CONTROL, &body)?;
+    // The new device is not told of a code that nobody confirmed. It meets that in the journal, and
+    // says so there as this one does.
+    if crate::first_code::foreign(ctx)?.is_some() && facts.recovery_changes.is_empty() {
+        facts.recovery_key = None;
+        facts.recovery_binding = None;
+    }
     let approval = LinkApproval {
         certificate,
         certificate_signer: own_key,
@@ -259,10 +265,12 @@ impl Endpoint {
     /// signer recovered to it. The approval must answer an invitation this device answered or
     /// certify exactly the certificate it presented with a ticket or asked a recovery signer
     /// for, certify this device's own key and carry the principal's authenticated device set.
-    /// Only an endpoint that belongs to no space yet can take on another identity.
+    /// Only an endpoint that belongs to no space yet can take on another identity. A device whose
+    /// clock is a little behind the authority's waits until the credential has begun.
     pub async fn install_link(&self, approval: LinkApproval) -> Result<Identity> {
         let device = self.device();
         let key = self.device_key();
+        self.reach(approval.credential.statement.issued_at).await?;
         let identity = self
             .run_changed(move |ctx| {
                 let certificate = approval

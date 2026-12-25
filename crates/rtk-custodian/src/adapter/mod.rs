@@ -30,6 +30,7 @@ pub(crate) mod registry;
 pub mod schema;
 #[cfg(feature = "adapter-http")]
 pub mod shlink;
+pub mod slack_sockets;
 #[cfg(feature = "adapter-ssh")]
 pub mod ssh;
 

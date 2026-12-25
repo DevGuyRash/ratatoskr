@@ -151,6 +151,7 @@ pub use join_link::{Guest, JoinLinks, MAX_JOIN_USES};
 pub use link_enroll::{EnrollSpec, LinkAnswer, LinkEnrollment};
 pub use link_join::{LinkParty, LinkRedemption, OpenedJoinTicket};
 mod facts;
+mod first_code;
 mod transparency;
 mod transparent;
 pub use consent_review::{ConsentReview, ConsentUnderReview};
@@ -183,7 +184,9 @@ mod join;
 mod join_flow;
 mod join_packages;
 mod space_archive;
-pub use contact::{IntroductionKey, IntroductionStatus, SentIntroduction, Withdrawn};
+pub use contact::{
+    IntroductionKey, IntroductionStatus, SentIntroduction, WelcomeRefusal, Withdrawn,
+};
 mod join_link;
 pub use introduction::Introduction;
 pub use space_archive::{ArchivedMessage, SpaceArchive};
@@ -320,13 +323,14 @@ pub use effect::{
     ExternalSystem, HttpSystem, LookupAnswer, Shown,
 };
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
-pub use error::{Result, SdkError, Withheld};
+pub use error::{CLOCKS_APART, DATED_AHEAD, NotifyRefused, Result, SdkError, Withheld};
 pub use evidence::EvidenceHead;
 pub use extension::VerifiedRequest;
 pub use facts::{
     AuthorityFeeds, BurnFeedEntry, ChainEntry, DeviceRemoval, KeyRotationRecord, KtProof, KtTrust,
     PrincipalFacts, RecoveryBinding, RecoveryChange,
 };
+pub use first_code::AcceptedCode;
 #[cfg(feature = "gateway")]
 pub use gateway_read::{GatewayDisclosure, GatewayRecipients, PreparedGatewayRead};
 pub use governance::{
@@ -346,9 +350,9 @@ pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use local_delegate::{DelegateEnd, DelegateScope, LocalDelegate, delegate_principal};
 pub use mention::ALL_MEMBERS_ROLE;
 pub use ops::{
-    ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue,
-    ReplyMeta, ReplyState, RequestSnapshot, RequestSpec, native_locator, parse_locator,
-    web_locator,
+    ApprovalRequest, LocatorResolution, MentionResult, NoticeView, ObservedError, Quoted,
+    RegisterValue, ReplyMeta, ReplyState, RequestSnapshot, RequestSpec, WATCH_OPERATION,
+    native_locator, parse_locator, web_locator,
 };
 pub use outbound::OutboundEvent;
 pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader};

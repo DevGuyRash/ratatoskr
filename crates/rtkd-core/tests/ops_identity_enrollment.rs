@@ -13,8 +13,8 @@ mod identity;
 mod support;
 
 use identity::{
-    ORIGIN, PRESENT, Passkey, RP_ID, VERIFIED, classified, confirmation, enroll, install,
-    new_device, new_device_with_key, new_device_with_keys, posture, proposed, reported,
+    ORIGIN, PRESENT, Passkey, RP_ID, VERIFIED, approve_link, classified, confirmation, enroll,
+    install, new_device, new_device_with_key, new_device_with_keys, posture, proposed, reported,
 };
 use rtk_api::{dto::*, ops};
 use rtk_broker::wire::{KtCurrent, KtRead};
@@ -50,12 +50,17 @@ on_daemon_stack! {
     a_person_who_is_their_own_authority_recovers_with_their_code
     a_re_issuance_waits_out_its_window_and_a_surviving_device_vetoes_it
     a_persons_second_daemon_is_let_into_a_space_by_the_first
+    a_device_is_let_in_only_once_the_server_has_the_recovery_code
+    a_recovery_code_that_somebody_else_made_is_shown_to_the_person
+    a_daemon_lets_nobody_in_with_a_code_that_came_before_its_own
+    without_a_server_no_recovery_code_is_made_and_the_person_reads_why
     a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_the_authority
     controllers_on_the_agents_own_machine_are_refused_on_either_device
     an_organization_declares_a_member_whose_controllers_are_on_another_machine
     nothing_an_agent_changes_in_a_carried_text_is_taken
     a_key_an_agent_left_among_the_controllers_is_named
     a_peer_accepts_a_member_by_the_declaration_it_reads_in_the_members_journal
+    a_lost_device_that_cannot_be_revoked_keeps_no_other_in
 }
 
 fn run<F: Future<Output = ()> + 'static>(test: fn() -> F) {
@@ -275,6 +280,14 @@ async fn an_agent_enrolled_by_ticket_is_published_in_kt_and_its_ticket_redeems_o
     // §4.2: the operator's native client asks for a ticket; its bearer token comes back sealed
     // to that client's key, and the ticket lapses after 24 hours by default.
     let native = native_key();
+    // One for a service is refused before anything of it is used: a daemon that is no bridge would
+    // not start again as one (§17.5).
+    let operator = "Acme Bridges".into();
+    let service = TicketPrincipal::Service { operator };
+    let service = api::completed(a.call::<ops::Enroll>(&issue(&native, service, None)).await);
+    let service = service.ticket.unwrap().decode().unwrap().ticket;
+    let service = present(&service, None, None, None);
+    reported(d.call::<ops::Enroll>(&service).await, Outcome::NotAdmitted);
     let grant = api::completed(
         a.call::<ops::Enroll>(&issue(&native, TicketPrincipal::Agent, None))
             .await,
@@ -1107,15 +1120,256 @@ async fn a_person_who_is_their_own_authority_recovers_with_their_code() {
     f.close().await;
 }
 
-/// One person with two computers: the second is linked, asks to come into a space the first is in,
-/// and the first lets it in (PRD §13.9). Each daemon runs the exchange by itself, so the first
-/// polls for the answer before the second has given one.
-async fn a_persons_second_daemon_is_let_into_a_space_by_the_first() {
-    let f = Fixture::community().await;
-    f.publish_card().await;
+/// What the first member's daemon says when it is asked to let in another device now.
+async fn refused_link(f: &Fixture, a: &api::Api, d: &api::Api) -> (Outcome, String) {
+    let invitation = api::completed(a.call::<ops::Enroll>(&enroll(EnrollLink::Invite)).await)
+        .invitation
+        .unwrap();
+    let offer = enroll(EnrollLink::Offer {
+        invitation: invitation.clone(),
+    });
+    let offer = api::completed(d.call::<ops::Enroll>(&offer).await);
+    let approve = enroll(EnrollLink::Approve {
+        invitation,
+        offer: offer.offer.unwrap(),
+    });
+    let answer = a.call::<ops::Enroll>(&approve).await;
+    let first = &f.members[0];
+    let facts = first.endpoint().identity_facts(first.principal()).await;
+    assert_eq!(facts.unwrap().chain.len(), 1);
+    match answer.reply {
+        Reply::Reported {
+            outcome,
+            reason: Some(reason),
+            proposal_id: None,
+            ..
+        } => (outcome, reason),
+        reply => panic!("expected a refusal with its reason: {reply:?}"),
+    }
+}
+
+/// A person's first recovery code counts only where the server recorded it before their second device
+/// (PRD §4.6). Without a connection the command that lets the device in says so and ends.
+async fn a_device_is_let_in_only_once_the_server_has_the_recovery_code() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let (d_dir, d_runtime) = new_device(&f).await;
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    let client = f.members[0].sequencer().await.unwrap();
+    let _ = client.stop().await;
+    let (_, reason) = refused_link(&f, &a, &d).await;
+    assert!(reason.contains("has not recorded the recovery code"));
+    d.close().await;
+    a.close().await;
+    drop(d_runtime);
+    f.close().await;
+}
+
+/// A device that cannot ask its server whether a first recovery code was journaled before makes none
+/// (PRD §4.6). `rtk enroll` and `rtk up` say that the server is out of reach and what to do.
+async fn without_a_server_no_recovery_code_is_made_and_the_person_reads_why() {
+    let f = Fixture::new().await;
+    let first = f.members[0].clone();
+    let a = api::Api::start(f.dirs[0].path(), first.clone()).await;
+    let broker = f.dirs[0].path().join("broker");
+    let provision = rtkd_core::endpoint::RemoteBrokerProvision {
+        endpoint: f.address.clone(),
+        ca: std::fs::read(broker.join("tls.der")).unwrap(),
+        broker: rtk_sdk::local_broker::key(&broker).unwrap(),
+        anchor: first.broker_anchor().await.unwrap(),
+        addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+    };
+    std::fs::write(
+        f.dirs[0].path().join("remote-broker.rce"),
+        rtk_codec::to_vec(&provision).unwrap(),
+    )
+    .unwrap();
+    rtkd_core::identity::maintain(&first).await.unwrap();
+    let endpoint = first.endpoint();
+    assert!(endpoint.identity_journal_through().await.unwrap() > 0);
+    f.broker.shutdown().await;
+
+    let plain = EnrollRequest {
+        link: None,
+        display_name: "Alice".into(),
+        ..enroll(EnrollLink::Invite)
+    };
+    let up = UpRequest {
+        broker: Some(f.address.clone()),
+        display_name: None,
+    };
+    // The daemon waits for its server before it answers.
+    let wait = Duration::from_secs(60);
+    let up = a.client.call::<ops::Up>(&up, wait).await.unwrap();
+    let enroll = a.client.call::<ops::Enroll>(&plain, wait).await.unwrap();
+    let answers = [refusal(enroll), refusal(up)];
+    for reason in &answers {
+        assert!(reason.contains("its server"), "{answers:?}");
+        assert!(reason.contains("again"), "{answers:?}");
+    }
+    let facts = endpoint.identity_facts(first.principal()).await;
+    assert_eq!(facts.unwrap().recovery_key, None);
+    a.close().await;
+}
+
+/// What a person reads of a refusal that proposes nothing.
+fn refusal<T: std::fmt::Debug>(response: Response<T>) -> String {
+    match response.reply {
+        Reply::Reported {
+            reason: Some(reason),
+            result: None,
+            proposal_id: None,
+            ..
+        } => reason,
+        reply => panic!("expected a refusal with its reason: {reply:?}"),
+    }
+}
+
+/// Somebody who has the key of the first member's only device journals a first recovery code of their
+/// own, and gives it back.
+async fn journal_foreign_code(f: &Fixture) -> RecoveryCode {
+    let first = &f.members[0];
+    let code = RecoveryCode::generate(&mut rand_core::OsRng);
+    let binding = rtk_identity::RecoveryBinding {
+        principal: first.principal(),
+        key: code.verifying_key(),
+        bound_at: first.endpoint().now(),
+    };
+    let binding = Signed::sign(binding, &f.devices[0]).unwrap();
+    let bound = rtk_identity::DeviceSetChange::RecoveryBound { binding };
+    let client = first.sequencer().await.unwrap();
+    first
+        .endpoint()
+        .submit_identity_record(&client, rtk_identity::IdentityRecord::DeviceSet(bound))
+        .await
+        .unwrap();
+    code
+}
+
+/// A person's daemon is their identity authority, and somebody with its key had a first recovery code
+/// of their own journaled before the one the daemon made (PRD §4.6). The daemon goes by the journal,
+/// and still lets nobody in with that code.
+async fn a_daemon_lets_nobody_in_with_a_code_that_came_before_its_own() {
+    let f = Fixture::new().await;
+    let first = &f.members[0];
+    let a = api::Api::start(f.dirs[0].path(), first.clone()).await;
+    let made = first.endpoint().prepare_recovery_handoff().await.unwrap();
+    assert!(made.is_some());
+    let code = journal_foreign_code(&f).await;
+    let client = first.sequencer().await.unwrap();
+    first.endpoint().sync_identity(&client).await.unwrap();
+    let facts = first.endpoint().identity_facts(first.principal()).await;
+    assert_eq!(facts.unwrap().recovery_key, Some(code.verifying_key()));
+
+    let key = SigningKey::generate(&mut rand_core::OsRng, KeyClass::Device);
+    let now = first.endpoint().now();
+    let thief = DeviceCertificate {
+        device: DeviceId::from_bytes([86; 16]),
+        principal: first.principal(),
+        device_key: key.verifying_key(),
+        client_class: ClientClass::Native,
+        key_custody: KeyCustody::PrincipalHeld,
+        admitted_by: Admitter::RecoverySigner(first.principal()),
+        issued_at: now,
+    };
+    let rotation = RecoveryKeyRotation {
+        principal: first.principal(),
+        new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
+        rotated_at: now,
+    };
+    let admission = admitted_with(&key, &thief, &code, &rotation);
+    let admit = enroll(EnrollLink::AdmitRecovery { admission });
+    let refused = a.call::<ops::Enroll>(&admit).await;
+    assert!(
+        matches!(
+            refused.reply,
+            Reply::Reported {
+                outcome: Outcome::NotAdmitted,
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    assert!(!kt_devices(&f, first.principal()).await.contains(&thief));
+    a.close().await;
+    f.close().await;
+}
+
+/// Somebody who has the key of a person's only device journals a first recovery code of their own
+/// (PRD §4.6, §7.6). The person reads that, with what they can do, among their alerts and in the
+/// daemon's status, which every `rtk` command shows. They can link another device meanwhile, which is
+/// told of no code and shows the same alert until they accept it there.
+async fn a_recovery_code_that_somebody_else_made_is_shown_to_the_person() {
+    let f = Fixture::new().await;
     let first = &f.members[0];
     let a = api::Api::start(f.dirs[0].path(), first.clone()).await;
     let (d_dir, d_runtime) = new_device(&f).await;
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    journal_foreign_code(&f).await;
+    // This daemon reads the journal before it makes a code, so it makes none beside that one.
+    let plain = EnrollRequest {
+        link: None,
+        display_name: "Alice".into(),
+        ..enroll(EnrollLink::Invite)
+    };
+    let enrolled = api::completed(a.call::<ops::Enroll>(&plain).await);
+    assert!(enrolled.proposal.is_none());
+    assert!(enrolled.note.unwrap().contains("did not make"));
+
+    let alerts = api::completed(a.call::<ops::DeviceAlerts>(&Empty {}).await);
+    assert_eq!(alerts.state, SelfMonitorState::Alert);
+    let status = api::completed(a.call::<ops::DaemonStatus>(&Empty {}).await);
+    let [shown] = &status.foreign_codes[..] else {
+        panic!("{:?}", status.foreign_codes);
+    };
+    assert_eq!(shown.principal, first.principal());
+    assert!(shown.description.contains("Object to every recovery"));
+    let listed =
+        |alert: &IdentityAlert| alert.id == shown.alert && alert.description == shown.description;
+    assert!(alerts.alerts.iter().any(listed));
+
+    let approval = linked(&f, &a, &d).await;
+    rtkd_core::identity::maintain(first).await.unwrap();
+    let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+    rtkd_core::identity::maintain(&d_runtime).await.unwrap();
+    let told = api::completed(d.call::<ops::DaemonStatus>(&Empty {}).await);
+    let told: Vec<_> = told.foreign_codes.iter().map(|code| &code.alert).collect();
+    assert_eq!(told, [&shown.alert]);
+    let accept = IdentityAlertsAcceptRequest {
+        alerts: vec![shown.alert.clone()],
+    };
+    let proposal = proposed(
+        a.call::<ops::DeviceAcceptAlerts>(&accept).await,
+        Outcome::CeremonyRequired,
+    );
+    let confirmed = confirmation(&a, first.endpoint(), &f.devices[0], proposal).await;
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(confirmed),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let status = api::completed(a.call::<ops::DaemonStatus>(&Empty {}).await);
+    assert!(status.foreign_codes.is_empty());
+    d.close().await;
+    a.close().await;
+    drop(d_runtime);
+    f.close().await;
+}
+
+/// One person with two computers: the second is linked, asks to come into a space the first is in,
+/// and the first lets it in (PRD §13.9). A person is asked before they are added to a space, also when
+/// the invitation answers their own request (PRD §12.9), so they accept it on the second. Each daemon
+/// runs the exchange by itself, so the first polls for the answer before the second has given one.
+async fn a_persons_second_daemon_is_let_into_a_space_by_the_first() {
+    let f = Fixture::community_of_a_person().await;
+    f.publish_card().await;
+    let first = &f.members[0];
+    let a = api::Api::start(f.dirs[0].path(), first.clone()).await;
+    let (d_dir, d_runtime, d_key) = new_device_with_key(&f).await;
     let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
     let approval = linked(&f, &a, &d).await;
     rtkd_core::identity::maintain(first).await.unwrap();
@@ -1124,6 +1378,14 @@ async fn a_persons_second_daemon_is_let_into_a_space_by_the_first() {
     let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
     f.list(&d_runtime).await;
     assert_eq!(d_runtime.principal(), first.principal());
+    let identity = first.endpoint().identity().await.unwrap();
+    let controllers = identity.credential.statement.controller_set.unwrap();
+    let endpoint = d_runtime.endpoint();
+    let (principal, device, now) = (first.principal(), d_runtime.device(), endpoint.now());
+    endpoint
+        .record_posture(posture(&f, principal, device, &controllers, now))
+        .await
+        .unwrap();
 
     let join = JoinRequest {
         space: Some(f.space),
@@ -1148,6 +1410,22 @@ async fn a_persons_second_daemon_is_let_into_a_space_by_the_first() {
             request,
             approve: true,
             proposal: None,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let asked = async || {
+        let airlock = api::completed(d.call::<ops::AirlockList>(&Empty {}).await);
+        airlock.held.into_iter().find(|held| held.space == f.space)
+    };
+    until(async || asked().await.is_some()).await;
+    let proposal = asked().await.unwrap().proposal;
+    let accepted = confirmation(&d, d_runtime.endpoint(), &d_key, proposal).await;
+    reported(
+        d.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(accepted),
+            proposal,
         })
         .await,
         Outcome::DurablyQueued,
@@ -1937,6 +2215,7 @@ async fn an_organization_declares_a_member_whose_controllers_are_on_another_mach
     );
     // It says whose each key is, too, for a custodian that takes no key on this daemon's word
     // (§7.11, §17.5): the second device decides, and this one, where the agents are, does not.
+    f.list(&runtime).await;
     let runtime_endpoint = runtime.endpoint();
     let root = runtime_endpoint
         .org_root(issued.authority.org)
@@ -2454,6 +2733,63 @@ async fn a_key_an_agent_left_among_the_controllers_is_named() {
     let (_third_dir, _third, admitted) = move_controllers(&f, &b, elsewhere(member)).await;
     let note = admitted.note.unwrap();
     assert!(!note.contains("stay in force"), "{note}");
+}
+
+/// The device that holds the controllers is among the lost ones. The broker removes it for nobody who
+/// only confirmed a recovery (§4.6), which is no reason to leave the one after it in.
+async fn a_lost_device_that_cannot_be_revoked_keeps_no_other_in() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let alice = f.members[0].endpoint();
+    let principal = f.members[0].principal();
+    let mut linked = Vec::new();
+    for _ in 0..2 {
+        let (dir, runtime) = new_device(&f).await;
+        let d = api::Api::start(dir.path(), runtime.clone()).await;
+        let approval = approve_link(&f, &a, &d).await;
+        linked.push(approval.decode().unwrap().certificate.statement.device);
+        d.close().await;
+    }
+    // The org's classifier found the controllers on the agents' machine, so they move.
+    let set = alice.controller_set().await.unwrap();
+    let reachable = rtk_types::ControllerSeparation::Cc3;
+    let device = f.members[0].device();
+    let found = classified(&f, principal, device, &set, alice.now(), reachable);
+    alice.record_posture(found).await.unwrap();
+    let (dir, holder, admitted) = move_controllers(&f, &a, elsewhere(principal)).await;
+    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    rtkd_core::second_device::take_on(&holder, &admitted.handover.unwrap())
+        .await
+        .unwrap();
+    drop(holder);
+    let store = support::keys(dir.path()).await;
+    let key = rtk_crypto::KeyStore::signing_key(store.as_ref(), rtk_sdk::DEVICE_KEY);
+    let key = key.unwrap().unwrap();
+    drop(store);
+    let holder = support::open_runtime(dir.path()).await;
+
+    let proposal = proposed(
+        a.call::<ops::Recover>(&RecoverRequest {
+            principal,
+            lost_devices: vec![holder.device(), linked[0]],
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    );
+    let confirm = ConfirmRequest {
+        secret_grants: vec![],
+        confirmation: Some(confirmation(&a, holder.endpoint(), &key, proposal).await),
+        proposal,
+    };
+    reported(
+        a.call::<ops::Confirm>(&confirm).await,
+        Outcome::SeparationRequired,
+    );
+    let devices = alice.identity_devices(principal).await.unwrap();
+    let is_held = |device| devices.iter().any(|held| held.statement.device == device);
+    assert!(is_held(holder.device()) && is_held(linked[1]));
+    assert!(!is_held(linked[0]), "a device after the refused one stayed");
+    a.close().await;
 }
 
 /// The other member of a shared space reads the change of the set and the declaration from the

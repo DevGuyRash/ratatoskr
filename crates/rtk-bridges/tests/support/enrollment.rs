@@ -120,7 +120,10 @@ pub async fn enroll_with(
     };
     endpoint.record_principal(facts.clone()).await.unwrap();
     pki.install_posture(&endpoint).await;
-    configure_default_consent(pki, &endpoint, principal, extra).await;
+    // Nobody writes a manifest for a service: an installed bridge starts with the defaults.
+    if kind != PrincipalKind::Service {
+        configure_default_consent(pki, &endpoint, principal, extra).await;
+    }
     endpoint.apply_feeds(pki.feeds(1)).await.unwrap();
     let device = endpoint.device();
     Member {

@@ -673,6 +673,77 @@ async fn stale_authority_starts_no_effect_and_admits_no_device_while_reading_and
     s.b.close().await;
 }
 
+/// A clock whose next reader, once armed, is held after it has read the time.
+#[derive(Default)]
+struct HoldingClock {
+    time: ManualClock,
+    hold: std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+}
+impl Clock for HoldingClock {
+    fn now(&self) -> rtk_types::Timestamp {
+        let now = self.time.now();
+        let held = self.hold.lock().unwrap().take();
+        if let Some((read, go_on)) = held {
+            read.send(()).unwrap();
+            go_on.recv_timeout(WAIT).unwrap();
+        }
+        now
+    }
+}
+
+/// A daemon reads current authority in the background. An action that had looked at the clock and
+/// was still waiting for its turn is not refused because that authority is newer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authority_read_while_an_action_waits_does_not_make_it_stale() {
+    let clock = Arc::new(HoldingClock::default());
+    clock.time.set(SystemClock.now());
+    let pki = Pki::new(clock.clone());
+    let bob = Member::enroll(&pki, 7641, PrincipalKind::Human).await;
+    let space = bob
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    bob.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    let info = bob.endpoint.space_info(space).await.unwrap();
+    let declaration = rtk_labels::inventory::EgressDeclaration {
+        space,
+        member: bob.principal,
+        device: bob.device,
+        policy_generation: info.policy_generation,
+        issued_at: pki.now(),
+        refresh_interval: DurationMs::from_days(1),
+        destinations: vec![],
+        persists_plaintext_to_disk: false,
+        user_backup: false,
+        backup_includes_custodian_keys: false,
+        unmediated_paths: vec![],
+        unknown_paths: vec![],
+    };
+
+    let (read, has_read) = std::sync::mpsc::channel();
+    let (release, go_on) = std::sync::mpsc::channel();
+    *clock.hold.lock().unwrap() = Some((read, go_on));
+    let endpoint = bob.endpoint.clone();
+    let action =
+        tokio::spawn(async move { endpoint.publish_egress_declaration(declaration, None).await });
+    tokio::task::spawn_blocking(move || has_read.recv_timeout(WAIT).unwrap())
+        .await
+        .unwrap();
+    clock.time.advance(DurationMs::from_secs(1));
+    let feeds = pki.feeds(3);
+    let endpoint = bob.endpoint.clone();
+    let mut refresh = tokio::spawn(async move { endpoint.apply_feeds(feeds).await });
+    // It is through by now, or it waits for the action.
+    let through = tokio::time::timeout(Duration::from_secs(2), &mut refresh).await;
+    release.send(()).unwrap();
+    action.await.unwrap().unwrap();
+    match through {
+        Ok(done) => done.unwrap().unwrap(),
+        Err(_) => refresh.await.unwrap().unwrap(),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn authority_applies_without_the_receiver_knowing_the_subjects_posture() {
     let pki = common::system_pki();

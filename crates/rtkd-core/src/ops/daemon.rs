@@ -237,6 +237,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         .and_then(|endpoint| endpoint.endpoint().clock_difference())
         .map(|(by, ahead)| rtk_api::dto::ClockDifference { by, ahead });
     let mut expiring: Vec<rtk_api::dto::Expiring> = Vec::new();
+    let (mut foreign_codes, mut accepted_codes) = (Vec::new(), Vec::new());
     for agent in context
         .endpoint
         .iter()
@@ -246,6 +247,23 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         for overdue in crate::renewal::overdue(&agent).await {
             if !expiring.contains(&overdue) {
                 expiring.push(overdue);
+            }
+        }
+        let accepted = agent.endpoint().accepted_first_codes().await;
+        for code in accepted.map_err(domain)? {
+            accepted_codes.push(rtk_api::dto::AcceptedRecoveryCode {
+                principal: agent.principal(),
+                description: code.describe(),
+            });
+        }
+        let watched = agent.endpoint().transparency_status().await;
+        for alert in watched.map_err(domain)?.alerts {
+            if matches!(alert, rtk_kt::MonitorAlert::UnexpectedRecoveryKey { .. }) {
+                foreign_codes.push(rtk_api::dto::ForeignRecoveryCode {
+                    principal: agent.principal(),
+                    alert: rtk_sdk::alert_id(&alert).map_err(domain)?,
+                    description: rtk_sdk::describe_alert(&alert),
+                });
             }
         }
     }
@@ -292,6 +310,8 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             org_roots,
             partners,
             partners_refused,
+            foreign_codes,
+            accepted_codes,
         },
     )
 }

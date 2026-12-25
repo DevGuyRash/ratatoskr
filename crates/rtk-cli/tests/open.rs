@@ -466,6 +466,31 @@ async fn native_open_scenario(oblivious: bool) {
     assert_eq!(value["reply"]["outcome"], "policy-denied");
     assert_eq!(output.status.code(), Some(3));
 
+    // The socket alone names the installation too: what it pins refuses the foreign link, where the
+    // default directory pins nothing.
+    let nowhere = tempfile::tempdir().unwrap();
+    for arguments in [["open", &foreign].as_slice(), &["link", "post", &foreign]] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rtk"))
+            .env_clear()
+            .env("XDG_STATE_HOME", nowhere.path())
+            .env("LOCALAPPDATA", nowhere.path())
+            .env("RTK_API_SOCKET", state.path().join("api").join("rtkd.sock"))
+            .arg("--json")
+            .args(arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        // Only the deposit is read.
+        let _ = input.write_all(b"a deposit").await;
+        drop(input);
+        let output = child.wait_with_output().await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["reply"]["outcome"], "policy-denied", "{value}");
+    }
+
     for (index, url) in links.iter().enumerate() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rtk"));
         command

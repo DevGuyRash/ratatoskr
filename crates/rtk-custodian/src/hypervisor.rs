@@ -234,7 +234,9 @@ impl Hypervisor {
             .arg(&self.kernel)
             .arg("-initrd")
             .arg(initramfs.path())
-            .args(["-append", "rdinit=/init quiet loglevel=0 panic=-1"])
+            // The cell uses nothing on the PCI bus, and searching it takes most of the boot, above all
+            // where this host is itself a virtual machine.
+            .args(["-append", "rdinit=/init quiet loglevel=0 panic=-1 pci=off"])
             .env_clear()
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())

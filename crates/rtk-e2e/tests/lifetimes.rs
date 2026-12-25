@@ -145,6 +145,41 @@ impl Machine {
         })
     }
 
+    /// Ask `who` for work in `space`, in the thread of the message `words`: the request's name.
+    fn asks(&self, space: &str, words: &str, who: &str) -> Value {
+        let inbox = self.done(None, &["inbox"]);
+        let mut messages = inbox["messages"].as_array().unwrap().iter();
+        let thread = messages.find(|message| message["text"] == words).unwrap();
+        let mut id = [0; 16];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut id);
+        let id = rtk_types::RequestId::from_bytes(id);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let ask = json!({
+            "space": space, "thread": thread["thread"], "request": id, "operation": "send",
+            "args": {"text": "please"}, "capability_ref": null, "parent_request": null,
+            "deadline": (now + HOUR).as_millis() as u64, "wake": "none", "targets": [who],
+            "idempotency_key": id,
+        });
+        self.done(None, &["request", "submit", "--args", &ask.to_string()]);
+        json!({"space": space, "request": id})
+    }
+
+    /// Wait until `request` has arrived here. This only looks at it.
+    fn holds(&self, request: &Value) {
+        let named = request.to_string();
+        self.eventually("the request", || {
+            let (reply, _) = self.rtk(None, &["handling", "get", "--args", &named]);
+            (reply["status"] == "completed").then_some(())
+        });
+    }
+
+    /// Begin work on `request`, or how that was refused.
+    fn begins(&self, request: &Value) -> Result<(), Value> {
+        let (reply, _) = self.rtk(None, &["handling", "begin", "--args", &request.to_string()]);
+        let taken = reply["status"] == "completed" || reply["outcome"] == "durably-queued";
+        taken.then_some(()).ok_or(reply)
+    }
+
     /// Whether what `agent` writes in `space` is taken.
     fn may_write(&self, agent: Option<&str>, space: &str, words: &str) -> bool {
         let (reply, _) = self.rtk(agent, &["send", "--space", space, "--text", words]);
@@ -194,7 +229,12 @@ impl Machine {
 
     /// A machine whose agent the operator of `home` invited, enrolled there.
     fn joined(home: &Self) -> Self {
-        let machine = Self::at(home.clock.clone());
+        Self::joined_at(home, home.clock.clone())
+    }
+
+    /// The same for a machine with a clock of its own.
+    fn joined_at(home: &Self, clock: Rc<MovedClock>) -> Self {
+        let machine = Self::at(clock);
         let file = home.server.as_ref().unwrap().join("connection.toml");
         let connect = |more: &[&str]| -> Value {
             let args = [&["connect", file.to_str().unwrap()], more].concat();
@@ -1016,4 +1056,63 @@ fn a_person_settles_a_contested_recovery_with_their_daemon_and_their_code() {
     person.decides(&third.device);
     person.does_not_decide(&next.device);
     person.home.stop();
+}
+
+/// The clocks of two machines never agree exactly (§3.9). Whoever joins the server with one that is
+/// 50 seconds behind or 400 ms ahead is enrolled at the first try, lets somebody into a space and
+/// begins what it is asked at the first try. Two minutes behind, or six ahead, the machine refuses
+/// to begin work and says why.
+#[test]
+fn a_member_whose_clock_is_a_little_off_does_everything_and_one_far_off_is_told() {
+    let mut home = Machine::serving();
+    home.start();
+    home.done(None, &["up"]);
+    let bob = text(&home.done(Some("bob"), &["up"]), "principal").to_owned();
+    home.review_consent(Some("bob"));
+    let team = text(&home.done(None, &TEAM), "space").to_owned();
+
+    for (name, off) in [("behind", -50_000), ("ahead", 400)] {
+        let clock = Rc::new(MovedClock::new());
+        clock.set_off(off);
+        let mut member = Machine::joined_at(&home, clock);
+        let config = member.state.join("daemon.toml");
+        let mut accepts = std::fs::read_to_string(&config).unwrap();
+        accepts.push_str("\n[consent]\noperations = [\"send\"]\n");
+        std::fs::write(&config, accepts).unwrap();
+        member.start();
+        let who = text(&member.done(None, &["up"]), "principal").to_owned();
+        member.review_consent(None);
+        home.done(None, &["invite", &team, &who]);
+        member.eventually("the team", || member.belongs(None, &team).then_some(()));
+
+        let own = ["space", "create", "--name", name, "--without-separation"];
+        let own = text(&member.done(None, &own), "space").to_owned();
+        member.done(None, &["invite", &own, &bob]);
+        home.eventually("bob is let in", || {
+            home.belongs(Some("bob"), &own).then_some(())
+        });
+
+        member.done(None, &["send", "--space", &team, "--text", name]);
+        home.message(&team, name);
+        let first = home.asks(&team, name, &who);
+        member.holds(&first);
+        member.begins(&first).unwrap();
+        let mut claim = first.clone();
+        claim["generation"] = Value::Null;
+        claim["lease"] = json!(300_000);
+        member.done(None, &["claim", "--args", &claim.to_string()]);
+
+        let second = home.asks(&team, name, &who);
+        member.holds(&second);
+        for wrong in [-120_000, 360_000] {
+            member.clock.set_off(wrong);
+            let refused = member.begins(&second).unwrap_err();
+            assert_eq!(refused["outcome"], "policy-input-stale", "{refused}");
+            let why = text(&refused, "reason");
+            assert!(why.contains("clocks"), "{why}");
+        }
+        member.clock.set_off(off);
+        member.begins(&second).unwrap();
+        member.stop();
+    }
 }

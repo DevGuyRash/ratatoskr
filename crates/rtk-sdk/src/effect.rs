@@ -698,8 +698,7 @@ fn persist_log(ctx: &Ctx<'_>, log: &mut AttemptLog) -> Result<()> {
 
 /// The per-request execution lock: every runner and clone of one endpoint shares it, so one
 /// effect is driven by at most one caller at a time.
-pub(crate) type EffectLocks =
-    std::sync::Mutex<BTreeMap<(SpaceId, RequestId), Weak<tokio::sync::Mutex<()>>>>;
+pub(crate) type EffectLocks = crate::endpoint::SharedLocks<(SpaceId, RequestId)>;
 
 /// What tells the members of a space of a disclosure (§7.10).
 pub(crate) const DISCLOSURE_CONTROL: &str = "rtk-sdk.disclosure";
@@ -767,19 +766,7 @@ impl EffectRunner {
     }
 
     fn effect_lock(&self, space: SpaceId, request: RequestId) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self
-            .endpoint
-            .inner
-            .effect_locks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        locks.retain(|_, lock| lock.strong_count() != 0);
-        if let Some(lock) = locks.get(&(space, request)).and_then(Weak::upgrade) {
-            return lock;
-        }
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
-        locks.insert((space, request), Arc::downgrade(&lock));
-        lock
+        crate::endpoint::shared_lock(&self.endpoint.inner.effect_locks, (space, request))
     }
 
     /// Claim a held request for execution at fencing generation `generation` (§14.2): the claim
@@ -1581,10 +1568,22 @@ impl EffectRunner {
             .run(move |ctx| {
                 let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
                 let mut records = Vec::new();
-                for (_, record) in ctx
+                let mut stored = ctx
                     .tx
-                    .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, effect.as_bytes())?
-                {
+                    .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, effect.as_bytes())?;
+                // This device's own attempts stand under their space from the moment the journal
+                // took them, and under their effect once the journal was read again.
+                let own = ctx
+                    .tx
+                    .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, space.as_bytes())?;
+                for (key, record) in own {
+                    if record.statement.request_id == request
+                        && stored.iter().all(|(_, known)| *known != record)
+                    {
+                        stored.push((key, record));
+                    }
+                }
+                for (_, record) in stored {
                     record
                         .verify(
                             &crate::receive::verdict(crate::evidence::historical_signer(
@@ -3404,7 +3403,7 @@ impl Endpoint {
                 if !record.policy.holds_at(me, "read", ctx.now) {
                     continue;
                 }
-                let replayed = crate::evidence::complete(ctx, id, Timestamp::from_millis(0))?;
+                let replayed = crate::evidence::complete(ctx, id)?;
                 for (request, records) in &known {
                     let Some(held) = crate::request::load(ctx.tx, id, *request)? else {
                         continue;
@@ -3671,7 +3670,9 @@ pub(crate) fn receive_disclosure(
     bytes: &[u8],
 ) -> Result<()> {
     let intent: Signed<DisclosureIntent> = rtk_codec::from_slice(bytes)?;
-    if intent.statement.space != space || intent.statement.time > ctx.now {
+    if intent.statement.space != space
+        || intent.statement.time > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
+    {
         return Err(Outcome::PolicyDenied.into());
     }
     crate::facts::sent(ctx, sender, intent.statement.actor, &intent)?;

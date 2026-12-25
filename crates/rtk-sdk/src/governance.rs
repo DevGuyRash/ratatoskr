@@ -904,7 +904,7 @@ pub(crate) fn current_role(
 
 /// How far ahead of the sequencer a signer's clock may run before its statement is refused.
 /// Every member compares the signed time with the sequenced one, never with its own clock.
-pub(crate) const CLOCK_SKEW: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(5);
+pub(crate) const CLOCK_SKEW: rtk_types::DurationMs = rtk_types::defaults::SIGNER_LEAD;
 
 fn validate_role_fields(record: &SpaceRecord, edit: &RoleEdit, now: Timestamp) -> Result<()> {
     let parents = &edit.parents;

@@ -54,6 +54,9 @@ pub(crate) const CONTROLLER_KEYS: [&str; 2] =
 const MARKER: &str = "second-device";
 /// The answer this second device gave, beside it.
 const ANSWERED: &str = "second-device-answer.rce";
+/// How long an admission waits for the server to record the first recovery code. It ends before the
+/// command that asked for it gives up.
+const CODE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(15);
 /// The longest text one step carries.
 const MAX_TEXT: usize = 512 * 1024;
 
@@ -195,6 +198,9 @@ pub struct Handover {
     pub journal: Vec<rtk_sdk::IdentityNotice>,
     /// While the change of the set waits out its objection window: when that ends.
     pub pending: Option<rtk_types::Timestamp>,
+    /// The first recovery code that counts and that nobody confirmed, for the person to decide about
+    /// on the device this goes to (§4.6).
+    pub unconfirmed: Option<rtk_kt::MonitorAlert>,
 }
 impl Statement for Handover {
     fn statement_class(&self) -> StatementClass {
@@ -268,10 +274,18 @@ pub(crate) fn id(key: &SigningKey) -> Result<ControllerKeyId> {
 pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
     let endpoint = runtime.endpoint();
     if endpoint.had_separate_device().await.map_err(domain)? {
-        return Err(Error::refused(
-            Outcome::SeparationRequired,
-            "this principal has its own device. If that one did not get the result of its admission, repeat the admission with the same answer and code; if it is lost, `rtk enroll --recover-device` and the recovery code put another in its place; a further device is linked with `rtk enroll --args` and confirmed there (PRD §20.1)",
-        ));
+        // On an installed service root decides beside that device; elsewhere nobody does.
+        let theirs = if runtime.is_installed() {
+            "Remove it as root with `sudo /opt/ratatoskr/rtkd device revoke --service NAME --device ID`"
+        } else {
+            "Neither removing it nor a new key for this computer is in your hands then. Object to every recovery that you did not begin"
+        };
+        return Err(Error::Explained {
+            outcome: Outcome::SeparationRequired,
+            reason: format!(
+                "this principal has its own device. If that one did not get the result of its admission, repeat the admission with the same answer and code; if it is lost, `rtk enroll --recover-device` and the recovery code put another in its place; a further device is linked with `rtk enroll --args` and confirmed there (PRD §20.1). If you never linked one, somebody else did, and it decides for this identity: `rtk device list` shows it while it is active, and `rtk daemon status` names it if it accepted a recovery code. {theirs}, and ask whoever runs your organization to issue this identity anew"
+            ),
+        });
     }
     let controllers = match endpoint.controller_set().await {
         Ok(set) => {
@@ -432,9 +446,8 @@ pub async fn answer(
     Ok((text(&answer)?, answer.code()?))
 }
 
-/// The local API of the installed `service`, for root alone.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn as_root(service: crate::service::Service) -> Result<rtk_api::LocalClient> {
+fn require_root() -> Result<()> {
     // On Windows the service itself tells an administrator by the pipe they could open.
     #[cfg(unix)]
     if !nix::unistd::geteuid().is_root() {
@@ -442,6 +455,13 @@ fn as_root(service: crate::service::Service) -> Result<rtk_api::LocalClient> {
             "only root decides this about a system install",
         ));
     }
+    Ok(())
+}
+
+/// The local API of the installed `service`, for root alone.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn as_root(service: crate::service::Service) -> Result<rtk_api::LocalClient> {
+    require_root()?;
     let access = crate::service::Access::load(service)?;
     let mut client = rtk_api::LocalClient::new(access.socket, access.server_uid);
     client.set_token(rtk_ipc::BearerToken::from_authorization(
@@ -482,6 +502,8 @@ async fn asked_as_root<O: rtk_api::Operation>(
 /// own, where `rtk` may lie in a directory the agents write to.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub async fn admit_as_root(service: crate::service::Service, code: String) -> Result<()> {
+    // Nobody else is asked for the answer or told to wait.
+    require_root()?;
     let answer = read().await?;
     let request = rtk_api::dto::EnrollRequest {
         new_device: false,
@@ -490,6 +512,9 @@ pub async fn admit_as_root(service: crate::service::Service, code: String) -> Re
         org: None,
         link: Some(rtk_api::dto::EnrollLink::AdmitDevice { answer, code }),
     };
+    eprintln!(
+        "rtkd: the server has to record this identity's recovery code before another device is let in; this waits for it"
+    );
     let result = asked_as_root::<rtk_api::ops::Enroll>(service, &request).await?;
     print(&serde_json::json!({ "handover": result.handover, "note": result.note }))
 }
@@ -544,6 +569,35 @@ pub async fn object_as_root(
     print(&serde_json::json!({ "objected": proposal }))
 }
 
+/// Only a device that is alone makes the first recovery code, and it counts only where the identity's
+/// journal has it before every further device (§4.6). So this comes before one is let in; without it
+/// the principal would have no code that everybody accepts, and could never get one. Where the
+/// journal goes by a code that nobody confirmed, a further device changes nothing about that, and the
+/// person needs one to decide about the code.
+pub(crate) async fn code_before_device(runtime: &EndpointRuntime) -> Result<()> {
+    let journaled = async {
+        crate::recovery::prepare_handoff(runtime).await?;
+        crate::identity::register_recovery(runtime).await;
+        let client = runtime.sequencer().await?;
+        let journaled = runtime.endpoint().journal_first_code(&client).await;
+        journaled.map_err(domain)
+    };
+    let outcome = match tokio::time::timeout(CODE_PATIENCE, journaled).await {
+        Ok(Ok(_)) => return Ok(()),
+        Ok(Err(error)) => {
+            if let Some(clocks) = crate::identity::about_clocks(error.reason()) {
+                return Err(Error::refused(error.outcome(), clocks));
+            }
+            error.outcome()
+        }
+        Err(_) => Outcome::TimedOut,
+    };
+    Err(Error::refused(
+        outcome,
+        "the server has not recorded the recovery code of this identity, and another device is let in only after that: whoever knows you already would never accept the code otherwise. Nothing was changed. See with `rtk daemon status` whether this device reaches its server, and repeat this command",
+    ))
+}
+
 /// How the admission of a second device left the principal's controllers.
 pub(crate) struct Admitted {
     /// The [`Handover`] to carry back.
@@ -586,10 +640,8 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
     }
     // Everything is checked before anything is journaled.
     answer.check(&endpoint.device_key())?;
-    // Only a device that is alone makes the first recovery code. The new one puts its own in that
-    // place below, so without this the principal would never have any.
-    endpoint.prepare_recovery_handoff().await.map_err(domain)?;
-    crate::identity::register_recovery(runtime).await;
+    // The new device puts its own code in the place of this one below.
+    code_before_device(runtime).await?;
     let proposal = endpoint
         .propose_link(
             answer.invitation.statement.link.clone(),
@@ -644,11 +696,19 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
             note.push_str(" The recovery code this machine made is destroyed. The new device shows you another in the next step: write it down.");
         }
     }
+    let unconfirmed = endpoint.foreign_first_code().await.map_err(domain)?;
+    if let Some(code) = &unconfirmed {
+        note.push_str(&format!(
+            " No recovery code was made for it. {}",
+            crate::recovery::unconfirmed(code)
+        ));
+    }
     let handover = Handover {
         answer: answer.digest()?,
         approval,
         journal: endpoint.identity_notices().await.map_err(domain)?,
         pending,
+        unconfirmed,
     };
     Ok(Admitted {
         handover: text(&Signed::sign(handover, &device_key(runtime)?).map_err(domain)?)?,
@@ -780,7 +840,7 @@ pub async fn finish(state: &Path) -> Result<()> {
     let mut input = DeviceInput::stdin();
     let text = carried(&mut input).await?;
     let runtime = second_device(state).await?;
-    take_on(&runtime, &text).await?;
+    let unconfirmed = take_on(&runtime, &text).await?;
     let endpoint = runtime.endpoint();
     let set = endpoint.controller_set().await;
     let own: Vec<_> = held(&runtime)?.iter().map(material).collect();
@@ -801,6 +861,9 @@ pub async fn finish(state: &Path) -> Result<()> {
             .map(|key| Ok(rtk_api::dto::ControllerKeyId::from(id(key)?)))
             .collect::<Result<Vec<_>>>()?,
     });
+    if let Some(code) = &unconfirmed {
+        done["unconfirmed_code"] = crate::recovery::unconfirmed(code).into();
+    }
     let Some(code) = endpoint.unsaved_recovery_code().await.map_err(domain)? else {
         return print(&done);
     };
@@ -826,8 +889,12 @@ pub async fn finish(state: &Path) -> Result<()> {
 
 /// Take on the identity and the journal in `handover`, the text [`admit`] gave for this device's own
 /// answer. It is refused before anything changes unless the daemon that made the invitation
-/// signed it, and unless this device's keys are the controllers in force.
-pub async fn take_on(runtime: &EndpointRuntime, handover: &str) -> Result<()> {
+/// signed it, and unless this device's keys are the controllers in force. Gives back the first
+/// recovery code that counts and that nobody confirmed, if there is one.
+pub async fn take_on(
+    runtime: &EndpointRuntime,
+    handover: &str,
+) -> Result<Option<rtk_kt::MonitorAlert>> {
     let answered = answered(runtime.state_directory())?
         .ok_or_else(|| Error::refused(Outcome::NotFound, "this device answered no invitation"))?;
     let invited = &answered.invitation.statement;
@@ -861,10 +928,7 @@ pub async fn take_on(runtime: &EndpointRuntime, handover: &str) -> Result<()> {
     // A run that was cut off after this step finds the identity installed, and goes on.
     let identity = match endpoint.identity().await {
         Ok(identity) if identity.certificate == handover.approval.certificate => identity,
-        _ => endpoint
-            .install_link(handover.approval)
-            .await
-            .map_err(domain)?,
+        _ => crate::identity::install_link(endpoint, handover.approval).await?,
     };
     runtime.save_bootstrap(identity)?;
     endpoint
@@ -872,7 +936,7 @@ pub async fn take_on(runtime: &EndpointRuntime, handover: &str) -> Result<()> {
         .await
         .map_err(domain)?;
     if answered.changes.is_empty() {
-        return Ok(());
+        return Ok(handover.unconfirmed);
     }
     let set = endpoint.controller_set().await.map_err(domain)?;
     if !answered.keys().all(|key| set.keys().contains(key)) {
@@ -881,7 +945,7 @@ pub async fn take_on(runtime: &EndpointRuntime, handover: &str) -> Result<()> {
             "this device's keys are not the controllers of this principal",
         ));
     }
-    Ok(())
+    Ok(handover.unconfirmed)
 }
 
 pub(crate) async fn second_device(state: &Path) -> Result<EndpointRuntime> {

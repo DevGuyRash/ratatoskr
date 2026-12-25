@@ -783,6 +783,7 @@ impl Custodian {
     ) -> Result<()> {
         let policy = &bundle.policy;
         policy.validate(self.now())?;
+        crate::adapter::slack_sockets::check(&policy.uses)?;
         if policy.creator != creator.principal || policy.evidence.kind != request.kind {
             return Err(Error::policy(
                 "policy creator or kind differs from the request",
@@ -1061,6 +1062,7 @@ fn creation_handle(
     if matches!(origin, IngestOrigin::Import) {
         labels.push("the value was exposed to the importing path before sealing".to_owned());
     }
+    labels.extend(crate::adapter::slack_sockets::labels(&policy.uses));
     SecretHandle::new(
         policy.handle,
         display_name.to_owned(),

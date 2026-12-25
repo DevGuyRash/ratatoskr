@@ -6,32 +6,16 @@ use rtk_proto::{EvidenceEvent, JournalEntry, JournalHead, Scope, Signed, Stateme
 use rtk_types::{Generation, HasOutcome, Outcome, RequestId, SpaceId, Timestamp, UnknownReason};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::{Arc, PoisonError, Weak};
 
-pub(crate) type ReplayLocks = std::sync::Mutex<BTreeMap<SpaceId, Weak<tokio::sync::Mutex<()>>>>;
+pub(crate) type ReplayLocks = crate::endpoint::SharedLocks<SpaceId>;
 
 impl crate::BrokerClient {
     /// Replay a space's journal from genesis through its authenticated head (§10.3, §19).
     /// This is O(space history) and writes recovered evidence and approval consumption to
     /// the endpoint store. Concurrent replays of a space share a lock.
     pub async fn synchronize_evidence(&self, space: SpaceId) -> Result<()> {
-        let lock = {
-            let mut locks = self
-                .endpoint
-                .inner
-                .evidence_locks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            locks.retain(|_, lock| lock.strong_count() != 0);
-            match locks.get(&space).and_then(Weak::upgrade) {
-                Some(lock) => lock,
-                None => {
-                    let lock = Arc::new(tokio::sync::Mutex::new(()));
-                    locks.insert(space, Arc::downgrade(&lock));
-                    lock
-                }
-            }
-        };
+        let locks = &self.endpoint.inner.evidence_locks;
+        let lock = crate::endpoint::shared_lock(locks, space);
         let _replay = lock.lock().await;
         let nonce = self.endpoint.begin_evidence_replay(space).await?;
         let mut after = 0;
@@ -169,9 +153,11 @@ pub(crate) fn resume_in(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<()>
     tx.delete(NONCE, space.as_bytes())?;
     tx.delete_prefix(PENDING, space.as_bytes())
 }
-pub(crate) fn complete(ctx: &Ctx<'_>, space: SpaceId, since: Timestamp) -> Result<bool> {
+/// Whether `space`'s journal was read to its end since the replays were last discarded ([`resume`],
+/// [`resume_in`]).
+pub(crate) fn complete(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
     let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
-    Ok(proof.is_some_and(|head| head.at >= since && head.at <= ctx.now))
+    Ok(proof.is_some_and(|head| !head.at.is_ahead_of(ctx.now)))
 }
 pub(crate) fn covers(
     ctx: &Ctx<'_>,
@@ -180,7 +166,9 @@ pub(crate) fn covers(
     claim: Generation,
 ) -> Result<bool> {
     let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
-    Ok(proof.is_some_and(|head| head.claims.get(&request) == Some(&claim) && head.at <= ctx.now))
+    Ok(proof.is_some_and(|head| {
+        head.claims.get(&request) == Some(&claim) && !head.at.is_ahead_of(ctx.now)
+    }))
 }
 /// A statement kept as evidence may use any key in its device's authenticated continuity
 /// chain (§4.5, §10.3). A later rotation neither invalidates the old evidence nor makes a new
@@ -301,9 +289,9 @@ impl Endpoint {
                     || cursor.position != value.head.position
                     || cursor.hash != value.head.hash
                     || cursor.generation > value.head.generation
-                    || value.at > ctx.now
-                    || ctx.now.saturating_since(value.at)
-                        > rtk_types::defaults::REVOCATION_FEED_FRESHNESS
+                    || !value
+                        .at
+                        .is_fresh(ctx.now, rtk_types::defaults::REVOCATION_FEED_FRESHNESS)
                 {
                     return Err(gap());
                 }

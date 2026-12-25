@@ -199,7 +199,7 @@ async fn broker_applies_a_header_policy_to_exactly_the_provisioned_spaces() {
         &daemon,
         policy.clone(),
         &[SpaceId::from_bytes([5; 16])],
-        Budgets::default(),
+        unhurried(),
     );
     completed_status(broker(&daemon, true).await);
     completed(
@@ -281,7 +281,7 @@ async fn a_policy_module_that_asks_for_content_cannot_start_the_broker() {
           (func (export "health_check") (result i32) i32.const 0))"#,
     );
     completed_status(broker(&daemon, false).await);
-    provision_broker_policy(&daemon, nosy, &[up.solo.space], Budgets::default());
+    provision_broker_policy(&daemon, nosy, &[up.solo.space], unhurried());
     let started = broker(&daemon, true).await;
     assert!(
         matches!(started, Reply::Reported { .. }),
@@ -311,7 +311,7 @@ async fn a_policy_that_overruns_its_budget_refuses_that_message_with_the_typed_a
           (func (export "run") (result i32) (loop $forever (br $forever)) i32.const 0)
           (func (export "health_check") (result i32) i32.const 0))"#,
     );
-    let mut budgets = Budgets::default();
+    let mut budgets = unhurried();
     budgets.invocation.fuel = 10_000;
     completed_status(broker(&daemon, false).await);
     provision_broker_policy(&daemon, looping, &[space], budgets);
@@ -398,6 +398,14 @@ fn completed_or_queued(reply: Reply<SendResult>) {
 }
 
 // ---- endpoint extensions ---------------------------------------------------------------
+
+/// The default budgets, with time enough for an invocation on a busy machine: these tests ask what
+/// an extension may do, not how fast. A test of the time limit itself sets its own.
+fn unhurried() -> Budgets {
+    let mut budgets = Budgets::default();
+    budgets.invocation.wall_clock = DurationMs::from_secs(8);
+    budgets
+}
 
 /// Writes the operator's catalog before the daemon starts: the registry is fixed at start.
 fn provision(state: &std::path::Path, packages: Vec<ExtensionPackage>, budgets: Budgets) {
@@ -553,7 +561,7 @@ const ALL_RIGHTS: [&str; 5] = [
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn installing_grants_nothing_and_each_capability_needs_its_own_bound_grant() {
-    let e = endpoint(vec![package(state_and_output(), ECHO)], Budgets::default()).await;
+    let e = endpoint(vec![package(state_and_output(), ECHO)], unhurried()).await;
     e.authorize(&ALL_RIGHTS).await;
     let installation = e.install().await;
     assert!(installation.plaintext_recipient);
@@ -660,7 +668,7 @@ async fn installing_grants_nothing_and_each_capability_needs_its_own_bound_grant
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_grant_needs_the_matching_grant_right_of_its_sender() {
-    let e = endpoint(vec![package(state_and_output(), ECHO)], Budgets::default()).await;
+    let e = endpoint(vec![package(state_and_output(), ECHO)], unhurried()).await;
     // The creator may grant plaintext access and nothing else.
     e.authorize(&["test:run", "ext:install", "ext:grant:plaintext"])
         .await;
@@ -706,7 +714,7 @@ async fn a_provision_that_anyone_else_can_write_is_refused() {
     provision(
         state.path(),
         vec![package(state_and_output(), ECHO)],
-        Budgets::default(),
+        unhurried(),
     );
     let file = state.path().join("extensions.rce");
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
@@ -785,7 +793,7 @@ impl Endpoint {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_recipient_is_declared_before_use_and_a_restart_keeps_state_but_revives_no_grant() {
     use rtk_labels::inventory::DestinationKind;
-    let mut e = endpoint(vec![package(state_and_output(), ECHO)], Budgets::default()).await;
+    let mut e = endpoint(vec![package(state_and_output(), ECHO)], unhurried()).await;
     e.authorize(&ALL_RIGHTS).await;
     let first = e.install().await;
 
@@ -965,7 +973,7 @@ async fn every_budget_reaches_the_isolated_process_and_a_fault_stops_nothing_els
         ),
     ];
     let healthy = offender("test.ok", &[], "i32.const 5", "");
-    let mut budgets = Budgets::default();
+    let mut budgets = unhurried();
     budgets.invocation.fuel = 200_000;
     budgets.instance.fuel = 100_000_000;
     budgets.invocation.wall_clock = DurationMs::from_millis(300);
@@ -1050,7 +1058,7 @@ fn command_line(pid: u32) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_endpoint_extension_runs_in_a_separate_confined_process_that_dies_with_the_daemon() {
-    let mut e = endpoint(vec![package(state_and_output(), ECHO)], Budgets::default()).await;
+    let mut e = endpoint(vec![package(state_and_output(), ECHO)], unhurried()).await;
     e.authorize(&ALL_RIGHTS).await;
     e.install().await;
     let daemon = e.daemon.process.as_ref().unwrap().child.id();
@@ -1129,7 +1137,7 @@ async fn only_declared_log_destinations_are_published_and_always_sanitized() {
             logger("test.loud", true, r"loud\07\1b[31mred"),
             logger("test.quiet", false, "quiet-secret"),
         ],
-        Budgets::default(),
+        unhurried(),
     )
     .await;
     e.authorize(&["test:run", "ext:install", "ext:grant:log"])
@@ -1235,7 +1243,7 @@ async fn a_swap_migrates_state_ends_every_old_grant_and_rolls_back_under_a_fresh
     let v1 = echo_variant(None, 0, b'1');
     let v2 = echo_variant(Some(Capability::Log), 0, b'2');
     let v3 = echo_variant(Some(Capability::Log), 1, b'3');
-    let mut e = endpoint(vec![v1, v2.clone(), v3.clone()], Budgets::default()).await;
+    let mut e = endpoint(vec![v1, v2.clone(), v3.clone()], unhurried()).await;
     e.authorize(&[
         "test:run",
         "ext:install",
@@ -1467,7 +1475,7 @@ async fn an_extension_reaches_only_its_pinned_origins_through_the_journal_and_th
         &[200],
     );
     let state = tempfile::tempdir().unwrap();
-    let mut budgets = Budgets::default();
+    let mut budgets = unhurried();
     budgets.instance.external_requests = 3;
     provision_with_network(
         state.path(),
@@ -1844,9 +1852,7 @@ impl Networked {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_swap_waits_for_a_call_in_flight_and_reports_the_effects_it_leaves_unknown() {
     use rtk_testkit::Reply as SinkReply;
-    let mut budgets = Budgets::default();
-    budgets.invocation.wall_clock = DurationMs::from_secs(8);
-    let n = networked(budgets).await;
+    let n = networked(unhurried()).await;
 
     // A swap issued while a call is mid-effect waits for it instead of cutting it off: the
     // effect completes and is closed by its sequenced result.
@@ -1933,7 +1939,7 @@ async fn a_swap_waits_for_a_call_in_flight_and_reports_the_effects_it_leaves_unk
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_response_the_operation_contract_does_not_accept_leaves_the_effect_unknown() {
     use rtk_testkit::Reply as SinkReply;
-    let n = networked_with(Budgets::default(), &[]).await;
+    let n = networked_with(unhurried(), &[]).await;
     n.sink.set_reply(SinkReply::Fail(202));
     let (request, grants) = n.call(10).await;
     let unknown = outcome_of(n.e.invoke(request, grants).await);
@@ -1954,7 +1960,7 @@ async fn a_response_the_operation_contract_does_not_accept_leaves_the_effect_unk
     );
 
     // The same response, under an operation whose contract accepts it, is completion.
-    let n = networked_with(Budgets::default(), &[202]).await;
+    let n = networked_with(unhurried(), &[202]).await;
     n.sink.set_reply(SinkReply::Fail(202));
     let (request, grants) = n.call(10).await;
     let invoked = n.e.invoke(request, grants).await;
@@ -1968,9 +1974,8 @@ async fn a_response_the_operation_contract_does_not_accept_leaves_the_effect_unk
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_invocations_beyond_the_instance_budget_are_refused_with_the_concurrency_axis() {
     use rtk_testkit::Reply as SinkReply;
-    let mut budgets = Budgets::default();
+    let mut budgets = unhurried();
     budgets.instance.concurrency = 2;
-    budgets.invocation.wall_clock = DurationMs::from_secs(8);
     let n = networked(budgets).await;
     n.sink
         .set_reply(SinkReply::Delay(std::time::Duration::from_secs(2)));
@@ -1994,7 +1999,7 @@ async fn concurrent_invocations_beyond_the_instance_budget_are_refused_with_the_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_killed_extension_process_stops_nothing_else_and_returns_under_a_fresh_generation() {
-    let mut e = endpoint(vec![package(state_and_output(), ECHO)], Budgets::default()).await;
+    let mut e = endpoint(vec![package(state_and_output(), ECHO)], unhurried()).await;
     e.authorize(&ALL_RIGHTS).await;
     let first = e.install().await;
     let grants = e.generation_grants(&first, first.generation, 10).await;
@@ -2037,7 +2042,7 @@ async fn a_killed_extension_process_stops_nothing_else_and_returns_under_a_fresh
 async fn an_effect_whose_process_was_killed_before_its_record_waits_in_the_reconciliation_inbox() {
     use rtk_labels::TypedAnswer;
     use rtk_testkit::Reply as SinkReply;
-    let mut n = networked(Budgets::default()).await;
+    let mut n = networked(unhurried()).await;
     let inbox = async |daemon: &Daemon| {
         let answer = completed(
             daemon
@@ -2128,7 +2133,7 @@ async fn an_effect_whose_process_was_killed_before_its_record_waits_in_the_recon
 /// that the space no longer counts it among those who receive its content.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removed_extension_is_stopped_and_no_longer_declared() {
-    let n = networked(Budgets::default()).await;
+    let n = networked(unhurried()).await;
     let declares = async || {
         let declared = n.e.declared().await;
         declared
@@ -2298,7 +2303,7 @@ async fn a_runtime_this_build_lacks_is_capability_absent_not_a_weaker_one() {
         state.path(),
         Runtime::Wasmtime,
         vec![package(state_and_output(), ECHO)],
-        Budgets::default(),
+        unhurried(),
         Default::default(),
     );
     let daemon = Daemon::resume(state).await;
@@ -2323,7 +2328,7 @@ async fn a_runtime_this_build_lacks_is_capability_absent_not_a_weaker_one() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_space_gets_its_own_process_and_a_clean_shutdown_retires_the_declaration() {
     use rtk_labels::inventory::DestinationKind;
-    let mut e = endpoint(vec![package(state_and_output(), ECHO)], Budgets::default()).await;
+    let mut e = endpoint(vec![package(state_and_output(), ECHO)], unhurried()).await;
     let first_space = e.space;
     e.authorize(&ALL_RIGHTS).await;
     let first = e.install().await;
@@ -2393,7 +2398,7 @@ async fn each_space_gets_its_own_process_and_a_clean_shutdown_retires_the_declar
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_grant_stops_authorizing_when_it_expires() {
-    let e = endpoint(vec![package(state_and_output(), ECHO)], Budgets::default()).await;
+    let e = endpoint(vec![package(state_and_output(), ECHO)], unhurried()).await;
     e.authorize(&ALL_RIGHTS).await;
     let installation = e.install().await;
     let soon = rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_secs(6));
@@ -2440,9 +2445,8 @@ async fn an_invocation_that_succeeds_beside_a_running_one_still_returns_its_resu
           (func (export "fast") (result i32) i32.const 3)
           (func (export "health_check") (result i32) i32.const 0))"#,
     );
-    let mut budgets = Budgets::default();
+    let mut budgets = unhurried();
     budgets.instance.concurrency = 4;
-    budgets.invocation.wall_clock = DurationMs::from_secs(8);
     let e = endpoint(vec![module], budgets).await;
     e.authorize(&["test:run", "ext:install", "ext:grant:timer"])
         .await;
@@ -2484,7 +2488,7 @@ async fn an_invocation_that_succeeds_beside_a_running_one_still_returns_its_resu
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_remote_that_answers_late_costs_the_invocation_no_more_than_its_wall_clock() {
     use rtk_testkit::Reply as SinkReply;
-    let mut budgets = Budgets::default();
+    let mut budgets = unhurried();
     budgets.invocation.wall_clock = DurationMs::from_millis(600);
     let n = networked(budgets).await;
     n.sink
@@ -2510,7 +2514,7 @@ async fn a_remote_that_answers_late_costs_the_invocation_no_more_than_its_wall_c
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unfinished_effect_stays_reported_by_swaps_through_process_and_daemon_restarts() {
     use rtk_testkit::Reply as SinkReply;
-    let mut budgets = Budgets::default();
+    let mut budgets = unhurried();
     budgets.invocation.wall_clock = DurationMs::from_secs(3);
     let mut n = networked(budgets).await;
 
@@ -2679,7 +2683,7 @@ async fn a_swap_keeps_the_old_declaration_until_the_old_generation_is_done_and_r
     let second = declared_version("test.sw", b'2', false, None, 1, true);
     // Its manifest asks for one more log destination and its code is not a module.
     let broken = declared_version("test.sw", b'3', true, Some("audit-x"), 1, false);
-    let mut budgets = Budgets::default();
+    let mut budgets = unhurried();
     budgets.invocation.wall_clock = DurationMs::from_secs(15);
     let e = endpoint(vec![first, second.clone(), broken.clone()], budgets).await;
     e.authorize(&DECLARATION_RIGHTS).await;
@@ -2777,7 +2781,7 @@ async fn a_swap_retires_a_destination_only_when_no_other_instance_still_uses_it(
     let (b_logs, b_quiet) = versions("test.b", b'3');
     let e = endpoint(
         vec![a_logs, a_quiet.clone(), b_logs, b_quiet.clone()],
-        Budgets::default(),
+        unhurried(),
     )
     .await;
     e.authorize(&DECLARATION_RIGHTS).await;
@@ -2827,7 +2831,7 @@ async fn instances_installed_at_once_each_keep_their_own_declaration() {
     let a = declared_version("test.ca", b'1', true, Some("dest-a"), 1, true);
     let b = declared_version("test.cb", b'2', true, Some("dest-b"), 1, true);
     let c = declared_version("test.cc", b'3', true, Some("dest-c"), 1, true);
-    let e = endpoint(vec![a, b, c], Budgets::default()).await;
+    let e = endpoint(vec![a, b, c], unhurried()).await;
     e.authorize(&DECLARATION_RIGHTS).await;
     // Their declarations are changes to one signed declaration of this device for the space,
     // so none may be lost to another's.

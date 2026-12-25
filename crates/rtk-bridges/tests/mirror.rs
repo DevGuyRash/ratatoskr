@@ -167,7 +167,17 @@ async fn a_secret_crosses_only_as_the_fixed_placeholder_and_a_locator() {
         thread,
         rtk_proto::Payload::Secret(rtk_proto::SecretPayload {
             handle,
-            envelopes: Vec::new(),
+            envelopes: vec![rtk_proto::SecretEnvelope {
+                device: s.carol.endpoint.device(),
+                custodian_key: rtk_crypto::X25519Secret::generate(
+                    &mut rtk_crypto::SeededRng::from_u64(9),
+                )
+                .public_key(),
+                envelope: rtk_crypto::HpkeEnvelope {
+                    enc: [5; 32],
+                    ciphertext: vec![6; 48],
+                },
+            }],
             policy: vec![1, 2, 3],
             authority: None,
         }),
@@ -191,15 +201,19 @@ async fn a_secret_crosses_only_as_the_fixed_placeholder_and_a_locator() {
     .await;
     let report = s.bridge.mirror_pass(&registration).await.unwrap();
     assert_eq!((report.posted, report.withheld), (0, 1), "{report:?}");
-    let texts = s.texts();
-    assert_eq!(texts.len(), 1);
-    assert!(
-        texts[0].starts_with(rtk_bridges::outbound::SECRET_PLACEHOLDER),
-        "{texts:?}"
-    );
-    assert!(texts[0].contains("ratatoskr:loc/"));
-    let wire = String::from_utf8_lossy(&s.fake.bodies()[0]).into_owned();
-    assert!(!wire.contains("production deploy token"));
+    // The fixed words and where the message is, and nothing else of the secret: not its envelope,
+    // name, kind or policy.
+    let [body] = &s.fake.bodies()[..] else {
+        panic!("one post");
+    };
+    let notice: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(body).unwrap();
+    assert!(notice.keys().eq(["channel", "text"]), "{notice:?}");
+    let text = notice["text"].as_str().unwrap();
+    let locator = text
+        .strip_prefix(rtk_bridges::outbound::SECRET_PLACEHOLDER)
+        .unwrap();
+    assert!(locator.starts_with(" ratatoskr:loc/"), "{text}");
+    assert_eq!(locator.split_whitespace().count(), 1, "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -376,7 +390,12 @@ async fn a_bridge_detached_before_it_was_admitted_stays_out() {
     let read = rtk_broker::wire::BridgeHandoffRead { space: s.space };
     let held: rtk_broker::wire::BridgeHandoffs = s.a.request(&read, sdk::WAIT).await.unwrap();
     let (_, offer) = held.offers.into_iter().next().unwrap();
-    let offer: rtk_sdk::JoinOffer = rtk_codec::from_slice(&offer).unwrap();
+    let attach::Answer { offer, card } = rtk_codec::from_slice(&offer).unwrap();
+    s.alice
+        .endpoint
+        .meet_invitee(s.member.principal, card)
+        .await
+        .unwrap();
     attach::detach(&s.alice.endpoint, &s.a, &s.attacher)
         .await
         .unwrap();
@@ -862,6 +881,42 @@ async fn an_opt_in_withdrawn_after_the_ledger_entry_stops_the_resumed_post() {
     );
 }
 
+/// §12.9, §3.9: what a member writes right after an opt-in that their computer dated four minutes
+/// ahead reaches the platform. Taking it back counts at once, though its date is the earlier one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_right_after_an_opt_in_dated_ahead_reaches_the_platform() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    let opt_in = rtk_policy::ConsentProjection {
+        principal: s.bob.principal,
+        space: s.space,
+        cg: 1,
+        value: DerivativeValue::WithinSpace,
+        bridge_attachments: [s.id].into(),
+        published_at: s.world.pki.now().saturating_add(DurationMs::from_mins(4)),
+    };
+    let info = s.bob.endpoint.space_info(s.space).await.unwrap();
+    let control = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+        name: "rtk-sdk.derivative-consent".into(),
+        body: rtk_codec::to_vec(&opt_in).unwrap(),
+    });
+    let control = rtk_sdk::Compose::new(s.space, info.main_thread, control);
+    let sent = s.bob.endpoint.send(control).await.unwrap();
+    s.b.wait_accepted(sent, sdk::WAIT).await.unwrap();
+    s.says(&s.bob, &s.b, "written right after it").await;
+    let report = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!((report.posted, report.withheld), (1, 0), "{report:?}");
+    assert_eq!(s.texts(), ["written right after it"]);
+
+    s.withdraw_opt_ins(&s.bob).await;
+    assert!(s.sync(&s.bob, &s.b).await);
+    s.says(&s.bob, &s.b, "not for the platform").await;
+    let report = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!((report.posted, report.withheld), (0, 1), "{report:?}");
+    assert!(!s.texts().concat().contains("not for the platform"));
+}
+
 /// What the bridge's endpoint would decide for each kind of export of one of `author`'s messages
 /// that its own policy allows everywhere.
 async fn exports(
@@ -1060,6 +1115,44 @@ async fn a_stable_opt_in_is_published_again_before_its_projection_goes_stale() {
     let report = s.bridge.mirror_pass(&registration).await.unwrap();
     assert_eq!(report.posted, 1, "{report:?}");
     assert_eq!(s.texts().len(), 2);
+}
+
+tokio::task_local! {
+    /// What the first reading of [`PassClock`] in a pass says.
+    static BEGAN: std::cell::Cell<Option<rtk_types::Timestamp>>;
+}
+/// The system clock, except that the first reading in a pass under [`BEGAN`] is that pass's start.
+struct PassClock;
+impl rtk_env::Clock for PassClock {
+    fn now(&self) -> rtk_types::Timestamp {
+        BEGAN
+            .try_with(std::cell::Cell::take)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| rtk_env::SystemClock.now())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_opt_in_that_arrives_during_a_pass_counts_for_the_message_after_it() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::with_clock(Arc::new(PassClock)).await;
+    let registration = s.adopted().await;
+    // Longer ago than the date of an opt-in may lie ahead, so only a later reading finds it.
+    let before = rtk_env::Clock::now(&PassClock)
+        .checked_sub(DurationMs::from_mins(10))
+        .unwrap();
+    s.bob_opts_in().await;
+    s.says(&s.bob, &s.b, "opted in and wrote at once").await;
+    let report = BEGAN
+        .scope(
+            std::cell::Cell::new(Some(before)),
+            s.bridge.mirror_pass(&registration),
+        )
+        .await
+        .unwrap();
+    assert_eq!((report.posted, report.withheld), (1, 0), "{report:?}");
+    assert_eq!(s.texts(), ["opted in and wrote at once"]);
 }
 
 /// One adoption that stops at `boundary`, as a crash or a failed publication would stop it,

@@ -42,6 +42,14 @@ fn expected_entry(ctx: &crate::endpoint::Ctx<'_>) -> Result<KtEntry> {
 /// it answers.
 fn expect(ctx: &crate::endpoint::Ctx<'_>, expected: &KtEntry) -> Result<()> {
     if let Some(mut status) = ctx.tx.get::<TransparencyStatus>(kind::SINGLETON, STATUS)? {
+        let mut accepted = Vec::new();
+        for alert in &status.alerts {
+            if let MonitorAlert::UnexpectedRecoveryKey { key, .. } = alert
+                && crate::first_code::is_accepted(ctx, *key)?
+            {
+                accepted.push(*key);
+            }
+        }
         status.alerts.retain(|alert| match alert {
             MonitorAlert::UnexpectedDevice(device) => !expected.devices.contains(device),
             MonitorAlert::UnexpectedCustodianKey(key) => !expected.custodian_keys.contains(key),
@@ -52,13 +60,12 @@ fn expect(ctx: &crate::endpoint::Ctx<'_>, expected: &KtEntry) -> Result<()> {
             MonitorAlert::UnexpectedAttribute(attribute) => {
                 !expected.attributes.contains(attribute)
             }
+            MonitorAlert::UnexpectedRecoveryKey { key, .. } => !accepted.contains(key),
         });
         if status.state == MonitorState::Alert && status.alerts.is_empty() {
-            let fresh = crate::facts::marks(ctx.tx)?.kt_at.is_some_and(|at| {
-                ctx.now
-                    .checked_since(at)
-                    .is_some_and(|age| age <= rtk_types::defaults::KT_MAX_STALENESS)
-            });
+            let fresh = crate::facts::marks(ctx.tx)?
+                .kt_at
+                .is_some_and(|at| at.is_fresh(ctx.now, rtk_types::defaults::KT_MAX_STALENESS));
             status.state = if fresh {
                 MonitorState::Fresh
             } else {
@@ -70,9 +77,13 @@ fn expect(ctx: &crate::endpoint::Ctx<'_>, expected: &KtEntry) -> Result<()> {
     ctx.tx.put(kind::SINGLETON, EXPECTED, expected)
 }
 
-/// Take exactly `alerts`, which a ceremony approved, into the expected entry. One that is no
-/// longer raised leaves nothing to approve.
-pub(crate) fn accept(ctx: &crate::endpoint::Ctx<'_>, alerts: &[MonitorAlert]) -> Result<()> {
+/// Take exactly `alerts`, which a ceremony on `device` approved, into the expected entry. One that is
+/// no longer raised leaves nothing to approve.
+pub(crate) fn accept(
+    ctx: &crate::endpoint::Ctx<'_>,
+    alerts: &[MonitorAlert],
+    device: rtk_types::DeviceId,
+) -> Result<()> {
     let raised = raised(ctx.tx)?;
     if alerts.is_empty() || alerts.iter().any(|alert| !raised.contains(alert)) {
         return Err(Outcome::NotFound.into());
@@ -86,6 +97,9 @@ pub(crate) fn accept(ctx: &crate::endpoint::Ctx<'_>, alerts: &[MonitorAlert]) ->
                 expected.controller_set = controller_set;
             }
             MonitorAlert::UnexpectedAttribute(attribute) => expected.attributes.push(attribute),
+            MonitorAlert::UnexpectedRecoveryKey { key, .. } => {
+                crate::first_code::accept(ctx, key, device)?;
+            }
         }
     }
     expect(ctx, &expected)
@@ -108,13 +122,29 @@ pub(crate) fn raised(tx: &Tx<'_>) -> Result<Vec<MonitorAlert>> {
         .unwrap_or_default())
 }
 
+/// Raise an alert about a first recovery code, in the place of an earlier one about the same.
+pub(crate) fn raise(ctx: &crate::endpoint::Ctx<'_>, alert: MonitorAlert) -> Result<()> {
+    let code = |alert: &MonitorAlert| match alert {
+        MonitorAlert::UnexpectedRecoveryKey { key, .. } => Some(*key),
+        _ => None,
+    };
+    let mut status = status(ctx)?;
+    status.alerts.retain(|held| code(held) != code(&alert));
+    status.alerts.push(alert);
+    if status.state != MonitorState::Contradicted {
+        status.state = MonitorState::Alert;
+    }
+    ctx.tx.put(kind::SINGLETON, STATUS, &status)
+}
+
 /// The name an alert is approved by.
 pub fn alert_id(alert: &MonitorAlert) -> Result<String> {
     let digest = rtk_proto::tagged_digest("ratatoskr.kt-alert", alert)?;
     Ok(data_encoding::HEXLOWER.encode(&digest[..16]))
 }
 
-/// What an alert found in key transparency under this principal's name, for its owner.
+/// What an alert found in key transparency or the identity journal under this principal's name, for
+/// its owner.
 pub fn describe_alert(alert: &MonitorAlert) -> String {
     match alert {
         MonitorAlert::UnexpectedDevice(device) => format!(
@@ -134,6 +164,24 @@ pub fn describe_alert(alert: &MonitorAlert) -> String {
             ..
         } => format!("controller set {set:?}"),
         MonitorAlert::UnexpectedAttribute(attribute) => format!("attribute {attribute:?}"),
+        MonitorAlert::UnexpectedRecoveryKey {
+            key,
+            counts,
+            recorded_at,
+        } => {
+            let key = data_encoding::HEXLOWER.encode(&key.to_bytes());
+            let then = if *counts {
+                format!(
+                    "Nobody confirmed it on a device of yours yet, and it is the code that counts for this identity: a recovery with it takes effect after 72 hours. Find out first whether it is yours. It is if `rtkd device check-code --key {key}`, on a computer of your own where no agent runs, says that it is the code on your paper, or if you know that your first computer was put back from a copy older than the code.\nIf it is yours: 1. Link a device that your agents cannot reach with `rtk enroll --add-device`, unless you have one. 2. Accept the code with `rtk device accept-alerts`, and confirm it on that device. If you do not have it on paper, you cannot recover with it, and there is no other: if you then lose every device, your organization has to issue you a new identity.\nIf it is not yours, somebody else has had the key of your first computer. Do not accept the code. 1. Link a device of yours with `rtk enroll --add-device`. If that is refused because there is one that you never linked, somebody else decides for this identity, and step 2 does not help: go on with step 3. 2. Give your first computer a new key with `rtk device rotate`. 3. Object to every recovery that you did not begin: `rtk` then tells you how. 4. Ask whoever runs your organization to issue this identity anew"
+                )
+            } else {
+                "It counts for nobody, because another code or a further device stood in the journal before it. If you did not make it, somebody else has the key of this identity's first device: remove that device with `rtk device revoke` on another one of yours, and link another one first if you have none".to_owned()
+            };
+            format!(
+                "recovery code with the key {key}, recorded in the identity journal at {}, which the device that reports this did not make. {then}",
+                recorded_at.rfc3339()
+            )
+        }
     }
 }
 

@@ -222,9 +222,8 @@ impl<T: PlatformTransport> Bridge<T> {
 
     /// One outbound pass for one attachment. Errors are for this attachment only.
     pub async fn mirror_pass(&self, registration: &Registration) -> Result<MirrorReport> {
-        let now = self.clock.now();
         self.sync(registration).await?;
-        drop(registration.admit(now).await?);
+        drop(registration.admit(self.clock.now()).await?);
         let mut report = MirrorReport::default();
         let id = registration.config().id;
         if !self.ready(id).await? {
@@ -278,7 +277,7 @@ impl<T: PlatformTransport> Bridge<T> {
             .map_err(mapped)?;
         for row in rows {
             let outcome = if self.bridged(&row, me, info.main_thread) {
-                self.deliver(registration, &row, now, relay.as_ref(), &mut report)
+                self.deliver(registration, &row, relay.as_ref(), &mut report)
                     .await
             } else {
                 Ok(())
@@ -316,14 +315,14 @@ impl<T: PlatformTransport> Bridge<T> {
         &self,
         registration: &Registration,
         row: &MessageFacts,
-        now: Timestamp,
         relay: Option<&RelayKey>,
         report: &mut MirrorReport,
     ) -> Result<()> {
         let config = registration.config();
-        let Some((delivery, placeholder)) = self.plan(registration, row, now).await? else {
+        let Some((delivery, placeholder)) = self.plan(registration, row).await? else {
             return Ok(());
         };
+        let now = self.clock.now();
         let delivery = self.sealed(registration, delivery, relay, now)?;
         // One message of the approval's reach, however often this one is retried.
         registration.spend(row.message).await?;
@@ -372,7 +371,6 @@ impl<T: PlatformTransport> Bridge<T> {
         &self,
         registration: &Registration,
         row: &MessageFacts,
-        now: Timestamp,
     ) -> Result<Option<(Delivery, bool)>> {
         let config = registration.config();
         let secret = row.kind == Kind::Secret;
@@ -464,7 +462,9 @@ impl<T: PlatformTransport> Bridge<T> {
             },
             authorization,
             &projections,
-            now,
+            // Read after the opt-in: one that arrived during this pass is dated after its start,
+            // and would count as none.
+            self.clock.now(),
         ) {
             Ok(delivery) => {
                 let placeholder = !delivery.carries_content();

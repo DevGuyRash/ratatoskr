@@ -408,7 +408,11 @@ async fn leave(gateway: &GatewayService, space: SpaceId) {
     let asked = gateway.ask("call", &["space.leave", &input]);
     assert_eq!(asked.unwrap_err().0, "leave-pending");
     until("the gateway has left", || {
-        gateway.ask("call", &["space.leave", &input]).is_ok()
+        let asked = gateway.ask("call", &["space.leave", &input]);
+        if let Err((outcome, reason)) = &asked {
+            assert_eq!(outcome, "leave-pending", "{reason}");
+        }
+        asked.is_ok()
     })
     .await;
 }

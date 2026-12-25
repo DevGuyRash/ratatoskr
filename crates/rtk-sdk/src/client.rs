@@ -217,7 +217,7 @@ impl ClientStatus {
     /// of the broker's record of this device itself does not show here: the requests that bring the
     /// two together again need the session, and until a person takes that loss the outbox holds
     /// every message.
-    fn in_session(&self) -> bool {
+    pub fn in_session(&self) -> bool {
         matches!(
             self,
             ClientStatus::Connected { .. } | ClientStatus::BrokerRegressed { .. }
@@ -314,7 +314,7 @@ impl BrokerClient {
     /// signature and monotonic-head checks through the SDK's existing feed evaluator.
     pub async fn refresh_authority(&self) -> Result<()> {
         self.synchronize_burns().await?;
-        crate::secret_gate::refresh_authority(&self.endpoint, self, true)
+        crate::secret_gate::refresh_authority(&self.endpoint, self)
             .await
             .map(drop)
     }
@@ -323,7 +323,7 @@ impl BrokerClient {
     /// revocation, burn and KT heads in one round trip, and the burn feed's own replay only when
     /// a burn is waiting for it.
     pub async fn refresh_use_authority(&self) -> Result<()> {
-        if crate::secret_gate::refresh_authority(&self.endpoint, self, false).await? {
+        if crate::secret_gate::refresh_authority(&self.endpoint, self).await? {
             self.synchronize_burns().await?;
         }
         Ok(())
@@ -630,6 +630,44 @@ impl BrokerClient {
             // Say what it waits for: a broker that answers does not help it.
             (Err(_), OutboxStatus::Held(outcome)) => Err(SdkError::Outcome(outcome)),
             (accepted, _) => accepted,
+        }
+    }
+
+    /// Wait until this device has applied everything that the sequencer has of `space` when it answers.
+    /// `timed-out` after `timeout`.
+    pub async fn read_through(&self, space: SpaceId, timeout: Duration) -> Result<()> {
+        let mut changes = self.endpoint.changes();
+        tokio::time::timeout(timeout, async {
+            loop {
+                let applied = self.endpoint.space_info(space).await?.cursor;
+                if self.is_last(space, applied, timeout).await? {
+                    return Ok(());
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(250), changes.changed()).await;
+            }
+        })
+        .await
+        .unwrap_or(Err(SdkError::Outcome(Outcome::TimedOut)))
+    }
+
+    /// Whether the sequencer has nothing for this device in `space` after `seq`.
+    async fn is_last(&self, space: SpaceId, mut seq: Seq, timeout: Duration) -> Result<bool> {
+        loop {
+            let read = CursorRead {
+                space,
+                after: seq,
+                max: 256,
+            };
+            match self.request::<_, CursorEnd>(&read, timeout).await {
+                Ok(end) if end.through <= seq => return Ok(true),
+                // What lies between is not for this device.
+                Ok(end) => seq = end.through,
+                // An item comes before the end. The session delivers it as well.
+                Err(SdkError::Proto(rtk_proto::ProtoError::UnexpectedOperation)) => {
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
 
@@ -1196,6 +1234,9 @@ async fn recv_within<T: FrameTransport>(transport: &mut T, deadline: Duration) -
         .map_err(|_| SdkError::Outcome(Outcome::TimedOut))??;
     if frame.is::<Refused>() {
         return Err(SdkError::Outcome(frame.open::<Refused>()?.outcome));
+    }
+    if frame.is::<Overloaded>() {
+        return Err(SdkError::Outcome(Outcome::Overloaded));
     }
     if frame.is::<SessionClose>() {
         return Err(SdkError::Outcome(

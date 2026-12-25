@@ -125,6 +125,9 @@ impl Walk {
             } => self
                 .set
                 .rotate_recovery_key(rotation.clone(), *device_signature, signer),
+            // The set began with the first code: the first device registers it here itself
+            // ([`Authority::bind_recovery_signer`]) before it journals it.
+            DeviceSetChange::RecoveryBound { .. } => return,
         };
         if applied.is_ok() {
             self.changes.push(PlacedChange {

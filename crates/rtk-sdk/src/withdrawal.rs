@@ -56,7 +56,7 @@ pub(crate) fn require_mandatory(tx: &Tx<'_>) -> Result<()> {
 /// this endpoint belongs to.
 fn apply(ctx: &mut Ctx<'_>, signed: &Signed<CapabilityWithdrawal>) -> Result<bool> {
     let mut current = withdrawals(ctx.tx)?;
-    let fresh = current.apply(signed, &ctx.inner.trust.release_signers, ctx.now)?;
+    let fresh = current.apply(signed, &ctx.inner.trust.release_signers)?;
     if fresh {
         ctx.tx.put(kind::SINGLETON, WITHDRAWALS, &current)?;
         crate::identity_journal::broadcast(ctx, CONTROL, &rtk_codec::to_vec(signed)?)?;

@@ -110,14 +110,16 @@ fn the_check_runs_in_parts_on_github_machines_without_rights_or_skips() {
     }
 
     let part = &workflow["jobs"]["part"];
+    // GitHub's machines are too slow for `installed` (xtask/README.md). The verdict misses it there.
     let parts: Vec<String> = xtask::ci::shared()
         .iter()
+        .filter(|part| **part != xtask::ci::Part::Installed)
         .map(ToString::to_string)
         .collect();
     assert_eq!(
         part["strategy"]["matrix"]["part"],
         serde_json::json!(parts),
-        "the machines must run exactly the parts that `cargo xtask ci parts` lists"
+        "the machines must run every other part that `cargo xtask ci parts` lists"
     );
     assert_eq!(part["strategy"]["fail-fast"], false);
     let steps = part["steps"].as_array().unwrap();

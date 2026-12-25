@@ -529,6 +529,25 @@ impl PrincipalFacts {
         }
     }
 
+    /// Who hears of a first recovery code learns it from the journal (`crate::first_code`), one member
+    /// after the other. So facts without one say nothing against the one held, and facts that name one
+    /// where none is held are taken without it. Where a device or a later code rests on it, they are
+    /// left as they are, for [`record`] to refuse until the journal is read.
+    fn keep_first_code(&mut self, held: &Self) {
+        let unnamed = self.recovery_key.is_none() && self.recovery_binding.is_none();
+        let rests_on_it = !self.recovery_changes.is_empty()
+            || self.chain.iter().any(|entry| {
+                matches!(
+                    entry.certificate.statement.admitted_by,
+                    rtk_proto::Admitter::RecoverySigner(_)
+                )
+            });
+        if unnamed || (held.recovery_key.is_none() && !rests_on_it) {
+            self.recovery_key = held.recovery_key;
+            self.recovery_binding = held.recovery_binding.clone();
+        }
+    }
+
     pub(crate) fn device_history(&self) -> DeviceHistory {
         DeviceHistory {
             chain: self.chain.clone(),
@@ -608,7 +627,12 @@ impl PrincipalFacts {
                     .retain(|held| held.rotation != *rotation);
                 self.recovery_changes.len() != before
             }
-            DeviceSetChange::KeyRotated { .. } => false,
+            DeviceSetChange::KeyRotated { rotation, .. } => {
+                let before = self.rotations.len();
+                self.rotations.retain(|held| held.rotation != *rotation);
+                self.rotations.len() != before
+            }
+            DeviceSetChange::RecoveryBound { .. } => false,
         }
     }
 
@@ -1349,6 +1373,9 @@ fn record_verified(
         }
         old => old,
     };
+    if let Some(old) = &old {
+        facts.keep_first_code(old);
+    }
     for proof in &facts.kt {
         if proof.checkpoint.head().origin != log.kt.origin
             || proof.checkpoint.head() != &proof.lookup.head
@@ -1821,12 +1848,17 @@ fn apply_heads(
 ) -> Result<()> {
     let sequencer = from.map_or(ctx.inner.trust.broker, |partner| partner.key);
     let feeds = signed.verify(&sequencer)?.clone();
-    if feeds.revocation_head.is_some_and(|(_, at)| at > ctx.now)
-        || feeds.burn_head.is_some_and(|(_, at)| at > ctx.now)
-        || feeds.kt_at.is_some_and(|at| at > ctx.now)
-        || feeds.kt_at.is_some() != feeds.kt_head.is_some()
-    {
+    if feeds.kt_at.is_some() != feeds.kt_head.is_some() {
         return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+    }
+    if [feeds.revocation_head, feeds.burn_head]
+        .into_iter()
+        .map(|head| head.map(|(_, at)| at))
+        .chain([feeds.kt_at])
+        .flatten()
+        .any(|at| at.is_ahead_of(ctx.now))
+    {
+        return Err(SdkError::ClocksApart);
     }
     let mut marks = match from {
         None => marks(ctx.tx)?,
@@ -1880,10 +1912,7 @@ fn apply_heads(
         // witnesses cosigned while that one counts: the label of a space rests on them (§7.6), and
         // it would fall at every regular read of these feeds.
         let witnessed = marks.kt_witnesses > 0
-            && marks.kt_at.is_some_and(|at| {
-                at <= ctx.now
-                    && ctx.now.saturating_since(at) <= rtk_types::defaults::KT_MAX_STALENESS
-            });
+            && within(marks.kt_at, ctx.now, rtk_types::defaults::KT_MAX_STALENESS);
         if !witnessed {
             marks.kt = Some(kt);
             // A replay proves only the original observation; receiving it again adds no freshness.
@@ -1899,6 +1928,9 @@ fn apply_heads(
         &kept_at(MARKS, from.map(|partner| partner.org)),
         &marks,
     )?;
+    if from.is_none() && feeds.revocation_head.is_some() && feeds.burn_head.is_some() {
+        crate::rejoin::feeds_read(ctx.tx)?;
+    }
     for tombstone in feeds.tombstones {
         if let Some(notice) = verify_tombstone(ctx, &tombstone)? {
             ctx.tx.put(
@@ -1934,12 +1966,7 @@ pub(crate) fn require_fresh_authority(tx: &Tx<'_>, now: Timestamp) -> Result<()>
 /// checked, and the broker's own word on it is in the same feeds.
 pub(crate) fn authority_due(tx: &Tx<'_>, now: Timestamp) -> Result<bool> {
     let marks = marks(tx)?;
-    Ok(feeds_due(&marks, now)
-        || !within(
-            marks.kt_at,
-            now,
-            rtk_types::defaults::KT_MAX_STALENESS.as_millis(),
-        ))
+    Ok(feeds_due(&marks, now) || !within(marks.kt_at, now, rtk_types::defaults::KT_MAX_STALENESS))
 }
 
 /// [`authority_due`] for what the partner's broker `at` says about its spaces.
@@ -1947,12 +1974,13 @@ pub(crate) fn partner_due(tx: &Tx<'_>, now: Timestamp, at: &Partner) -> Result<b
     Ok(feeds_due(&partner_marks(tx, at)?, now))
 }
 
-fn within(at: Option<Timestamp>, now: Timestamp, bound: u64) -> bool {
-    at.is_some_and(|at| at <= now && now.saturating_since(at).as_millis() <= bound)
+fn within(at: Option<Timestamp>, now: Timestamp, bound: rtk_types::DurationMs) -> bool {
+    at.is_some_and(|at| at.is_fresh(now, bound))
 }
 
 fn feeds_due(marks: &Marks, now: Timestamp) -> bool {
-    let half = |bound: rtk_types::DurationMs| bound.as_millis() / 2;
+    let half =
+        |bound: rtk_types::DurationMs| rtk_types::DurationMs::from_millis(bound.as_millis() / 2);
     !within(
         marks.revocation.map(|(_, at)| at),
         now,
@@ -1993,12 +2021,17 @@ fn feeds_fresh(marks: &Marks, now: Timestamp) -> bool {
     within(
         marks.revocation.map(|(_, at)| at),
         now,
-        rtk_types::defaults::REVOCATION_FEED_FRESHNESS.as_millis(),
+        rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
     ) && within(
         marks.burn.map(|(_, at)| at),
         now,
-        rtk_types::defaults::BURN_SYNC_MAX_STALENESS.as_millis(),
+        rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
     )
+}
+
+/// Whether what the own broker's feeds said when they were read just now is too old to act on already.
+pub(crate) fn read_too_old(ctx: &Ctx<'_>) -> Result<bool> {
+    Ok(!feeds_fresh(&marks(ctx.tx)?, ctx.now))
 }
 
 pub(crate) fn fresh_authority_marks(tx: &Tx<'_>, now: Timestamp) -> Result<Marks> {
@@ -2008,12 +2041,8 @@ pub(crate) fn fresh_authority_marks(tx: &Tx<'_>, now: Timestamp) -> Result<Marks
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     let marks = marks(tx)?;
-    let fresh = feeds_fresh(&marks, now)
-        && within(
-            marks.kt_at,
-            now,
-            rtk_types::defaults::KT_MAX_STALENESS.as_millis(),
-        );
+    let fresh =
+        feeds_fresh(&marks, now) && within(marks.kt_at, now, rtk_types::defaults::KT_MAX_STALENESS);
     if !fresh || crate::rejoin::rejoin_state(tx)?.resync_pending {
         tracing::info!(target: "rtk_sdk", "refused an effect-starting action under stale authority");
         return Err(SdkError::Outcome(Outcome::PolicyInputStale));

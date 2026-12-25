@@ -421,7 +421,7 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     .await
     .unwrap();
     staged(&plan, &fresh()).await;
-    person.client.stop().await.unwrap();
+    sdk::stopped(&person.client).await;
     let reply = revoke(&person, away).await;
     assert!(
         matches!(
@@ -488,6 +488,58 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
         Some(Outcome::DeclinedByRecipientPolicy)
     );
 
+    // ---- Somebody takes the person out while they are leaving: they have left (§7.11, §12.4) ----
+    let other = team(&world, &person, &[&b]).await;
+    confer(&person, &person, other, &["secret:create", "secret:share"]).await;
+    confer(&person, &b, other, &["secret:use", "space:admin"]).await;
+    let metadata = credential(other, VALUE_LEN, &[(who(&b), 2)], &[]);
+    let plan = put(&person, metadata).await.unwrap();
+    let taken = give(&person, &phone, plan, &fresh()).await;
+    eventually("the secret in the other space", || async {
+        b.remaining(taken).await == Some(2)
+    })
+    .await;
+    // The daemon looked at the space and noted the end of the secret, and stops there for a while.
+    const NOTED: &str = "secret.end.written";
+    let ends = || {
+        let ends = std::fs::read_dir(person.state.path().join("secret-ends"));
+        ends.unwrap().count()
+    };
+    let before = ends();
+    rtk_env::failpoints::set(NOTED, rtk_env::failpoints::Action::Sleep(10_000));
+    let asked = SpaceLeaveRequest {
+        space: other,
+        leave_unadministered: true,
+    };
+    let (left_there, ()) = tokio::join!(person.daemon.call::<ops::SpaceLeave>(&asked), async {
+        eventually("the end that is noted", || async { ends() > before }).await;
+        let removal = RemoveRequest {
+            space: other,
+            principal: who(&person),
+            device: None,
+        };
+        let removed = b.daemon.call::<ops::SpaceRemove>(&removal).await.reply;
+        assert!(matches!(removed, Reply::Completed { .. }), "{removed:?}");
+        eventually("the removal at the person's device", || async {
+            let info = person.endpoint().space_info(other).await.unwrap();
+            info.state == rtk_sdk::SpaceState::Removed
+        })
+        .await;
+    });
+    rtk_env::failpoints::remove(NOTED);
+    assert!(
+        matches!(
+            &left_there.reply,
+            Reply::Completed { result } if result.ended_secrets == 1
+        ),
+        "{:?}",
+        left_there.reply
+    );
+    eventually("the end of the secret in the other space", || async {
+        b_custodian.explain(taken).await.unwrap().burned
+    })
+    .await;
+
     // ---- Whoever leaves ends what they gave first, while the space's journal still takes it ----
     let leaving = person
         .daemon
@@ -504,7 +556,7 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
                 outcome: Outcome::LeavePending,
                 reason: Some(reason),
                 ..
-            } if reason.contains("2 secrets you shared")
+            } if reason.contains("3 secrets you shared")
         ),
         "{leaving:?}"
     );

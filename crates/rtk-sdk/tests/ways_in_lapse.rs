@@ -33,7 +33,8 @@ async fn a_consent_that_runs_out_under_way_admits_nobody_and_stops_nobody() {
     let JoinDecision::Offer(offer) = decided.unwrap() else {
         panic!("her manifest allows it");
     };
-    world.client.stop().await.unwrap();
+    // Only queued: a session still ending would send it, and the clock below never reaches the retry.
+    common::stopped(&world.client).await;
     let pending = alice.admit(*offer).await.unwrap();
     clock.advance(DurationMs::from_mins(61));
 

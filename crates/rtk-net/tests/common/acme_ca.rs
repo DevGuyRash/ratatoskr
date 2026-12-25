@@ -24,6 +24,8 @@ pub struct AcmeCa {
     pub orders: Arc<AtomicUsize>,
     pub issued: Arc<Mutex<Vec<u8>>>,
     pub events: tokio::sync::mpsc::Receiver<&'static str>,
+    /// Each connection and request, and how long after the start it came by the machine's clock.
+    asked: Arc<Mutex<Vec<(std::time::Duration, String)>>>,
     stop: CancellationToken,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -37,10 +39,13 @@ impl AcmeCa {
         let issued = Arc::new(Mutex::new(Vec::new()));
         let stop = CancellationToken::new();
         let (tx, events) = tokio::sync::mpsc::channel(32);
+        let asked = Arc::new(Mutex::new(Vec::new()));
         let task = {
             let mode = mode.clone();
             let orders = orders.clone();
             let issued = issued.clone();
+            let log = asked.clone();
+            let begun = std::time::Instant::now();
             let stopped = stop.clone();
             let acceptor = tokio_rustls::TlsAcceptor::from(ca.server());
             let issuer = ca.issuer.clone();
@@ -51,6 +56,9 @@ impl AcmeCa {
                 let mut identifiers = std::collections::BTreeSet::new();
                 loop {
                     let socket = tokio::select! { () = stopped.cancelled() => break, value = listener.accept() => value.unwrap().0 };
+                    let note =
+                        |what: &str| log.lock().unwrap().push((begun.elapsed(), what.to_owned()));
+                    note("connection");
                     let operation = async {
                         let Ok(mut tls) = acceptor.accept(socket).await else {
                             return;
@@ -59,6 +67,7 @@ impl AcmeCa {
                             return;
                         };
                         let path = headers.split_whitespace().nth(1).unwrap();
+                        note(path);
                         let mut status = 200;
                         let mut location = None;
                         let value = match path {
@@ -225,20 +234,24 @@ impl AcmeCa {
             orders,
             issued,
             events,
+            asked,
             stop,
             task: Some(task),
         }
     }
     pub async fn event(&mut self, expected: &str) {
-        tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(90), async {
             loop {
                 if self.events.recv().await.expect("CA remains running") == expected {
                     break;
                 }
             }
-        })
-        .await
-        .expect("ACME event deadline");
+        });
+        if event.await.is_err() {
+            let asked = self.asked.lock().unwrap();
+            let last = &asked[asked.len().saturating_sub(20)..];
+            panic!("ACME event deadline: no {expected:?}, the CA was last asked {last:?}");
+        }
     }
     pub async fn shutdown(mut self) {
         self.stop.cancel();

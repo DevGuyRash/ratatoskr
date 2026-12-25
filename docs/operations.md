@@ -162,7 +162,7 @@ A name is not listed anywhere: whoever knows it can look it up, and nobody can l
 
 ### A second computer for the same person
 
-A person can use a further computer that reads and writes as them. This is **not** the device that decides for them, and it needs one: link that first ([second device](../crates/rtkd-core/README.md#second-device)). The whole way has not been seen passing in a test yet. The steps are rough, and long texts have to be carried by hand. Below, *first* is the computer they have, *new* the further one, and *phone* the device that decides.
+A person can use a further computer that reads and writes as them. This is **not** the device that decides for them, and it needs one: link that first ([second device](../crates/rtkd-core/README.md#second-device)). [A test](../crates/rtk-e2e/tests/secret_second_device.rs) walks steps 2 to 8 with the built programs, all on one machine. The steps are rough, and long texts have to be carried by hand. Below, *first* is the computer they have, *new* the further one, and *phone* the device that decides.
 
 1. **New:** `rtk connect connection.toml --fingerprint '…'`, with the file and fingerprint of the same server.
 2. **First:** ask for an invitation, and carry the `invitation` from the answer to the new computer.
@@ -196,7 +196,9 @@ If a step says that a proposal has expired or is not valid yet, compare the cloc
 
 ### Secrets on a machine of their own
 
-On an ordinary installation every program of your account can read what the agents there use. On Linux a [system install](../crates/rtkd-core/README.md#linux-system-install) keeps such secrets away from them. A custodian on another machine is written for that too, and this version does not offer it.
+On an ordinary installation every program of your account can read what the agents there use. On Linux a [system install](../crates/rtkd-core/README.md#linux-system-install) keeps such secrets away from them. So does a custodian on another machine: [set one up and put a secret into it](../crates/rtkd-core/README.md#custodian-on-another-machine).
+
+A system update that removes the image of the running kernel, as Arch Linux does, stops veiled uses there: they answer only the error symbol `1`, or `capability-absent` once the custodian was restarted. Restarting the computer ends that.
 
 ### Forward calls for others
 
@@ -271,6 +273,8 @@ Most things renew themselves while the daemon of whoever holds them runs now and
 | Tries to send a message the server does not answer | 24 hours | By itself: the next connection that finds the message missing sends it again |
 
 Credentials (30 days) are renewed when 10 days are left.
+
+**Keep every computer's clock within a minute of the server's.** With a smaller difference, joining the organization takes up to a minute longer, and [a few steps](FOLLOWUPS.md#clocks-and-long-absence) have to be done again a little later. More than a minute behind the server, or more than five minutes ahead of it, whatever needs the server's latest news is refused with `policy-input-stale`. A command that has just asked the server for them, such as `rtk handling begin`, names the clocks as the reason; others only say that this device has not heard the latest. Between one and five minutes ahead nothing here warns you, but others may refuse what this computer dates. `rtk daemon status` shows a difference of the clocks as it was when the daemon last connected. Set the clock right and repeat the command.
 
 **Keep the server's clock right,** and check it before `rtkd server init`. If somebody changes their devices or keys while it is more than an hour off, and changes them again after it was set right, their identity can stop working, and nothing repairs it ([details](FOLLOWUPS.md#clocks-and-long-absence)).
 

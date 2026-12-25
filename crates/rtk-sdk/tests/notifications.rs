@@ -514,15 +514,16 @@ async fn a_space_can_forbid_notify_even_when_the_recipient_allows_its_posture() 
         )
         .await
         .unwrap();
-    assert_eq!(
-        member
-            .endpoint
-            .check_notify_registration(space, "email".into())
-            .await
-            .unwrap_err()
-            .outcome(),
-        rtk_types::Outcome::PolicyDenied
-    );
+    let refused = member
+        .endpoint
+        .check_notify_registration(space, "email".into())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), rtk_types::Outcome::PolicyDenied);
+    assert!(matches!(
+        refused,
+        rtk_sdk::SdkError::NotifyRefused(rtk_sdk::NotifyRefused::Space)
+    ));
 }
 
 /// §6.6: a sequencer that cannot say for now how a quorum stands is asked again soon. Nothing else

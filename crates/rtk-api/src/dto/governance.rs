@@ -133,6 +133,37 @@ pub struct DaemonStatus {
     /// trusted. Absent while it counts, or none is installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partners_refused: Option<PartnersRefused>,
+    /// First recovery codes that the identity journal of an agent of this installation names and
+    /// that were not made here (PRD §4.6, §7.6). `device.alerts` lists them too. Absent while there
+    /// are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub foreign_codes: Vec<ForeignRecoveryCode>,
+    /// Those of them that were accepted since, for good: an agent could have linked a device of its
+    /// own and accepted one there (PRD §20.1). Absent while there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted_codes: Vec<AcceptedRecoveryCode>,
+}
+
+/// A first recovery code that this installation did not make for its identity `principal`, and that
+/// was accepted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AcceptedRecoveryCode {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    /// Which one, when, on which device, and what to do if that was somebody else, in words for a
+    /// person.
+    pub description: String,
+}
+
+/// A first recovery code that this installation did not make for its identity `principal`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ForeignRecoveryCode {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    /// The name `device.accept-alerts` approves it by.
+    pub alert: String,
+    /// What it is and who can do what, in words for a person.
+    pub description: String,
 }
 
 /// A space this device was taken out of, or whose server says so.
@@ -407,6 +438,21 @@ pub struct MemberRequest {
     pub space: SpaceId,
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
+}
+
+/// Remove a principal from a space, or one of its devices.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    /// Remove this device of the principal and leave its others in, as for one that `airlock.list`
+    /// says is not known to have joined.
+    #[schemars(with = "Option<Via<DeviceId>>")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceId>,
 }
 
 /// Invite a principal to a group space (§4.3).

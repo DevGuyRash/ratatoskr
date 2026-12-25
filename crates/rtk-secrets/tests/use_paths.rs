@@ -288,6 +288,46 @@ fn pass_through_requires_exact_controller_grant_and_records_reveal() {
     assert!(VerifiedControllerGrant::verify(&signed, &evidence, now()).is_err());
 }
 
+/// §25 D4: a grant is recorded as a reveal for an agent; a person keeps pass-through without one.
+/// Whoever the policy does not name gets neither.
+#[test]
+fn a_pass_through_grant_to_a_person_is_taken_and_reveals_to_no_agent() {
+    for (agent, named) in [(true, true), (false, true), (false, false)] {
+        let mut p = policy();
+        p.uses[0].class = UseClass::Mediated(MraClass::Mra4);
+        p.uses[0].form = UseForm::Contained {
+            form: ContainedForm::HttpHeader,
+            position: "Authorization".into(),
+            method: None,
+            path_prefix: None,
+        };
+        p.acknowledgments.reveal_equivalent = true;
+        p.recipients[0].agent = agent;
+        // The grant is to principal 2.
+        if !named {
+            p.recipients[0].principal = principal(9);
+        }
+        let mut rng = SeededRng::from_seed([2; 32]);
+        let key = SigningKey::generate(&mut rng, KeyClass::Session);
+        let issuer = CapabilityIssuer::from_bytes(&[5; 32]);
+        let holder = key.verifying_key().to_bytes();
+        let credential =
+            PolicyCredential::mint(p.clone(), &issuer, holder, now(), p.expires, &mut rng).unwrap();
+        let mut verification = verification(&key);
+        verification.caller_is_agent = agent;
+        verification.caller = p.recipients[0].principal;
+        let verified = credential
+            .verify(issuer.root().unwrap(), &verification)
+            .unwrap();
+        let granted = grant(&p, ControllerGrantKind::PassThrough);
+        let mut state = UseState::new(&p, now()).unwrap();
+        let recorded = state.record_pass_through_grant(&verified, &granted, now());
+        assert_eq!(recorded.is_ok(), named, "agent {agent}, named {named}");
+        assert_eq!(state.revealed_agents().contains(&principal(2)), agent);
+        assert_eq!(state.rotate_at_source(), agent);
+    }
+}
+
 #[test]
 fn contained_constraints_require_the_actual_request_before_spend() {
     let mut p = policy();

@@ -32,7 +32,8 @@ pub const MAX_WITHDRAWALS: usize = 4096;
 pub struct CapabilityWithdrawal {
     /// The withdrawn mechanism: a registered capability, or a bound-use adapter.
     pub capability: CapabilityId,
-    /// When the release signer withdrew it.
+    /// When the release signer says it withdrew it, for the operators to read. Nothing depends on
+    /// it: a withdrawal is in force from when an endpoint learns of it, whatever its clock says.
     pub withdrawn_at: Timestamp,
     /// Why, for the operators and the explain view.
     pub reason: String,
@@ -67,7 +68,6 @@ impl Withdrawals {
         &mut self,
         signed: &Signed<CapabilityWithdrawal>,
         release_signers: &[VerifyingKey],
-        now: Timestamp,
     ) -> Result<bool, PolicyError> {
         let statement = &signed.statement;
         if !release_signers.iter().any(|key| signed.verify(key).is_ok()) {
@@ -75,9 +75,6 @@ impl Withdrawals {
         }
         if statement.reason.trim().is_empty() || statement.reason.len() > MAX_WITHDRAWAL_REASON {
             return Err(PolicyError::Malformed);
-        }
-        if statement.withdrawn_at > now {
-            return Err(PolicyError::PolicyInputStale);
         }
         let id = statement.capability.as_str();
         let adapter = id

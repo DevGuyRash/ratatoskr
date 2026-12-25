@@ -3297,7 +3297,7 @@ async fn nobody_is_approved_while_a_policy_change_is_on_its_way() {
     })
     .await;
     // Offline, the change stays on its way.
-    world.client.stop().await.unwrap();
+    common::stopped(&world.client).await;
     let mut policy = alice.managed_policy(space).await.unwrap().policy;
     policy.join_mode = rtk_proto::JoinMode::InviteOnly;
     let base = alice.space_info(space).await.unwrap().policy_generation;

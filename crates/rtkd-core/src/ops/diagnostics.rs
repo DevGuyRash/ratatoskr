@@ -1712,6 +1712,10 @@ async fn preflight_other(
         }
         PreflightAction::Secret(secret) => {
             let metadata = &secret.metadata;
+            // What `secret.put` refuses a bridge.
+            let unbound = crate::secret_state::require_bound(runtime.enrolls_as(), false)
+                .err()
+                .map(|error| error.outcome());
             let mut channels = Vec::new();
             if !metadata.policy.bound_uses.is_empty() {
                 let peer = context
@@ -1748,7 +1752,7 @@ async fn preflight_other(
                 channels.push((
                     SecretMode::Contained,
                     Some(rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)),
-                    None,
+                    unbound.clone(),
                 ));
             }
             if !metadata.policy.veiled_uses.is_empty() {
@@ -1761,8 +1765,10 @@ async fn preflight_other(
                 channels.push((
                     SecretMode::Contained,
                     Some(rtk_types::UseClass::Veiled),
-                    matches!(t_cell, rtk_custodian::TCellStatus::Unavailable { .. })
-                        .then_some(Outcome::CapabilityAbsent),
+                    unbound.or(
+                        matches!(t_cell, rtk_custodian::TCellStatus::Unavailable { .. })
+                            .then_some(Outcome::CapabilityAbsent),
+                    ),
                 ));
             }
             if channels.is_empty() {
@@ -1818,12 +1824,9 @@ async fn preflight_other(
                         use_class: *class,
                         reveal_equivalent: *class
                             == Some(rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)),
-                        // An absent capability is refused before anything about who would
-                        // receive it, as the import refuses it.
-                        outcome: match grammar {
-                            Some(Outcome::CapabilityAbsent) => grammar.clone(),
-                            _ => result.err().or_else(|| grammar.clone()),
-                        },
+                        // A use that can be nobody's here is refused before anything about who
+                        // would receive it, as the import refuses it.
+                        outcome: grammar.clone().or(result.err()),
                     });
                 }
             }

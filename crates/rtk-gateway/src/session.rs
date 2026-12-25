@@ -11,7 +11,7 @@ use rtk_sdk::services::{
     types::{Generation, HasOutcome, Outcome},
 };
 use rtk_sdk::{
-    BrokerClient, Endpoint, EndpointConfig, StartupState, TrustAnchors, WssConnector,
+    BrokerClient, Endpoint, EndpointConfig, SdkError, StartupState, TrustAnchors, WssConnector,
     provision::Connection,
 };
 use std::{path::Path, sync::Arc, time::Duration};
@@ -172,7 +172,10 @@ pub(crate) async fn attach(
     client
         .refresh_authority()
         .await
-        .map_err(|e| Error::new(e.outcome(), "revocation and burn feeds unavailable"))?;
+        .map_err(|error| match error {
+            SdkError::ClocksApart => error.into(),
+            _ => Error::new(error.outcome(), "revocation and burn feeds unavailable"),
+        })?;
     client.register_endpoint_state().await?;
     // What its members and approvers were told has to hold here (§3.5). A gateway that was moved
     // to the host's side goes before it fetches what the space said while it was stopped.

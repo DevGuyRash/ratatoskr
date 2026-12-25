@@ -397,6 +397,7 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
         let member = roster.iter().find(|member| member.device == device);
         if issued_by_member(ctx, *message, device, member, &receipt)? {
             keep_receipt(ctx.tx, &receipt)?;
+            crate::contact::heard(ctx, message.space, device, message.seq)?;
         } else {
             tracing::warn!(target: "rtk_sdk", "dropped a receipt no member of its space signed");
         }

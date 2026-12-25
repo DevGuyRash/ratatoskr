@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use xtask::ci::{ALL_FEATURES_PACKAGES, Features, Part, Share};
+use xtask::ci::{ALL_FEATURES_PACKAGES, Part, Share};
 use xtask::{
     ci, claims, deps, evidence, forbid_unsafe, inventory, layouts, license, minimal, notices,
     package, provenance, reproduce, results, sans_io, secrets, supply, tiers, workspace,
@@ -131,7 +131,7 @@ fn run_ci() -> Step {
                 Part::Programs(_) => {
                     eprintln!("xtask ci: release blocked ({failure}), continuing with tests");
                 }
-                Part::Tests(_) | Part::AllFeatures(_) => {}
+                Part::Tests(_) | Part::Installed | Part::AllFeatures(_) => {}
             }
             failures.push(failure);
         }
@@ -178,8 +178,7 @@ fn run(part: Part, results: &std::path::Path) -> Step {
         }
         Part::Lint(share) => lint(share),
         Part::Programs(share) => build_programs(share, results),
-        Part::Tests(share) => run_tests(Features::Workspace, share, results),
-        Part::AllFeatures(share) => run_tests(Features::All, share, results),
+        Part::Tests(_) | Part::Installed | Part::AllFeatures(_) => run_tests(part, results),
     }
 }
 
@@ -278,13 +277,13 @@ fn build_programs(share: Share, results: &std::path::Path) -> Step {
     Ok(())
 }
 
-fn run_tests(features: Features, share: Share, results: &std::path::Path) -> Step {
+fn run_tests(part: Part, results: &std::path::Path) -> Step {
     // A copy, because the tests build this program again and replace it.
     let runner = workspace::target_dir(&workspace::root())
         .join(format!("xtask-runner{}", std::env::consts::EXE_SUFFIX));
     let own = std::env::current_exe().map_err(|e| e.to_string())?;
     std::fs::copy(own, &runner).map_err(|e| format!("cannot copy the test runner: {e}"))?;
-    ci::run_tests(features, share, results, &runner)
+    ci::run_tests(part, results, &runner)
 }
 
 /// Judge what every part left, and publish the evidence of the audited programs.

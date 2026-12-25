@@ -126,6 +126,19 @@ impl Timestamp {
         DurationMs(self.0.saturating_sub(earlier.0))
     }
 
+    /// Whether another machine dated this further ahead of `now` than the clocks of two machines may
+    /// differ ([`CLOCK_LEAD`](crate::defaults::CLOCK_LEAD)).
+    pub const fn is_ahead_of(self, now: Self) -> bool {
+        self.0 > now.saturating_add(crate::defaults::CLOCK_LEAD).0
+    }
+
+    /// Whether what another machine dated is recent enough to act on at `now`: no older than
+    /// `bound`, and not [ahead](Self::is_ahead_of). This is for a date that only says how fresh
+    /// something is. It never says which of two states is the newer one, or what was allowed when.
+    pub const fn is_fresh(self, now: Self, bound: DurationMs) -> bool {
+        !self.is_ahead_of(now) && now.saturating_since(self).0 <= bound.0
+    }
+
     /// The time as an RFC 3339 UTC timestamp with milliseconds, for a person or a feed to read.
     pub fn rfc3339(self) -> String {
         let secs = self.0 / 1_000;

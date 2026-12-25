@@ -1364,8 +1364,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                         device_signature,
                         signer,
                     } => set.rotate_recovery_key(rotation, device_signature, &signer)?,
-                    // A certificate is in the record.
-                    DeviceSetChange::Admitted { .. } => return Err(denied()),
+                    // A certificate and the first recovery code are in the record.
+                    DeviceSetChange::Admitted { .. } | DeviceSetChange::RecoveryBound { .. } => {
+                        return Err(denied());
+                    }
                 }
             }
         }

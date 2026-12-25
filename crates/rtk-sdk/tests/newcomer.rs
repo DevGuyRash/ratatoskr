@@ -1582,8 +1582,10 @@ async fn an_abandoned_policy_change_keeps_no_newcomer_out() {
     let before = t.broker.log(t.space).await.len();
     let e = BrokerClient::start(deputy.endpoint.clone(), t.broker.connector());
     e.connected(WAIT).await.unwrap();
+    // The change, and then the epoch of its own that the deputy starts in place of the lost commit.
+    // A removal made before that one is sequenced is refused as stale.
     eventually(&deputy.endpoint, || async {
-        t.broker.log(t.space).await.len() > before
+        t.broker.log(t.space).await.len() > before + 1
     })
     .await;
     t.caught_up(&all).await;
@@ -3548,14 +3550,13 @@ async fn a_right_its_holder_is_giving_up_admits_nobody() {
     };
     t.away().await;
     let less = write("hire", 1, &["role:edit"], &[t.bob.principal]);
-    t.bob
-        .endpoint
-        .write_role(t.space, less, RoleMutation::Edit)
-        .await
-        .unwrap();
+    let change = t.bob.endpoint.write_role(t.space, less, RoleMutation::Edit);
+    let change = change.await.unwrap();
     let refused = t.bob.endpoint.admit(*offer).await.unwrap_err();
     assert_eq!(refused.outcome(), Outcome::CasConflict);
     t.back().await;
+    let b = t.b.as_ref().unwrap();
+    b.wait_accepted(change, WAIT).await.unwrap();
     t.agree(&[&t.alice, &t.bob]).await;
     let (_dave, d) = t.digests_agree(10_224, &[&t.alice, &t.bob]).await;
     t.close(vec![c, d]).await;
@@ -3599,14 +3600,16 @@ async fn a_grant_its_holder_is_ending_admits_nobody() {
     };
     t.away().await;
     let same = write("editors", 1, &["role:edit"], &[t.bob.principal]);
-    t.bob
+    let change = t
+        .bob
         .endpoint
-        .write_role(t.space, same, RoleMutation::ReplaceAuthority)
-        .await
-        .unwrap();
+        .write_role(t.space, same, RoleMutation::ReplaceAuthority);
+    let change = change.await.unwrap();
     let refused = t.bob.endpoint.admit(*offer).await.unwrap_err();
     assert_eq!(refused.outcome(), Outcome::CasConflict);
     t.back().await;
+    let b = t.b.as_ref().unwrap();
+    b.wait_accepted(change, WAIT).await.unwrap();
     t.agree(&[&t.alice, &t.bob]).await;
     t.close(vec![c]).await;
 }

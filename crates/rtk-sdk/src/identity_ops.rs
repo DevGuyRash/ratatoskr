@@ -105,7 +105,7 @@ impl IdentityDecision {
             }
             Self::AcceptAlerts { alerts } => {
                 let mut text = format!(
-                    "Accept as added by principal {owner} what key transparency lists for it and this device did not add. If you did not add an entry yourself, do not confirm: somebody else may be acting as you.\n"
+                    "Accept as added by principal {owner} what key transparency or its identity journal lists for it and this device did not add. If you did not add an entry yourself, do not confirm: somebody else may be acting as you.\n"
                 );
                 for alert in alerts {
                     text.push_str(&crate::transparency::describe_alert(alert));

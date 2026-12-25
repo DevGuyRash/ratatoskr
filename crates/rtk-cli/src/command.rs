@@ -893,6 +893,9 @@ pub struct SpaceRemoveArgs {
     #[arg(requires = "principal", conflicts_with = "args")]
     pub space: Option<rtk_types::SpaceId>,
     pub principal: Option<rtk_types::PrincipalId>,
+    /// Remove only this device of theirs, and leave the others in.
+    #[arg(long, requires = "principal")]
+    pub device: Option<rtk_types::DeviceId>,
     #[command(flatten)]
     pub json: JsonArgs,
 }
@@ -3419,9 +3422,11 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                 None => space_invocation(operation, &args.space),
             },
             SpaceCommand::Remove(args) => match (args.space, args.principal) {
-                (Some(space), Some(principal)) => {
-                    plain::<ops::SpaceRemove>(&MemberRequest { space, principal })
-                }
+                (Some(space), Some(principal)) => plain::<ops::SpaceRemove>(&RemoveRequest {
+                    space,
+                    principal,
+                    device: args.device,
+                }),
                 _ => generic(operation, &args.json),
             },
             SpaceCommand::Other(command) => generic(operation, command.request().1),
@@ -4083,6 +4088,12 @@ async fn warn_expiring(client: &SurfaceClient) {
         eprintln!(
             "The key-transparency log of the partner organization {} contradicted itself. Nobody of it is admitted any more: speak with its operator.",
             partner.org
+        );
+    }
+    for code in result.foreign_codes {
+        eprintln!(
+            "The identity journal of {} names a {}. The command that accepts it, only if it is yours: `rtk device accept-alerts --args '{{\"alerts\": [\"{}\"]}}'`, and confirm there what that proposes.",
+            code.principal, code.description, code.alert
         );
     }
     let now = rtk_env::SystemClock.now();
@@ -4873,16 +4884,22 @@ where
             }
         };
     }
+    // What this client opens itself it checks against the log its installation trusts, which a
+    // socket names as well as `--state-dir` does.
+    let trusting = cli
+        .state_dir
+        .clone()
+        .or_else(|| daemon_state_for_socket(&socket, None, explicit_socket).ok());
     if let Some(deposit) = invocation.deposit.take()
         && let Err((outcome, reason)) =
-            seal_deposit(&mut invocation, deposit, cli.state_dir.as_deref()).await
+            seal_deposit(&mut invocation, deposit, trusting.as_deref()).await
     {
         let value = reported(operation, outcome, Some(&reason));
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
     }
     if let Some(native) = invocation.native_open.take() {
-        return match native_open(native, cli.state_dir.as_deref()).await {
+        return match native_open(native, trusting.as_deref()).await {
             Ok(opened) => emit_native_open(operation, opened, cli.json),
             Err((outcome, reason)) => {
                 let value = reported(operation, outcome, Some(&reason));
@@ -5047,6 +5064,8 @@ where
     // A deposit is answered once its receiver took it, which may take most of a minute (§13.5).
     let least = match operation {
         OperationId::LinkPost => 70,
+        // A device whose clock is a little off waits up to a minute for the other's.
+        OperationId::Enroll => ENROLL_PATIENCE,
         OperationId::Up => rtkd_core::supervisor::START_PATIENCE.as_secs(),
         _ => 1,
     };
@@ -5070,12 +5089,26 @@ where
         Some(_) => crate::delegate::Interrupts::listen().ok(),
         None => None,
     };
+    let links_device = operation == OperationId::Enroll
+        && serde_json::from_slice::<EnrollRequest>(&invocation.arguments).is_ok_and(|request| {
+            matches!(
+                request.link,
+                Some(EnrollLink::AdmitDevice { .. } | EnrollLink::Approve { .. })
+            )
+        });
     let begun = std::time::Instant::now();
     let bodies = loop {
         let call = client.call(operation.spec(), &invocation.arguments, call_timeout);
         let call = async {
             match operation {
                 OperationId::Up => crate::patiently("The installation is being set up", call).await,
+                OperationId::Enroll if links_device => {
+                    crate::patiently(
+                        "The server has to record this identity's recovery code before another device is let in; this waits for it",
+                        call,
+                    )
+                    .await
+                }
                 _ => call.await,
             }
         };
@@ -5336,6 +5369,10 @@ where
     exit_code
 }
 
+/// How many seconds a step of an enrollment may take: the way to the organization's authority and
+/// back, and the minute two clocks may differ.
+const ENROLL_PATIENCE: u64 = 180;
+
 /// Send a ticket's claim to the organization's identity authority through the broker this machine
 /// is connected to, so that nobody has to carry it. Where that is not possible now, the answer
 /// keeps the claim and says why.
@@ -5346,12 +5383,14 @@ async fn submit_claim(client: &SurfaceClient, value: &mut Value) {
         "display_name": "",
         "link": { "step": "submit-claim", "claim": claim },
     });
-    let answer = client
-        .call(
-            OperationId::Enroll.spec(),
-            request.to_string().as_bytes(),
-            Duration::from_secs(60),
-        )
+    let body = request.to_string();
+    let asked = client.call(
+        OperationId::Enroll.spec(),
+        body.as_bytes(),
+        Duration::from_secs(ENROLL_PATIENCE),
+    );
+    let what = "waiting for the organization to admit this machine, up to a minute where a clock is a little off";
+    let answer = crate::patiently(what, asked)
         .await
         .ok()
         .and_then(|body| serde_json::from_slice::<Value>(&body).ok());
@@ -5387,6 +5426,10 @@ async fn run_daemon(cli: &Cli) -> i32 {
         .state_dir
         .clone()
         .unwrap_or_else(crate::default_state_dir);
+    let Ok(mut stop) = crate::Stop::listen() else {
+        eprintln!("this system does not tell the daemon when to stop, so it does not start");
+        return 4;
+    };
     let mut lease = match crate::session::connect(
         &state,
         None,
@@ -5416,20 +5459,8 @@ async fn run_daemon(cli: &Cli) -> i32 {
         "the daemon for {} is running; stop it with Ctrl-C",
         state.display()
     );
-    #[cfg(unix)]
-    let terminated = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => {
-                signal.recv().await;
-            }
-            Err(_) => std::future::pending().await,
-        }
-    };
-    #[cfg(not(unix))]
-    let terminated = std::future::pending::<()>();
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        () = terminated => {}
+        () = stop.asked() => {}
         () = lease.ended() => {
             eprintln!("the daemon ended by itself; what it wrote is above. Start it again with `rtk daemon run`");
             return 4;

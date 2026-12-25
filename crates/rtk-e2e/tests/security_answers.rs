@@ -48,7 +48,11 @@ async fn send(daemon: &Daemon, space: SpaceId, key: u8, text: &str) -> rtk_types
             wake_targets: Vec::new(),
             retention: None,
             burn: None,
-            derivative_policy: None,
+            // Its author lets a snapshot of it leave the space (PRD §8.8).
+            derivative_policy: Some(rtk_proto::DerivativePolicy {
+                snapshot: rtk_proto::DerivativeValue::Allow,
+                ..Default::default()
+            }),
         })
         .await;
     assert!(
@@ -97,6 +101,15 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     let space_id = space.to_string();
     let kept = send(&daemon, space, 1, "stays here").await;
     let shared = send(&daemon, space, 2, "leaves by a link").await;
+    // PRD §12.9: nothing leaves a space before its author's decision about that is published there.
+    completed(
+        daemon
+            .call::<ops::DerivativeConsentPublish>(&DerivativeConsentRequest {
+                space,
+                value: rtk_proto::DerivativeValue::Allow,
+            })
+            .await,
+    );
     let link = completed(
         daemon
             .call::<ops::LinkCreate>(&LinkCreateRequest {
@@ -239,6 +252,34 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     assert_eq!((answer.level.as_str(), answer.live), ("L1", true));
     assert!(!answer.host_proof_paths.is_empty());
 
+    // The reference manifest (Appendix F3) says nothing about waking or requests, which the defaults
+    // decide. So somebody's requests are refused by a rule first.
+    let consent = asked
+        .daemon
+        .call::<ops::ConsentList>(&ConsentRequest::default())
+        .await;
+    let base_version = completed(consent).version;
+    let refused = ConsentNarrowChange::AddDeny {
+        subject: rtk_proto::ConsentSubject::Principal(rtk_types::PrincipalId::from_bytes([7; 16])),
+        action: rtk_proto::ConsentAction::Dispatch,
+        scope: rtk_proto::ConsentScope::Global,
+        bridge: None,
+    };
+    let narrow = ConsentNarrowRequest {
+        base_version,
+        changes: vec![refused],
+    };
+    let narrowed = asked.daemon.call::<ops::ConsentNarrow>(&narrow).await;
+    assert!(
+        matches!(
+            narrowed.reply,
+            Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+        ),
+        "{narrowed:?}"
+    );
     let consent = asked
         .ask(&["security", "consent"], SecurityQuestion::Consent {})
         .await;
@@ -251,8 +292,8 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     let told = before
         .rules
         .iter()
-        .find(|rule| rule.what == "waking me" || rule.what == "requests to me")
-        .expect("the reference consent has a rule a broker can enforce")
+        .find(|rule| rule.what == "requests to me")
+        .expect("the panel lists the refusal, which a broker can enforce")
         .rule;
     let filter = format!(r#"{{"rules":[{told}],"rate_limit":null}}"#);
     let (status, reply) = asked

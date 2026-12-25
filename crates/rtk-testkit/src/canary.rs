@@ -20,11 +20,18 @@ pub struct Canary(Zeroizing<Vec<u8>>);
 
 impl Canary {
     /// Generate 256 bits as 64 ASCII hex characters suitable for headers and secret inputs.
-    /// Seeded RNGs make rehearsals reproducible.
+    /// Seeded RNGs make rehearsals reproducible. A value that happens to hold six characters in
+    /// sequence, as `abcdef` or `543210`, is drawn again: a custodian takes it for one that a person
+    /// chose, so about one value in 24,000 would be refused where a policy asks for entropy.
     pub fn generate(rng: &mut impl CryptoRngCore) -> Self {
-        let mut value = Zeroizing::new(vec![0; 32]);
-        rng.fill_bytes(&mut value);
-        Self(Zeroizing::new(HEXLOWER.encode(&value).into_bytes()))
+        let mut bytes = Zeroizing::new(vec![0; 32]);
+        loop {
+            rng.fill_bytes(&mut bytes);
+            let value = Zeroizing::new(HEXLOWER.encode(&bytes).into_bytes());
+            if !counts(&value) {
+                return Self(value);
+            }
+        }
     }
 
     /// Track an existing planted value. Empty values would make every sink a match.
@@ -41,6 +48,15 @@ impl Canary {
     pub fn value(&self) -> &[u8] {
         &self.0
     }
+}
+
+/// Whether six characters of `value` follow each other upwards or downwards.
+fn counts(value: &[u8]) -> bool {
+    value.windows(6).any(|run| {
+        let pairs = || run.windows(2);
+        pairs().all(|pair| pair[0].wrapping_add(1) == pair[1])
+            || pairs().all(|pair| pair[1].wrapping_add(1) == pair[0])
+    })
 }
 
 /// Index into the caller's ordered canary list; never the canary's value or digest.

@@ -22,11 +22,8 @@ pub(super) async fn dispatch(
     let host = owner.as_ref().unwrap_or(&endpoint);
     let broker = match input.broker {
         Some(broker) => Some(broker),
-        // One it is attached to already stands, whether its configuration names it or not.
-        None => match host.attached_remote().await.filter(|_| owner.is_some()) {
-            Some(attached) => Some(attached),
-            None => host.remote_broker(&config)?,
-        },
+        None if owner.is_some() => host.installed_remote(&config).await?,
+        None => host.remote_broker(&config)?,
     };
     let embedded_broker = if let Some(broker) = broker {
         if let Err(error) = host.start_remote_broker(&broker).await {
@@ -34,7 +31,7 @@ pub(super) async fn dispatch(
                 operation,
                 error.outcome(),
                 None,
-                error.context().or(Some("remote broker attachment")),
+                error.reason().or(Some("remote broker attachment")),
             );
         }
         false
@@ -44,7 +41,7 @@ pub(super) async fn dispatch(
                 operation,
                 error.outcome(),
                 None,
-                error.context().or(Some("embedded broker attachment")),
+                error.reason().or(Some("embedded broker attachment")),
             );
         }
         true
@@ -64,11 +61,10 @@ pub(super) async fn dispatch(
         Ok(own) => own,
         Err(error) => return super::space::guided(operation, Err(error), &endpoint).await,
     };
-    let proposal = match endpoint.endpoint().prepare_recovery_handoff().await {
+    let proposal = match crate::recovery::prepare_handoff(&endpoint).await {
         Ok(proposal) => proposal,
         Err(error) => {
-            let error = super::super::endpoint::assembly(error, "recovery proposal");
-            return crate::api::reported(operation, error.outcome(), None, error.context());
+            return crate::api::reported(operation, error.outcome(), None, error.reason());
         }
     };
     let recovery_note = match proposal {

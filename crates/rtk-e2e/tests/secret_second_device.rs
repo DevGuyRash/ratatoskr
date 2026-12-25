@@ -5,23 +5,34 @@
 #![cfg(target_os = "linux")]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[path = "support/moved_clock.rs"]
+#[allow(dead_code)]
+mod moved_clock;
 #[path = "support/own_devices.rs"]
 mod own_devices;
 #[allow(dead_code)]
 #[path = "support/secret.rs"]
 mod secret;
 mod support;
-use own_devices::{eventually, joins, provision, puts_on_the_laptop, rtk};
+use own_devices::{eventually, joins, provision, puts_on_the_laptop, restarted, rtk};
 use rtk_testkit::canary::Canary;
 use rtk_types::SecretHandleId;
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use support::{Daemon, WAIT};
 
-/// The tool's one request with the credential, on `device`.
+/// The tool's one request with the credential.
+const USE: &str =
+    "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"";
+
 async fn uses(device: &Daemon, handle: SecretHandleId, origin: &str) -> Value {
+    runs(device, handle, origin, USE).await
+}
+
+/// A tool that is `script`, with the credential, on `device`.
+async fn runs(device: &Daemon, handle: SecretHandleId, origin: &str, script: &str) -> Value {
     let mount = format!("CREDENTIAL={handle}@{origin}");
-    let script = "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"";
     rtk(
         device,
         &[
@@ -39,20 +50,26 @@ async fn uses(device: &Daemon, handle: SecretHandleId, origin: &str) -> Value {
     .await
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_credential_put_on_a_second_device_is_used_there_and_ends_there_when_revoked() {
-    let canary = Canary::generate(&mut rand_core::OsRng);
-    let mut desk = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
-    let origin = desk.api.origin();
-
-    // ---- The laptop joins the principal ----
+/// The state directory of a laptop that will reach the desk's broker and custodian network.
+fn laptop_state(desk: &secret::Fixture) -> tempfile::TempDir {
     let state = tempfile::tempdir().unwrap();
-    provision(&desk, state.path());
+    provision(desk, state.path());
     std::fs::copy(
         desk.daemon.state.path().join("custodian-network.rce"),
         state.path().join("custodian-network.rce"),
     )
     .unwrap();
+    state
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_credential_put_on_a_second_device_is_used_there_and_ends_there_when_revoked() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut desk = secret::Fixture::of_person(common::Backend::Sqlite, &canary).await;
+    let origin = desk.api.origin();
+
+    // ---- The laptop joins the principal ----
+    let state = laptop_state(&desk);
     let mut laptop = Daemon::resume_binary_with_failpoints(state, desk.binary.clone(), None).await;
     joins(&desk, &mut laptop).await;
 
@@ -112,7 +129,7 @@ async fn a_credential_put_on_a_second_device_is_used_there_and_ends_there_when_r
     drop(laptop.process.take());
     let revoked = rtk(&desk.daemon, &["secret", "revoke", "--args", &get]).await;
     assert_eq!(revoked["status"], "completed", "published: {revoked}");
-    laptop.restart().await;
+    restarted(&desk, &mut laptop).await;
     eventually("the end of the credential on the laptop", async || {
         let reply = uses(&laptop, handle, &origin).await;
         if reply["outcome"] == "secret-use-denied" {
@@ -175,6 +192,147 @@ async fn a_block_at_the_desk_holds_on_the_laptop() {
         refuses(&laptop, second).await
     })
     .await;
+    drop(laptop);
+    desk.stop().await;
+}
+
+/// A program in `place` that runs `daemon` under `clock`, and ends it when it is ended itself.
+fn under(clock: &moved_clock::MovedClock, place: &Path, daemon: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let mut words = clock.starter();
+    words.insert(1, "--die-with-parent".into());
+    words.push(daemon.into());
+    let quoted: Vec<_> = words
+        .iter()
+        .map(|word| format!("'{}'", word.to_str().unwrap().replace('\'', "'\\''")))
+        .collect();
+    let program = place.join("rtkd-under-its-clock");
+    let script = format!("#!/bin/sh\nexec {} \"$@\"\n", quoted.join(" "));
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program
+}
+
+/// The clocks of two computers never agree exactly (§3.9). A person links a laptop whose clock is
+/// 400 ms behind the desk's, or ahead of it, and a tool there uses their credential. Two minutes
+/// behind, the use is refused and the person learns that it is the clocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_credential_is_used_on_a_laptop_whose_clock_is_a_little_off() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    for off in [-400, 400] {
+        let mut desk = secret::Fixture::of_person(common::Backend::Sqlite, &canary).await;
+        let origin = desk.api.origin();
+        let state = laptop_state(&desk);
+        let clock = moved_clock::MovedClock::new();
+        clock.set_off(off);
+        let binary = under(&clock, state.path(), &desk.binary);
+        let mut laptop = Daemon::resume_binary_with_failpoints(state, binary, None).await;
+        joins(&desk, &mut laptop).await;
+        let (handle, _) = puts_on_the_laptop(&desk, &laptop, canary.value(), |_| {}).await;
+        let ran = uses(&laptop, handle, &origin).await;
+        assert_eq!(ran["result"]["exit"], 0, "{off} ms: {ran}");
+
+        clock.set_off(-120_000);
+        let refused = uses(&laptop, handle, &origin).await;
+        assert_eq!(refused["outcome"], "policy-input-stale", "{refused}");
+        let why = refused["reason"].as_str().unwrap();
+        assert!(why.contains("clocks"), "{why}");
+        assert_eq!(desk.api.authorized(), 1);
+        drop(laptop);
+        desk.stop().await;
+    }
+}
+
+/// The message with `text` in `space`, once `device` holds it.
+async fn received(device: &Daemon, space: rtk_types::SpaceId, text: &str) -> String {
+    let search = rtk_api::dto::SearchRequest {
+        space: Some(space),
+        query: text.into(),
+        page: rtk_api::dto::PageRequest {
+            space: Some(space),
+            cursor: None,
+            limit: 64,
+        },
+    };
+    eventually("the message on the other device", async || {
+        let response = device.call::<rtk_api::ops::MessageSearch>(&search).await;
+        let mut found = support::completed(response).items.into_iter();
+        found
+            .find(|item| item.text.as_deref() == Some(text))
+            .map(|item| serde_json::to_string(&item.message).unwrap())
+            .ok_or(Value::Null)
+    })
+    .await
+}
+
+/// A clock may be up to a minute behind the server's (§3.9). Whoever reads a message there answers
+/// it at once, and a tool uses a credential as often as it is run. When what follows such a use goes
+/// wrong, nobody reads that it was refused: a second run would be a second use (§10.2). Where a later
+/// use of the same run is refused, the person learns that as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_laptop_whose_clock_is_behind_answers_and_uses_a_credential() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut desk = secret::Fixture::of_person(common::Backend::Sqlite, &canary).await;
+    let origin = desk.api.origin();
+    let state = laptop_state(&desk);
+    let clock = moved_clock::MovedClock::new();
+    let binary = under(&clock, state.path(), &desk.binary);
+    let mut laptop = Daemon::resume_binary_with_failpoints(state, binary, None).await;
+    joins(&desk, &mut laptop).await;
+    let slices = json!([{ "recipient": desk.up.principal, "size": 20 }]);
+    let budget = json!({ "mode": "partitioned", "uses": 20, "slices": slices });
+    let (handle, _) = puts_on_the_laptop(&desk, &laptop, canary.value(), |metadata| {
+        metadata["policy"]["budget"] = budget.clone();
+    })
+    .await;
+
+    let space = desk.up.solo.space;
+    let at = space.to_string();
+    for (used, off) in [-5_000, -50_000].into_iter().enumerate() {
+        clock.set_off(off);
+        let question = format!("asked at {off}");
+        let send = ["send", "--space", &at, "--text", &question];
+        rtk(&desk.daemon, &send).await;
+        let to = received(&laptop, space, &question).await;
+        let send = ["send", "--space", &at, "--text", "yes", "--reply-to", &to];
+        let answered = rtk(&laptop, &send).await;
+        let taken = answered["status"] == "completed" || answered["outcome"] == "durably-queued";
+        assert!(taken, "{off} ms: {answered}");
+
+        let ran = uses(&laptop, handle, &origin).await;
+        assert_eq!(ran["result"]["exit"], 0, "{off} ms: {ran}");
+        assert_eq!(desk.api.authorized(), used + 1, "{off} ms");
+    }
+
+    // The tool uses it twice, and between the two the clock goes wrong.
+    clock.set_off(0);
+    let twice = format!("{USE}; sleep 12; {USE}");
+    let goes_wrong = async {
+        while desk.api.authorized() < 3 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        clock.set_off(-120_000);
+    };
+    let ran = tokio::time::timeout(WAIT, async {
+        tokio::join!(runs(&laptop, handle, &origin, &twice), goes_wrong).0
+    });
+    let ran = ran.await.expect("the first of the two uses");
+    assert_eq!(desk.api.authorized(), 3, "only the first use: {ran}");
+    assert_eq!(ran["outcome"], "policy-input-stale", "{ran}");
+    let why = ran["reason"].as_str().unwrap();
+    assert!(
+        why.contains("earlier use") && why.contains("again"),
+        "{why}"
+    );
+
+    clock.set_off(0);
+    laptop.restart_with_failpoints("executor.pb3=error").await;
+    let up = json!({ "broker": desk.remote, "display_name": null }).to_string();
+    own_devices::completes("the laptop again", &laptop, &["up", "--args", &up]).await;
+    let ran = uses(&laptop, handle, &origin).await;
+    assert_eq!(desk.api.authorized(), 4, "the credential was used: {ran}");
+    assert_eq!(ran["outcome"], "outcome-unknown", "{ran}");
     drop(laptop);
     desk.stop().await;
 }

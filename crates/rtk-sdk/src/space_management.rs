@@ -17,9 +17,28 @@ pub(crate) const CONTROL: &str = "rtk-sdk.space-policy";
 const PENDING: &str = "space-policy-pending";
 const THREAD_RETENTION: &str = "thread-retention-policy";
 const NATIVE_COMMIT: &str = "native-space-commit";
+/// By space, the change of its policy by this device that the broker has not been given yet: it reads
+/// what it enforces from [`Endpoint::publish_managed_policy`], not from the sealed change.
+const UNPUBLISHED: &str = "unpublished-space-policy";
+/// How long one round takes at most over the commits that were cut off.
+const FINISHING: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long the removal of a device from its spaces keeps whoever decided it waiting, in all of them
+/// together. Whoever asked the daemon gives up after a minute, and the revocation came before this.
+const TAKING_OUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// The admissions that [`Endpoint::admit_native`] began, by the digest of their invitation.
+const NATIVE_ADMISSION: &str = "native-admission";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct NativeCommit {
     carrier: Option<OutboxId>,
+}
+
+/// What became of revoked devices in the spaces they were in ([`Endpoint::take_out_revoked`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TakenOut {
+    /// The last commit that removed one.
+    pub at: Option<Seq>,
+    /// How many spaces still have one of them as a member.
+    pub left: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -739,6 +758,7 @@ impl Endpoint {
             } else {
                 carrier
             };
+            ctx.tx.put(UNPUBLISHED, space.as_bytes(), &outbox)?;
             Ok((outbox, change.policy.generation))
         })
         .await
@@ -836,7 +856,7 @@ impl Endpoint {
         client: &crate::BrokerClient,
         space: SpaceId,
     ) -> Result<()> {
-        let (policy, retention) = self
+        let (policy, retention, change) = self
             .run(move |ctx| {
                 crate::contradiction::require_whole(ctx.tx, space)?;
                 let record = space::load(ctx.tx, space)?;
@@ -862,7 +882,11 @@ impl Endpoint {
                         .next()
                         .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
                 }
-                Ok((policy, record.policy.envelope()?.retention))
+                let change = match unpublished(ctx, space)? {
+                    Some((change, true)) => Some(change),
+                    _ => None,
+                };
+                Ok((policy, record.policy.envelope()?.retention, change))
             })
             .await?;
         let generation = policy.generation;
@@ -882,6 +906,9 @@ impl Endpoint {
                 )
                 .await?;
             let _: rtk_broker::wire::AuthorityAck = frame.open()?;
+            if let Some(change) = change {
+                self.settle_publication(space, change).await?;
+            }
             // Wait for the policy notice to install the acknowledged broker fence before
             // allowing subsequent writes to use it.
             loop {
@@ -903,6 +930,85 @@ impl Endpoint {
         .await
         .map_err(|_| SdkError::Outcome(Outcome::TimedOut))?
     }
+    /// Give the broker the changes of space policies that this device made and whose publication was
+    /// cut off, because the broker took the change late or the program stopped first. What is
+    /// published is the policy as it stands now, so a later decision of somebody else is kept: a
+    /// space of which this device has not read everything waits, and so does one where the broker
+    /// was given a policy that this device has not read. One that the broker refuses for good is
+    /// given up. Returns how many are left for the next time.
+    pub async fn publish_finished_changes(&self, client: &crate::BrokerClient) -> Result<usize> {
+        let mut changes = self
+            .run(|ctx| {
+                let mut changes = Vec::new();
+                for (key, _) in ctx.tx.scan::<OutboxId>(UNPUBLISHED, &[])? {
+                    let space = SpaceId::from_bytes(crate::store::exact(&key, "space key")?);
+                    if let Some((change, read)) = unpublished(ctx, space)? {
+                        changes.push((space, change, read));
+                    }
+                }
+                Ok(changes)
+            })
+            .await?;
+        let made = changes.len();
+        changes.retain(|(space, _, read)| *read && self.read_to_end().contains(space));
+        let mut left = made - changes.len();
+        for (space, change, _) in changes {
+            let Err(error) = self.publish_managed_policy(client, space).await else {
+                continue;
+            };
+            let outcome = rtk_types::HasOutcome::outcome(&error);
+            let refused = publication_refused(&outcome);
+            tracing::warn!(target: "rtk_service", %space, %outcome, refused, "the broker was not given a changed space policy");
+            match refused {
+                true => self.settle_publication(space, change).await?,
+                false => left += 1,
+            }
+        }
+        Ok(left)
+    }
+    /// Nothing is left to publish of `change`. One that this device made since stands.
+    async fn settle_publication(&self, space: SpaceId, change: OutboxId) -> Result<()> {
+        self.run(move |ctx| {
+            if ctx.tx.get::<OutboxId>(UNPUBLISHED, space.as_bytes())? == Some(change) {
+                ctx.tx.delete(UNPUBLISHED, space.as_bytes())?;
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+/// Whether the broker answers `outcome` for good when it is given a changed space policy: this device
+/// does not give it that policy again.
+pub fn publication_refused(outcome: &Outcome) -> bool {
+    matches!(
+        outcome,
+        Outcome::PolicyDenied
+            | Outcome::NotAdmitted
+            | Outcome::NotFound
+            | Outcome::BudgetDenied
+            | Outcome::Malformed
+    )
+}
+
+/// The last change of `space` that this device made and after which the broker was given no policy, and
+/// whether this device has read it where it was sequenced. One that was refused changes nothing, but
+/// it may have taken the place of one that was not, so the policy is published as it stands.
+fn unpublished(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<(OutboxId, bool)>> {
+    use crate::outbox::EntryState;
+    let Some(change) = ctx.tx.get::<OutboxId>(UNPUBLISHED, space.as_bytes())? else {
+        return Ok(None);
+    };
+    let record = space::find(ctx.tx, space)?;
+    let entry = crate::outbox::load(ctx.tx, change)?;
+    Ok(match (record, entry.map(|entry| entry.state)) {
+        (None, _) => None,
+        (Some(_), None | Some(EntryState::Failed(_))) => Some((change, true)),
+        (Some(record), Some(EntryState::Accepted { seq, .. })) => {
+            Some((change, record.cursor >= seq))
+        }
+        _ => Some((change, false)),
+    })
 }
 
 fn check_thread_retention(policy: &SpacePolicy, retention: RetentionClass) -> Result<()> {
@@ -1212,16 +1318,21 @@ pub(crate) fn commit_applied(
 pub(crate) fn native_commit(tx: &crate::store::Tx<'_>, id: OutboxId) -> Result<bool> {
     tx.exists(NATIVE_COMMIT, &id.0)
 }
+/// This device's commit under way in `space`, if only [`Endpoint::commit_native_change`] sends it.
+/// Until the broker answers it for good, nothing else that this device does there goes out.
+fn pending_native(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<Option<OutboxId>> {
+    Ok(match space::load(tx, space)?.pending_commit {
+        Some(id) if native_commit(tx, id)? => Some(id),
+        _ => None,
+    })
+}
 /// Queue the removal of `device`, or find the one that is under way.
 pub(crate) fn queue_removal(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     device: DeviceId,
 ) -> Result<OutboxId> {
-    let record = space::load(ctx.tx, space)?;
-    if let Some(id) = record.pending_commit
-        && native_commit(ctx.tx, id)?
-    {
+    if let Some(id) = pending_native(ctx.tx, space)? {
         let entry = crate::outbox::load(ctx.tx, id)?
             .ok_or_else(|| crate::store::missing("pending commit entry"))?;
         if let crate::outbox::EntryKind::Commit(purpose) = entry.kind
@@ -1243,9 +1354,138 @@ impl Endpoint {
         self.run_changed(move |ctx| queue_removal(ctx, space, device))
             .await
     }
+    /// The commit that let `device` into `space`, if this endpoint was there then. What was decided
+    /// about a member holds for that admission, not for a later one of the same device.
+    pub async fn admitted_at(&self, space: SpaceId, device: DeviceId) -> Result<Option<Seq>> {
+        self.run(move |ctx| crate::acknowledgment::member_since(ctx.tx, space, device))
+            .await
+    }
+    /// [`Self::queue_native_removal`] of the device that was admitted at `since`. `None` once it is
+    /// out. One that somebody let in again meanwhile is not removed: `cas-conflict`.
+    pub async fn queue_removal_of(
+        &self,
+        space: SpaceId,
+        device: DeviceId,
+        since: Option<Seq>,
+    ) -> Result<Option<OutboxId>> {
+        self.run_changed(move |ctx| {
+            space::require_sendable(&space::load(ctx.tx, space)?)?;
+            let members = space::roster(ctx, space)?;
+            if !members.iter().any(|member| member.device == device) {
+                return Ok(None);
+            }
+            if crate::acknowledgment::member_since(ctx.tx, space, device)? != since {
+                return Err(Outcome::CasConflict.into());
+            }
+            queue_removal(ctx, space, device).map(Some)
+        })
+        .await
+    }
     /// Send a managed membership or GroupContext commit over the existing authenticated
     /// control channel. A lost acknowledgment preserves its frozen idempotency key for retry.
     pub async fn commit_native_change(
+        &self,
+        client: &crate::BrokerClient,
+        id: OutboxId,
+    ) -> Result<rtk_types::Seq> {
+        let one = crate::endpoint::shared_lock(&self.inner.commit_locks, id);
+        let _one = one.lock().await;
+        self.send_native_change(client, id).await
+    }
+    /// Whether the change that `commit` makes may happen yet, although the call that waited for it
+    /// failed: the broker gave no final answer, and [`Self::finish_native_changes`] sends it again.
+    pub async fn is_undecided(&self, commit: OutboxId) -> Result<bool> {
+        self.run(move |ctx| {
+            let entry = crate::outbox::load(ctx.tx, commit)?;
+            let refused = entry
+                .is_none_or(|entry| matches!(entry.state, crate::outbox::EntryState::Failed(_)));
+            Ok(!refused && native_commit(ctx.tx, commit)?)
+        })
+        .await
+    }
+    /// Send every commit of this device again whose fate it never learned, because the answer was
+    /// lost or took too long, or this program stopped first. It is the same sealed commit, so one that
+    /// the broker took after all counts once. One that a call is waiting for is left to that, and an
+    /// admission to the introduction that made it. What a call would have done after its commit is
+    /// not done here. What is left after [`FINISHING`] waits for the next time.
+    pub async fn finish_native_changes(&self, client: &crate::BrokerClient) -> Result<()> {
+        let left = self
+            .run(|ctx| {
+                let mut left = Vec::new();
+                for record in space::all(ctx.tx)? {
+                    if let Some(id) = pending_native(ctx.tx, record.space)?
+                        && !crate::contact::admits_with(ctx, record.space, id)?
+                    {
+                        left.push((record.space, id));
+                    }
+                }
+                Ok(left)
+            })
+            .await?;
+        // Side by side, so that one that gets no answer again keeps no other space waiting.
+        let finished = left.into_iter().map(async |(space, id)| {
+            let one = crate::endpoint::shared_lock(&self.inner.commit_locks, id);
+            let Ok(_one) = one.try_lock() else {
+                return;
+            };
+            match self.send_native_change(client, id).await {
+                Ok(_) => tracing::info!(target: "rtk_service", %space, "finished a change of a space that was cut off"),
+                Err(error) => {
+                    tracing::warn!(target: "rtk_service", %space, outcome = %rtk_types::HasOutcome::outcome(&error), "a change of a space that was cut off was refused or is not finished");
+                }
+            }
+        });
+        let _ = tokio::time::timeout(FINISHING, futures::future::join_all(finished)).await;
+        Ok(())
+    }
+    /// Take this principal's revoked devices out of the spaces they are in, as far as that goes
+    /// within [`TAKING_OUT`]. The spaces go side by side, so that one whose broker does not answer
+    /// keeps none of the others waiting. The revocation stands without it, and what is left here
+    /// follows in the rounds of maintenance (§4.7).
+    pub async fn take_out_revoked(
+        &self,
+        client: &crate::BrokerClient,
+        members: impl IntoIterator<Item = (SpaceId, DeviceId)>,
+    ) -> TakenOut {
+        let mut spaces: BTreeMap<SpaceId, Vec<DeviceId>> = BTreeMap::new();
+        for (space, device) in members {
+            spaces.entry(space).or_default().push(device);
+        }
+        let limit = tokio::time::Instant::now() + TAKING_OUT;
+        let spaces = spaces.into_iter().map(async |(space, devices)| {
+            let mut taken = TakenOut::default();
+            for device in devices {
+                let removal = async {
+                    let commit = self.queue_native_removal(space, device).await?;
+                    self.commit_native_change(client, commit).await
+                };
+                let outcome = match tokio::time::timeout_at(limit, removal).await {
+                    Ok(Ok(at)) => {
+                        taken.at = Some(at);
+                        continue;
+                    }
+                    Ok(Err(error)) => rtk_types::HasOutcome::outcome(&error),
+                    Err(_) => Outcome::TimedOut,
+                };
+                // Another member knows of the revocation by now, and may have been first.
+                let inside = self.run(move |ctx| {
+                    let members = space::roster(ctx, space)?;
+                    Ok(members.iter().any(|member| member.device == device))
+                });
+                if inside.await.unwrap_or(true) {
+                    tracing::warn!(target: "rtk_service", %space, %device, %outcome, "a revoked device is still in a space");
+                    taken.left = 1;
+                }
+            }
+            taken
+        });
+        let spaces = futures::future::join_all(spaces).await;
+        TakenOut {
+            at: spaces.iter().filter_map(|taken| taken.at).next_back(),
+            left: spaces.iter().map(|taken| taken.left).sum(),
+        }
+    }
+    async fn send_native_change(
         &self,
         client: &crate::BrokerClient,
         id: OutboxId,
@@ -1383,7 +1623,10 @@ impl Endpoint {
                         | Outcome::SignatureInvalid
                 ) {
                     self.run_changed(move |ctx| {
-                        if let Some(mut entry) = crate::outbox::load(ctx.tx, id)? {
+                        // Whoever else sent it may have had the same answer and made a new one since.
+                        if let Some(mut entry) = crate::outbox::load(ctx.tx, id)?
+                            && matches!(entry.state, crate::outbox::EntryState::Prepared { .. })
+                        {
                             crate::outbox::unlink_refused(ctx, &entry)?;
                             space::commit_refused(ctx, &entry)?;
                             entry.state = crate::outbox::EntryState::Failed(outcome);
@@ -1480,6 +1723,27 @@ impl Endpoint {
     /// connecting a transport driver. Consent and admission were checked by `admit` already.
     pub async fn bind_native_admission(&self, pending: crate::PendingAdmission) -> Result<()> {
         self.run(move |ctx| bind_admission(ctx, pending)).await
+    }
+    /// [`admit`](Self::admit) and [`bind_native_admission`](Self::bind_native_admission) in one step,
+    /// kept by the invitation: whoever stops right after it finds the admission again.
+    pub async fn admit_native(&self, offer: crate::JoinOffer) -> Result<crate::PendingAdmission> {
+        self.run_changed(move |ctx| {
+            let invitation = space::invitation_digest(&offer.invitation)?;
+            let pending = space::admit(ctx, offer)?;
+            bind_admission(ctx, pending)?;
+            ctx.tx.put(NATIVE_ADMISSION, &invitation, &pending)?;
+            Ok(pending)
+        })
+        .await
+    }
+    /// The last admission that [`admit_native`](Self::admit_native) began by `invitation`.
+    pub async fn native_admission(
+        &self,
+        invitation: &Signed<crate::Invitation>,
+    ) -> Result<Option<crate::PendingAdmission>> {
+        let invitation = space::invitation_digest(invitation)?;
+        self.run(move |ctx| ctx.tx.get(NATIVE_ADMISSION, &invitation))
+            .await
     }
 }
 

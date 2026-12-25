@@ -250,8 +250,19 @@ pub struct FileKeyStore {
     machine_binding: [u8; 32],
     wrap_key: AeadKey,
     state: Mutex<State>,
-    /// The exclusive lock on `<path>.lock`, released when the store is dropped.
-    _lock: File,
+    _lock: StoreLock,
+}
+
+/// The exclusive lock on `<path>.lock`, released when the store is dropped. Closing the file alone
+/// would not do: a program that another thread starts meanwhile has every open file of this
+/// process until it execs, and would hold the lock for nobody.
+struct StoreLock(File);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // What fails here leaves the lock to the closing of the file.
+        let _ = self.0.unlock();
+    }
 }
 
 impl FileKeyStore {
@@ -463,7 +474,7 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Take the exclusive lock on `<path>.lock` for one store's lifetime.
-fn lock_file(path: &Path) -> Result<File, KeyStoreError> {
+fn lock_file(path: &Path) -> Result<StoreLock, KeyStoreError> {
     #[cfg(windows)]
     let file = crate::private_fs::lock_file(sibling(path, LOCK_SUFFIX))?;
     #[cfg(not(windows))]
@@ -475,7 +486,7 @@ fn lock_file(path: &Path) -> Result<File, KeyStoreError> {
     #[cfg(unix)]
     crate::private_fs::check_key(&file)?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(StoreLock(file)),
         Err(TryLockError::WouldBlock) => Err(KeyStoreError::InUse),
         Err(TryLockError::Error(error)) => Err(error.into()),
     }

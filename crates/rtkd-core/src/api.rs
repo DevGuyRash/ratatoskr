@@ -378,7 +378,7 @@ impl AgentState {
                 }
             }
             Err(error) => {
-                tracing::warn!(directory = %directory.display(), name = name.as_deref().unwrap_or("unknown"), outcome = %error.outcome(), reason = error.context().unwrap_or_default(), "an agent of this installation cannot open and stays off");
+                tracing::warn!(directory = %directory.display(), name = name.as_deref().unwrap_or("unknown"), outcome = %error.outcome(), reason = error.reason().unwrap_or_default(), "an agent of this installation cannot open and stays off");
                 self.closed
                     .push((name, directory.to_owned(), error.outcome()));
             }

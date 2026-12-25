@@ -276,7 +276,8 @@ pub(super) async fn dispatch(
             search(operation, input, &endpoint).await
         }
         (OperationId::SpaceRemove, Request::SpaceRemove(input)) => {
-            remove(operation, input.space, input.principal, &context, &endpoint).await
+            let member = (input.principal, input.device);
+            remove(operation, input.space, member, &context, &endpoint).await
         }
         (OperationId::SpaceLeave, Request::SpaceLeave(input)) => {
             let sdk = endpoint.endpoint();
@@ -295,7 +296,7 @@ pub(super) async fn dispatch(
             remove(
                 operation,
                 input.space,
-                endpoint.principal(),
+                (endpoint.principal(), None),
                 &context,
                 &endpoint,
             )
@@ -757,7 +758,7 @@ pub(super) async fn commit_policy(
     change: rtk_sdk::space_management::PolicyChange,
     endpoint: &EndpointRuntime,
 ) -> Result<Value> {
-    let committed = apply_policy(operation, space, base, change, endpoint).await?;
+    let committed = apply_policy(space, base, change, endpoint).await?;
     if matches!(
         operation,
         OperationId::SpaceUpdate | OperationId::SpaceAutoAdmit
@@ -780,7 +781,6 @@ pub(super) async fn commit_policy(
 const GOES_PUBLIC: &str = "Listing this transparent space makes public everything said in it from now on: anyone can search it and read it in a feed. What was said before stays with the members and the host. To list it, repeat the change with \"goes_public\": true.";
 /// Sequence one policy change of a space and bring the broker in line with it.
 pub(super) async fn apply_policy(
-    operation: OperationId,
     space: rtk_types::SpaceId,
     base: rtk_types::Generation,
     change: rtk_sdk::space_management::PolicyChange,
@@ -811,16 +811,27 @@ pub(super) async fn apply_policy(
         .await
         .map_err(domain)?;
     client.flush();
-    let seq = endpoint
-        .endpoint()
-        .commit_native_change(&client, outbox)
-        .await
-        .map_err(|error| pending_error(operation, error))?;
-    endpoint
-        .endpoint()
-        .publish_managed_policy(&client, space)
-        .await
-        .map_err(domain)?;
+    let sdk = endpoint.endpoint();
+    let seq = match sdk.commit_native_change(&client, outbox).await {
+        Ok(seq) => seq,
+        Err(error) => return Err(not_done(sdk, outbox, error).await),
+    };
+    // The members have the change. The broker decides by a policy of its own what it shows and to whom.
+    if let Err(error) = sdk.publish_managed_policy(&client, space).await {
+        let outcome = error.outcome();
+        return Err(
+            match rtk_sdk::space_management::publication_refused(&outcome) {
+                true => Error::refused(
+                    outcome,
+                    "the members have this change, but the broker refused to go by it in what it shows and to whom. Look at the space before you change it again",
+                ),
+                false => Error::refused(
+                    Outcome::OutcomeUnknown { reason: None },
+                    "the members have this change. The broker has not confirmed yet that it goes by it in what it shows and to whom, and this daemon sees to that by itself. You need not repeat the change",
+                ),
+            },
+        );
+    }
     Ok(rtk_api::dto::Committed { generation, seq })
 }
 /// Set or end a space's auto-admission (PRD §13.2). The label the rule produces is computed here
@@ -924,25 +935,58 @@ fn register_writers(
         .collect()
 }
 
+/// Ask the other members to take this principal out of `space`, and give the broker a moment to
+/// take that.
+async fn ask_to_leave(endpoint: &EndpointRuntime, space: rtk_types::SpaceId) -> Result<()> {
+    let outbox = endpoint
+        .endpoint()
+        .request_space_leave(space)
+        .await
+        .map_err(domain)?;
+    let Ok(client) = endpoint.sequencer().await else {
+        return Ok(());
+    };
+    client.flush();
+    match client
+        .wait_accepted(outbox, std::time::Duration::from_secs(20))
+        .await
+    {
+        Err(error) if error.outcome() != Outcome::DurablyQueued => Err(domain(error)),
+        _ => Ok(()),
+    }
+}
+
+/// Take `principal` out of a space, or only `device` of it. This principal itself leaves.
 async fn remove(
     operation: OperationId,
     space: rtk_types::SpaceId,
-    principal: rtk_types::PrincipalId,
+    (principal, device): (rtk_types::PrincipalId, Option<rtk_types::DeviceId>),
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
 ) -> Result<Value> {
+    if device == Some(endpoint.device()) {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this is the device you are using, and it cannot take itself out. To leave the space, use `rtk space leave`",
+        ));
+    }
+    let leaves = principal == endpoint.principal() && device.is_none();
     // Counted before anything is taken away here, with what an earlier try could not publish.
-    let ending = if principal == endpoint.principal() {
+    let ending = if leaves {
         crate::secret_ends::ending_in(context, space)?
     } else {
         Default::default()
     };
-    let ended_secrets = endpoint
-        .endpoint()
-        .shared_secrets(space, principal, ending)
-        .await
-        .map_err(domain)?;
-    if principal == endpoint.principal() {
+    let shared = async |device| {
+        let shared = endpoint
+            .endpoint()
+            .shared_secrets(space, principal, device, ending.clone())
+            .await;
+        shared.map_err(domain)
+    };
+    let ended_secrets = shared(device).await?;
+    if leaves {
+        let from_here = shared(Some(endpoint.device())).await?;
         let info = endpoint
             .endpoint()
             .space_info(space)
@@ -996,23 +1040,27 @@ async fn remove(
         }
         // While this principal is still in the space, its journal takes the ends of what it gave.
         crate::secret_ends::end_all_in(context, endpoint, space).await??;
-        if info.state != rtk_sdk::SpaceState::Leaving {
-            let outbox = endpoint
-                .endpoint()
-                .request_space_leave(space)
-                .await
-                .map_err(domain)?;
-            if let Ok(client) = endpoint.sequencer().await {
-                client.flush();
-                match client
-                    .wait_accepted(outbox, std::time::Duration::from_secs(20))
-                    .await
+        if info.state != rtk_sdk::SpaceState::Leaving
+            && let Err(refusal) = ask_to_leave(endpoint, space).await
+        {
+            // Somebody may have taken this device out since the look above, and a space that it is
+            // out of takes no leave. With that, what this device gave ended for everybody. What
+            // another device of this principal gave may go on, so then the refusal stands.
+            return match endpoint.endpoint().space_info(space).await {
+                Ok(info)
+                    if info.state == rtk_sdk::SpaceState::Removed && from_here == ended_secrets =>
                 {
-                    Ok(_) => {}
-                    Err(error) if error.outcome() == Outcome::DurablyQueued => {}
-                    Err(error) => return Err(domain(error)),
+                    crate::api::completed(
+                        operation,
+                        rtk_api::dto::Departure {
+                            generation: info.policy_generation,
+                            seq: info.cursor,
+                            ended_secrets,
+                        },
+                    )
                 }
-            }
+                _ => Err(refusal),
+            };
         }
         return crate::api::reported(
             operation,
@@ -1023,14 +1071,27 @@ async fn remove(
             )),
         );
     }
-    let devices = endpoint
+    let mut devices = endpoint
         .endpoint()
         .managed_member_devices(space, principal, true)
         .await
         .map_err(domain)?;
+    devices.retain(|member| device.is_none_or(|device| device == *member));
+    if devices.is_empty() {
+        return Err(Error::refused(
+            Outcome::NotFound,
+            "this device of theirs is not in the space",
+        ));
+    }
+    // The order is about their membership as it is now. While one device is taken out, somebody may
+    // let another one in again.
+    let mut members = Vec::new();
+    for device in devices {
+        let since = endpoint.endpoint().admitted_at(space, device).await;
+        members.push((device, since.map_err(domain)?));
+    }
     let client = endpoint.sequencer().await?;
-    // Whoever is being invited again is taken out as well: this decision is the later one, also
-    // where the removal that invitation ordered is under way already.
+    // This decision is the later one: an open invitation does not bring them back.
     endpoint
         .endpoint()
         .end_invitations(space, principal)
@@ -1042,29 +1103,51 @@ async fn remove(
         .await
         .map_err(domain)?
         .policy_generation;
-    let mut seq = rtk_types::Seq(0);
-    for device in devices {
-        let mut tries = 0;
-        seq = loop {
-            let outbox = endpoint
-                .endpoint()
-                .queue_native_removal(space, device)
-                .await
-                .map_err(domain)?;
-            client.flush();
-            match endpoint
-                .endpoint()
-                .commit_native_change(&client, outbox)
-                .await
-            {
-                // The space's policy changed a moment ago, and the notice of it is on its way here.
-                Err(error) if error.outcome() == Outcome::PolicyInputStale && tries < 20 => {
-                    tries += 1;
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                }
-                done => break done.map_err(|error| pending_error(operation, error))?,
+    let sdk = endpoint.endpoint();
+    // Every device is tried, whatever becomes of another.
+    let mut unfinished = Vec::new();
+    let mut refused = None;
+    for (device, since) in &members {
+        match take_out(sdk, &client, space, *device, *since).await {
+            Ok(()) => {}
+            Err(NotOut::Unanswered) => unfinished.push(*device),
+            Err(NotOut::Refused(error)) => {
+                refused.get_or_insert(error);
             }
+        }
+    }
+    // An order without a device is about all of theirs that are in now, also one that came back.
+    let left = async || {
+        let seq = sdk.space_info(space).await.map_err(domain)?.cursor;
+        let mut left = match sdk.managed_member_devices(space, principal, false).await {
+            Err(error) if error.outcome() == Outcome::NotFound => Vec::new(),
+            theirs => theirs.map_err(domain)?,
         };
+        left.retain(|member| device.is_none_or(|device| device == *member));
+        Ok::<_, Error>((left, seq))
+    };
+    let (mut inside, mut seq) = left().await?;
+    if inside.is_empty() {
+        // Somebody may have let one in again, and the notice of it is on its way here.
+        let read = client.read_through(space, std::time::Duration::from_secs(10));
+        if read.await.is_err() {
+            return Err(Error::refused(
+                Outcome::OutcomeUnknown { reason: None },
+                "they were taken out, but the broker did not say in time whether somebody let them in again since. Look at the space again",
+            ));
+        }
+        (inside, seq) = left().await?;
+    }
+    if !inside.is_empty() {
+        let others = inside.iter().any(|device| !unfinished.contains(device));
+        return Err(match (unfinished.is_empty(), others) {
+            (false, false) => unknown(),
+            (false, true) => Error::refused(
+                Outcome::OutcomeUnknown { reason: None },
+                "the broker has not confirmed the removal of one of their devices, so whether it happened is not known yet. This daemon goes on trying that one by itself, and not the others that are still in the space. Look at the space again in a minute or two and remove those again",
+            ),
+            (true, _) => refused.unwrap_or_else(|| domain(Outcome::CasConflict)),
+        });
     }
     let returns = endpoint
         .endpoint()
@@ -1083,6 +1166,50 @@ async fn remove(
             returns_by_rule,
         },
     )
+}
+
+/// Why a member's device is not known to be out of a space.
+enum NotOut {
+    /// The broker gave no answer for good, and this daemon goes on trying.
+    Unanswered,
+    Refused(Error),
+}
+/// Take `device`, which was let in at `since`, out of a space. Somebody else's removal may come first.
+async fn take_out(
+    sdk: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    space: rtk_types::SpaceId,
+    device: rtk_types::DeviceId,
+    since: Option<rtk_types::Seq>,
+) -> std::result::Result<(), NotOut> {
+    let mut tries = 0;
+    loop {
+        let queued = sdk.queue_removal_of(space, device, since).await;
+        let Some(outbox) = queued.map_err(|error| NotOut::Refused(domain(error)))? else {
+            return Ok(());
+        };
+        client.flush();
+        match sdk.commit_native_change(client, outbox).await {
+            Ok(_) => return Ok(()),
+            // The space's policy or its members changed a moment ago, and the notice of it is on its
+            // way here.
+            Err(error)
+                if matches!(
+                    error.outcome(),
+                    Outcome::PolicyInputStale | Outcome::EpochStale
+                ) && tries < 20 =>
+            {
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            Err(error) => {
+                return Err(match sdk.is_undecided(outbox).await {
+                    Ok(true) => NotOut::Unanswered,
+                    _ => NotOut::Refused(not_done(sdk, outbox, error).await),
+                });
+            }
+        }
+    }
 }
 
 /// Queue the signed close statement and wait for the broker to sequence it. A closed space
@@ -1131,21 +1258,30 @@ async fn close(
     }
 }
 
-fn pending_error(operation: OperationId, error: rtk_sdk::SdkError) -> Error {
-    if error.outcome() == Outcome::DurablyQueued {
-        Error::refused(
-            if matches!(
-                operation,
-                OperationId::SpaceLeave | OperationId::SpaceRemove
-            ) {
-                Outcome::LeavePending
-            } else {
-                Outcome::OutcomeUnknown { reason: None }
-            },
-            "broker commit acknowledgment pending",
-        )
-    } else {
-        domain(error)
+/// The broker gave no answer for good about a change, which this daemon sends again until it does.
+fn unknown() -> Error {
+    Error::refused(
+        Outcome::OutcomeUnknown { reason: None },
+        "the broker has not confirmed this, so whether it happened is not known yet. This daemon goes on trying by itself. Look at the space again in a minute or two before you repeat it",
+    )
+}
+
+/// What a person is told when the change that `commit` makes in a space did not go through.
+async fn not_done(
+    sdk: &rtk_sdk::Endpoint,
+    commit: rtk_sdk::OutboxId,
+    error: rtk_sdk::SdkError,
+) -> Error {
+    // A change that needs no commit is a message, which stays queued until the broker answers.
+    let queued = error.outcome() == Outcome::DurablyQueued;
+    match sdk.is_undecided(commit).await.map(|open| open || queued) {
+        Ok(true) => unknown(),
+        Ok(false) if error.outcome() == Outcome::EpochStale => Error::refused(
+            Outcome::EpochStale,
+            "somebody else changed this space at the same moment, so this was not carried out to the end. Repeat it in a few seconds",
+        ),
+        Ok(false) => domain(error),
+        Err(error) => domain(error),
     }
 }
 

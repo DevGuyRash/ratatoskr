@@ -792,6 +792,10 @@ async fn plan_record(
     context: &Arc<DispatchContext>,
 ) -> Result<(crate::secret_state::Record, IngestRequest)> {
     let principal = endpoint.principal();
+    crate::secret_state::require_bound(
+        endpoint.enrolls_as(),
+        metadata.policy.contained_uses.is_empty() && metadata.policy.veiled_uses.is_empty(),
+    )?;
     let custodian = context
         .custodian
         .as_ref()
@@ -1434,7 +1438,16 @@ fn bound_clause(input: &rtk_api::dto::BoundUseInput) -> Result<UseClause> {
                         _ => false,
                     }) =>
             {
-                ParameterRule::Enumeration(values.iter().cloned().collect())
+                ParameterRule::Enumeration(
+                    values
+                        .iter()
+                        .map(|value| match (spec.name, value.as_str()) {
+                            // Any certificate an authority issued for that very host.
+                            ("gateway_pin", "public") => "0".repeat(64),
+                            _ => value.clone(),
+                        })
+                        .collect(),
+                )
             }
             _ if spec.fixed => return Err(outside()),
             (
@@ -1778,6 +1791,9 @@ pub fn render_activation(
             "Use {:?} at {:?}: {:?}.",
             clause.name, clause.destination, clause.class
         );
+        if let Some(said) = rtk_custodian::adapter::slack_sockets::said_of(clause) {
+            let _ = writeln!(text, "For {:?}, {said}.", clause.name);
+        }
         if clause.class == UseClass::Mediated(MraClass::Mra4) {
             text.push_str("Authorize pass-through only with the creator controller's signed grant: reveal-equivalent if your agent tries; scrubbing is advisory.\n");
         }

@@ -33,6 +33,13 @@ enum DeviceStep {
         #[arg(long)]
         invitation: PathBuf,
     },
+    /// Say whether the recovery code on your paper, which you type, is the one that a message names by
+    /// its key. Only on a computer of your own where no agent runs. The code is kept nowhere, but what
+    /// you type stays visible in the terminal and its scrollback: clear them afterwards.
+    CheckCode {
+        #[arg(long)]
+        key: String,
+    },
     /// Answer `rtk enroll --add-device`: makes this device's keys and new controller keys.
     Join {
         /// A directory of its own for this device's keys.
@@ -930,6 +937,7 @@ fn execute(cli: Cli) -> Result<()> {
                     let invitation = zeroize::Zeroizing::new(std::fs::read_to_string(invitation)?);
                     rtkd_core::first_device::enroll(&state_dir, &invitation).await
                 }
+                DeviceStep::CheckCode { key } => rtkd_core::recovery::check_code(&key).await,
                 DeviceStep::Join { state_dir } => second_device::join(&state_dir).await,
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 DeviceStep::Admit { service, code } => {
@@ -959,7 +967,6 @@ fn execute(cli: Cli) -> Result<()> {
         }),
         #[cfg(feature = "remote-custodian")]
         Command::RemoteCustodian { step } => {
-            rtkd_core::custody::remote_custodian_offered()?;
             // Its keys and secrets are in no core dump, and no other process of its user reads them.
             #[cfg(target_os = "linux")]
             rtkd_core::process::prepare_service()?;
@@ -1388,21 +1395,31 @@ fn execute(cli: Cli) -> Result<()> {
                 }
             };
             let config = match config {
-                Some(path) => rtkd_core::config::DaemonConfig::load(path)?,
-                None => daemon_config(&state_dir)?,
+                Some(path) => rtkd_core::config::DaemonConfig::load(path),
+                None => daemon_config(&state_dir),
             };
             #[cfg(any(unix, windows))]
             {
-                runtime()?.block_on(run(
-                    state_dir,
-                    config,
-                    seed,
-                    resume_embedded,
-                    person,
-                    share_token,
-                    None,
-                    None,
-                ))
+                let ended = config.and_then(|config| {
+                    runtime()?.block_on(run(
+                        state_dir,
+                        config,
+                        seed,
+                        resume_embedded,
+                        person,
+                        share_token,
+                        None,
+                        None,
+                    ))
+                });
+                if let (Err(error), true) = (&ended, resume_embedded) {
+                    // The command that started it reads the reason here. It may be gone by now.
+                    let _ = std::io::Write::write_all(
+                        &mut std::io::stdout(),
+                        error.to_string().as_bytes(),
+                    );
+                }
+                ended
             }
             #[cfg(not(any(unix, windows)))]
             {
@@ -2031,23 +2048,21 @@ async fn run(
                 custodian.wait_running().await?;
                 let peer = rtkd_core::custody::CustodianPeer::Local(custodian.clone());
                 // Veiled use is reported unavailable, with the custodian's reason, where this
-                // host constructs no T-CELL (§7.11).
+                // host constructs no T-CELL (§7.11). Most people's machines construct none, so the
+                // default log says it only when a secret is refused for it.
                 if let Some(reason) = peer.describe().await?.veiled_unavailable() {
-                    tracing::warn!(target: "rtk_service", %reason, "veiled use is unavailable");
+                    tracing::warn!(%reason, "veiled use is unavailable");
                     veiled_unavailable = true;
                 }
                 (peer, vec![(ProcessRole::Custodian, custodian)])
             }
             #[cfg(feature = "remote-custodian")]
-            Some(remote) => {
-                rtkd_core::custody::remote_custodian_offered()?;
-                (
-                    rtkd_core::custody::CustodianPeer::Remote(Arc::new(
-                        rtkd_core::custody::RemoteCustodian::connect(remote).await?,
-                    )),
-                    Vec::new(),
-                )
-            }
+            Some(remote) => (
+                rtkd_core::custody::CustodianPeer::Remote(Arc::new(
+                    rtkd_core::custody::RemoteCustodian::connect(remote).await?,
+                )),
+                Vec::new(),
+            ),
             #[cfg(not(feature = "remote-custodian"))]
             Some(_) => {
                 return Err(Error::refused(
