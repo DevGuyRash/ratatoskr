@@ -421,7 +421,7 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     .await
     .unwrap();
     staged(&plan, &fresh()).await;
-    person.client.stop().await.unwrap();
+    sdk::stopped(&person.client).await;
     let reply = revoke(&person, away).await;
     assert!(
         matches!(
