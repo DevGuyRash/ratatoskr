@@ -485,9 +485,9 @@ mod implementation {
             LookupAnswer::Unknown
         }
     }
-    /// What the journal, and with it every member of the space, gets of the custodian's answer: how
+    /// What is posted of the custodian's answer, for the other devices of whoever ran the tool: how
     /// the use ended. What it returned goes to the tool alone (§7.11 steps 7-8), and nothing
-    /// derived from it here.
+    /// derived from it here. The other members read the use ledger.
     fn receipt(answer: &UseAnswer) -> Vec<u8> {
         let mut receipt = answer.clone();
         if let UseResult::Done { output, .. } = &mut receipt.result {

@@ -11,8 +11,8 @@
 
 use rtk_delivery::{CloseReason, LifecycleEvent, RequestState};
 use rtk_proto::{
-    PublicHeader, RequestPayload, ResultPayload, ResultStatus, SignedAnnotation, SignedHeader,
-    StateChange,
+    Audience, PublicHeader, RequestPayload, ResultPayload, ResultStatus, SignedAnnotation,
+    SignedHeader, StateChange,
 };
 use rtk_types::{
     DeviceId, Generation, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, Timestamp,
@@ -67,6 +67,20 @@ impl RequestRecord {
 
     pub fn request_id(&self) -> RequestId {
         self.header.statement.request_id
+    }
+
+    /// Who receives what is said about the request and what comes of it: whoever it was made to, and
+    /// whoever made it (§6.3). The broker sends nobody else more than the header, and the others have
+    /// the keys to read the rest.
+    pub fn audience(&self) -> Audience {
+        match &self.header.statement.audience {
+            Audience::ThreadSubscribers => Audience::ThreadSubscribers,
+            Audience::Principals(asked) => {
+                let mut told = asked.clone();
+                told.insert(self.requester);
+                Audience::Principals(told)
+            }
+        }
     }
 }
 
