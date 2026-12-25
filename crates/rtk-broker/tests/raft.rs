@@ -3,11 +3,13 @@
 
 mod common;
 
-use common::peers::PeerCa;
+use common::peers::{FakePeer, PeerCa, Site};
 use common::*;
+use rtk_broker::federation::{MAX_HOPS, Origin, Peer, PeerMessage, Route};
 use rtk_broker::wire::{SpaceCreate, SpaceCreated};
-use rtk_proto::{BrokerId, CursorRead, SendAccepted};
-use rtk_types::{Outcome, SpaceId};
+use rtk_crypto::SigningKey;
+use rtk_proto::{BrokerId, CursorRead, Frame, Scope, SendAccepted, SessionId};
+use rtk_types::{DurationMs, Generation, Outcome, SpaceId, Timestamp};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -17,7 +19,10 @@ use tokio::net::{TcpListener, TcpStream};
 
 const TTL: u64 = 9_000;
 
-on_both! { a_minority_holder_stops_and_a_majority_takes_over => cluster; }
+on_both! {
+    a_minority_holder_stops_and_a_majority_takes_over => cluster;
+    a_cluster_member_is_answered_beside_all_its_other_requests => room_for_the_cluster;
+}
 
 /// A byte-transparent TCP gate. It changes connectivity, never the Raft or broker code.
 struct Gate {
@@ -314,4 +319,114 @@ async fn cluster(env: Env) {
     }
     first_gate.stop().await;
     second_gate.stop().await;
+}
+
+/// A member of the cluster may have as many other requests open here as a broker ever has at another.
+/// What the cluster agrees by is answered all the same, or its members would lose their lease.
+async fn room_for_the_cluster(env: Env) {
+    let ca = PeerCa::new();
+    let site = Site::main(&env, &ca, "r.peers.test", env.org.id, "r.example");
+    let (member_org, silent_org) = (Org::new(false), Org::new(false));
+    let keys = [(); 2].map(|()| FakePeer::key_below(site.id()));
+    let certs = ["m.peers.test", "s.peers.test"].map(|name| ca.issue(name));
+    let pin = |key: &SigningKey, name: &str, org: rtk_types::OrgId| Peer {
+        key: key.verifying_key(),
+        name: name.into(),
+        address: ([127, 0, 0, 1], rtk_testkit::free_port()).into(),
+        roots: vec![ca.root()],
+        orgs: [org].into(),
+        kt: peer_kt([org]),
+        handle_domains: Default::default(),
+    };
+    let peers = [
+        pin(&keys[0], "m.peers.test", member_org.id),
+        pin(&keys[1], "s.peers.test", silent_org.id),
+    ];
+    let members = [peers[0].id(), peers[1].id(), site.id()].map(|id| {
+        let id = data_encoding::HEXLOWER.encode(id.as_bytes());
+        format!("\"{id}\"")
+    });
+    let lease = format!(
+        "[lease]\ncoordinator = \"raft\"\npath = \"raft.db\"\nmembers = [{}]\nttl_ms = {TTL}\n",
+        members.join(",")
+    );
+    let anchors = [&env.org.anchor, &member_org.anchor, &silent_org.anchor];
+    let config = site.config(&env, &ca, &peers, &anchors, &lease);
+    let broker = Process::spawn(&config, None, false).await;
+    let [member_key, silent_key] = keys;
+    let mut member = FakePeer::connect(&site, &ca, &certs[0], member_key, None).await;
+    let mut silent = FakePeer::connect(&site, &ca, &certs[1], silent_key, None).await;
+
+    // Each is about a space that the broker looks for at the other partner, which says nothing.
+    const OPEN: u64 = 256;
+    let bob = member_org.identity();
+    for id in 1..=OPEN {
+        let space = SpaceId::from_bytes(random16());
+        let read = CursorRead {
+            space,
+            after: rtk_types::Seq(0),
+            max: 1,
+        };
+        let mut message = [0; 32];
+        message[..8].copy_from_slice(&id.to_be_bytes());
+        let request = PeerMessage::Request {
+            id,
+            route: Route {
+                message,
+                path: vec![member.id],
+                hops_left: MAX_HOPS,
+            },
+            space,
+            session: SessionId::from_bytes([7; 16]),
+            origin: Box::new(Origin {
+                certificate: bob.certificate.clone(),
+                credential: bob.credential.clone(),
+                probationary: false,
+                authorities: Vec::new(),
+            }),
+            frame: Frame::wrap(7, &read).unwrap(),
+        };
+        member.send(&request).await;
+    }
+    let mut sought = 0;
+    while sought < OPEN {
+        let message = silent.recv(WAIT).await.expect("the broker looks for each");
+        sought += u64::from(matches!(message, PeerMessage::Locate { .. }));
+    }
+    // A request for a lease of another length than the cluster's, which is refused at once.
+    #[derive(serde::Serialize)]
+    struct LeaseRequest {
+        scope: Scope,
+        holder: BrokerId,
+        fenced: Generation,
+        renew: Option<Generation>,
+        now: Timestamp,
+        ttl: DurationMs,
+    }
+    #[derive(serde::Serialize)]
+    enum Rpc {
+        Write(Vec<LeaseRequest>),
+    }
+    let request = LeaseRequest {
+        scope: Scope::Space(SpaceId::from_bytes(random16())),
+        holder: member.id,
+        fenced: Generation(0),
+        renew: None,
+        now: now(),
+        ttl: DurationMs::from_millis(TTL + 1),
+    };
+    let body = rtk_codec::to_vec(&Rpc::Write(vec![request])).unwrap();
+    let id = OPEN + 1;
+    member.send(&PeerMessage::RaftRequest { id, body }).await;
+    let mut ended = 0;
+    loop {
+        match member.recv(WAIT).await.expect("the cluster's answer") {
+            PeerMessage::RaftAnswer { id: answered, .. } if answered == id => break,
+            PeerMessage::Response { .. } => ended += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(ended, 0, "it waited for no other request to end");
+    drop((member, silent));
+    broker.stop().await;
 }

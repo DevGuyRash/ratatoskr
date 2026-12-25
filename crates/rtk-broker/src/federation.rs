@@ -483,7 +483,7 @@ impl Homes {
 }
 
 /// Whether one more device can be remembered. At [`RELAYS`] those whose last session ended are forgotten.
-fn has_room(homes: &mut HashMap<(BrokerId, DeviceId), Homes>) -> bool {
+fn has_room(homes: &mut HashMap<DeviceId, Homes>) -> bool {
     if homes.len() >= RELAYS {
         homes.retain(|_, known| !known.over.is_cancelled());
     }
@@ -563,8 +563,8 @@ pub(crate) struct Federation {
     relayed: Mutex<HashMap<(BrokerId, DeviceId), Relay>>,
     /// Proxied sessions of peer-homed devices, by peer and device.
     proxied: Mutex<HashMap<(BrokerId, DeviceId), Proxied>>,
-    /// The home sessions of peers' devices, for as long as the link is up. At most [`RELAYS`] devices.
-    homes: Mutex<HashMap<(BrokerId, DeviceId), Homes>>,
+    /// The home sessions of peers' devices, for as long as the link is up. At most [`RELAYS`] devices of each peer.
+    homes: Mutex<HashMap<BrokerId, HashMap<DeviceId, Homes>>>,
     /// Serializes proxied-session creation.
     creating: tokio::sync::Mutex<()>,
     /// The peers each homed device's session forwarded to, with that session.
@@ -1107,7 +1107,8 @@ impl Federation {
         home: SessionId,
     ) -> Option<(CancellationToken, Option<SessionId>)> {
         let mut homes = self.homes.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(known) = homes.get_mut(&(peer, device)) {
+        let homes = homes.entry(peer).or_default();
+        if let Some(known) = homes.get_mut(&device) {
             if known.latest == home {
                 return Some((known.over.clone(), None));
             }
@@ -1122,10 +1123,10 @@ impl Federation {
             (known.latest, known.over) = (home, CancellationToken::new());
             return Some((known.over.clone(), followed));
         }
-        if !has_room(&mut homes) {
+        if !has_room(homes) {
             return None;
         }
-        let known = homes.entry((peer, device)).or_insert(Homes::new(home));
+        let known = homes.entry(device).or_insert(Homes::new(home));
         Some((known.over.clone(), None))
     }
 
@@ -1133,15 +1134,16 @@ impl Federation {
     /// still be on its way.
     fn left(&self, peer: BrokerId, device: DeviceId, home: SessionId) {
         let mut homes = self.homes.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(known) = homes.get_mut(&(peer, device)) {
+        let homes = homes.entry(peer).or_default();
+        if let Some(known) = homes.get_mut(&device) {
             match known.latest == home {
                 true => known.over.cancel(),
                 false => known.remember(home),
             }
-        } else if has_room(&mut homes) {
+        } else if has_room(homes) {
             let known = Homes::new(home);
             known.over.cancel();
-            homes.insert((peer, device), known);
+            homes.insert(device, known);
         }
     }
 
@@ -2086,16 +2088,14 @@ where
                 .retain(|_, (asked, _)| *asked != peer);
         }
     }
-    federation
+    let homes = federation
         .homes
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|(from, _), known| {
-            if *from == peer {
-                known.over.cancel();
-            }
-            *from != peer
-        });
+        .remove(&peer);
+    for known in homes.into_iter().flatten() {
+        known.1.over.cancel();
+    }
     let ended: Vec<Proxied> = {
         let mut proxied = federation.proxied.lock().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<_> = proxied
@@ -2895,6 +2895,11 @@ where
         home,
         session.clone(),
     ));
+    // Its end may have come meanwhile, when there was nothing here to close.
+    if over.is_cancelled() {
+        session.closer.close(Outcome::TargetUnavailable);
+        return Err(BrokerError::refused(Outcome::TargetUnavailable));
+    }
     Ok(session)
 }
 
