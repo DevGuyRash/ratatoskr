@@ -1,7 +1,8 @@
 //! Uniform not-found timing (LINK-13.4-UNIFORM-NOTFOUND, §13.9): private and unknown cursor
-//! reads retain the interleaved two-sample KS probe. HTTPS lookups use completion barriers and
-//! controlled Tokio time: an expired lookup costs five milliseconds, an unknown lookup none,
-//! yet neither reply may escape before the same response boundary. Real TLS, storage and I/O
+//! reads are timed in pairs of random order and compared by how often chance alone, the same pairs
+//! with their halves swapped at random, sets them as far apart. HTTPS lookups use completion
+//! barriers and controlled Tokio time: an expired lookup costs five milliseconds, an unknown lookup
+//! none, yet neither reply may escape before the same response boundary. Real TLS, storage and I/O
 //! are still exercised; host scheduling and TLS handshakes do not affect the controlled clock.
 
 mod common;
@@ -18,6 +19,8 @@ use rtk_proto::{CursorRead, Frame};
 use rtk_types::{Outcome, Seq, SpaceId};
 
 const SAMPLES: usize = 60;
+/// How often the pairs are swapped at random to see what chance does.
+const SHUFFLES: usize = 9_999;
 
 /// The two-sample Kolmogorov-Smirnov statistic: the largest gap between the samples'
 /// empirical distribution functions.
@@ -41,15 +44,37 @@ fn ks_statistic(a: &[Duration], b: &[Duration]) -> f64 {
     gap
 }
 
-/// Assert two samples of `SAMPLES` each are not separated at the 0.1% level.
+/// How likely pairs whose order was drawn at random are to lie at least as far apart as `a` and `b`
+/// if it does not matter which half is which. The limit of a KS table asks for independent samples.
+/// A shared machine gives none: there it called equal lookups apart in 28 of 800 comparisons, not in
+/// one. This holds however the machine's load drifts, because only the drawn order decides.
+fn chance(a: &[Duration], b: &[Duration]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let observed = ks_statistic(a, b);
+    let as_far = (0..SHUFFLES)
+        .filter(|_| {
+            let (a, b): (Vec<_>, Vec<_>) = a
+                .iter()
+                .zip(b)
+                .map(|(a, b)| if coin() { (*b, *a) } else { (*a, *b) })
+                .unzip();
+            ks_statistic(&a, &b) >= observed
+        })
+        .count();
+    (as_far + 1) as f64 / (SHUFFLES + 1) as f64
+}
+
+fn coin() -> bool {
+    random16()[0] & 1 == 1
+}
+
+/// Assert that two samples taken in pairs of random order are not separated at the 0.1% level.
 fn inseparable(what: &str, a: &[Duration], b: &[Duration]) {
-    let n = SAMPLES as f64;
-    let critical = (-(0.001f64 / 2.0).ln() / 2.0).sqrt() * (2.0 / n).sqrt();
-    let statistic = ks_statistic(a, b);
-    println!("{what}: D = {statistic:.3}, limit {critical:.3}");
+    let (statistic, chance) = (ks_statistic(a, b), chance(a, b));
+    println!("{what}: D = {statistic:.3}, by chance {chance:.4}");
     assert!(
-        statistic < critical,
-        "{what}: the timings separate (D = {statistic:.3} >= {critical:.3})"
+        chance > 0.001,
+        "{what}: the timings separate (D = {statistic:.3}, by chance {chance:.4})"
     );
 }
 
@@ -95,10 +120,10 @@ async fn measure(env: Env) {
     let mut prober = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
 
     let mut wss = [Vec::new(), Vec::new()];
-    for sample in 0..SAMPLES {
-        // Each class goes first in half the pairs. Keep its sample index fixed.
+    for _ in 0..SAMPLES {
+        // Keep the sample index of each class fixed: it names the pair.
         let mut requests = [(0, private), (1, SpaceId::from_bytes(random16()))];
-        if sample % 2 == 1 {
+        if coin() {
             requests.reverse();
         }
         for (class, space) in requests {
@@ -170,8 +195,9 @@ async fn held<F: Future<Output = ()>>(
     hold: impl Fn(tokio::time::Instant) -> F,
 ) -> [Vec<Duration>; 2] {
     let mut samples = [Vec::new(), Vec::new()];
-    for sample in 0..SAMPLES {
-        for class in [sample % 2, 1 - sample % 2] {
+    for _ in 0..SAMPLES {
+        let first = usize::from(coin());
+        for class in [first, 1 - first] {
             let work = Duration::from_micros(100 + 300 * class as u64);
             let started = tokio::time::Instant::now();
             while started.elapsed() < work {
@@ -188,7 +214,11 @@ async fn held<F: Future<Output = ()>>(
 async fn the_wait_hides_the_length_of_a_lookup() {
     let [short, long] = held(tokio::time::sleep_until).await;
     // For the record only: a timer alone lets the length through by its phase.
-    println!("timer alone: D = {:.3}", ks_statistic(&short, &long));
+    println!(
+        "timer alone: D = {:.3}, by chance {:.4}",
+        ks_statistic(&short, &long),
+        chance(&short, &long)
+    );
     let [short, long] = held(rtk_broker::hold_refusal).await;
     inseparable("held refusal", &short, &long);
 }
