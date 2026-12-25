@@ -166,7 +166,7 @@ async fn refuses(device: &Daemon, stranger: rtk_types::PrincipalId) -> Result<()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_block_at_the_desk_holds_on_the_laptop() {
     let canary = Canary::generate(&mut rand_core::OsRng);
-    let mut desk = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let mut desk = secret::Fixture::of_person(common::Backend::Sqlite, &canary).await;
     let state = tempfile::tempdir().unwrap();
     provision(&desk, state.path());
     let mut laptop = Daemon::resume_binary_with_failpoints(state, desk.binary.clone(), None).await;
@@ -176,7 +176,10 @@ async fn a_block_at_the_desk_holds_on_the_laptop() {
         let reply = rtk(&desk.daemon, &["consent", "block", &who]).await;
         assert_eq!(reply["outcome"], "durably-queued", "{reply}");
         let said = reply["reason"].as_str().unwrap();
-        assert!(said.contains("every other one"), "{said}");
+        assert!(
+            said.contains("on those that are in the same note-to-self"),
+            "{said}"
+        );
     };
     let [first, second] = [31, 32].map(|id| rtk_types::PrincipalId::from_bytes([id; 16]));
     block(first).await;
@@ -187,7 +190,7 @@ async fn a_block_at_the_desk_holds_on_the_laptop() {
 
     drop(laptop.process.take());
     block(second).await;
-    laptop.restart().await;
+    restarted(&desk, &mut laptop).await;
     eventually("the block made meanwhile", async || {
         refuses(&laptop, second).await
     })

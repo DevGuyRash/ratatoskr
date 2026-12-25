@@ -100,7 +100,18 @@ async fn every_agent_uses_its_own_secrets_and_one_value_stays_one() {
     let bob_has = policy.handle;
     let confirmed = desk.confirm_on(&phone, &proposal).await;
     let confirmed = serde_json::to_string(&confirmed).unwrap();
-    bob.done(&["confirm", "--args", &confirmed]).await;
+    // The first agent's daemon says in a round of each minute what bob's phone is. Until then
+    // nobody counts it as a device apart.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(150);
+    loop {
+        let reply = bob.rtk(&["confirm", "--args", &confirmed], None).await;
+        if reply["status"] == "completed" {
+            break;
+        }
+        assert_eq!(reply["outcome"], "separation-required", "{reply}");
+        assert!(std::time::Instant::now() < until, "{reply}");
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
     let ran = bob.uses(bob_has, &origin).await;
     assert_eq!(ran["result"]["exit"], 0, "{ran}");
     assert_eq!(desk.api.authorized(), 2);

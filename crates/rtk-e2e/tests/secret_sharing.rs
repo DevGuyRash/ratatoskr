@@ -608,7 +608,7 @@ async fn agents_that_share_a_custodian_each_get_the_same_value_for_themselves() 
     .unwrap();
     let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
     role.wait_running().await.unwrap();
-    let (_custodian, shared) = separate_custodian(homes[1].path(), true).await;
+    let (custodian, shared) = separate_custodian(homes[1].path(), true).await;
     let shared = CustodianPeer::Remote(Arc::new(shared.assume_vouched()));
     let mut person = Party::start(&world, human, Some(CustodianPeer::Local(role))).await;
     let agent = world.member(9303, PrincipalKind::Agent, held()).await;
@@ -665,10 +665,13 @@ async fn agents_that_share_a_custodian_each_get_the_same_value_for_themselves() 
 
     let reply = revoke(&person, for_b).await;
     assert!(matches!(reply, Reply::Completed { .. }), "{reply:?}");
+    // The handle still shows; its custodian uses the value no more.
     eventually("the end of one agent's secret", || async {
-        b.remaining(for_b).await.is_none()
+        custodian.explain(for_b).await.unwrap().revoked
     })
     .await;
+    let other = custodian.explain(for_c).await.unwrap();
+    assert!(!other.revoked && !other.burned, "the other agent's stands");
     assert_eq!(c.remaining(for_c).await, Some(5));
 
     for party in [person, b, c] {
