@@ -3414,7 +3414,7 @@ impl Endpoint {
                 if !record.policy.holds_at(me, "read", ctx.now) {
                     continue;
                 }
-                let replayed = crate::evidence::complete(ctx, id, Timestamp::from_millis(0))?;
+                let replayed = crate::evidence::complete(ctx, id)?;
                 for (request, records) in &known {
                     let Some(held) = crate::request::load(ctx.tx, id, *request)? else {
                         continue;

@@ -1039,3 +1039,48 @@ async fn read_before_the_second_return(seed: u64, feeds_last: bool) {
     a.close().await;
     b.close().await;
 }
+
+/// The hold after a restore ends when the news is read, whatever the clock said when the device noticed
+/// the restore (PRD §4.6 step 5, §3.9): two days ahead, and set right since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hold_ends_once_a_clock_that_was_days_ahead_is_set_right() {
+    let mut pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 197, PrincipalKind::Human).await;
+    let his = std::sync::Arc::new(common::OffClock::default());
+    pki.clock = his.clone();
+    let mut bob = Member::enroll(&pki, 198, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let template = pki.template(rtk_policy::SpaceTemplate::Team);
+    let created = alice.endpoint.create_space(template, SpaceKind::Group);
+    let space = created.await.unwrap();
+    common::join(&pki, &alice, &a, &bob, space).await;
+    let snapshot = bob.snapshot();
+    let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
+    let sent = bob.endpoint.send_text(space, thread, "later".into());
+    b.wait_accepted(sent.await.unwrap(), WAIT).await.unwrap();
+    b.close().await;
+
+    his.set(DurationMs::from_days(2).as_millis() as i64);
+    bob.restore(&pki, &snapshot).await;
+    assert_eq!(bob.endpoint.startup_state(), StartupState::Restored);
+    his.set(0);
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    let request = bob.endpoint.rejoin_request(space, alice.principal).await;
+    let pending = alice.endpoint.readmit(request.unwrap()).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    bob.endpoint.accept_welcome(welcome).await.unwrap();
+    let early = bob.endpoint.complete_resync().await.unwrap_err();
+    assert_eq!(early.outcome(), Outcome::PolicyInputStale, "nothing read");
+    bob.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    broker.replay_evidence(&bob.endpoint, space).await;
+    bob.endpoint.complete_resync().await.unwrap();
+    a.close().await;
+    b.close().await;
+}

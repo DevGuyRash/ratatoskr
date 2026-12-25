@@ -384,13 +384,9 @@ fn cursors_of(at: Option<&Partner>) -> Vec<u8> {
     at.map_or_else(Vec::new, |partner| partner.org.as_bytes().to_vec())
 }
 
-/// What the next round of the feeds asks for: everything after what was applied of them. A broker
-/// answers for the spaces it sequences (§18.1), so each is asked about its own.
-fn feed_query(
-    ctx: &mut Ctx<'_>,
-    at: Option<&Partner>,
-) -> Result<rtk_broker::endpoint_feeds::FeedQuery> {
-    let mut spaces: Vec<SpaceId> = Vec::new();
+/// The spaces a broker is asked about: it answers for those it sequences (§18.1).
+fn feed_spaces(ctx: &Ctx<'_>, at: Option<&Partner>) -> Result<Vec<SpaceId>> {
+    let mut spaces = Vec::new();
     for record in crate::space::all(ctx.tx)? {
         if crate::sequencer::partner(ctx.tx, record.space)?.as_ref() == at
             && crate::rejoin::reads_feeds(ctx, &record)?
@@ -398,6 +394,15 @@ fn feed_query(
             spaces.push(record.space);
         }
     }
+    Ok(spaces)
+}
+
+/// What the next round of the feeds asks for: everything after what was applied of them.
+fn feed_query(
+    ctx: &mut Ctx<'_>,
+    at: Option<&Partner>,
+) -> Result<rtk_broker::endpoint_feeds::FeedQuery> {
+    let spaces = feed_spaces(ctx, at)?;
     let cursors = ctx
         .tx
         .get::<Vec<FeedCursor>>(FEED_CURSORS, &cursors_of(at))?
@@ -473,13 +478,11 @@ pub(crate) async fn read_feeds_of(
     Err(Outcome::PolicyInputStale.into())
 }
 
-/// Apply the broker's current authority heads. `burns_replayed` says whether the caller replayed
-/// the burn feed just before, which a resynchronization needs. Returns whether a burn the heads
-/// named still waits for that replay.
+/// Apply the broker's current authority heads. Returns whether a burn they named still waits for the
+/// burn feed's own replay.
 pub(crate) async fn refresh_authority(
     endpoint: &Endpoint,
     client: &crate::BrokerClient,
-    burns_replayed: bool,
 ) -> Result<bool> {
     let waiting = read_feeds_of(endpoint, client, None).await?;
     // What was read a moment ago is not old: this device's clock is ahead. The news counts all the
@@ -491,9 +494,8 @@ pub(crate) async fn refresh_authority(
     // its feeds replayed, so the hold on E2/E3 work stays until the refresh after
     // its fresh leaf (§4.6 step 5).
     if endpoint.run(|ctx| crate::rejoin::resync_due(ctx)).await? {
-        if !burns_replayed {
-            client.synchronize_burns().await?;
-        }
+        // Also where the caller just replayed them: a space may have come back since.
+        client.synchronize_burns().await?;
         for space in endpoint.run(|ctx| crate::rejoin::resynced(ctx.tx)).await? {
             client.synchronize_evidence(space).await?;
         }
@@ -524,6 +526,11 @@ fn apply_feed_snapshot(
         .tx
         .get::<Vec<FeedCursor>>(FEED_CURSORS, &cursors_of(at))?
         .unwrap_or_default();
+    // A space came in since, or came back with a fresh leaf. The answer is dated after that and says
+    // nothing of it (§4.6 step 5): ask again.
+    if feed_spaces(ctx, at)? != query.spaces {
+        return Ok(FeedRound::Raced);
+    }
     // Another refresh applied newer cursors since this query was built; ask again from them.
     if stored
         .iter()

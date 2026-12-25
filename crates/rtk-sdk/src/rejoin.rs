@@ -53,33 +53,29 @@ pub(crate) fn rejoin_state(tx: &Tx<'_>) -> Result<RejoinState> {
     Ok(tx.get(kind::SINGLETON, REJOIN)?.unwrap_or_default())
 }
 
-/// When a space last came back from rejoining with a fresh leaf: the feeds and the execution
-/// evidence must be resynchronized after that before the hold on E2/E3 work ends (§4.6 step 5).
-/// The sequencer dates both, and its clock may be ahead of this device's. So this is later than
-/// every date held then, and what was read before cannot pass for what was read after.
-const READMITTED: &[u8] = b"rejoin-readmitted-at";
+/// Present from the return of a space of the own broker until the feeds are read again: what was read
+/// before it says nothing of that space, so it does not end the hold on E2/E3 work (§4.6 step 5).
+const FEEDS_OWED: &[u8] = b"rejoin-feeds-owed";
 
-/// Record, with the Welcome's acceptance, that a rejoining space was readmitted now. Its request
-/// is spent: a later restore asks again with a fresh KeyPackage.
-pub(crate) fn readmitted(tx: &Tx<'_>, space: SpaceId, now: Timestamp) -> Result<()> {
+/// Record, with the Welcome's acceptance, that a rejoining space was readmitted. Its request is
+/// spent: a later restore asks again with a fresh KeyPackage. Under a hold, the feeds and every
+/// journal are read again from here. No date decides that, so no wrong clock ends the hold early or
+/// keeps it up.
+pub(crate) fn readmitted(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     tx.delete(FLOW, space.as_bytes())?;
     tx.delete(READMITTERS, space.as_bytes())?;
-    let marks = facts::marks(tx)?;
-    let mut held: Vec<_> = [marks.revocation, marks.burn]
-        .into_iter()
-        .flatten()
-        .map(|(_, at)| at)
-        .collect();
-    for space in resynced(tx)? {
-        held.extend(crate::evidence::completed_at(tx, space)?);
+    if !rejoin_state(tx)?.resync_pending || crate::sequencer::partner(tx, space)?.is_some() {
+        return Ok(());
     }
-    // A date further ahead is of a clock that was set right since, and is not fresh now.
-    let since = held
-        .into_iter()
-        .filter(|at| !at.is_ahead_of(now))
-        .map(|at| at.saturating_add(DurationMs::from_millis(1)))
-        .fold(now, Timestamp::max);
-    tx.put(kind::SINGLETON, READMITTED, &since)
+    for space in resynced(tx)? {
+        crate::evidence::resume_in(tx, space)?;
+    }
+    tx.put(kind::SINGLETON, FEEDS_OWED, &())
+}
+
+/// The own broker's feeds were read.
+pub(crate) fn feeds_read(tx: &Tx<'_>) -> Result<()> {
+    tx.delete(kind::SINGLETON, FEEDS_OWED)
 }
 
 /// Whether nobody is left to commit this device's fresh leaf: the restored state knows no other
@@ -469,21 +465,15 @@ impl Endpoint {
                 return Err(SdkError::Outcome(Outcome::PolicyInputStale));
             }
             let marks = facts::marks(ctx.tx)?;
-            let since = state
-                .detected_at
-                .unwrap_or(rtk_types::Timestamp::from_millis(0))
-                .max(
-                    ctx.tx
-                        .get(kind::SINGLETON, READMITTED)?
-                        .unwrap_or(rtk_types::Timestamp::from_millis(0)),
-                );
             let fresh = |head: Option<(rtk_proto::FeedHead, Timestamp)>, bound: DurationMs| {
-                head.is_some_and(|(_, at)| at >= since && at.is_fresh(ctx.now, bound))
+                head.is_some_and(|(_, at)| at.is_fresh(ctx.now, bound))
             };
-            if !fresh(
-                marks.revocation,
-                rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
-            ) || !fresh(marks.burn, rtk_types::defaults::BURN_SYNC_MAX_STALENESS)
+            if ctx.tx.exists(kind::SINGLETON, FEEDS_OWED)?
+                || !fresh(
+                    marks.revocation,
+                    rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
+                )
+                || !fresh(marks.burn, rtk_types::defaults::BURN_SYNC_MAX_STALENESS)
             {
                 return Err(SdkError::Outcome(Outcome::PolicyInputStale));
             }
@@ -496,7 +486,7 @@ impl Endpoint {
                 }
             }
             for space in resynced(ctx.tx)? {
-                if !crate::evidence::complete(ctx, space, since)? {
+                if !crate::evidence::complete(ctx, space)? {
                     return Err(SdkError::Outcome(Outcome::OutcomeUnknown {
                         reason: Some(rtk_types::UnknownReason::EvidenceGap),
                     }));

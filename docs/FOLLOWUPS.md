@@ -248,9 +248,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
   - The organization's authority refuses a recovered device whose certificate its clock says is not due yet (`identity_recovery.rs`), and so does an authority that runs as a program of its own (`rtk-authority`). Enrolment by ticket waits by itself.
   - A confirmation given on a phone that is ahead, a reservation of a shared budget and a gateway's declaration are refused until then.
   - A device's declaration that comes on a contact's card is left out until the next card (`posture.rs`). A member's card dated a little ahead is refused (`rtk-sdk/src/join.rs`).
-  - After a restore, effects and secrets stay held for as much longer as this device's clock is ahead of the server's (`complete_resync` in `rejoin.rs`).
   - To do when they are used: an acceptance of finished work (`rtk-sdk/src/acceptance.rs`, which nothing sends yet) and a secret passed on (`check_relays` in `rtk-secrets/src/policy.rs`, switched off) compare dates strictly. The first would be refused for good.
-- **One answer that was on its way can end the hold after a restore too early** (PRD §4.6 step 5; `apply_feed_snapshot` in `rtk-sdk/src/secret_gate.rs`). It takes a server whose clock is ahead by up to a minute, and an answer about revocations that this device asked for before a space came back and reads after. The next answer, minutes later at most, brings what was missing. To do: ask again when the spaces have changed since the question.
 - **Joining with a clock that is off can end with a wrong hint** (PRD §3.9, §4.1).
   - The daemon ends a call of `rtk enroll` after 60 seconds (`rtkd-core/src/api.rs`), although the waits behind it are made for up to 180. Repeating it is safe.
   - With clocks more than a minute apart, `rtk enroll --ticket` names them in `not_sent`, but `next` tells the person to carry the claim to the operator, which does not help. A day behind, it says that the organization's identity authority did not answer and names no clock.
@@ -270,7 +268,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
   - While the last entry of an identity's journal has a later date than now, its devices refuse to journal an objection (`policy-denied`), a change of controllers or the revocation of an external key (`not-found`). The daemon's next entry normally ends that. It lasts until that day if the organization's authority is away. To do: date the trial run in `replay` (`rtk-sdk/src/identity_journal.rs`) by `present`.
   - A message its device already had in the log is accepted until the date of a removal that lies ahead. The broker ends that device's sessions when the removal is published.
   - Two devices of one person that change the set without knowing of each other can leave the later change refused for its date. If a removal and the last admission that device made arrive in the wrong order, the admission stays refused.
-  - A device certified then can burn with a key it replaced for as long (`replaced_key` in `rtk-sdk/src/facts.rs`), and a rejoin begun then waits for that day (`complete_resync` in `rtk-sdk/src/rejoin.rs`).
+  - A device certified then can burn with a key it replaced for as long (`replaced_key` in `rtk-sdk/src/facts.rs`).
 
 ## Spaces and members
 

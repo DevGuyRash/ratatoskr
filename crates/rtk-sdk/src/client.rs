@@ -312,7 +312,7 @@ impl BrokerClient {
     /// signature and monotonic-head checks through the SDK's existing feed evaluator.
     pub async fn refresh_authority(&self) -> Result<()> {
         self.synchronize_burns().await?;
-        crate::secret_gate::refresh_authority(&self.endpoint, self, true)
+        crate::secret_gate::refresh_authority(&self.endpoint, self)
             .await
             .map(drop)
     }
@@ -321,7 +321,7 @@ impl BrokerClient {
     /// revocation, burn and KT heads in one round trip, and the burn feed's own replay only when
     /// a burn is waiting for it.
     pub async fn refresh_use_authority(&self) -> Result<()> {
-        if crate::secret_gate::refresh_authority(&self.endpoint, self, false).await? {
+        if crate::secret_gate::refresh_authority(&self.endpoint, self).await? {
             self.synchronize_burns().await?;
         }
         Ok(())

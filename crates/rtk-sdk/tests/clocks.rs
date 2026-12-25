@@ -429,6 +429,8 @@ async fn work_begins_at_the_first_try_though_the_clock_is_behind() {
     for behind in [400, 50_000] {
         room.his.set(-behind);
         let (message, request) = room.asks().await;
+        // An extension takes it over by the same rule.
+        bob.verified_request(room.space, request).await.unwrap();
         bob.begin_handling(room.space, request).await.unwrap();
         let used = bob.authorize_tool(message, "send".into(), Vec::new()).await;
         used.unwrap();
@@ -454,6 +456,14 @@ async fn work_begins_at_the_first_try_though_the_clock_is_behind() {
     assert_eq!(late.outcome(), Outcome::PolicyDenied);
     room.his.set(180_000);
     bob.begin_handling(room.space, request).await.unwrap();
+    // An agent two minutes behind is not given work it would be refused, and loses none by it.
+    room.his.set(60_000);
+    let alice = (&room.alice, &room.clients[0]);
+    let (message, _) = room.asks_under(alice, DurationMs::from_mins(5)).await;
+    assert!(bob.next_dispatch().await.unwrap().is_none());
+    room.his.set(180_000);
+    let given = bob.next_dispatch().await.unwrap().expect("the work waited");
+    assert_eq!(given.message, message);
     room.close().await;
 }
 
