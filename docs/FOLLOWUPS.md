@@ -135,10 +135,10 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **A release upgrade stops the service before it downloads** (PRD §7.8; `rtkd-core/src/user_service.rs`), because Windows does not replace a running program's file. The download and its check should come first.
 - **A server that was ended by force does not start again** on Windows and macOS. The operator's daemon goes on alone, and the next start says that it is already running. *By hand:* end that `rtkd` process. On Linux it ends together with the server.
 - **An installation for a person who administers the computer does not separate their keys on Windows** (PRD §17.5; [how it works](../crates/rtkd-core/README.md#windows-system-install)). Programs of such an account can make themselves an administrator's without a question, and most people's own account is one. The installer and every status say so, and the class stays SC-3. *By hand:* install for a standard account and run the agents there.
-- **A system install on Windows separates nothing until a release is signed for it.** The class waits for the release signers' conformance record of the exact build, and none was made yet. Until then the program reports SC-3 and says why. The proof is `rtk-e2e` `system_install_windows`, on a machine of GitHub's (`windows_install` in `ci.yml`).
+- **A system install on Windows separates nothing until a release is signed for it.** The class waits for the release signers' conformance record of the exact build, and none was made yet. Until then the program reports SC-3 and says why. The proof is `rtk-e2e` `system_install_windows`, on a machine of GitHub's (`windows_install` in `ci.yml`), and it has not passed yet.
 - **The Windows system install has no agent confinement** (X2, PRD §17.5), no veiled uses, and no `--root` for an image.
 - **The registration of a user service** on Windows and macOS was compiled and never run.
-- **On macOS only the [system install](#macos-system-install) was tried,** on AArch64. Nothing else has run there, and nothing on AArch64 with another system.
+- **Nothing has run on macOS or on AArch64,** the [system install](#macos-system-install) included.
 
 ## Setting up a server
 
@@ -506,7 +506,7 @@ Open:
 
 ## macOS system install
 
-[The guide](../crates/rtkd-core/README.md#macos-system-install) says what it keeps from your agents and what still reaches the keys. `rtk-e2e`'s `system_install_macos` tries it on a Mac of GitHub's.
+[The guide](../crates/rtkd-core/README.md#macos-system-install) says what it keeps from your agents and what still reaches the keys. **No Mac has run it yet.** `rtk-e2e`'s `system_install_macos` is to try it on a Mac of GitHub's (`macos` in `ci.yml`), and has not passed.
 
 Open:
 

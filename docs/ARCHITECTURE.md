@@ -164,7 +164,7 @@ Behavior first, through the interfaces users and callers use.
 
 ## 10. Honest gaps (decided up front)
 
-- The macOS and Windows X2 constructions (Virtualization framework VMs, Hyper-V) and the keystores in hardware (Secure Enclave, TPM) are not built in this repository's first pass; those platforms report `capability-absent` for them. Linux user and system constructions and the macOS and Windows system constructions of SC-2 are built.
+- The macOS and Windows X2 constructions (Virtualization framework VMs, Hyper-V) and the keystores in hardware (Secure Enclave, TPM) are not built in this repository's first pass; those platforms report `capability-absent` for them. Linux user and system constructions are built. The macOS and Windows system constructions of SC-2 are written, and no proof of them has passed on those systems.
 - A Windows user install starts at logon from the user's `Run` key. A Windows service needs an administrator, so it belongs to the Windows system install (`service/windows*.rs`). The macOS and Windows user services have not run on their platforms.
 - Pairing (D1) is unavailable in this build by decision, with its typed refusal.
 - **Flagged for the owner: passkeys use `passkey-auth`, not the `webauthn-rs` that §22.6 names.** `webauthn-rs` 0.5 needs OpenSSL, for which no license decision exists, and is MPL-2.0, which §22.1 admits only case by case; its OpenSSL-free line is unreleased. `rtk-crypto`'s `webauthn` feature wraps the substitute (ES256 only, user verification always, a complete authenticator-data envelope) and the reasons, alternatives and attack surface are in docs/DEPENDENCIES.md. Neither has a §22.4 vetting record.

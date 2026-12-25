@@ -68,7 +68,9 @@ The service starts nothing in the operator's session, so an agent that a message
 
 ## macOS system install
 
-`sudo rtk install --system` on a Mac makes the same installation with the same options, records, paths, upgrade and removal as [on Linux](#linux-system-install), under launchd. Each service and every custodian runs under a role account that nobody can log in as, so the programs of your account cannot read the keys, trace the custodian or use its socket, also when your account is an administrator's. A [proof](../rtk-e2e/tests/system_install_macos.rs) tries that on a Mac. The conformance record names `macos-system-service-identity`; without one for exactly this build the installation reports SC-3 and says not to count your keys as separated.
+**Do not count on it yet.** It is written, and no Mac has run it: its [proof](../rtk-e2e/tests/system_install_macos.rs) has not passed. What follows says how it is built.
+
+`sudo rtk install --system` on a Mac is to make the same installation with the same options, records, paths, upgrade and removal as [on Linux](#linux-system-install), under launchd. Each service and every custodian runs under a role account that nobody can log in as, so that the programs of your account cannot read the keys, trace the custodian or use its socket, also when your account is an administrator's. The conformance record names `macos-system-service-identity`; without one for exactly this build the installation reports SC-3 and says not to count your keys as separated.
 
 **What still reaches the keys**, and only you can prevent:
 
@@ -87,6 +89,8 @@ What differs from Linux:
 - The keys are in files. This version uses neither the keychain nor the Secure Enclave, and its programs are not [signed for Apple](../../docs/RELEASING.md#before-the-first-signed-release).
 
 ## Windows system install
+
+**Do not count on it yet.** It is written, and its [proof](../rtk-e2e/tests/system_install_windows.rs) has not passed on Windows. What follows says how it is built.
 
 An administrator installs the services with the same options in an elevated terminal (PRD §17.5):
 
