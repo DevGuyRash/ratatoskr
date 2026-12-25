@@ -404,6 +404,8 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 
 ## Secrets and custodians
 
+- **Whoever gives a secret that is too weak for its policy is not told** (PRD §7.11; seen). The recipient's custodian refuses a value whose estimate does not cover the ceiling `q_l` of its policy, and drops it with a line in the log of its daemon. The giver's command has completed by then. It concerns policies that set `q_l`, and values a person chose or that hold a run such as `123456`. *To repair it:* the giver's custodian knows the value and makes the same check when the secret is put, as `import_deposit` in `rtk-custodian/src/ingest.rs` does for a drop box.
+- **An acceptance that was cut short may refuse the secret for good** (by reading). When a custodian has registered a value but the creator's activation is missing, a later delivery finds the lineage there already, pauses its ledger for the policy's `q_l` and ends in `bound-violated` (`apply_policy_cap` in `rtk-custodian/src/accept.rs`).
 - **A use beyond a secret's rate does not say so** (PRD §7.11; `rtk-secrets/src/budget.rs`). It answers `secret-use-denied` without a reason, like a use the policy never allowed. *By hand:* wait as long as the rate's period and try again.
 - **Nothing keeps a shared secret from being addressed to a bridge** (PRD §17.5, which wants none there; `recipients.rs`, `secret_reception.rs` and `secret_consent.rs`). They do not ask whether the recipient is one. A bridge can use a secret only as a bound use.
 - **Limits of giving a secret to somebody else** (PRD §7.11; `rtkd-core/src/ops/secret/recipients.rs`, `rtkd-core/src/secret_reception.rs`). Each has a typed refusal. *By hand:* give each person or agent a credential of its own.
