@@ -774,7 +774,8 @@ impl EndpointRuntime {
         Ok(RemoteBrokerProvision {
             endpoint: format!("{}/v1/ws", origin.replacen("https://", "wss://", 1)),
             ca: route.ca,
-            broker: rtk_sdk::local_broker::key(&self.state_dir.join("broker")).map_err(domain)?,
+            // The installation's, which its further agents have no copy of.
+            broker: self.agent_trust()?.broker,
             anchor: self.broker_anchor().await?,
             addresses: route.addresses,
         })
