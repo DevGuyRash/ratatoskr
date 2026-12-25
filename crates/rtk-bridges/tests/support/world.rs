@@ -458,6 +458,10 @@ impl Base {
             })
             .await;
         }
+        // The server's word for it comes after the message, and it refuses what is sent before that.
+        for client in [&self.a, &self.b, &self.c] {
+            client.read_through(self.space, sdk::WAIT).await.unwrap();
+        }
     }
     /// Alice admits one more human, whom everyone knows and has accepted: a new epoch.
     pub async fn admits_another(&self) -> (sdk::Member, Arc<BrokerClient>) {

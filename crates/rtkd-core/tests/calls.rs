@@ -447,12 +447,16 @@ async fn a_restarted_daemon_ends_the_call_it_can_no_longer_serve() {
             .participants()
             .contains_key(&t.a.device)
     );
-    // Its successor settles that by itself: nobody uses calls on it.
+    // Its successor settles that by itself: nobody uses calls on it. Bob can hear of the end before
+    // the starter hears that its own message was accepted.
     let second = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
-    common::eventually(&t.b.endpoint, || async {
-        !session().await.call.is_active()
-    })
-    .await;
+    for member in [&t.b, &t.a] {
+        common::eventually(&member.endpoint, || async {
+            let session = member.endpoint.call_session(request.announcement).await;
+            !session.unwrap().call.is_active()
+        })
+        .await;
+    }
     // And whoever does use calls finds the space free.
     call_of(&second, &t, true).await;
     second.close().await;
