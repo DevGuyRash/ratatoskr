@@ -10,8 +10,8 @@ mod sdk;
 
 use common::peers::{PeerCa, Site, wait_peered};
 use common::{Backend, Env, Start};
-use rtk_broker::federation::Peer;
 use rtk_broker::TrustAnchor;
+use rtk_broker::federation::Peer;
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_sdk::{BrokerClient, SpaceKind};
 use rtk_types::{HasOutcome, Outcome, SpaceId};
@@ -84,10 +84,11 @@ struct World {
     env: Env,
     a_pki: sdk::Pki,
     b_pki: sdk::Pki,
-    a: common::TestBroker,
+    /// `None` while it is stopped.
+    a: Option<common::TestBroker>,
     b: Option<common::TestBroker>,
-    /// How A's broker is started, and with whom it peers.
-    a_site: Option<(Site, Peer)>,
+    /// How A's and B's broker are started, and with whom each peers.
+    sites: Option<[(Site, Peer); 2]>,
 }
 
 impl World {
@@ -111,13 +112,14 @@ impl World {
             .await;
         wait_peered(&a, b_site.id()).await;
         wait_peered(&b, a_site.id()).await;
+        let (a_peer, b_peer) = (a_site.as_peer(&ca), b_site.as_peer(&ca));
         World {
             env,
             a_pki,
             b_pki,
-            a,
+            a: Some(a),
             b: Some(b),
-            a_site: Some((a_site, b_site.as_peer(&ca))),
+            sites: Some([(a_site, b_peer), (b_site, a_peer)]),
         }
     }
 
@@ -133,31 +135,66 @@ impl World {
             env,
             a_pki,
             b_pki,
-            a,
+            a: Some(a),
             b: None,
-            a_site: None,
+            sites: None,
         }
     }
 
     /// Both administrators' lists name the other org.
     fn partners(&self) -> [rtk_proto::Signed<rtk_sdk::PartnerList>; 2] {
         let ca = self.env.ca.cert_der().to_vec();
-        let a = self.a_pki.connection(self.a.addr, ca.clone());
+        let a = self.a_pki.connection(self.alices().addr, ca.clone());
         let b = self.b_pki.connection(self.bobs().addr, ca);
         [self.a_pki.partners(vec![b]), self.b_pki.partners(vec![a])]
     }
 
+    fn alices(&self) -> &common::TestBroker {
+        self.a.as_ref().unwrap()
+    }
+
     fn bobs(&self) -> &common::TestBroker {
-        self.b.as_ref().unwrap_or(&self.a)
+        self.b.as_ref().unwrap_or(self.alices())
+    }
+
+    /// Start A's (0) or B's (1) broker again at `address`.
+    async fn starts(&mut self, which: usize, address: std::net::SocketAddr) {
+        let (site, peer) = &self.sites.as_ref().unwrap()[which];
+        let again = Start {
+            listen: Some(address),
+            ..trusting(&self.a_pki, &self.b_pki)
+        };
+        let broker = site.start(&self.env, vec![peer.clone()], again).await;
+        match which {
+            0 => self.a = Some(broker),
+            _ => self.b = Some(broker),
+        }
+        let [(a, _), (b, _)] = self.sites.as_ref().unwrap();
+        wait_peered(self.alices(), b.id()).await;
+        wait_peered(self.bobs(), a.id()).await;
+    }
+
+    /// The files B's broker keeps its record in, by path, while it is stopped.
+    fn record_of_b(&self) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let stores = &self.sites.as_ref().unwrap()[1].0.stores;
+        let names = [&stores.primary, &stores.authority, &stores.evidence];
+        std::fs::read_dir(self.env.path("."))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                path.is_file() && names.iter().any(|store| name.starts_with(store.as_str()))
+            })
+            .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+            .collect()
     }
 
     async fn close(self, seats: [Seat; 2]) {
         for seat in seats {
             seat.client.close().await;
         }
-        self.a.stop().await;
-        if let Some(b) = self.b {
-            b.stop().await;
+        for broker in [self.a, self.b].into_iter().flatten() {
+            broker.stop().await;
         }
     }
 }
@@ -193,7 +230,7 @@ async fn seated(world: &World) -> (Seat, Seat) {
             },
         )
         .await;
-    let alice_client = client(&world.env, &world.a_pki, &alice, world.a.addr);
+    let alice_client = client(&world.env, &world.a_pki, &alice, world.alices().addr);
     let bob_client = client(&world.env, &world.b_pki, &bob, world.bobs().addr);
     alice_client.connected(sdk::WAIT).await.unwrap();
     bob_client.connected(sdk::WAIT).await.unwrap();
@@ -601,7 +638,7 @@ async fn a_partners_server_that_is_away_holds_up_nothing_at_home() {
     let World {
         env, b_pki, a, b, ..
     } = world;
-    a.stop().await;
+    a.unwrap().stop().await;
     let b = b.unwrap();
 
     bob.member.reopen(&b_pki).await;
@@ -639,19 +676,15 @@ async fn a_partners_server_that_comes_back_is_met_again() {
     let mut world = World::peered().await;
     let (alice, bob, space) = together(&world, true).await;
     talk(&alice, &bob, space).await;
-    let address = world.a.addr;
-    world.a.stop().await;
+    let a = world.a.take().unwrap();
+    let address = a.addr;
+    a.stop().await;
     // Long enough for his client to connect again and to ask for the space.
     for _ in 0..30 {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(!bob.member.endpoint.broker_regressed());
     }
-    let (site, peer) = world.a_site.take().unwrap();
-    let again = Start {
-        listen: Some(address),
-        ..trusting(&world.a_pki, &world.b_pki)
-    };
-    world.a = site.start(&world.env, vec![peer], again).await;
+    world.starts(0, address).await;
     say(&alice.member, &alice.client, space, "back again").await;
     let mut said = vec!["from one org", "from the other", "back again"];
     has(&bob, space, &said).await;
@@ -659,6 +692,81 @@ async fn a_partners_server_that_comes_back_is_met_again() {
     said.push("so am I");
     has(&alice, space, &said).await;
     assert!(!bob.member.endpoint.broker_regressed());
+    world.close([alice, bob]).await;
+}
+
+/// Bob's program starts again on what it kept, and compares that with his own broker.
+async fn starts_again(world: &World, mut member: sdk::Member) -> (Seat, rtk_sdk::StartupState) {
+    let store = rtk_store::EndpointStore::open(&member.db).unwrap();
+    let config = world.b_pki.config(member.keystore.clone(), 7301);
+    member.endpoint = rtk_sdk::Endpoint::open(store, config).await.unwrap();
+    let client = client(&world.env, &world.b_pki, &member, world.bobs().addr);
+    client.connected(sdk::WAIT).await.unwrap();
+    let state = client.synchronize_endpoint().await.unwrap();
+    (Seat { member, client }, state)
+}
+
+/// What Bob wrote last went to A's broker, and his own has not heard of it. That is no loss of his
+/// own broker's when he starts again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writing_last_at_a_partners_server_is_no_loss_at_home() {
+    logged();
+    let mut world = World::peered().await;
+    let (alice, bob, space) = together(&world, true).await;
+    let home = own_space(&world, &bob).await;
+    // The daemon does this when it starts.
+    bob.client.register_endpoint_state().await.unwrap();
+    talk(&alice, &bob, space).await;
+    bob.client.close().await;
+    let b = world.b.take().unwrap();
+    let address = b.addr;
+    b.stop().await;
+    world.starts(1, address).await;
+
+    let (bob, state) = starts_again(&world, bob.member).await;
+    assert_eq!(state, rtk_sdk::StartupState::Normal);
+    bob.client.refresh_authority().await.unwrap();
+    bob.client.follow_partners().await.unwrap();
+    say(&bob.member, &bob.client, home, "home again").await;
+    say(&bob.member, &bob.client, space, "here as well").await;
+    let said = ["from one org", "from the other", "here as well"];
+    has(&alice, space, &said).await;
+    world.close([alice, bob]).await;
+}
+
+/// Bob's own broker comes back with an older record than it had confirmed to him. He notices.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_loss_at_home_is_noticed_beside_a_partners_space() {
+    logged();
+    let mut world = World::peered().await;
+    let (alice, bob, space) = together(&world, true).await;
+    let home = own_space(&world, &bob).await;
+    bob.client.register_endpoint_state().await.unwrap();
+    let stopped = async |world: &mut World| {
+        let b = world.b.take().unwrap();
+        let address = b.addr;
+        b.stop().await;
+        address
+    };
+    let address = stopped(&mut world).await;
+    let older = world.record_of_b();
+    assert!(older.len() >= 3, "every store is there");
+    world.starts(1, address).await;
+    talk(&alice, &bob, space).await;
+    say(&bob.member, &bob.client, home, "and then it was lost").await;
+    bob.client.close().await;
+    stopped(&mut world).await;
+    for (path, _) in world.record_of_b() {
+        std::fs::remove_file(path).unwrap();
+    }
+    for (path, record) in older {
+        std::fs::write(path, record).unwrap();
+    }
+    world.starts(1, address).await;
+
+    let (bob, state) = starts_again(&world, bob.member).await;
+    assert_eq!(state, rtk_sdk::StartupState::Synchronizing);
+    assert!(bob.member.endpoint.broker_regressed());
     world.close([alice, bob]).await;
 }
 
