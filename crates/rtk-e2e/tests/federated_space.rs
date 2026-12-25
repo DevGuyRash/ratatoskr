@@ -10,6 +10,7 @@ mod sdk;
 
 use common::peers::{PeerCa, Site, wait_peered};
 use common::{Backend, Env, Start};
+use rtk_broker::federation::Peer;
 use rtk_broker::TrustAnchor;
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_sdk::{BrokerClient, SpaceKind};
@@ -85,6 +86,8 @@ struct World {
     b_pki: sdk::Pki,
     a: common::TestBroker,
     b: Option<common::TestBroker>,
+    /// How A's broker is started, and with whom it peers.
+    a_site: Option<(Site, Peer)>,
 }
 
 impl World {
@@ -114,6 +117,7 @@ impl World {
             b_pki,
             a,
             b: Some(b),
+            a_site: Some((a_site, b_site.as_peer(&ca))),
         }
     }
 
@@ -131,6 +135,7 @@ impl World {
             b_pki,
             a,
             b: None,
+            a_site: None,
         }
     }
 
@@ -624,6 +629,37 @@ async fn a_partners_server_that_is_away_holds_up_nothing_at_home() {
     );
     bob.client.close().await;
     b.stop().await;
+}
+
+/// A's broker is away for a while under Bob's running client, as for an update. His client takes that
+/// for no loss of the space, and goes on by itself once the broker is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partners_server_that_comes_back_is_met_again() {
+    logged();
+    let mut world = World::peered().await;
+    let (alice, bob, space) = together(&world, true).await;
+    talk(&alice, &bob, space).await;
+    let address = world.a.addr;
+    world.a.stop().await;
+    // Long enough for his client to connect again and to ask for the space.
+    for _ in 0..30 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!bob.member.endpoint.broker_regressed());
+    }
+    let (site, peer) = world.a_site.take().unwrap();
+    let again = Start {
+        listen: Some(address),
+        ..trusting(&world.a_pki, &world.b_pki)
+    };
+    world.a = site.start(&world.env, vec![peer], again).await;
+    say(&alice.member, &alice.client, space, "back again").await;
+    let mut said = vec!["from one org", "from the other", "back again"];
+    has(&bob, space, &said).await;
+    say(&bob.member, &bob.client, space, "so am I").await;
+    said.push("so am I");
+    has(&alice, space, &said).await;
+    assert!(!bob.member.endpoint.broker_regressed());
+    world.close([alice, bob]).await;
 }
 
 /// Alice's org lists two partners. Neither may know the other, so a space has people of one of them.

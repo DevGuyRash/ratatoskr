@@ -145,7 +145,7 @@ pub(crate) enum Command {
     },
     /// Whether the space exists here (this broker sequences it).
     Exists {
-        reply: oneshot::Sender<bool>,
+        reply: oneshot::Sender<BrokerResult<bool>>,
     },
     Commit {
         caller: Caller,
@@ -292,21 +292,18 @@ impl SpaceHandle {
     }
 }
 
-/// Whether this broker sequences `space`.
-pub(crate) async fn exists<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId) -> bool
+/// Whether this broker sequences `space`; an error when it cannot tell now.
+pub(crate) async fn exists<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<bool>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let (reply, response) = oneshot::channel();
     let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
-    if handle(shared, space)
-        .submit(Command::Exists { reply }, retry)
-        .is_err()
-    {
-        return false;
-    }
-    response.await.unwrap_or(false)
+    handle(shared, space).submit(Command::Exists { reply }, retry)?;
+    response
+        .await
+        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
 }
 
 /// Start (or find) the actor of `space`.
@@ -513,7 +510,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::Send { reply, .. } | Command::Commit { reply, .. } => drop(reply.send(Err(error))),
         Command::Reading { reply, .. } => drop(reply.send(Err(error))),
         Command::ModeratePost { reply, .. } => drop(reply.send(Err(error))),
-        Command::Exists { reply } => drop(reply.send(false)),
+        Command::Exists { reply } => drop(reply.send(Err(error))),
         Command::Subscribe { reply, .. } => drop(reply.send(Err(error))),
         Command::Member { reply, .. } => drop(reply.send(Err(error))),
         Command::GrantFence { reply, .. } => drop(reply.send(Err(error))),
@@ -1272,7 +1269,7 @@ where
                 let _ = reply.send(self.fenced(result).await);
             }
             Command::Exists { reply } => {
-                let _ = reply.send(self.exists());
+                let _ = reply.send(Ok(self.exists()));
             }
             Command::IdentityMembership {
                 caller,

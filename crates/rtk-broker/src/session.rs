@@ -1654,8 +1654,9 @@ where
     frames
 }
 
-/// Every not-found answer is held until at least this long after the request arrived, so its
-/// timing does not tell an unknown identifier from a private one (§13.9).
+/// Every answer that says no more than not-found is held until at least this long after the request
+/// arrived, so its timing does not tell an unknown identifier from a private one (§13.9). While a
+/// peer is away that answer is `target-unavailable` ([`unless_elsewhere`]).
 pub(crate) const NOT_FOUND_FLOOR: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// Earliest reply offset for a private or absent identifier (§13.9).
@@ -1663,7 +1664,11 @@ pub fn refusal_floor(
     error: &BrokerError,
     elapsed: std::time::Duration,
 ) -> Option<std::time::Duration> {
-    matches!(error, BrokerError::Refused(Outcome::NotFound)).then_some(elapsed.max(NOT_FOUND_FLOOR))
+    matches!(
+        error,
+        BrokerError::Refused(Outcome::NotFound | Outcome::TargetUnavailable)
+    )
+    .then_some(elapsed.max(NOT_FOUND_FLOOR))
 }
 
 /// How long after its floor a refusal leaves: longer than a Tokio timer runs late (under 2 ms).
@@ -1823,7 +1828,6 @@ where
     J: JournalStore + Clone + 'static,
 {
     let mut caller = session.caller.clone();
-    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
     let cap = frame.cap.as_str().to_owned();
     let op = frame.op.clone();
     // A committed status change can outlive an interrupted post-commit session close. Always
@@ -1838,9 +1842,37 @@ where
     }
     // A request for a space a peer sequences goes toward that peer (§18.1, §18.7); a proxied
     // session's requests are never forwarded again (forwarding brokers relay below sessions).
-    if let Some((peer, space)) = remote_target(shared, session, &frame).await {
-        return forward(shared, peer, space, session, frame, caller.probationary).await;
+    let asker = caller.clone();
+    match remote_target(shared, session, &frame).await? {
+        Some((Reach::Peer(peer), space)) => {
+            forward(shared, peer, space, session, frame, caller.probationary).await
+        }
+        Some((Reach::Here, space)) => {
+            let result = dispatch_here(shared, sessions, router, session, caller, frame).await;
+            unless_elsewhere(shared, &asker, space, result).await
+        }
+        Some((Reach::Nowhere, _)) | None => {
+            dispatch_here(shared, sessions, router, session, caller, frame).await
+        }
     }
+}
+
+/// Answer a request at this broker.
+async fn dispatch_here<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    sessions: &Sessions,
+    router: &Router,
+    session: &Arc<Session>,
+    caller: Caller,
+    frame: Frame,
+) -> BrokerResult<Vec<Frame>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
+    let cap = frame.cap.as_str().to_owned();
+    let op = frame.op.clone();
     match (cap.as_str(), op.as_str()) {
         (caps::SIGNATURE_BINDING, "request.force-close") => {
             let change: crate::request_control::ForceClose = frame.open()?;
@@ -2022,19 +2054,24 @@ where
                 }
             }
             for (space, receipts) in by_space {
-                if let Some(peer) = remote_space(shared, session, space).await {
+                let reach = remote_space(shared, session, space).await?;
+                if let Reach::Peer(peer) = reach {
                     let frame = Frame::wrap(frame.corr, &Receipts { receipts })?;
                     forward(shared, peer, space, session, frame, caller.probationary).await?;
                     continue;
                 }
                 let handle = handle(shared, space);
-                let caller = caller.clone();
-                ask_session(session, retry, handle, |reply| Command::Receipts {
-                    caller,
+                let asker = caller.clone();
+                let result = ask_session(session, retry, handle, |reply| Command::Receipts {
+                    caller: asker,
                     receipts,
                     reply,
                 })
-                .await?;
+                .await;
+                match reach {
+                    Reach::Here => unless_elsewhere(shared, &caller, space, result).await?,
+                    _ => result?,
+                };
             }
             Ok(vec![Frame::wrap(
                 0,
@@ -2068,16 +2105,17 @@ where
             // broker may stand before.
             let mut remote: Vec<(rtk_proto::BrokerId, Cursor)> = Vec::new();
             let mut local = Vec::new();
+            let (mut refused, mut resumed) = (None, false);
             for cursor in resume.cursors {
                 match remote_space(shared, session, cursor.space).await {
-                    Some(peer) => remote.push((peer, cursor)),
-                    None => local.push(cursor),
+                    Ok(Reach::Peer(peer)) => remote.push((peer, cursor)),
+                    Ok(reach) => local.push((reach, cursor)),
+                    Err(error) => refused = Some(Err(error)),
                 }
             }
             // A space that can't be resumed does not keep the session from the others: one whose
             // sequencer is away, and one this broker does not know the caller in, as after a restore
             // from before it joined. A read of that space is what tells the caller.
-            let (mut refused, mut resumed) = (None, false);
             for (peer, cursor) in remote {
                 // A remote resume opens a live stream. During recovery use explicit cursor
                 // reads; only local resumes can limit catch-up to stored data.
@@ -2101,10 +2139,20 @@ where
                 }
             }
             let mut outbox = session.outbox.lock().await;
-            for cursor in local {
-                match outbox.subscribe(shared, session, cursor).await {
+            for (reach, cursor) in local {
+                let space = cursor.space;
+                let mut result = outbox.subscribe(shared, session, cursor).await;
+                if matches!(reach, Reach::Here) {
+                    result = unless_elsewhere(shared, &caller, space, result).await;
+                }
+                match result {
                     Ok(()) => resumed = true,
-                    Err(error) if error.outcome() == Outcome::NotFound => {
+                    Err(error)
+                        if matches!(
+                            error.outcome(),
+                            Outcome::NotFound | Outcome::TargetUnavailable
+                        ) =>
+                    {
                         refused = Some(Err(error));
                     }
                     Err(error) => return Err(error),
@@ -2931,7 +2979,8 @@ where
 }
 
 /// Forward `frame` of `session`'s device for `space` to `peer`, the next broker toward the
-/// space's sequencer.
+/// space's sequencer. That one's not-found may hide a private space of its own, so it stands under
+/// the same condition as one of this broker ([`all_peers_answer`]).
 async fn forward<P, J>(
     shared: &Arc<Shared<P, J>>,
     peer: rtk_proto::BrokerId,
@@ -2948,7 +2997,7 @@ where
         .federation
         .as_ref()
         .ok_or_else(|| BrokerError::refused(Outcome::TargetUnavailable))?;
-    federation
+    let frames = federation
         .forward(
             peer,
             space,
@@ -2960,26 +3009,87 @@ where
                 .authorities()
                 .to_vec(),
         )
-        .await
+        .await?;
+    let missing = |answer: &Frame| {
+        answer
+            .open::<Refused>()
+            .is_ok_and(|refused| refused.outcome == Outcome::NotFound)
+    };
+    if frames.iter().any(missing) {
+        all_peers_answer(shared).await?;
+    }
+    Ok(frames)
 }
 
-/// The peer through which this broker reaches `space`'s sequencer, when this broker does not
-/// sequence it and a peer reaches it (never for a proxied session: a forwarding broker relays
-/// below sessions).
+/// Where a request about a space is answered (§18.1).
+enum Reach {
+    /// Toward the space's sequencer through this peer.
+    Peer(rtk_proto::BrokerId),
+    /// Here: this broker sequences the space, or cannot tell now.
+    Here,
+    /// Here as well, because no other broker has the space or is to be asked.
+    Nowhere,
+}
+
+/// How this broker reaches `space`'s sequencer (never through a peer for a proxied session: a
+/// forwarding broker relays below sessions). `target-unavailable` when a peer that may be the way
+/// cannot be asked now.
 async fn remote_space<P, J>(
     shared: &Arc<Shared<P, J>>,
     session: &Session,
     space: SpaceId,
-) -> Option<rtk_proto::BrokerId>
+) -> BrokerResult<Reach>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let federation = shared.federation.as_ref()?;
-    if session.origin.is_some() || crate::space::exists(shared, space).await {
-        return None;
+    let Some(federation) = &shared.federation else {
+        return Ok(Reach::Here);
+    };
+    if session.origin.is_some() {
+        return Ok(Reach::Nowhere);
     }
-    federation.locate(space).await
+    if crate::space::exists(shared, space).await.unwrap_or(true) {
+        return Ok(Reach::Here);
+    }
+    Ok(match federation.locate(space).await? {
+        Some(peer) => Reach::Peer(peer),
+        None => Reach::Nowhere,
+    })
+}
+
+/// `result` of a request for `space` at this broker. A not-found for somebody who is not in the
+/// space stands only if every peer can be asked ([`all_peers_answer`]).
+async fn unless_elsewhere<P, J, T>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    space: SpaceId,
+    result: BrokerResult<T>,
+) -> BrokerResult<T>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if let Err(BrokerError::Refused(Outcome::NotFound)) = &result
+        && member_of(shared, caller, space).await.is_err()
+    {
+        all_peers_answer(shared).await?;
+    }
+    result
+}
+
+/// Ask every peer for a space that does not exist, before somebody hears not-found of one that does.
+/// Of a missing space they hear `target-unavailable` while a peer that may have it cannot be asked,
+/// so the same goes for a private one, and both answers take as long (§13.9).
+async fn all_peers_answer<P, J>(shared: &Arc<Shared<P, J>>) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if let Some(federation) = &shared.federation {
+        federation.locate(SpaceId::from_bytes(random())).await?;
+    }
+    Ok(())
 }
 
 /// The one peer that reaches the sequencer of all of `spaces`, with the first of them. A question
@@ -2988,40 +3098,52 @@ async fn remote_spaces<P, J>(
     shared: &Arc<Shared<P, J>>,
     session: &Session,
     spaces: &[SpaceId],
-) -> Option<(rtk_proto::BrokerId, SpaceId)>
+) -> BrokerResult<Option<(Reach, SpaceId)>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let first = *spaces.first()?;
-    let peer = remote_space(shared, session, first).await?;
-    // As many as an endpoint may have. Each is looked for once and remembered.
-    if spaces.len() > 1024 {
-        return None;
-    }
-    for space in &spaces[1..] {
-        if remote_space(shared, session, *space).await != Some(peer) {
-            return None;
+    let Some(first) = spaces.first().copied() else {
+        return Ok(None);
+    };
+    let reach = remote_space(shared, session, first).await?;
+    if let Reach::Peer(peer) = reach {
+        // As many as an endpoint may have. Each is looked for once and remembered.
+        if spaces.len() > 1024 {
+            return Ok(None);
+        }
+        for space in &spaces[1..] {
+            match remote_space(shared, session, *space).await? {
+                Reach::Peer(other) if other == peer => {}
+                Reach::Peer(_) => return Ok(None),
+                here => return Ok(Some((here, *space))),
+            }
         }
     }
-    Some((peer, first))
+    Ok(Some((reach, first)))
 }
 
-/// The peer a single-space request goes to and its space, when a peer reaches the space's
-/// sequencer.
+/// Where a request about spaces is answered, with the first of them; `None` for any other request.
 async fn remote_target<P, J>(
     shared: &Arc<Shared<P, J>>,
     session: &Session,
     frame: &Frame,
-) -> Option<(rtk_proto::BrokerId, SpaceId)>
+) -> BrokerResult<Option<(Reach, SpaceId)>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    shared.federation.as_ref()?;
-    if session.origin.is_some() {
-        return None;
+    if shared.federation.is_none() || session.origin.is_some() {
+        return Ok(None);
     }
+    match spaces_of(frame) {
+        Some(spaces) => remote_spaces(shared, session, &spaces).await,
+        None => Ok(None),
+    }
+}
+
+/// The spaces a request is about.
+fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
     let space = match (frame.cap.as_str(), frame.op.as_str()) {
         (caps::SIGNATURE_BINDING, "request.force-close") => {
             frame
@@ -3044,11 +3166,11 @@ where
                 wire::decode(&frame.body).ok()?;
             let epochs = &query.statement.local.statement.epochs;
             let spaces: Vec<_> = epochs.iter().map(|(space, _)| *space).collect();
-            return remote_spaces(shared, session, &spaces).await;
+            return Some(spaces);
         }
         (caps::SIGNATURE_BINDING, "endpoint.feeds") => {
             let query: Signed<crate::endpoint_feeds::FeedQuery> = wire::decode(&frame.body).ok()?;
-            return remote_spaces(shared, session, &query.statement.spaces).await;
+            return Some(query.statement.spaces);
         }
         (caps::SIGNATURE_BINDING, "endpoint.evidence") => {
             let query: Signed<crate::endpoint_evidence::SyncRequest> =
@@ -3216,7 +3338,7 @@ where
         },
         _ => return None,
     };
-    Some((remote_space(shared, session, space).await?, space))
+    Some(vec![space])
 }
 
 /// The caller's rights in `space`, refusing a non-member with the uniform not-found.

@@ -18,13 +18,13 @@ use futures::FutureExt;
 use rtk_broker::federation::{MAX_HOPS, Origin, Peer, PeerMessage, Route};
 use rtk_broker::wire::{
     Accepted, AuthorityAck, ChildSend, IdentityLog, IdentityLogRead, IdentityReceipt,
-    IdentitySubmit, JoinEvidence, KtPublication, KtPublish, KtPublished, ParentProof,
-    PeerDirectoryRead, PeerDirectoryResult, RevokeSubmit, SecretRevocationAck,
+    IdentitySubmit, JoinCardRead, JoinEvidence, KtPublication, KtPublish, KtPublished, ParentProof,
+    PeerDirectoryRead, PeerDirectoryResult, PostModeration, RevokeSubmit, SecretRevocationAck,
 };
 use rtk_crypto::{KeyClass, OsRng, SigningKey, VerifyingKey};
 use rtk_proto::{
-    AuthorityEvent, BrokerId, ControllerStatement, ControllerStatementBody, Cursor, Frame,
-    RevocationId, RevocationTarget, Scope, SendAccepted, SessionId, SessionResume, Signed,
+    AuthorityEvent, BrokerId, ControllerStatement, ControllerStatementBody, Cursor, CursorRead,
+    Frame, RevocationId, RevocationTarget, Scope, SendAccepted, SessionId, SessionResume, Signed,
     SignedControllerStatement,
 };
 use rtk_types::{EffectClass, Generation, OrgId, Outcome, Seq, SpaceId};
@@ -66,6 +66,8 @@ on_both! {
     external_binding_revocations_are_scoped_and_replayed => external_binding;
     secret_revocations_are_journaled_for_members_of_the_space_alone => secret_entitlement;
     a_secrets_revocation_stays_at_the_broker_of_its_space => secret_stays_home;
+    a_space_is_not_missing_while_a_peer_that_may_have_it_is_away => partner_away;
+    a_peer_that_does_not_answer_tells_no_private_space_from_a_missing_one => silent_partner;
 }
 
 /// PRD §18.6: replay completion, rather than elapsed storage time, gates peer readiness.
@@ -575,6 +577,139 @@ impl Pair {
         self.a.stop().await;
         self.b.stop().await;
     }
+}
+
+/// What `client` hears of `space` when it reads it, resumes it, writes to it and asks for its card.
+async fn hears(client: &mut Client, space: SpaceId) -> Vec<Outcome> {
+    let sent = message(&client.id, space, 0, &Spec::text(), b"anybody there?");
+    let frames = [
+        Frame::wrap(0, &read(space)).unwrap(),
+        Frame::wrap(
+            0,
+            &SessionResume {
+                cursors: vec![Cursor {
+                    space,
+                    after: Seq(0),
+                }],
+            },
+        )
+        .unwrap(),
+        Frame::wrap(0, &sent).unwrap(),
+        Frame::wrap(0, &JoinCardRead { space }).unwrap(),
+    ];
+    let mut heard = Vec::new();
+    for frame in frames {
+        let frame = client.corr_frame(frame);
+        heard.push(refused(&client.call_frame(frame).await));
+    }
+    heard
+}
+
+fn read(space: SpaceId) -> CursorRead {
+    CursorRead {
+        space,
+        after: Seq(0),
+        max: 10,
+    }
+}
+
+/// A peer that is away may be the one that has a space (§18.1). Until it can be asked, nobody hears
+/// that such a space does not exist, and a private one of this broker is answered alike (§13.9).
+async fn partner_away(env: Env) {
+    let pair = Pair::new(&env).await;
+    let (carol_id, bob_id) = (pair.b_org.identity(), pair.b_org.identity());
+    let mut carol = Client::connect(pair.b.addr, &env.ca, &carol_id).await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &bob_id).await;
+    let private = create_space(&mut carol).await;
+    let missing = SpaceId::from_bytes(random16());
+    for space in [private, missing] {
+        assert_eq!(hears(&mut bob, space).await, vec![Outcome::NotFound; 4]);
+    }
+
+    pair.a.stop().await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while pair.b.running.peered(pair.a_site.id()) {
+        assert!(tokio::time::Instant::now() < deadline, "the link went down");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for space in [private, missing] {
+        let heard = hears(&mut bob, space).await;
+        assert_eq!(heard, vec![Outcome::TargetUnavailable; 4]);
+    }
+    // A member at home knows the space, and is told what is not in it.
+    let moderation = PostModeration {
+        post: send_text(&mut carol, private, 0, b"at home")
+            .await
+            .annotation
+            .statement
+            .message_ref(),
+        hidden: true,
+    };
+    let answer = carol.call(&moderation).await;
+    assert_eq!(refused(&answer), Outcome::NotFound);
+
+    let a = pair
+        .a_site
+        .start(
+            &env,
+            vec![pair.b_site.as_peer(&pair.ca)],
+            Pair::options(&env, &pair.b_org),
+        )
+        .await;
+    wait_peered(&pair.b, pair.a_site.id()).await;
+    for space in [private, missing] {
+        assert_eq!(hears(&mut bob, space).await, vec![Outcome::NotFound; 4]);
+    }
+    carol.close().await;
+    bob.close().await;
+    a.stop().await;
+    pair.b.stop().await;
+}
+
+/// The same while the peer keeps its link and answers nothing. It is asked once about either space,
+/// and never hears the name of the private one.
+async fn silent_partner(env: Env) {
+    let f_org = Org::new(false);
+    let (_, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    let (carol_id, bob_id) = (env.org.identity(), env.org.identity());
+    let mut carol = Client::connect(a.addr, &env.ca, &carol_id).await;
+    let mut bob = Client::connect(a.addr, &env.ca, &bob_id).await;
+    let private = create_space(&mut carol).await;
+    let missing = SpaceId::from_bytes(random16());
+    for (answers, expected) in [
+        (false, Outcome::TargetUnavailable),
+        (true, Outcome::NotFound),
+    ] {
+        for space in [private, missing] {
+            let mut asked = 0;
+            let frame = bob.corr_frame(Frame::wrap(0, &read(space)).unwrap());
+            let corr = bob.send_frames(vec![frame]).await[0];
+            let answer = {
+                let answer = bob.response(corr);
+                tokio::pin!(answer);
+                loop {
+                    tokio::select! {
+                        answer = &mut answer => break answer.unwrap(),
+                        question = fake.recv(WAIT) => {
+                            let Some(PeerMessage::Locate { id, space: named, .. }) = question else {
+                                continue;
+                            };
+                            asked += 1;
+                            assert_ne!(named, private);
+                            if answers {
+                                fake.send(&PeerMessage::Located { id, relays: None }).await;
+                            }
+                        }
+                    }
+                }
+            };
+            assert_eq!(refused(&answer), expected);
+            assert_eq!(asked, 1);
+        }
+    }
+    carol.close().await;
+    bob.close().await;
+    a.stop().await;
 }
 
 /// A broker A (the world's) pinning a scripted peer F that homes `f_org`; F connected.

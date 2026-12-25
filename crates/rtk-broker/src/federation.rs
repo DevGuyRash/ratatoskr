@@ -785,15 +785,6 @@ impl Federation {
         self.link(peer).is_some()
     }
 
-    fn connected(&self) -> Vec<BrokerId> {
-        self.links
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .copied()
-            .collect()
-    }
-
     /// Queue `message` for `peer` on its ordinary lane, waiting for room; false when there is
     /// no link.
     async fn send(&self, peer: BrokerId, message: PeerMessage) -> bool {
@@ -854,17 +845,25 @@ impl Federation {
         }
     }
 
-    /// The peer through which this broker reaches `space`'s sequencer, asking every connected
-    /// peer when it is not known.
-    pub(crate) async fn locate(&self, space: SpaceId) -> Option<BrokerId> {
-        self.locate_from(space, &[]).await.map(|(peer, _)| peer)
+    /// The peer through which this broker reaches `space`'s sequencer, asking every peer when it
+    /// is not known. `target-unavailable` when none has it and one could not be asked: that one may.
+    pub(crate) async fn locate(&self, space: SpaceId) -> BrokerResult<Option<BrokerId>> {
+        match self.locate_from(space, &[]).await {
+            (Some((peer, _)), _) => Ok(Some(peer)),
+            (None, true) => Ok(None),
+            (None, false) => Err(BrokerError::refused(Outcome::TargetUnavailable)),
+        }
     }
 
     /// The next broker toward `space`'s sequencer and the forwarding brokers beyond it, for a
     /// question that already passed through `path`: never one of those brokers, and the answer
     /// with the fewest forwarding brokers. Each level of a nested question waits half as long
-    /// as the one that asked it.
-    async fn locate_from(&self, space: SpaceId, path: &[BrokerId]) -> Option<(BrokerId, u8)> {
+    /// as the one that asked it. With it, whether every peer asked has answered.
+    async fn locate_from(
+        &self,
+        space: SpaceId,
+        path: &[BrokerId],
+    ) -> (Option<(BrokerId, u8)>, bool) {
         let known = self
             .routes
             .lock()
@@ -875,14 +874,15 @@ impl Federation {
             && !path.contains(&peer)
             && self.is_linked(peer)
         {
-            return Some((peer, relays));
+            return (Some((peer, relays)), true);
         }
         let mut asked = path.to_vec();
         asked.push(self.id);
         let wait = LOCATE_WAIT / 2u32.saturating_pow(path.len().min(8) as u32);
         let queries = self
-            .connected()
-            .into_iter()
+            .peers
+            .keys()
+            .copied()
             .filter(|peer| !path.contains(peer))
             .map(|peer| {
                 let path = asked.clone();
@@ -893,25 +893,30 @@ impl Federation {
                     )
                     .await;
                     match answer {
-                        Ok(Some(PeerMessage::Located {
-                            relays: Some(relays),
-                            ..
-                        })) => Some((peer, relays)),
+                        Ok(Some(PeerMessage::Located { relays, .. })) => {
+                            Some(relays.map(|relays| (peer, relays)))
+                        }
+                        // It is not linked, or it did not say.
                         _ => None,
                     }
                 }
             });
-        let found = futures::future::join_all(queries)
-            .await
+        let answers = futures::future::join_all(queries).await;
+        let all_answered = answers.iter().all(Option::is_some);
+        let Some(found) = answers
             .into_iter()
             .flatten()
-            .min_by_key(|(_, relays)| *relays)?;
+            .flatten()
+            .min_by_key(|(_, relays)| *relays)
+        else {
+            return (None, all_answered);
+        };
         let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         if routes.len() >= ROUTES {
             routes.clear();
         }
         routes.insert(space, found);
-        Some(found)
+        (Some(found), all_answered)
     }
 
     /// Forget that `space` is reached through `peer` (its link failed it).
@@ -2079,13 +2084,18 @@ where
             let shared = shared.clone();
             let federation = federation.clone();
             shared.clone().tracker.spawn(async move {
-                let relays = if crate::space::exists(&shared, space).await {
+                // A broker that cannot tell now does not deny the space: it stays silent.
+                let Ok(here) = crate::space::exists(&shared, space).await else {
+                    return;
+                };
+                let relays = if here {
                     Some(0)
                 } else if path.len() < usize::from(MAX_HOPS) {
                     // A request reaching here could still take another hop: look further.
                     federation
                         .locate_from(space, &path)
                         .await
+                        .0
                         .map(|(_, relays)| relays.saturating_add(1))
                 } else {
                     None
@@ -2151,7 +2161,7 @@ where
                     Some(None) => return,
                     None => {
                         let frames = if crate::introduction::crosses(&frame)
-                            || crate::space::exists(&shared, space).await
+                            || crate::space::exists(&shared, space).await.unwrap_or(false)
                         {
                             serve_request(&shared, &federation, peer, session, &origin, frame).await
                         } else {
@@ -2419,7 +2429,7 @@ where
     if route.hops_left <= 1 {
         return refused(BrokerError::refused(Outcome::TargetUnavailable));
     }
-    let next = match federation.locate_from(space, &route.path).await {
+    let next = match federation.locate_from(space, &route.path).await.0 {
         Some((next, relays)) if u16::from(relays) + 2 <= u16::from(route.hops_left) => next,
         _ => return refused(BrokerError::refused(Outcome::TargetUnavailable)),
     };
