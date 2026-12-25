@@ -368,20 +368,18 @@ impl Endpoint {
         Ok(asked || departures.iter().any(|gone| gone.principal == member))
     }
 
-    /// How much `member` has said in `space` as far as this device knows, in any stay there. It only
-    /// grows, and only a device that joined can make it grow.
+    /// How much `member` has said in `space` as far as this device knows, in any stay there and on any
+    /// device, also one that is out by now. So it only grows, and only a device that joined can make
+    /// it grow.
     pub async fn heard_from(&self, space: SpaceId, member: PrincipalId) -> Result<u64> {
         self.run(move |ctx| {
-            let roster = space::roster(ctx, space)?;
-            let heads = crate::chain::heads(ctx.tx, space)?;
-            Ok(heads
-                .iter()
-                .filter(|head| {
-                    let of =
-                        |of: &DeviceCertificate| of.principal == member && of.device == head.sender;
-                    roster.iter().any(of)
-                })
-                .fold(0u64, |sum, head| sum.saturating_add(head.position)))
+            let mut heard = 0u64;
+            for head in crate::chain::heads(ctx.tx, space)? {
+                if crate::facts::principal_of(ctx.tx, head.sender)? == Some(member) {
+                    heard = heard.saturating_add(head.position);
+                }
+            }
+            Ok(heard)
         })
         .await
     }
