@@ -5017,7 +5017,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         opened_at: ctx.now,
     };
     store(ctx.tx, &record)?;
-    crate::let_in::joined(ctx.tx, space)?;
+    crate::let_in::joined(ctx, space, rejoined && !returns)?;
     // The state as it stands after the Add replaces the invitation's, which was signed before it.
     // Everything in it was sequenced by then, so it is judged at that time.
     let local_now = std::mem::replace(&mut ctx.now, commit.delivered_at);

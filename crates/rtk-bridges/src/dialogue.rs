@@ -481,7 +481,9 @@ impl<T: PlatformTransport> Bridge<T> {
         };
         let welcome = match crate::attach::finish_admission(endpoint, client, admission).await {
             Ok(welcome) => welcome,
-            Err(error) if self.has_failed(admission).await? => return Err(error),
+            Err(error) if crate::attach::has_failed(endpoint, admission).await? => {
+                return Err(error);
+            }
             // Nobody knows yet whether they are in.
             Err(_) => return Err(Outcome::DurablyQueued.into()),
         };
@@ -548,11 +550,7 @@ impl<T: PlatformTransport> Bridge<T> {
         let Some(offer) = self.consent(pair).await? else {
             return Ok(None);
         };
-        let begun = self.endpoint.native_admission(&offer.invitation).await;
-        Ok(match begun.map_err(mapped)? {
-            Some(admission) if !self.has_failed(admission).await? => Some(admission),
-            _ => None,
-        })
+        crate::attach::under_way(&self.endpoint, &offer.invitation).await
     }
 
     /// The last invitation made for the counterpart of `pair`, whether or not it went out yet.
@@ -571,15 +569,6 @@ impl<T: PlatformTransport> Bridge<T> {
     /// Whether `pair` is marked as `what`.
     async fn is(&self, what: &str, pair: RegistrationId) -> Result<bool> {
         Ok(self.store.get(key(what, &pair)?).await? == Some(true))
-    }
-
-    /// Whether the broker refused the commit of `admission` for good.
-    async fn has_failed(&self, admission: rtk_sdk::PendingAdmission) -> Result<bool> {
-        let status = self.endpoint.outbox_status(admission.commit).await;
-        Ok(matches!(
-            status.map_err(mapped)?,
-            rtk_sdk::OutboxStatus::Failed(_)
-        ))
     }
 
     /// Tell the platform user, once for each invitation, that whom they wanted to talk to cannot be

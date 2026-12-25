@@ -740,10 +740,10 @@ pub(crate) mod enabled {
                 "The bridge is still a member and can read the space, because it is attached there a second time, or because the space has not yet taken note that this attachment ended. `rtk bridge list` shows which.".to_owned()
             }
             Ok(Out::Waits) => {
-                format!("The bridge carries nothing any more, but it is still a member and can read the space. It leaves once its service is online, or the device of a space administrator who was there when it came in. Any administrator takes it out at once with `rtk space remove {space} {bridge}`.")
+                format!("The bridge carries nothing any more, but it is still a member and can read the space. It should leave once its service is online, or the device of a space administrator who was there when it came in. If it does not, any administrator takes it out with `rtk space remove {space} {bridge}`.")
             }
-            Ok(Out::Stays) => {
-                format!("The bridge carries nothing any more, but it stays a member and can read the space: as far as this device knows, it is not in the space because of this attachment. If it should go, an administrator takes it out with `rtk space remove {space} {bridge}`.")
+            Ok(Out::Unknown) => {
+                format!("The bridge carries nothing any more, but it is still a member and can read the space. This device does not know whether this attachment let it in. If it did, the bridge should leave once its service is online. If it does not leave and should go, any administrator takes it out with `rtk space remove {space} {bridge}`.")
             }
             Err(error) => {
                 tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "whether a detached bridge is out is not known");
@@ -759,8 +759,8 @@ pub(crate) mod enabled {
         Attached,
         Waits,
         /// This device does not know that the attachment let it in: it was a member before, or came
-        /// in before this device did.
-        Stays,
+        /// in before this device did. It was given the time to leave by itself.
+        Unknown,
     }
     async fn taken_out(
         endpoint: &rtk_sdk::Endpoint,
@@ -769,7 +769,7 @@ pub(crate) mod enabled {
         bridge: PrincipalId,
     ) -> rtk_sdk::Result<Out> {
         let deadline = tokio::time::Instant::now() + TAKING_OUT;
-        let mut may_remove = true;
+        let (mut may_remove, mut known) = (true, true);
         loop {
             let info = endpoint.space_info(space).await?;
             if !info.members.contains(&bridge) {
@@ -777,27 +777,25 @@ pub(crate) mod enabled {
             }
             let held = endpoint.bridge_attachments(space).await?;
             let stands = held.iter().any(|row| row.attachment.bridge == bridge);
-            let mut leaves = true;
             if !stands && may_remove {
                 let removal = remove_ended(endpoint, client, space, bridge);
                 match tokio::time::timeout_at(deadline, removal).await {
                     Ok(Ok(true)) => continue,
-                    Ok(Ok(false)) => leaves = false,
+                    Ok(Ok(false)) => known = false,
                     Ok(Err(error)) => {
+                        known = true;
                         may_remove =
                             rtk_types::HasOutcome::outcome(&error) != Outcome::PolicyDenied;
                     }
                     Err(_) => {}
                 }
             }
-            if !leaves {
-                // It may have gone meanwhile.
-                let info = endpoint.space_info(space).await?;
-                let inside = info.members.contains(&bridge);
-                return Ok(if inside { Out::Stays } else { Out::Yes });
-            }
             if tokio::time::Instant::now() >= deadline {
-                return Ok(if stands { Out::Attached } else { Out::Waits });
+                return Ok(match (stands, known) {
+                    (true, _) => Out::Attached,
+                    (false, true) => Out::Waits,
+                    (false, false) => Out::Unknown,
+                });
             }
             tokio::time::sleep(POLL).await;
         }

@@ -62,9 +62,13 @@ pub(crate) fn members_changed(
     Ok(())
 }
 
-/// This device joined `space`, or came back to it: who came and went before, it did not see.
-pub(crate) fn joined(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
-    tx.delete_prefix(LET_IN, space.as_bytes())
+/// This device joined `space`, or came back to it: who came and went before, it did not see. How it
+/// came in itself it still knows if it was `readmitted`.
+pub(crate) fn joined(ctx: &Ctx<'_>, space: SpaceId, readmitted: bool) -> Result<()> {
+    let (tx, me) = (ctx.tx, ctx.inner.device);
+    let own = if readmitted { of(tx, space, me)? } else { None };
+    tx.delete_prefix(LET_IN, space.as_bytes())?;
+    own.map_or(Ok(()), |own| tx.put(LET_IN, &key(space, me), &own))
 }
 
 /// The space took `registration`, which `attacher` declared and whose last approval was sequenced at
@@ -101,7 +105,8 @@ pub(crate) fn is_person(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<
 
 impl Endpoint {
     /// Remember that `registration` let the devices of `bridge` into `space`: said by the endpoint
-    /// that admitted them for it, and by the bridge itself. What is known of a device already stays.
+    /// that admitted them for it, and by the bridge itself. What is known of a device already stays,
+    /// and whom another device let in did not come in by this endpoint.
     pub async fn note_let_in(
         &self,
         space: SpaceId,
@@ -114,7 +119,10 @@ impl Endpoint {
                     continue;
                 }
                 let mut let_in = of(ctx.tx, space, member.device)?.unwrap_or_default();
-                if let_in.attachment.is_none() {
+                let by_another = let_in
+                    .committed
+                    .is_some_and(|(by, _)| by != ctx.inner.device);
+                if let_in.attachment.is_none() && !by_another {
                     let_in.attachment = Some(registration);
                     ctx.tx.put(LET_IN, &key(space, member.device), &let_in)?;
                 }

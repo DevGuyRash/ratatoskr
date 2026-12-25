@@ -8,6 +8,7 @@
 //! authority journal first, seals the declaration and the approvals it relied on into the space,
 //! and admits the bridge endpoint through the SDK's ordinary admission. It opts no author in.
 //! Detaching is an authority event committed before this returns.
+use crate::bridge::boundary;
 use crate::error::{malformed, mapped};
 use crate::platform::Milestones;
 use crate::registration::{
@@ -460,11 +461,21 @@ async fn admit_offer(
     if invitation.invitee != bridge || invitation.space != held.config().space {
         return Ok(false);
     }
-    endpoint.meet_invitee(bridge, card).await.map_err(mapped)?;
-    if endpoint.is_known_person(bridge).await.map_err(mapped)? {
-        return Err(Outcome::PolicyDenied.into());
-    }
-    let welcome = admit(endpoint, client, kt, offer).await?;
+    let invitation = offer.invitation.clone();
+    // The broker may have taken the admission before this device stopped: then it is finished, and not
+    // begun again.
+    let begun = match under_way(endpoint, &invitation).await? {
+        Some(begun) => begun,
+        None => {
+            endpoint.meet_invitee(bridge, card).await.map_err(mapped)?;
+            if endpoint.is_known_person(bridge).await.map_err(mapped)? {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            begin_admission(endpoint, client, kt, offer).await?
+        }
+    };
+    let welcome = finish_admission(endpoint, client, begun).await?;
+    boundary("bridge.attach.added")?;
     let (space, id) = (held.config().space, held.config().id);
     endpoint
         .note_let_in(space, id, bridge)
@@ -480,7 +491,35 @@ async fn admit_offer(
     };
     let _: rtk_broker::wire::Accepted = client.request(&submit, WAIT).await.map_err(mapped)?;
     held.mark_admitted().await?;
+    endpoint
+        .forget_native_admission(&invitation)
+        .await
+        .map_err(mapped)?;
     Ok(true)
+}
+
+/// The admission begun with `invitation`, unless the broker refused it for good.
+pub(crate) async fn under_way(
+    endpoint: &rtk_sdk::Endpoint,
+    invitation: &rtk_proto::Signed<rtk_sdk::Invitation>,
+) -> Result<Option<rtk_sdk::PendingAdmission>> {
+    let begun = endpoint.native_admission(invitation).await;
+    Ok(match begun.map_err(mapped)? {
+        Some(admission) if !has_failed(endpoint, admission).await? => Some(admission),
+        _ => None,
+    })
+}
+
+/// Whether the broker refused the commit of `admission` for good.
+pub(crate) async fn has_failed(
+    endpoint: &rtk_sdk::Endpoint,
+    admission: rtk_sdk::PendingAdmission,
+) -> Result<bool> {
+    let status = endpoint.outbox_status(admission.commit).await;
+    Ok(matches!(
+        status.map_err(mapped)?,
+        rtk_sdk::OutboxStatus::Failed(_)
+    ))
 }
 
 /// Seal the attachment's announcement into the space, once the bridge is a member that can

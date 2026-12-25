@@ -41,10 +41,12 @@ async fn has_to_leave(at: &sdk::Member, space: SpaceId, who: &sdk::Member) -> bo
         departure.device == who.device && departure.reason == DepartureReason::AttachmentEnded
     })
 }
-async fn stand(at: &sdk::Member, space: SpaceId, count: usize) {
+/// Wait until `registration` stands at `at`, or does not.
+async fn stands(at: &sdk::Member, space: SpaceId, registration: RegistrationId, expected: bool) {
     sdk::eventually(&at.endpoint, || async {
         let held = at.endpoint.bridge_attachments(space).await.unwrap();
-        held.len() == count
+        let mut held = held.iter().map(|row| row.attachment.registration);
+        held.any(|held| held == registration) == expected
     })
     .await;
 }
@@ -58,7 +60,7 @@ async fn ends(
     let end = alice.endpoint.announce_detached(space, registration).await;
     a.wait_accepted(end.unwrap(), sdk::WAIT).await.unwrap();
     for human in [&[alice], &others[..]].concat() {
-        stand(human, space, 0).await;
+        stands(human, space, registration, false).await;
     }
 }
 /// Alice says that `plan` is attached, past every guard of her own software, and it stands.
@@ -93,7 +95,7 @@ async fn announces(base: &Base, plan: &AttachPlan) {
         .await
         .unwrap();
     for human in [&base.alice, &base.bob, &base.carol] {
-        stand(human, base.space, 1).await;
+        stands(human, base.space, plan.registration, true).await;
     }
 }
 /// Alice, or another host, lets `who` in by hand, as an ordinary member.
@@ -152,16 +154,8 @@ async fn an_agent_that_was_a_member_before_stays_one() {
     assert!(!s.bridge.leave_where_ended(s.space).await.unwrap());
 }
 
-/// Bob lets the agent in by hand after the space approved it as a bridge of Alice's, and before she says
-/// that it is attached. It is not in by her.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_agent_that_somebody_else_let_in_stays() {
-    let _serial = SERIAL.lock().await;
-    let s = a_former_bridge_by_hand().await;
-    s.grant(&s.bob, |rights| {
-        rights.extend(["invite", "admit"].map(|right| rtk_policy::Right::new(right).unwrap()));
-    })
-    .await;
+/// Alice takes the agent out, and everybody knows.
+async fn removed_by_hand(s: &Scenario) {
     let removal = s.alice.endpoint.remove_device(s.space, s.member.device);
     s.a.wait_accepted(removal.await.unwrap(), sdk::WAIT)
         .await
@@ -177,6 +171,81 @@ async fn an_agent_that_somebody_else_let_in_stays() {
         info.state == SpaceState::Removed
     })
     .await;
+}
+
+/// Bob approves, Alice lets the agent in by hand, and then Carol approves too. The space had not
+/// approved the attachment when the agent came in, by the approvals that Alice announces it with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_let_in_before_the_last_approval_stays() {
+    let _serial = SERIAL.lock().await;
+    let s = a_former_bridge_by_hand().await;
+    removed_by_hand(&s).await;
+    let plan = s.plan(REGISTRATION, 24);
+    let attachment = s.ask(&plan).await;
+    s.decide(&s.bob, &attachment).await;
+    s.approved(&plan).await;
+    let given = async || {
+        let approval = attach::approval(&s.alice.endpoint, &plan).await;
+        rtk_codec::to_vec(&approval.unwrap().1).unwrap()
+    };
+    let first = given().await;
+    by_hand(&s, &s.member).await;
+    s.decide(&s.carol, &attachment).await;
+    sdk::eventually(&s.alice.endpoint, || async { given().await != first }).await;
+    announces(&s, &plan).await;
+    let humans = [&s.bob, &s.carol];
+    ends((&s.alice, &s.a), s.space, REGISTRATION, humans).await;
+    stays(&s, &s.member).await;
+}
+
+/// The attachment that let the bridge in ends, and another stands for it. It stays until that ends too,
+/// also at Bob's device, which has lost what it knew of the attacher and cannot tell whether the other
+/// one stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bridge_stays_while_another_attachment_may_stand() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    s.adopted().await;
+    claims(&s, &s.plan(REGISTRATION, 24)).await;
+    let attacher = (&s.alice, &*s.a);
+    ends(attacher, s.space, s.id, [&s.bob, &s.carol]).await;
+    stands(&s.member, s.space, s.id, false).await;
+    stays(&s, &s.member).await;
+    assert!(!s.bridge.leave_where_ended(s.space).await.unwrap());
+
+    rtk_store::EndpointStore::open(&s.bob.db)
+        .unwrap()
+        .with_txn(|tx| {
+            let alice = s.alice.principal;
+            let forgotten = tx
+                .execute(
+                    "DELETE FROM sdk_records WHERE kind = 'peer' AND key = ?1",
+                    [alice.as_bytes().as_slice()],
+                )
+                .map_err(|error| rtk_store::StoreError::Backend(error.to_string()))?;
+            assert_eq!(forgotten, 1);
+            Ok(())
+        })
+        .unwrap();
+    let held = s.bob.endpoint.bridge_attachments(s.space).await.unwrap();
+    assert!(held.is_empty(), "he cannot tell");
+    assert!(!has_to_leave(&s.bob, s.space, &s.member).await);
+
+    ends(attacher, s.space, REGISTRATION, [&s.carol, &s.carol]).await;
+    assert!(has_to_leave(&s.carol, s.space, &s.member).await);
+}
+
+/// Bob lets the agent in by hand after the space approved it as a bridge of Alice's, and before she says
+/// that it is attached. It is not in by her.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_that_somebody_else_let_in_stays() {
+    let _serial = SERIAL.lock().await;
+    let s = a_former_bridge_by_hand().await;
+    s.grant(&s.bob, |rights| {
+        rights.extend(["invite", "admit"].map(|right| rtk_policy::Right::new(right).unwrap()));
+    })
+    .await;
+    removed_by_hand(&s).await;
     let plan = s.plan(REGISTRATION, 24);
     s.approve_attachment(&plan, &[&s.bob]).await;
     by_hand_of(&s, &s.bob, &s.member).await;
@@ -290,6 +359,36 @@ async fn asks_back(
     }
     false
 }
+/// A backup of `bridge`, which says something after it.
+async fn backed_up(bridge: &sdk::Member, m: &BrokerClient, space: SpaceId) -> Vec<u8> {
+    let backup = bridge.snapshot();
+    let thread = bridge.endpoint.space_info(space).await.unwrap().main_thread;
+    let lost = bridge
+        .endpoint
+        .send_text(space, thread, "after the backup".into());
+    m.wait_accepted(lost.await.unwrap(), sdk::WAIT)
+        .await
+        .unwrap();
+    backup
+}
+/// `bridge` comes back from `backup`, and knows that it is behind.
+async fn restored(
+    world: &deployment::Deployment,
+    bridge: &mut sdk::Member,
+    m: Arc<BrokerClient>,
+    backup: &[u8],
+    space: SpaceId,
+) -> Arc<BrokerClient> {
+    sdk::close_broker_client(m).await;
+    bridge.restore(&world.pki, backup).await;
+    let m = world.client(bridge).await;
+    sdk::eventually(&bridge.endpoint, || async {
+        let info = bridge.endpoint.space_info(space).await.unwrap();
+        info.state == SpaceState::Rejoining
+    })
+    .await;
+    m
+}
 async fn epoch(at: &sdk::Member, space: SpaceId) -> u64 {
     at.endpoint.space_info(space).await.unwrap().epoch
 }
@@ -317,27 +416,12 @@ async fn a_bridge_restored_from_a_backup_still_leaves_with_its_attachment() {
     drop(service);
     let attacher = (&alice, &*a);
     for stands in [true, true, false] {
-        let backup = bridge.snapshot();
-        let thread = bridge.endpoint.space_info(space).await.unwrap();
-        let lost = bridge
-            .endpoint
-            .send_text(space, thread.main_thread, "after the backup".into())
-            .await
-            .unwrap();
-        m.wait_accepted(lost, sdk::WAIT).await.unwrap();
+        let backup = backed_up(&bridge, &m, space).await;
         if !stands {
             ends(attacher, space, id, [&bob, &carol]).await;
         }
         let before = epoch(&bob, space).await;
-        sdk::close_broker_client(m).await;
-        bridge.restore(&world.pki, &backup).await;
-        m = world.client(&bridge).await;
-        // It takes a moment until it knows that it is behind.
-        sdk::eventually(&bridge.endpoint, || async {
-            let info = bridge.endpoint.space_info(space).await.unwrap();
-            info.state == SpaceState::Rejoining
-        })
-        .await;
+        m = restored(&world, &mut bridge, m, &backup, space).await;
         let rounds = if stands { 120 } else { 20 };
         let back = asks_back((&bridge, &m), attacher, space, rounds).await;
         assert_eq!(back, stands, "readmitted only while its attachment stands");
@@ -354,6 +438,69 @@ async fn a_bridge_restored_from_a_backup_still_leaves_with_its_attachment() {
         }
     }
     alice.endpoint.remove_departed(&a).await.unwrap();
+    sdk::eventually(&bob.endpoint, || async {
+        !is_member(&bob, space, &bridge).await
+    })
+    .await;
+}
+
+/// A bridge comes back from a backup while its attachment stands, and its service goes on. When the
+/// attachment ends it leaves by itself: no administrator is there to take it out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bridge_restored_from_a_backup_leaves_by_itself() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    s.adopted().await;
+    let Scenario { base, id, .. } = *s;
+    let Base {
+        world,
+        alice,
+        a,
+        bob,
+        carol,
+        member: mut bridge,
+        m,
+        space,
+        platform,
+        carrier,
+        bridge: service,
+        store,
+        ..
+    } = base;
+    drop(service);
+    let attacher = (&alice, &*a);
+    let backup = backed_up(&bridge, &m, space).await;
+    let m = restored(&world, &mut bridge, m, &backup, space).await;
+    assert!(asks_back((&bridge, &m), attacher, space, 120).await);
+    let service = rtk_bridges::bridge::Bridge::new(
+        bridge.endpoint.clone(),
+        m.clone(),
+        store,
+        carrier,
+        rtk_bridges::bridge::Provision {
+            platform,
+            local: rtk_bridges::registration::Local {
+                credential: rtk_types::SecretHandleId::from_bytes([8; 16]),
+                namespace: "team".into(),
+                target: "channel".into(),
+            },
+            private_repository: false,
+        },
+        (),
+        world::workers(),
+        system(),
+        Arc::new(rtk_crypto::SigningKey::generate(
+            &mut rtk_crypto::SeededRng::from_u64(77),
+            rtk_crypto::KeyClass::Device,
+        )),
+        milestones(),
+    );
+    assert!(!service.leave_where_ended(space).await.unwrap());
+    // The driver looks for spaces to follow again after a while. It is asked to do so now.
+    m.flush();
+    ends(attacher, space, id, [&bob, &carol]).await;
+    stands(&bridge, space, id, false).await;
+    assert!(service.leave_where_ended(space).await.unwrap());
     sdk::eventually(&bob.endpoint, || async {
         !is_member(&bob, space, &bridge).await
     })
@@ -409,7 +556,7 @@ async fn clocks_that_run_ahead_keep_no_bridge_in() {
     }
     attach::publish(alice, a, &held).await.unwrap();
     for human in [&base.bob, &base.carol] {
-        stand(human, base.space, 1).await;
+        stands(human, base.space, REGISTRATION, true).await;
     }
     ends(
         (&base.alice, &base.a),

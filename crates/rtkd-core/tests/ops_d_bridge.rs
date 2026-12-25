@@ -1019,7 +1019,7 @@ async fn joined_later() {
     let said = said.expect("the bridge is still in");
     let by_hand = format!("`rtk space remove {space} {bridge}`");
     assert!(
-        said.contains("stays a member") && said.contains(&by_hand),
+        said.contains("does not know whether this attachment let it in") && said.contains(&by_hand),
         "{said}"
     );
     let request = rtk_api::dto::SpaceRequest { space };
@@ -1031,6 +1031,173 @@ async fn joined_later() {
     let leaving = base.bob.endpoint.departures(space).await.unwrap();
     assert_eq!(leaving.len(), 1);
     assert_eq!(leaving[0].principal, bridge);
+    daemon.close().await;
+}
+
+/// Dora's daemon does not know how the bridge came in, and the bridge's service is on. She is told that
+/// it went.
+#[test]
+fn an_administrator_who_joined_later_sees_the_bridge_leave_by_itself() {
+    world::on_large_stack(leaves_by_itself);
+}
+async fn leaves_by_itself() {
+    let _serial = SERIAL.lock().await;
+    let base = Base::build(Arc::new(rtk_env::SystemClock)).await;
+    let space = base.space;
+    let alice = Daemon::start(&base).await;
+    let id = attached(&base, &alice).await;
+    alice.close().await;
+    let (dora, d) = base.late_member(space).await;
+    base.grant(&dora, |rights| {
+        rights.insert(rtk_policy::Right::new("space:admin").unwrap());
+    })
+    .await;
+    let daemon = Daemon::start_for(&base, &dora, d.clone()).await;
+    held_by(&dora, space, &[id]).await;
+    let service = async {
+        while !base.bridge.leave_where_ended(space).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    let (detached, ()) = tokio::join!(detach(&daemon, id), service);
+    assert_eq!(detached.still_member, None);
+    assert!(!is_member(&dora, space, base.member.principal).await);
+    daemon.close().await;
+}
+
+/// Alice's daemon stops after the space took the bridge in and before it noted that. The next pass
+/// finishes the admission it had begun, and the end of the attachment takes the bridge out.
+#[test]
+fn a_bridge_let_in_just_before_a_stop_still_comes_and_goes() {
+    world::on_large_stack(stopped_after_the_admission);
+}
+async fn stopped_after_the_admission() {
+    let _serial = SERIAL.lock().await;
+    let base = Base::build(Arc::new(rtk_env::SystemClock)).await;
+    let (space, bridge) = (base.space, base.member.principal);
+    let daemon = Daemon::start(&base).await;
+    let view = approved(&base, &daemon).await;
+    base.bridge.serve_handoffs(space).await.unwrap();
+    let stop = "bridge.attach.added";
+    rtk_env::failpoints::set(stop, rtk_env::failpoints::Action::Error);
+    daemon.worker_pass().await;
+    rtk_env::failpoints::remove(stop);
+    assert!(is_member(&base.alice, space, bridge).await);
+    let epoch = async || base.alice.endpoint.space_info(space).await.unwrap().epoch;
+    let before = epoch().await;
+    assert!(!base.bridge.serve_handoffs(space).await.unwrap().joined);
+    daemon.worker_pass().await;
+    assert!(base.bridge.serve_handoffs(space).await.unwrap().joined);
+    for human in [&base.bob, &base.carol] {
+        world::acknowledge_growth(human, space, bridge).await;
+    }
+    daemon.worker_pass().await;
+    held_by(&base.bob, space, &[view.registration]).await;
+    assert_eq!(epoch().await, before, "it was let in once");
+    assert_eq!(detach(&daemon, view.registration).await.still_member, None);
+    assert!(!is_member(&base.alice, space, bridge).await);
+    daemon.close().await;
+}
+
+/// Alice's daemon let the bridge in and stopped before it said so. Meanwhile the bridge is taken out by
+/// hand, and Bob invites the same agent. The attachment then stands, and its end does not undo what Bob
+/// did.
+#[test]
+fn an_agent_that_somebody_else_invited_meanwhile_stays() {
+    world::on_large_stack(invited_by_another);
+}
+async fn invited_by_another() {
+    let _serial = SERIAL.lock().await;
+    let base = Base::build(Arc::new(rtk_env::SystemClock)).await;
+    let daemon = Daemon::start(&base).await;
+    let (space, bridge) = (base.space, base.member.principal);
+    base.grant(&base.bob, |rights| {
+        rights.extend(["invite", "admit"].map(|right| rtk_policy::Right::new(right).unwrap()));
+    })
+    .await;
+    let view = approved(&base, &daemon).await;
+    base.bridge.serve_handoffs(space).await.unwrap();
+    rtk_env::failpoints::set("bridge.worker.admitted", rtk_env::failpoints::Action::Error);
+    daemon.worker_pass().await;
+    rtk_env::failpoints::remove("bridge.worker.admitted");
+    assert!(base.bridge.serve_handoffs(space).await.unwrap().joined);
+    let removal = base
+        .alice
+        .endpoint
+        .remove_device(space, base.member.device)
+        .await;
+    base.a
+        .wait_accepted(removal.unwrap(), sdk::WAIT)
+        .await
+        .unwrap();
+    sdk::eventually(&base.bob.endpoint, || async {
+        !is_member(&base.bob, space, bridge).await
+    })
+    .await;
+    sdk::eventually(&base.member.endpoint, || async {
+        let info = base.member.endpoint.space_info(space).await.unwrap();
+        info.state == rtk_sdk::SpaceState::Removed
+    })
+    .await;
+    world::acknowledge_pending(&base.bob, space).await;
+    base.world
+        .join(&base.bob, &base.b, &base.member, space)
+        .await;
+    sdk::eventually(&base.alice.endpoint, || {
+        is_member(&base.alice, space, bridge)
+    })
+    .await;
+    for human in [&base.alice, &base.carol] {
+        world::acknowledge_pending(human, space).await;
+    }
+    daemon.worker_pass().await;
+    for human in [&base.alice, &base.bob] {
+        held_by(human, space, &[view.registration]).await;
+    }
+    // Every pass over an attachment that stands looks again at whom it let in.
+    daemon.worker_pass().await;
+    assert!(
+        detach(&daemon, view.registration)
+            .await
+            .still_member
+            .is_some()
+    );
+    for _ in 0..2 {
+        daemon.worker_pass().await;
+        base.alice.endpoint.remove_departed(&base.a).await.unwrap();
+    }
+    assert!(is_member(&base.alice, space, bridge).await);
+    daemon.close().await;
+}
+
+/// The bridge was attached with a version that did not write down whom an attachment let in. The first
+/// pass of the attacher's daemon makes up for it, so the end still takes the bridge out.
+#[test]
+fn a_bridge_attached_before_an_update_still_leaves() {
+    world::on_large_stack(attached_before_an_update);
+}
+async fn attached_before_an_update() {
+    let _serial = SERIAL.lock().await;
+    let base = Base::build(Arc::new(rtk_env::SystemClock)).await;
+    let daemon = Daemon::start(&base).await;
+    let (space, bridge) = (base.space, base.member.principal);
+    let id = attached(&base, &daemon).await;
+    for member in [&base.alice, &base.bob, &base.carol, &base.member] {
+        rtk_store::EndpointStore::open(&member.db)
+            .unwrap()
+            .with_txn(|tx| {
+                let held = "DELETE FROM sdk_records WHERE kind = 'member-device-let-in'";
+                let forgotten = tx
+                    .execute(held, [])
+                    .map_err(|error| rtk_store::StoreError::Backend(error.to_string()))?;
+                assert!(forgotten > 0);
+                Ok(())
+            })
+            .unwrap();
+    }
+    daemon.worker_pass().await;
+    assert_eq!(detach(&daemon, id).await.still_member, None);
+    assert!(!is_member(&base.alice, space, bridge).await);
     daemon.close().await;
 }
 
@@ -1119,7 +1286,7 @@ async fn still_a_member() {
     let said = detached.still_member.expect("the bridge is still in");
     let by_hand = format!("`rtk space remove {space} {bridge}`");
     assert!(
-        said.contains("still a member") && said.contains(&by_hand),
+        said.contains("It should leave once") && said.contains(&by_hand),
         "{said}"
     );
     // The bridge reads along and posts nothing.
