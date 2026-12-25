@@ -232,10 +232,15 @@ impl Team {
     }
     /// Take some passes at everybody, in which nobody may be taken out of the space.
     async fn nobody_goes(&self) {
+        let everybody: Vec<_> = (0..self.members.len()).collect();
+        self.nobody_goes_by(&everybody).await;
+    }
+    /// The same, with passes at `whom` alone.
+    async fn nobody_goes_by(&self, whom: &[usize]) {
         let size = self.size(ALICE).await;
         for _ in 0..20 {
-            for who in 0..self.members.len() {
-                let _ = self.pass(who).await;
+            for who in whom {
+                let _ = self.pass(*who).await;
                 assert!(self.size(ALICE).await >= size, "somebody was removed");
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1168,8 +1173,8 @@ async fn somebody_who_was_added_and_stayed_away_is_shown_until_a_person_decides(
 }
 
 /// Carol may invite and not remove. Bob was added by her and refused, an administrator took him out
-/// and invited him again, and this time he joined. When Carol may remove members, her device leaves
-/// him in: what he refused was another admission.
+/// and let him in again, of which his device has not heard yet. When Carol may remove members, her
+/// device leaves him in: what he refused was another admission. He joins by this one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn whoever_was_let_in_again_is_not_removed_for_an_earlier_refusal() {
     let _serial = FAILPOINTS.lock().await;
@@ -1195,8 +1200,8 @@ async fn whoever_was_let_in_again_is_not_removed_for_an_earlier_refusal() {
     assert!(team.told(CAROL, BOB).await.unwrap().1);
 
     // Carol's device is off while the others go on without it.
-    let sees_bob = async || team.size(ALICE).await == 3;
-    sdk::eventually(&team.members[ALICE].endpoint, sees_bob).await;
+    let three = async |team: &Team| team.size(ALICE).await == 3;
+    sdk::eventually(&team.members[ALICE].endpoint, async || three(&team).await).await;
     close_broker_client(team.clients.pop().unwrap()).await;
     team.remove(ALICE, BOB).await;
     let gone = async || team.size(ALICE).await == 2;
@@ -1204,18 +1209,18 @@ async fn whoever_was_let_in_again_is_not_removed_for_an_earlier_refusal() {
     team.long_enough(&clock).await;
     team.invite(ALICE, BOB).await;
     for _ in 0..100 {
-        for who in [ALICE, BOB] {
-            let _ = team.pass(who).await;
+        let _ = team.pass(ALICE).await;
+        if three(&team).await {
+            break;
         }
+        let _ = team.pass(BOB).await;
         if team.is_asked(BOB).await {
             sdk::accept_from_airlock(&team.members[BOB], team.space).await;
         }
-        if team.is_in(BOB).await {
-            break;
-        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(team.is_in(BOB).await);
+    // Bob's device is let in and has not said anything about it yet.
+    assert!(three(&team).await && !team.is_in(BOB).await);
     sdk::confirm_growth(&team.members[ALICE], team.space).await;
     team.give(CAROL, &["read", "send", "invite", "remove", "space:admin"])
         .await;
@@ -1228,8 +1233,10 @@ async fn whoever_was_let_in_again_is_not_removed_for_an_earlier_refusal() {
         carol.check_space_administration(team.space).await.is_ok()
     })
     .await;
-    team.nobody_goes().await;
+    team.nobody_goes_by(&[ALICE, CAROL]).await;
     assert!(!team.told(CAROL, BOB).await.is_some_and(|told| told.1));
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
     team.say(BOB, &[ALICE, CAROL]).await;
     team.close().await;
 }
