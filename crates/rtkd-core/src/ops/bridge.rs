@@ -365,7 +365,7 @@ pub(crate) mod enabled {
         );
         Ok((
             rtk_delivery::BridgeAuthorization {
-                attachment: attach::check(endpoint, &plan, runtime.kt_source().await.as_ref())
+                attachment: attach::check(endpoint, &plan, runtime.kt_reader().await.ok().as_ref())
                     .await
                     .map_err(|error| error.0),
                 // The space's own approval, judged as the commit point would judge it.
@@ -521,7 +521,7 @@ pub(crate) mod enabled {
                 &identity,
             );
             // No ceremony is offered for an attachment the guards would refuse.
-            attach::check(endpoint, &plan, runtime.kt_source().await.as_ref())
+            attach::check(endpoint, &plan, runtime.kt_reader().await.ok().as_ref())
                 .await
                 .map_err(domain)?;
             let attachment = plan.attachment(me, endpoint.device()).map_err(domain)?;
@@ -598,7 +598,7 @@ pub(crate) mod enabled {
             store.clone(),
             &super::super::notify::milestones()?,
             &held,
-            runtime.kt_source().await.as_ref(),
+            runtime.kt_reader().await.ok().as_ref(),
             now,
         )
         .await
@@ -646,7 +646,7 @@ pub(crate) mod enabled {
             });
             save(context, &records).await?;
         }
-        let kt = runtime.kt_source().await;
+        let kt = runtime.kt_reader().await.ok();
         match attach::invite(endpoint, &client, kt.as_ref(), &registration).await {
             Err(error) if rtk_bridges::bridge::transient(&error.0) => {
                 tracing::warn!(outcome = %error.0, "a bridge is not invited yet");

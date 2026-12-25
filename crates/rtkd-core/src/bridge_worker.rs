@@ -193,13 +193,17 @@ async fn keep(
         if attach::still_approved(endpoint, &registration).await? {
             let driven = attach::drive(endpoint, client, kt, store, &registration).await;
             record.admitted = registration.admitted().await?;
-            if !record.admitted {
+            if let Some(operator) = attach::other_operator(&registration).await? {
+                over = Some(format!(
+                    "The bridge's own certificate says that {operator} operates it, and the approvers were shown somebody else. So the attachment does not count, and nothing was carried over it. Attach the bridge again and name this operator."
+                ));
+            } else if !record.admitted {
                 return driven.map(drop);
             }
             rtk_env::failpoint!("bridge.worker.admitted")
                 .map_err(|_| rtk_bridges::Error(rtk_types::Outcome::TargetUnavailable))?;
         } else {
-            over = Some(NOT_TAKEN);
+            over = Some(NOT_TAKEN.to_owned());
         }
     }
     if over.is_none() && !record.announced {
@@ -228,14 +232,14 @@ async fn keep(
             return attach::note_from_before(endpoint, &registration).await;
         }
         record.stood = false;
-        over = Some(NEVER_CAME);
+        over = Some(NEVER_CAME.to_owned());
     }
     // The journal does not go on naming an attachment that nobody else has. Whoever made it reads
     // why in their list, and attaches anew.
     attach::detach(endpoint, client, &registration).await?;
     record.removed = true;
-    let why = over.unwrap_or(if record.stood { ENDED } else { NOT_TAKEN });
-    record.withdrawn = Some(why.into());
+    let why = if record.stood { ENDED } else { NOT_TAKEN };
+    record.withdrawn = Some(over.unwrap_or_else(|| why.into()));
     take_out(endpoint, client, record).await;
     Ok(())
 }

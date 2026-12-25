@@ -478,6 +478,9 @@ pub async fn drive(
         if endpoint.is_departing(space, bridge).await.map_err(mapped)? {
             return Ok(false);
         }
+        if !same_operator(endpoint, registration, bridge).await? {
+            return Ok(false);
+        }
         registration.put(FOUND_INSIDE, true).await?;
         registration.mark_admitted().await?;
         return Ok(true);
@@ -594,12 +597,47 @@ async fn admit_offer(
             if endpoint.is_known_person(bridge).await.map_err(mapped)? {
                 return Err(Outcome::PolicyDenied.into());
             }
+            if !same_operator(endpoint, held, bridge).await? {
+                return Err(Outcome::PolicyDenied.into());
+            }
             held.put(ADMITTING, invitation.clone()).await?;
             begin_admission(endpoint, client, kt, offer).await?
         }
     };
     let_in(endpoint, client, held, &invitation, begun).await?;
     Ok(true)
+}
+
+/// Whether the approvers of `held` were shown whoever operates `bridge` by its own certificate. An
+/// attachment that names nobody was shown as the host's, which is the most cautious reading.
+async fn same_operator(
+    endpoint: &rtk_sdk::Endpoint,
+    held: &Registration,
+    bridge: rtk_types::PrincipalId,
+) -> Result<bool> {
+    let rtk_labels::inventory::Placement::Service {
+        operator: Some(shown),
+        ..
+    } = &held.config().placement
+    else {
+        return Ok(true);
+    };
+    let certified = endpoint.certified_operators(bridge).await.map_err(mapped)?;
+    match certified.first() {
+        Some(other) if !certified.contains(shown) => {
+            held.put(OTHER_OPERATOR, other.clone()).await?;
+            Ok(false)
+        }
+        _ => Ok(true),
+    }
+}
+const OTHER_OPERATOR: &str = "attachment-other-operator";
+/// Who operates the bridge of `registration` by its own certificate, once that turned out to be
+/// somebody else than its approvers were shown. It is not let in for this attachment.
+pub async fn other_operator(
+    registration: &Registration,
+) -> Result<Option<rtk_types::OperatingParty>> {
+    registration.get(OTHER_OPERATOR).await
 }
 
 /// Say once that the answer `bytes` of the bridge of `held` cannot be read. One of another version

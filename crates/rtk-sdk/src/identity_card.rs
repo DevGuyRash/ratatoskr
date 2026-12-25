@@ -523,16 +523,37 @@ impl Endpoint {
     /// the log shows of itself; `policy-input-stale` until that is this device, because nobody would
     /// believe the card before.
     pub async fn own_card(&self, kt: Option<&KtSource>) -> Result<IdentityCard> {
-        if let Some(kt) = kt {
-            self.refresh_own_lookup(kt).await?;
-        }
+        let refreshed = match kt {
+            Some(kt) => self.refresh_own_lookup(kt).await,
+            None => Ok(()),
+        };
         self.run(move |ctx| {
+            // A log that does not answer now takes nothing from the word of it that is held.
             if !IdentityCard::own_in_log(ctx)? {
+                refreshed?;
                 return Err(Outcome::PolicyInputStale.into());
             }
             IdentityCard::own(ctx)
         })
         .await
+    }
+
+    /// Who operates the service `principal`, as the certificates of its devices say.
+    pub async fn certified_operators(
+        &self,
+        principal: PrincipalId,
+    ) -> Result<Vec<rtk_types::OperatingParty>> {
+        let facts = self.run(move |ctx| facts::load(ctx.tx, principal)).await?;
+        let chain = facts.map(|facts| facts.chain).unwrap_or_default();
+        let custody = chain
+            .into_iter()
+            .map(|entry| entry.certificate.statement.key_custody);
+        Ok(custody
+            .filter_map(|custody| match custody {
+                rtk_types::KeyCustody::OperatedBy(operator) => Some(operator),
+                _ => None,
+            })
+            .collect())
     }
 
     /// Meet `invitee` by the card it sent with its answer. A card of anybody else introduces nobody.

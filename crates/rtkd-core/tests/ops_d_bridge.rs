@@ -696,12 +696,15 @@ fn attach_request(base: &Base) -> BridgeAttachRequest {
     }
 }
 async fn approved(base: &Base, daemon: &Daemon) -> BridgeView {
-    approved_after(base, daemon).await.1
+    approved_after(base, daemon, attach_request(base)).await.1
 }
 /// The same, and what Alice was told when she asked for it.
-async fn approved_after(base: &Base, daemon: &Daemon) -> (String, BridgeView) {
+async fn approved_after(
+    base: &Base,
+    daemon: &Daemon,
+    mut request: BridgeAttachRequest,
+) -> (String, BridgeView) {
     let space = base.space;
-    let mut request = attach_request(base);
     let asked = daemon.call::<ops::BridgeAttach>(&request).await;
     let Reply::Reported {
         reason: Some(told), ..
@@ -926,6 +929,28 @@ async fn journal_ended(base: &Base, registration: RegistrationId) -> bool {
     status.removed
 }
 
+/// Alice names somebody else as the operator than the bridge's certificate does, so Bob approved
+/// something that is not true. The bridge is not let in, and she reads who operates it.
+#[test]
+fn a_bridge_whose_operator_the_approvers_did_not_see_is_not_let_in() {
+    world::on_large_stack(other_operator);
+}
+async fn other_operator() {
+    let _serial = SERIAL.lock().await;
+    let base = Base::build(Arc::new(rtk_env::SystemClock)).await;
+    let daemon = Daemon::start(&base).await;
+    let request = BridgeAttachRequest {
+        operator: "Somebody Else".into(),
+        ..attach_request(&base)
+    };
+    let (_, view) = approved_after(&base, &daemon, request).await;
+    base.bridge.serve_handoffs(base.space).await.unwrap();
+    daemon.worker_pass().await;
+    withdrawn(&base, &daemon, &view, OPERATOR).await;
+    assert!(!is_member(&base.alice, base.space, base.member.principal).await);
+    daemon.close().await;
+}
+
 /// Alice reads in her list how far the attachment is, and nothing claims more than that. The others
 /// see it from when it stands in the space.
 #[test]
@@ -1132,7 +1157,7 @@ async fn member_before() {
     }
     let epoch = async || base.alice.endpoint.space_info(space).await.unwrap().epoch;
     let before = epoch().await;
-    let (told, view) = approved_after(&base, &daemon).await;
+    let (told, view) = approved_after(&base, &daemon, attach_request(&base)).await;
     assert!(
         told.contains("stays one when this attachment ends"),
         "{told}"
@@ -1149,6 +1174,15 @@ async fn member_before() {
     assert!(!base.bridge.leave_where_ended(space).await.unwrap());
     assert!(is_member(&base.alice, space, bridge).await);
     assert_eq!(epoch().await, before, "nobody came or went");
+    // It carries nothing for approvers who were shown another operator than its own certificate names.
+    let request = BridgeAttachRequest {
+        operator: "Somebody Else".into(),
+        ..attach_request(&base)
+    };
+    let (_, view) = approved_after(&base, &daemon, request).await;
+    daemon.worker_pass().await;
+    withdrawn(&base, &daemon, &view, OPERATOR).await;
+    assert!(is_member(&base.alice, space, bridge).await);
     daemon.close().await;
 }
 
