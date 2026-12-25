@@ -378,6 +378,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result
             body: rtk_codec::to_vec(&change)?,
         }),
     );
+    compose.audience = held.audience();
     // The header states the change, so that the sequencer burns what the request's closure
     // burns (§8.4).
     let stated = match &change {

@@ -75,6 +75,7 @@ pub(crate) fn queue_result(
             output,
         }),
     );
+    compose.audience = held.audience();
     crate::derivation::narrow_to_decision(ctx, space, &mut compose.derivative_policy)?;
     compose.request = Some(RequestHeader {
         request_id: RequestId::from_bytes(ctx.random()),
@@ -2506,6 +2507,7 @@ impl Endpoint {
                 thread,
                 Payload::Progress(ProgressPayload { request, note }),
             );
+            compose.audience = held.audience();
             crate::derivation::narrow_to_decision(ctx, space, &mut compose.derivative_policy)?;
             compose.state_change = Some((change, generation));
             compose.request = Some(RequestHeader {

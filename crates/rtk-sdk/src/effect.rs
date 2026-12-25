@@ -1935,17 +1935,16 @@ impl EffectRunner {
                     ),
                 )?;
                 if !note.trim().is_empty() {
-                    crate::outbox::queue(
-                        ctx,
-                        Compose::new(
-                            space,
-                            main,
-                            Payload::Control(ControlPayload::Domain {
-                                name: RECONCILIATION_NOTE_CONTROL.into(),
-                                body: rtk_codec::to_vec(&(request, note))?,
-                            }),
-                        ),
-                    )?;
+                    let mut compose = Compose::new(
+                        space,
+                        main,
+                        Payload::Control(ControlPayload::Domain {
+                            name: RECONCILIATION_NOTE_CONTROL.into(),
+                            body: rtk_codec::to_vec(&(request, note))?,
+                        }),
+                    );
+                    compose.audience = crate::request::require(ctx.tx, space, request)?.audience();
+                    crate::outbox::queue(ctx, compose)?;
                 }
                 if let Some(proposal) = decided {
                     ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
@@ -2428,7 +2427,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         }
     }
 
-    /// What the space, and so every member, is told of a response this device retains.
+    /// What is posted of a response this device retains.
     fn posted_response(&self, retained: &ExternalResponse) -> ExternalResponse {
         if self.system.private() {
             ExternalResponse::none()
@@ -2784,19 +2783,21 @@ impl<S: ExternalSystem> Run<'_, S> {
         attempt_id: AttemptId,
         response: &ExternalResponse,
     ) -> Result<Seq> {
-        let id = self
-            .endpoint()
-            .send(Compose::new(
-                log.space,
-                log.thread,
-                Payload::Control(ControlPayload::OutcomeDetails {
-                    attempt_id,
-                    details: rtk_codec::to_vec(
-                        &self.posted_response(&self.retained_response(response)),
-                    )?,
-                }),
-            ))
-            .await?;
+        let mut compose = Compose::new(
+            log.space,
+            log.thread,
+            Payload::Control(ControlPayload::OutcomeDetails {
+                attempt_id,
+                details: rtk_codec::to_vec(
+                    &self.posted_response(&self.retained_response(response)),
+                )?,
+            }),
+        );
+        // Where the call was private there is no answer in it, and everybody reads how it ended.
+        if !self.system.private() {
+            compose.audience = self.held.audience();
+        }
+        let id = self.endpoint().send(compose).await?;
         self.client.wait_accepted(id, WAIT).await
     }
 

@@ -359,7 +359,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **A sender that is away misses a refusal** (PRD §6.4; `rtk-broker/src/session.rs`). A refusal by a recipient's device reaches the sender only while it is online. One that was away sees its request run into its deadline.
 - **Receipts for a sender that is away** (PRD §9.2) are kept by the broker, and nothing reads them back later.
 - **Counted views** (PRD §8.4): the broker keeps the count in its primary store and not in the authority journal, so restoring an older primary can forget a view. An app that embeds the library cannot receive view-once messages yet.
-- **The result of a request for the caller alone goes to the whole space** (PRD §6.4; seen in a run). The devices of other members refuse it (`policy-denied`). *To examine before the first release:* whether such a device holds what it needs to read the result if somebody changed its program.
+- **What everybody can still read about a request made to some members only** (PRD §6.3, §6.9; found by reading). The question for its approval carries the operation and its arguments, and the answer digests of them, from which short arguments can be guessed (`request_approval` and `approve` in `rtk-sdk/src/ops.rs`). Both have to go to the approvers that the policy names as well, who need not be among those the request was made to, and to nobody else. The reason for a cancellation or an interrupt and the constraints added to a request go to everybody too, because whoever holds a request that came out of it has to hear of them. A delegate's attribution names the operation. *By hand:* where the others must not know the arguments, ask in a space of those concerned.
 
 ## Consent, wakes and mentions
 

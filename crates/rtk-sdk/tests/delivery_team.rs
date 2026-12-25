@@ -3171,6 +3171,115 @@ async fn a_member_away_past_a_deadline_holds_the_request_and_its_result() {
     team.close().await;
 }
 
+/// Answers every call, and knows nothing of it later.
+struct Answers;
+impl rtk_sdk::ExternalSystem for Answers {
+    fn declaration(&self) -> rtk_sdk::ExternalDeclaration {
+        rtk_sdk::ExternalDeclaration {
+            durable_external_keys: false,
+            external_lookup: false,
+            external_retention: DurationMs::ZERO,
+            duplicate_tolerant: false,
+        }
+    }
+    fn target(&self) -> &str {
+        "https://answers.invalid/"
+    }
+    async fn call(&self, _: &rtk_sdk::EffectPermit, _: &str, _: &[u8]) -> rtk_sdk::CallResult {
+        rtk_sdk::CallResult::Done(rtk_sdk::ExternalResponse {
+            status: Some(200),
+            body: b"for Alice".to_vec(),
+        })
+    }
+    async fn lookup(&self, _: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
+        rtk_sdk::LookupAnswer::Unknown
+    }
+}
+
+/// Alice asks Bob alone. What he says about it, what his call returned, the result and why she
+/// disputes it go to the two of them, and to Carol, who has the keys of the space, only as headers
+/// (§6.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_comes_of_a_request_goes_to_nobody_it_was_not_made_to() {
+    let team = Team::new(8015).await;
+    let thread = team.main_thread().await;
+    let (alice, bob, carol) = (&team.alice, &team.bob, &team.carol.endpoint);
+    let rights = [rtk_policy::Right::new(common::NOTIFY_E3).unwrap()].into();
+    let key = alice.endpoint.device_key();
+    let hour = DurationMs::from_hours(1);
+    let capability = alice
+        .endpoint
+        .grant_capability(team.space, key, rights, hour);
+    let asked = alice.endpoint.request(RequestSpec {
+        space: team.space,
+        thread,
+        op: common::NOTIFY_E3.into(),
+        args: Vec::new(),
+        capability: capability.await.unwrap(),
+        deadline: team.pki.now().saturating_add(hour),
+        parent: None,
+        audience: Audience::Principals([bob.principal].into()),
+        wake: WakeLevel::None,
+        wake_targets: Default::default(),
+    });
+    let (asked, request) = asked.await.unwrap();
+    let asked = team.a.wait_accepted(asked, WAIT).await.unwrap();
+    team.through(asked).await;
+    let runner = EffectRunner::new(bob.endpoint.clone());
+    let claimed = runner.claim(&team.b, team.space, request, Generation(1));
+    claimed.await.unwrap();
+    let said = bob
+        .endpoint
+        .progress_for_request(team.space, request, "half of it".into());
+    let said = team.b.wait_accepted(said.await.unwrap(), WAIT).await;
+    said.unwrap();
+    let ran = runner.run(&team.b, team.space, request, &Answers).await;
+    ran.unwrap();
+    let last = bob.endpoint.space_info(team.space).await.unwrap().cursor;
+    team.through(last).await;
+    let disputed =
+        alice
+            .endpoint
+            .dispute_request(team.space, request, "not what I asked".into(), false);
+    let disputed = team.a.wait_accepted(disputed.await.unwrap(), WAIT).await;
+    let disputed = disputed.unwrap();
+    team.through(disputed).await;
+
+    let result = alice.endpoint.request_result(team.space, request).await;
+    assert_eq!(result.unwrap(), Some(ResultStatus::Completed));
+    let both = Audience::Principals([alice.principal, bob.principal].into());
+    let theirs = carol.history(team.space).await.unwrap();
+    let (mut progress, mut details, mut results, mut disputes) = (0, 0, 0, 0);
+    for delivery in team.broker.log(team.space).await {
+        let message = delivery.annotation.statement.message_ref();
+        if message.seq <= asked {
+            continue;
+        }
+        let Ok(body) = alice.endpoint.body(message).await else {
+            continue;
+        };
+        match body.payload {
+            rtk_proto::Payload::Progress(_) => progress += 1,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::OutcomeDetails { .. }) => {
+                details += 1;
+            }
+            rtk_proto::Payload::Result(result) => {
+                assert_eq!(result.output, b"for Alice");
+                results += 1;
+            }
+            _ if message.seq == disputed => disputes += 1,
+            _ => continue,
+        }
+        assert_eq!(delivery.header.statement.audience, both);
+        let row = theirs.iter().find(|row| row.message == message).unwrap();
+        assert_eq!(row.status, rtk_sdk::HistoryStatus::NotAddressed);
+        assert!(carol.body(message).await.is_err());
+    }
+    // The claim is a progress report too.
+    assert_eq!((progress, details, results, disputes), (2, 1, 1, 1));
+    team.close().await;
+}
+
 /// Bob administers the space for ten minutes, says something, opens a thread and cancels Alice's
 /// request. By the time Carol reads that his right has run out, and she knows already that his
 /// device was removed. What he did counts at her as it does at Alice (§6.13).
