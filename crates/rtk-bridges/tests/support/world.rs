@@ -117,6 +117,10 @@ pub fn opt_in() -> ConsentRule {
 }
 /// The rule an author's own manifest carries to opt in to `platform`'s bridge by this operator.
 pub fn opt_in_for(platform: Platform) -> ConsentRule {
+    opt_in_by(platform, OPERATOR)
+}
+/// The same, where `operator` operates it.
+pub fn opt_in_by(platform: Platform, operator: &str) -> ConsentRule {
     ConsentRule::new(
         ConsentSubject::ViaBridge,
         ConsentAction::Derivatives,
@@ -129,7 +133,7 @@ pub fn opt_in_for(platform: Platform) -> ConsentRule {
         false,
         Some(BridgeTarget::Platform {
             platform: platform.name().into(),
-            operator: OPERATOR.into(),
+            operator: operator.into(),
         }),
         None,
     )
@@ -313,7 +317,7 @@ impl Base {
         }
         (agent, client)
     }
-    async fn admits(
+    pub async fn admits(
         &self,
         host: &sdk::Member,
         space: SpaceId,

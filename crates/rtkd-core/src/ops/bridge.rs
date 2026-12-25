@@ -376,7 +376,8 @@ pub(crate) mod enabled {
                         .map_err(|error| error.0),
                     None => Err(Outcome::CeremonyRequired),
                 },
-                operator_declared: !input.operator.trim().is_empty(),
+                // Without an operator it is declared as the host's (PRD §17.6), as the mirror reads it.
+                operator_declared: true,
                 direct_space: direct,
                 secret: false,
                 per_principal_burn: false,

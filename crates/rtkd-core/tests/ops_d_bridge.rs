@@ -977,6 +977,97 @@ async fn no_operator() {
         daemon.close().await;
     }
 }
+/// A bridge whose certificate names nobody is attached without an operator and counts as the host's. It
+/// carries what somebody says who opted in to such a bridge.
+#[test]
+fn a_bridge_without_an_operator_is_attached_as_the_hosts() {
+    world::on_large_stack(unnamed_operator);
+}
+async fn unnamed_operator() {
+    let _serial = SERIAL.lock().await;
+    let base = Base::build(Arc::new(rtk_env::SystemClock)).await;
+    let (space, bridge) = (base.space, base.member.principal);
+    let dora = enrollment::enroll_with(
+        &base.world.pki,
+        9206,
+        rtk_proto::PrincipalKind::Human,
+        rtk_types::KeyCustody::PrincipalHeld,
+        vec![world::opt_in_by(Platform::Slack, "host-operated")],
+    )
+    .await;
+    base.world.register(&dora).await;
+    let client = base.admits(&base.alice, space, &dora, &[]).await;
+    world::acknowledge_pending(&base.alice, space).await;
+    let daemon = Daemon::start(&base).await;
+    let doras = Daemon::start_for(&base, &dora, client.clone()).await;
+
+    let mut request = BridgeAttachRequest {
+        operator: String::new(),
+        ..attach_request(&base)
+    };
+    let asked = daemon.call::<ops::BridgeAttach>(&request).await;
+    request.approval = Some(ceremony_id(asked));
+    let ask = sdk_until(&base, || async {
+        base.bob.endpoint.approval_asks(space).await.unwrap().pop()
+    })
+    .await;
+    let attachment = rtk_codec::from_slice(&ask.request.args).unwrap();
+    let (shown, _) = base.decide(&base.bob, &attachment).await;
+    assert!(shown.contains("host"), "{shown}");
+    // Whether an operator is named or not, the preflight says only that people have to decide.
+    let foretold = PreflightRequest {
+        action: PreflightAction::Bridge(request.clone()),
+        cached_only: false,
+    };
+    let foretold = completed(daemon.call::<ops::Preflight>(&foretold).await);
+    let hindered = foretold.unavailable.into_iter().map(|what| what.outcome);
+    assert_eq!(hindered.collect::<Vec<_>>(), [Outcome::CeremonyRequired]);
+    let view = sdk_until(&base, || async {
+        match daemon.call::<ops::BridgeAttach>(&request).await.reply {
+            Reply::Completed { result } => Some(result),
+            _ => None,
+        }
+    })
+    .await;
+    assert_eq!(view.operator, "");
+
+    base.bridge.serve_handoffs(space).await.unwrap();
+    daemon.worker_pass().await;
+    assert!(base.bridge.serve_handoffs(space).await.unwrap().joined);
+    for human in [&base.bob, &base.carol, &dora] {
+        world::acknowledge_growth(human, space, bridge).await;
+    }
+    daemon.worker_pass().await;
+    held_by(&dora, space, &[view.registration]).await;
+    let adopted = sdk_until(&base, || async {
+        let found = base.bridge.adopt().await.unwrap();
+        (!found.is_empty()).then_some(found)
+    })
+    .await;
+    assert_eq!(adopted, [Adoption::Adopted(view.registration)]);
+    doras.worker_pass().await;
+    sdk_until(&base, || async {
+        let read = base
+            .member
+            .endpoint
+            .consent_projections(space, [dora.principal].into());
+        let fresh = rtk_types::defaults::CONSENT_FRESHNESS;
+        read.await
+            .ok()?
+            .fresh(dora.principal, space, base.member.endpoint.now(), fresh)
+            .filter(|said| said.bridge_attachments.contains(&view.registration))
+            .map(|_| ())
+    })
+    .await;
+    base.says(&dora, &client, "hello from Dora").await;
+    let registration = base.bridge.registration(view.registration).await.unwrap();
+    let report = base.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!((report.posted, report.withheld), (1, 0), "{report:?}");
+    assert!(base.texts().contains(&"hello from Dora".to_owned()));
+    for daemon in [daemon, doras] {
+        daemon.close().await;
+    }
+}
 /// What is known of `member` once a second device of theirs, which `operator` operated, came and went.
 async fn with_a_lost_device(
     base: &Base,
