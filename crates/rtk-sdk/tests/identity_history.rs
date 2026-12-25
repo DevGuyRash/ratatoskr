@@ -869,7 +869,8 @@ async fn a_device_told_with_a_code_does_not_make_the_code_count() {
 
 /// §4.6: Alice's journal has a recovery, a change of her code and the removal of her phone. In one, the
 /// recovery is made with the code she changed to. In the other the recovery stands before that change
-/// and used the code up, so the change counts for nothing. Whoever hears of the three in their space, in
+/// and used the code up, so the change counts for nothing. A second recovery at the end is made with the
+/// code that does not count, and lets nobody in. Whoever hears of the first three in their space, in
 /// whatever order, and then reads the journal knows the same as somebody who only read it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn whoever_reads_the_journal_knows_the_same_whatever_they_heard_before() {
@@ -929,12 +930,14 @@ async fn whoever_reads_the_journal_knows_the_same_whatever_they_heard_before() {
             removal: Signed::sign(removal, &key).unwrap(),
             signer: key.verifying_key(),
         });
-        let records = match early {
-            Some(recovery) => [recovery, change, removal],
-            None => [change, removal, recovery(&next).await],
+        let (records, spent) = match early {
+            Some(recovery) => ([recovery, change, removal], &next),
+            None => ([change, removal, recovery(&next).await], &code),
         };
+        let second = Device::new(56);
+        let second = second.announcement(&second.recovered(principal, spent, now().await), spent);
         let mut journal = Vec::new();
-        for (index, record) in records.into_iter().enumerate() {
+        for (index, record) in records.into_iter().chain([second]).enumerate() {
             let position = 2 * (index as u64 + 1);
             journal.push(journaled(&met.pki, position, now().await, record));
         }

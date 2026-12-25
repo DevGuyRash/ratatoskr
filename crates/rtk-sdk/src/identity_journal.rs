@@ -886,22 +886,30 @@ fn settle_device_set(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
 /// The same with the journal taken as read in order through `through`.
 fn settle_device_set_through(ctx: &Ctx<'_>, principal: PrincipalId, through: u64) -> Result<()> {
     let notices = entries_of(ctx.tx, principal, principal == ctx.principal()?)?;
-    for (index, notice) in notices.iter().enumerate() {
-        let mut ignored = learn_device_set(ctx, notice, through)?;
-        if notice.receipt.statement.position <= through
-            && learn_in_its_place(ctx, principal, notice, &notices[index + 1..], through)?
-        {
-            ignored = None;
-        }
-        if let Some(ignored) = ignored {
+    for notice in &notices {
+        if let Some(ignored) = learn_in_order(ctx, principal, notice, through)? {
             ignored.say(ctx)?;
         }
     }
     drop_void(ctx, principal)
 }
 
+/// [`learn_device_set`], with the place that `notice` has in the journal of `principal`
+/// ([`learn_in_its_place`]), before anything is judged that follows it there.
+fn learn_in_order(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    notice: &IdentityNotice,
+    through: u64,
+) -> Result<Option<crate::identity_recovery::Ignored>> {
+    let ignored = learn_device_set(ctx, notice, through)?;
+    let read = notice.receipt.statement.position <= through;
+    let counts = read && learn_in_its_place(ctx, principal, notice, through)?;
+    Ok(ignored.filter(|_| !counts))
+}
+
 /// Take on `notice`, which uses the recovery code of `principal` and was left out, where it counts
-/// without what is held of the entries `behind` it in the journal, and then those again, as far as they
+/// without what is held of the entries behind it in the journal, and then those again, as far as they
 /// still count: they may have been heard of first, and have used the code, a later date or a later key.
 /// Whether it did. Otherwise, and where a removed device or a replaced key would come back, nothing
 /// changes.
@@ -909,7 +917,6 @@ fn learn_in_its_place(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
     notice: &IdentityNotice,
-    behind: &[IdentityNotice],
     through: u64,
 ) -> Result<bool> {
     let Ok(Some(IdentityEvent::Record(record))) = IdentityEvent::from_authority(&notice.event)
@@ -926,11 +933,13 @@ fn learn_in_its_place(
     let Some(held) = crate::facts::load(ctx.tx, principal)?.filter(|held| !has(held)) else {
         return Ok(false);
     };
+    let mut behind = entries_of(ctx.tx, principal, principal == ctx.principal()?)?;
+    behind.retain(|held| held.receipt.statement.position > notice.receipt.statement.position);
     // The device a recovery brings follows every removal, whatever its date.
     let dated = !matches!(record, IdentityRecord::Recovery { .. });
     let mut before = held.clone();
     let mut forgot = false;
-    for notice in behind {
+    for notice in &behind {
         let changes = match IdentityEvent::from_authority(&notice.event) {
             Ok(Some(IdentityEvent::Record(IdentityRecord::DeviceSet(change)))) => vec![change],
             Ok(Some(IdentityEvent::Record(IdentityRecord::Settlement(settlement)))) => {
@@ -955,7 +964,7 @@ fn learn_in_its_place(
         return Ok(false);
     }
     ctx.tx.put(kind::PEER, principal.as_bytes(), &before)?;
-    for notice in std::iter::once(notice).chain(behind) {
+    for notice in std::iter::once(notice).chain(&behind) {
         learn_device_set(ctx, notice, through)?;
     }
     let counts = crate::facts::load(ctx.tx, principal)?.is_some_and(|facts| {
@@ -981,7 +990,7 @@ fn learn_in_its_place(
 /// Learn what a newly recorded journal entry says about its principal's devices and credential.
 fn learn(ctx: &Ctx<'_>, notice: &IdentityNotice) -> Result<()> {
     if let AuthorityEvent::IdentityRecord { principal, .. } = &notice.event {
-        learn_device_set(ctx, notice, read_through(ctx, *principal)?)?;
+        learn_in_order(ctx, *principal, notice, read_through(ctx, *principal)?)?;
         drop_void(ctx, *principal)?;
         crate::credential_renewal::settle_due(ctx, *principal)?;
     }
@@ -1201,6 +1210,9 @@ fn accept_own(ctx: &mut Ctx<'_>, notice: &IdentityNotice) -> Result<bool> {
     let new = record(ctx.tx, kind::IDENTITY_JOURNAL, notice)?;
     if new {
         take_on(ctx, principal, notice)?;
+    } else {
+        // Heard of before, and now perhaps read: it counts before what follows it is judged.
+        learn(ctx, notice)?;
     }
     deliver(ctx, notice, None)?;
     Ok(new)
@@ -1261,6 +1273,9 @@ fn record_read(
         }
         if record(ctx.tx, kind::IDENTITY_NOTICE, &notice)? {
             take_on(ctx, principal, &notice)?;
+        } else {
+            // Heard of before: it counts before what follows it is judged.
+            learn(ctx, &notice)?;
         }
     }
     settle_device_set(ctx, principal)?;
