@@ -394,6 +394,79 @@ async fn a_bridge_that_is_not_up_to_date_waits_and_loses_no_message_world() {
     assert_eq!((report.posted, report.withheld), (1, 0));
 }
 
+/// An author's opt-in counts for an hour. A bridge that was away for longer reads the space's log to
+/// its end before it says that none counts (PRD §8.5, §12.9): the renewal may be in there. Where there
+/// is none, the platform learns that a message waits.
+#[test]
+fn a_bridge_that_was_away_for_over_an_hour_looks_for_the_renewed_opt_in() {
+    world::on_large_stack(|| async {
+        for renewed in [true, false] {
+            away_for_over_an_hour(renewed).await;
+        }
+    });
+}
+async fn away_for_over_an_hour(renewed: bool) {
+    let _serial = SERIAL.lock().await;
+    let clock = OffsetClock::default();
+    let s = Scenario::with_clock(std::sync::Arc::new(clock.clone())).await;
+    let (id, pair, invitation) = started(&s, dan()).await;
+    let offer = consent(&s.bob, invitation).await;
+    principal::send_pair_offer(&s.bob.endpoint, &s.b, s.space, id, pair, offer)
+        .await
+        .unwrap();
+    assert_eq!(settles(&s).await, []);
+    is_in(&s, &s.bob, pair).await;
+    let registration = s.bridge.registration(id).await.unwrap();
+    writes_to_dan(&s, &registration, "hello Dan").await;
+    let read_up = || async {
+        let wrote = s.bob.endpoint.space_info(pair).await.unwrap().cursor;
+        until(&s.member.endpoint, || async {
+            let read = s.member.endpoint.space_info(pair).await.unwrap().cursor;
+            (read >= wrote).then_some(())
+        })
+        .await;
+    };
+    read_up().await;
+    let before = s.texts().len();
+
+    clock.advance(rtk_types::DurationMs::from_mins(61));
+    s.pass_time(&clock, rtk_types::DurationMs::from_millis(0))
+        .await;
+    if renewed {
+        hold(&s, &[pair], false);
+        let candidate = rtk_sdk::BridgeCandidate {
+            registration: registration.config().id,
+            platform: "slack".into(),
+            operator: world::OPERATOR.into(),
+        };
+        let opted = s.bob.endpoint.sync_bridge_consent(pair, vec![candidate]);
+        let opted = opted.await.unwrap().expect("a renewal is due");
+        // Some minutes later, the bridge knows from the server only that there is more to read.
+        clock.advance(rtk_types::DurationMs::from_mins(6));
+        let deadline = tokio::time::Instant::now() + sdk::WAIT;
+        while {
+            s.pass_time(&clock, rtk_types::DurationMs::from_millis(0))
+                .await;
+            s.member.endpoint.has_read_lately(pair).await.unwrap()
+        } {
+            assert!(tokio::time::Instant::now() < deadline, "the renewal");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let report = s.bridge.mirror_pass(&registration).await.unwrap();
+        assert_eq!(report.deferred, Some(Outcome::PolicyInputStale));
+        assert_eq!(s.texts().len(), before, "not even a placeholder");
+        let_go(&s);
+        s.b.wait_accepted(opted, sdk::WAIT).await.unwrap();
+        read_up().await;
+    }
+    let report = s.bridge.mirror_pass(&registration).await.unwrap();
+    let posted = &s.texts()[before..];
+    assert_eq!(posted.len(), 1, "{report:?}");
+    assert_eq!(posted[0] == "hello Dan", renewed, "{posted:?}");
+    let counted = (usize::from(renewed), usize::from(!renewed));
+    assert_eq!((report.posted, report.withheld), counted);
+}
+
 /// The bridge judges nobody by terms of the pair it is itself about to replace. The counterpart's
 /// consent waits until that change is through and then brings them in, once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

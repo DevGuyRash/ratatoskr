@@ -454,6 +454,13 @@ fn current(ctx: &Ctx<'_>, space: SpaceId, creator: PrincipalId) -> Result<Vec<Gi
 }
 
 impl Endpoint {
+    /// Whether this device lately read the log of `space` to where the broker said it ended (§3.9,
+    /// §8.5). Until it has, what it does not find there may only not have arrived yet.
+    pub async fn has_read_lately(&self, space: SpaceId) -> Result<bool> {
+        self.run(move |ctx| read_lately(ctx, &crate::space::load(ctx.tx, space)?))
+            .await
+    }
+
     /// Whether the secret `gift` names still stands, by everything this device knows.
     pub async fn secret_standing(&self, gift: SecretGift) -> Result<SecretStanding> {
         self.run(move |ctx| standing(ctx, &gift)).await
