@@ -4001,6 +4001,7 @@ async fn restored(p: Pair, snapshot: &[u8]) -> Pair {
     p.a.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = p.alice.endpoint.welcome(pending).await.unwrap();
     bob.endpoint.accept_welcome(welcome).await.unwrap();
+    p.broker.read_feeds(&b, &[p.space]).await;
     bob.endpoint.apply_feeds(p.pki.feeds(2)).await.unwrap();
     p.broker.replay_evidence(&bob.endpoint, p.space).await;
     bob.endpoint.complete_resync().await.unwrap();

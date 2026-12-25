@@ -504,6 +504,41 @@ where
         self.inner.silent_feeds.store(true, Ordering::SeqCst);
     }
 
+    /// `client`'s device asks for the authority feeds of its spaces and applies the answer, by which
+    /// nothing ended. Unless this broker serves its evidence journal, a hold then goes on for want of
+    /// that.
+    pub async fn read_feeds(&self, client: &rtk_sdk::BrokerClient, spaces: &[SpaceId]) {
+        self.keep_silent_about_ends();
+        for space in spaces {
+            let through = self.read(*space, Seq(0), 100_000, None).await.1;
+            let genesis = rtk_proto::JournalHead::genesis(Scope::Space(*space));
+            let head = self.signs(rtk_retention::feed::BurnFeedHead {
+                space: *space,
+                journal: rtk_proto::FeedHead {
+                    position: genesis.position,
+                    hash: genesis.hash.0,
+                },
+                through,
+                at: self.inner.clock.now(),
+            });
+            let query = rtk_broker::burn_feed::Query {
+                space: *space,
+                after: 0,
+                nonce: [0; 32],
+            };
+            let entries = Vec::new();
+            let page = rtk_broker::burn_feed::Page {
+                query,
+                entries,
+                head,
+            };
+            self.burn_sync_page(*space, Ok(page));
+        }
+        if let Err(error) = client.refresh_use_authority().await {
+            assert_eq!(error.outcome(), Outcome::JournalUnavailable);
+        }
+    }
+
     /// Date what `device` is told of the feeds by `clock`, its own wrong one, so that it notices
     /// nothing.
     pub fn flatter(&self, device: DeviceId, clock: rtk_env::ManualClock) {

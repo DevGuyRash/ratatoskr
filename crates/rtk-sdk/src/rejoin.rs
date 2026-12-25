@@ -73,7 +73,8 @@ pub(crate) fn readmitted(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     tx.put(kind::SINGLETON, FEEDS_OWED, &())
 }
 
-/// The own broker's feeds were read.
+/// The own broker answered for its feeds in every space there is now. Heads that come without the
+/// question, as over the local API, do not say which spaces they cover, and settle nothing.
 pub(crate) fn feeds_read(tx: &Tx<'_>) -> Result<()> {
     tx.delete(kind::SINGLETON, FEEDS_OWED)
 }
