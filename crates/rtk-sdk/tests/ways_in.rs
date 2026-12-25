@@ -686,7 +686,7 @@ async fn the_owner_and_the_givers_other_device_end_what_he_permitted() {
 
         let invitation = bob.endpoint.invite(space, carol.principal).await.unwrap();
         let held = offer(&carol, invitation).await;
-        bob_client.stop().await.unwrap();
+        common::stopped(&bob_client).await;
         let pending = bob.endpoint.admit(held.clone()).await.unwrap();
         // Whoever holds no such invitation ends it through the space.
         let (by, client) = if by_owner {
