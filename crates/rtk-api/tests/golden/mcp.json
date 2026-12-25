@@ -8785,6 +8785,13 @@
               },
               "type": "array"
             },
+            "threads": {
+              "description": "Threads of that space whose titles to share: the newcomers see nothing older than\nthemselves, titles included.",
+              "items": {
+                "$ref": "#/$defs/ThreadRequest"
+              },
+              "type": "array"
+            },
             "to": {
               "description": "The newcomers, who are members of that space.",
               "items": {
@@ -8809,6 +8816,27 @@
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "ThreadId": {
+          "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "ThreadRequest": {
+          "additionalProperties": false,
+          "description": "Address an existing thread.",
+          "properties": {
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            },
+            "thread": {
+              "$ref": "#/$defs/ThreadId"
+            }
+          },
+          "required": [
+            "space",
+            "thread"
+          ],
+          "type": "object"
         }
       },
       "$id": "urn:ratatoskr:cli.json.message.reshare/1:request",
@@ -8823,6 +8851,13 @@
           "description": "Messages of one space whose history policy is `re-share`.",
           "items": {
             "$ref": "#/$defs/MessageRef"
+          },
+          "type": "array"
+        },
+        "threads": {
+          "description": "Threads of that space whose titles to share: the newcomers see nothing older than\nthemselves, titles included.",
+          "items": {
+            "$ref": "#/$defs/ThreadRequest"
           },
           "type": "array"
         },
@@ -28414,7 +28449,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.list/2:request",
+      "$id": "urn:ratatoskr:cli.json.call.list/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -28512,7 +28547,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.start/7:request",
+      "$id": "urn:ratatoskr:cli.json.call.start/8:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Start a call in a space; production availability is governed by call.sframe.",
@@ -28603,7 +28638,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.join/7:request",
+      "$id": "urn:ratatoskr:cli.json.call.join/8:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -28673,7 +28708,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.leave/7:request",
+      "$id": "urn:ratatoskr:cli.json.call.leave/8:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -28743,7 +28778,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.end/7:request",
+      "$id": "urn:ratatoskr:cli.json.call.end/8:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -28825,7 +28860,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.mute/7:request",
+      "$id": "urn:ratatoskr:cli.json.call.mute/8:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Authorized participant moderation; no caller-provided authority proof booleans.",
@@ -29017,7 +29052,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.media_status/2:request",
+      "$id": "urn:ratatoskr:cli.json.call.media_status/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
