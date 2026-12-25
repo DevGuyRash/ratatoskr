@@ -838,6 +838,68 @@ async fn a_call_runs_on_somebody_elses_forwarder_and_ends_with_it() {
     t.close().await;
 }
 
+/// The access to `access`'s forwarder over a line on which each of its answers takes a second.
+async fn far_away(access: &std::path::Path) -> std::path::PathBuf {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let line = std::fs::read_to_string(access).unwrap();
+    let address = line.split_whitespace().nth(1).unwrap().to_owned();
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let here = relay.local_addr().unwrap().to_string();
+    let path = access.with_file_name("far.access");
+    let mut file = rtk_crypto::private_fs::create(&path).unwrap();
+    std::io::Write::write_all(&mut file, line.replace(&address, &here).as_bytes()).unwrap();
+    tokio::spawn(async move {
+        while let Ok((near, _)) = relay.accept().await {
+            // A forwarder that does not listen yet closes the line.
+            let Ok(far) = tokio::net::TcpStream::connect(&address).await else {
+                continue;
+            };
+            let ((mut asks, mut hears), (mut answers, mut takes)) =
+                (near.into_split(), far.into_split());
+            tokio::spawn(async move { tokio::io::copy(&mut asks, &mut takes).await });
+            tokio::spawn(async move {
+                let mut bytes = vec![0; 65_536];
+                while let Ok(read @ 1..) = answers.read(&mut bytes).await {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if hears.write_all(&bytes[..read]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    path
+}
+
+/// The sequencer accepts a call while its starter's daemon still waits for a word of a forwarder
+/// far away. The call goes on, and is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_accepted_while_its_forwarder_is_slow_to_answer_goes_on() {
+    let program =
+        tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-calls", "rtk-forwarder"))
+            .await
+            .unwrap();
+    let service = forwarder::Service::start(&program, None);
+    let access = far_away(&service.grant("alice")).await;
+    let t = Team::new().await;
+    t.rights(t.b.principal, false, true).await;
+    let a = Socket::provisioned(&t.a, t.ac.clone(), &t.pki, |components| {
+        format!(
+            "[calls]\nbind_ip=\"127.0.0.1\"\nmeasured_downlink_bps=160000\ncomponent_directory={components:?}\nforwarder_access={access:?}\n"
+        )
+    })
+    .await;
+    let b = Socket::start(&t.b, t.bc.clone(), &t.pki).await;
+    let request = call_of(&a, &t, true).await;
+    completed(a.call::<api_ops::CallJoin>(&request).await);
+    completed(b.call::<api_ops::CallJoin>(&request).await);
+    assert!(hears(&a, &b, &request, t.a.device).await);
+    completed(a.call::<api_ops::CallEnd>(&request).await);
+    a.close().await;
+    b.close().await;
+    t.close().await;
+}
+
 /// The members send to the address that a call names, so a forwarder cannot name any it likes.
 #[cfg(any(target_os = "linux", windows))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

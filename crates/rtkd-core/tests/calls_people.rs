@@ -490,7 +490,8 @@ async fn an_address_that_cannot_carry_the_call_is_refused_with_its_reason() {
             } => reason,
             reply => panic!("{reply:?}"),
         };
-    assert!(reason(&unset).await.contains("configure calls.bind_ip"));
+    let said = reason(&unset).await;
+    assert!(said.contains("configure calls.bind_ip"), "{said}");
     unset.close().await;
     let elsewhere = Socket::provisioned(&t.b, t.bc.clone(), &t.pki, |components| {
         format!(

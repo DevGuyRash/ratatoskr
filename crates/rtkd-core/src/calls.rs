@@ -1534,7 +1534,9 @@ impl Worker {
         } else {
             live.mute = None;
         }
-        if state.call.owner() == own && live.forwarder.is_none() {
+        // A start accepted since this pass asked for it gets its waiting forwarder in the next one.
+        let handed_next = self.starting.contains_key(&state.call.space());
+        if state.call.owner() == own && live.forwarder.is_none() && !handed_next {
             let end = CallCommand::End {
                 announcement: state.announcement,
             };
