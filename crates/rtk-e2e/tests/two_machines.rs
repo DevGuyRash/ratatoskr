@@ -138,7 +138,15 @@ impl Machine {
     }
     /// Repeat a read until it shows what `found` looks for.
     fn wait_for<T>(&self, args: &[&str], found: impl Fn(&Value) -> Option<T>) -> T {
-        let deadline = Instant::now() + Duration::from_secs(90);
+        self.wait_within(Duration::from_secs(90), args, found)
+    }
+    fn wait_within<T>(
+        &self,
+        limit: Duration,
+        args: &[&str],
+        found: impl Fn(&Value) -> Option<T>,
+    ) -> T {
+        let deadline = Instant::now() + limit;
         loop {
             let value = self.rtk(args);
             if let Some(found) = found(&value["reply"]["result"]) {
@@ -413,13 +421,17 @@ fn enrolling(machine: &Machine) -> (std::fs::File, Enrolling) {
     (page, Enrolling::start(command))
 }
 
+/// How long an introduction takes at most. An entry of the log counts once its witnesses signed it,
+/// which they do once a minute, and one that came in meanwhile makes everybody wait another round.
+const INTRODUCED: Duration = Duration::from_secs(200);
+
 /// Ask for a direct space. The other machine answers by the consent its owner approved, and the
 /// space is there once it did.
 fn open_direct(from: &Machine, to: &str) -> String {
     let asked = from.rtk(&["dm", to]);
     if asked["reply"]["status"] != "completed" {
         assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
-        from.wait_for(&["airlock", "list"], |airlock| {
+        from.wait_within(INTRODUCED, &["airlock", "list"], |airlock| {
             airlock["sent"].as_array()?.iter().find_map(|sent| {
                 // By a name there is only one introduction to wait for.
                 let theirs = sent["recipient"] == to || to.contains('@');

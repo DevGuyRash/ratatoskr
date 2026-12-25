@@ -105,6 +105,38 @@ fn hears_once(machine: &Machine, text: &str) {
     assert_eq!(found.len(), 1, "{text:?}: {found:?}");
 }
 
+/// `machine` compared the log of keys with another member of `space`.
+fn compared(machine: &Machine, space: &str) {
+    let deadline = Instant::now() + Duration::from_secs(150);
+    loop {
+        let spaces = machine.done(&["space", "list"]);
+        let mut spaces = spaces["items"].as_array().unwrap().iter();
+        let this = spaces.find(|item| item["space"] == space).unwrap();
+        if this["verification"]["state"] == "verified" {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{this}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// `from` asks the person of `to`, who reads who it is and says yes.
+fn open_between(from: &Machine, to: &Machine, to_id: &str) -> String {
+    from.rtk(&["dm", to_id]);
+    let proposal = to.wait_within(INTRODUCED, &["airlock", "list"], |airlock| {
+        let held = airlock["held"].as_array()?.first()?;
+        held["proposal"].as_str().map(str::to_owned)
+    });
+    let shown = to.rtk(&["confirm", &proposal]);
+    let decision = shown["reply"]["reason"].as_str().unwrap();
+    let (_, code) = decision.rsplit_once("Code: ").unwrap();
+    let said = to.rtk(&["confirm", &proposal, "--code", code]);
+    assert_eq!(said["reply"]["outcome"], "durably-queued", "{said}");
+    from.wait_within(INTRODUCED, &["dm", to_id], |opened| {
+        opened["space"].as_str().map(str::to_owned)
+    })
+}
+
 /// The person of `machine` reads what `step` is about and takes it.
 fn takes_loss(machine: &Machine, step: Value) {
     let asked = machine.rtk(&["space", "recover", "--args", &step.to_string()]);
@@ -151,13 +183,24 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     let (ada, ada_daemon, ada_id) = old.enroll_agent();
     let (bob, bob_daemon, bob_id) = old.enroll_agent();
     let (dave, dave_daemon, dave_id) = old.enroll_agent();
-    let (erin, erin_daemon, erin_id) = old.enroll_agent();
+    let (erin, erin_daemon, erin_id, _) = old.enroll_person();
     let space = open_direct(&ada, &bob_id);
     say(&ada, &space, "before the backup");
     hears(&bob, "before the backup");
     let with_dave = open_direct(&dave, &ada_id);
     say(&dave, &with_dave, "Dave was here");
     hears(&ada, "Dave was here");
+    // Devices write into a space themselves when they compare the log of keys, and a space that
+    // anything was written in after the backup ends with the server. The next time is half an hour
+    // after this one.
+    for (machine, space) in [
+        (&ada, &space),
+        (&bob, &space),
+        (&ada, &with_dave),
+        (&dave, &with_dave),
+    ] {
+        compared(machine, space);
+    }
     // The server took this for Bob, who is away and gets it from the next one.
     bob_daemon.stop();
     let waiting = acknowledged(&ada, &space, "while Bob was away");
@@ -173,8 +216,8 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     // what the witnesses signed, too.
     let done = old.machine.done(&["enroll", "--cancel-ticket", &cancelled]);
     assert!(done["note"].is_string(), "{done}");
-    let (carol, carol_daemon, carol_id) = old.enroll_agent();
-    let lost = open_direct(&carol, &erin_id);
+    let (carol, carol_daemon, carol_id, _) = old.enroll_person();
+    let lost = open_between(&carol, &erin, &erin_id);
     let gone = acknowledged(&carol, &lost, "after the backup");
     hears(&erin, &gone);
     succeeds(
@@ -248,7 +291,7 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     hears_once(&bob, "I am new here");
     assert_eq!(found(&ada, "let me in"), Vec::<Value>::new());
 
-    // Carol and Erin wrote after the backup. The server lost that, and both are told, keep what they
+    // Carol and Erin, two people, wrote after the backup. The server lost that, and both are told, keep what they
     // have, and go on in a new conversation.
     for machine in [&carol, &erin] {
         let deadline = Instant::now() + Duration::from_secs(90);
@@ -288,7 +331,7 @@ fn a_server_comes_back_after_its_machine_is_lost() {
         }
         hears_once(machine, &gone);
     }
-    let again = open_direct(&carol, &erin_id);
+    let again = open_between(&carol, &erin, &erin_id);
     assert_ne!(again, lost, "the server cannot go on with what it lost");
     say(&carol, &again, "where were we");
     hears_once(&erin, "where were we");
