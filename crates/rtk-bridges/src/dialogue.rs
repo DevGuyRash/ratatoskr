@@ -631,11 +631,9 @@ impl<T: PlatformTransport> Bridge<T> {
         if !info.members.contains(&record.sender) {
             return Err(Outcome::NotAdmitted.into());
         }
-        let Some(asked) = self
-            .store
-            .get::<String>(key("pair-awaited", &pair)?)
-            .await?
-        else {
+        let config = held.config();
+        let awaited = pair_awaited(config, &config.target, record.sender)?;
+        let Some(asked) = self.store.get::<String>(awaited).await? else {
             return Ok(());
         };
         let about = statement_about(space, &("pair-joined", pair))?;
@@ -941,6 +939,20 @@ fn pair_start(account: &Account, counterpart: PrincipalId) -> Result<Vec<u8>> {
     )
 }
 
+/// Where the name is kept by which the platform user reached at `target` asked for `counterpart` and
+/// was told that they are not in yet. `config` is of the attachment or of the pair: both are on the
+/// user's platform.
+pub(crate) fn pair_awaited(
+    config: &crate::registration::Config,
+    target: &str,
+    counterpart: PrincipalId,
+) -> Result<Vec<u8>> {
+    key(
+        "pair-awaited",
+        &(config.platform, &config.namespace, target, counterpart),
+    )
+}
+
 /// The wording every surface shows for a bridged pair; "direct" never appears in it.
 pub fn bridged_label(user: &str, bridge: PrincipalId, platform: crate::Platform) -> String {
     BRIDGED_LABEL
@@ -992,17 +1004,9 @@ impl<T: PlatformTransport> Bridge<T> {
                 statement: said,
             });
         }
-        let held = match self.pair_of(&account, counterpart).await? {
-            Some((space, id)) => {
-                let info = self.endpoint.space_info(space).await;
-                info.is_ok_and(|info| info.state == rtk_sdk::SpaceState::Active)
-                    .then_some((space, id))
-            }
-            None => None,
-        };
-        let (space, id) = match held {
-            Some(held) => held,
-            None => {
+        let (space, id) = match self.pair_of(&account, counterpart).await? {
+            Some((space, id)) if self.is_inside(space).await => (space, id),
+            _ => {
                 let linked = link.map(|link| link.principal);
                 let (space, invitation) = crate::identity::start_bridged(
                     &self.endpoint,
@@ -1052,16 +1056,27 @@ impl<T: PlatformTransport> Bridge<T> {
         account: &Account,
         counterpart: PrincipalId,
     ) -> Result<Progress> {
-        let Some((_, pair)) = self.pair_of(account, counterpart).await? else {
+        let Some((space, pair)) = self.pair_of(account, counterpart).await? else {
             return Ok(Progress::Waits);
         };
-        Ok(if self.is("pair-admitted", pair).await? {
+        Ok(if !self.is("pair-admitted", pair).await? {
+            if self.is("pair-declined", pair).await? {
+                Progress::Declined
+            } else {
+                Progress::Waits
+            }
+        } else if self.is_inside(space).await {
             Progress::In
-        } else if self.is("pair-declined", pair).await? {
-            Progress::Declined
         } else {
+            // That conversation is over, and a new one is made.
             Progress::Waits
         })
+    }
+
+    /// Whether this bridge is still inside `space`.
+    async fn is_inside(&self, space: SpaceId) -> bool {
+        let info = self.endpoint.space_info(space).await;
+        info.is_ok_and(|info| info.state == rtk_sdk::SpaceState::Active)
     }
 
     /// Serve the pair `id` from now on for [`PAIR_TERM`], which begins anew whenever the platform user

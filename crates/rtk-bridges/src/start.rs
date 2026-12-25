@@ -188,6 +188,13 @@ impl<T: PlatformTransport> Bridge<T> {
         } else {
             said
         };
+        // Whoever is told that nobody reads them yet is told when that changes. Kept first: the
+        // counterpart may be in before this request is through, and says so only once.
+        if asks && waits {
+            let awaited =
+                crate::dialogue::pair_awaited(config, &start.account.direct_target(), counterpart)?;
+            self.store.put(awaited, target.to_owned()).await?;
+        }
         self.deliver_direct(registration, about, user, Some(said))
             .await?;
         // A configured failpoint stands for the process stopping here: told, and nothing created.
@@ -195,23 +202,15 @@ impl<T: PlatformTransport> Bridge<T> {
         if !asks {
             return Ok(());
         }
-        let started = self
-            .start_talking(
-                registration,
-                start.account.clone(),
-                counterpart,
-                template.clone(),
-                keep,
-            )
-            .await?;
-        // Whoever was told that nobody reads them yet is told when that changes.
-        if let Some(pair) = started.registration
-            && waits
-        {
-            let awaited = key("pair-awaited", &pair)?;
-            self.store.put(awaited, target.to_owned()).await?;
-        }
-        Ok(())
+        self.start_talking(
+            registration,
+            start.account.clone(),
+            counterpart,
+            template.clone(),
+            keep,
+        )
+        .await
+        .map(drop)
     }
 
     /// The principal a start request names: a handle resolved from authenticated, current identity
