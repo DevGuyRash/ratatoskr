@@ -194,6 +194,17 @@ pub fn verify_trigger_authorization(
     })
 }
 
+/// Whether `request` dates itself between its message and the burn, by the sequencer's time. Its
+/// signer chooses that date. The sequencer refuses a burn by this rule before it takes it, because
+/// every member that finds it broken holds that against the sequencer and stops the space (§8.6).
+pub fn asked_in_time(
+    request: &rtk_proto::BurnRequest,
+    sequenced_at: Timestamp,
+    burned_at: Timestamp,
+) -> bool {
+    (sequenced_at..=burned_at).contains(&request.requested_at)
+}
+
 fn verify_authorization(
     t: &Tombstone,
     c: &BurnVerification<'_>,
@@ -327,9 +338,7 @@ fn verify_authorization(
                 .ok_or(Error::Unverifiable("unknown burner"))?;
             let request = request.verify(&d.key)?;
             require(
-                request.target == target
-                    && request.requested_at >= a.delivered_at
-                    && request.requested_at <= t.time,
+                request.target == target && asked_in_time(request, a.delivered_at, t.time),
                 "burn request binding",
             )?;
             if c.own_copy_principal == Some(d.principal) {

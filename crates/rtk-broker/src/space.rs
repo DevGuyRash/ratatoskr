@@ -4337,6 +4337,13 @@ where
                 {
                     return Err(BrokerError::refused(Outcome::BurnConflictsRetentionFloor));
                 }
+                if !rtk_retention::integrity::asked_in_time(
+                    &request.statement,
+                    record.accepted_at(),
+                    now,
+                ) {
+                    return Err(BrokerError::refused(Outcome::PolicyInputStale));
+                }
                 let tombstone = Signed::sign(
                     rtk_proto::Tombstone {
                         seq: target.seq,
