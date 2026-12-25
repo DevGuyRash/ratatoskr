@@ -53,6 +53,7 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use crate::context::Shared;
 use crate::error::{BrokerError, BrokerResult};
 use crate::hub::Liveness;
+use crate::lanes::{Lanes, Placed};
 use crate::limits::Subject;
 use crate::router::LinkAnswer;
 use crate::router::Router;
@@ -1982,6 +1983,7 @@ where
     let mut last_heard = tokio::time::Instant::now();
     let mut probes: Probes = Vec::new();
     let mut delivery_changed = session.delivery_changed.subscribe();
+    let mut lanes = Lanes::default();
     loop {
         if session.ended(shared.now()).is_some() {
             return Ok(());
@@ -2001,7 +2003,12 @@ where
             message = ws.next() => {
                 let Some(message) = message else { return Ok(()) };
                 last_heard = tokio::time::Instant::now();
-                handle_message(server, ws, session, message, &mut probes).await?;
+                handle_message(server, ws, session, message, &mut probes, &mut lanes).await?;
+            }
+            Some(answers) = lanes.answers(server, session) => {
+                for answer in answers? {
+                    ws_send(ws, &answer, write_timeout).await?;
+                }
             }
             _ = delivery_changed.changed() => {}
             () = async {
@@ -2054,6 +2061,7 @@ async fn handle_message<P, J, S>(
     session: &Arc<Session>,
     message: Result<Message, tokio_tungstenite::tungstenite::Error>,
     probes: &mut Probes,
+    lanes: &mut Lanes,
 ) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -2089,9 +2097,14 @@ where
                 if session.ended(shared.now()).is_some() {
                     return Ok(());
                 }
-                for response in
-                    dispatch(shared, &server.sessions, &server.router, session, frame).await
-                {
+                let responses = match lanes.place(server, session, frame).await {
+                    Placed::Here(frame) => {
+                        dispatch(shared, &server.sessions, &server.router, session, frame).await
+                    }
+                    Placed::Waits => Vec::new(),
+                    Placed::Full(answer) => vec![answer],
+                };
+                for response in responses {
                     ws_send(ws, &response, write_timeout).await?;
                 }
             }

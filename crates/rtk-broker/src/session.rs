@@ -2165,10 +2165,13 @@ where
                     Err(error) => refused = Some(Err(error)),
                 }
             }
-            let mut outbox = session.outbox.lock().await;
             for (reach, cursor) in local {
                 let space = cursor.space;
-                let mut result = outbox.subscribe(shared, session, cursor).await;
+                // Deliveries need the outbox, so it is not held while a peer is asked.
+                let mut result = {
+                    let mut outbox = session.outbox.lock().await;
+                    outbox.subscribe(shared, session, cursor).await
+                };
                 if matches!(reach, Reach::Here) {
                     result = unless_elsewhere(shared, &caller, space, result).await;
                 }
@@ -3175,7 +3178,7 @@ where
 }
 
 /// The spaces a request is about.
-fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
+pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
     let space = match (frame.cap.as_str(), frame.op.as_str()) {
         (caps::SIGNATURE_BINDING, "request.force-close") => {
             frame

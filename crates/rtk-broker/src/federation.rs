@@ -53,7 +53,7 @@
 //!   current roster; the home signs the journal receipts and page progress.
 //!
 //! Every queue here is bounded: a link's lanes, the work a link runs at once (a request past it
-//! is answered `overloaded`), the pending-request table (requests time out), the located-space
+//! is answered `overloaded`), the questions open at each peer (further ones wait), the located-space
 //! cache and the message-ID memory.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -106,9 +106,10 @@ const RELAYS: usize = 65_536;
 const MAX_MESSAGE: usize = 8 << 20;
 /// Requests, locate queries and lookups one link runs at once.
 const IN_FLIGHT: usize = 256;
-/// Questions this broker waits on answers to at once, across its links; past it a question is
-/// not asked (the caller gets no answer at once).
-const PENDING: usize = 4_096;
+/// Devices' requests, of those [`IN_FLIGHT`], that this broker has open at one peer. They may take as
+/// long as [`ANSWER_WAIT`]. The rest is for short questions, such as where a space is: without their
+/// answers nobody hears that a space does not exist.
+const REQUESTS: usize = 192;
 
 /// The statement class of a peer hello, signed with the broker key.
 pub const PEER_HELLO: StatementClass =
@@ -512,6 +513,7 @@ pub(crate) struct Federation {
     /// answer arrives, when its asker stops waiting (whatever the reason), or when the link to
     /// that peer goes down.
     pending: Mutex<HashMap<u64, (BrokerId, oneshot::Sender<PeerMessage>)>>,
+    rooms: BTreeMap<BrokerId, Room>,
     /// Located spaces: the next broker toward each one's sequencer, and the forwarding brokers
     /// beyond it.
     routes: Mutex<HashMap<SpaceId, (BrokerId, u8)>>,
@@ -668,6 +670,14 @@ impl Federation {
             clock.clone(),
         )
         .map_err(|_| config("unusable TLS identity or peer CA"))?;
+        let room = |peer: &BrokerId| {
+            let room = Room {
+                all: Semaphore::new(IN_FLIGHT),
+                requests: Semaphore::new(REQUESTS),
+            };
+            (*peer, room)
+        };
+        let rooms = peers.keys().map(room).collect();
         Ok(Self {
             id,
             clock,
@@ -683,6 +693,7 @@ impl Federation {
             link_epoch: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
+            rooms,
             routes: Mutex::new(HashMap::new()),
             relayed: Mutex::new(HashMap::new()),
             proxied: Mutex::new(HashMap::new()),
@@ -819,30 +830,37 @@ impl Federation {
         }
     }
 
-    /// Ask `peer` and wait for the answer: within one deadline for queueing the question and
-    /// waiting for its answer. An error when there is no answer by then, the link goes down, or too
-    /// many questions are already waiting. It says whether the question may have left.
+    /// Ask `peer` and wait for the answer: within one deadline for finding room, queueing the
+    /// question and waiting for its answer. An error when there is no answer by then or the link goes
+    /// down. It says whether the question may have left.
     async fn ask(
         &self,
         peer: BrokerId,
         build: impl FnOnce(u64) -> PeerMessage,
     ) -> Result<PeerMessage, Silence> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let question = build(id);
+        let until = tokio::time::Instant::now() + ANSWER_WAIT;
+        let room = self.rooms.get(&peer).ok_or(Silence::NotAsked)?;
+        let found = tokio::time::timeout_at(until, async {
+            let request = match question {
+                PeerMessage::Request { .. } => Some(room.requests.acquire().await),
+                _ => None,
+            };
+            (request, room.all.acquire().await)
+        });
+        let _room = found.await.map_err(|_| Silence::NotAsked)?;
         let (reply, answer) = oneshot::channel();
-        {
-            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            if pending.len() >= PENDING {
-                return Err(Silence::NotAsked);
-            }
-            pending.insert(id, (peer, reply));
-        }
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, (peer, reply));
         // Forget the question however this ends, including when the asker is cancelled.
         let _forget = Forget {
             federation: self,
             id,
         };
-        let until = tokio::time::Instant::now() + ANSWER_WAIT;
-        match tokio::time::timeout_at(until, self.send(peer, build(id))).await {
+        match tokio::time::timeout_at(until, self.send(peer, question)).await {
             Ok(true) => {}
             _ => return Err(Silence::NotAsked),
         }
@@ -1230,6 +1248,13 @@ impl Federation {
             }
         }
     }
+}
+
+/// What this broker may have open at one peer: as much as the peer works on at once, for past that it
+/// answers nothing. Further questions wait for room, so a silent peer holds up only its own.
+struct Room {
+    all: Semaphore,
+    requests: Semaphore,
 }
 
 /// Why a peer's answer to a question is missing.

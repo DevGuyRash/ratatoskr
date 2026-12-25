@@ -25,8 +25,8 @@ use rtk_broker::wire::{
 use rtk_crypto::{KeyClass, OsRng, SigningKey, VerifyingKey};
 use rtk_proto::{
     AuthorityEvent, BrokerId, ControllerStatement, ControllerStatementBody, Cursor, CursorRead,
-    Frame, Refused, RevocationId, RevocationTarget, Scope, SendAccepted, SessionId, SessionResume,
-    Signed, SignedControllerStatement,
+    Frame, Overloaded, Refused, RevocationId, RevocationTarget, Scope, SendAccepted, SessionId,
+    SessionResume, Signed, SignedControllerStatement,
 };
 use rtk_types::{EffectClass, Generation, OrgId, Outcome, Seq, SpaceId};
 
@@ -71,6 +71,10 @@ on_both! {
     a_peer_that_does_not_answer_tells_no_private_space_from_a_missing_one => silent_partner;
     a_peer_that_lost_a_space_is_asked_where_it_is_again => partner_restored;
     the_time_tells_no_private_space_at_a_peer_from_a_missing_one => partners_distance;
+    a_silent_peer_holds_up_no_other_request_and_no_delivery => silent_peer;
+    a_commit_that_waits_for_a_silent_home_holds_up_no_other_space => silent_home;
+    what_a_silent_peer_leaves_open_leaves_room_for_others => room_beside_the_silent;
+    requests_for_one_space_at_a_peer_keep_their_order => order_at_a_peer;
     a_message_or_commit_a_peer_does_not_answer_for_is_not_refused => unanswered_send;
     a_peers_device_waits_while_its_orgs_root_is_unsure => unsure_root;
 }
@@ -761,6 +765,190 @@ async fn partners_distance(env: Env) {
     bob.close().await;
     drop(fake);
     a.stop().await;
+}
+
+/// How long something may take that does not need the silent peer.
+const PROMPT: Duration = Duration::from_secs(2);
+
+/// Play a peer that has every space but `missing`, answers no request, and counts them in `seen`.
+async fn answer_no_request(
+    fake: &mut FakePeer,
+    missing: SpaceId,
+    seen: &tokio::sync::watch::Sender<usize>,
+) {
+    loop {
+        match fake.recv(WAIT).await {
+            Some(PeerMessage::Locate { id, space, .. }) => {
+                let relays = (space != missing).then_some(0);
+                fake.send(&PeerMessage::Located { id, relays }).await;
+            }
+            Some(PeerMessage::Request { .. } | PeerMessage::ValidateAdmission { .. }) => {
+                seen.send_modify(|seen| *seen += 1);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Send `count` reads, each of another space, and wait for none.
+async fn ask_about(client: &mut Client, count: usize) -> Vec<u64> {
+    let frames = (0..count)
+        .map(|_| client.corr_frame(Frame::wrap(0, &read(SpaceId::from_bytes(random16()))).unwrap()))
+        .collect();
+    client.send_frames(frames).await
+}
+
+async fn reaches(seen: &tokio::sync::watch::Sender<usize>, count: usize) {
+    let mut came = seen.subscribe();
+    let reached = tokio::time::timeout(WAIT, came.wait_for(|came| *came >= count)).await;
+    assert!(
+        reached.is_ok(),
+        "{} of {count} requests came",
+        *seen.borrow()
+    );
+}
+
+/// While a partner's server leaves requests unanswered, a device goes on sending and receiving in its
+/// spaces at home, also with more such requests than a connection holds. Those beyond are refused.
+async fn silent_peer(env: Env) {
+    let f_org = Org::new(false);
+    let (_, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    let (alice_id, bob_id) = (env.org.identity(), env.org.identity());
+    let mut alice = Client::connect(a.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(a.addr, &env.ca, &bob_id).await;
+    let (home, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let seen = tokio::sync::watch::Sender::new(0);
+    let story = async {
+        let mut asked = Vec::new();
+        for open in [1, 3, 70] {
+            asked.extend(ask_about(&mut bob, open).await);
+            let began = std::time::Instant::now();
+            send_text(&mut bob, home, 1, b"to a space at home").await;
+            assert!(
+                began.elapsed() < PROMPT,
+                "{open} open: {:?}",
+                began.elapsed()
+            );
+            let began = std::time::Instant::now();
+            let sent = send_text(&mut alice, home, 1, b"from a colleague").await;
+            items_through(&mut bob, sent.annotation.statement.seq.0, WAIT).await;
+            assert!(
+                began.elapsed() < PROMPT,
+                "{open} open: {:?}",
+                began.elapsed()
+            );
+        }
+        for corr in asked.split_off(64) {
+            assert!(bob.response(corr).await.unwrap().is::<Overloaded>());
+        }
+        reaches(&seen, 64).await;
+    };
+    tokio::select! {
+        () = story => {}
+        () = answer_no_request(&mut fake, home, &seen) => {}
+    }
+    alice.close().await;
+    bob.close().await;
+    drop(fake);
+    a.stop().await;
+}
+
+/// Whether a commit may add somebody of a partner's org, that partner's server says. While it does not,
+/// the committer's other spaces go on.
+async fn silent_home(env: Env) {
+    let f_org = Org::new(false);
+    let (site, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    let (alice_id, eve_id) = (env.org.identity(), f_org.identity());
+    let mut alice = Client::connect(a.addr, &env.ca, &alice_id).await;
+    let shared = create_space(&mut alice).await;
+    let other = create_space(&mut alice).await;
+    let seen = tokio::sync::watch::Sender::new(0);
+    let story = async {
+        let mut adding = commit(&alice_id, shared, 0, Generation(1), &[&eve_id], &[]);
+        permit(&mut adding, &[&eve_id], shared, site.id());
+        let adding = alice.corr_frame(Frame::wrap(0, &adding).unwrap());
+        alice.send_frames(vec![adding]).await;
+        reaches(&seen, 1).await;
+        let began = std::time::Instant::now();
+        send_text(&mut alice, other, 0, b"elsewhere").await;
+        assert!(began.elapsed() < PROMPT, "{:?}", began.elapsed());
+    };
+    tokio::select! {
+        () = story => {}
+        () = answer_no_request(&mut fake, other, &seen) => {}
+    }
+    alice.close().await;
+    drop(fake);
+    a.stop().await;
+}
+
+/// However many requests a partner's server leaves unanswered, it is still asked where a space is, so
+/// everybody hears that one does not exist. The open requests end with the connections they came on.
+async fn room_beside_the_silent(env: Env) {
+    let f_org = Org::new(false);
+    let (_, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    let missing = SpaceId::from_bytes(random16());
+    let seen = tokio::sync::watch::Sender::new(0);
+    let story = async {
+        let mut crowd = Vec::new();
+        for _ in 0..3 {
+            let id = env.org.identity();
+            let mut client = Client::connect(a.addr, &env.ca, &id).await;
+            ask_about(&mut client, 64).await;
+            crowd.push(client);
+        }
+        reaches(&seen, 192).await;
+        let mut dave = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
+        ask_about(&mut dave, 1).await;
+        let began = std::time::Instant::now();
+        assert_eq!(refused(&dave.call(&read(missing)).await), Outcome::NotFound);
+        assert!(began.elapsed() < PROMPT, "{:?}", began.elapsed());
+        assert_eq!(*seen.borrow(), 192, "requests beyond their share wait");
+        crowd.pop().unwrap().close().await;
+        reaches(&seen, 193).await;
+        for client in crowd {
+            client.close().await;
+        }
+        dave.close().await;
+    };
+    tokio::select! {
+        () = story => {}
+        () = answer_no_request(&mut fake, missing, &seen) => {}
+    }
+    drop(fake);
+    a.stop().await;
+}
+
+/// Messages into a space at a partner's server are sequenced in the order in which they were sent.
+async fn order_at_a_peer(env: Env) {
+    let pair = Pair::new(&env).await;
+    let (alice_id, bob_id) = (env.org.identity(), pair.b_org.identity());
+    let mut alice = Client::connect(pair.a.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let frames = (0..10u8)
+        .map(|n| {
+            let sent = message(&bob_id, space, 1, &Spec::text(), &[n]);
+            bob.corr_frame(Frame::wrap(0, &sent).unwrap())
+        })
+        .collect();
+    let mut seqs = Vec::new();
+    for corr in bob.send_frames(frames).await {
+        let answer = bob.response(corr).await.unwrap();
+        seqs.push(
+            answer
+                .open::<SendAccepted>()
+                .unwrap()
+                .annotation
+                .statement
+                .seq,
+        );
+    }
+    assert!(seqs.is_sorted_by(|a, b| a < b), "{seqs:?}");
+    alice.close().await;
+    bob.close().await;
+    pair.a.stop().await;
+    pair.b.stop().await;
 }
 
 /// The same while the peer keeps its link and answers nothing. It is asked once about either space,

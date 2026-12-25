@@ -306,6 +306,23 @@ where
         .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
 }
 
+/// Whether the stored roster of `space` at this broker lists the caller's device. It does not wait for
+/// the space's actor, which may itself wait for a peer.
+pub(crate) async fn lists<P, J>(shared: &Arc<Shared<P, J>>, caller: &Caller, space: SpaceId) -> bool
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let stored = shared.journals.primary.read_register(space, roster_key());
+    let Ok(Some(bytes)) = stored.await else {
+        return false;
+    };
+    decode::<Roster>(&bytes).is_ok_and(|roster| {
+        let entry = roster.members.get(&caller.device);
+        entry.is_some_and(|entry| entry.principal == caller.principal)
+    })
+}
+
 /// Start (or find) the actor of `space`.
 pub(crate) fn handle<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId) -> SpaceHandle
 where
@@ -1017,6 +1034,24 @@ where
             return Err(BrokerError::refused(reason));
         }
         Ok(tx)
+    }
+
+    /// Begin once more after a transaction that only read, for a command that `session` sent. What it
+    /// read, `seen`, still holds: the lease fences every other writer, and this checks it.
+    async fn begin_again(
+        &mut self,
+        lease: SequencerLease,
+        session: Option<(Arc<crate::hub::Closer>, Timestamp)>,
+        seen: &SpaceState,
+    ) -> BrokerResult<P::Txn> {
+        self.command_session = session;
+        let mut txn = self.begin(lease).await?;
+        if self.sync(&mut txn).await? != *seen {
+            return Err(BrokerError::Overloaded {
+                retry_after: self.retry_after(),
+            });
+        }
+        Ok(txn)
     }
 
     /// Journal-only commands recheck the session under their apply fence, before the append.
@@ -3113,8 +3148,10 @@ where
     ) -> BrokerResult<crate::wire::IdentityMembershipAccepted> {
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
+        let session = self.command_session.clone();
         let mut tx = self.begin(lease).await?;
         let mut state = self.sync(&mut tx).await?;
+        drop(tx);
         let entry = self.member(&caller)?;
         let joined_at = entry.joined_at;
         if permission.statement.space != self.space || permission.statement.consent.is_some() {
@@ -3123,6 +3160,7 @@ where
         let validation = self
             .validate_identity_permission(caller.org, entry.certificate.clone(), permission)
             .await?;
+        let mut tx = self.begin_again(lease, session, &state).await?;
         let now = self.now();
         if validation.statement.permission.statement.expires <= now {
             return Err(BrokerError::not_found());
@@ -3171,6 +3209,7 @@ where
         if header.op_class != OpClass::Membership || envelope.content_type != ContentType::Commit {
             return Err(BrokerError::refused(Outcome::HeaderMismatch));
         }
+        let session = self.command_session.clone();
         let mut txn = self.begin(lease).await?;
         let state = self.sync(&mut txn).await?;
         self.member(&caller)?;
@@ -3355,7 +3394,11 @@ where
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
         }
+        // Nothing is written yet. The question may go to a peer, and a transaction that waited for
+        // its answer would hold up the store, and with it other spaces.
+        drop(txn);
         let validations = self.admission_validations(&commit).await?;
+        let mut txn = self.begin_again(lease, session, &state).await?;
         let now = self.now();
         if !commit.consents.is_empty() {
             let references = crate::mls::welcome_references(&commit.welcome)
