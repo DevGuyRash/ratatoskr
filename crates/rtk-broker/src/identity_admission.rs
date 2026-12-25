@@ -101,8 +101,8 @@ pub(crate) fn check_join(
     Ok(())
 }
 
-/// Questions to homes that one request may have under way.
-const QUESTIONS: usize = 16;
+/// Questions to homes that one session may have under way.
+pub(crate) const QUESTIONS: usize = 8;
 /// How long a home's answer holds.
 const ANSWER_HOLDS: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -124,9 +124,17 @@ impl Default for Vouched {
 }
 
 impl Vouched {
-    /// Ask the home of each device whose org is a peer's.
+    /// Whether a peer is to be asked about devices of `org`.
+    pub(crate) fn abroad<P, J>(shared: &Shared<P, J>, org: OrgId) -> bool {
+        let federation = shared.federation.as_ref();
+        federation.is_some_and(|federation| federation.home_of(org).is_some())
+    }
+
+    /// Ask the home of each device whose org is a peer's, for `session`, which has [`QUESTIONS`] open at
+    /// once whatever it asks for.
     pub(crate) async fn by_homes<P, J>(
         shared: &Arc<Shared<P, J>>,
+        session: &crate::session::Session,
         devices: Vec<(OrgId, Signed<DeviceCertificate>, Signed<JournalPermission>)>,
     ) -> Self
     where
@@ -142,14 +150,19 @@ impl Vouched {
                 federation.home_of(*org).is_some()
                     && permission.statement.sequencer == shared.broker_id()
             })
-            .map(|(org, certificate, permission)| {
-                federation.validate_admission(org, certificate, permission)
+            .map(|(org, certificate, permission)| async move {
+                let _place = session.questions.acquire().await;
+                federation
+                    .validate_admission(org, certificate, permission)
+                    .await
             })
             .collect();
         let answers = futures::stream::iter(questions)
             .buffer_unordered(QUESTIONS)
-            .try_collect()
-            .await;
+            .try_collect();
+        let answers = tokio::time::timeout(crate::federation::ANSWER_WAIT, answers)
+            .await
+            .unwrap_or_else(|_| Err(BrokerError::refused(Outcome::TargetUnavailable)));
         Self {
             answers,
             at: tokio::time::Instant::now(),

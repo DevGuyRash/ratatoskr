@@ -3387,7 +3387,6 @@ where
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
         }
-        let validations = self.admission_validations(&commit, vouched).await?;
         if !commit.consents.is_empty() {
             let references = crate::mls::welcome_references(&commit.welcome)
                 .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
@@ -3409,6 +3408,8 @@ where
         {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
+        // After what the commit itself shows, so that one that ran out does not wait for a home for ever.
+        let validations = self.admission_validations(&commit, vouched).await?;
         let request = SendRequest {
             sender_device: caller.device,
             space: self.space,
