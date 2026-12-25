@@ -163,37 +163,7 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
         seen.then_some(())
     })
     .await;
-    let outbox = s
-        .bob
-        .endpoint
-        .sync_bridge_consent(
-            pair,
-            vec![rtk_sdk::BridgeCandidate {
-                registration: pair_registration.config().id,
-                platform: "slack".into(),
-                operator: world::OPERATOR.into(),
-            }],
-        )
-        .await
-        .unwrap()
-        .expect("the opt-in is published");
-    s.b.wait_accepted(outbox, sdk::WAIT).await.unwrap();
-    let thread = s.bob.endpoint.space_info(pair).await.unwrap().main_thread;
-    let mut compose = rtk_sdk::Compose::new(
-        pair,
-        thread,
-        rtk_proto::Payload::Text(rtk_proto::TextPayload {
-            text: "hello Dan".into(),
-            supersedes: None,
-        }),
-    );
-    compose.derivative_policy = rtk_proto::DerivativePolicy {
-        cross_post: rtk_proto::DerivativeValue::Allow,
-        bridge_platforms: ["slack".to_owned()].into(),
-        ..Default::default()
-    };
-    let sent = s.bob.endpoint.send(compose).await.unwrap();
-    s.b.wait_accepted(sent, sdk::WAIT).await.unwrap();
+    writes_to_dan(&s, &pair_registration, "hello Dan").await;
     let report = until(&s.member.endpoint, || async {
         let report = s.bridge.mirror_pass(&pair_registration).await.unwrap();
         (report.posted > 0).then_some(report)
@@ -212,6 +182,31 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
     assert_eq!(to_dan["channel"], "U-dan");
 }
 
+/// Bob, who lets the bridge of `pair` carry what he says, writes `text` there.
+async fn writes_to_dan(s: &Scenario, pair: &rtk_bridges::registration::Registration, text: &str) {
+    let candidate = rtk_sdk::BridgeCandidate {
+        registration: pair.config().id,
+        platform: "slack".into(),
+        operator: world::OPERATOR.into(),
+    };
+    let pair = pair.config().space;
+    let opted = s.bob.endpoint.sync_bridge_consent(pair, vec![candidate]);
+    let opted = opted.await.unwrap().expect("the opt-in is published");
+    s.b.wait_accepted(opted, sdk::WAIT).await.unwrap();
+    let thread = s.bob.endpoint.space_info(pair).await.unwrap().main_thread;
+    let words = rtk_proto::Payload::Text(rtk_proto::TextPayload {
+        text: text.into(),
+        supersedes: None,
+    });
+    let mut compose = rtk_sdk::Compose::new(pair, thread, words);
+    compose.derivative_policy = rtk_proto::DerivativePolicy {
+        cross_post: rtk_proto::DerivativeValue::Allow,
+        bridge_platforms: ["slack".to_owned()].into(),
+        ..Default::default()
+    };
+    let sent = s.bob.endpoint.send(compose).await.unwrap();
+    s.b.wait_accepted(sent, sdk::WAIT).await.unwrap();
+}
 /// A pair with Bob that `user` started.
 async fn started(
     s: &Scenario,
@@ -356,6 +351,47 @@ fn told_unreachable(s: &Scenario) -> usize {
         .filter_map(|seen| serde_json::from_slice::<serde_json::Value>(&seen.body).ok())
         .filter(|body| body["text"] == UNREACHABLE)
         .count()
+}
+
+/// A bridge whose own news of revocations and burns is too old posts nothing about a message, not even a
+/// placeholder (PRD §8.5 synchronization rule, §17.6). The message crosses once the bridge is up to
+/// date.
+#[test]
+fn a_bridge_that_is_not_up_to_date_waits_and_loses_no_message() {
+    world::on_large_stack(a_bridge_that_is_not_up_to_date_waits_and_loses_no_message_world);
+}
+async fn a_bridge_that_is_not_up_to_date_waits_and_loses_no_message_world() {
+    let _serial = SERIAL.lock().await;
+    let clock = OffsetClock::default();
+    let s = Scenario::with_clock(std::sync::Arc::new(clock.clone())).await;
+    let (id, pair, invitation) = started(&s, dan()).await;
+    let offer = consent(&s.bob, invitation).await;
+    principal::send_pair_offer(&s.bob.endpoint, &s.b, s.space, id, pair, offer)
+        .await
+        .unwrap();
+    assert_eq!(settles(&s).await, []);
+    is_in(&s, &s.bob, pair).await;
+    let registration = s.bridge.registration(id).await.unwrap();
+    writes_to_dan(&s, &registration, "hello Dan").await;
+    let wrote = s.bob.endpoint.space_info(pair).await.unwrap().cursor;
+    until(&s.member.endpoint, || async {
+        let read = s.member.endpoint.space_info(pair).await.unwrap().cursor;
+        (read >= wrote).then_some(())
+    })
+    .await;
+    let before = s.texts().len();
+
+    clock.advance(rtk_types::DurationMs::from_mins(6));
+    let stale = s.member.endpoint.require_fresh_authority().await;
+    assert_eq!(stale.unwrap_err().outcome(), Outcome::PolicyInputStale);
+    let report = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!(report.deferred, Some(Outcome::PolicyInputStale));
+    assert_eq!(s.texts().len(), before);
+    let up_to_date = rtk_types::DurationMs::from_millis(0);
+    s.pass_time(&clock, up_to_date).await;
+    let report = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!(s.texts()[before..], ["hello Dan"], "{report:?}");
+    assert_eq!((report.posted, report.withheld), (1, 0));
 }
 
 /// The bridge judges nobody by terms of the pair it is itself about to replace. The counterpart's

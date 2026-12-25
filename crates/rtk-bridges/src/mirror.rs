@@ -435,11 +435,19 @@ impl<T: PlatformTransport> Bridge<T> {
                 .await
                 .map(|_| ())
                 .map_err(|error| error.outcome()),
-            authority: self
+            authority: match self
                 .endpoint
                 .require_fresh_authority()
                 .await
-                .map_err(|error| error.outcome()),
+                .map_err(mapped)
+            {
+                // The bridge itself is not up to date. It starts no post about a message then, and
+                // a placeholder is one (PRD §8.5, synchronization rule): the message waits.
+                Err(Error(Outcome::PolicyInputStale)) => {
+                    return Err(Error(Outcome::PolicyInputStale));
+                }
+                known => known.map_err(|error| error.0),
+            },
             network: Ok(()),
             relay_header_protection: matches!(config.mode, Mode::RelaySealed)
                 && cfg!(feature = "openpgp"),
