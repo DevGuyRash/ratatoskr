@@ -26,15 +26,18 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
         choice: DigestChoice::EveryMessage,
         cadence: DigestCadence::Immediate,
         credential: Some(rtk_types::SecretHandleId::from_bytes([93; 16])),
+        target: "owner@example.test".into(),
     };
+    // The operator of the agent has approved no destination yet, and is told where they do.
     let refused = api.call::<ops::NotifyAdd>(&input).await;
     assert!(
         matches!(
-            refused.reply,
+            &refused.reply,
             Reply::Reported {
                 outcome: Outcome::PolicyDenied,
+                reason: Some(reason),
                 ..
-            }
+            } if reason.contains("adds \"email\" to `approved_destinations` under [consent] in the daemon.toml")
         ),
         "{refused:?}"
     );
@@ -127,11 +130,46 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
         })
         .expect("notify destination must be declared");
     assert_eq!(destination.name, "Email");
+    // A second delivery schedule can share the same published destination.
+    let mut other = input.clone();
+    other.cadence = DigestCadence::Hourly;
+    let hourly = completed(api.call::<ops::NotifyAdd>(&other).await);
+    assert_ne!(hourly.registration, registration.registration);
     completed(
         api.call::<ops::NotifyRemove>(&RegistrationRequest {
             registration: registration.registration,
         })
         .await,
+    );
+    assert_eq!(
+        completed(api.call::<ops::NotifyList>(&page).await).items,
+        vec![hourly.clone()]
+    );
+    let active = runtime.endpoint().gateway_inventories(space).await.unwrap();
+    assert_eq!(
+        active
+            .iter()
+            .flat_map(|entry| &entry.declaration.statement.destinations)
+            .filter(|current| current.id == destination.id)
+            .count(),
+        1,
+        "the hourly schedule still publishes this destination"
+    );
+    let remove = RegistrationRequest {
+        registration: hourly.registration,
+    };
+    let committed = completed(api.call::<ops::NotifyRemove>(&remove).await);
+    assert!(committed.seq.0 > 0);
+    let after = runtime.endpoint().gateway_inventories(space).await.unwrap();
+    assert_eq!(
+        completed(api.call::<ops::NotifyRemove>(&remove).await),
+        committed
+    );
+    let retried = runtime.endpoint().gateway_inventories(space).await.unwrap();
+    assert_eq!(
+        rtk_codec::to_vec(&retried).unwrap(),
+        rtk_codec::to_vec(&after).unwrap(),
+        "a retry must not republish the inventory"
     );
     assert!(
         completed(api.call::<ops::NotifyList>(&page).await)
@@ -139,11 +177,7 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
             .is_empty()
     );
     assert!(
-        runtime
-            .endpoint()
-            .gateway_inventories(space)
-            .await
-            .unwrap()
+        retried
             .iter()
             .flat_map(|entry| &entry.declaration.statement.destinations)
             .all(|destination| !matches!(
@@ -223,6 +257,7 @@ async fn minimal_build_reports_notify_capability_absent_through_the_daemon_api()
         choice: DigestChoice::EveryMessage,
         cadence: DigestCadence::Immediate,
         credential: None,
+        target: "owner@example.test".into(),
     };
     let add = api.call::<ops::NotifyAdd>(&input).await;
     assert!(matches!(
@@ -258,6 +293,57 @@ async fn minimal_build_reports_notify_capability_absent_through_the_daemon_api()
             ..
         }
     ));
+    // Bridges are the same optional capability: every operation refuses the same way.
+    let registration = rtk_types::RegistrationId::from_bytes([95; 16]);
+    fn refused<T: std::fmt::Debug>(reply: Reply<T>) {
+        assert!(
+            matches!(
+                reply,
+                Reply::Reported {
+                    outcome: Outcome::CapabilityAbsent,
+                    ..
+                }
+            ),
+            "{reply:?}"
+        )
+    }
+    refused(
+        api.call::<ops::BridgeAttach>(&BridgeAttachRequest {
+            space,
+            principal: runtime.principal(),
+            platform: Platform::Email,
+            mode: rtk_proto::BridgeMode::Mirror,
+            operator: "operator".into(),
+            infrastructure: "infrastructure".into(),
+            stance: rtk_types::E3Stance::AtMostOnce,
+            approval: None,
+            relay_certificate: None,
+        })
+        .await
+        .reply,
+    );
+    refused(
+        api.call::<ops::BridgeDetach>(&RegistrationRequest { registration })
+            .await
+            .reply,
+    );
+    refused(
+        api.call::<ops::BridgeList>(&PageRequest {
+            space: None,
+            cursor: None,
+            limit: 10,
+        })
+        .await
+        .reply,
+    );
+    refused(
+        api.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Bridge(registration),
+            diagram: false,
+        })
+        .await
+        .reply,
+    );
     api.close().await;
     drop(runtime);
     server.shutdown().await;

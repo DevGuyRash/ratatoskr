@@ -43,14 +43,14 @@ pub use handles::{
     verify_role_binding,
 };
 pub use log::{
-    CheckpointNote, KtAttribute, KtEntry, LogAppend, LogHead, LookupIdentifier, LookupResponse,
-    LookupResult, NoteSignature, TransparencyLog, verify_consistency, verify_inclusion,
-    verify_lookup,
+    CheckpointNote, KtAttribute, KtEntry, LogAppend, LogHead, LogUpdate, LookupIdentifier,
+    LookupResponse, LookupResult, NoteSignature, TransparencyLog, verify_consistency,
+    verify_inclusion, verify_lookup,
 };
 pub use monitor::{
     MonitorAlert, WitnessedJournalHead, check_journal_mirror, compare_epoch_authenticators,
-    encode_journal_head, monitor_principal, require_custodian_inclusion_at_fresh_head,
-    require_inclusion_at_fresh_head,
+    encode_journal_head, monitor_principal, principal_entry_at_fresh_head,
+    require_custodian_inclusion_at_fresh_head, require_inclusion_at_fresh_head,
 };
 pub use operator::{
     GatewayKeyConfig, GatewayKeyConfigCache, OperatorRole, OperatorStatement,
@@ -68,9 +68,9 @@ pub use relay::{
     RelaySource, select_relay, sign_relay_list,
 };
 pub use release::{
-    DowngradeStatement, ReleaseArtifact, ReleaseLogLeaf, ReleaseSignature, ReleaseSignerSet,
-    ReleaseUpdate, TestedListing, sign_downgrade, sign_release, sign_release_signer_rotation,
-    sign_tested_listing, verify_release_update,
+    DowngradeStatement, ReleaseArtifact, ReleaseEvidence, ReleaseLogLeaf, ReleaseSignature,
+    ReleaseSignerSet, ReleaseUpdate, TestedListing, sign_downgrade, sign_release,
+    sign_release_signer_rotation, sign_tested_listing, verify_release_update,
 };
 pub use storage::{LogStore, MemoryStore, SqliteStore, StoredHead, WitnessStore};
 pub use verification::{

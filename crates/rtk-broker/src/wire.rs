@@ -13,13 +13,15 @@
 //!
 //! - [`LogRecord::Message`]: the sender-signed header and MLS ciphertext, with the sequencing
 //!   time, the MLS epoch, and the wake level the broker granted each woken principal; in a
-//!   transparent space, the post's text and its franking opening instead of ciphertext;
+//!   transparent space, the message in the clear ([`rtk_proto::ClearMessage`]) where its kind
+//!   travels that way;
 //! - [`LogRecord::Commit`]: an MLS commit with the broker-visible roster delta (the added
 //!   devices' certificates and the removed device IDs) and the Welcome for the added devices;
 //! - [`LogRecord::Notice`]: an authority event the space's members must see in order (a policy
 //!   generation, a burn, a join request), with the authority-journal position it came from.
 //!
-//! A record holds only host-visible metadata (§3.3) and ciphertext. Delivery annotations and the
+//! A record holds only host-visible metadata (§3.3) and ciphertext, but for the clear messages of
+//! a transparent space. Delivery annotations and the
 //! `accepted-by-broker` receipt are re-derived from a record deterministically (Ed25519 signing
 //! is deterministic), so a catch-up read, a deduplicated send and the live fan-out all carry
 //! byte-identical annotations.
@@ -33,61 +35,15 @@ use rtk_proto::{
     Signed, SignedAnnotation, SignedHeader, caps, tagged_digest,
 };
 use rtk_types::{
-    DeviceId, Generation, HeaderDigest, MessageRef, OrgId, Outcome, PrincipalId, Seq, SpaceId,
-    Timestamp, WakeLevel,
+    DeviceId, Generation, HeaderDigest, IntroductionId, MessageRef, OrgId, Outcome, PrincipalId,
+    Seq, SpaceId, Timestamp, WakeLevel,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::error::{BrokerError, BrokerResult};
 use crate::policy::SpacePolicy;
 
-/// Encodings that gained a field after records and frames without it were written
-/// (architecture §4.2, §19). The newer field is written only when it holds a value, so a record
-/// or frame without one keeps the shape written before the field existed (both shapes read back
-/// byte for byte, and earlier readers still read it); a signature over the earlier shape still
-/// verifies. RCE's strict struct decoder needs the exact field count, so these are read as a
-/// map of their fields, which keeps its canonical key order, unique keys and limits; a newer
-/// field written with its default value is not canonical and is refused.
-pub mod compat {
-    use serde::{Deserialize, Deserializer, de::Error as _};
-
-    /// `T`, the derived shape of a versioned encoding (its newer fields [`Newer`], defaulted),
-    /// read from its fields.
-    pub fn fields<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-        deserializer: D,
-    ) -> Result<T, D::Error> {
-        struct Fields<T>(std::marker::PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Fields<T> {
-            type Value = T;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("the fields of a versioned encoding")
-            }
-            fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
-                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
-            }
-        }
-        deserializer.deserialize_map(Fields(std::marker::PhantomData))
-    }
-
-    /// A newer field as read: absent (its default), or present with any other value.
-    #[derive(Default)]
-    pub struct Newer<T>(pub T);
-
-    impl<'de, T: Deserialize<'de> + Default + PartialEq> Deserialize<'de> for Newer<T> {
-        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            let value = T::deserialize(deserializer)?;
-            if value == T::default() {
-                return Err(D::Error::custom("a newer field written with its default"));
-            }
-            Ok(Newer(value))
-        }
-    }
-
-    /// Whether a newer counter holds its default.
-    pub fn is_zero(value: &u64) -> bool {
-        *value == 0
-    }
-}
+pub use rtk_proto::compat;
 
 /// The broker's operation names.
 pub mod ops {
@@ -99,16 +55,46 @@ pub mod ops {
     pub const COMMIT: &str = "space.commit";
     /// Upgrade an existing admitted leaf with audience-bound journal permission.
     pub const IDENTITY_MEMBERSHIP: &str = "identity.membership";
-    /// [`WelcomeDeliver`](super::WelcomeDeliver).
-    pub const WELCOME: &str = "space.welcome";
     /// [`NoticeDeliver`](super::NoticeDeliver).
-    pub const NOTICE: &str = "space.notice";
+    pub use rtk_proto::ops::NOTICE;
+    /// [`WelcomeDeliver`](super::WelcomeDeliver).
+    pub use rtk_proto::ops::WELCOME;
     /// [`PolicyChange`](super::PolicyChange).
     pub const POLICY: &str = "space.policy";
     /// [`JoinRequestSubmit`](super::JoinRequestSubmit).
     pub const JOIN_REQUEST: &str = "space.join-request";
     /// [`JoinCardRead`](super::JoinCardRead).
     pub const JOIN_CARD: &str = "space.join-card";
+    /// [`ReadmittersRead`](super::ReadmittersRead).
+    pub const READMITTERS_READ: &str = "space.readmitters";
+    /// [`Readmitters`](super::Readmitters).
+    pub const READMITTERS: &str = "space.readmitters-list";
+    /// [`SpaceLeave`](super::SpaceLeave).
+    pub const LEAVE: &str = "space.leave";
+    /// [`BridgeHandoffSubmit`](super::BridgeHandoffSubmit).
+    pub const BRIDGE_HANDOFF: &str = "space.bridge-handoff";
+    /// [`BridgeHandoffRead`](super::BridgeHandoffRead).
+    pub const BRIDGE_HANDOFF_READ: &str = "space.bridge-handoff-read";
+    /// [`BridgeHandoffs`](super::BridgeHandoffs).
+    pub const BRIDGE_HANDOFFS: &str = "space.bridge-handoffs";
+    /// [`IntroductionCardPublish`](super::IntroductionCardPublish).
+    pub const INTRODUCTION_PUBLISH: &str = "introduction.publish";
+    /// [`IntroductionCardRead`](super::IntroductionCardRead).
+    pub const INTRODUCTION_CARD_READ: &str = "introduction.card-read";
+    /// [`IntroductionCards`](super::IntroductionCards).
+    pub const INTRODUCTION_CARDS: &str = "introduction.cards";
+    /// [`IntroductionSubmit`](super::IntroductionSubmit).
+    pub const INTRODUCTION_SUBMIT: &str = "introduction.submit";
+    /// [`IntroductionList`](super::IntroductionList).
+    pub const INTRODUCTION_LIST: &str = "introduction.list";
+    /// [`Introductions`](super::Introductions).
+    pub const INTRODUCTIONS: &str = "introduction.listed";
+    /// [`IntroductionRead`](super::IntroductionRead).
+    pub const INTRODUCTION_READ: &str = "introduction.read";
+    /// [`IntroductionContent`](super::IntroductionContent).
+    pub const INTRODUCTION_CONTENT: &str = "introduction.content";
+    /// [`IntroductionAcross`](super::IntroductionAcross).
+    pub const INTRODUCTION_ACROSS: &str = "introduction.across";
     /// [`Accepted`](super::Accepted).
     pub const ACCEPTED: &str = "accepted";
     /// [`BurnSubmit`](super::BurnSubmit).
@@ -117,24 +103,50 @@ pub mod ops {
     pub const REVOKE: &str = "authority.revoke";
     /// [`PrincipalStatusSubmit`](super::PrincipalStatusSubmit).
     pub const PRINCIPAL_STATUS: &str = "authority.principal-status";
+    /// [`OrgRootSubmit`](super::OrgRootSubmit).
+    pub const ORG_ROOT_SUBMIT: &str = "authority.org-root-submit";
+    /// [`OrgRootRead`](super::OrgRootRead).
+    pub const ORG_ROOT_READ: &str = "authority.org-root-read";
+    /// [`OrgRoots`](super::OrgRoots).
+    pub const ORG_ROOTS: &str = "authority.org-roots";
     /// [`ConsentFilterSubmit`](super::ConsentFilterSubmit).
     pub const CONSENT_FILTER: &str = "authority.consent-filter";
+    /// [`QuietHoursSubmit`](super::QuietHoursSubmit).
+    pub const QUIET_HOURS: &str = "authority.quiet-hours";
+    /// [`QuietHoursRead`](super::QuietHoursRead).
+    pub const QUIET_HOURS_READ: &str = "authority.quiet-hours-read";
+    /// [`QuietHoursCurrent`](super::QuietHoursCurrent).
+    pub const QUIET_HOURS_CURRENT: &str = "authority.quiet-hours-current";
+    /// [`GrantFence`](super::GrantFence).
+    pub const GRANT_FENCE: &str = "authority.grant-fence";
     /// [`AuthorityAck`](super::AuthorityAck).
     pub const AUTHORITY_ACK: &str = "authority.ack";
+    /// [`SecretRevocationAck`](super::SecretRevocationAck).
+    pub const SECRET_REVOCATION_ACK: &str = "authority.secret-revocation-ack";
     /// [`PushRegister`](super::PushRegister).
     pub const PUSH_REGISTER: &str = "push.register";
     /// [`CardPublish`](super::CardPublish).
     pub const CARD_PUBLISH: &str = "authority.card-publish";
+    /// [`CardEdit`](super::CardEdit).
+    pub const CARD_EDIT: &str = "authority.card-edit";
+    /// [`CardRead`](super::CardRead).
+    pub const CARD_READ: &str = "authority.card-read";
+    /// [`CardState`](super::CardState).
+    pub const CARD_STATE: &str = "authority.card-state";
     /// [`CardUnlist`](super::CardUnlist).
     pub const CARD_UNLIST: &str = "authority.card-unlist";
     /// [`CardAck`](super::CardAck).
     pub const CARD_ACK: &str = "authority.card-ack";
     /// [`ChildSend`](super::ChildSend).
     pub const SEND_CHILD: &str = "send.child";
-    /// [`TransparentPost`](super::TransparentPost).
-    pub const POST: &str = "space.post";
-    /// [`PostDeliver`](super::PostDeliver).
-    pub const POST_DELIVER: &str = "space.post-deliver";
+    /// [`RelayedSend`](super::RelayedSend).
+    pub const SEND_RELAYED: &str = "send.relayed";
+    /// [`SpaceSearch`](super::SpaceSearch).
+    pub const SPACE_SEARCH: &str = "space.search";
+    /// [`SpaceSearchResults`](super::SpaceSearchResults).
+    pub const SPACE_SEARCH_RESULTS: &str = "space.search-results";
+    /// [`PostModeration`](super::PostModeration).
+    pub const POST_MODERATION: &str = "space.moderate-post";
     /// [`BlobPut`](crate::blob::BlobPut).
     pub const BLOB_PUT: &str = "blob.put";
     /// [`BlobSeal`](crate::blob::BlobSeal).
@@ -145,11 +157,28 @@ pub mod ops {
     pub const BLOB_CHUNK: &str = "blob.chunk";
     /// [`BlobDelete`](crate::blob::BlobDelete).
     pub const BLOB_DELETE: &str = "blob.delete";
+    /// [`BlobExpire`](crate::blob::BlobExpire).
+    pub const BLOB_EXPIRE: &str = "blob.expire";
     pub const NOTIFY_DECLARE: &str = "authority.notify-declare";
+    pub const MEMBER_HOOK: &str = "authority.member-hook";
+    pub const MEMBER_HOOK_STATUS: &str = "authority.member-hook-status";
+    pub const PING_HOOK: &str = "authority.ping-hook";
+    pub const PING_HOOK_STATUS: &str = "authority.ping-hook-status";
+    pub const INGEST_HOOK: &str = "authority.ingest-hook";
+    pub const INGEST_HOOK_STATUS: &str = "authority.ingest-hook-status";
+    pub const WEBHOOK_DECLARE: &str = "authority.webhook-declare";
+    pub const WEBHOOK_GET: &str = "authority.webhook-get";
+    pub const WEBHOOK_REMOVE: &str = "authority.webhook-remove";
+    pub const WEBHOOK_REMOVED: &str = "authority.webhook-removed";
     pub const NOTIFY_REMOVE: &str = "authority.notify-remove";
     pub const NOTIFY_GET: &str = "authority.notify-get";
     pub const NOTIFY_STATUS: &str = "authority.notify-status";
     pub const NOTIFY_REMOVED: &str = "authority.notify-removed";
+    pub const BRIDGE_DECLARE: &str = "authority.bridge-declare";
+    pub const BRIDGE_REMOVE: &str = "authority.bridge-remove";
+    pub const BRIDGE_GET: &str = "authority.bridge-get";
+    pub const BRIDGE_STATUS: &str = "authority.bridge-status";
+    pub const BRIDGE_REMOVED: &str = "authority.bridge-removed";
     pub const APPROVAL_CONSUMPTION: &str = "approval.consumption";
     pub const APPROVAL_CONSUMPTION_STATUS: &str = "approval.consumption-status";
     pub const AUTHORITY_HEADS: &str = "authority.heads";
@@ -180,6 +209,14 @@ pub mod ops {
     pub const KT_READ: &str = "authority.kt-read";
     /// [`KtCurrent`](super::KtCurrent).
     pub const KT_CURRENT: &str = "authority.kt-current";
+    /// [`MemberRevoke`](super::MemberRevoke).
+    pub const REVOKE_MEMBER: &str = "authority.revoke-member";
+    /// [`DecidedRemoval`](super::DecidedRemoval).
+    pub const REMOVE_DECIDED: &str = "authority.remove-decided";
+    /// [`EnrollmentExchange`](super::EnrollmentExchange).
+    pub const ENROLLMENT_EXCHANGE: &str = "authority.enrollment-exchange";
+    /// [`EnrollmentPage`](super::EnrollmentPage).
+    pub const ENROLLMENT_PAGE: &str = "authority.enrollment-page";
 }
 
 /// The capability authority submissions travel under.
@@ -239,6 +276,21 @@ pub struct MembershipCommit {
     /// Audience-bound permission for each added device. Legacy commits grant no peer access.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<Signed<crate::identity_admission::JournalPermission>>,
+    /// On what the committer's right to it rests. A commit without one keeps its earlier encoding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rests_on: Option<CommitBasis>,
+}
+
+/// What a commit's committer knew of who may do what when it made it. Members judge a commit at its
+/// position, by roles the sequencer cannot read, and one they reject stops the space. So a commit
+/// that a change of authority or the end of a right overtook is refused before it is sequenced, and
+/// its committer decides again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitBasis {
+    /// The last position the committer had applied.
+    pub after: Seq,
+    /// When the right it used runs out by itself, if it does.
+    pub until: Option<Timestamp>,
 }
 
 impl<'de> Deserialize<'de> for MembershipCommit {
@@ -260,6 +312,8 @@ impl<'de> Deserialize<'de> for MembershipCommit {
             consents: compat::Newer<Vec<Signed<JoinConsent>>>,
             #[serde(default)]
             permissions: compat::Newer<Vec<Signed<crate::identity_admission::JournalPermission>>>,
+            #[serde(default)]
+            rests_on: compat::Newer<Option<CommitBasis>>,
         }
         let fields: Fields = compat::fields(deserializer)?;
         Ok(MembershipCommit {
@@ -272,6 +326,7 @@ impl<'de> Deserialize<'de> for MembershipCommit {
             rotation: fields.rotation.0,
             consents: fields.consents.0,
             permissions: fields.permissions.0,
+            rests_on: fields.rests_on.0,
         })
     }
 }
@@ -449,6 +504,13 @@ pub enum Notice {
     /// A message burned (§8.5); in catch-up, notices are delivered before the messages after
     /// the cursor (§15.2).
     Burn(BurnNotice),
+    /// Every recipient endpoint of an `after-ack` message acknowledged it (§8.4): the signed
+    /// acknowledgments its burn refers to (§8.6). A message whose floor has not passed is hidden
+    /// from here on (§8.3).
+    Acknowledged {
+        target: rtk_types::MessageRef,
+        acknowledgments: Vec<Signed<Receipt>>,
+    },
     /// A join request for the space's admission airlock (§13.9): the requester and its sealed
     /// request, never injected as an instruction.
     JoinRequest {
@@ -518,6 +580,10 @@ pub struct BudgetSettled {
     pub deduplicated: bool,
 }
 
+/// How long after the deadline of a join its Welcome is still kept for a requester that was added
+/// before that (§4.3): it is a member, and nothing else brings it in.
+pub const WELCOME_KEPT: rtk_types::DurationMs = rtk_types::DurationMs::from_days(14);
+
 /// A join request into a Listed or Unlisted space (§13.9), sealed to the admission key.
 fn zero_request_id() -> rtk_types::RequestId {
     rtk_types::RequestId::from_bytes([0; 16])
@@ -548,6 +614,28 @@ pub struct JoinCardRead {
     pub space: SpaceId,
 }
 
+/// Read who may readmit the calling member device after a restore (PRD §4.6 step 4). The restored
+/// device cannot know who joined or left since its snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadmittersRead {
+    pub space: SpaceId,
+}
+/// The calling member device leaves the space (PRD §12.4). A commit can't remove its own sender, so
+/// another member makes it: once asked, the sequencer takes the removal of that device from any of
+/// them, until it is out. It answers [`Accepted`] without a position, and the same to a repetition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceLeave {
+    pub space: SpaceId,
+    /// How far the device has read the space. A request from before its present stay began, which
+    /// arrives late, is refused: it ended with the stay it was made in.
+    pub read: Seq,
+}
+/// The principals to ask, best first; empty when the space has no other device that could.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Readmitters {
+    pub principals: Vec<PrincipalId>,
+}
+
 /// A sequenced parent request's proof, from the broker that sequenced it: its broker-signed
 /// annotation and its sender-signed header (§6.4: ancestry across brokers is checked against a
 /// signed receipt).
@@ -568,31 +656,101 @@ pub struct ChildSend {
     pub parent: ParentProof,
 }
 
-/// A post into a transparent space (§6.2: broker-readable): the sender-signed header with the
-/// text in the clear and the franking key that opens the header's content commitment over it
-/// (§9.4), so the broker can check that the text is what the sender committed to. Sequenced like
-/// any message; refused in a sealed space.
+/// A send another member wrote while offline and put in a bundle addressed to the sequencer
+/// (§5.1), submitted by whoever carries the bundle. It carries the sender's send signed whole by
+/// the sender's device (header, ciphertext and device generation), with the sender's certificate
+/// and credential; the carrier can change none of it and gains nothing by it, and the send is
+/// checked and deduplicated exactly as if its sender had sent it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TransparentPost {
-    /// The sender-signed header.
-    pub header: SignedHeader,
-    /// The text.
-    pub text: String,
-    /// The franking key opening the header's content commitment.
-    pub franking_key: [u8; 32],
+pub struct RelayedSend {
+    /// The sender's send, as it wrote and signed it.
+    pub message: Signed<rtk_proto::SendMessage>,
+    /// The sender device's certificate.
+    pub certificate: Signed<rtk_proto::DeviceCertificate>,
+    /// The sender principal's credential.
+    pub credential: Signed<rtk_proto::PrincipalCredential>,
 }
 
-/// A transparent post delivered to a member, with the broker's annotation.
+/// Search the posts of a transparent space at the broker (§6.10, §13.1). The broker reads the
+/// query. A sealed space answers as one that does not exist.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PostDeliver {
-    /// The broker's annotation.
-    pub annotation: SignedAnnotation,
-    /// The sender-signed header.
-    pub header: SignedHeader,
-    /// The text.
-    pub text: String,
-    /// The franking key opening the header's content commitment.
-    pub franking_key: [u8; 32],
+pub struct SpaceSearch {
+    /// The space.
+    pub space: SpaceId,
+    /// Every word of it occurs in a post found; empty finds every post.
+    pub query: String,
+    /// The order of the answer.
+    pub order: PostOrder,
+    /// Only posts sequenced before this position, for [`PostOrder::Newest`].
+    pub before: Option<Seq>,
+    /// How many posts to answer with, at most 50.
+    pub limit: u32,
+}
+
+/// The order a search answers in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PostOrder {
+    /// Newest first.
+    #[default]
+    Newest,
+    /// By how many principals reacted, most first, over the posts with a reaction. Listed spaces
+    /// only (§6.9).
+    Reactions,
+}
+
+/// How a post is shown to whoever searched.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShownPost {
+    /// As a member would receive it, so that its author, order and content are checked and never
+    /// believed.
+    Signed(Box<rtk_proto::Deliver>),
+    /// Its words, on the broker's word. A reader who is no member gets this where the signed
+    /// message says more than they do: whom it wakes or mentions, which are members, or what it
+    /// quotes, which they may not be shown.
+    Told {
+        /// The post.
+        message: MessageRef,
+        /// Its thread.
+        thread: rtk_types::ThreadId,
+        /// The device that sent it.
+        device: DeviceId,
+        /// Its text.
+        text: String,
+        /// When it was sequenced.
+        at: Timestamp,
+    },
+}
+
+/// A post a search found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundPost {
+    /// The post.
+    pub post: ShownPost,
+    /// The broker's count of the reactions to it, in a Listed space.
+    pub reactions: BTreeMap<rtk_proto::ReactionToken, u32>,
+}
+
+/// Take a post of a transparent space out of what the broker shows, or put it back (§12.7,
+/// §13.1): from a principal the operator named as a moderator, member or not. The members keep
+/// what they hold: removing it there takes a burn by a holder of `burn`, whose authorization
+/// each of them can check (§8.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostModeration {
+    /// The post, in any of its versions.
+    pub post: MessageRef,
+    /// Whether the broker's search and feed leave it out.
+    pub hidden: bool,
+}
+
+/// What a search found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceSearchResults {
+    /// The posts.
+    pub posts: Vec<FoundPost>,
+    /// The search stopped here; the same search `before` this position continues it. It can stop
+    /// without having found anything.
+    pub continue_before: Option<Seq>,
 }
 
 /// A generic acknowledgment of a request with no other result.
@@ -629,6 +787,45 @@ pub struct RevokeSubmit {
     pub requested_at: Timestamp,
 }
 
+/// An org's identity authority expels a principal it certified (§4.1, §4.7). Answered with
+/// [`AuthorityAck`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberRevoke {
+    /// Signed by the authority, for the principal it expels.
+    pub access: AuthorityAccess,
+    /// That principal's credential, which tells other brokers whose member it was.
+    pub credential: Signed<rtk_proto::PrincipalCredential>,
+    /// The revocation of exactly that principal.
+    pub revocation: RevokeSubmit,
+}
+
+/// The removal of a device by another one of its principal (§4.6, §4.7). Answered with
+/// [`AuthorityAck`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecidedRemoval {
+    /// The revocation of exactly that device.
+    pub revocation: RevokeSubmit,
+    /// Who decided it, which the broker asks for where the device holds the principal's controllers.
+    pub ground: Option<RemovalGround>,
+    /// The removal as the caller signed it for the principal's journal. The broker journals it with
+    /// the revocation, so that no objection comes between the two.
+    pub removal: Option<Signed<rtk_identity::DeviceSetRemoval>>,
+}
+
+/// Who decided that a device is removed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RemovalGround {
+    /// Its person, on that device itself.
+    Confirmed(Box<Signed<rtk_proto::CeremonyConfirmation>>),
+    /// The administrator of an installed service, on the word of that service: the device whose
+    /// statement of itself is the first in the principal's identity journal.
+    Administrator,
+    /// A device that no recovery brought, together with the recovery code: the settlement that says
+    /// so is in the principal's identity journal (§4.6).
+    RecoveryCode,
+}
+
 /// Enrollment status certified by the principal's identity authority (§13.3, §13.5).
 /// An enrollment-link issuer records `probationary = true` before releasing the credential;
 /// only a later authority-signed version may end that probation.
@@ -662,6 +859,34 @@ pub struct PrincipalStatusSubmit {
     pub status: Signed<PrincipalStatus>,
 }
 
+/// A rotation or compromise of an org's root (§18.6). It proves itself, so any device may bring it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgRootSubmit {
+    /// The statement.
+    pub statement: rtk_identity::OrgRootStatement,
+}
+
+/// Ask for the statements this broker holds about an org's root.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgRootRead {
+    /// The org.
+    pub org: OrgId,
+}
+
+/// The statements about an org's root, oldest first, and the root the broker stands on with them.
+/// The reader checks each statement itself, and tells whoever runs it where the two disagree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgRoots {
+    /// The statements.
+    pub statements: Vec<rtk_identity::OrgRootStatement>,
+    /// The root the broker checks everybody of the org under.
+    pub root: rtk_crypto::VerifyingKey,
+    /// Its generation.
+    pub generation: u64,
+    /// Whether the broker knows it as compromised.
+    pub compromised: bool,
+}
+
 /// A principal's broker-enforced consent filter (§12.9): the opted-in coarse rules, published
 /// as a manifest projection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -672,6 +897,39 @@ pub struct ConsentFilterSubmit {
     pub projection: rtk_proto::BrokerConsentFilter,
 }
 
+/// The quiet hours the broker applies when it grants a wake of the caller's principal (§11.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHoursSubmit {
+    /// When the principal chose them. The latest choice stands.
+    pub at: Timestamp,
+    /// The hours, or none.
+    pub hours: Option<rtk_types::QuietHours>,
+    /// Take them only if they let no wake through that the ones in force hold back: the choice
+    /// of an agent, which may not loosen what its controller set meanwhile (§12.9).
+    pub tighten: bool,
+}
+
+/// Ask which quiet hours the broker applies to the caller's principal: any of its devices may
+/// have chosen them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHoursRead {}
+
+/// The choice in force at the broker, or none if the principal never made one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHoursCurrent {
+    /// The choice.
+    pub choice: Option<QuietHoursChoice>,
+}
+
+/// A principal's choice of quiet hours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHoursChoice {
+    /// When it was made.
+    pub at: Timestamp,
+    /// The hours, or none.
+    pub hours: Option<rtk_types::QuietHours>,
+}
+
 /// Publish or update the caller's own directory card (§13.1). The first publication lists the
 /// principal: a visibility change committed journal-first (§13.9). Later publications update
 /// the card; a change of its declared availability is accepted at most once an hour.
@@ -679,6 +937,29 @@ pub struct ConsentFilterSubmit {
 pub struct CardPublish {
     /// The card, signed by the caller's device, its subject the caller's principal.
     pub card: Signed<rtk_proto::Card>,
+}
+
+/// Replace the card of the caller's listed principal, under the rules of [`CardPublish`]. It
+/// never lists: a principal that is not listed is refused (§13.9, §23.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardEdit {
+    /// The card, signed by the caller's device, its subject the caller's principal.
+    pub card: Signed<rtk_proto::Card>,
+}
+
+/// Read the caller's own listing, listed or not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardRead {}
+
+/// The caller's own listing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardState {
+    /// Whether the directory shows the card now.
+    pub listed: bool,
+    /// The last card published, kept after unlisting so that its version is never reused.
+    pub card: Option<Signed<rtk_proto::Card>>,
+    /// When the declared availability may next change (§13.1), if a card was ever published.
+    pub availability_editable_at: Option<Timestamp>,
 }
 
 /// Unlist the caller's principal: its card leaves the directory for future searches (§13.9).
@@ -706,6 +987,21 @@ pub struct AuthorityAck {
     pub deduplicated: bool,
 }
 
+/// The answer to a revocation of a secret (§7.11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SecretRevocationAck {
+    /// The end is in the space's authority journal, at this position.
+    Committed {
+        /// The journal position.
+        position: u64,
+    },
+    /// No device of the asking principal is in the space, so nothing is journaled: what it gave
+    /// there ended for each holder with the removal. An answer, so that no refusal, whatever its
+    /// cause, can be taken for it.
+    NoneOfYours,
+}
+
 /// A push platform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -721,7 +1017,7 @@ pub enum PushPlatform {
 pub struct PushRegister {
     /// The platform.
     pub platform: PushPlatform,
-    /// The platform's device token.
+    /// The platform's device token. An empty one withdraws the device's registration.
     #[serde(with = "serde_bytes")]
     pub token: Vec<u8>,
 }
@@ -760,11 +1056,398 @@ frame_body!(
     ops::JOIN_REQUEST
 );
 frame_body!(Accepted, caps::SIGNATURE_BINDING, ops::ACCEPTED);
+/// The admission handoff of a bridge attachment (PRD §17.6, §4.3). The bridge endpoint is not
+/// yet a member, so the signed invitation and the bridge's signed offer cross the broker as
+/// opaque bytes: the registrant writes the invitation for the bridge it declared, the bridge
+/// writes its offer, and neither can read the other's slot except as the addressee.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeHandoffSubmit {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+    /// The registrant's invitation; `recipient` names the bridge principal.
+    #[serde(default, with = "serde_bytes")]
+    pub invitation: Option<Vec<u8>>,
+    /// The bridge's offer in answer to the invitation.
+    #[serde(default, with = "serde_bytes")]
+    pub offer: Option<Vec<u8>>,
+    /// The registrant's Welcome for the admitted bridge device.
+    #[serde(default, with = "serde_bytes")]
+    pub welcome: Option<Vec<u8>>,
+    #[serde(default)]
+    pub recipient: Option<PrincipalId>,
+}
+/// Read the handoffs addressed to the caller in one space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeHandoffRead {
+    pub space: SpaceId,
+}
+/// Invitations and Welcomes awaiting the caller as the bridge, and offers awaiting the caller
+/// as the registrant.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeHandoffs {
+    pub invitations: Vec<(rtk_types::RegistrationId, serde_bytes::ByteBuf)>,
+    pub offers: Vec<(rtk_types::RegistrationId, serde_bytes::ByteBuf)>,
+    pub welcomes: Vec<(rtk_types::RegistrationId, serde_bytes::ByteBuf)>,
+}
+frame_body!(
+    BridgeHandoffSubmit,
+    caps::SIGNATURE_BINDING,
+    ops::BRIDGE_HANDOFF
+);
+frame_body!(
+    BridgeHandoffRead,
+    caps::SIGNATURE_BINDING,
+    ops::BRIDGE_HANDOFF_READ
+);
+frame_body!(
+    BridgeHandoffs,
+    caps::SIGNATURE_BINDING,
+    ops::BRIDGE_HANDOFFS
+);
+/// What a device publishes so a principal it shares no space with can encrypt an introduction to
+/// it (PRD §12.9): opaque here, and authenticated by its reader against the publisher's own device
+/// certificates. It replaces the device's earlier one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroductionCardPublish {
+    #[serde(with = "serde_bytes")]
+    pub card: Vec<u8>,
+}
+/// Read a principal's introduction cards by its exact ID; `not-found` for one without any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroductionCardRead {
+    pub principal: PrincipalId,
+}
+/// The cards of a principal's devices that are not revoked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroductionCards {
+    pub cards: Vec<(DeviceId, serde_bytes::ByteBuf)>,
+}
+/// One step of an introduction (PRD §12.9). Its content is sealed end to end; the broker sees who
+/// introduces itself to whom, and carries each step to the other party alone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IntroductionStep {
+    /// The sender's invitation.
+    Introduce(serde_bytes::ByteBuf),
+    /// The recipient's answer. A later answer replaces it until the sender admits one.
+    Answer(serde_bytes::ByteBuf),
+    /// The recipient's refusal of the Welcome it was sent: it takes no part in the join, and asks
+    /// for its removal (§4.3).
+    Refuse(serde_bytes::ByteBuf),
+    /// The sender's Welcome for the join it admitted.
+    Welcome(serde_bytes::ByteBuf),
+    /// The recipient took the Welcome and is in: the content is deleted.
+    Joined,
+    /// Either party ends it without a join: the content is deleted, and the introduction cannot be
+    /// sent again. Not for a recipient that was handed a Welcome: it is a member by then, and says
+    /// `Joined` or `Refuse`.
+    End,
+}
+/// Submit one step of the introduction of the calling principal, or to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroductionSubmit {
+    /// Whom the introduction is to.
+    pub recipient: PrincipalId,
+    /// Its sender's random name for it. What it proposes is sealed.
+    pub id: IntroductionId,
+    pub step: IntroductionStep,
+}
+/// List the introductions to the calling principal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroductionList {}
+/// An introduction to the calling principal, without its content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroductionSummary {
+    pub id: IntroductionId,
+    pub sender: PrincipalId,
+    pub answered: bool,
+    pub welcomed: bool,
+    pub ended: bool,
+}
+/// The introductions to the calling principal that have not lapsed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Introductions {
+    pub introductions: Vec<IntroductionSummary>,
+}
+/// Read what an introduction holds for the calling party.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroductionRead {
+    pub recipient: PrincipalId,
+    pub id: IntroductionId,
+}
+/// The sender's side of an introduction to a principal that another broker serves (PRD §18.1): the
+/// caller's broker hands it to the peer that homes `org`, which answers as if it had been asked
+/// itself. The recipient's side needs none of this: its introductions are kept at its own broker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroductionAcross {
+    /// The recipient's org, by the sender's own list of partners.
+    pub org: OrgId,
+    pub request: AcrossRequest,
+}
+/// What a sender asks of the recipient's broker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AcrossRequest {
+    /// Answered with [`IntroductionCards`].
+    Cards(IntroductionCardRead),
+    /// Answered with [`Accepted`].
+    Submit(IntroductionSubmit),
+    /// Answered with [`IntroductionContent`].
+    Read(IntroductionRead),
+}
+/// For the recipient, the introduction and the Welcome; for the sender, the answer, or the refusal
+/// of its Welcome.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroductionContent {
+    pub introduction: Option<serde_bytes::ByteBuf>,
+    pub answer: Option<serde_bytes::ByteBuf>,
+    pub welcome: Option<serde_bytes::ByteBuf>,
+    pub ended: bool,
+    /// It ended because the recipient took the Welcome.
+    pub joined: bool,
+}
+frame_body!(
+    IntroductionCardPublish,
+    caps::SIGNATURE_BINDING,
+    ops::INTRODUCTION_PUBLISH
+);
+frame_body!(
+    IntroductionCardRead,
+    caps::SIGNATURE_BINDING,
+    ops::INTRODUCTION_CARD_READ
+);
+frame_body!(
+    IntroductionCards,
+    caps::SIGNATURE_BINDING,
+    ops::INTRODUCTION_CARDS
+);
+frame_body!(
+    IntroductionSubmit,
+    caps::SIGNATURE_BINDING,
+    ops::INTRODUCTION_SUBMIT
+);
+frame_body!(
+    IntroductionList,
+    caps::SIGNATURE_BINDING,
+    ops::INTRODUCTION_LIST
+);
+frame_body!(Introductions, caps::SIGNATURE_BINDING, ops::INTRODUCTIONS);
+frame_body!(
+    IntroductionAcross,
+    caps::SIGNATURE_BINDING,
+    ops::INTRODUCTION_ACROSS
+);
+frame_body!(
+    IntroductionRead,
+    caps::SIGNATURE_BINDING,
+    ops::INTRODUCTION_READ
+);
+frame_body!(
+    IntroductionContent,
+    caps::SIGNATURE_BINDING,
+    ops::INTRODUCTION_CONTENT
+);
 frame_body!(JoinCardRead, caps::SIGNATURE_BINDING, ops::JOIN_CARD);
-frame_body!(TransparentPost, caps::SIGNATURE_BINDING, ops::POST);
+frame_body!(
+    PostModeration,
+    caps::SIGNATURE_BINDING,
+    ops::POST_MODERATION
+);
+frame_body!(SpaceSearch, caps::SIGNATURE_BINDING, ops::SPACE_SEARCH);
+frame_body!(
+    ReadmittersRead,
+    caps::SIGNATURE_BINDING,
+    ops::READMITTERS_READ
+);
+frame_body!(Readmitters, caps::SIGNATURE_BINDING, ops::READMITTERS);
+frame_body!(SpaceLeave, caps::SIGNATURE_BINDING, ops::LEAVE);
 frame_body!(ChildSend, caps::SIGNATURE_BINDING, ops::SEND_CHILD);
-frame_body!(PostDeliver, caps::SIGNATURE_BINDING, ops::POST_DELIVER);
+frame_body!(RelayedSend, caps::SIGNATURE_BINDING, ops::SEND_RELAYED);
+frame_body!(
+    SpaceSearchResults,
+    caps::SIGNATURE_BINDING,
+    ops::SPACE_SEARCH_RESULTS
+);
 frame_body!(PushRegister, caps::SIGNATURE_BINDING, ops::PUSH_REGISTER);
+/// Check the issuer's applied position under the current writable space lease (§18.4).
+/// The issuer alone holds the grant payload, recipient and signing material.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantFence {
+    pub space: SpaceId,
+    pub applied: Seq,
+}
+frame_body!(GrantFence, AUTHORITY_CAP, ops::GRANT_FENCE);
+
+/// §17.3. Only the authenticated device can access its transport.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MemberHook {
+    pub space: SpaceId,
+    pub action: MemberHookAction,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub enum MemberHookAction {
+    Declare {
+        sink_url: String,
+        expires: Timestamp,
+    },
+    Inspect,
+    Verify(rtk_types::RegistrationId),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MemberHookStatus {
+    pub registration: rtk_types::RegistrationId,
+    pub sink_url: String,
+    pub expires: Timestamp,
+    pub state: rtk_webhooks::registration::State,
+    pub internal_exception: Option<String>,
+    pub challenge: Option<OriginChallenge>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OriginChallenge {
+    pub url: String,
+    pub token: String,
+}
+frame_body!(MemberHook, AUTHORITY_CAP, ops::MEMBER_HOOK);
+frame_body!(MemberHookStatus, AUTHORITY_CAP, ops::MEMBER_HOOK_STATUS);
+
+/// §17.3. A ping registration, which the broker itself delivers for and so holds the sink of.
+/// Only its registrant can act on it.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PingHook {
+    pub space: SpaceId,
+    pub action: PingHookAction,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub enum PingHookAction {
+    /// Needs `webhook:register:ping`. The registrant's endpoint chose the ID, which its sealed
+    /// `webhook-declared` control already names to every member.
+    Declare {
+        registration: rtk_types::RegistrationId,
+        sink_url: String,
+        expires: Timestamp,
+        signing: rtk_webhooks::SigningMode,
+        /// Add the kind of what was last said, and the highest wake granted, to every ping.
+        kind: bool,
+        wake_granted: bool,
+    },
+    Inspect(rtk_types::RegistrationId),
+    /// Fetch the origin's proof, or issue a new challenge when one is due.
+    Verify(rtk_types::RegistrationId),
+    /// Sign with a new key beside the current one, and challenge the origin again.
+    Rotate(rtk_types::RegistrationId),
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PingHookStatus {
+    pub registration: rtk_types::RegistrationId,
+    pub sink_url: String,
+    pub generation: rtk_types::Generation,
+    pub expires: Timestamp,
+    pub state: rtk_webhooks::registration::State,
+    pub internal_exception: Option<String>,
+    pub challenge: Option<OriginChallenge>,
+    /// The Ed25519 keys the sink pins: the one in force first, then those being retired.
+    pub keys: Vec<[u8; 32]>,
+    /// The `compat-hmac` secret, in the one answer that made it.
+    pub secret: Option<String>,
+    /// Failed attempts of the ping now waiting.
+    pub retrying: u32,
+    /// Pings given up after the retry horizon, newest last.
+    pub dead: Vec<rtk_webhooks::records::DeadLettered>,
+}
+frame_body!(PingHook, AUTHORITY_CAP, ops::PING_HOOK);
+frame_body!(PingHookStatus, AUTHORITY_CAP, ops::PING_HOOK_STATUS);
+
+/// §17.3, I-2. An ingest registration this broker terminates and verifies for its registrant's
+/// device, which seals what it is handed on the broker's word alone.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct IngestHook {
+    pub space: SpaceId,
+    pub action: IngestHookAction,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub enum IngestHookAction {
+    /// Needs `webhook:register:ingest`. A sender that shares a secret is given one the broker
+    /// makes; any other is known by its public key.
+    Declare {
+        registration: rtk_types::RegistrationId,
+        sender: rtk_webhooks::ingest::Sender,
+        /// The broker's own origin, as the registrant reaches it.
+        origin: String,
+        key: Option<[u8; 32]>,
+        expires: Timestamp,
+    },
+    Inspect(rtk_types::RegistrationId),
+    /// Accept a new key beside the current one: the sender's next public key, or a new secret.
+    Rotate {
+        registration: rtk_types::RegistrationId,
+        key: Option<[u8; 32]>,
+    },
+    /// The oldest event waiting to be sealed. It stays until it is reported sealed.
+    Take(rtk_types::RegistrationId),
+    Sealed {
+        registration: rtk_types::RegistrationId,
+        event: rtk_proto::DedupKey,
+    },
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct IngestHookStatus {
+    pub expires: Timestamp,
+    pub removed: bool,
+    pub generation: rtk_types::Generation,
+    /// The sender's accepted public keys, newest first.
+    pub keys: Vec<[u8; 32]>,
+    /// The secret to give the sender, in the one answer that made it.
+    pub secret: Option<String>,
+    /// What `Take` found.
+    pub event: Option<HostVerified>,
+}
+/// An event whose signature this broker says it verified (`provenance: host-asserted`).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct HostVerified {
+    pub key: rtk_proto::DedupKey,
+    pub event_id: String,
+    pub received_at: Timestamp,
+    #[serde(with = "serde_bytes")]
+    pub body: Vec<u8>,
+}
+frame_body!(IngestHook, AUTHORITY_CAP, ops::INGEST_HOOK);
+frame_body!(IngestHookStatus, AUTHORITY_CAP, ops::INGEST_HOOK_STATUS);
+
+/// §17.3. Record an egress or ingest registration, which its member's own endpoint serves, in the
+/// authority journal. The broker learns that it exists and whose it is, never a sink URL.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookDeclare {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+    /// Which right the registrant must hold.
+    pub ingest: bool,
+}
+frame_body!(WebhookDeclare, AUTHORITY_CAP, ops::WEBHOOK_DECLARE);
+/// The registrant's read of its registration's journaled state, answered as [`NotifyStatus`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookGet {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+    /// What its owner has read of the space.
+    pub after: rtk_types::Seq,
+}
+frame_body!(WebhookGet, AUTHORITY_CAP, ops::WEBHOOK_GET);
+
+/// §17.3. Only the principal recorded in the authority journal can remove its webhook.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookRemove {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookRemoved {
+    pub head: rtk_proto::JournalHead,
+}
+frame_body!(WebhookRemove, AUTHORITY_CAP, ops::WEBHOOK_REMOVE);
+frame_body!(WebhookRemoved, AUTHORITY_CAP, ops::WEBHOOK_REMOVED);
+
 /// Bind the authenticated recipient to its notify registration before publication.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotifyDeclare {
@@ -787,6 +1470,9 @@ pub struct NotifyGet {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotifyStatus {
     pub removed: bool,
+    /// The last thing this space sequenced, for a webhook's owner: whoever decides by what the
+    /// space says now has to have read that far.
+    pub through: rtk_types::Seq,
 }
 frame_body!(NotifyGet, AUTHORITY_CAP, ops::NOTIFY_GET);
 frame_body!(NotifyStatus, AUTHORITY_CAP, ops::NOTIFY_STATUS);
@@ -795,6 +1481,42 @@ pub struct NotifyRemoved {
     pub head: rtk_proto::JournalHead,
 }
 frame_body!(NotifyRemoved, AUTHORITY_CAP, ops::NOTIFY_REMOVED);
+/// Record a mirror or relay-sealed bridge attachment in the authority journal (PRD §17.6, §19).
+/// Only a holder of `bridge:attach` declares one; the broker never sees the attachment's content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeDeclare {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+}
+/// Detach: an authority event committed before any further post may be made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeRemove {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+}
+/// A member's read of an attachment's journaled state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeGet {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+    /// The registrant's device that declared it, as the space's state names it.
+    pub device: DeviceId,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeStatus {
+    pub registrant: PrincipalId,
+    /// It was removed, or its registrant or the device that declared it is revoked.
+    pub removed: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeRemoved {
+    pub head: rtk_proto::JournalHead,
+}
+frame_body!(BridgeDeclare, AUTHORITY_CAP, ops::BRIDGE_DECLARE);
+frame_body!(BridgeRemove, AUTHORITY_CAP, ops::BRIDGE_REMOVE);
+frame_body!(BridgeGet, AUTHORITY_CAP, ops::BRIDGE_GET);
+frame_body!(BridgeStatus, AUTHORITY_CAP, ops::BRIDGE_STATUS);
+frame_body!(BridgeRemoved, AUTHORITY_CAP, ops::BRIDGE_REMOVED);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorityHeadsRead {
     pub space: SpaceId,
@@ -865,12 +1587,30 @@ frame_body!(
 frame_body!(KtPublish, AUTHORITY_CAP, ops::KT_PUBLISH);
 frame_body!(KtPublished, AUTHORITY_CAP, ops::KT_PUBLISHED);
 frame_body!(KtRead, AUTHORITY_CAP, ops::KT_READ);
+frame_body!(MemberRevoke, AUTHORITY_CAP, ops::REVOKE_MEMBER);
+frame_body!(DecidedRemoval, AUTHORITY_CAP, ops::REMOVE_DECIDED);
+frame_body!(EnrollmentExchange, AUTHORITY_CAP, ops::ENROLLMENT_EXCHANGE);
+frame_body!(EnrollmentPage, AUTHORITY_CAP, ops::ENROLLMENT_PAGE);
 frame_body!(KtCurrent, AUTHORITY_CAP, ops::KT_CURRENT);
 frame_body!(RevokeSubmit, AUTHORITY_CAP, ops::REVOKE);
 frame_body!(PrincipalStatusSubmit, AUTHORITY_CAP, ops::PRINCIPAL_STATUS);
+frame_body!(OrgRootSubmit, AUTHORITY_CAP, ops::ORG_ROOT_SUBMIT);
+frame_body!(OrgRootRead, AUTHORITY_CAP, ops::ORG_ROOT_READ);
+frame_body!(OrgRoots, AUTHORITY_CAP, ops::ORG_ROOTS);
 frame_body!(ConsentFilterSubmit, AUTHORITY_CAP, ops::CONSENT_FILTER);
+frame_body!(QuietHoursSubmit, AUTHORITY_CAP, ops::QUIET_HOURS);
+frame_body!(QuietHoursRead, AUTHORITY_CAP, ops::QUIET_HOURS_READ);
+frame_body!(QuietHoursCurrent, AUTHORITY_CAP, ops::QUIET_HOURS_CURRENT);
 frame_body!(AuthorityAck, AUTHORITY_CAP, ops::AUTHORITY_ACK);
+frame_body!(
+    SecretRevocationAck,
+    AUTHORITY_CAP,
+    ops::SECRET_REVOCATION_ACK
+);
 frame_body!(CardPublish, AUTHORITY_CAP, ops::CARD_PUBLISH);
+frame_body!(CardEdit, AUTHORITY_CAP, ops::CARD_EDIT);
+frame_body!(CardRead, AUTHORITY_CAP, ops::CARD_READ);
+frame_body!(CardState, AUTHORITY_CAP, ops::CARD_STATE);
 frame_body!(CardUnlist, AUTHORITY_CAP, ops::CARD_UNLIST);
 frame_body!(CardAck, AUTHORITY_CAP, ops::CARD_ACK);
 
@@ -887,7 +1627,8 @@ pub struct IdentitySubmit {
     pub event: rtk_proto::AuthorityEvent,
     /// The identity authority's access, when it journals one of its own records for a
     /// principal of its org: a re-issuance, the re-establishment of a contested controller set,
-    /// the veto of a one-key set's change. A submission without one keeps the shape written
+    /// the veto of a one-key set's change, a recovery by code. The last one takes it for the
+    /// submitter's own principal too. A submission without one keeps the shape written
     /// before authority access existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authority: Option<AuthorityAccess>,
@@ -1022,6 +1763,46 @@ impl<'de> Deserialize<'de> for IdentityLogRead {
             space: fields.space.0,
             org: fields.org.0,
         })
+    }
+}
+
+/// What a device may send without a session about a recovery of its principal (§4.6): the one that the
+/// recovered device removed, whose sessions the broker ended, and the person's own device, which
+/// reads no broker. Each proves itself against the devices the principal had immediately before the
+/// recovery was announced.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RecoveryAppeal {
+    /// Read the recoveries it can object to, or whose contest it can settle.
+    Read(Signed<RecoveryRead>),
+    /// Object to one of them.
+    Object(Signed<rtk_identity::DeviceControllerVeto>),
+    /// Remove the device that a contested recovery brought, as a device that holds the controllers
+    /// in force.
+    Remove {
+        removal: Signed<rtk_identity::DeviceSetRemoval>,
+        /// The principal's, by which this broker's peers know whose device they shut out (§18.6).
+        credential: Box<Signed<rtk_proto::PrincipalCredential>>,
+    },
+}
+
+/// The read of [`RecoveryAppeal`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryRead {
+    /// The principal.
+    pub principal: PrincipalId,
+    /// The journal position after which to read. The answer is one page; an empty one is the end.
+    pub after: u64,
+    /// When it was signed; it is good for the broker's replay window.
+    pub at: Timestamp,
+}
+
+impl rtk_proto::Statement for RecoveryRead {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.broker.recovery-read",
+            rtk_crypto::KeyClass::Device,
+        )
     }
 }
 
@@ -1238,6 +2019,53 @@ pub struct KtCurrent {
     pub size: u64,
 }
 
+/// What a device without an identity posts to `/v1/enrollment/request` for its org's identity
+/// authority (§4.2, §4.6). The broker relays the body and reads none of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentPost {
+    /// The org whose authority is asked.
+    pub org: OrgId,
+    /// The request, between the device and the authority.
+    #[serde(with = "serde_bytes")]
+    pub body: Vec<u8>,
+}
+
+/// One relayed request, as the authority takes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentRequest {
+    /// Names the request in the authority's answer.
+    pub id: u64,
+    /// The request.
+    #[serde(with = "serde_bytes")]
+    pub body: Vec<u8>,
+}
+
+/// The authority's answer to one relayed request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentAnswer {
+    /// The request it answers.
+    pub id: u64,
+    /// The answer.
+    #[serde(with = "serde_bytes")]
+    pub body: Vec<u8>,
+}
+
+/// An org's identity authority delivers its answers and takes the requests that wait for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentExchange {
+    /// Signed by the authority, for the principal whose session this is.
+    pub access: AuthorityAccess,
+    /// Answers to requests taken before.
+    pub answers: Vec<EnrollmentAnswer>,
+}
+
+/// Requests waiting for an identity authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentPage {
+    /// The requests, oldest first.
+    pub requests: Vec<EnrollmentRequest>,
+}
+
 /// A pinned org: its root and the identity-authority key certificates principals' credentials
 /// are verified with. Configured as RCE files.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1252,6 +2080,40 @@ pub struct TrustAnchor {
     pub namespace: Option<Signed<rtk_identity::OrgNamespace>>,
     /// Whether the org is untrusted: its principals are probationary (§13.3).
     pub probationary: bool,
+    /// The generation of `root`: how often the org had rotated its root when it was pinned.
+    #[serde(default)]
+    pub generation: u64,
+    /// The org's signers, whose threshold a rotation of `root` needs (§18.6). Without them the
+    /// root changes only by pinning another here.
+    #[serde(default)]
+    pub signers: Option<rtk_identity::OrgSigners>,
+}
+
+impl TrustAnchor {
+    /// The root as this anchor pins it, with its generation, signers, namespace and the online
+    /// keys certified under it.
+    pub fn org_root(&self) -> Result<rtk_identity::OrgRoot, rtk_identity::IdentityError> {
+        let mut root = rtk_identity::OrgRoot::new(self.org, self.root)
+            .pinned(self.generation, self.signers.clone())?;
+        if let Some(namespace) = &self.namespace {
+            root.pin_namespace(namespace)?;
+        }
+        for authority in &self.authorities {
+            // One this root did not sign certifies nothing.
+            let _ = root.recertify(authority.clone());
+        }
+        Ok(root)
+    }
+}
+
+impl TrustAnchor {
+    /// Whether `certificate` is one pinned here, or renews one (§4.1). That the root signed it is
+    /// for the caller to verify.
+    pub fn names(&self, certificate: &rtk_identity::IdentityAuthorityKeyCertificate) -> bool {
+        self.authorities
+            .iter()
+            .any(|pinned| pinned == certificate || certificate.renews(pinned))
+    }
 }
 
 /// One record of a space log.
@@ -1271,7 +2133,7 @@ pub enum LogRecord {
 pub struct MessageRecord {
     /// The sender-signed header.
     pub header: SignedHeader,
-    /// The MLS ciphertext.
+    /// The MLS ciphertext, or the clear message, as it was sent.
     #[serde(with = "serde_bytes")]
     pub mls: Vec<u8>,
     /// When the broker sequenced it.
@@ -1282,8 +2144,8 @@ pub struct MessageRecord {
     pub grants: BTreeMap<PrincipalId, WakeLevel>,
     /// The wake outcome reported to the sender, when a wake was reduced.
     pub wake: Option<Outcome>,
-    /// A transparent post's text and franking key (its `mls` is then empty).
-    pub post: Option<(String, [u8; 32])>,
+    /// Always absent. It stays so that stored records keep their encoding.
+    pub post: Option<()>,
 }
 
 /// A sequenced MLS commit.
@@ -1532,6 +2394,15 @@ pub enum JournalAdmission {
     Admitted(Box<Signed<crate::identity_admission::AdmissionReceipt>>),
 }
 
+/// How the principal of a roster entry came by a join link (§13.5): the link, who created it, and
+/// the threads it may send in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Guest {
+    pub link: rtk_types::LinkId,
+    pub creator: PrincipalId,
+    pub threads: BTreeSet<rtk_types::ThreadId>,
+}
+
 /// A member device's place in a space: its principal, its key, and the position it joined at
 /// (`0` for the space's creator, the adding commit's position for every other device).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1557,6 +2428,10 @@ pub struct RosterEntry {
     /// have a status, so omitting wire metadata never grants journal authority by default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub journal_admission: Option<JournalAdmission>,
+    /// The join link the principal came by, whose threads bound what it sends (§13.5). The
+    /// sequencer takes it from its own ticket; a member that came otherwise has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest: Option<Guest>,
 }
 
 impl<'de> Deserialize<'de> for RosterEntry {
@@ -1573,9 +2448,12 @@ impl<'de> Deserialize<'de> for RosterEntry {
             consent: compat::Newer<Option<Signed<JoinConsent>>>,
             #[serde(default)]
             journal_admission: compat::Newer<Option<JournalAdmission>>,
+            #[serde(default)]
+            guest: compat::Newer<Option<Guest>>,
         }
         let fields: Fields = compat::fields(deserializer)?;
         Ok(RosterEntry {
+            guest: fields.guest.0,
             principal: fields.principal,
             certificate: fields.certificate,
             joined_at: fields.joined_at,
@@ -1603,15 +2481,68 @@ impl RosterEntry {
 
 /// What the broker knows of a space's membership: the MLS epoch and the member devices. The
 /// roster is visible to members and the host (§13.9), never to anyone else.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Roster {
     /// The current MLS epoch.
     pub epoch: u64,
     /// Member devices.
     pub members: BTreeMap<DeviceId, RosterEntry>,
+    /// The latest stay of devices that were removed, so that one that was away can still read up to
+    /// its removal and learn of it. A roster without any keeps the shape stored before.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub departed: BTreeMap<DeviceId, Departure>,
 }
 
+impl<'de> Deserialize<'de> for Roster {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            epoch: u64,
+            members: BTreeMap<DeviceId, RosterEntry>,
+            #[serde(default)]
+            departed: compat::Newer<BTreeMap<DeviceId, Departure>>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(Roster {
+            epoch: fields.epoch,
+            members: fields.members,
+            departed: fields.departed.0,
+        })
+    }
+}
+
+/// A stay in a space that a commit ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Departure {
+    /// The device as the roster held it.
+    pub entry: RosterEntry,
+    /// The position of the commit that removed it, the last item it may read.
+    pub until: Seq,
+}
+
+/// How many departures a space remembers, latest first.
+const MAX_DEPARTED: usize = 256;
+
 impl Roster {
+    /// The commit at `seq` removes `device`.
+    pub fn remove(&mut self, device: DeviceId, seq: Seq) {
+        let Some(entry) = self.members.remove(&device) else {
+            return;
+        };
+        self.departed
+            .insert(device, Departure { entry, until: seq });
+        if self.departed.len() > MAX_DEPARTED
+            && let Some(oldest) = self
+                .departed
+                .iter()
+                .min_by_key(|(_, left)| left.until)
+                .map(|(device, _)| *device)
+        {
+            self.departed.remove(&oldest);
+        }
+    }
+
     /// The member principals.
     pub fn principals(&self) -> BTreeSet<PrincipalId> {
         self.members.values().map(|m| m.principal).collect()
@@ -1630,8 +2561,11 @@ impl Roster {
 /// fan-out and a catch-up read deliver exactly the same frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ViewClass {
-    /// Not for this device (before it joined, or outside the message's audience).
+    /// Not for this device (before it joined).
     Skip,
+    /// A message outside this member's audience: its header alone (§6.3), which the member needs
+    /// to move its cursor and to continue the sender's chain. It is no delivery of the message.
+    Header,
     /// An application message, with the wake level granted to the recipient's principal.
     Message(WakeLevel),
     /// A commit, to an existing member.
@@ -1642,17 +2576,19 @@ pub(crate) enum ViewClass {
     Notice,
 }
 
-/// One recipient: a device, its principal, and the position it joined at.
+/// One recipient: a device, its principal, the position it joined at and, for one that was removed,
+/// the position of its removal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Recipient {
     pub(crate) device: DeviceId,
     pub(crate) principal: PrincipalId,
     pub(crate) joined_at: Seq,
+    pub(crate) until: Option<Seq>,
 }
 
 /// What `recipient` receives for item `seq`.
 pub(crate) fn classify(record: &LogRecord, seq: Seq, recipient: Recipient) -> ViewClass {
-    if seq < recipient.joined_at {
+    if seq < recipient.joined_at || recipient.until.is_some_and(|until| seq > until) {
         return ViewClass::Skip;
     }
     match record {
@@ -1662,7 +2598,7 @@ pub(crate) fn classify(record: &LogRecord, seq: Seq, recipient: Recipient) -> Vi
                 Audience::Principals(set) => set.contains(&recipient.principal),
             };
             if !addressed {
-                return ViewClass::Skip;
+                return ViewClass::Header;
             }
             ViewClass::Message(
                 m.grants
@@ -1691,7 +2627,11 @@ pub(crate) fn classes(record: &LogRecord) -> Vec<ViewClass> {
         LogRecord::Message(m) => {
             let mut levels: BTreeSet<WakeLevel> = m.grants.values().copied().collect();
             levels.insert(WakeLevel::None);
-            levels.into_iter().map(ViewClass::Message).collect()
+            let mut classes: Vec<_> = levels.into_iter().map(ViewClass::Message).collect();
+            if matches!(m.header.statement.audience, Audience::Principals(_)) {
+                classes.push(ViewClass::Header);
+            }
+            classes
         }
         LogRecord::Commit(c) if c.adds.is_empty() => vec![ViewClass::Commit],
         LogRecord::Commit(_) => vec![ViewClass::Commit, ViewClass::Welcome],
@@ -1711,25 +2651,22 @@ pub(crate) fn frame(
 ) -> BrokerResult<Option<rtk_proto::Frame>> {
     let frame = match (record, class) {
         (_, ViewClass::Skip) => return Ok(None),
-        (LogRecord::Message(m), ViewClass::Message(wake)) => match &m.post {
-            Some((text, franking_key)) => rtk_proto::Frame::wrap(
-                0,
-                &PostDeliver {
-                    annotation: signer.annotation(space, seq, generation, record, wake)?,
-                    header: m.header.clone(),
-                    text: text.clone(),
-                    franking_key: *franking_key,
-                },
-            )?,
-            None => rtk_proto::Frame::wrap(
-                0,
-                &rtk_proto::Deliver {
-                    annotation: signer.annotation(space, seq, generation, record, wake)?,
-                    header: m.header.clone(),
-                    mls: m.mls.clone(),
-                },
-            )?,
-        },
+        (LogRecord::Message(m), ViewClass::Message(wake)) => rtk_proto::Frame::wrap(
+            0,
+            &rtk_proto::Deliver {
+                annotation: signer.annotation(space, seq, generation, record, wake)?,
+                header: m.header.clone(),
+                mls: m.mls.clone(),
+            },
+        )?,
+        (LogRecord::Message(m), ViewClass::Header) => rtk_proto::Frame::wrap(
+            0,
+            &rtk_proto::Deliver {
+                annotation: signer.annotation(space, seq, generation, record, WakeLevel::None)?,
+                header: m.header.clone(),
+                mls: Vec::new(),
+            },
+        )?,
         (LogRecord::Commit(c), ViewClass::Commit) => rtk_proto::Frame::wrap(
             0,
             &rtk_proto::Deliver {

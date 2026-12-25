@@ -2,7 +2,7 @@
 //! §4.2, §4.4), and the one way work runs: a transaction on the compute pool.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use rtk_crypto::{ComputePool, KeyStore, Rng, SigningKey, VerifyingKey};
 use rtk_env::Clock;
@@ -13,7 +13,9 @@ use rtk_mls::{ApprovedProfiles, Provider, RustCrypto};
 use rtk_policy::OperationRegistry;
 use rtk_proto::{Admitter, DeviceCertificate, PrincipalCredential, Signed};
 use rtk_store::EndpointStore;
-use rtk_types::{CapabilityId, DeviceId, Outcome, PrincipalId, SpaceId, Timestamp};
+use rtk_types::{
+    CapabilityId, DeviceId, DurationMs, HasOutcome, Outcome, PrincipalId, SpaceId, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -48,23 +50,16 @@ pub struct EndpointConfig {
 /// Keys the endpoint trusts without asking anyone.
 #[derive(Clone, Debug)]
 pub struct TrustAnchors {
-    /// Pinned KT log and witness authority, shared by every admission.
+    /// The pinned log and witnesses of the orgs in `org_roots`. A partner org keeps its own
+    /// ([`Endpoint::trust_partners`]).
     pub kt: crate::facts::KtTrust,
-    /// Pinned org roots; credentials verify through their identity-authority certificates.
+    /// The pinned roots of this endpoint's own org, and of others whose people are in the same
+    /// log; credentials verify through their identity-authority certificates.
     pub org_roots: Vec<OrgRoot>,
     /// The home broker's key: it signs annotations, broker receipts and session challenges.
     pub broker: VerifyingKey,
     /// Release signers for built-in space templates.
     pub release_signers: Vec<VerifyingKey>,
-}
-
-impl TrustAnchors {
-    pub(crate) fn root(&self, org: rtk_types::OrgId) -> Result<&OrgRoot> {
-        self.org_roots
-            .iter()
-            .find(|root| root.org() == org)
-            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
-    }
 }
 
 /// This device's installed identity: its certificate, who signed it, and its principal's
@@ -90,6 +85,7 @@ pub(crate) struct LocalDevice {
     pub generation: u64,
 }
 
+pub(crate) const DUPLICATE: &[u8] = b"device-duplicate";
 pub(crate) const LOCAL: &[u8] = b"local";
 pub(crate) const IDENTITY: &[u8] = b"identity";
 // This key alias exists only while device creation has not returned successfully. It lets
@@ -99,6 +95,21 @@ const CREATING_KEY: &str = "rtk-sdk.creating-device";
 /// Verified §7.5 declarations and authenticated input digests, keyed by space and device.
 type VerifiedEgressCache =
     BTreeMap<(SpaceId, DeviceId), ([u8; 32], rtk_labels::inventory::SequencedDeclaration)>;
+
+/// Locks by what they guard, each there while somebody holds or awaits it.
+pub(crate) type SharedLocks<K> = Mutex<BTreeMap<K, Weak<tokio::sync::Mutex<()>>>>;
+
+/// The lock of `key`, which everybody who asks for it meanwhile shares.
+pub(crate) fn shared_lock<K: Ord>(locks: &SharedLocks<K>, key: K) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = locks.lock().unwrap_or_else(PoisonError::into_inner);
+    locks.retain(|_, lock| lock.strong_count() != 0);
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
 
 pub(crate) struct Inner {
     pub db: Db,
@@ -117,16 +128,40 @@ pub(crate) struct Inner {
     pub startup: Mutex<StartupState>,
     /// Set when a broker's record was found behind this endpoint's state.
     pub regressed: std::sync::atomic::AtomicBool,
+    /// How far this machine's clock was ahead of the broker's when the last session began, in
+    /// milliseconds.
+    pub clock_ahead: std::sync::atomic::AtomicI64,
+    /// The spaces that the session under way has read to where they stood when it resumed them.
+    pub read_to_end: std::sync::Mutex<BTreeSet<SpaceId>>,
+    duplicate: std::sync::atomic::AtomicBool,
     pub retirement_overdue: std::sync::atomic::AtomicBool,
     pub verified_egress: Mutex<VerifiedEgressCache>,
     /// One execution lock per effect, shared by every runner of this endpoint.
     pub effect_locks: crate::effect::EffectLocks,
     /// One complete evidence replay per space, shared by every endpoint client.
     pub evidence_locks: crate::evidence::ReplayLocks,
+    /// One sender at a time for each commit that `commit_native_change` sends.
+    pub commit_locks: SharedLocks<crate::OutboxId>,
     /// Wake state that lasts across dispatches.
     pub wake: Mutex<crate::dispatch::WakeRuntime>,
+    /// The spaces whose agent was told that they are public and has not written there since. After
+    /// a restart it is told again.
+    pub told_public: Mutex<BTreeSet<SpaceId>>,
+    /// When the pending quorum wakes are read next (§6.6).
+    pub quorum: Mutex<crate::quorum::QuorumClock>,
     /// The adopted WebAuthn verifier, when the deployment supplies one (§4.11).
     pub webauthn: std::sync::OnceLock<Arc<dyn rtk_identity::WebAuthnVerifier + Send + Sync>>,
+    /// Where the log of each partner org is read, with the entry it was made for (§18.1).
+    pub partner_sources:
+        Mutex<BTreeMap<rtk_types::OrgId, (crate::provision::Connection, crate::KtSource)>>,
+    /// The partners' brokers this process compared its state with (`crate::sequencer`).
+    pub partners_compared: Mutex<std::collections::BTreeSet<rtk_proto::BrokerId>>,
+    /// Those that answered and refused their feeds, when they were last asked.
+    pub partners_unfed: Mutex<std::collections::BTreeSet<rtk_proto::BrokerId>>,
+    /// How far a round about each space of a partner's got, where it ended before it was through.
+    pub partners_reached: Mutex<BTreeMap<rtk_proto::BrokerId, SpaceId>>,
+    /// Timers due before this instant were missed during downtime (§6.10).
+    pub opened_at: Timestamp,
 }
 
 impl Inner {
@@ -167,14 +202,48 @@ pub struct Endpoint {
 pub(crate) struct Ctx<'a> {
     pub inner: &'a Inner,
     pub tx: &'a Tx<'a>,
+    /// The time to judge by: this device's own, or an item's while that is judged at the time the
+    /// sequencer gave it.
     pub now: Timestamp,
+    /// This device's own time, whatever `now` is.
+    pub clock: Timestamp,
     pub rng: &'a mut dyn Rng,
     /// Publish a startup transition only after its corresponding database transaction commits.
     pub startup_change: std::cell::Cell<Option<StartupState>>,
     pub delegate: Option<Arc<crate::DelegateContext>>,
+    /// Set where this endpoint passes over what may be a control of a space's state for a reason of
+    /// its own: it could not read it, or does not know the key it was signed with. Other members may
+    /// have applied it.
+    pub unjudged: std::cell::Cell<bool>,
+    /// Whether waiting items may be tried now ([`crate::receive::retry_waiting`]).
+    pub waiting: std::cell::Cell<crate::receive::Waiting>,
 }
 
 impl Ctx<'_> {
+    /// Isolate each independent recovery item. Snapshot keys before modifying rows
+    /// so a failed decode or write cannot undo other work or skip the next key.
+    pub(crate) fn recover_records(
+        &mut self,
+        kind: &'static str,
+        mut recover: impl FnMut(&mut Self, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let keys = self
+            .tx
+            .raw()
+            .prepare("SELECT key FROM sdk_records WHERE kind=?1 ORDER BY key")?
+            .query_map([kind], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for key in keys {
+            self.tx.raw().execute_batch("SAVEPOINT recover_record")?;
+            if let Err(error) = recover(self, &key) {
+                self.tx.raw().execute_batch("ROLLBACK TO recover_record")?;
+                tracing::warn!(kind, outcome = %error.outcome(), "endpoint record remains held");
+            }
+            self.tx.raw().execute_batch("RELEASE recover_record")?;
+        }
+        Ok(())
+    }
+
     /// The installed identity, or `not-admitted` before enrollment completes.
     pub fn identity(&self) -> Result<Identity> {
         self.tx
@@ -248,18 +317,82 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
     let mut ids: BTreeSet<CapabilityId> = rtk_proto::mandatory()
         .map(|def| def.capability_id())
         .collect();
-    for extra in ["space.direct", "locator", "register"] {
+    for extra in [
+        "space.direct",
+        rtk_types::capabilities::SPACE_TRANSPARENT,
+        "locator",
+        "register",
+        "link.l0",
+        "link.l1",
+        "link.l2",
+        // Every member can inspect and end an L3 link; only a gateway serves one.
+        "link.l3",
+    ] {
         if let Some(def) = rtk_types::capabilities::lookup(extra)
             && !def.is_withdrawn()
         {
             ids.insert(def.capability_id());
         }
     }
-    #[cfg(feature = "gateway")]
-    if let Some(def) = rtk_types::capabilities::lookup("link.l3") {
+    // The media processes a call needs exist only on Unix.
+    #[cfg(all(unix, feature = "calls"))]
+    if let Some(def) = rtk_types::capabilities::lookup("call.sframe") {
         ids.insert(def.capability_id());
     }
     ids
+}
+
+/// Install `identity` as this device's own, and record its principal's device set where none is held.
+pub(crate) fn install(
+    ctx: &Ctx<'_>,
+    identity: &Identity,
+    proof: Option<facts::KtProof>,
+) -> Result<()> {
+    let certificate = identity
+        .certificate
+        .verify(&identity.certificate_signer)?
+        .clone();
+    if certificate.device != ctx.inner.device
+        || certificate.device_key != ctx.inner.keys().verifying_key()
+    {
+        return Err(SdkError::Outcome(Outcome::SignatureInvalid));
+    }
+    let credential = crate::trust::verify_credential(
+        ctx.tx,
+        &ctx.inner.trust,
+        &identity.credential,
+        &identity.authority,
+        ctx.now,
+    )?;
+    if credential.principal_id != certificate.principal {
+        return Err(SdkError::Outcome(Outcome::NotAdmitted));
+    }
+    if proof.is_some() && ctx.tx.exists(kind::SINGLETON, IDENTITY)? {
+        let existing = ctx.identity()?;
+        if existing != *identity {
+            return Err(Outcome::PolicyDenied.into());
+        }
+    }
+    let sponsored = proof.is_some();
+    let facts = PrincipalFacts {
+        credential: identity.credential.clone(),
+        authority: identity.authority.clone(),
+        chain: vec![facts::ChainEntry {
+            certificate: identity.certificate.clone(),
+            signer: identity.certificate_signer,
+        }],
+        recovery_key: None,
+        recovery_binding: None,
+        recovery_changes: Vec::new(),
+        kt: proof.into_iter().collect(),
+        removals: Vec::new(),
+        rotations: Vec::new(),
+    };
+    match facts::load(ctx.tx, credential.principal_id)? {
+        Some(_) if !sponsored => {}
+        _ => facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?,
+    }
+    ctx.tx.put(kind::SINGLETON, IDENTITY, identity)
 }
 
 impl Endpoint {
@@ -273,7 +406,16 @@ impl Endpoint {
     /// Open a committed device or finish an interrupted first creation. A missing database
     /// never authorizes replacement of an already published device key.
     pub async fn open_or_create(store: EndpointStore, config: EndpointConfig) -> Result<Endpoint> {
-        Self::initialize(store, config, true).await
+        let endpoint = Self::initialize(store, config, true).await?;
+        endpoint.recover().await?;
+        Ok(endpoint)
+    }
+
+    /// What a stopped process left unfinished: reserved budgets, and handling attempts whose
+    /// handler died with it (§10.1).
+    async fn recover(&self) -> Result<()> {
+        self.recover_monetary_budgets().await?;
+        self.run_changed(crate::handling::recover).await
     }
 
     async fn initialize(
@@ -446,8 +588,11 @@ impl Endpoint {
             })?
             .await??;
         let endpoint = Endpoint::assemble(db, keys, device, config, startup);
-        endpoint.recover_monetary_budgets().await?;
-        endpoint.run_changed(crate::handling::recover).await?;
+        let regressed = endpoint
+            .run(|ctx| crate::contradiction::held(ctx.tx))
+            .await?;
+        endpoint.set_regressed(regressed);
+        endpoint.recover().await?;
         Ok(endpoint)
     }
 
@@ -459,6 +604,7 @@ impl Endpoint {
         startup: StartupState,
     ) -> Endpoint {
         let (changes, _) = watch::channel(0);
+        let opened_at = config.clock.now();
         Endpoint {
             pool: config.pool,
             delegate: None,
@@ -479,12 +625,35 @@ impl Endpoint {
                 retirement_overdue: std::sync::atomic::AtomicBool::new(false),
                 verified_egress: Mutex::new(BTreeMap::new()),
                 regressed: std::sync::atomic::AtomicBool::new(false),
+                clock_ahead: std::sync::atomic::AtomicI64::new(0),
+                read_to_end: Default::default(),
+                duplicate: std::sync::atomic::AtomicBool::new(false),
                 effect_locks: Default::default(),
                 evidence_locks: Default::default(),
+                commit_locks: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
+                told_public: Default::default(),
+                quorum: Default::default(),
                 webauthn: std::sync::OnceLock::new(),
+                partner_sources: Default::default(),
+                partners_compared: Default::default(),
+                partners_unfed: Default::default(),
+                partners_reached: Default::default(),
+                opened_at,
             }),
         }
+    }
+
+    /// How far this machine's clock is from the broker's and whether it is ahead, when that is more
+    /// than the minute members allow each other: what this device dates is refused then, and what
+    /// others say looks stale or not yet valid to it.
+    pub fn clock_difference(&self) -> Option<(DurationMs, bool)> {
+        let ahead = self
+            .inner
+            .clock_ahead
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let by = DurationMs::from_millis(ahead.unsigned_abs());
+        (by > rtk_types::defaults::CLOCK_LEAD).then_some((by, ahead > 0))
     }
 
     /// Supply the adopted WebAuthn verifier that checks passkey assertions (§4.11). Without
@@ -498,6 +667,25 @@ impl Endpoint {
             .webauthn
             .set(verifier)
             .map_err(|_| SdkError::Outcome(Outcome::CasConflict))
+    }
+
+    pub(crate) async fn duplicate_held(&self) -> Result<bool> {
+        let inner = self.inner.clone();
+        self.pool
+            .submit(move || inner.db.txn(|tx| inner.is_duplicate(tx)))?
+            .await?
+    }
+
+    /// §4.4. Stop all handles immediately, including when persisting the hold fails.
+    pub(crate) async fn hold_duplicate(&self) -> Result<()> {
+        let inner = self.inner.clone();
+        inner
+            .duplicate
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.notify();
+        self.pool
+            .submit(move || inner.db.txn(|tx| tx.put(kind::SINGLETON, DUPLICATE, &true)))?
+            .await?
     }
 
     /// Run `apply` in one endpoint transaction on the compute pool. Closure errors roll back;
@@ -549,9 +737,32 @@ impl Endpoint {
         self.inner.keys().verifying_key()
     }
 
+    /// The transparency log this endpoint pins.
+    pub fn kt_trust(&self) -> &crate::KtTrust {
+        &self.inner.trust.kt
+    }
+
     /// The decision time now.
     pub fn now(&self) -> Timestamp {
         self.inner.clock.now()
+    }
+
+    /// Wait until this device's clock has reached `date`, from which on something counts that another
+    /// machine signed for this one. The two clocks may differ by a minute; one that is further
+    /// behind is refused, and says so.
+    pub(crate) async fn reach(&self, date: Timestamp) -> Result<()> {
+        loop {
+            let now = self.now();
+            if date <= now {
+                return Ok(());
+            }
+            if date.is_ahead_of(now) {
+                return Err(SdkError::ClocksApart);
+            }
+            // In short steps, so that a clock that is set right meanwhile is noticed.
+            let left = date.saturating_since(now).as_millis().min(500);
+            tokio::time::sleep(std::time::Duration::from_millis(left)).await;
+        }
     }
 
     /// Share the endpoint's injected clock with public service drivers, without retaining
@@ -625,52 +836,59 @@ impl Endpoint {
     /// principal's credential. Both are checked against this device's key and the pinned roots,
     /// and the principal's own device set is recorded as authenticated facts.
     pub async fn install_identity(&self, identity: Identity) -> Result<()> {
-        let device = self.inner.device;
-        let key = self.device_key();
-        self.run_changed(move |ctx| {
-            let certificate = identity
-                .certificate
-                .verify(&identity.certificate_signer)?
-                .clone();
-            if certificate.device != device || certificate.device_key != key {
-                return Err(SdkError::Outcome(Outcome::SignatureInvalid));
-            }
-            let credential = crate::trust::verify_credential(
-                ctx.tx,
-                &ctx.inner.trust,
-                &identity.credential,
-                &identity.authority,
-                ctx.now,
-            )?;
-            if credential.principal_id != certificate.principal {
-                return Err(SdkError::Outcome(Outcome::NotAdmitted));
-            }
-            let facts = PrincipalFacts {
-                credential: identity.credential.clone(),
-                authority: identity.authority.clone(),
-                chain: vec![facts::ChainEntry {
-                    certificate: identity.certificate.clone(),
-                    signer: identity.certificate_signer,
-                }],
-                recovery_key: None,
-                recovery_binding: None,
-                recovery_changes: Vec::new(),
-                kt: Vec::new(),
-                removals: Vec::new(),
-                rotations: Vec::new(),
-            };
-            match facts::load(ctx.tx, credential.principal_id)? {
-                Some(_) => {}
-                None => facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?,
-            }
-            ctx.tx.put(kind::SINGLETON, IDENTITY, &identity)?;
-            Ok(())
-        })
-        .await?;
+        self.install_enrollment(identity, None).await
+    }
+
+    /// Install a device-code or parent-ticket certificate, or one the org's enrollment service
+    /// admitted for an agent the org manages (§4.2). The authority
+    /// confirmation travels with the exact principal lookup and pinned log checkpoint.
+    pub async fn install_sponsored_identity(
+        &self,
+        certificate: Signed<DeviceCertificate>,
+        credential: Signed<PrincipalCredential>,
+        authority: IdentityAuthorityKeyCertificate,
+        proof: facts::KtProof,
+    ) -> Result<()> {
+        let entry = &proof.lookup.entry;
+        if !entry.credentials.contains(&credential.statement) {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        let signer = match certificate.statement.admitted_by {
+            Admitter::Device(id) if id != certificate.statement.device => entry
+                .sponsored_admission()
+                .map(|admission| admission.statement.signer),
+            Admitter::OrgEnrollment(org) if org == credential.statement.org => Some(authority.key),
+            _ => None,
+        }
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+        self.install_enrollment(
+            Identity {
+                certificate,
+                credential,
+                certificate_signer: signer,
+                authority,
+            },
+            Some(proof),
+        )
+        .await
+    }
+
+    async fn install_enrollment(
+        &self,
+        identity: Identity,
+        proof: Option<facts::KtProof>,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| install(ctx, &identity, proof))
+            .await?;
+        self.enrolled();
+        Ok(())
+    }
+
+    /// This endpoint has an identity now.
+    pub(crate) fn enrolled(&self) {
         if self.startup_state() == StartupState::NotEnrolled {
             self.set_startup(StartupState::Normal);
         }
-        Ok(())
     }
 
     /// The installed identity.
@@ -682,6 +900,7 @@ impl Endpoint {
     /// chain from KT, with KT inclusion evidence for its devices). The chain is append-only: a
     /// shorter or diverging chain than the one recorded is refused.
     pub async fn record_principal(&self, facts: PrincipalFacts) -> Result<()> {
+        let org = facts.credential.statement.org;
         self.run_changed(
             move |ctx| match facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts) {
                 Ok(()) => {
@@ -689,11 +908,7 @@ impl Endpoint {
                     Ok(Ok(()))
                 }
                 Err(SdkError::Kt(rtk_kt::KtError::Contradicted)) => {
-                    let (left, right) = ctx
-                        .tx
-                        .get(kind::SINGLETON, b"kt-contradiction")?
-                        .ok_or(SdkError::Invalid("KT contradiction without evidence"))?;
-                    crate::transparency::record_conflict(ctx, left, right)?;
+                    crate::transparency::conflict_found(ctx, org)?;
                     Ok(Err(Outcome::PolicyDenied))
                 }
                 Err(error) => Err(error),
@@ -755,30 +970,13 @@ impl Endpoint {
         consistency: Vec<u8>,
     ) -> Result<()> {
         self.run_changed(move |ctx| {
-            let trust = &ctx.inner.trust.kt;
-            let previous = crate::verification::known_kt_head(ctx.tx)?;
-            if let Some((left, right)) =
-                crate::verification::kt_conflict(ctx.tx, trust, &checkpoint, ctx.now)?
-            {
-                crate::transparency::record_conflict(ctx, left, right)?;
-                return Ok(Err(Outcome::PolicyDenied));
-            }
+            let log = crate::partner::OrgLog::own(&ctx.inner.trust);
             let max_age = rtk_types::defaults::KT_MAX_STALENESS;
-            let verified = rtk_kt::evaluate_freshness(
-                &checkpoint,
-                previous.as_ref(),
-                &consistency,
-                &trust.witnesses,
-                ctx.now,
-                max_age,
-                &trust.origin,
-                &trust.log_key,
-            )?;
-            if let rtk_kt::KtFreshness::Contradicted { left, right } = &verified {
-                crate::transparency::record_conflict(ctx, left.clone(), right.clone())?;
+            let Some(head) =
+                crate::transparency::judge_checkpoint(ctx, &log, &checkpoint, &consistency)?
+            else {
                 return Ok(Err(Outcome::PolicyDenied));
-            }
-            let head = verified.require_fresh(ctx.now)?;
+            };
             let mut marks = facts::marks(ctx.tx)?;
             marks.kt = Some(rtk_proto::KtTreeHead {
                 tree_size: head.head().size,
@@ -791,10 +989,9 @@ impl Endpoint {
             ));
             marks.kt_witnesses = head.counted() as u64;
             facts::put_marks(ctx.tx, &marks)?;
-            ctx.tx
-                .put(kind::SINGLETON, b"verified-kt-checkpoint", &checkpoint)?;
-            ctx.tx
-                .put(kind::SINGLETON, crate::verification::KT_NOTE, &checkpoint)?;
+            crate::verification::keep_verified(ctx.tx, &log, &checkpoint)?;
+            crate::verification::witnessed(ctx.tx, marks.kt_witnesses)?;
+            crate::verification::judge_waiting(ctx)?;
             crate::receive::retry_waiting(ctx)?;
             Ok(Ok(()))
         })
@@ -810,7 +1007,7 @@ impl Endpoint {
         admission: Signed<rtk_identity::CommitterAdmission>,
     ) -> Result<()> {
         self.run_changed(move |ctx| {
-            facts::record_committer_admission(ctx, admission)?;
+            facts::record_committer_admission(ctx, ctx.now, admission)?;
             crate::receive::retry_waiting(ctx)
         })
         .await
@@ -854,24 +1051,37 @@ impl Endpoint {
 }
 
 impl Inner {
+    fn is_duplicate(&self, tx: &Tx<'_>) -> Result<bool> {
+        Ok(self.duplicate.load(std::sync::atomic::Ordering::Acquire)
+            || tx.get::<bool>(kind::SINGLETON, DUPLICATE)? == Some(true))
+    }
+
     pub(crate) fn maintain_disclosure_details(&self) -> Result<()> {
         rtk_env::failpoint!("endpoint.maintain_disclosure_details")?;
         let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
         crate::ledger_retention::maintain(self, self.clock.now(), &mut **rng)
     }
     pub(crate) fn transact<T>(&self, apply: impl FnOnce(&mut Ctx<'_>) -> Result<T>) -> Result<T> {
-        let now = self.clock.now();
         let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
+        // Read only once it is this transaction's turn: what the one before it stored would
+        // otherwise be dated after `now`, and fresh authority would count as stale.
+        let now = self.clock.now();
         let durable_generation = std::cell::Cell::new(None);
         let startup_change = std::cell::Cell::new(None);
         let result = self.db.txn(|tx| {
+            if self.is_duplicate(tx)? {
+                return Err(Outcome::DeviceDuplicate.into());
+            }
             let mut ctx = Ctx {
                 inner: self,
                 tx,
                 now,
+                clock: now,
                 rng: &mut **rng,
                 startup_change: std::cell::Cell::new(None),
                 delegate: None,
+                unjudged: std::cell::Cell::new(false),
+                waiting: std::cell::Cell::default(),
             };
             // Bounded cleanup participates in ordinary endpoint activity, including reads
             // after an offline interval. No expired backup remains an idempotency response.
@@ -935,7 +1145,6 @@ pub(crate) fn catch_up_counter(keystore: &dyn KeyStore, generation: u64) -> Resu
 }
 
 fn install_operations(registry: &mut OperationRegistry) -> Result<()> {
-    #[cfg(feature = "gateway")]
     registry.register(rtk_policy::OperationDescriptor::new(
         crate::GATEWAY_READ,
         "rtk-sdk.gateway-read/1",
@@ -971,5 +1180,5 @@ fn install_operations(registry: &mut OperationRegistry) -> Result<()> {
         }
         registry.register(descriptor)?;
     }
-    Ok(())
+    crate::links::register_operations(registry)
 }

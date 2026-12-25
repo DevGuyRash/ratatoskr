@@ -16,12 +16,6 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 pub struct TicketCredential(Zeroizing<[u8; 16]>);
-/// A reserved ticket's ciphertext may be opened locally while approval is pending. This
-/// response is not an admission or a Welcome, and a different device cannot claim it.
-pub struct PendingTicket {
-    pub redemption: Redemption,
-    pub ciphertext: Vec<u8>,
-}
 impl TicketCredential {
     pub fn generate(rng: &mut dyn Rng) -> Self {
         let mut b = Zeroizing::new([0; 16]);
@@ -44,7 +38,8 @@ impl TicketCredential {
     pub fn expose_for_redemption(&self) -> Zeroizing<String> {
         Zeroizing::new(data_encoding::BASE64URL_NOPAD.encode(self.0.as_ref()))
     }
-    pub(crate) fn hash(&self) -> [u8; 32] {
+    /// What a broker keeps of the credential.
+    pub fn hash(&self) -> [u8; 32] {
         sha256(self.0.as_ref())
     }
     pub(crate) fn matches(&self, hash: &[u8; 32]) -> bool {
@@ -65,6 +60,10 @@ pub struct OpenedTicket {
     pub content: Zeroizing<Vec<u8>>,
 }
 const TICKET_PREFIX: &[u8] = b"rtk-link-ticket/1\n";
+/// What follows the credential in a ticket box's plaintext.
+pub(crate) fn content_of(plain: &[u8]) -> Option<&[u8]> {
+    plain.strip_prefix(TICKET_PREFIX)?.get(16..)
+}
 /// Run on ComputePool. The credential is generated here and is never exported in the URL.
 pub fn seal_box(
     fragment: &crate::urls::Fragment,
@@ -97,7 +96,7 @@ pub fn seal_box(
     })
 }
 /// Open locally after a non-consuming POST fetch. Only decryption of the complete signed
-/// container releases the bearer credential needed by LinkStore::begin_ticket.
+/// container releases the bearer credential needed by LinkStore::reserve_ticket.
 pub fn open_box(
     ciphertext: &[u8],
     fragment: &crate::urls::Fragment,
@@ -163,14 +162,32 @@ impl Redemption {
             .verify(&signed.statement.public_key)
             .map_err(|_| not_admitted())
     }
+    /// The exchange a redemption opens between its device and the link's creator.
+    pub fn exchange(&self) -> Result<RequestId> {
+        let digest = rtk_proto::tagged_digest("ratatoskr.link.redemption-exchange/1", self)?;
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        Ok(RequestId::from_bytes(id))
+    }
     pub fn context(&self, declaration: &Declaration) -> AdmissionContext {
         AdmissionContext::Ticket {
             link: self.link,
+            verb: declaration.verb,
             space: target_space(declaration),
+            principal: self.principal,
+            device: self.device,
             key: self.public_key.to_bytes(),
             key_package: self.key_package,
         }
     }
+}
+/// What a redeemer's join-consent names: this redemption of a link declared like this. An Add
+/// under the consent is then bound to both (§4.3, §13.8).
+pub fn consent_digest(d: &Declaration, redemption: &Redemption) -> Result<[u8; 32]> {
+    Ok(rtk_proto::tagged_digest(
+        "ratatoskr.link.join-consent/1",
+        &(d, redemption),
+    )?)
 }
 pub fn target_space(d: &Declaration) -> SpaceId {
     match d.join_target {
@@ -206,13 +223,14 @@ impl TicketGrant {
 /// as its own MLS boundary.
 pub fn approve_join(
     d: &Declaration,
-    redemption: &Redemption,
+    redemption: &Signed<Redemption>,
     request: &AdmissionRequest,
     policy: &EndpointAdmissionPolicy,
     ceremony: Option<&VerifiedCeremony>,
     verified_projection: Option<[u8; 32]>,
     now: Timestamp,
 ) -> Result<TicketGrant> {
+    let redemption = Redemption::verify(redemption)?;
     if d.verb != LinkVerb::JoinGuest
         || redemption.link != d.link
         || now >= d.expiry
@@ -223,6 +241,7 @@ pub fn approve_join(
         || Some(request.key_package_ref) != redemption.key_package
         || !matches!(request.lock, MembershipLock::None)
         || request.committer.statement.right != rtk_identity::AdmissionRight::Invite
+        || request.committer.statement.committer_principal != d.creator
     {
         return Err(not_admitted());
     }
@@ -244,6 +263,9 @@ pub fn approve_join(
     }
     rtk_identity::validate_add_commit(request, policy, now)?;
     let consent = request.join_consent.clone().ok_or_else(not_admitted)?;
+    if consent.consent().redemption != Some(consent_digest(d, redemption)?) {
+        return Err(not_admitted());
+    }
     Ok(TicketGrant {
         redemption: redemption.clone(),
         expiry: d.expiry.min(consent.expiry()),
@@ -339,9 +361,39 @@ pub fn approve_enrollment(
             now,
         )?;
     }
+    enrollment_grant(d, redemption, d.expiry.min(approval.expiry))
+}
+/// The creator's decision to hand the org's ticket for an agent it manages to the device that
+/// redeemed the link. The org's enrollment service is the admitting device (§4.2) and checks the
+/// ticket itself, so all the creator answers for is which device gets it.
+pub fn approve_handover(
+    d: &Declaration,
+    redemption: &Redemption,
+    ceremony: Option<&VerifiedCeremony>,
+    now: Timestamp,
+) -> Result<TicketGrant> {
+    if d.verb != LinkVerb::Enroll || redemption.link != d.link || now >= d.expiry {
+        return Err(not_admitted());
+    }
+    if d.approve_on_redeem {
+        require_ceremony(
+            ceremony,
+            &redemption.context(d),
+            CeremonyClass::ApproveOnRedeem,
+            d.creator,
+            now,
+        )?;
+    }
+    enrollment_grant(d, redemption, d.expiry)
+}
+fn enrollment_grant(
+    d: &Declaration,
+    redemption: &Redemption,
+    expiry: Timestamp,
+) -> Result<TicketGrant> {
     Ok(TicketGrant {
         redemption: redemption.clone(),
-        expiry: d.expiry.min(approval.expiry),
+        expiry,
         declaration_digest: rtk_proto::tagged_digest("ratatoskr.link.grant/1", d)?,
         source_space: d.space,
         consent: None,

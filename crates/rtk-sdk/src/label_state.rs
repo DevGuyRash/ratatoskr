@@ -103,6 +103,8 @@ fn cached_inputs(
     );
     let facts =
         crate::runtime_facts::facts(ctx, &declarations, &record.policy, &input, &inventory)?;
+    #[cfg(feature = "calls")]
+    let facts = crate::calls::label_facts(ctx, record.space, facts)?;
     let mut from = rtk_types::Timestamp::UNIX_EPOCH;
     let mut until = None;
     let mut boundary = |at: rtk_types::Timestamp| {
@@ -145,9 +147,9 @@ fn cached_inputs(
         .scan::<crate::StandingPath>("standing-plaintext-path", record.space.as_bytes())?
     {
         boundary(path.expires);
-        if let Some(join) = path.join {
-            boundary(join.expires_at);
-        }
+    }
+    for link in record.policy.live_join_links(ctx.now) {
+        boundary(link.expiry);
     }
     let cached = CachedInputs {
         generation: record.policy.generation,
@@ -176,17 +178,8 @@ pub(crate) fn record_admission(
     certificate: &DeviceCertificate,
     epoch: u64,
     path: &str,
-    admitted_at: rtk_types::Timestamp,
 ) -> Result<()> {
-    let value = provenance(
-        ctx,
-        record.space,
-        &record.policy,
-        certificate,
-        epoch,
-        path,
-        admitted_at,
-    )?;
+    let value = provenance(ctx, record.space, &record.policy, certificate, epoch, path)?;
     // A re-admission after removal starts a new provenance at the new epoch. Existing leaves
     // keep their original provenance even if policy or a join link has since changed.
     ctx.tx.put(
@@ -195,6 +188,9 @@ pub(crate) fn record_admission(
         &value,
     )
 }
+/// How a device came in (§3.5, input 2). `policy` is the one its Add left, which names the join
+/// link a guest came by. A link that admitted it without comparing codes marks it. One that was
+/// merely live meanwhile does not: it was not this device's way in.
 fn provenance(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -202,29 +198,18 @@ fn provenance(
     certificate: &DeviceCertificate,
     epoch: u64,
     path: &str,
-    admitted_at: rtk_types::Timestamp,
 ) -> Result<AdmissionProvenance> {
     let enrollment_host = matches!(
         certificate.admitted_by,
         rtk_proto::Admitter::OrgEnrollment(_)
     );
-    let independent = admission_policy(policy) == AdmissionPolicy::HostIndependent
-        && !ctx
-            .tx
-            .scan::<crate::StandingPath>("standing-plaintext-path", space.as_bytes())?
-            .iter()
-            .any(|(_, path)| {
-                !path.revoked
-                    && admitted_at < path.expires
-                    && path
-                        .join
-                        .as_ref()
-                        .is_some_and(|join| !join.approve_on_redeem)
-            });
+    let guest = policy.guest(certificate.principal);
+    let independent = crate::auto_admit::admission(policy, &host_parties(ctx, space, policy)?)
+        == AdmissionPolicy::HostIndependent;
     Ok(AdmissionProvenance::new(
         rtk_labels::Epoch(epoch),
-        path.into(),
-        independent,
+        guest.map_or_else(|| path.into(), |guest| format!("join link {}", guest.link)),
+        independent && guest.is_none_or(|guest| guest.approved),
         enrollment_host,
     ))
 }
@@ -233,14 +218,7 @@ pub(crate) fn record_creator(
     record: &SpaceRecord,
     certificate: &DeviceCertificate,
 ) -> Result<()> {
-    record_admission(ctx, record, certificate, 0, "creator", ctx.now)
-}
-fn admission_policy(policy: &SpacePolicy) -> AdmissionPolicy {
-    if policy.policy.join_mode == rtk_proto::JoinMode::AutoAdmit {
-        AdmissionPolicy::Open
-    } else {
-        policy.labels.admission
-    }
+    record_admission(ctx, record, certificate, 0, "creator")
 }
 // PRD §3.5/§7.5: per-member current assertions are replaced by authenticated
 // sequenced publications. A rejoin snapshot can add observations, never retract local ones.
@@ -282,6 +260,19 @@ pub(crate) fn host_parties(
     space: SpaceId,
     policy: &SpacePolicy,
 ) -> Result<BTreeSet<rtk_types::OperatingParty>> {
+    let mut parties = stated_host_parties(ctx, space, policy)?;
+    for observed in member_host_parties(ctx, space)?.into_values() {
+        parties.extend(observed);
+    }
+    Ok(parties)
+}
+/// Who the host is by the space's policy and by operator statements the broker signed, without
+/// what single members say about it.
+pub(crate) fn stated_host_parties(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    policy: &SpacePolicy,
+) -> Result<BTreeSet<rtk_types::OperatingParty>> {
     let mut parties = policy.labels.host_parties.clone();
     parties.extend(
         ctx.tx
@@ -293,9 +284,6 @@ pub(crate) fn host_parties(
             .get::<BTreeSet<rtk_types::OperatingParty>>("label-operator-parties", b"broker")?
             .unwrap_or_default(),
     );
-    for observed in member_host_parties(ctx, space)?.into_values() {
-        parties.extend(observed);
-    }
     Ok(parties)
 }
 pub(crate) fn inputs(
@@ -306,7 +294,7 @@ pub(crate) fn inputs(
     epoch: u64,
     declarations: &[rtk_labels::inventory::SequencedDeclaration],
 ) -> Result<LabelInputs> {
-    let marks = crate::facts::marks(ctx.tx)?;
+    let marks = crate::facts::marks_in(ctx, space)?;
     let present: BTreeSet<_> = certificates.iter().map(|c| c.device).collect();
     let inventories: Vec<_> = declarations
         .iter()
@@ -329,7 +317,7 @@ pub(crate) fn inputs(
             {
                 // A creation preview uses the exact rule materialization will record, without
                 // inventing historical facts for an already existing space or a remote member.
-                provenance(ctx, space, policy, certificate, 0, "creator", ctx.now)?
+                provenance(ctx, space, policy, certificate, 0, "creator")?
             }
             None => AdmissionProvenance::new(
                 rtk_labels::Epoch(epoch),
@@ -375,7 +363,7 @@ pub(crate) fn inputs(
         crate::egress::standing(ctx, space, &host_parties)?;
     Ok(LabelInputs {
         broker_readable: policy.policy.confidentiality == rtk_types::Confidentiality::Transparent,
-        admission: admission_policy(policy),
+        admission: crate::auto_admit::admission(policy, &host_parties),
         join_links,
         roster,
         plaintext_services,
@@ -383,8 +371,9 @@ pub(crate) fn inputs(
         standing_host_readable_paths,
         host_readable_exports_enabled: policy
             .authority
-            .values()
-            .any(|s| s.statement.rules.host_exports && !s.statement.rules.revoked),
+            .keys()
+            .filter_map(|principal| policy.rules(*principal))
+            .any(|rules| rules.host_exports && !rules.revoked),
         kt: rtk_labels::labels::KtStatus {
             head_at: marks.kt_at,
             max_staleness: policy.kt_max_staleness,
@@ -392,10 +381,7 @@ pub(crate) fn inputs(
             independent_witnesses: marks.kt_witnesses,
         },
         release_trust_independent: crate::conformance::release_verified(ctx.tx)?,
-        member_embedded_sequencer: ctx
-            .tx
-            .get("label-member-embedded", b"current")?
-            .unwrap_or(false),
+        member_embedded_sequencer: crate::operator_labels::embedded(ctx.tx)?,
         operator,
         violated_bounds: BTreeSet::new(),
     })
@@ -478,10 +464,14 @@ pub(crate) fn snapshot(ctx: &Ctx<'_>, space: SpaceId) -> Result<LabelStateSnapsh
             .collect(),
     })
 }
+/// Take over the label state a newcomer is handed. `at` is when the broker sequenced the commit that
+/// added it: every declaration in the state was sequenced by then, so what the members let through
+/// is let through here, whatever this device's own clock says.
 pub(crate) fn accept_snapshot(
     ctx: &Ctx<'_>,
     space: SpaceId,
     snapshot: &LabelStateSnapshot,
+    at: rtk_types::Timestamp,
 ) -> Result<()> {
     if snapshot.admissions.len() > 4096
         || snapshot.host_parties.len() > 4096
@@ -523,7 +513,10 @@ pub(crate) fn accept_snapshot(
         }
         let key = crate::evidence::historical_signer_in(&facts, d.statement.device, d)?;
         d.verify(&key)?;
-        if d.statement.space != space || *seq > record.cursor || d.statement.issued_at > ctx.now {
+        if d.statement.space != space
+            || *seq > record.cursor
+            || d.statement.issued_at > at.saturating_add(crate::governance::CLOCK_SKEW)
+        {
             return Err(Outcome::PolicyDenied.into());
         }
     }
@@ -706,10 +699,49 @@ pub(crate) fn ledger(
 ) -> Result<(rtk_labels::DisclosureLedger, LabelHistory)> {
     let mut history = history(tx, space)?;
     let mut ledger = rtk_labels::DisclosureLedger::new(space);
-    for (index, event) in events(tx, space)?.into_iter().enumerate() {
-        ledger
-            .replay(event, Seq(index as u64 + 1), &mut history)
-            .map_err(refused)?;
+    let events = events(tx, space)?;
+    // The links this endpoint made name the ledger entry of their disclosure and the time their
+    // serving ended; only a space with a link disclosure pays for reading them.
+    let linked = events.iter().any(|event| {
+        matches!(event, EvidenceEvent::Attempt(attempt)
+        if attempt.disclosure().is_some_and(|intent| {
+            matches!(intent.statement.path, rtk_proto::DisclosurePath::Link(_))
+        }))
+    });
+    let links = if linked {
+        crate::links::ledger_links(tx, space)?
+    } else {
+        Default::default()
+    };
+    for (index, event) in events.into_iter().enumerate() {
+        let position = Seq(index as u64 + 1);
+        let link = match &event {
+            EvidenceEvent::Attempt(attempt) => attempt
+                .disclosure()
+                .filter(|intent| {
+                    matches!(intent.statement.path, rtk_proto::DisclosurePath::Link(_))
+                })
+                .and_then(|intent| links.bindings.get(&intent.statement.ledger_id)),
+            _ => None,
+        };
+        match (event, link) {
+            (EvidenceEvent::Attempt(attempt), Some(link)) => ledger.replay_for_exported_object(
+                *attempt,
+                rtk_labels::ledger::ExportedObjectId::Link(*link),
+                position,
+                &mut history,
+            ),
+            (event, _) => ledger.replay(event, position, &mut history),
+        }
+        .map_err(refused)?;
+    }
+    for (link, at) in links.ended {
+        // A link whose disclosure this endpoint's ledger does not hold has nothing to revoke.
+        if let Err(error) =
+            ledger.revoke_exported_object(rtk_labels::ledger::ExportedObjectId::Link(link), at)
+        {
+            tracing::debug!(%link, outcome = %error.outcome(), "link revocation not applied to the ledger");
+        }
     }
     Ok((ledger, history))
 }

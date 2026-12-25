@@ -42,6 +42,8 @@ pub enum AuthorityCategory {
     SequencerGeneration,
     /// 9. KT heads.
     KtHead,
+    /// Org root rotations and declared compromises (§18.6).
+    OrgRoot,
     /// 10. Link revocations and expiries.
     LinkEnd,
     /// 11. Webhook registration removals, bridge detachments, notify registration removals.
@@ -71,6 +73,16 @@ pub enum RevocationTarget {
         space: SpaceId,
         /// The secret.
         handle: SecretHandleId,
+    },
+    /// The generations of a secret up to one: its creator is about to give the next (§7.11
+    /// "rotate").
+    SecretThrough {
+        /// The space it was created in.
+        space: SpaceId,
+        /// The secret.
+        handle: SecretHandleId,
+        /// The last generation that ends.
+        through: Generation,
     },
     /// An external-key role binding.
     ExternalBinding {
@@ -230,6 +242,15 @@ pub enum AuthorityEvent {
         /// The root hash.
         root_hash: [u8; 32],
     },
+    /// A rotation or a declared compromise of a pinned org's root (§18.6), as `rtk-identity`
+    /// encodes it.
+    OrgRoot {
+        /// The org.
+        org: OrgId,
+        /// The statement, which proves itself against the pinned root.
+        #[serde(with = "serde_bytes")]
+        statement: Vec<u8>,
+    },
     /// A link revocation or expiry.
     LinkEnded {
         /// The space the link reaches.
@@ -265,6 +286,15 @@ pub enum AuthorityEvent {
         #[serde(with = "serde_bytes")]
         filter: Vec<u8>,
     },
+    /// A change of the quiet hours the broker applies to a principal's wakes (§11.2).
+    QuietHoursChange {
+        /// The principal.
+        principal: PrincipalId,
+        /// When the principal chose them. The latest choice is in force.
+        at: Timestamp,
+        /// The hours, or none.
+        hours: Option<rtk_types::QuietHours>,
+    },
 }
 
 impl AuthorityEvent {
@@ -286,10 +316,13 @@ impl AuthorityEvent {
             AuthorityEvent::VisibilityChange { .. } => AuthorityCategory::Visibility,
             AuthorityEvent::SequencerGeneration { .. } => AuthorityCategory::SequencerGeneration,
             AuthorityEvent::KtHead { .. } => AuthorityCategory::KtHead,
+            AuthorityEvent::OrgRoot { .. } => AuthorityCategory::OrgRoot,
             AuthorityEvent::LinkEnded { .. } => AuthorityCategory::LinkEnd,
             AuthorityEvent::RegistrationDeclared { .. }
             | AuthorityEvent::RegistrationRemoved { .. } => AuthorityCategory::RegistrationRemoval,
-            AuthorityEvent::ConsentFilterChange { .. } => AuthorityCategory::ConsentFilter,
+            // Both are what a recipient chose to have the broker enforce.
+            AuthorityEvent::ConsentFilterChange { .. }
+            | AuthorityEvent::QuietHoursChange { .. } => AuthorityCategory::ConsentFilter,
         }
     }
 
@@ -303,7 +336,8 @@ impl AuthorityEvent {
                     Scope::Principal(*principal)
                 }
                 RevocationTarget::Principal(principal) => Scope::Principal(*principal),
-                RevocationTarget::Secret { space, .. } => Scope::Space(*space),
+                RevocationTarget::Secret { space, .. }
+                | RevocationTarget::SecretThrough { space, .. } => Scope::Space(*space),
             },
             AuthorityEvent::ControllerSetChange(statement)
             | AuthorityEvent::ControllerVeto(statement) => {
@@ -312,6 +346,7 @@ impl AuthorityEvent {
             AuthorityEvent::DeviceRemoval { principal, .. }
             | AuthorityEvent::CustodianKeyRevocation { principal, .. }
             | AuthorityEvent::ConsentFilterChange { principal, .. }
+            | AuthorityEvent::QuietHoursChange { principal, .. }
             | AuthorityEvent::IdentityRecord { principal, .. } => Scope::Principal(*principal),
             AuthorityEvent::RoleDowngrade { space, .. }
             | AuthorityEvent::PolicyGeneration { space, .. }
@@ -325,7 +360,9 @@ impl AuthorityEvent {
                 VisibilityTarget::Space(space) => Scope::Space(*space),
                 VisibilityTarget::Principal(principal) => Scope::Principal(*principal),
             },
-            AuthorityEvent::KtHead { org, .. } => Scope::Org(*org),
+            AuthorityEvent::KtHead { org, .. } | AuthorityEvent::OrgRoot { org, .. } => {
+                Scope::Org(*org)
+            }
         }
     }
 

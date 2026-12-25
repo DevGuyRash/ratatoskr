@@ -1,6 +1,7 @@
-//! Pure call operations. The daemon authenticates rights/roster, persists decisions,
-//! commits disclosure intents, and publishes announcements before executing media effects.
-use crate::{BuildGate, Error};
+//! Pure call operations (PRD §6.14, §25 B4). The daemon authenticates rights/roster, persists
+//! decisions, commits disclosure intents, and publishes announcements before executing media
+//! effects.
+use crate::Error;
 use rtk_proto::{DisclosedObject, DisclosureIntent, DisclosurePath, LedgerId, RecipientClass};
 use rtk_types::{AttemptId, DeviceId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,14 @@ pub struct SendProfile {
     pub(crate) voice_metadata: bool,
 }
 impl SendProfile {
+    /// The encoder and SDP profile constructed by this component, never a remote claim.
+    pub const fn endpoint_audio() -> Self {
+        Self {
+            constant_bitrate: true,
+            dtx: false,
+            voice_metadata: false,
+        }
+    }
     /// Synthetic fixture only; production profiles must come from SDP validation.
     #[cfg(feature = "test-support")]
     pub const HIDDEN_AUDIO: Self = Self {
@@ -77,6 +86,17 @@ pub struct Authority {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamInstance(pub(crate) u32);
 impl StreamInstance {
+    /// Reserve a strictly newer send-counter range, persisted before key handoff.
+    pub fn next(previous: u32) -> Result<Self, Error> {
+        previous
+            .checked_add(1)
+            .filter(|n| *n < (1 << 24))
+            .map(Self)
+            .ok_or(Error::CounterExhausted)
+    }
+    pub fn generation(self) -> u32 {
+        self.0
+    }
     pub(crate) fn counters(self) -> (u64, u64) {
         let first = (1u64 << 56) + u64::from(self.0) * (1u64 << 32);
         (first, first + u64::from(u32::MAX))
@@ -112,27 +132,7 @@ pub struct StartCall {
 }
 
 impl Call {
-    /// Authorize the call and its requested wake together. The broker/SDK must
-    /// commit the call before publishing this intent, validate targets against the
-    /// authenticated audience, and apply §11's rights, consent, budgets and coalescing
-    /// through `rtk_wake`. A request is not a wake grant or a dispatched model run.
-    pub fn start_with_wake(
-        gate: BuildGate,
-        authority: Authority,
-        request: StartCall,
-        wake: rtk_wake::WakeRequest,
-    ) -> Result<CallStarted, Error> {
-        let call = Self::start(gate, authority, request)?;
-        let wake = CallStartWake {
-            call: call.id,
-            space: call.space,
-            actor: authority.device,
-            request: wake,
-        };
-        Ok(CallStarted { call, wake })
-    }
-
-    pub fn start(gate: BuildGate, authority: Authority, request: StartCall) -> Result<Self, Error> {
+    pub fn start(authority: Authority, request: StartCall) -> Result<Self, Error> {
         let StartCall {
             id,
             space,
@@ -141,7 +141,6 @@ impl Call {
             bandwidth,
             mode,
         } = request;
-        gate.check()?;
         if !authority.start || !roster.contains(&authority.device) {
             return Err(Error::PolicyDenied);
         }
@@ -165,11 +164,21 @@ impl Call {
 
     pub fn join(
         &mut self,
-        gate: BuildGate,
         authority: Authority,
         profile: SendProfile,
     ) -> Result<StreamInstance, Error> {
-        gate.check()?;
+        let stream = StreamInstance::next(self.generation(authority.device))?;
+        self.join_reserved(authority, profile, stream)
+    }
+
+    /// Accept only a freshly reserved range. Failed negotiations may burn ranges;
+    /// a restarted endpoint must never reuse a range handed to an earlier process.
+    pub fn join_reserved(
+        &mut self,
+        authority: Authority,
+        profile: SendProfile,
+        stream: StreamInstance,
+    ) -> Result<StreamInstance, Error> {
         self.require_active()?;
         if !authority.join || !self.roster.contains(&authority.device) {
             return Err(Error::PolicyDenied);
@@ -181,15 +190,13 @@ impl Call {
         if self.participants.len() >= self.cap {
             return Err(Error::ParticipantCap);
         }
-        let generation = self
-            .generations
-            .get(&authority.device)
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .filter(|n| *n < (1 << 24))
-            .ok_or(Error::CounterExhausted)?;
-        let stream = StreamInstance(generation);
+        let generation = stream.0;
+        if generation == 0
+            || generation >= (1 << 24)
+            || generation <= self.generation(authority.device)
+        {
+            return Err(Error::PolicyDenied);
+        }
         self.revision = self.next_revision()?;
         self.generations.insert(authority.device, generation);
         self.participants.insert(authority.device, stream);
@@ -213,6 +220,13 @@ impl Call {
         {
             return Err(Error::PolicyDenied);
         }
+        self.close()
+    }
+
+    /// End the call without anybody's authority over it: its starter is gone, so nobody runs its
+    /// forwarder. The caller has established that from the sequenced record.
+    pub fn close(&mut self) -> Result<(), Error> {
+        self.require_active()?;
         self.revision = self.next_revision()?;
         self.active = false;
         self.participants.clear();
@@ -226,11 +240,9 @@ impl Call {
     /// The driver also updates the space policy/label used for subsequent calls.
     pub fn set_speaking_mode(
         &mut self,
-        gate: BuildGate,
         authority: Authority,
         mode: SpeakingMode,
     ) -> Result<SpeakingModeChange, Error> {
-        gate.check()?;
         self.require_active()?;
         if !authority.administer || !self.roster.contains(&authority.device) {
             return Err(Error::PolicyDenied);
@@ -261,6 +273,12 @@ impl Call {
     pub fn space(&self) -> SpaceId {
         self.space
     }
+    pub fn owner(&self) -> DeviceId {
+        self.owner
+    }
+    pub fn roster(&self) -> &BTreeSet<DeviceId> {
+        &self.roster
+    }
     pub fn cap(&self) -> usize {
         self.cap
     }
@@ -277,6 +295,11 @@ impl Call {
     pub fn participants(&self) -> &BTreeMap<DeviceId, StreamInstance> {
         &self.participants
     }
+    /// The last send-counter range `device` joined with (0 if it never did). A device that lost
+    /// its own record of what it reserved continues after it.
+    pub fn generation(&self, device: DeviceId) -> u32 {
+        self.generations.get(&device).copied().unwrap_or(0)
+    }
     pub fn is_active(&self) -> bool {
         self.active
     }
@@ -288,7 +311,8 @@ impl Call {
         }
     }
 
-    /// Called after an authenticated MLS commit. Returned devices must be disconnected.
+    /// Called after an authenticated MLS commit. Returned devices must be disconnected. A commit
+    /// that removes the starter ends the call: only its daemon runs the forwarder.
     pub fn update_roster(
         &mut self,
         epoch: u64,
@@ -311,6 +335,10 @@ impl Call {
         self.participants.retain(|id, _| roster.contains(id));
         self.roster = roster;
         self.epoch = epoch;
+        if !self.roster.contains(&self.owner) {
+            self.active = false;
+            self.participants.clear();
+        }
         Ok(removed)
     }
 
@@ -349,35 +377,6 @@ impl Call {
                 expiry: None,
             },
         })
-    }
-}
-
-/// One successful call.start decision, to be committed before executing its wake.
-pub struct CallStarted {
-    pub call: Call,
-    pub wake: CallStartWake,
-}
-
-/// Constructed only after call:start and roster authorization. Not a public wire
-/// body: broker callers must authenticate the actor again at their boundary.
-pub struct CallStartWake {
-    call: CallId,
-    space: SpaceId,
-    actor: DeviceId,
-    request: rtk_wake::WakeRequest,
-}
-impl CallStartWake {
-    pub fn call(&self) -> CallId {
-        self.call
-    }
-    pub fn space(&self) -> SpaceId {
-        self.space
-    }
-    pub fn actor(&self) -> DeviceId {
-        self.actor
-    }
-    pub fn request(&self) -> &rtk_wake::WakeRequest {
-        &self.request
     }
 }
 

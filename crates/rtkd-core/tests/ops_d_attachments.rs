@@ -97,3 +97,232 @@ async fn production_blob_transport_seals_uploads_and_the_router_reads_authentica
     drop(runtime);
     server.shutdown().await;
 }
+
+/// A send that arrived while the daemon waited for its broker, or one that is still on its way.
+fn queued<T: std::fmt::Debug>(response: Response<T>) {
+    assert!(
+        matches!(
+            response.reply,
+            Reply::Completed { .. }
+                | Reply::Reported {
+                    outcome: rtk_types::Outcome::DurablyQueued,
+                    ..
+                }
+        ),
+        "{:?}",
+        response.reply
+    );
+}
+
+fn send(
+    space: rtk_types::SpaceId,
+    key: u8,
+    text: &str,
+    attachments: Vec<AttachmentInput>,
+) -> MessageSendRequest {
+    MessageSendRequest {
+        space,
+        thread: None,
+        text: text.into(),
+        idempotency_key: rtk_types::RequestId::from_bytes([key; 16]),
+        reply_to: None,
+        automatic: None,
+        quote: None,
+        mentions: vec![],
+        role_mentions: Vec::new(),
+        refs: vec![],
+        attachments,
+        wake: rtk_types::WakeLevel::None,
+        wake_targets: vec![],
+        retention: None,
+        burn: None,
+        derivative_policy: None,
+    }
+}
+
+/// The message `text` once the sequencer has delivered it to this endpoint.
+async fn delivered(api: &Api, space: rtk_types::SpaceId, text: &str) -> MessageView {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let found = completed(
+                api.call::<ops::MessageSearch>(&SearchRequest {
+                    space: Some(space),
+                    query: text.into(),
+                    page: PageRequest {
+                        space: Some(space),
+                        cursor: None,
+                        limit: 10,
+                    },
+                })
+                .await,
+            );
+            if let Some(message) = found
+                .items
+                .into_iter()
+                .find(|m| m.text.as_deref() == Some(text))
+            {
+                return message;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the sequencer delivers the send")
+}
+
+async fn read_all(api: &Api, message: rtk_types::MessageRef, size: u64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    while (bytes.len() as u64) < size {
+        let chunk = completed(
+            api.call::<ops::AttachmentRead>(&AttachmentReadRequest {
+                message,
+                index: 0,
+                offset: bytes.len() as u64,
+                length: (size - bytes.len() as u64).min(1 << 20) as u32,
+            })
+            .await,
+        );
+        bytes.extend_from_slice(&chunk.data);
+    }
+    bytes
+}
+
+/// PRD §7.9 and P15: a staged upload and a stored attachment of the same space are each sent
+/// under a fresh key; the stored copy names its source in its lineage, which carries the source's
+/// classes, and another space's attachment is copied only by a managed cross-post.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn staged_uploads_and_same_space_stored_copies_are_sent_under_fresh_keys() {
+    let (state, runtime, server, space, _) = support::broker_runtime().await;
+    let api = Api::start(state.path(), runtime.clone()).await;
+    let bytes: Vec<u8> = (0..(2 * rtk_crypto::CHUNK_SIZE + 4321))
+        .map(|index| (index % 239) as u8)
+        .collect();
+    let upload = TransferId([5; 16]);
+    for (offset, piece) in bytes.chunks(70_000).enumerate() {
+        let offset = (offset * 70_000) as u64;
+        completed(
+            api.call::<ops::BlobWrite>(&BlobWriteRequest {
+                upload,
+                offset,
+                data: piece.to_vec(),
+                complete: offset + piece.len() as u64 == bytes.len() as u64,
+            })
+            .await,
+        );
+    }
+    queued(
+        api.call::<ops::MessageSend>(&send(
+            space,
+            1,
+            "staged upload",
+            vec![AttachmentInput {
+                name: "staged.bin".into(),
+                media_type: "application/octet-stream".into(),
+                source: AttachmentSource::Staged { upload },
+            }],
+        ))
+        .await,
+    );
+    let original = delivered(&api, space, "staged upload").await;
+    assert_eq!(original.attachments[0].name, "staged.bin");
+    assert_eq!(original.attachments[0].size, bytes.len() as u64);
+    assert_eq!(
+        read_all(&api, original.message, bytes.len() as u64).await,
+        bytes
+    );
+
+    queued(
+        api.call::<ops::MessageSend>(&send(
+            space,
+            2,
+            "stored copy",
+            vec![AttachmentInput {
+                name: "copy.bin".into(),
+                media_type: "application/octet-stream".into(),
+                source: AttachmentSource::Stored {
+                    message: original.message,
+                    index: 0,
+                },
+            }],
+        ))
+        .await,
+    );
+    let copy = delivered(&api, space, "stored copy").await;
+    assert_eq!(copy.attachments[0].name, "copy.bin");
+    assert_eq!(
+        read_all(&api, copy.message, bytes.len() as u64).await,
+        bytes
+    );
+    let source = runtime.endpoint().body(original.message).await.unwrap();
+    let copied = runtime.endpoint().body(copy.message).await.unwrap();
+    assert_ne!(
+        source.attachments[0].ciphertext_hash, copied.attachments[0].ciphertext_hash,
+        "a copy is resealed under its own key"
+    );
+    let lineage = completed(
+        api.call::<ops::MessageLineage>(&MessageRequest {
+            message: copy.message,
+        })
+        .await,
+    )
+    .decode()
+    .unwrap();
+    assert!(lineage.derived_from.contains(&original.message));
+
+    // A burned source copies nothing, and says so.
+    runtime.endpoint().burn_local(copy.message).await.unwrap();
+    match api
+        .call::<ops::MessageSend>(&send(
+            space,
+            4,
+            "copy of a burned file",
+            vec![AttachmentInput {
+                name: "burned.bin".into(),
+                media_type: "application/octet-stream".into(),
+                source: AttachmentSource::Stored {
+                    message: copy.message,
+                    index: 0,
+                },
+            }],
+        ))
+        .await
+        .reply
+    {
+        Reply::Reported {
+            outcome: rtk_types::Outcome::TargetBurned,
+            ..
+        } => {}
+        reply => panic!("a burned attachment is not copied: {reply:?}"),
+    }
+
+    let elsewhere = rtk_types::MessageRef {
+        space: rtk_types::SpaceId::from_bytes([9; 16]),
+        ..original.message
+    };
+    match api
+        .call::<ops::MessageSend>(&send(
+            space,
+            3,
+            "copy from another space",
+            vec![AttachmentInput {
+                name: "other.bin".into(),
+                media_type: "application/octet-stream".into(),
+                source: AttachmentSource::Stored {
+                    message: elsewhere,
+                    index: 0,
+                },
+            }],
+        ))
+        .await
+        .reply
+    {
+        Reply::Reported {
+            outcome: rtk_types::Outcome::PolicyDenied,
+            ..
+        } => {}
+        reply => panic!("another space's attachment is not copied by a send: {reply:?}"),
+    }
+    api.close().await;
+    drop(runtime);
+    server.shutdown().await;
+}

@@ -32,12 +32,9 @@ async fn hot_space_move_resumes_after_interruptions_and_restart() {
     tx.append_ciphertext(DedupKey([1; 32]), vec![1])
         .await
         .unwrap();
-    tx.queue_pointer(QueuePointer {
-        recipient: DeviceId::from_bytes([3; 16]),
-        seq: Seq(1),
-    })
-    .await
-    .unwrap();
+    tx.queue_recipients(Seq(1), vec![DeviceId::from_bytes([3; 16])], 128)
+        .await
+        .unwrap();
     tx.set_cursor(DeviceId::from_bytes([3; 16]), Seq(1))
         .await
         .unwrap();
@@ -103,6 +100,12 @@ async fn hot_space_move_resumes_after_interruptions_and_restart() {
     rtk_env::failpoints::remove("sqlite.move_after_retire");
     assert!(source.sequenced(space, lease).await.is_err());
     assert!(target.sequenced(space, lease).await.is_err());
+    for inactive in [&source, &target] {
+        assert!(matches!(
+            inactive.read_register(space, DedupKey([4; 32])).await,
+            Err(StoreError::Fenced)
+        ));
+    }
     drop(router);
     drop(source);
     drop(target);
@@ -180,6 +183,13 @@ async fn hot_space_move_resumes_after_interruptions_and_restart() {
     let source = SqlitePrimaryStore::open(&paths[0]).unwrap();
     let router = SqliteShardRouter::new(vec![source]).unwrap();
     let hot = router.route(space).await.unwrap();
+    assert_eq!(
+        router
+            .read_register(space, DedupKey([4; 32]))
+            .await
+            .unwrap(),
+        Some(vec![4])
+    );
     assert_eq!(
         hot.label_records(space, LabelRecordKind::History, 0, 10)
             .await
@@ -319,7 +329,9 @@ async fn initial_shards_keep_their_routes_when_the_directory_moves() {
             .collect::<Vec<_>>();
         if legacy {
             // Previous releases stored one hash of the absolute path list in every shard.
-            let names = paths
+            // Windows canonical paths carry a verbatim drive prefix in the original layout.
+            let canonical = paths.each_ref().map(|p| std::fs::canonicalize(p).unwrap());
+            let names = canonical
                 .iter()
                 .map(|path| path.to_str().unwrap())
                 .collect::<Vec<_>>();
@@ -535,4 +547,76 @@ async fn move_waits_for_source_wal_cleanup_before_activation() {
                 .any(|w| w == b"source-wal-cleanup-canary")
         );
     }
+}
+
+/// A moved space's route is an absolute path: a copy of the databases must not follow it back
+/// into the ones it was made from.
+#[tokio::test]
+async fn a_copy_of_moved_databases_refuses_to_open_the_originals() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let space = SpaceId::from_bytes([21; 16]);
+    let place = |at: &std::path::Path| {
+        let shared = SqlitePrimaryStore::open(at.join("shared.db")).unwrap();
+        let hot = SqlitePrimaryStore::open(at.join("hot.db")).unwrap();
+        SqliteShardRouter::new(vec![shared])
+            .unwrap()
+            .with_placements(
+                [(
+                    space,
+                    SpacePlacement {
+                        database: Some(hot),
+                        weight: std::num::NonZeroU16::MIN,
+                    },
+                )]
+                .into(),
+            )
+            .unwrap()
+    };
+    let original = dir.path().join("original");
+    std::fs::create_dir(&original).unwrap();
+    let router = place(&original);
+    let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([22; 32]));
+    router
+        .advance_generation(space, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let mut tx = router.sequenced(space, lease).await.unwrap();
+    tx.append_ciphertext(DedupKey([23; 32]), vec![1])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let from = std::fs::canonicalize(&original).unwrap();
+    assert_eq!(
+        SqlitePrimaryStore::open(original.join("shared.db"))
+            .unwrap()
+            .relocated_to(space)
+            .await
+            .unwrap(),
+        Some(from.join("hot.db"))
+    );
+    drop(router);
+    let copy = dir.path().join("copy");
+    std::fs::create_dir(&copy).unwrap();
+    for name in ["shared.db", "hot.db"] {
+        rusqlite::Connection::open(original.join(name))
+            .unwrap()
+            .execute(
+                "VACUUM INTO ?1",
+                [copy.join(name).to_str().unwrap().to_owned()],
+            )
+            .unwrap();
+    }
+    assert!(matches!(
+        place(&copy).read_space_from(space, Seq(0), 1).await,
+        Err(StoreError::Invalid(reason)) if reason.contains("their own paths")
+    ));
+    assert_eq!(
+        place(&original)
+            .read_space_from(space, Seq(0), 1)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }

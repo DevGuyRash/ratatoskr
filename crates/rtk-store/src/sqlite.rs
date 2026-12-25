@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::{Scope, StoreError, StoreResult};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 const CAPACITY: usize = 128;
 const BATCH: usize = 64;
@@ -43,14 +43,17 @@ struct Work {
     run: Box<dyn FnOnce(&Connection) -> Completed + Send>,
     abort: Box<dyn FnOnce() + Send>,
 }
+type Read = Box<dyn FnOnce(&Connection) + Send>;
 struct Owner {
     sender: Option<mpsc::Sender<Work>>,
-    thread: Option<JoinHandle<()>>,
+    reads: Option<mpsc::Sender<Read>>,
+    threads: Vec<JoinHandle<()>>,
 }
 impl Drop for Owner {
     fn drop(&mut self) {
         self.sender.take();
-        if let Some(thread) = self.thread.take() {
+        self.reads.take();
+        for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
     }
@@ -60,8 +63,6 @@ impl Drop for Owner {
 pub(crate) struct Database {
     owner: Arc<Owner>,
     path: Option<std::path::PathBuf>,
-    readers: Arc<Vec<Mutex<Connection>>>,
-    reader_slots: Arc<Semaphore>,
 }
 
 impl Database {
@@ -98,13 +99,36 @@ impl Database {
             .busy_timeout(Duration::from_secs(5))
             .map_err(error)?;
         migrate(&connection)?;
-        let mut readers = Vec::new();
+        let mut owner = Owner {
+            sender: None,
+            reads: None,
+            threads: Vec::new(),
+        };
         if let Some(path) = path {
+            let (tx, rx) = mpsc::channel::<Read>(CAPACITY);
+            owner.reads = Some(tx);
+            let pending = Arc::new(Mutex::new(rx));
             for _ in 0..READERS {
                 let reader = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
                     .map_err(error)?;
                 reader.busy_timeout(Duration::from_secs(5)).map_err(error)?;
-                readers.push(Mutex::new(reader));
+                let pending = pending.clone();
+                owner.threads.push(
+                    std::thread::Builder::new()
+                        .name("rtk-sqlite-reader".into())
+                        .spawn(move || {
+                            loop {
+                                // Only dequeue under the lock. WAL reads run concurrently.
+                                let next = pending
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .blocking_recv();
+                                let Some(read) = next else { break };
+                                read(&reader);
+                            }
+                        })
+                        .map_err(|e| StoreError::Backend(e.to_string()))?,
+                );
             }
         }
         let (sender, receiver) = mpsc::channel(CAPACITY);
@@ -112,14 +136,11 @@ impl Database {
             .name("rtk-sqlite-writer".into())
             .spawn(move || writer(connection, receiver))
             .map_err(|e| StoreError::Backend(e.to_string()))?;
+        owner.sender = Some(sender);
+        owner.threads.push(thread);
         Ok(Self {
-            path: path.map(Path::to_owned),
-            owner: Arc::new(Owner {
-                sender: Some(sender),
-                thread: Some(thread),
-            }),
-            readers: Arc::new(readers),
-            reader_slots: Arc::new(Semaphore::new(READERS)),
+            path: path.map(Path::to_path_buf),
+            owner: Arc::new(owner),
         })
     }
 
@@ -208,27 +229,26 @@ impl Database {
         &self,
         operation: impl FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
     ) -> StoreResult<T> {
-        if self.readers.is_empty() {
+        let Some(reads) = &self.owner.reads else {
             return self.write(Scope::Deployment, operation).await;
-        }
-        let permit = self
-            .reader_slots
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| StoreError::Backend("SQLite writer unavailable".into()))?;
-        let readers = self.readers.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            for reader in readers.iter() {
-                if let Ok(db) = reader.try_lock() {
-                    return operation(&db);
+        };
+        let (reply, response) = oneshot::channel();
+        let unavailable = || StoreError::Backend("SQLite reader unavailable".into());
+        reads
+            .send(Box::new(move |db| {
+                if !reply.is_closed() {
+                    // One snapshot for the whole operation: a space can move, or an entry be
+                    // applied, between two of its statements.
+                    let result = db
+                        .unchecked_transaction()
+                        .map_err(error)
+                        .and_then(|_snapshot| operation(db));
+                    let _ = reply.send(result);
                 }
-            }
-            Err(StoreError::Backend("WAL reader pool unavailable".into()))
-        })
-        .await
-        .map_err(|e| StoreError::Backend(e.to_string()))?
+            }))
+            .await
+            .map_err(|_| unavailable())?;
+        response.await.map_err(|_| unavailable())?
     }
 
     pub async fn session(

@@ -15,6 +15,12 @@ pub struct Package {
     pub name: String,
     pub version: String,
     pub manifest_path: PathBuf,
+    /// Absent for workspace members.
+    pub source: Option<String>,
+    pub license: Option<String>,
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub authors: Vec<String>,
     pub links: Option<String>,
     pub targets: Vec<Target>,
     #[serde(default)]
@@ -248,7 +254,7 @@ pub fn generate(
         );
     }
     let reproducibility =
-        "unproven in this build: inventory is not a double clean-build comparison";
+        "unproven in this build: `cargo xtask reproduce` is the comparison that shows it";
     let postgres_scope = "Isolated CI baseline server, not a production deployment or rtk-testkit's deliberately non-durable process-crash profiles";
     Ok(Inventory {
         lock_sha256: supply::digest(
@@ -266,9 +272,13 @@ pub fn generate(
 /// Query PostgreSQL rather than guessing configuration from defaults. A private Unix socket
 /// and RAII guard contain the probe; no TCP listener or persistent cluster is created.
 pub fn postgres() -> Result<Option<PostgresEvidence>, String> {
+    let bin = std::env::var_os("RTK_PG_BIN")
+        .map(std::path::absolute)
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let tool = |name: &str| {
-        std::env::var_os("RTK_PG_BIN")
-            .map_or_else(|| PathBuf::from(name), |dir| PathBuf::from(dir).join(name))
+        bin.as_ref()
+            .map_or_else(|| PathBuf::from(name), |dir| dir.join(name))
     };
     for name in ["initdb", "pg_ctl", "psql"] {
         if let Err(error) = supply::run(Command::new(tool(name)).arg("--version")) {
@@ -280,7 +290,16 @@ pub fn postgres() -> Result<Option<PostgresEvidence>, String> {
             ));
         }
     }
-    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("pg-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.tempdir().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    rtk_crypto::private_fs::restrict_empty_directory(dir.path()).map_err(|e| e.to_string())?;
     let data = dir.path().join("data");
     supply::run(Command::new(tool("initdb")).arg("-D").arg(&data).args([
         "--username=postgres",
@@ -289,10 +308,21 @@ pub fn postgres() -> Result<Option<PostgresEvidence>, String> {
         "--no-sync",
         "--no-instructions",
     ]))?;
-    let config = format!(
-        "\nlisten_addresses = ''\nunix_socket_directories = '{}'\n",
-        dir.path().display().to_string().replace('\'', "''")
-    );
+    // This setting is a comma-separated list inside a PostgreSQL string.
+    let socket = dir
+        .path()
+        .to_str()
+        .ok_or("PostgreSQL socket path must be UTF-8")?;
+    if socket.contains(',') {
+        return Err("PostgreSQL socket path must name one host and cannot contain commas".into());
+    }
+    #[cfg(windows)]
+    let socket = socket.replace('\\', "/");
+    let quoted = socket
+        .replace('\\', "\\\\")
+        .replace('\'', "''")
+        .replace('"', "\"\"");
+    let config = format!("\nlisten_addresses = ''\nunix_socket_directories = '\"{quoted}\"'\n");
     use std::io::Write;
     std::fs::OpenOptions::new()
         .append(true)
@@ -303,15 +333,31 @@ pub fn postgres() -> Result<Option<PostgresEvidence>, String> {
         data: Some(data.clone()),
         pg_ctl: tool("pg_ctl"),
     };
-    supply::run(
-        Command::new(&guard.pg_ctl)
-            .arg("-D")
-            .arg(&data)
-            .arg("-l")
-            .arg(dir.path().join("server.log"))
-            .args(["-w", "-t", "30", "start"]),
-    )?;
-    let output = supply::run(Command::new(tool("psql")).arg("--host").arg(dir.path()).args([
+    // A Windows postmaster can inherit output pipes. Wait for pg_ctl itself.
+    let log = dir.path().join("server.log");
+    let diagnostics = dir.path().join("pg_ctl.log");
+    let output = std::fs::File::create(&diagnostics).map_err(|e| e.to_string())?;
+    let status = Command::new(&guard.pg_ctl)
+        .current_dir(dir.path())
+        .args(["-D", "data", "-l", "server.log"])
+        .args(["-s", "-w", "-t", "30", "start"])
+        .stdin(std::process::Stdio::null())
+        .stderr(output.try_clone().map_err(|e| e.to_string())?)
+        .stdout(output)
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!(
+            "pg_ctl start failed ({status}): {}\n{}",
+            std::fs::read_to_string(diagnostics).unwrap_or_default(),
+            std::fs::read_to_string(log).unwrap_or_default()
+        ));
+    }
+    let output = supply::run(Command::new(tool("psql"))
+        .env_remove("PGHOSTADDR")
+        .env_remove("PGSERVICE")
+        .env_remove("PGOPTIONS")
+        .arg("--host").arg(socket).args([
         "--username=postgres", "--dbname=postgres", "--no-psqlrc", "--tuples-only", "--no-align", "--command",
         "SELECT json_build_object('version', current_setting('server_version'), 'settings', (SELECT json_object_agg(name, setting) FROM pg_settings));",
     ]));

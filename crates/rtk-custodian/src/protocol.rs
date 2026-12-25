@@ -14,8 +14,8 @@ use rtk_proto::{
 use rtk_secrets::CellId;
 use rtk_secrets::policy::{ControllerGrant, UsePolicy};
 use rtk_types::{
-    ControllerSeparation, EnforcementClass, LineageId, Outcome, PrincipalId, SecretHandle,
-    SecretHandleId, Seq, Timestamp,
+    ControllerSeparation, EnforcementClass, Generation, LineageId, Outcome, PrincipalId,
+    SecretHandle, SecretHandleId, Seq, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -71,6 +71,82 @@ pub enum GenerateSpec {
     MacKey,
 }
 
+impl GenerateSpec {
+    /// Whether this creates a value of `kind`: a signing key for a signing or SSH key, a token
+    /// for a token, password or opaque value, a MAC key for a MAC key.
+    pub fn creates(&self, kind: rtk_types::SecretKind) -> bool {
+        use rtk_types::SecretKind;
+        match self {
+            Self::Ed25519SigningKey => matches!(kind, SecretKind::SigningKey | SecretKind::SshKey),
+            Self::MacKey => kind == SecretKind::MacKey,
+            Self::Token { .. } => matches!(
+                kind,
+                SecretKind::Token | SecretKind::Password | SecretKind::Opaque
+            ),
+        }
+    }
+}
+
+/// Credential text that crosses the creator channel to the custodian, such as an authorization
+/// code or a PKCE verifier: zeroized when dropped, never shown by `Debug`, and serialized only
+/// as a field of an ingest call (see `secret_text`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretText(zeroize::Zeroizing<String>);
+impl SecretText {
+    /// The text, for the one call that sends it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+impl From<String> for SecretText {
+    fn from(text: String) -> Self {
+        Self(zeroize::Zeroizing::new(text))
+    }
+}
+impl From<&str> for SecretText {
+    fn from(text: &str) -> Self {
+        Self::from(text.to_owned())
+    }
+}
+impl std::fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretText(..)")
+    }
+}
+/// The one serialized form of a [`SecretText`]: a field of an ingest call, which crosses only
+/// the creator channel to the custodian, whose receiver holds each frame in zeroizing memory.
+/// The type itself is not `Serialize`, so nothing else can embed it in a serialized value.
+mod secret_text {
+    use super::SecretText;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(text: &SecretText, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(text.expose())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<SecretText, D::Error> {
+        String::deserialize(deserializer).map(SecretText::from)
+    }
+    pub mod option {
+        use super::SecretText;
+        use serde::{Deserialize, Deserializer, Serializer};
+
+        pub fn serialize<S: Serializer>(
+            text: &Option<SecretText>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            match text {
+                Some(text) => serializer.serialize_some(text.expose()),
+                None => serializer.serialize_none(),
+            }
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<SecretText>, D::Error> {
+            Option::<String>::deserialize(deserializer).map(|text| text.map(SecretText::from))
+        }
+    }
+}
+
 /// What `exchange` asks an issuer for (§7.11 "exchange": the custodian performs the issuance
 /// itself through the network policy; the value is seen by the issuer and the custodian only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,11 +156,13 @@ pub struct ExchangeSpec {
     /// The OAuth client identifier.
     pub client_id: String,
     /// An authorization code obtained by the creator's browser (single-use).
-    pub code: String,
+    #[serde(with = "secret_text")]
+    pub code: SecretText,
     /// The redirect URI the code was issued for.
     pub redirect_uri: String,
     /// The PKCE code verifier, if the code was issued with a challenge.
-    pub code_verifier: Option<String>,
+    #[serde(with = "secret_text::option")]
+    pub code_verifier: Option<SecretText>,
     /// For a twin (MRA-2): the twin's own request and a second code from the same account and
     /// scope; the custodian mints both and arms twin gating.
     pub twin: Option<Box<TwinExchange>>,
@@ -92,6 +170,35 @@ pub struct ExchangeSpec {
     pub attempt_id: rtk_types::AttemptId,
     /// Its external idempotency key.
     pub ext_key: rtk_proto::ExtKey,
+    /// The issuer's endpoint that closes this key, where it offers one ([`crate::settle`]). The
+    /// exchange then carries the key in its `Idempotency-Key` header.
+    #[serde(default)]
+    pub settlement_url: Option<String>,
+}
+
+/// How a journaled call ended, by the custodian's own record ([`crate::settle`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum AttemptReport {
+    /// It was answered.
+    Done {
+        /// For an `exchange`, what it created. Of a use, nothing that it returned.
+        created: Option<Box<IngestAnswer>>,
+    },
+    /// The issuer of an `exchange` refused it: nothing was issued.
+    Refused(Outcome),
+    /// This custodian does not know, or knows no such call.
+    Unknown,
+}
+
+/// What an issuer said about a closed key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExchangeEnd {
+    /// It had issued a credential, and revoked it.
+    Revoked,
+    /// It issued nothing under the key and will not.
+    NeverIssued,
+    /// It said nothing that settles the exchange.
+    Unknown,
 }
 
 /// The twin half of an exchange.
@@ -100,9 +207,11 @@ pub struct TwinExchange {
     /// The twin secret's metadata and policy.
     pub request: IngestRequest,
     /// The second authorization code.
-    pub code: String,
+    #[serde(with = "secret_text")]
+    pub code: SecretText,
     /// Its PKCE verifier.
-    pub code_verifier: Option<String>,
+    #[serde(with = "secret_text::option")]
+    pub code_verifier: Option<SecretText>,
 }
 
 /// Calls on the ingest socket.
@@ -183,6 +292,12 @@ pub enum IngestAnswer {
         /// The lineage the policy must name.
         lineage: LineageId,
     },
+    /// A custody backup was opened with the recovery key (§7.9): the custodian adopts its
+    /// identity and holds its secrets again when it next starts.
+    Restored {
+        /// The custodian identity restored.
+        custodian: X25519Public,
+    },
     /// Refused with a typed outcome.
     Refused(Outcome),
 }
@@ -207,6 +322,14 @@ pub struct AcceptFacts {
     /// For an import from another device: the creator's separate activation ceremony (CI-3′),
     /// confirmed on its confirming device over [`crate::ingest::activation_digest`].
     pub activation: Option<DeviceActivation>,
+    /// For a secret received from someone else: the root of the tokens this recipient mints for
+    /// its own uses. `None` when the creator's own endpoint hands over its secret.
+    #[serde(default)]
+    pub recipient_root: Option<CapabilityRoot>,
+    /// This device's custodian had this generation before. One that does not hold it now lost what
+    /// it recorded of its uses, and gives none of them back (§7.11 "Restoration cannot re-spend").
+    #[serde(default)]
+    pub held_before: bool,
 }
 
 /// The activation ceremony that makes an import from another device usable.
@@ -218,9 +341,11 @@ pub struct DeviceActivation {
     pub device_key: VerifyingKey,
 }
 
-/// Effective authority and other domain decisions the gate supplies with each use. The gate can
-/// only lose availability by lying here: policy, budgets, ledgers and passports are the
-/// custodian's own checks (§7.11 zero-trust table, "breached gate").
+/// Effective authority and other domain decisions the gate supplies with each use. For a use the
+/// gate can only lose availability by lying here: policy, budgets, ledgers and passports are the
+/// custodian's own checks (§7.11 zero-trust table, "breached gate"). A relay is different: whom
+/// the value is sealed to is the gate's word too ([`RelayCall`]), so a custodian that must hold
+/// against its gate makes none.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateFacts {
     /// §14.3: the durable rtk-delivery reservation for this provider call. The gate owns its
@@ -236,7 +361,8 @@ pub struct GateFacts {
     pub approvals_satisfied: bool,
     /// No andon is engaged in scope (§14.5).
     pub andon_clear: bool,
-    /// The revocation feed's revoked token identifiers.
+    /// What the authority feed and the identity journals revoked: token identifiers, and the
+    /// identifiers of the revoked principals and devices among those a secret descends from.
     pub revoked: Vec<Vec<u8>>,
     /// When that feed was current.
     pub revocation_as_of: Timestamp,
@@ -312,9 +438,28 @@ pub struct UseAnswer {
     /// The use waits for its spend-register winner: reserve (`PrepareReserve`, publish,
     /// `ReplayReserve`), then repeat the call with the same passport.
     pub reserve: Option<ReserveRequest>,
+    /// The custodian refused this use at admission, or deferred it for a reservation, with no
+    /// earlier attempt bound to its key: nothing was sent to the destination for it. Only then
+    /// may a provider reservation be released (spec 12 §4.3); any other refusal, including a
+    /// failure after a call, says nothing about the destination.
+    #[serde(default)]
+    pub before_call: bool,
+}
+impl UseAnswer {
+    /// Whether this answer leaves open whether the use's external effect happened (§10.2). The
+    /// custodian says `outcome-unknown` once a request may have taken effect; any other refusal
+    /// says that none did, which it has on its own record too.
+    pub fn in_doubt(&self) -> bool {
+        matches!(
+            self.result,
+            UseResult::Refused(Outcome::OutcomeUnknown { .. })
+        )
+    }
 }
 
-/// `secret.relay`.
+/// `secret.relay`. The recipient's custodian key, class, role and consent are what the gate read
+/// from KT and the recipient; the custodian cannot check them, and one that stands apart from its
+/// gate relays nothing (`capability-absent`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayCall {
     /// The relay request (`narrowing` is the RCE [`RelayNarrowing`]).
@@ -340,14 +485,14 @@ pub struct RelayCall {
     pub recipient_enforcement: EnforcementClass,
     /// The recipient is an agent principal.
     pub recipient_is_agent: bool,
-    /// The sequenced register's signed winner for the transferred uses.
-    pub register: Option<Signed<RegisterWin>>,
 }
 
 /// A reveal (§7.11 `reveal`, §20.1): the creator's policy must permit it, and the recipient's
 /// separate device must have confirmed exactly this reveal to its ephemeral key. The custodian
 /// verifies that confirmation itself; the gate supplies the device key from KT and, for a
-/// `controller` reveal, the creator controller's grant with its evidence.
+/// `controller` reveal, the creator controller's grant with its evidence. A custodian that stands
+/// apart from its gate takes no key on that word: it checks `evidence` against what root pinned,
+/// and without pins reveals nothing (`capability-absent`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevealCall {
     /// The secret.
@@ -377,18 +522,16 @@ pub struct RevealCall {
     pub confirmation: Signed<CeremonyConfirmation>,
     /// That device's key, from KT.
     pub device_key: VerifyingKey,
+    /// Whose key that is, for a custodian that does not take it from its gate.
+    pub evidence: Option<Box<crate::KeyEvidence>>,
 }
 
-/// The child policy a relay asks for and its token, attenuated by the relayer's endpoint
-/// through rtk-policy. The custodian checks the child is the parent intersected with the
-/// narrowing; it never widens.
+/// The child policy a relay asks for. The custodian checks that it is the parent intersected with
+/// the narrowing, and carries the creator's own signature of the root policy on to the recipient.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayNarrowing {
     /// The child's policy metadata.
     pub child: UsePolicy,
-    /// The child's capability token.
-    #[serde(with = "serde_bytes")]
-    pub token: Vec<u8>,
 }
 
 /// One sequenced position of the space for the private spend-register proof: its sequencing
@@ -512,6 +655,22 @@ pub enum GateCall {
     RecordGrant(Box<UseCall>),
     /// `secret.relay`.
     Relay(Box<RelayCall>),
+    /// A sequenced secret's relay before its transfer (§7.11: "first reserves the transferred
+    /// number of uses in the register"): every check of the relay, then the signed reservation of
+    /// the transferred uses, to publish in the creating space. `Done` when it already won.
+    ReserveRelay(Box<RelayCall>),
+    /// Apply the next gap-free page of the space for a relay's reservation, named by its child
+    /// policy's digest; an empty page reports the progress.
+    ReplayRelay {
+        /// The relayed secret.
+        handle: SecretHandleId,
+        /// The child policy's digest.
+        child: [u8; 32],
+        /// The sequence being proved.
+        terminal: Seq,
+        /// The space's next positions.
+        items: Vec<ReserveProofItem>,
+    },
     /// A ceremony-confirmed reveal to the confirming device's key.
     Reveal(Box<RevealCall>),
     /// Revoke a secret: no further uses here.
@@ -523,6 +682,14 @@ pub enum GateCall {
     Burn {
         /// The secret.
         handle: SecretHandleId,
+    },
+    /// A generation of a secret is over here while the secret itself may go on: delete the
+    /// envelope of that generation, or of an older one, and let only a later one in.
+    Retire {
+        /// The secret.
+        handle: SecretHandleId,
+        /// The generation that is over.
+        generation: Generation,
     },
     /// `rtk explain secret`.
     Explain {
@@ -540,6 +707,34 @@ pub enum GateCall {
     },
     /// The custodian's signed conformance statement (§25 F2).
     Conformance,
+    /// How the call a principal made under this external key ended (§10.2). It calls nobody.
+    Attempted {
+        /// Who made the call.
+        principal: PrincipalId,
+        /// The key it was journaled under.
+        ext_key: rtk_proto::ExtKey,
+    },
+}
+impl GateCall {
+    /// Whether this call puts a value into the custodian's care or uses one there, for which a
+    /// custodian on another machine has to be SC-1 (§7.11). Reading what it holds, and ending it,
+    /// need no class.
+    pub fn needs_class(&self) -> bool {
+        !matches!(
+            self,
+            Self::Inventory { .. }
+                | Self::Explain { .. }
+                | Self::Ledger { .. }
+                | Self::AdapterClasses { .. }
+                | Self::Conformance
+                | Self::Attempted { .. }
+                | Self::ReserveStatus { .. }
+                | Self::Revoke { .. }
+                | Self::Burn { .. }
+                | Self::Retire { .. }
+                | Self::DestroyCell { .. }
+        )
+    }
 }
 
 /// Answers on the use socket.
@@ -592,6 +787,8 @@ pub enum GateAnswer {
     Conformance(Signed<crate::conformance::ConformanceStatement>),
     /// Refused with a typed outcome.
     Refused(Outcome),
+    /// How a journaled call ended.
+    Attempted(AttemptReport),
 }
 
 /// The custodian's public identity for KT and the endpoint.
@@ -601,4 +798,8 @@ pub struct CustodianIdentity {
     pub custodian_key: X25519Public,
     /// The key that signs the custodian's statements.
     pub statement_key: VerifyingKey,
+    /// The keys it rotated away from, newest first (§4.5): policies may still name one, and
+    /// nothing is sealed to it.
+    #[serde(default)]
+    pub earlier: Vec<X25519Public>,
 }

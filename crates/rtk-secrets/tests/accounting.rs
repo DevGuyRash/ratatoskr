@@ -216,6 +216,45 @@ fn partitioned_transfer_exact_decrements_and_restore() {
     assert!(!b.backup_allowed());
 }
 #[test]
+fn invalid_recipient_and_nonadvancing_sequence_preserve_the_spend_register() {
+    let mut p = common::policy();
+    p.budget = BudgetPolicy {
+        carry: None,
+        mode: BudgetMode::Sequenced,
+        count: Some(3),
+        slices: vec![],
+    };
+    let mut register = SpendRegister::new(&p).unwrap();
+    let recipient = CustodianId([1; 32]);
+    register
+        .reserve(recipient, [1; 32], None, Seq(10), 1, true)
+        .unwrap();
+    let before = rtk_codec::to_vec(&register).unwrap();
+    for (who, seq, expected) in [
+        (
+            CustodianId([77; 32]),
+            11,
+            Outcome::SecretUseDenied { reason: None },
+        ),
+        (recipient, 10, Outcome::CasConflict),
+        (recipient, 9, Outcome::CasConflict),
+    ] {
+        assert_eq!(
+            register
+                .reserve(who, [2; 32], Some(Seq(10)), Seq(seq), 1, true)
+                .unwrap_err()
+                .outcome(),
+            expected
+        );
+        assert_eq!(rtk_codec::to_vec(&register).unwrap(), before);
+    }
+    register
+        .reserve(recipient, [2; 32], Some(Seq(10)), Seq(11), 2, true)
+        .unwrap();
+    assert_eq!(register.remaining(), 0);
+}
+
+#[test]
 fn sequenced_cas_last_slot_offline_and_duplicate_evidence() {
     let mut p = common::policy();
     p.budget = BudgetPolicy {
@@ -267,13 +306,33 @@ fn sliding_rates_and_revocation_freshness() {
     w.admit(rate, Timestamp::from_millis(1)).unwrap();
     assert!(w.admit(rate, Timestamp::from_millis(59_999)).is_err());
     w.admit(rate, Timestamp::from_millis(60_000)).unwrap();
+    // The window is full, whatever time a use names.
     assert!(w.admit(rate, Timestamp::from_millis(0)).is_err());
+    // Two uses arrive in the other order: both count, and both from the later time on.
+    let mut w = RateWindow::default();
+    w.admit(rate, Timestamp::from_millis(5)).unwrap();
+    w.admit(rate, Timestamp::from_millis(3)).unwrap();
+    assert!(w.admit(rate, Timestamp::from_millis(60_004)).is_err());
+    w.admit(rate, Timestamp::from_millis(60_005)).unwrap();
     check_freshness(
         Timestamp::UNIX_EPOCH,
         Timestamp::from_millis(300_000),
         defaults::REVOCATION_FEED_FRESHNESS,
     )
     .unwrap();
+    // The custodian's clock may be a minute behind that of the machine it serves.
+    let dated = |ahead| {
+        check_freshness(
+            Timestamp::from_millis(ahead),
+            Timestamp::UNIX_EPOCH,
+            defaults::REVOCATION_FEED_FRESHNESS,
+        )
+    };
+    dated(60_000).unwrap();
+    assert_eq!(
+        dated(60_001).unwrap_err().outcome(),
+        Outcome::PolicyInputStale
+    );
     assert_eq!(
         check_freshness(
             Timestamp::UNIX_EPOCH,

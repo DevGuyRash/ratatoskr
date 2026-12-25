@@ -1,6 +1,6 @@
 use super::*;
 
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
@@ -13,36 +13,65 @@ pub async fn dispatch(
         endpoint.set_display_name(display_name)?;
     }
     let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
-    let broker = input.broker.as_deref().or(config.broker_endpoint());
+    // Another agent uses the broker its installation has: it starts that one if need be, and
+    // never chooses a different one for everybody.
+    let owner = context.agents.installation_of(&endpoint).await;
+    if owner.is_some() && input.broker.is_some() {
+        return Err(Error::denied("the installation chooses its broker"));
+    }
+    let host = owner.as_ref().unwrap_or(&endpoint);
+    let broker = match input.broker {
+        Some(broker) => Some(broker),
+        None if owner.is_some() => host.installed_remote(&config).await?,
+        None => host.remote_broker(&config)?,
+    };
     let embedded_broker = if let Some(broker) = broker {
-        if let Err(error) = endpoint.start_remote_broker(broker).await {
+        if let Err(error) = host.start_remote_broker(&broker).await {
             return crate::api::reported(
                 operation,
                 error.outcome(),
                 None,
-                error.context().or(Some("remote broker attachment")),
+                error.reason().or(Some("remote broker attachment")),
             );
         }
         false
     } else {
-        if let Err(error) = endpoint.start_embedded_broker().await {
+        if let Err(error) = host.start_embedded_broker().await {
             return crate::api::reported(
                 operation,
                 error.outcome(),
                 None,
-                error.context().or(Some("embedded broker attachment")),
+                error.reason().or(Some("embedded broker attachment")),
             );
         }
         true
     };
-    let (_space, info) = endpoint.ensure_solo().await?;
-    let proposal = match endpoint.endpoint().prepare_recovery_handoff().await {
+    match &owner {
+        Some(owner) => endpoint.attach_with(owner).await?,
+        None => context.agents.attach().await,
+    }
+    // Publish what the installed custodian earns and obtain this device's declaration now rather
+    // than at the next maintenance round: S2 waits for the one (§25 F2) and a multi-party space
+    // for the other (§12.1).
+    if let Err(error) = crate::identity::maintain(&endpoint).await {
+        tracing::info!(target: "rtk_service", %error, "publication waits for the next maintenance round");
+    }
+    // A bridge's own space is a general one, which its controllers' place can refuse (§25 F1).
+    let (_space, info) = match endpoint.own_space().await {
+        Ok(own) => own,
+        Err(error) => return super::space::guided(operation, Err(error), &endpoint).await,
+    };
+    let proposal = match crate::recovery::prepare_handoff(&endpoint).await {
         Ok(proposal) => proposal,
         Err(error) => {
-            let error = super::super::endpoint::assembly(error, "recovery proposal");
-            return crate::api::reported(operation, error.outcome(), None, error.context());
+            return crate::api::reported(operation, error.outcome(), None, error.reason());
         }
     };
+    let recovery_note = match proposal {
+        None => Some(crate::recovery::no_handoff(endpoint.endpoint()).await?),
+        Some(_) => None,
+    };
+    crate::identity::register_recovery(&endpoint).await;
     crate::api::completed(
         operation,
         rtk_api::dto::UpResult {
@@ -51,7 +80,9 @@ pub async fn dispatch(
             solo: super::space_view(&info),
             embedded_broker,
             recovery_proposal: proposal,
-            classes: context.classes.clone(),
+            recovery_note,
+            consent: crate::consent::standing(&endpoint).await?,
+            classes: context.current_classes().await,
         },
     )
 }

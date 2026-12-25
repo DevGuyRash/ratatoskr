@@ -230,9 +230,8 @@ pub(crate) fn record_header(
     let record = crate::space::load(ctx.tx, h.space)?;
     let own = record
         .policy
-        .authority
-        .get(&requester)
-        .map(|s| s.statement.rules.inherited.clone())
+        .rules(requester)
+        .map(|rules| rules.inherited.clone())
         .unwrap_or_default();
     let parent = match h.parent_request {
         Some(parent) => constraints(ctx, h.space, parent)?,
@@ -241,10 +240,8 @@ pub(crate) fn record_header(
     let mut effective = parent.attenuate(own.as_set().iter().cloned());
     if let Some(capability) = &h.capability_ref {
         let token = rtk_policy::CapabilityToken::from_bytes(capability.0.clone())?;
-        effective = effective.attenuate(rtk_policy::capability_constraints(
-            &token,
-            record.policy.capability_root,
-        )?);
+        let issuer = crate::capability::issuer(ctx, &record, &token)?;
+        effective = effective.attenuate(rtk_policy::capability_constraints(&token, issuer.root)?);
     }
     if let Some(verified) = ctx
         .tx
@@ -350,7 +347,7 @@ fn requester(ctx: &Ctx<'_>, space: SpaceId, request: RequestId, sender: Principa
     if requester != sender
         && !crate::space::load(ctx.tx, space)?
             .policy
-            .holds(sender, "space:admin")
+            .holds_at(sender, "space:admin", ctx.now)
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -370,9 +367,7 @@ fn holder(
         return requester(ctx, space, request, sender);
     }
     if held.claim.is_none_or(|claim| {
-        claim.device != device
-            || claim.generation != generation
-            || claim.at.saturating_add(crate::CLAIM_LEASE) <= at
+        claim.device != device || claim.generation != generation || claim.expires() <= at
     }) {
         return Err(Outcome::Fenced.into());
     }
@@ -575,6 +570,11 @@ pub(crate) fn notify(
     let me = ctx.principal()?;
     let original = crate::receive::message(ctx.tx, message.space, message.seq)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let entitled = record.policy.holds_at(
+        sender,
+        "interrupt",
+        original.annotation.statement.delivered_at,
+    );
     let mut targets = std::collections::BTreeSet::new();
     for certificate in crate::space::roster(ctx, message.space)? {
         if crate::ops::addressed(
@@ -594,7 +594,7 @@ pub(crate) fn notify(
                 payload.request,
                 payload.deadline,
                 original.annotation.statement.delivered_at,
-                record.policy.holds(sender, "interrupt"),
+                entitled,
                 Ok(()),
                 rtk_types::WakeTier::A,
             )?;
@@ -615,7 +615,7 @@ pub(crate) fn notify(
         payload.request,
         payload.deadline,
         ctx.now,
-        record.policy.holds(sender, "interrupt"),
+        entitled,
         consent,
         tier,
     )?;
@@ -648,11 +648,23 @@ impl Endpoint {
                     body: rtk_codec::to_vec(&command)?,
                 }),
             );
-            if let Command::Stopped {
-                request,
-                generation,
-            } = command
-            {
+            // The header states the change, so that the sequencer burns what the request's
+            // closure burns (§8.4). A claimed request is cancelled once its holder stopped.
+            let cancelled = match command {
+                Command::Stopped {
+                    request,
+                    generation,
+                } => Some((request, generation)),
+                Command::Cancel { request, .. } => crate::request::load(ctx.tx, space, request)?
+                    .filter(|held| {
+                        held.claim.is_none()
+                            && held.result.is_none()
+                            && held.header.statement.sender_device == ctx.inner.device
+                    })
+                    .map(|_| (request, rtk_types::Generation(0))),
+                _ => None,
+            };
+            if let Some((request, generation)) = cancelled {
                 compose.request = Some(crate::outbox::RequestHeader {
                     request_id: request,
                     parent: None,
@@ -820,7 +832,7 @@ impl Endpoint {
             .run(move |ctx| {
                 let record = crate::space::load(ctx.tx, space)?;
                 let principal = ctx.principal()?;
-                if !record.policy.holds(principal, "space:admin")
+                if !record.policy.holds_at(principal, "space:admin", ctx.now)
                     && !(record.policy.kind == crate::SpaceKind::Solo
                         && record.policy.creator == principal)
                 {
@@ -883,7 +895,7 @@ impl Endpoint {
     ) -> Result<Vec<rtk_delivery::InterruptReport>> {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, message.space)?;
-            if !record.policy.holds(ctx.principal()?, "read") {
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());
             }
             let original = crate::receive::message(ctx.tx, message.space, message.seq)?

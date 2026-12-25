@@ -12,7 +12,8 @@
 //! and probation), §13.4 and §13.9 (link fetches through the link service; non-enumeration and
 //! the uniform not-found), §15.1–§15.2 (one single-writer actor per space, store-once fan-out
 //! with pointer queues, catch-up, bounded channels and worker pools, `overloaded`), §17.3
-//! (socketless members through frame sinks), §17.5 (feeds of Listed transparent spaces),
+//! (socketless members through frame sinks), §6.2, §6.9 and §17.5 (search, reaction ranking and
+//! feeds of transparent spaces),
 //! §18.1–§18.3 and §18.6–§18.7 (federation by peering: forwarding to a space's one sequencer,
 //! handle resolution through the hosting peer's KT, revocations first, route headers and
 //! message-ID deduplication; sequencer leases and generations), §4.6 and §12.9 (each
@@ -48,10 +49,12 @@ pub mod burn_feed;
 pub mod retention_policy;
 pub mod witnessing;
 
+mod acknowledgment;
 mod authority;
 pub mod blob;
 mod broker;
 pub mod budget;
+mod closure;
 pub mod config;
 mod context;
 mod delivery_outcome;
@@ -61,6 +64,7 @@ mod e1;
 pub mod endpoint_evidence;
 pub mod endpoint_feeds;
 pub mod endpoint_state;
+mod enrollment_relay;
 mod error;
 pub mod federation;
 mod feed;
@@ -70,23 +74,36 @@ pub mod gateway;
 mod hub;
 mod identity;
 pub mod identity_admission;
+mod ingest_hook;
+mod introduction;
 mod journal;
 mod keys;
 mod kt;
 mod launch;
 mod lease;
 mod limits;
+#[cfg(feature = "gateway-links")]
+mod links;
+mod member_hook;
+pub mod metadata;
 pub mod mls;
+mod object_store;
+mod org_root;
 mod peer_trust;
 #[cfg(feature = "postgres")]
 pub mod pg;
+mod ping_hook;
+pub mod place;
 pub mod policy;
 mod pool;
+mod posts;
 mod push;
+pub mod quorum;
 #[cfg(feature = "raft")]
 mod raft;
 #[cfg(feature = "raft")]
 mod raft_store;
+pub mod read_claim;
 pub mod registration;
 mod router;
 mod server;
@@ -101,22 +118,58 @@ pub use context::Caller;
 pub use directory::Directory;
 pub use error::{BrokerError, BrokerResult};
 pub use journal::{RestoreReport, ServingMode, WitnessedHeads};
-pub use keys::BrokerKeys;
+pub use keys::{BrokerKeys, export_journal_key};
 pub use kt::KtLog;
-pub use launch::{launch, operator_statement};
+pub use launch::{
+    KT_KEY_NAME, KT_ORIGIN, launch, launch_with_enrollment, launch_with_metadata,
+    operator_statement,
+};
 pub use lease::Leases;
-pub use peer_trust::PeerKt;
+pub use metadata::MetadataExtension;
+pub use peer_trust::{LogSource, PeerKt};
 pub use policy::SpacePolicy;
 pub use pool::PoolClass;
 pub use push::{
     APNS_ENDPOINT, Apns, FCM_ENDPOINT, Fcm, ProviderPush, PushDispatcher, PushPing, RecordingPush,
 };
 pub use router::{
-    Authority, AuthorityChange, CommittedAuthority, FrameService, FrameSink, LinkRequest,
-    LinkResponse, LinkService, Pending, Router, SecretRevocations, ServiceRequest,
+    AddressClass, Authority, AuthorityChange, CommittedAuthority, DeviceCodeReply,
+    DeviceCodeService, FrameService, FrameSink, LinkAnswer, LinkRequest, LinkResponse, LinkService,
+    Listing, Pending, Router, SecretRevocations, ServiceRequest,
 };
 pub use server::{EXPORTER_LABEL, PROOF_HEADER};
+pub use session::{hold_refusal, refusal, refusal_floor};
 pub use sink::SinkSession;
 pub use wire::TrustAnchor;
 
 pub mod request_control;
+
+/// Flush using the writing handle. Windows cannot flush a read-only file.
+async fn publish_bytes(
+    temporary: &std::path::Path,
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::File::create(temporary).await?;
+    file.write_all(bytes).await?;
+    file.flush().await?;
+    file.sync_all().await?;
+    drop(file);
+    tokio::fs::rename(temporary, path).await
+}
+
+/// Supervised broker lifetime (§17.5). The parent owns the only writer and
+/// never sends data. Keep the blocking read off the Tokio runtime so a normal
+/// shutdown cannot wait on a still-running parent's stdin handle.
+pub async fn parent_closed() -> std::io::Result<()> {
+    use std::io::Read;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("broker-parent".into())
+        .spawn(move || {
+            let result = std::io::stdin().read(&mut [0]).map(|_| ());
+            let _ = tx.send(result);
+        })?;
+    rx.await.map_err(std::io::Error::other)?
+}

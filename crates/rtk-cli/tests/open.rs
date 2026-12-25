@@ -135,17 +135,83 @@ async fn native_open_scenario(oblivious: bool) {
             )
             .unwrap();
     }
-    std::fs::write(
-        state.path().join("kt-trust.rce"),
-        rtk_codec::to_vec(&PinnedKt {
-            origin: "test/kt/1".to_owned(),
-            log_key: log_key.public_key(),
-            vrf: vrf.public_key(),
-            witnesses,
-        })
-        .unwrap(),
+    let mut pins = PinnedKt {
+        origin: "test/kt/1".to_owned(),
+        log_key: log_key.public_key(),
+        vrf: vrf.public_key(),
+        witnesses,
+    };
+    let operator = tempfile::tempdir().unwrap();
+    let source = operator.path().join("public.rce");
+    let installed = state.path().join("kt-trust.rce");
+    let install = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rtk"));
+        command
+            .arg("--json")
+            .arg("--state-dir")
+            .arg(state.path())
+            .arg("install")
+            .arg("--kt-trust")
+            .arg(&source)
+            .env_remove("RTK_KT_TRUST");
+        command
+    };
+    use std::os::unix::fs::PermissionsExt;
+    assert!(std::fs::read_dir(state.path()).unwrap().next().is_none());
+    std::fs::remove_dir(state.path()).unwrap();
+    let missing = install().output().await.unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(reply["reply"]["outcome"], "target-unavailable");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        install().kill_on_drop(true).output(),
     )
+    .await
+    .unwrap()
     .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    std::fs::remove_file(&source).unwrap();
+    std::fs::write(&source, b"incomplete").unwrap();
+    assert_eq!(install().output().await.unwrap().status.code(), Some(2));
+    let valid = rtk_codec::to_vec(&pins).unwrap();
+    pins.log_key = pins.witnesses.witnesses[0].public_key.clone();
+    std::fs::write(&source, rtk_codec::to_vec(&pins).unwrap()).unwrap();
+    assert_eq!(install().output().await.unwrap().status.code(), Some(3));
+    pins.log_key = log_key.public_key();
+    pins.witnesses.witnesses[0].declaration_signature = None;
+    std::fs::write(&source, rtk_codec::to_vec(&pins).unwrap()).unwrap();
+    assert_eq!(install().output().await.unwrap().status.code(), Some(3));
+    assert!(!installed.exists());
+    std::fs::write(&source, &valid).unwrap();
+    for _ in 0..2 {
+        let result = install().output().await.unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+    }
+    operator_files_are_written_and_read_as_json(state.path()).await;
+    pins = rtk_codec::from_slice(&valid).unwrap();
+    assert_eq!(
+        std::fs::metadata(state.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    pins.origin = "other/kt/1".into();
+    std::fs::write(&source, rtk_codec::to_vec(&pins).unwrap()).unwrap();
+    assert_eq!(install().output().await.unwrap().status.code(), Some(3));
+    assert_eq!(std::fs::read(installed).unwrap(), valid);
     let root = SigningKey::generate(&mut SeededRng::from_u64(51), KeyClass::OrgRoot);
     let broker = SigningKey::generate(&mut SeededRng::from_u64(52), KeyClass::Broker);
     let provision = rtkd_core::endpoint::RemoteBrokerProvision {
@@ -400,6 +466,31 @@ async fn native_open_scenario(oblivious: bool) {
     assert_eq!(value["reply"]["outcome"], "policy-denied");
     assert_eq!(output.status.code(), Some(3));
 
+    // The socket alone names the installation too: what it pins refuses the foreign link, where the
+    // default directory pins nothing.
+    let nowhere = tempfile::tempdir().unwrap();
+    for arguments in [["open", &foreign].as_slice(), &["link", "post", &foreign]] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rtk"))
+            .env_clear()
+            .env("XDG_STATE_HOME", nowhere.path())
+            .env("LOCALAPPDATA", nowhere.path())
+            .env("RTK_API_SOCKET", state.path().join("api").join("rtkd.sock"))
+            .arg("--json")
+            .args(arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        // Only the deposit is read.
+        let _ = input.write_all(b"a deposit").await;
+        drop(input);
+        let output = child.wait_with_output().await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["reply"]["outcome"], "policy-denied", "{value}");
+    }
+
     for (index, url) in links.iter().enumerate() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rtk"));
         command
@@ -535,5 +626,134 @@ async fn native_open_scenario(oblivious: bool) {
         assert!(!bytes.contains(&b'#'));
         assert!(!String::from_utf8_lossy(bytes).contains("AGE-SECRET"));
         assert!(!String::from_utf8_lossy(bytes).contains("reader local factor"));
+    }
+}
+
+/// An operator reads and edits the programs' RCE files as JSON. What the reading program would
+/// refuse never replaces the file in use.
+async fn operator_files_are_written_and_read_as_json(state: &std::path::Path) {
+    let run = async |arguments: &[&str], input: Option<&serde_json::Value>| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rtk"))
+            .arg("--json")
+            .arg("--state-dir")
+            .arg(state)
+            .arg("operator")
+            .args(arguments)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        if let Some(input) = input {
+            tokio::io::AsyncWriteExt::write_all(&mut stdin, input.to_string().as_bytes())
+                .await
+                .unwrap();
+        }
+        drop(stdin);
+        let output = child.wait_with_output().await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.success(), value)
+    };
+    // What `show` prints with another value in it, as an operator edits it.
+    let edited = async |kind: &str, value: &serde_json::Value| {
+        let (shown, mut file) = run(&["show", kind], None).await;
+        assert!(shown, "{file}");
+        file["value"] = value.clone();
+        file
+    };
+    let (shown, trust) = run(&["show", "kt-trust"], None).await;
+    assert!(shown, "{trust}");
+    let trust = trust["value"].clone();
+    assert!(trust["vrf"].as_str().unwrap().starts_with("base64:"));
+
+    let monitoring = serde_json::json!({
+        "kt": trust,
+        "broker": "https://broker.example",
+        "release": null,
+        "ca": [],
+        "internal_destinations": [
+            {"origin": "https://broker.example", "addresses": ["127.0.0.1"]}
+        ],
+    });
+    let first = edited("monitoring", &monitoring).await;
+    assert!(first["digest"].is_null(), "there is no such file yet");
+    let (written, stored) = run(&["write", "monitoring"], Some(&first)).await;
+    assert!(written, "{stored}");
+    assert_eq!(stored["value"], monitoring);
+    let file = state.join("monitoring.rce");
+    let bytes = std::fs::read(&file).unwrap();
+    let decoded: rtkd_core::monitoring::MonitoringConfiguration =
+        rtk_codec::from_slice(&bytes).unwrap();
+    assert_eq!(decoded.broker, "https://broker.example");
+    // The daemon would not start on a quorum of one, nor on a value of another shape.
+    let mut weak = monitoring.clone();
+    weak["kt"]["witnesses"]["k"] = 1.into();
+    for refused in [
+        weak,
+        serde_json::json!({"broker": "https://broker.example"}),
+    ] {
+        let refused = edited("monitoring", &refused).await;
+        assert!(!run(&["write", "monitoring"], Some(&refused)).await.0);
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    }
+
+    // Two people read the same file. The second to write it is told, and the first one's edit
+    // stays.
+    let (mut one, mut other) = (stored.clone(), stored);
+    one["value"]["broker"] = "https://one.example".into();
+    other["value"]["broker"] = "https://other.example".into();
+    assert!(run(&["write", "monitoring"], Some(&one)).await.0);
+    for stale in [&other, &first] {
+        let (written, reply) = run(&["write", "monitoring"], Some(stale)).await;
+        assert!(!written, "{reply}");
+        assert_eq!(reply["reply"]["outcome"], "cas-conflict", "{reply}");
+    }
+    let (_, now) = run(&["show", "monitoring"], None).await;
+    assert_eq!(now["value"]["broker"], "https://one.example");
+    // A link would be replaced by a file and its target left as it was.
+    #[cfg(unix)]
+    {
+        let target = state.join("elsewhere.rce");
+        std::fs::rename(&file, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+        let held = std::fs::read(&target).unwrap();
+        let (written, reply) = run(&["write", "monitoring"], Some(&now)).await;
+        assert!(!written, "{reply}");
+        assert_eq!(std::fs::read(&target).unwrap(), held);
+        assert!(std::fs::symlink_metadata(&file).unwrap().is_symlink());
+        std::fs::remove_file(&file).unwrap();
+        std::fs::rename(&target, &file).unwrap();
+    }
+
+    let network = serde_json::json!({
+        "ca": format!("base64:{}", data_encoding::BASE64.encode(
+            rtk_testkit::TestCa::new().cert_der().as_ref()
+        )),
+        "internal": [{"origin": "https://status.example", "addresses": ["10.0.0.7"]}],
+    });
+    let file = edited("monitor-network", &network).await;
+    let (written, stored) = run(&["write", "monitor-network"], Some(&file)).await;
+    assert!(written, "{stored}");
+    assert_eq!(stored["value"], network);
+    let custodian = serde_json::json!({
+        "ca": network["ca"],
+        "destinations": [{
+            "origin": "https://api.example",
+            "addresses": ["10.0.0.8"],
+            "spki": format!("base64:{}", data_encoding::BASE64.encode(&[7; 32])),
+        }],
+        "postgres": null,
+    });
+    let file = edited("custodian-network", &custodian).await;
+    let (written, stored) = run(&["write", "custodian-network"], Some(&file)).await;
+    assert!(written, "{stored}");
+    assert_eq!(stored["value"], custodian);
+    // A custodian refuses to start without a destination.
+    let mut empty = custodian;
+    empty["destinations"] = serde_json::json!([]);
+    let empty = edited("custodian-network", &empty).await;
+    assert!(!run(&["write", "custodian-network"], Some(&empty)).await.0);
+    for name in ["monitoring", "monitor-network", "custodian-network"] {
+        std::fs::remove_file(state.join(format!("{name}.rce"))).unwrap();
     }
 }

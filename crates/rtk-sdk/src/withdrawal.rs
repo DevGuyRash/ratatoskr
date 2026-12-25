@@ -1,0 +1,128 @@
+//! Signed withdrawal of broken mechanisms at this endpoint (PRD §23.4; spec 17 CN-11, CN-12).
+//!
+//! A release signer of the deployment withdraws a mechanism with a signed policy statement. The
+//! endpoint that receives one (through the local API, or sealed in a space by another member)
+//! verifies it against its release signers, keeps it for good, and passes it on into every
+//! space it belongs to once, so every endpoint learns of it. From then on the endpoint refuses
+//! the mechanism with `capability-withdrawn:<id>`: it leaves it out of its session offers,
+//! refuses to create or join a space that requires it, and refuses every later use of it (a
+//! withdrawn bound-use adapter leaves a secret that allowed only that adapter unusable until its
+//! creator re-issues it). Every session, space and dispatch rests on the mandatory-security
+//! mechanisms, so withdrawing one of those stops them all until a release replaces it.
+use std::collections::BTreeSet;
+
+use rtk_policy::{CapabilityWithdrawal, Withdrawals};
+use rtk_proto::Signed;
+use rtk_types::capabilities::CapabilityId;
+
+use crate::endpoint::Ctx;
+use crate::store::{Tx, kind};
+use crate::{Endpoint, Result, SdkError};
+
+/// The domain control that carries a withdrawal into a space.
+pub(crate) const CONTROL: &str = "rtk-sdk.withdrawal";
+const WITHDRAWALS: &[u8] = b"capability-withdrawals";
+
+/// The withdrawals this endpoint applied.
+pub(crate) fn withdrawals(tx: &Tx<'_>) -> Result<Withdrawals> {
+    Ok(tx.get(kind::SINGLETON, WITHDRAWALS)?.unwrap_or_default())
+}
+
+/// Refuse any of `ids` that is withdrawn, with its own outcome.
+pub(crate) fn require_usable<'a>(
+    tx: &Tx<'_>,
+    ids: impl IntoIterator<Item = &'a CapabilityId>,
+) -> Result<()> {
+    let withdrawals = withdrawals(tx)?;
+    for id in ids {
+        withdrawals.check(id).map_err(SdkError::Outcome)?;
+    }
+    Ok(())
+}
+
+/// Refuse while a mandatory-security mechanism is withdrawn here: nothing that rests on it goes on
+/// without it, and nothing is negotiated in its place (§23.4).
+pub(crate) fn require_mandatory(tx: &Tx<'_>) -> Result<()> {
+    let withdrawals = withdrawals(tx)?;
+    for def in rtk_proto::mandatory() {
+        withdrawals
+            .check(&def.capability_id())
+            .map_err(SdkError::Outcome)?;
+    }
+    Ok(())
+}
+
+/// Apply `signed`; when it withdrew something new here, keep it and pass it into every space
+/// this endpoint belongs to.
+fn apply(ctx: &mut Ctx<'_>, signed: &Signed<CapabilityWithdrawal>) -> Result<bool> {
+    let mut current = withdrawals(ctx.tx)?;
+    let fresh = current.apply(signed, &ctx.inner.trust.release_signers)?;
+    if fresh {
+        ctx.tx.put(kind::SINGLETON, WITHDRAWALS, &current)?;
+        crate::identity_journal::broadcast(ctx, CONTROL, &rtk_codec::to_vec(signed)?)?;
+    }
+    Ok(fresh)
+}
+
+/// Pass every withdrawal this endpoint holds into `space`: a member admitted there after a
+/// withdrawal reached the space still learns of it (§23.4). Applying one is idempotent, so a
+/// member that already holds it only ignores it.
+pub(crate) fn republish(ctx: &mut Ctx<'_>, space: rtk_types::SpaceId) -> Result<()> {
+    let record = crate::space::load(ctx.tx, space)?;
+    for signed in withdrawals(ctx.tx)?.statements() {
+        crate::outbox::queue(
+            ctx,
+            crate::Compose::new(
+                space,
+                record.main_thread,
+                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                    name: CONTROL.into(),
+                    body: rtk_codec::to_vec(signed)?,
+                }),
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+/// A withdrawal another member sealed into a space: applied as one this endpoint received
+/// directly. Its authority is the release signer's signature, not the sender's.
+pub(crate) fn receive(ctx: &mut Ctx<'_>, bytes: &[u8]) -> Result<()> {
+    let signed: Signed<CapabilityWithdrawal> = rtk_codec::from_slice(bytes)?;
+    apply(ctx, &signed).map(|_| ())
+}
+
+impl Endpoint {
+    /// Apply a release signer's withdrawal of a broken mechanism (§23.4). Returns whether it
+    /// withdrew something not withdrawn here before; either way the mechanism is refused from
+    /// now on.
+    pub async fn withdraw_capability(&self, signed: Signed<CapabilityWithdrawal>) -> Result<bool> {
+        self.run_changed(move |ctx| apply(ctx, &signed)).await
+    }
+
+    /// The withdrawal statements this endpoint applied.
+    pub async fn withdrawals(&self) -> Result<Vec<Signed<CapabilityWithdrawal>>> {
+        self.run(|ctx| Ok(withdrawals(ctx.tx)?.statements().cloned().collect()))
+            .await
+    }
+
+    /// Refuse a use of a withdrawn mechanism: what a use boundary checks before every use.
+    pub async fn require_mechanisms(&self, ids: Vec<CapabilityId>) -> Result<()> {
+        self.run(move |ctx| require_usable(ctx.tx, &ids)).await
+    }
+
+    /// The capabilities this endpoint offers a broker now: the ones it supports, less the
+    /// withdrawn. With a mandatory one withdrawn it offers nothing: no session is established.
+    pub(crate) async fn offered_capabilities(&self) -> Result<BTreeSet<CapabilityId>> {
+        let supported = self.inner.supported.clone();
+        self.run(move |ctx| {
+            require_mandatory(ctx.tx)?;
+            let withdrawals = withdrawals(ctx.tx)?;
+            Ok(supported
+                .into_iter()
+                .filter(|id| !withdrawals.is_withdrawn(id))
+                .collect())
+        })
+        .await
+    }
+}

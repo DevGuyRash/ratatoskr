@@ -1,0 +1,526 @@
+//! An applied system install as its running services and its operator's CLI read it back
+//! (PRD §17.5, §20.1): the root-owned receipt, and whether what it records is still in place.
+use super::{CONSTRUCTION, CUSTODIAN_USER, PREFIX, Service};
+use crate::{Error, Result, process::file_digest};
+use rtk_kt::ReleaseSignerSet;
+use rtk_sdk::installation::ConformanceRecord;
+use rtk_types::Outcome;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{File, Metadata},
+    io::Read,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+use zeroize::Zeroizing;
+
+pub(super) const RECEIPT: &str = "/etc/ratatoskr/install.json";
+pub(super) const RELEASE: &str = "/etc/ratatoskr/release.rce";
+pub(super) const CONFORMANCE: &str = "/etc/ratatoskr/conformance.rce";
+pub(super) const OPERATOR: &str = "/etc/ratatoskr/operator";
+pub(super) const CREDENTIALS: &str = "/etc/ratatoskr/credentials";
+const RECEIPT_VERSION: u32 = 2;
+
+pub(super) fn executable() -> PathBuf {
+    Path::new(PREFIX).join("rtkd")
+}
+/// The executable an upgrade replaced, beside the new one until that served.
+pub(super) fn previous() -> PathBuf {
+    Path::new(PREFIX).join("rtkd.previous")
+}
+/// Root's own installer, once something is installed. While an upgrade is not finished that is the
+/// previous executable: the new one may be the one that does not run.
+pub fn own_installer() -> Option<PathBuf> {
+    [previous(), executable()]
+        .into_iter()
+        .find(|path| path.exists())
+}
+
+/// T-CELL's init, beside the executable that starts it (§7.11).
+#[cfg_attr(not(feature = "cell-hypervisor"), allow(dead_code))]
+pub(crate) fn cell_init() -> PathBuf {
+    Path::new(PREFIX).join(crate::ops::daemon::CELL_INIT)
+}
+/// The veiled programs an administrator put there, one directory per SHA-256 (§7.11).
+#[cfg(feature = "cell-hypervisor")]
+pub(crate) fn veiled_programs() -> PathBuf {
+    Path::new(PREFIX).join("veiled")
+}
+
+/// How far an installer got. Only a complete installation can earn a class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum Progress {
+    /// Files are being put in place, first or as an upgrade.
+    Installing,
+    Complete,
+    /// The installation is being removed.
+    Removing,
+}
+
+/// What the installer recorded: root-owned, readable by everyone, and holding no secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Receipt {
+    pub version: u32,
+    pub progress: Progress,
+    pub services: BTreeSet<String>,
+    /// The account whose processes may use the services' local APIs (§4.9).
+    pub operator: String,
+    /// The release signers in force (§7.8): those the first installation pinned, or the ones they
+    /// rotated to since.
+    pub release_signers: ReleaseSignerSet,
+    /// SHA-256 of every file this installation put in place, by absolute path.
+    pub files: BTreeMap<PathBuf, String>,
+    /// While installing: every digest an earlier version, or an attempt that was cut off, may have
+    /// left at a path.
+    pub previous: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// The run that made this installation. A service writes it into its own state before it acts
+    /// for anyone ([`Installation::mark_serving`]), which is how a later run knows that it did.
+    pub attempt: String,
+}
+impl Receipt {
+    pub fn new(operator: String, release_signers: ReleaseSignerSet) -> Self {
+        Self {
+            version: RECEIPT_VERSION,
+            progress: Progress::Installing,
+            services: BTreeSet::new(),
+            operator,
+            release_signers,
+            files: BTreeMap::new(),
+            previous: BTreeMap::new(),
+            attempt: format!(
+                "{:016x}",
+                rand_core::RngCore::next_u64(&mut rand_core::OsRng)
+            ),
+        }
+    }
+    /// Whether this installation, or one it replaces, put `digest` at `path`.
+    pub fn recorded(&self, path: &Path, digest: &String) -> bool {
+        self.files.get(path) == Some(digest)
+            || self
+                .previous
+                .get(path)
+                .is_some_and(|digests| digests.contains(digest))
+    }
+    pub fn services(&self) -> Result<BTreeSet<Service>> {
+        self.services
+            .iter()
+            .map(|name| Service::parse(name))
+            .collect()
+    }
+}
+
+/// The same absolute path inside `root`.
+pub(super) fn within(root: &Path, path: &Path) -> PathBuf {
+    root.join(path.strip_prefix("/").unwrap_or(path))
+}
+
+/// Refuse a path another account could swap: every existing ancestor, and `path` itself, must be
+/// a root-owned directory nobody else can write to, and no symlink.
+pub(super) fn check_path(path: &Path) -> Result<()> {
+    for ancestor in path.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(m) => {
+                let sticky_tmp =
+                    ancestor == Path::new("/tmp") && m.uid() == 0 && m.mode() & 0o1000 != 0;
+                if m.file_type().is_symlink()
+                    || !m.is_dir()
+                    || m.uid() != 0
+                    || (m.mode() & 0o022 != 0 && !sticky_tmp)
+                {
+                    return Err(Error::denied(
+                        "installation requires root-owned non-writable directories",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Open a root-owned regular file that no other account can write, checking the descriptor the
+/// bytes are read from.
+fn open_root_owned(path: &Path) -> Result<(File, Metadata)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    check_path(
+        path.parent()
+            .ok_or_else(|| Error::malformed("installed file path"))?,
+    )?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        return Err(Error::denied(
+            "installed files must be root-owned and writable by root alone",
+        ));
+    }
+    Ok((file, metadata))
+}
+
+pub(super) fn read_root_owned(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let (file, metadata) = open_root_owned(path)?;
+    if metadata.len() > limit {
+        return Err(Error::malformed("installed file size"));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(Error::malformed("installed file size"));
+    }
+    Ok(bytes)
+}
+
+/// The largest executable an installation takes.
+pub(super) const MAX_EXECUTABLE: u64 = 2 * 1024 * 1024 * 1024;
+/// The largest configuration file, record or unit.
+pub(super) const MAX_FILE: u64 = 1024 * 1024;
+
+pub(super) fn hex(digest: [u8; 32]) -> String {
+    data_encoding::HEXLOWER.encode(&digest)
+}
+
+pub(super) fn read_receipt(root: &Path) -> Result<Option<Receipt>> {
+    let bytes = match read_root_owned(&within(root, Path::new(RECEIPT)), MAX_FILE) {
+        Ok(bytes) => bytes,
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let receipt: Receipt =
+        serde_json::from_slice(&bytes).map_err(|_| Error::malformed("installation receipt"))?;
+    if receipt.version != RECEIPT_VERSION {
+        return Err(Error::absent("installation receipt of another version"));
+    }
+    receipt.services()?;
+    Ok(Some(receipt))
+}
+
+fn record<T: Serialize + for<'de> Deserialize<'de>>(path: &str) -> Result<T> {
+    rtk_codec::from_slice(&read_root_owned(Path::new(path), MAX_FILE)?)
+        .map_err(|_| Error::refused(Outcome::SignatureInvalid, "installed signed record"))
+}
+
+fn uid(name: &str) -> Result<u32> {
+    nix::unistd::User::from_name(name)
+        .map_err(|_| Error::absent("installed account lookup"))?
+        .map(|user| user.uid.as_raw())
+        .ok_or_else(|| Error::absent("an installed account is missing"))
+}
+
+/// What identifies an unchanged file without reading it again: root alone could change its
+/// contents, and doing so moves its change time.
+type Stamp = (u64, u64, u64, i64, i64);
+fn stamp(m: &Metadata) -> Stamp {
+    (m.dev(), m.ino(), m.size(), m.ctime(), m.ctime_nsec())
+}
+
+/// In a service's state: the attempt under which it last began to act for someone.
+const SERVED: &str = "served";
+
+/// Whether one of `services` began to act for someone under `attempt`.
+pub(super) fn served(root: &Path, services: &BTreeSet<Service>, attempt: &str) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    services.iter().any(|service| {
+        let mut mark = String::new();
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(within(root, &service.state()).join(SERVED))
+            .and_then(|file| file.take(64).read_to_string(&mut mark))
+            .is_ok_and(|_| mark == attempt)
+    })
+}
+
+/// The installation this process belongs to.
+pub struct Installation {
+    receipt: Receipt,
+    operator: u32,
+    custodian: u32,
+    build: [u8; 32],
+    /// The files whose recorded digest was checked, and what they looked like then.
+    checked: Mutex<BTreeMap<PathBuf, Stamp>>,
+}
+impl Installation {
+    /// Read the installation this host has, without yet verifying it.
+    pub fn load() -> Result<Self> {
+        let receipt = read_receipt(Path::new("/"))?
+            .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "no system installation"))?;
+        let build = receipt
+            .files
+            .get(&executable())
+            .and_then(|digest| data_encoding::HEXLOWER.decode(digest.as_bytes()).ok())
+            .and_then(|digest| digest.try_into().ok())
+            .ok_or_else(|| Error::malformed("installation receipt executable"))?;
+        Ok(Self {
+            operator: uid(&receipt.operator)?,
+            custodian: uid(CUSTODIAN_USER)?,
+            build,
+            receipt,
+            checked: Mutex::default(),
+        })
+    }
+    /// [`Self::load`] for a service that is about to start. While a run of the installer is not
+    /// finished, the files and stores it finds may belong to different versions, or a store may be
+    /// missing that the next run puts back: beside an empty custodian an endpoint would certify a
+    /// new one. So nothing starts until the receipt says that the installation is whole.
+    pub fn for_service() -> Result<Self> {
+        let installation = Self::load()?;
+        if installation.receipt.progress != Progress::Complete {
+            if let Some(installer) = own_installer() {
+                eprintln!(
+                    "rtkd: an installation or upgrade was cut off, and nothing starts until it is settled; run `sudo {} install --system`",
+                    installer.display()
+                );
+            }
+            return Err(Error::refused(
+                Outcome::TargetUnavailable,
+                "a run of the installer was cut off; run it again as root",
+            ));
+        }
+        Ok(installation)
+    }
+    /// Record in `service`'s own state that this installation begins to act for someone. From here
+    /// on an upgrade cannot be taken back.
+    pub fn mark_serving(&self, service: Service) -> Result<()> {
+        let state = service.state();
+        let mut file = tempfile::NamedTempFile::new_in(&state)?;
+        std::io::Write::write_all(&mut file, self.receipt.attempt.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(state.join(SERVED))
+            .map_err(|error| error.error)?;
+        rtk_crypto::private_fs::sync_directory(&state)?;
+        Ok(())
+    }
+    /// The account whose processes may use the services' local APIs.
+    pub fn operator_uid(&self) -> u32 {
+        self.operator
+    }
+    pub fn custodian_uid(&self) -> u32 {
+        self.custodian
+    }
+    pub fn service_uid(&self, service: Service) -> Result<u32> {
+        if !self.receipt.services.contains(&service.name()) {
+            return Err(Error::refused(Outcome::NotFound, "installed service"));
+        }
+        uid(&service.user())
+    }
+    /// SHA-256 of the installed executable.
+    pub fn build(&self) -> [u8; 32] {
+        self.build
+    }
+
+    /// Whether the installation is whole: the receipt is the one this process started under and
+    /// records a finished installation, and every file it lists is present, unchanged and
+    /// writable by root alone. Any defect is `capability-absent`: the construction is not there.
+    /// Digests are taken once and again whenever a file changed.
+    pub fn verify(&self) -> Result<()> {
+        let damaged = |reason| Error::absent(reason);
+        let current = read_receipt(Path::new("/"))
+            .map_err(|_| damaged("the installation receipt cannot be read or is not root's"))?
+            .ok_or_else(|| damaged("the installation receipt is missing"))?;
+        if current != self.receipt {
+            return Err(damaged(
+                "the installation changed since this service started; restart it",
+            ));
+        }
+        if current.progress != Progress::Complete {
+            return Err(damaged("the installation is not complete"));
+        }
+        let mut checked = self
+            .checked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (path, digest) in &self.receipt.files {
+            let (file, metadata) = open_root_owned(path).map_err(|_| {
+                damaged("an installed file is missing or another account can change it")
+            })?;
+            let now = stamp(&metadata);
+            if checked.get(path) == Some(&now) {
+                continue;
+            }
+            if hex(file_digest(file)?) != *digest {
+                return Err(damaged("an installed file is not the one installed"));
+            }
+            checked.insert(path.clone(), now);
+        }
+        Ok(())
+    }
+
+    /// Whether this process runs exactly the installed executable.
+    pub fn verify_self(&self) -> Result<()> {
+        if file_digest(File::open("/proc/self/exe")?)? != self.build {
+            return Err(Error::absent(
+                "this process is not running the installed executable",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The release signers' record that the harness proved this construction with exactly the
+    /// installed build (§25 F2).
+    pub fn conformance(&self) -> Result<ConformanceRecord> {
+        let record: ConformanceRecord = record(CONFORMANCE).map_err(|_| {
+            Error::absent("no release-signed conformance record for this build is installed")
+        })?;
+        record
+            .check(CONSTRUCTION, self.build, &self.receipt.release_signers)
+            .map_err(|_| {
+                Error::absent("the installed conformance record does not cover this build")
+            })?;
+        Ok(record)
+    }
+}
+
+/// How the installation's operator reaches one of its services.
+pub struct Access {
+    pub socket: PathBuf,
+    pub server_uid: u32,
+    pub custodian_uid: u32,
+    /// The complete `Authorization` value.
+    pub authorization: Zeroizing<String>,
+}
+impl Access {
+    /// Read the operator's credential for `service`. Only the installed operator account, or
+    /// root, can.
+    pub fn load(service: Service) -> Result<Self> {
+        let installation = Installation::for_service()?;
+        let server_uid = installation.service_uid(service)?;
+        let mut authorization = Zeroizing::new(String::new());
+        File::open(operator_file(service))?
+            .take(4096)
+            .read_to_string(&mut authorization)?;
+        Ok(Self {
+            socket: service.api_socket(),
+            server_uid,
+            custodian_uid: installation.custodian_uid(),
+            authorization,
+        })
+    }
+}
+
+pub(super) fn operator_file(service: Service) -> PathBuf {
+    Path::new(OPERATOR).join(format!("{}.authorization", service.name()))
+}
+pub(super) fn credential_file(service: Service, name: &str) -> PathBuf {
+    Path::new(CREDENTIALS).join(format!("{}.{name}", service.name()))
+}
+
+/// Bring root's configuration of `kind` for `service` into the service's own state as `target`,
+/// where the rest of the daemon reads it. The administrator changes it by running the installer
+/// again; what this service itself was given before the installation is left alone.
+pub fn adopt(service: Service, kind: &str, target: &Path) -> Result<()> {
+    let bytes = match read_root_owned(&service.configured(kind, "rce"), MAX_FILE) {
+        Ok(bytes) => bytes,
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let directory = target
+        .parent()
+        .ok_or_else(|| Error::malformed("service state"))?;
+    rtk_ipc::ensure_secure_socket_dir(directory)?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    std::io::Write::write_all(&mut file, &bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(target).map_err(|error| error.error)?;
+    rtk_crypto::private_fs::sync_directory(directory)?;
+    Ok(())
+}
+
+/// What root pinned for the custodian of `service` to check a named key with (§7.6, §17.5): the root
+/// of its org, from the broker's connection, and the log, each as the installer put it here. `None`
+/// where the installation was given no such connection. One that runs its own broker is its own
+/// authority and log, and has nothing independent to pin.
+pub(crate) fn key_pins(service: Service) -> Result<Option<rtk_custodian::KeyPins>> {
+    let configured = |kind: &str| match read_root_owned(&service.configured(kind, "rce"), MAX_FILE)
+    {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    let (Some(broker), Some(log)) = (configured("broker")?, configured("kt-trust")?) else {
+        return Ok(None);
+    };
+    let broker: crate::endpoint::RemoteBrokerProvision =
+        rtk_codec::from_slice(&broker).map_err(|_| Error::malformed("remote broker"))?;
+    let root = broker
+        .anchor
+        .org_root()
+        .map_err(|_| Error::malformed("pinned org root"))?;
+    let log =
+        crate::decode_trust_bundle(&log).map_err(|outcome| Error::refused(outcome, "log trust"))?;
+    Ok(Some(rtk_custodian::KeyPins {
+        root,
+        origin: log.origin,
+        log_key: log.log_key,
+        vrf: log.vrf,
+        witnesses: log.witnesses,
+    }))
+}
+
+/// What the person's recovery code says their backups are sealed to, as root gave it for `service`
+/// (§7.9). Nothing here knows the signer in force: root vouches for it, and the daemon checks it.
+pub(crate) fn backup_key(
+    service: Service,
+) -> Result<Option<rtk_proto::Signed<rtk_identity::BackupKeyBinding>>> {
+    match read_root_owned(&service.configured("backup-key", "rce"), MAX_FILE) {
+        Ok(bytes) => rtk_codec::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| Error::malformed("backup key")),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The installed service whose state is `state` and whose remote broker the administrator set:
+/// [`adopt`] writes that over the service's own at every start.
+pub fn administered(state: &Path) -> Result<Option<Service>> {
+    let state = state.canonicalize()?;
+    for service in std::iter::once(Service::Endpoint)
+        .chain(crate::process::BridgePlatform::ALL.map(Service::Bridge))
+    {
+        if service
+            .state()
+            .canonicalize()
+            .is_ok_and(|held| held == state)
+            && service.configured("broker", "rce").try_exists()?
+        {
+            return Ok(Some(service));
+        }
+    }
+    Ok(None)
+}
+
+/// One of the seeds systemd hands this service from root's own directory (`LoadCredential=`),
+/// so that no service identity can read another's.
+pub fn credential(name: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let directory = std::env::var_os("CREDENTIALS_DIRECTORY").ok_or_else(|| {
+        Error::refused(
+            Outcome::TargetUnavailable,
+            "--service runs only under the installed systemd unit",
+        )
+    })?;
+    let mut seed = Zeroizing::new([0; 32]);
+    File::open(Path::new(&directory).join(name))?.read_exact(&mut *seed)?;
+    Ok(seed)
+}
+
+/// Tell the service manager this service is serving (`Type=notify`): a unit ordered after it
+/// then starts, and an installer learns that it works. A process nobody waits for says nothing.
+pub fn notify_ready() -> Result<()> {
+    use std::os::{linux::net::SocketAddrExt, unix::ffi::OsStrExt};
+    let Some(socket) = std::env::var_os("NOTIFY_SOCKET") else {
+        return Ok(());
+    };
+    let address = match socket.as_bytes().strip_prefix(b"@") {
+        Some(name) => std::os::unix::net::SocketAddr::from_abstract_name(name)?,
+        None => std::os::unix::net::SocketAddr::from_pathname(&socket)?,
+    };
+    std::os::unix::net::UnixDatagram::unbound()?.send_to_addr(b"READY=1", &address)?;
+    Ok(())
+}

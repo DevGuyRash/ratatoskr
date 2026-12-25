@@ -56,14 +56,24 @@ async fn clustered_devices(env: Env) {
 
     let orphan = env.org.identity();
     let mut old = Client::connect(a.addr, &env.ca, &orphan).await;
+    #[cfg(unix)]
     a.signal("STOP");
-    // A silent/unreachable owner is not a positive clone observation. Its lease can expire;
-    // once the process resumes, the shared ownership fence closes the old session.
+    #[cfg(windows)]
+    a.kill();
+    // A silent/unreachable owner is not a positive clone observation.
     let mut replacement = Client::connect(b.addr, &env.ca, &orphan).await;
-    a.signal("CONT");
-    assert_eq!(old.ended(WAIT).await, Some(Some(Outcome::TimedOut)));
+    #[cfg(unix)]
+    {
+        a.signal("CONT");
+        assert_eq!(old.ended(WAIT).await, Some(Some(Outcome::TimedOut)));
+    }
+    #[cfg(windows)]
+    assert!(old.ended(WAIT).await.is_some());
     create_space(&mut replacement).await;
     replacement.close().await;
+    #[cfg(windows)]
+    a.exit().await;
+    #[cfg(unix)]
     a.stop().await;
     b.stop().await;
 }
@@ -71,10 +81,10 @@ async fn clustered_devices(env: Env) {
 /// The lease row's time to live in these tests.
 const TTL_MS: u64 = 1_500;
 
-fn lease_config(env: &Env) -> String {
+fn lease_config(env: &Env, ttl_ms: u64) -> String {
     let pg = env.pg.as_ref().unwrap();
     format!(
-        "[lease]\ncoordinator = \"postgres\"\nconninfo = \"{}\"\nca = \"ca.pem\"\nttl_ms = {TTL_MS}\n",
+        "[lease]\ncoordinator = \"postgres\"\nconninfo = \"{}\"\nca = \"ca.pem\"\nttl_ms = {ttl_ms}\n",
         pg.conninfo(&pg.leases)
     )
 }
@@ -88,7 +98,7 @@ async fn three_brokers_move_the_lease_when_its_holder_dies() {
     let Some(env) = Env::new(Backend::Postgres).await else {
         return;
     };
-    let lease = lease_config(&env);
+    let lease = lease_config(&env, TTL_MS);
     let mut holder = Process::spawn(&write_config(&env, &env.path("a"), &lease), None, false).await;
     let next = Process::spawn(&write_config(&env, &env.path("b"), &lease), None, false).await;
     let third = Process::spawn(&write_config(&env, &env.path("c"), &lease), None, false).await;
@@ -98,7 +108,7 @@ async fn three_brokers_move_the_lease_when_its_holder_dies() {
     let space = create_space(&mut alice).await;
     let before = send_text(&mut alice, space, 0, b"from the holder").await;
     alice.abort();
-    holder.signal("KILL");
+    holder.kill();
     holder.exit().await;
     let killed = tokio::time::Instant::now();
 
@@ -145,7 +155,8 @@ async fn three_brokers_move_the_lease_when_its_holder_dies() {
 async fn deposed_sequencer(env: Env) {
     let lease = match env.backend {
         Backend::Sqlite => String::new(),
-        Backend::Postgres => lease_config(&env),
+        // Long enough that a slow machine reaches the second broker while the lease is live.
+        Backend::Postgres => lease_config(&env, 15_000),
     };
     // The first broker cannot renew its lease (as if partitioned from the lease store) and so
     // never learns that it lost it.
@@ -181,18 +192,20 @@ async fn deposed_sequencer(env: Env) {
             Outcome::Fenced,
             "a live lease row refuses a second holder"
         );
-        tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
     }
-    let reply = carol
-        .call(&message(
-            &carol_id,
-            space,
-            1,
-            &Spec::text(),
-            b"second broker",
-        ))
-        .await;
-    let taken: SendAccepted = open_or_refusal(&reply).unwrap();
+    let request = message(&carol_id, space, 1, &Spec::text(), b"second broker");
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let taken = loop {
+        match open_or_refusal::<SendAccepted>(&carol.call(&request).await) {
+            Ok(taken) => break taken,
+            Err(outcome) => assert_eq!(outcome, Outcome::Fenced),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the lease ends when nobody renews it"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
     assert!(
         taken.annotation.statement.generation > first_generation,
         "the second broker sequences at a later generation"
@@ -207,6 +220,19 @@ async fn deposed_sequencer(env: Env) {
         .unwrap_or_else(|_| {
             panic!("annotated by the second broker");
         });
+
+    // The first broker read the space before that, and answers reads. It says where the space
+    // stands now: an end before what the reader holds would tell it that the record was lost.
+    let after = taken.annotation.statement.seq;
+    let read = alice
+        .call(&rtk_proto::CursorRead {
+            space,
+            after,
+            max: 16,
+        })
+        .await;
+    let end: rtk_proto::CursorEnd = open_or_refusal(&read).unwrap();
+    assert_eq!(end.through, after);
 
     // The first broker still believes it holds the space: storage refuses it.
     let reply = alice
@@ -252,4 +278,115 @@ fn second_key(env: &Env) -> rtk_crypto::VerifyingKey {
     rtk_broker::BrokerKeys::from_seed(&seed, "rtk.broker.kt")
         .unwrap()
         .verifying_key()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_renews_live_scopes_only_across_multiple_batches() {
+    use rtk_broker::Leases;
+    use rtk_proto::{BrokerId, Scope};
+    use rtk_types::{DurationMs, Generation, SpaceId};
+    use std::sync::Arc;
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let pg = env.pg.as_ref().unwrap();
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let ttl = DurationMs::from_secs(9);
+    let holder = BrokerId::from_bytes([71; 32]);
+    let leases = Leases::postgres(holder, clock.clone(), pg.pool(&pg.leases, 2), ttl)
+        .await
+        .unwrap();
+    let other = Leases::postgres(holder, clock.clone(), pg.pool(&pg.leases, 2), ttl)
+        .await
+        .unwrap();
+    let scope = |n: u128| Scope::Space(SpaceId::from_bytes(n.to_be_bytes()));
+    for index in 0..515 {
+        leases.acquire(scope(index), Generation(0)).await.unwrap();
+    }
+    clock.advance(DurationMs::from_secs(5));
+    for n in [0, 257, 514] {
+        let acquired = other.acquire(scope(n), Generation(1)).await.unwrap();
+        assert_eq!(acquired.generation, Generation(2));
+    }
+    assert_eq!(leases.renew().await, vec![scope(0), scope(257), scope(514)]);
+    clock.advance(DurationMs::from_secs(5));
+    assert!(leases.renew().await.is_empty());
+    for n in 0..515 {
+        if [0, 257, 514].contains(&n) {
+            assert!(leases.held(scope(n)).is_none());
+            assert!(other.held(scope(n)).is_some());
+        } else {
+            assert_eq!(leases.held(scope(n)).unwrap().generation, Generation(1));
+        }
+    }
+    clock.advance(DurationMs::from_secs(9));
+    assert_eq!(leases.renew().await.len(), 512);
+    assert!(leases.renew().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn contended_lease_does_not_stall_a_pass_or_evict_a_replacement() {
+    use rtk_broker::Leases;
+    use rtk_proto::{BrokerId, Scope};
+    use rtk_types::{DurationMs, Generation, SpaceId};
+    use std::sync::Arc;
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let pg = env.pg.as_ref().unwrap();
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let pool = pg.pool(&pg.leases, 1);
+    let holder = BrokerId::from_bytes([73; 32]);
+    let ttl = DurationMs::from_secs(3);
+    let leases = Leases::postgres(holder, clock.clone(), pool.clone(), ttl)
+        .await
+        .unwrap();
+    let [blocked, moved, active] = [1, 2, 3].map(|n| Scope::Space(SpaceId::from_bytes([n; 16])));
+    for scope in [blocked, moved, active] {
+        leases.acquire(scope, Generation(0)).await.unwrap();
+    }
+
+    let mut db = pg.cluster.connect(&pg.leases).await;
+    db.execute(
+        "UPDATE broker_leases SET holder=$1 WHERE scope=$2",
+        &[&vec![74u8; 32], &rtk_codec::to_vec(&moved).unwrap()],
+    )
+    .await
+    .unwrap();
+    let locked = db.transaction().await.unwrap();
+    locked
+        .query_one(
+            "SELECT generation FROM broker_leases WHERE scope=$1 FOR UPDATE",
+            &[&rtk_codec::to_vec(&blocked).unwrap()],
+        )
+        .await
+        .unwrap();
+    clock.advance(DurationMs::from_secs(1));
+    let lost = tokio::time::timeout(Duration::from_secs(2), leases.renew())
+        .await
+        .unwrap();
+    assert_eq!(lost, [blocked, moved]);
+    clock.advance(DurationMs::from_secs(2));
+    assert!(leases.renew().await.is_empty());
+    assert!(leases.held(active).is_some());
+    locked.rollback().await.unwrap();
+
+    // Both operations wait on the only connection. Acquisition queues first
+    // and changes the local generation after renewal snapshots the old one.
+    let guard = pool.get().await.unwrap();
+    let (renewed, lost, ()) = tokio::join!(biased;
+        leases.acquire(active,Generation(1)),leases.renew(),async {drop(guard)});
+    let replacement = renewed.unwrap();
+    assert_eq!(replacement.generation, Generation(2));
+    assert!(lost.is_empty());
+    assert_eq!(leases.held(active), Some(replacement));
+
+    let _exhausted = pool.get().await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), leases.renew())
+            .await
+            .unwrap(),
+        [active]
+    );
+    assert_eq!(leases.held(active), None);
 }

@@ -283,3 +283,13 @@ pub fn welcome_references(bytes: &[u8]) -> Result<Vec<rtk_proto::KeyPackageRef>,
     reader.finish()?;
     Ok(references)
 }
+
+/// §7.1. Only the epoch selected by the ordered space log can accept either
+/// a commit or application ciphertext. Check deduplication before this gate.
+pub fn check_epoch(presented: u64, current: u64) -> crate::BrokerResult<()> {
+    if presented == current {
+        Ok(())
+    } else {
+        Err(crate::BrokerError::refused(rtk_types::Outcome::EpochStale))
+    }
+}

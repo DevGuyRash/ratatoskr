@@ -17,10 +17,12 @@ adapter-http = []
 egress-proxy = ["adapter-http", "dep:rcgen", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:bytes", "dep:rustls", "dep:tokio-rustls", "dep:url"]
 remote-custodian = ["dep:rustls", "dep:tokio-rustls"]
 adapter-cloud = ["adapter-http", "dep:rustls"]
-adapter-aws = ["adapter-http", "dep:time", "dep:url", "dep:bytes"]
+adapter-aws = ["adapter-http", "dep:url", "rtk-net/sigv4"]
 adapter-llm = ["adapter-http"]
 adapter-git = ["adapter-http", "dep:tempfile"]
 adapter-registry = ["adapter-http"]
+# CI runners, GitHub Actions first (§25 E1 queue 7).
+adapter-ci = ["adapter-http"]
 adapter-ssh = ["dep:russh"]
 adapter-postgres = ["dep:pbkdf2", "dep:sha2", "dep:stringprep", "dep:subtle"]
 adapter-platform = ["dep:url"]
@@ -33,12 +35,13 @@ adapter-platform-teams = ["adapter-platform"]
 adapter-platform-matrix = ["adapter-platform"]
 adapter-platform-telegram = ["adapter-platform"]
 adapter-platform-twilio = ["adapter-platform", "dep:hmac", "dep:sha1"]
+adapter-platform-voice = ["adapter-platform"]
 # Appendix G's worked-example adapter (`acme-http`) and its reflecting variant, for the
 # canonical scenario, the rehearsal harness and this crate's tests. Never enabled in rtkd.
 adapter-reference = ["adapter-http"]
 # Cryptographic signing and MAC adapters: git commit objects and sshsig, JWT, Standard Webhooks
 # signing and verification (the ingest `verify-mac` operation).
-adapter-crypto = ["dep:ssh-key"]
+adapter-crypto = ["dep:ssh-key", "dep:rtk-webhooks"]
 # Decryption adapters over CCA-secure formats only: age, HPKE and integrity-protected OpenPGP.
 adapter-decrypt = ["dep:age", "dep:pgp", "dep:hpke-rs", "dep:hpke-rs-crypto", "dep:hpke-rs-rust-crypto"]
 # The custodian state store on PostgreSQL (the default store is SQLite).
@@ -47,9 +50,15 @@ postgres = ["dep:tokio-postgres", "dep:deadpool-postgres"]
 # contract for tests. It is not T-CELL: hosts without a supported hypervisor report veiled use
 # unavailable, and rtkd never enables this.
 cell-test-backend = []
+# What only a test may take for granted of its fixtures. No program is built with it.
+test-support = []
+# T-CELL on Linux KVM hosts: a fresh QEMU/KVM virtual machine per veiled run, with the
+# `rtk-cell-init` guest (§7.11). Hosts without KVM, QEMU or a kernel image report it unavailable.
+cell-hypervisor = ["dep:nix", "dep:tempfile"]
 
 [dependencies]
 rtk-types.workspace = true
+rtk-identity.workspace = true
 rtk-codec.workspace = true
 rtk-env.workspace = true
 rtk-crypto.workspace = true
@@ -58,7 +67,10 @@ rtk-policy.workspace = true
 rtk-secrets.workspace = true
 rtk-delivery.workspace = true
 rtk-net.workspace = true
+rtk-links.workspace = true
+rtk-webhooks = { workspace = true, optional = true }
 rtk-ipc.workspace = true
+rtk-kt.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -70,7 +82,6 @@ rusqlite.workspace = true
 http.workspace = true
 data-encoding.workspace = true
 ed25519-dalek.workspace = true
-time = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
@@ -80,6 +91,7 @@ hyper-util = { workspace = true, optional = true, features = ["tokio"] }
 http-body-util = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
+nix = { workspace = true, optional = true, features = ["fs", "sched", "term"] }
 russh = { workspace = true, optional = true }
 pbkdf2 = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
@@ -106,6 +118,7 @@ futures = { workspace = true, features = ["std", "async-await"] }
 tokio-tungstenite.workspace = true
 x509-parser.workspace = true
 rtk-testkit.workspace = true
+rtk-webhooks.workspace = true
 tempfile.workspace = true
 proptest.workspace = true
 rustls.workspace = true
@@ -115,13 +128,38 @@ hyper-util = { workspace = true, features = ["tokio"] }
 http-body-util.workspace = true
 bytes.workspace = true
 
+[[bin]]
+name = "rtk-cell-init"
+path = "src/bin/rtk-cell-init.rs"
+required-features = ["cell-hypervisor"]
+
 [[test]]
 name = "http_use"
 required-features = ["adapter-reference"]
 
 [[test]]
 name = "crypto"
-required-features = ["adapter-crypto", "adapter-decrypt"]
+required-features = ["adapter-crypto", "adapter-decrypt", "test-support"]
+
+[[test]]
+name = "relay"
+required-features = ["adapter-crypto", "test-support"]
+
+[[test]]
+name = "custody"
+required-features = ["test-support"]
+
+[[test]]
+name = "named_keys"
+required-features = ["test-support"]
+
+[[test]]
+name = "deployment"
+required-features = ["test-support"]
+
+[[test]]
+name = "ci"
+required-features = ["adapter-ci"]
 
 [[test]]
 name = "postgres"
@@ -130,6 +168,10 @@ required-features = ["postgres"]
 [[test]]
 name = "cells"
 required-features = ["cell-test-backend"]
+
+[[test]]
+name = "tcell"
+required-features = ["cell-hypervisor"]
 
 [[test]]
 name = "pass2"

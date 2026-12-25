@@ -1,34 +1,36 @@
 //! MCP adapter over the `rtk-api` operation catalogue (PRD §4.8, §17.2 and §17.5).
 //!
 //! The server implements the bounded JSON-RPC MCP transport at the edge and forwards each tool
-//! call through the same local API contract as `rtk`. It does not evaluate rights, attenuation,
-//! OAuth scopes or domain state; those decisions remain in the daemon and custodian.
+//! call through the same local API contract as `rtk`. Network calls require an additional
+//! short-lived tool capability. Domain rights remain with the daemon and custodian.
 #![forbid(unsafe_code)]
 
-use bytes::Bytes;
-use http::{Request, StatusCode, header};
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
-use hyper::{Method, body::Incoming, server::conn::http1, service::service_fn};
-use hyper_util::rt::{TokioIo, TokioTimer};
+mod access;
+mod dialogue;
+pub use access::Access;
+mod network;
+use access::Scope;
+use futures::{FutureExt, StreamExt};
+pub use network::{Network, bind_http, run_http};
 use rtk_api::operation_for_tool;
 use rtk_cli::{
-    DaemonLease, SurfaceClient, SurfaceError, authorization_from_environment,
-    daemon_state_for_socket, expected_uid_from_environment, reported, socket_from_environment,
+    DaemonLease, SurfaceClient, SurfaceError, daemon_state_for_socket, reported,
+    socket_from_environment,
 };
 use rtk_types::{HasOutcome, Outcome};
 use serde_json::{Value, json};
-use std::{convert::Infallible, path::Path, sync::OnceLock, time::Duration};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
-    task::JoinSet,
+use std::sync::Arc;
+use std::{
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::Duration,
 };
-use zeroize::Zeroizing;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
 
 const MAX_RPC_BYTES: usize = rtk_api::dto::MAX_JSON_BYTES;
 
 /// A JSON-RPC request/notification accepted by the MCP edge.
-#[derive(Clone, Debug)]
 struct RpcRequest {
     id: Option<Value>,
     method: String,
@@ -40,16 +42,111 @@ struct RpcRequest {
 #[derive(Clone)]
 pub struct McpServer {
     client: Option<SurfaceClient>,
+    /// Where to find the daemon again when it is gone.
+    installation: Option<Arc<Installation>>,
+    scope: Option<Arc<Scope>>,
+}
+
+/// An installation whose daemon this server uses or runs. The daemon can end with the program
+/// that started it, and its credentials end with it.
+struct Installation {
+    state: PathBuf,
+    agent: Option<String>,
+    current: tokio::sync::Mutex<Current>,
+}
+
+struct Current {
+    client: SurfaceClient,
+    /// Counts the daemons this server has used.
+    generation: u64,
+    lease: Option<DaemonLease>,
+}
+
+impl Installation {
+    async fn connect(
+        state: &Path,
+        agent: Option<&str>,
+    ) -> Result<(SurfaceClient, Option<DaemonLease>), SurfaceError> {
+        let agent = agent.map(|name| rtk_cli::session::Agent {
+            name,
+            create: false,
+            ticket: None,
+        });
+        rtk_cli::session::connect(
+            state,
+            agent,
+            Some(rtk_cli::session::Start {
+                share: true,
+                person: false,
+            }),
+        )
+        .await
+    }
+
+    async fn client(&self) -> (SurfaceClient, u64) {
+        let current = self.current.lock().await;
+        (current.client.clone(), current.generation)
+    }
+
+    /// A client of the daemon that runs now, once the one of `generation` answers no more.
+    async fn again(&self, generation: u64) -> Result<SurfaceClient, SurfaceError> {
+        let mut current = self.current.lock().await;
+        if current.generation == generation {
+            let (client, lease) = Self::connect(&self.state, self.agent.as_deref()).await?;
+            current.client = client;
+            current.generation += 1;
+            if lease.is_some() {
+                current.lease = lease;
+            }
+        }
+        Ok(current.client.clone())
+    }
 }
 
 impl McpServer {
     pub fn new(client: Option<SurfaceClient>) -> Self {
-        Self { client }
+        Self {
+            client,
+            installation: None,
+            scope: None,
+        }
+    }
+
+    /// End the daemon this server started, if it did.
+    pub async fn close(&self) {
+        if let Some(installation) = &self.installation
+            && let Some(lease) = installation.current.lock().await.lease.take()
+        {
+            lease.shutdown().await;
+        }
+    }
+
+    /// Use the local API once. A daemon that is gone, or that no longer knows this credential,
+    /// has done nothing with the request, which then goes to the installation's next daemon.
+    async fn reach<T, F>(
+        &self,
+        client: &SurfaceClient,
+        attempt: impl Fn(SurfaceClient) -> F,
+    ) -> Result<T, SurfaceError>
+    where
+        F: Future<Output = Result<T, SurfaceError>>,
+    {
+        let Some(installation) = &self.installation else {
+            return attempt(client.clone()).await;
+        };
+        let scoped = |found: SurfaceClient| found.scoped_like(client);
+        let (current, generation) = installation.client().await;
+        match attempt(scoped(current)).await {
+            Err(SurfaceError::TargetUnavailable | SurfaceError::Authentication) => {
+                attempt(scoped(installation.again(generation).await?)).await
+            }
+            result => result,
+        }
     }
 
     /// Handle one JSON-RPC message. Notifications intentionally produce no response.
     pub async fn handle(&self, message: &[u8]) -> Option<Value> {
-        self.handle_with_progress(message, async |_| Ok(())).await
+        self.clone().respond(parse_request(message), None).await
     }
 
     /// Deliver MCP progress notifications for a client's explicit progress token. Streaming tool
@@ -58,38 +155,135 @@ impl McpServer {
     where
         F: AsyncFnMut(Value) -> Result<(), SurfaceError>,
     {
-        let request = match parse_request(message) {
+        let messages = self.messages(parse_request(message));
+        tokio::pin!(messages);
+        while let Some(value) = messages.next().await {
+            if value.get("method").is_none() {
+                return Some(value);
+            }
+            if progress(value).await.is_err() {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Keep the producer inside the response stream. Dropping the stream cancels
+    /// the local API exchange, even while the client is waiting for more data.
+    fn messages(
+        &self,
+        message: Result<RpcRequest, String>,
+    ) -> impl futures::Stream<Item = Value> + Send + 'static + use<> {
+        let server = self.clone();
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut driver = Box::pin(
+            async move {
+                if let Some(reply) = server.respond(message, Some(&tx)).await {
+                    let _ = tx.send(reply).await;
+                }
+            }
+            .fuse(),
+        );
+        futures::stream::poll_fn(move |cx| {
+            let _ = driver.as_mut().poll(cx);
+            rx.poll_recv(cx)
+        })
+    }
+
+    async fn respond(
+        mut self,
+        message: Result<RpcRequest, String>,
+        progress: Option<&mpsc::Sender<Value>>,
+    ) -> Option<Value> {
+        let request = match message {
             Ok(request) => request,
-            Err(error) => return Some(rpc_error(None, -32_700, error)),
+            Err(error) => return Some(parse_error(error)),
         };
         request.id.as_ref()?;
+        let modern = request.version() == Some(CURRENT);
+        if let Some(version) = request.version()
+            && !supported(version)
+        {
+            return Some(unsupported(request.id.clone(), version));
+        }
+        if let Some(error) = request.invalid_metadata() {
+            return Some(error);
+        }
         let id = request.id.clone();
+        if matches!(request.method.as_str(), "tools/call" | "tools/list")
+            && let Some(scope) = &self.scope
+        {
+            let Ok(current) = scope.current().await else {
+                return Some(rpc_error(id, -32003, "authorization unavailable"));
+            };
+            if let Some(expiry) = current.expires {
+                self.client = self.client.as_ref().map(|client| client.for_mcp(expiry));
+            }
+            self.scope = Some(current);
+        }
         let result = match request.method.as_str() {
-            "initialize" => Ok(initialize_result()),
+            "initialize" if !modern => Ok(initialize_result(&request.params)),
+            "server/discover" => Ok(json!({
+                "resultType":"complete", "supportedVersions":supported_versions(),
+                "capabilities":{"tools":{}},
+                "_meta":{"io.modelcontextprotocol/serverInfo":server_info()}
+            })),
             "notifications/initialized" => return None,
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(tools_result()),
-            "tools/call" => self.call_tool(&request.params, &mut progress).await,
+            "tools/list" => {
+                let mut catalogue = tools_result();
+                if let Some(scope) = &self.scope
+                    && !scope.tools.is_empty()
+                    && let Some(tools) = catalogue["tools"].as_array_mut()
+                {
+                    tools.retain(|tool| {
+                        tool["name"]
+                            .as_str()
+                            .is_some_and(|name| scope.tools.contains(name))
+                    });
+                }
+                Ok(catalogue)
+            }
+            "tools/call" => self.call_tool(&request.params, progress).await,
             _ => Err((-32_601, "method not found".to_owned())),
         };
         Some(match result {
-            Ok(result) => rpc_result(id, result),
+            Ok(mut result) => {
+                if modern && result.is_object() {
+                    result["resultType"] = json!("complete");
+                }
+                rpc_result(id, result)
+            }
             Err((code, message)) => rpc_error(id, code, message),
         })
     }
 
-    async fn call_tool<F>(&self, params: &Value, progress: &mut F) -> Result<Value, (i64, String)>
-    where
-        F: AsyncFnMut(Value) -> Result<(), SurfaceError>,
-    {
+    async fn call_tool(
+        &self,
+        params: &Value,
+        progress: Option<&mpsc::Sender<Value>>,
+    ) -> Result<Value, (i64, String)> {
         let (spec, bytes) = tool_arguments(params)?;
+        if let Some(scope) = &self.scope
+            && !scope.tools.is_empty()
+            && !scope.permits(&spec.mcp_name())
+        {
+            return Err((-32003, "insufficient scope".into()));
+        }
         if let Err(error) = spec.decode_request(&bytes) {
             let value = reported(spec.id, error.outcome(), Some("tool arguments"));
             return Ok(tool_result(value));
         }
         let value = if let Some(outcome) = spec.build_refusal() {
             reported(spec.id, outcome, spec.build_refusal_reason())
+        } else if self.scope.as_ref().is_some_and(|s| s.tools.is_empty()) {
+            reported(
+                spec.id,
+                Outcome::CapabilityAbsent,
+                Some("MCP tool delegation is disabled"),
+            )
         } else {
+            let bytes = bytes.as_slice();
             match &self.client {
                 Some(client) if spec.streaming => {
                     let mut values = Vec::new();
@@ -98,25 +292,33 @@ impl McpServer {
                         .get("_meta")
                         .and_then(|meta| meta.get("progressToken"))
                         .filter(|token| token.is_string() || token.is_number());
-                    let result = tokio::time::timeout(Duration::from_secs(60), client
-                        .call_stream_to(spec, &bytes, Duration::from_secs(60), async |body| {
+                    let deadline = Duration::from_secs(60);
+                    let result = tokio::time::timeout(deadline, async {
+                        let mut stream = self
+                            .reach(client, |client| async move {
+                                client.open_stream(spec, bytes, deadline).await
+                            })
+                            .await?;
+                        while let Some(body) = stream.next_response().await? {
                             if body.len() > MAX_RPC_BYTES.saturating_sub(size) {
                                 return Err(SurfaceError::OutcomeUnknown);
                             }
                             size += body.len();
-                            let value: Value = serde_json::from_slice(body)
+                            let value: Value = serde_json::from_slice(&body)
                                 .map_err(|_| SurfaceError::OutcomeUnknown)?;
-                            if let Some(token) = token {
-                                progress(json!({
+                            if let (Some(token), Some(writer)) = (token, progress) {
+                                writer.send(json!({
                                     "jsonrpc": "2.0", "method": "notifications/progress",
                                     "params": {"progressToken": token, "progress": values.len() + 1,
-                                        "message": serde_json::to_string(&value).map_err(|_| SurfaceError::OutcomeUnknown)?}
-                                })).await?;
+                                        "message": value.to_string()}
+                                })).await.map_err(|_| SurfaceError::OutcomeUnknown)?;
                             }
                             values.push(value);
-                            Ok(())
-                        }))
-                        .await.unwrap_or(Err(SurfaceError::TimedOut));
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .unwrap_or(Err(SurfaceError::TimedOut));
                     match result {
                         Ok(()) => return Ok(tool_results(values)),
                         Err(error) if !values.is_empty() => {
@@ -126,7 +328,12 @@ impl McpServer {
                         Err(error) => reported(spec.id, error.outcome(), Some("local client")),
                     }
                 }
-                Some(client) => match client.call(spec, &bytes, Duration::from_secs(60)).await {
+                Some(client) => match self
+                    .reach(client, |client| async move {
+                        client.call(spec, bytes, Duration::from_secs(60)).await
+                    })
+                    .await
+                {
                     Ok(bytes) => serde_json::from_slice(&bytes)
                         .map_err(|_| (-32_700, "invalid daemon response".to_owned()))?,
                     Err(error) => reported(spec.id, error.outcome(), Some("local client")),
@@ -162,43 +369,15 @@ fn tool_arguments(
     Ok((spec, bytes))
 }
 
-fn handle_http(message: &[u8]) -> Option<Value> {
-    let request = match parse_request(message) {
-        Ok(request) => request,
-        Err(error) => return Some(rpc_error(None, -32_700, error)),
-    };
-    request.id.as_ref()?;
-    let result = match request.method.as_str() {
-        "initialize" => Ok(initialize_result()),
-        "notifications/initialized" => return None,
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(tools_result()),
-        "tools/call" => tool_arguments(&request.params).map(|(spec, bytes)| {
-            let value = match spec.decode_request(&bytes) {
-                Err(error) => reported(spec.id, error.outcome(), Some("tool arguments")),
-                Ok(_) => reported(
-                    spec.id,
-                    Outcome::CapabilityAbsent,
-                    Some("MCP capability attenuation is unavailable"),
-                ),
-            };
-            tool_result(value)
-        }),
-        _ => Err((-32_601, "method not found".to_owned())),
-    };
-    Some(match result {
-        Ok(result) => rpc_result(request.id, result),
-        Err((code, message)) => rpc_error(request.id, code, message),
-    })
-}
-
 fn parse_request(bytes: &[u8]) -> Result<RpcRequest, String> {
     if bytes.len() > MAX_RPC_BYTES {
         return Err("message too large".to_owned());
     }
-    let value: Value = serde_json::from_slice(bytes).map_err(|_| "invalid JSON".to_owned())?;
+    let mut value: Value = serde_json::from_slice(bytes).map_err(|_| "invalid JSON".to_owned())?;
+    rtk_api::exact_numbers(bytes)
+        .map_err(|_| "a number cannot be held exactly; send it as a string".to_owned())?;
     let object = value
-        .as_object()
+        .as_object_mut()
         .ok_or_else(|| "request must be an object".to_owned())?;
     let jsonrpc = object.get("jsonrpc").and_then(Value::as_str);
     if jsonrpc != Some("2.0") {
@@ -207,14 +386,29 @@ fn parse_request(bytes: &[u8]) -> Result<RpcRequest, String> {
     let method = object
         .get("method")
         .and_then(Value::as_str)
-        .ok_or_else(|| "method is required".to_owned())?;
-    let id = object.get("id").cloned();
-    let params = object.get("params").cloned().unwrap_or_else(|| json!({}));
-    Ok(RpcRequest {
-        id,
-        method: method.to_owned(),
-        params,
-    })
+        .ok_or_else(|| "method is required".to_owned())?
+        .to_owned();
+    let id = object.remove("id");
+    if id
+        .as_ref()
+        .is_some_and(|id| !(id.is_string() || id.is_i64() || id.is_u64()))
+    {
+        return Err("invalid request ID".to_owned());
+    }
+    let params = object.remove("params").unwrap_or_else(|| json!({}));
+    Ok(RpcRequest { id, method, params })
+}
+
+fn parse_error(error: String) -> Value {
+    rpc_error(
+        None,
+        if error == "invalid JSON" {
+            -32700
+        } else {
+            -32600
+        },
+        error,
+    )
 }
 
 fn rpc_result(id: Option<Value>, result: Value) -> Value {
@@ -225,11 +419,62 @@ fn rpc_error(id: Option<Value>, code: i64, message: impl Into<String>) -> Value 
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message.into()}})
 }
 
-fn initialize_result() -> Value {
+const CURRENT: &str = "2026-07-28";
+const LEGACY_VERSIONS: &[&str] = &["2024-11-05", "2025-06-18", "2025-11-25"];
+
+impl RpcRequest {
+    fn invalid_metadata(&self) -> Option<Value> {
+        let meta = &self.params["_meta"];
+        let capabilities = meta.get("io.modelcontextprotocol/clientCapabilities");
+        let modern = self.version() == Some(CURRENT)
+            || self.method == "server/discover"
+            || capabilities.is_some();
+        (modern
+            && self.id.is_some()
+            && (self.version().is_none() || !capabilities.is_some_and(Value::is_object)))
+        .then(|| {
+            rpc_error(
+                self.id.clone(),
+                -32602,
+                "invalid protocol version or client capabilities",
+            )
+        })
+    }
+
+    fn version(&self) -> Option<&str> {
+        self.params["_meta"]["io.modelcontextprotocol/protocolVersion"].as_str()
+    }
+}
+
+fn supported(version: &str) -> bool {
+    version == CURRENT || LEGACY_VERSIONS.contains(&version)
+}
+
+fn supported_versions() -> Vec<&'static str> {
+    std::iter::once(CURRENT)
+        .chain(LEGACY_VERSIONS.iter().rev().copied())
+        .collect()
+}
+
+fn unsupported(id: Option<Value>, version: &str) -> Value {
+    let mut error = rpc_error(id, -32022, "Unsupported protocol version");
+    error["error"]["data"] = json!({"supported":supported_versions(), "requested":version});
+    error
+}
+
+fn server_info() -> Value {
+    json!({"name":"rtk-mcp","version":env!("CARGO_PKG_VERSION")})
+}
+
+fn initialize_result(params: &Value) -> Value {
+    let version = params["protocolVersion"]
+        .as_str()
+        .filter(|v| LEGACY_VERSIONS.contains(v))
+        .unwrap_or("2025-06-18");
     json!({
-        "protocolVersion": "2025-06-18",
+        "protocolVersion": version,
         "capabilities": {"tools": {"listChanged": false}},
-        "serverInfo": {"name": "rtk-mcp", "version": env!("CARGO_PKG_VERSION")},
+        "serverInfo": server_info(),
     })
 }
 
@@ -288,32 +533,25 @@ fn tool_results(values: Vec<Value>) -> Value {
 
 /// Run the stdio adapter with one JSON-RPC message per line.
 pub async fn run_stdio(server: McpServer) -> std::io::Result<()> {
-    let input = BufReader::new(tokio::io::stdin());
-    let mut input = input;
+    let input =
+        futures::stream::try_unfold(BufReader::new(tokio::io::stdin()), |mut input| async move {
+            Ok(read_bounded_line(&mut input)
+                .await?
+                .map(|line| (line.and_then(|line| parse_request(&line)), input)))
+        });
+    let input = input.map(move |line| line.map(|rpc| rpc.map(|request| (request, server.clone()))));
+    let replies = McpServer::dialogue(input, None);
+    tokio::pin!(replies);
     let mut output = tokio::io::BufWriter::new(tokio::io::stdout());
-    loop {
-        let line = tokio::select! {
-            line = read_bounded_line(&mut input) => line?,
-            _ = shutdown_signal() => break,
-        };
-        let Some(line) = line else { break };
-        let response = match line {
-            Ok(line) => tokio::select! {
-                response = server.handle_with_progress(&line, async |progress| {
-                    write_stdio_message(&mut output, &progress).await.map_err(|_| SurfaceError::OutcomeUnknown)
-                }) => response,
-                _ = shutdown_signal() => break,
-            },
-            Err(error) => Some(rpc_error(None, -32_700, error)),
-        };
-        if let Some(response) = response {
-            tokio::select! {
-                written = write_stdio_message(&mut output, &response) => written?,
-                _ = shutdown_signal() => break,
+    tokio::select! {
+        result = async {
+            while let Some(value) = replies.next().await {
+                write_stdio_message(&mut output, &value?).await?;
             }
-        }
+            Ok(())
+        } => result,
+        _ = shutdown_signal() => Ok(()),
     }
-    Ok(())
 }
 
 async fn write_stdio_message(
@@ -346,201 +584,8 @@ async fn shutdown_signal() {
     }
     #[cfg(not(unix))]
     {
-        std::future::pending::<()>().await;
+        let _ = tokio::signal::ctrl_c().await;
     }
-}
-
-/// Bind the HTTP MCP edge on a loopback address. OAuth is checked before JSON parsing; local API
-/// peer credentials and its bearer token remain a separate, mandatory hop.
-pub async fn bind_http(listen: std::net::SocketAddr) -> std::io::Result<TcpListener> {
-    if !listen.ip().is_loopback() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "HTTP MCP must listen on a loopback address",
-        ));
-    }
-    TcpListener::bind(listen).await
-}
-
-/// Run the HTTP MCP edge on an already bound listener. Keeping the listener as an input lets the
-/// process boundary and its per-connection failure behavior be exercised without another bind.
-pub async fn run_http(
-    listener: TcpListener,
-    oauth_token: Option<Zeroizing<String>>,
-) -> std::io::Result<()> {
-    if !listener.local_addr()?.ip().is_loopback() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "HTTP MCP must listen on a loopback address",
-        ));
-    }
-    let host = listener.local_addr()?.to_string();
-    let mut tasks = JoinSet::new();
-    loop {
-        tokio::select! {
-            Some(_result) = tasks.join_next(), if !tasks.is_empty() => {}
-            accepted = listener.accept() => {
-                let (stream, _) = accepted?;
-                if tasks.len() >= 64 {
-                    // Keep accepting at the listener while the bounded connection set is full.
-                    // Dropping the newest socket avoids turning 64 slow peers into listener-wide
-                    // backpressure; each accepted connection is still subject to its own header
-                    // and absolute deadlines below.
-                    continue;
-                }
-                let token = oauth_token.clone();
-                let host = host.clone();
-                tasks.spawn(async move {
-                    serve_http_connection(stream, token, host).await
-                });
-            }
-            _ = tokio::signal::ctrl_c() => break,
-            _ = shutdown_signal() => break,
-        }
-    }
-    tasks.shutdown().await;
-    Ok(())
-}
-
-async fn serve_http_connection(
-    stream: TcpStream,
-    oauth_token: Option<Zeroizing<String>>,
-    expected_host: String,
-) -> std::io::Result<()> {
-    let service = service_fn(move |request: Request<Incoming>| {
-        let token = oauth_token.clone();
-        let expected_host = expected_host.clone();
-        async move { Ok::<_, Infallible>(http_request(request, token, &expected_host).await) }
-    });
-    let mut builder = http1::Builder::new();
-    builder
-        .timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_secs(10))
-        .max_buf_size(32 * 1024);
-    match tokio::time::timeout(
-        Duration::from_secs(30),
-        builder.serve_connection(TokioIo::new(stream), service),
-    )
-    .await
-    {
-        Ok(Ok(())) | Err(_) => Ok(()),
-        Ok(Err(error)) => Err(std::io::Error::other(error)),
-    }
-}
-
-async fn http_request(
-    request: Request<Incoming>,
-    oauth_token: Option<Zeroizing<String>>,
-    expected_host: &str,
-) -> http::Response<Full<Bytes>> {
-    if !matches!(request.uri().path(), "/" | "/mcp") {
-        return http::Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .body(Full::new(Bytes::new()))
-            .expect("static HTTP response");
-    }
-    let host_ok = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value == expected_host);
-    if !host_ok || request.headers().contains_key(header::ORIGIN) {
-        return http::Response::builder()
-            .status(StatusCode::FORBIDDEN)
-            .body(Full::new(Bytes::new()))
-            .expect("static HTTP response");
-    }
-    if request.method() != Method::POST {
-        return http::Response::builder()
-            .status(StatusCode::METHOD_NOT_ALLOWED)
-            .header(header::ALLOW, "POST")
-            .body(Full::new(Bytes::new()))
-            .expect("static HTTP response");
-    }
-    let authorized = match (
-        oauth_token.as_ref(),
-        request.headers().get(header::AUTHORIZATION),
-    ) {
-        (Some(expected), Some(actual)) => {
-            constant_time_equal(actual.as_bytes(), expected.as_bytes())
-        }
-        _ => false,
-    };
-    if !authorized {
-        return http::Response::builder()
-            .status(StatusCode::UNAUTHORIZED)
-            .header(header::WWW_AUTHENTICATE, "Bearer")
-            .body(Full::new(Bytes::new()))
-            .expect("static HTTP response");
-    }
-    if request
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<usize>().ok())
-        .is_some_and(|length| length > MAX_RPC_BYTES)
-    {
-        return http::Response::builder()
-            .status(StatusCode::PAYLOAD_TOO_LARGE)
-            .body(Full::new(Bytes::new()))
-            .expect("static HTTP response");
-    }
-    let mut body = Vec::new();
-    let mut incoming = Limited::new(request.into_body(), MAX_RPC_BYTES);
-    while let Some(frame) = incoming.frame().await {
-        let frame = match frame {
-            Ok(frame) => frame,
-            Err(error) if error.downcast_ref::<LengthLimitError>().is_some() => {
-                return http::Response::builder()
-                    .status(StatusCode::PAYLOAD_TOO_LARGE)
-                    .body(Full::new(Bytes::new()))
-                    .expect("static HTTP response");
-            }
-            Err(_) => {
-                return http::Response::builder()
-                    .status(StatusCode::BAD_REQUEST)
-                    .body(Full::new(Bytes::new()))
-                    .expect("static HTTP response");
-            }
-        };
-        if let Ok(data) = frame.into_data() {
-            if data.len() > MAX_RPC_BYTES.saturating_sub(body.len()) {
-                return http::Response::builder()
-                    .status(StatusCode::PAYLOAD_TOO_LARGE)
-                    .body(Full::new(Bytes::new()))
-                    .expect("static HTTP response");
-            }
-            body.extend_from_slice(&data);
-        }
-    }
-    let body = Bytes::from(body);
-    let response = handle_http(&body);
-    match response {
-        Some(value) => match serde_json::to_vec(&value) {
-            Ok(bytes) => http::Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Full::new(Bytes::from(bytes)))
-                .expect("static HTTP response"),
-            Err(_) => http::Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body(Full::new(Bytes::new()))
-                .expect("static HTTP response"),
-        },
-        None => http::Response::builder()
-            .status(StatusCode::ACCEPTED)
-            .body(Full::new(Bytes::new()))
-            .expect("static HTTP response"),
-    }
-}
-
-fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
-    let mut difference = left.len() ^ right.len();
-    for index in 0..left.len().max(right.len()) {
-        difference |= (left.get(index).copied().unwrap_or_default() as usize)
-            ^ right.get(index).copied().unwrap_or_default() as usize;
-    }
-    difference == 0
 }
 
 async fn read_bounded_line<R>(reader: &mut R) -> std::io::Result<Option<Result<Vec<u8>, String>>>
@@ -592,36 +637,48 @@ where
 /// Build the local client used by the binary. Tool discovery remains available without it.
 pub async fn configured_server(
     state_dir: Option<&Path>,
+    agent: Option<&str>,
     start_daemon: bool,
-) -> Result<(McpServer, Option<DaemonLease>), SurfaceError> {
+) -> Result<McpServer, SurfaceError> {
     let socket = socket_from_environment(state_dir);
-    if let Some(token) = authorization_from_environment() {
-        return Ok((
-            McpServer::new(Some(SurfaceClient::new(
-                socket,
-                expected_uid_from_environment(),
-                token.as_str().to_owned(),
-            ))),
-            None,
-        ));
+    if let Some(client) = SurfaceClient::from_environment(&socket)? {
+        if agent.is_some() {
+            return Err(SurfaceError::TwoAgents);
+        }
+        return Ok(McpServer::new(Some(client)));
     }
     if start_daemon {
         let explicit_socket = std::env::var_os("RTK_API_SOCKET").is_some();
         let state = daemon_state_for_socket(&socket, state_dir, explicit_socket)?;
-        let lease = DaemonLease::start(state).await?;
-        let client = lease.client().clone();
-        return Ok((McpServer::new(Some(client)), Some(lease)));
+        let (client, lease) = Installation::connect(&state, agent).await?;
+        let mut server = McpServer::new(Some(client.clone()));
+        server.installation = Some(Arc::new(Installation {
+            state,
+            agent: agent.map(str::to_owned),
+            current: tokio::sync::Mutex::new(Current {
+                client,
+                generation: 0,
+                lease,
+            }),
+        }));
+        return Ok(server);
     }
-    Ok((McpServer::new(None), None))
+    Ok(McpServer::new(None))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use access::constant_time_equal;
+    use bytes::Bytes;
+    use http::{Request, StatusCode, header};
     use http_body_util::{BodyExt, Full};
     use hyper::client::conn::http1;
+    use hyper::{Method, body::Incoming};
     use hyper_util::rt::TokioIo;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+    use zeroize::Zeroizing;
 
     async fn start_http() -> (
         std::net::SocketAddr,
@@ -631,34 +688,27 @@ mod tests {
             .await
             .expect("test listener");
         let address = listener.local_addr().expect("test address");
-        let task = tokio::spawn(async move {
-            loop {
-                let (stream, _) = listener.accept().await?;
-                tokio::spawn(async move {
-                    let _ = serve_http_connection(
-                        stream,
-                        Some(Zeroizing::new("Bearer test".to_owned())),
-                        address.to_string(),
-                    )
-                    .await;
-                });
-            }
-            #[allow(unreachable_code)]
-            Ok(())
-        });
+        let task = tokio::spawn(run_http(
+            listener,
+            Some(Zeroizing::new("Bearer test".to_owned())),
+        ));
         (address, task)
     }
 
     async fn request(address: std::net::SocketAddr, bytes: &[u8]) -> Vec<u8> {
-        let mut stream = TcpStream::connect(address).await.expect("HTTP connection");
-        let _ = stream.write_all(bytes).await;
-        let _ = stream.shutdown().await;
-        let mut response = Vec::new();
-        stream
-            .read_to_end(&mut response)
-            .await
-            .expect("HTTP response");
-        response
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut stream = TcpStream::connect(address).await.expect("HTTP connection");
+            stream.write_all(bytes).await.expect("HTTP request");
+            let mut response = Vec::new();
+            BufReader::new(stream)
+                .read_until(b'\n', &mut response)
+                .await
+                .expect("HTTP status line");
+            assert!(response.ends_with(b"\r\n"));
+            response
+        })
+        .await
+        .expect("HTTP exchange deadline")
     }
 
     async fn http_request(
@@ -808,16 +858,20 @@ mod tests {
     #[tokio::test]
     async fn http_rejects_oversized_messages_before_dispatch() {
         let (address, task) = start_http().await;
-        let body = vec![b'x'; MAX_RPC_BYTES + 1];
-        let head = format!(
-            "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer test\r\nContent-Length: {}\r\n\r\n",
-            address,
-            body.len()
-        );
-        let mut bytes = head.into_bytes();
-        bytes.extend_from_slice(&body);
-        let response = request(address, &bytes).await;
-        assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 413"));
+        let size = MAX_RPC_BYTES + 1;
+        let head =
+            format!("POST /mcp HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer test\r\n");
+        // A declared oversize request must be refused before the body is sent.
+        let declared = format!("{head}Expect: 100-continue\r\nContent-Length: {size}\r\n\r\n");
+        let response = request(address, declared.as_bytes()).await;
+        assert!(response.starts_with(b"HTTP/1.1 413 "));
+
+        // Without a length header the server has to enforce the limit as it reads.
+        let mut streamed =
+            format!("{head}Transfer-Encoding: chunked\r\n\r\n{size:x}\r\n").into_bytes();
+        streamed.resize(streamed.len() + size, b'x');
+        let response = request(address, &streamed).await;
+        assert!(response.starts_with(b"HTTP/1.1 413 "));
         task.abort();
     }
 

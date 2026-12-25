@@ -112,8 +112,8 @@ where
     );
     assert!(winner.dispatch(message).await.is_err());
     assert!(loser.dispatch(message).await.is_err());
-    // The grant itself is a recorded attempt at the broker. A process dying before it uses
-    // that grant must not reconstruct a permit on restart or free the ordinal for its peer.
+    // The grant itself is a recorded attempt at the broker. A process that dies before it uses
+    // that grant showed nothing: it still holds the one view after a restart, and its peer none.
     let mut compose = Compose::new(
         space,
         thread,
@@ -141,10 +141,8 @@ where
         .unwrap();
     bob.endpoint.apply_read_claim(grant).await.unwrap();
     bob.reopen(pki).await;
-    assert_eq!(
-        bob.endpoint.dispatch(lost).await.unwrap_err().outcome(),
-        Outcome::ViewConsumedUnconfirmed
-    );
+    bob.endpoint.dispatch(lost).await.unwrap();
+    assert!(bob.endpoint.dispatch(lost).await.is_err());
     assert_eq!(
         broker
             .read_claim(phone.endpoint.request_read_claim(lost).await.unwrap())
@@ -171,4 +169,111 @@ async fn principal_wide_claim_on_postgresql() {
         return;
     };
     shared_claim(&pki, &broker).await;
+}
+
+/// PRD §8.4, §6.8, §20: the broker is not asked to count a view this device already knows it may
+/// not show, and a message that does not address an agent stays readable where the space only
+/// keeps it from prompting one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_view_is_not_counted_for_a_refusal_known_beforehand() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 4201, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(&pki, 4202, PrincipalKind::Agent).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    // A team space whose policy keeps what does not address an agent from prompting it.
+    let template = pki.template(rtk_policy::SpaceTemplate::Team);
+    let mut policy = template.policy.clone();
+    policy.respond_only_when_addressed = true;
+    let space = alice
+        .endpoint
+        .create_named_space(
+            template,
+            rtk_sdk::SpaceKind::Group,
+            rtk_sdk::space_management::CreationOptions {
+                name: "team".into(),
+                policy: Some(policy),
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                discoverability: rtk_types::Discoverability::Private,
+                retention: None,
+                group: rtk_mls::GroupPolicy::default(),
+                witness_k: None,
+                kt_max_staleness: None,
+                verified_within: None,
+            },
+        )
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    let phone = bob.link_device(&pki, 4203).await;
+    introduce(&alice, &phone).await;
+    let c = BrokerClient::start(phone.endpoint.clone(), broker.connector());
+    c.connected(WAIT).await.unwrap();
+    join(&pki, &alice, &a, &phone, space).await;
+    for member in [&alice, &bob, &phone] {
+        member
+            .endpoint
+            .acknowledge_membership(space, None)
+            .await
+            .unwrap();
+    }
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut compose = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "to nobody in particular".into(),
+            supersedes: None,
+        }),
+    );
+    compose.burn = Some(HeaderBurnClass {
+        triggers: BurnClass::new([BurnTrigger::ViewOnce]),
+        hide_until_floor: false,
+    });
+    let id = alice.endpoint.send(compose).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    let raise = async |raised: bool| {
+        let id = alice
+            .endpoint
+            .andon(
+                space,
+                rtk_sdk::AndonScope::Space,
+                rtk_proto::AndonControl::PauseDispatch,
+                raised,
+            )
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        let sent = alice.endpoint.sent_ref(id).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.space_info(space).await.unwrap().cursor >= sent.seq
+        })
+        .await;
+    };
+    raise(true).await;
+    assert_eq!(
+        bob.endpoint
+            .request_read_claim(message)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied,
+        "a paused agent asks for no view"
+    );
+    raise(false).await;
+    let request = bob.endpoint.request_read_claim(message).await.unwrap();
+    let grant = broker.read_claim(request).await.unwrap();
+    bob.endpoint.apply_read_claim(grant).await.unwrap();
+    bob.endpoint
+        .dispatch(message)
+        .await
+        .expect("an unaddressed message is shown to the agent that asks for it");
+    a.close().await;
+    b.close().await;
+    c.close().await;
 }

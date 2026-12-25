@@ -20,11 +20,32 @@ where
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
     b.connected(WAIT).await.unwrap();
+    // The creator accepts administrators without controller separation. The product floor below
+    // holds all the same: an approval that needs a human needs a separated one (§25 F1).
+    let team = pki.template(SpaceTemplate::Team);
+    let mut policy = team.policy.clone();
+    policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
     let source = alice
         .endpoint
-        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .create_named_space(
+            team,
+            SpaceKind::Group,
+            rtk_sdk::space_management::CreationOptions {
+                name: "without separation".into(),
+                policy: Some(policy),
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                discoverability: rtk_types::Discoverability::Private,
+                retention: None,
+                group: Default::default(),
+                witness_k: None,
+                kt_max_staleness: None,
+                verified_within: None,
+            },
+        )
         .await
         .unwrap();
+    let label = alice.endpoint.space_info(source).await.unwrap().label_text;
+    assert!(label.contains("without controller separation"), "{label}");
     join(pki, &alice, &a, &bob, source).await;
     let thread = alice.endpoint.space_info(source).await.unwrap().main_thread;
     let id = alice
@@ -264,7 +285,8 @@ where
             .await
             .unwrap_err()
             .outcome(),
-        Outcome::PolicyDenied
+        // The invitation this decision was about is gone.
+        Outcome::NotFound
     );
     a.close().await;
     b.close().await;

@@ -28,7 +28,7 @@ fn creation_accepts_bounded_clock_skew_but_never_extends_expiry() {
     let event = plan
         .disclosure_event(attempt(230), &effect_key(), &signer())
         .unwrap();
-    let ledger = ledger_from_event(event.clone());
+    let ledger = ledger_from_event(event.clone(), Some(plan.declaration().link));
     let expiry = plan.declaration().expiry;
     let frame = NewLink::new(
         plan.activate(&ledger, &effect_key(), NOW).unwrap(),
@@ -122,13 +122,47 @@ fn public_wire_records_match_compatibility_vectors() {
     );
 }
 
+/// PRD §19: reservations moved out of the record, and a record stored with one is still read.
+#[test]
+fn a_record_stored_with_a_reservation_is_still_read() {
+    let (live, _) = activate(common::spec(72, LinkLevel::L0, LinkVerb::View));
+    let row = NewLink::new(live, None, None).unwrap().into_record();
+    let bytes = rtk_codec::to_vec(&row).unwrap();
+    // The field's key, then the tag of its `Option`.
+    let none = b"\x07pending\x00";
+    let at = bytes
+        .windows(none.len())
+        .position(|window| window == none)
+        .expect("a new record says that nothing is reserved");
+    let reservation = Redemption::sign(
+        id(72),
+        creator(),
+        device(),
+        Some(KeyPackageRef([17; 32])),
+        &signer(),
+    )
+    .unwrap()
+    .statement;
+    let mut stored = bytes[..at + none.len() - 1].to_vec();
+    stored.push(1);
+    stored.extend(rtk_codec::to_vec(&reservation).unwrap());
+    stored.extend(&bytes[at + none.len()..]);
+
+    let read: rtk_links::machine::LinkRecord = rtk_codec::from_slice(&stored).unwrap();
+    assert_eq!(read.declaration(), row.declaration());
+    assert_eq!(read.state(NOW), State::Live);
+    assert_eq!(read.redemptions(), 0, "a reservation used nothing up");
+}
+
 proptest::proptest! {
     #[test]
     fn domain_frames_reject_hostile_rce_without_panicking(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..8192)) {
         let _ = rtk_codec::from_slice::<Signed<rtk_links::wire::CreateRequest>>(&bytes);
         let _ = rtk_codec::from_slice::<Signed<rtk_links::wire::ConsumeTicket>>(&bytes);
         let _ = rtk_codec::from_slice::<Signed<rtk_links::wire::InvalidateLink>>(&bytes);
-        let _ = rtk_codec::from_slice::<rtk_links::dropbox::ScreenedDeposit>(&bytes);
+        let _ = rtk_codec::from_slice::<rtk_links::deposits::SecretDepositSubmission>(&bytes);
+        let _ = rtk_codec::from_slice::<Signed<rtk_links::deposits::DepositAccept>>(&bytes);
+        let _ = rtk_codec::from_slice::<Signed<rtk_links::deposits::DepositLanded>>(&bytes);
         let _ = rtk_codec::from_slice::<Signed<rtk_links::gateway::ReadRequest>>(&bytes);
         let _ = rtk_codec::from_slice::<Signed<rtk_links::gateway::PostRequest>>(&bytes);
         let _ = rtk_codec::from_slice::<Signed<rtk_links::gateway::PostPermit>>(&bytes);
@@ -198,7 +232,7 @@ fn cross_process_requests_and_attestations_have_fixed_wire_vectors() {
     let event = plan
         .disclosure_event(attempt(81), &effect_key(), &signer())
         .unwrap();
-    let ledger = ledger_from_event(event.clone());
+    let ledger = ledger_from_event(event.clone(), Some(plan.declaration().link));
     let create = NewLink::new(
         plan.activate(&ledger, &effect_key(), NOW).unwrap(),
         None,
@@ -282,8 +316,8 @@ fn cross_process_requests_and_attestations_have_fixed_wire_vectors() {
         &signer(),
     )
     .unwrap();
-    let screen = Signed::sign(
-        DepositScreen {
+    let acceptance = Signed::sign(
+        DepositAcceptance {
             link: id(81),
             deposit_digest: [18; 32],
             receiver: creator(),
@@ -295,21 +329,10 @@ fn cross_process_requests_and_attestations_have_fixed_wire_vectors() {
             importer: Some(creator()),
             origin: Some(rtk_proto::IngestOrigin::Import),
             trust_floor: "external".into(),
-            message_digest: [19; 32],
         },
         &signer(),
     )
     .unwrap();
-    let world = mls::World::new();
-    let mut header = world.device(201).header(space()).statement;
-    header.sender_device = device();
-    header.kind = Kind::Secret;
-    header.wake_requested = WakeLevel::None;
-    let screened = ScreenedDeposit {
-        receipt: screen.clone(),
-        header: Signed::sign(header, &signer()).unwrap(),
-        ciphertext: vec![19; 16],
-    };
     let root_key = SigningKey::generate(&mut SeededRng::from_u64(44), KeyClass::OrgRoot);
     let home = Signed::sign(
         HomeKtBinding {
@@ -353,8 +376,7 @@ fn cross_process_requests_and_attestations_have_fixed_wire_vectors() {
         ("gateway-permit", wire_digest(&permit)),
         ("enrollment", wire_digest(&enrollment)),
         ("depositor", wire_digest(&depositor)),
-        ("screen", wire_digest(&screen)),
-        ("screened", wire_digest(&screened)),
+        ("acceptance", wire_digest(&acceptance)),
         ("home", wire_digest(&home)),
         ("forward", wire_digest(&forward)),
         ("serving-revoked", wire_digest(&State::ServingRevoked)),
@@ -370,8 +392,7 @@ fn cross_process_requests_and_attestations_have_fixed_wire_vectors() {
             "f5aa855f4626bcdea882d1d3fcfe0feb651d5898a36389f0acd45a2b72fba9a2",
             "f8f8246f807ee543be81bc380b7da1835a4563013bafcca796f8776d95a07e32",
             "17103932e5829f16a15f1bc14bea1f065de50a3f9a62578226ad081d450e46ac",
-            "aa642b5a349f042214deb37d254117165c425f4b19de8817136f157acd32dad0",
-            "980bc582bf5b8d4f71fd9b76911b9a5aeb93ccfac0ca1bc7244b9b117b71c19f",
+            "908f9f8da34dfc19639bd28a73202d598f73c6633db63b3230810ee378d95d6e",
             "85154f22202dc9ac5fc6d08c9b0b7b9ba186b87c422d347aaa050cb4ac48f4b0",
             "239aaa66a3294534e30f6dd94a40be9d3817e34b8c402f54eda650f4ae92db56",
             "40a1189cf8a849c1c88b37ac24ec5778e1723f5e8cd65d69474e61e0bbe0b723"

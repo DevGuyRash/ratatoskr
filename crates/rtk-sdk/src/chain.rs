@@ -26,7 +26,7 @@ pub(crate) struct ChainState {
 }
 
 impl ChainState {
-    const GENESIS: ChainState = ChainState {
+    pub(crate) const GENESIS: ChainState = ChainState {
         position: 0,
         link: ChainLink::GENESIS,
     };
@@ -53,6 +53,13 @@ pub(crate) fn start(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<()>
     }
     Ok(())
 }
+
+/// How far back a device can still say what its sender chains were.
+const REMEMBERED: u64 = 256;
+/// What each recent item changed in a space's chains: the sender's head before it.
+const STEP: &str = "sender-chain-step";
+/// The position a space's chains start at here, where that is not the beginning.
+const START: &str = "sender-chain-start";
 
 /// Start chains from a checkpoint's heads.
 pub(crate) fn start_from(tx: &Tx<'_>, space: SpaceId, heads: &[ChainHead]) -> Result<()> {
@@ -88,6 +95,56 @@ pub(crate) fn heads(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<ChainHead>> {
     Ok(heads)
 }
 
+/// The chain heads of a space after everything up to `position` and nothing later, or `None` when
+/// this device was not there or no longer remembers.
+pub(crate) fn heads_at(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    position: Seq,
+) -> Result<Option<Vec<ChainHead>>> {
+    let cursor = crate::space::load(tx, space)?.cursor;
+    let start = tx.get::<Seq>(START, space.as_bytes())?.unwrap_or(Seq(0));
+    if position > cursor || position < start || cursor.0.saturating_sub(position.0) >= REMEMBERED {
+        return Ok(None);
+    }
+    let mut now: std::collections::BTreeMap<DeviceId, ChainHead> = heads(tx, space)?
+        .into_iter()
+        .map(|head| (head.sender, head))
+        .collect();
+    let later = tx.scan_after::<(DeviceId, ChainState)>(
+        STEP,
+        space.as_bytes(),
+        Some(&seq_key(space, position)),
+        usize::MAX,
+    )?;
+    for (_, (sender, before)) in later.into_iter().rev() {
+        if before.position == 0 {
+            now.remove(&sender);
+        } else {
+            now.insert(
+                sender,
+                ChainHead {
+                    sender,
+                    position: before.position,
+                    link: before.link,
+                },
+            );
+        }
+    }
+    Ok(Some(now.into_values().collect()))
+}
+
+/// The authenticator of the group's current epoch.
+pub(crate) fn authenticator(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<[u8; 32]> {
+    let authenticator = crate::endpoint::with_mls(ctx, |p, _| {
+        Ok(rtk_mls::Group::from_space(space).epoch_authenticator(p)?)
+    })?;
+    authenticator
+        .get(..32)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or(SdkError::Invalid("epoch authenticator"))
+}
+
 /// Take the next authenticated header of its sender at sequence `seq`. A broken link keeps the
 /// two conflicting artifacts as evidence and contradicts the space; the chain then follows the
 /// header it received.
@@ -107,12 +164,30 @@ pub(crate) fn append(ctx: &mut Ctx<'_>, seq: Seq, header: &SignedHeader) -> Resu
             &seq_key(statement.space, seq),
             &(state, header.clone()),
         )?;
+        if let Some(sender) = crate::facts::principal_of(ctx.tx, statement.sender_device)? {
+            crate::contradiction::concerns(ctx, statement.space, sender)?;
+        }
         crate::space::contradict_with(ctx, statement.space, "sender-chain-gap")?;
     }
     let next = ChainState {
         position,
         link: statement.prev_link.next(position, header)?,
     };
+    ctx.tx.put(
+        STEP,
+        &seq_key(statement.space, seq),
+        &(statement.sender_device, state),
+    )?;
+    if let Some(old) = seq.0.checked_sub(REMEMBERED) {
+        ctx.tx.delete(STEP, &seq_key(statement.space, Seq(old)))?;
+    }
+    crate::space_archive::sequenced(
+        ctx.tx,
+        statement.space,
+        seq,
+        statement.sender_device,
+        position,
+    )?;
     ctx.tx.put(kind::SENDER_CHAIN, &key, &next)
 }
 
@@ -132,15 +207,10 @@ pub(crate) fn checkpoint(
         heads.push(own);
     }
     heads.sort_by_key(|head| head.sender);
-    let (epoch, authenticator) = crate::endpoint::with_mls(ctx, |p, v| {
-        let group = rtk_mls::Group::from_space(space);
-        let epoch = group.info(p, v)?.epoch;
-        Ok((epoch, group.epoch_authenticator(p)?))
+    let epoch = crate::endpoint::with_mls(ctx, |p, v| {
+        Ok(rtk_mls::Group::from_space(space).info(p, v)?.epoch)
     })?;
-    let epoch_authenticator: [u8; 32] = authenticator
-        .get(..32)
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or(SdkError::Invalid("epoch authenticator"))?;
+    let epoch_authenticator = authenticator(ctx, space)?;
     Ok(rtk_proto::Signed::sign(
         Checkpoint {
             space,
@@ -180,5 +250,8 @@ pub(crate) fn accept_checkpoint(
     {
         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
     }
+    // Nothing of an earlier stay in the space joins on to these heads.
+    ctx.tx.delete_prefix(STEP, space.as_bytes())?;
+    ctx.tx.put(START, space.as_bytes(), &position)?;
     start_from(ctx.tx, space, &statement.chain_heads)
 }

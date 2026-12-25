@@ -249,6 +249,25 @@ const CASES: &[(&str, &str, &str, &str)] = &[
         "the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy",
         "core.admission-validation",
     ),
+    ("rtk-sdk", "archives", "archives_on_sqlite", "NG-02"),
+    (
+        "rtk-sdk",
+        "links",
+        "shortener::a_cached_shortener_destination_cannot_serve_a_burned_snapshot",
+        "NG-06",
+    ),
+    (
+        "rtkd-core",
+        "ops_identity_controller",
+        "a_compromised_keys_loosening_is_reverted_and_explained",
+        "NG-18",
+    ),
+    (
+        "rtk-store-pg",
+        "topology",
+        "promotion_fences_predecessor_and_serializes_duplicate_evidence_writers",
+        "NG-19",
+    ),
 ];
 
 /// Run real Cargo tests and collect their individual completion lines. Cargo's JSON artifact
@@ -256,6 +275,16 @@ const CASES: &[(&str, &str, &str, &str)] = &[
 /// implementation results, never rehearsal, runtime-fault, review or interoperability evidence.
 /// An uncompleted mapped case is skipped, including after an earlier process aborts the suite.
 pub fn run_tests(args: &[&str], results: &Path, envelope: &str) -> Result<(), String> {
+    run_tests_observed(args, results, envelope, &mut |_| {})
+}
+
+/// [`run_tests`], showing `observe` every JSON message of Cargo's as it arrives.
+pub fn run_tests_observed(
+    args: &[&str],
+    results: &Path,
+    envelope: &str,
+    observe: &mut dyn FnMut(&serde_json::Value),
+) -> Result<(), String> {
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
@@ -282,6 +311,7 @@ pub fn run_tests(args: &[&str], results: &Path, envelope: &str) -> Result<(), St
             }
         };
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
+            observe(&value);
             if value["reason"] == "compiler-artifact" && value["profile"]["test"] == true {
                 if let (Some(package), Some(target), Some(executable)) = (
                     value["package_id"].as_str(),
@@ -333,7 +363,7 @@ pub fn run_tests(args: &[&str], results: &Path, envelope: &str) -> Result<(), St
                 s if s.starts_with("ignored") => RunOutcome::Skipped,
                 _ => continue,
             };
-            for (package, suite, expected, capability) in CASES {
+            for (package, suite, expected, target) in CASES {
                 if case != *expected {
                     continue;
                 }
@@ -341,7 +371,7 @@ pub fn run_tests(args: &[&str], results: &Path, envelope: &str) -> Result<(), St
                     artifacts.get(&((*package).into(), (*suite).into()))
                 {
                     let result =
-                        write_test_result(results, *hash, configuration, case, capability, outcome);
+                        write_test_result(results, *hash, configuration, case, target, outcome);
                     if let Err(e) = result {
                         collection = Err(e);
                     }
@@ -351,7 +381,7 @@ pub fn run_tests(args: &[&str], results: &Path, envelope: &str) -> Result<(), St
         }
     }
     let status = child.wait().map_err(|e| e.to_string())?;
-    for (package, suite, case, capability) in CASES {
+    for (package, suite, case, target) in CASES {
         if !completed.contains(&((*package).into(), (*suite).into(), (*case).into()))
             && let Some((hash, configuration)) =
                 artifacts.get(&((*package).into(), (*suite).into()))
@@ -361,7 +391,7 @@ pub fn run_tests(args: &[&str], results: &Path, envelope: &str) -> Result<(), St
                 *hash,
                 configuration,
                 case,
-                capability,
+                target,
                 RunOutcome::Skipped,
             )?;
         }
@@ -376,7 +406,7 @@ fn write_test_result(
     hash: [u8; 32],
     configuration: &str,
     case: &str,
-    capability: &str,
+    target: &str,
     outcome: RunOutcome,
 ) -> Result<(), String> {
     let hash_text = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -400,20 +430,23 @@ fn write_test_result(
         completed_at: rtk_types::Timestamp::from_millis(
             u64::try_from(completed_at).map_err(|e| e.to_string())?,
         ),
-        target: rtk_labels::evidence::ResultTarget::Capability(
-            capability
-                .parse()
-                .map_err(|e: rtk_types::ParseError| e.to_string())?,
-        ),
+        target: if rtk_labels::evidence::NAMED_GROUPS.contains(&target) {
+            rtk_labels::evidence::ResultTarget::Group(target.into())
+        } else {
+            rtk_labels::evidence::ResultTarget::Capability(
+                target
+                    .parse()
+                    .map_err(|e: rtk_types::ParseError| e.to_string())?,
+            )
+        },
         kind: EvidenceKind::Implementation,
         outcome,
     };
     let bytes = rtk_codec::to_vec(&run).map_err(|e| e.to_string())?;
-    // Case names are static registry entries, not external file paths.
+    // Rust module paths contain colons, which cannot name a file on Windows.
     let result_hash = rtk_crypto::sha256(&bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    std::fs::write(scope.join(format!("{case}-{result_hash}.rce")), bytes)
-        .map_err(|e| e.to_string())
+    std::fs::write(scope.join(format!("{result_hash}.rce")), bytes).map_err(|e| e.to_string())
 }

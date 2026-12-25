@@ -3,106 +3,12 @@
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
 use common::*;
+#[path = "support/witness.rs"]
+mod support;
 use rtk_kt::{IndependenceStatement, WitnessPolicy, WitnessRecord};
-use rtkd_core::{
-    process::ProcessRole,
-    roles::{WitnessConfiguration, WitnessLogRegistration},
-    supervisor::{ChildSpec, RestartPolicy, Supervisor, SupervisorPlan},
-};
-use std::{io::Write, sync::Arc, time::Duration};
-
-async fn witness(
-    binary: &std::path::Path,
-    seed: u8,
-    initial: WitnessLogRegistration,
-    ca: &rtk_testkit::TestCa,
-) -> (
-    tempfile::TempDir,
-    Supervisor,
-    WitnessRecord,
-    std::net::SocketAddr,
-) {
-    let state = tempfile::tempdir().unwrap();
-    let name = format!("external-witness-{seed}");
-    let public = rtkd_core::roles::witness_public_key(state.path(), &name)
-        .await
-        .unwrap();
-    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap();
-    drop(socket);
-    let declaration = rtk_crypto::SigningKey::generate(
-        &mut rtk_crypto::SeededRng::from_seed([seed; 32]),
-        rtk_crypto::KeyClass::Witness,
-    );
-    let record = WitnessRecord {
-        name,
-        public_key: public,
-        declared_operator: format!("operator-{seed}"),
-        declared_infrastructure: format!("infra-{seed}"),
-        cosigning_endpoint: format!("https://{address}/witness"),
-        independence: IndependenceStatement {
-            controlling_entity: format!("operator-{seed}"),
-            administrators: vec![format!("admin-{seed}")],
-            hosting_account: format!("account-{seed}"),
-            state_backend: format!("state-{seed}"),
-            infrastructure: vec![format!("infra-{seed}")],
-        },
-        declaration_key: declaration.verifying_key(),
-        declaration_signature: None,
-    }
-    .sign_declaration(&declaration)
-    .unwrap();
-    let certificate = ca.issue_localhost();
-    let directory = state.path().join("witness");
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut key = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(directory.join("tls-key.der"))
-        .unwrap();
-    key.write_all(certificate.key_der().secret_der()).unwrap();
-    key.sync_all().unwrap();
-    drop(key);
-    std::fs::write(
-        directory.join("configuration.rce"),
-        rtk_codec::to_vec(&WitnessConfiguration {
-            record: record.clone(),
-            initial_log: initial,
-            listen: address,
-            certificates: certificate
-                .chain()
-                .into_iter()
-                .map(|c| c.as_ref().to_vec())
-                .collect(),
-        })
-        .unwrap(),
-    )
-    .unwrap();
-    let supervisor = Supervisor::start_in(
-        SupervisorPlan {
-            executable: binary.to_owned(),
-            children: vec![ChildSpec {
-                role: ProcessRole::Witness,
-                required: true,
-            }],
-        },
-        RestartPolicy {
-            start_timeout: Duration::from_secs(60),
-            ..Default::default()
-        },
-        Arc::new(rtk_env::SystemClock),
-        state.path().to_owned(),
-    )
-    .unwrap();
-    supervisor
-        .role(ProcessRole::Witness)
-        .unwrap()
-        .wait_running()
-        .await
-        .unwrap();
-    (state, supervisor, record, address)
-}
+use rtkd_core::roles::WitnessLogRegistration;
+use std::{sync::Arc, time::Duration};
+use support::witness;
 
 // A deliberately nonconforming HTTPS witness exercises isolated parse/key failures.
 async fn faulty_witness(
@@ -376,7 +282,9 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
     let retained = std::fs::read(&configuration.retained_heads).unwrap();
     let audit_path = configuration.retained_heads.with_extension("audit.rce");
     let audit_retained = std::fs::read(&audit_path).unwrap();
-    let audit_db = rusqlite::Connection::open(env.path("state/audit.db")).unwrap();
+    let audit_db =
+        rusqlite::Connection::open(configuration.retained_heads.with_extension("audit.db"))
+            .unwrap();
     let (audit_scope, position, source, record): (Vec<u8>, i64, Vec<u8>, Vec<u8>) = audit_db.query_row(
         "SELECT scope,position,source,record FROM audit_records WHERE scope=?1 ORDER BY position DESC LIMIT 1",
         [rtk_codec::to_vec(&scope).unwrap()],
@@ -619,7 +527,7 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
     let retained = std::fs::read(&configuration.retained_heads).unwrap();
     let audit_anchor =
         std::fs::read(configuration.retained_heads.with_extension("audit.rce")).unwrap();
-    let audit_path = env.path("state/audit.db");
+    let audit_path = configuration.retained_heads.with_extension("audit.db");
     let db = rusqlite::Connection::open(&audit_path).unwrap();
     type AuditRow = (Vec<u8>, i64, Vec<u8>, Vec<u8>);
     let audit_records: Vec<AuditRow> = db
@@ -841,10 +749,13 @@ async fn configured_monitor_reaches_real_witnesses_alerts_and_reports_outage_thr
         controller_set: identity.credential.statement.controller_set.clone(),
         attributes: Vec::new(),
     };
-    broker.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(principal),
-        entry.clone(),
-    );
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(principal),
+            entry.clone(),
+        )
+        .await;
     broker.running.checkpoint_journals().await.unwrap();
     let https = Https::new(broker.addr, &env.ca);
     let checkpoint = https
@@ -971,7 +882,8 @@ async fn configured_monitor_reaches_real_witnesses_alerts_and_reports_outage_thr
     entry.devices.push(certificate);
     broker
         .running
-        .kt_append(rtk_kt::LookupIdentifier::Principal(principal), entry);
+        .kt_append(rtk_kt::LookupIdentifier::Principal(principal), entry)
+        .await;
     broker.running.checkpoint_journals().await.unwrap();
     let alert = wait_state(&runtime, rtk_sdk::MonitorState::Alert).await;
     assert!(alert.alerts.iter().any(|alert| matches!(alert, rtk_kt::MonitorAlert::UnexpectedDevice(device) if device.device == unexpected)));
@@ -1023,5 +935,182 @@ async fn configured_monitor_reaches_real_witnesses_alerts_and_reports_outage_thr
     let reported: rtk_sdk::TransparencyStatus = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(reported.state, rtk_sdk::MonitorState::Stale);
     assert!(reported.alerts.is_empty());
+    broker.stop().await;
+}
+
+/// PRD §4.11 and §17.6 with §7.6 (review MAJOR-1): a daemon reads a mail-encryption binding
+/// from the broker's real, witnessed key-transparency log through the source its monitoring
+/// provisioning gives it. Nothing is injected into its facts. The lookup it holds predates
+/// the binding; the read fetches, verifies and records a fresh one, finds the binding, and
+/// finds none before the binding is published. This is the read the relay-sealed attach guard
+/// (the attacher's own principal) and the bridge's pass (the attacher's principal) make.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daemon_reads_a_mail_encryption_binding_fresh_from_witnessed_kt() {
+    use rtkd_core::endpoint::{EndpointRuntime, PublicBootstrap, RemoteBrokerProvision};
+    use rtkd_core::monitoring::{MonitoringConfiguration, MonitoringDestination};
+    let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
+        .await
+        .unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let initial = EndpointRuntime::open(state.path()).await.unwrap();
+    let identity = initial.endpoint().identity().await.unwrap();
+    let bootstrap: PublicBootstrap =
+        rtk_codec::from_slice(&std::fs::read(state.path().join("endpoint-bootstrap.rce")).unwrap())
+            .unwrap();
+    drop(initial);
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let retained = tempfile::tempdir().unwrap();
+    let broker_keys = rtk_broker::BrokerKeys::from_seed(&env.seed, "rtk.broker.kt").unwrap();
+    let registration = WitnessLogRegistration {
+        origin: "binding.example/journals".into(),
+        key: broker_keys.transparency_key(),
+    };
+    let (_one, s1, w1, a1) = witness(&binary, 91, registration.clone(), &env.ca).await;
+    let (_two, s2, w2, a2) = witness(&binary, 92, registration.clone(), &env.ca).await;
+    let excluded = IndependenceStatement {
+        controlling_entity: "binding-broker".into(),
+        administrators: vec!["binding-admin".into()],
+        hosting_account: "binding-account".into(),
+        state_backend: "binding-state".into(),
+        infrastructure: vec!["binding-infra".into()],
+    };
+    let policy = WitnessPolicy::new(2, vec![w1, w2], excluded).unwrap();
+    let broker = env
+        .start(Start {
+            witnessing: Some(rtk_broker::witnessing::JournalWitnessing {
+                policy: policy.clone(),
+                origin: registration.origin,
+                retained_heads: retained.path().join("heads.rce"),
+                network: rtk_broker::witnessing::WitnessNetwork {
+                    ca: vec![env.ca.cert_der().as_ref().to_vec()],
+                    internal_destinations: vec![
+                        (format!("https://{a1}"), vec![a1.ip()]),
+                        (format!("https://{a2}"), vec![a2.ip()]),
+                    ],
+                },
+            }),
+            ..Start::default()
+        })
+        .await;
+    let principal = identity.credential.statement.principal_id;
+    let mut entry = rtk_kt::KtEntry {
+        principal,
+        devices: vec![identity.certificate.statement.clone()],
+        custodian_keys: Vec::new(),
+        credentials: vec![identity.credential.statement.clone()],
+        controller_set: identity.credential.statement.controller_set.clone(),
+        attributes: Vec::new(),
+    };
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(principal),
+            entry.clone(),
+        )
+        .await;
+    broker.running.checkpoint_journals().await.unwrap();
+    let https = Https::new(broker.addr, &env.ca);
+    let checkpoint = rtk_kt::CheckpointNote::from_note(
+        https
+            .request("GET", "/v1/kt/checkpoint", Vec::new(), &[])
+            .await
+            .body,
+    )
+    .unwrap();
+    let endpoint_url = format!("https://{}", broker.addr);
+    let configuration = MonitoringConfiguration {
+        kt: rtk_sdk::KtTrust {
+            origin: checkpoint.head().origin.clone(),
+            log_key: broker_keys.transparency_key(),
+            vrf: broker.kt_vrf,
+            witnesses: policy,
+        },
+        broker: endpoint_url,
+        release: None,
+        ca: vec![env.ca.cert_der().as_ref().to_vec()],
+        internal_destinations: [broker.addr, a1, a2]
+            .into_iter()
+            .map(|address| MonitoringDestination {
+                origin: format!("https://{address}"),
+                addresses: vec![address.ip()],
+            })
+            .collect(),
+    };
+    std::fs::write(
+        state.path().join("remote-broker.rce"),
+        rtk_codec::to_vec(&RemoteBrokerProvision {
+            endpoint: format!("wss://{}/v1/ws", broker.addr),
+            ca: env.ca.cert_der().as_ref().to_vec(),
+            broker: broker.key,
+            anchor: bootstrap.anchor,
+            addresses: vec![broker.addr.ip()],
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        state.path().join("monitoring.rce"),
+        rtk_codec::to_vec(&configuration).unwrap(),
+    )
+    .unwrap();
+    let runtime = EndpointRuntime::open(state.path()).await.unwrap();
+    let source = runtime
+        .kt_source()
+        .await
+        .expect("a monitored daemon reads KT through its provisioned source");
+    let endpoint = runtime.endpoint();
+    // What the daemon holds cannot decide, and KT shows no binding yet.
+    assert!(
+        endpoint
+            .mail_encryption_binding(principal, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        endpoint
+            .mail_encryption_binding(principal, Some(&source))
+            .await
+            .map_err(|error| rtk_types::HasOutcome::outcome(&error))
+            .unwrap_err(),
+        rtk_types::Outcome::NotFound
+    );
+    // Her identity authority publishes the binding.
+    let fingerprint = vec![0x5a; 20];
+    entry.attributes.push(rtk_kt::KtAttribute::ExternalKeyRole(
+        rtk_kt::ExternalKeyRoleBinding {
+            key_fingerprint: fingerprint.clone(),
+            role: rtk_proto::BindingRole::MailEncryption.kt_name().into(),
+            kt_position: checkpoint.head().size + 1,
+            valid_from: now(),
+            expires_at: Some(now().saturating_add(rtk_types::DurationMs::from_days(1))),
+            revoked_at: None,
+            compromised_since: None,
+        },
+    ));
+    broker
+        .running
+        .kt_append(rtk_kt::LookupIdentifier::Principal(principal), entry)
+        .await;
+    broker.running.checkpoint_journals().await.unwrap();
+    let binding = endpoint
+        .mail_encryption_binding(principal, Some(&source))
+        .await
+        .unwrap();
+    assert_eq!(binding.principal, principal);
+    assert_eq!(binding.fingerprint, fingerprint);
+    // The verified lookup is now held: the same read decides without fetching.
+    assert_eq!(
+        endpoint
+            .mail_encryption_binding(principal, None)
+            .await
+            .unwrap(),
+        binding
+    );
+    s1.shutdown().await.unwrap();
+    s2.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), runtime.stop_monitoring())
+        .await
+        .unwrap();
+    drop(runtime);
     broker.stop().await;
 }

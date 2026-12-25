@@ -1,24 +1,44 @@
 //! Sequenced space administration and thread retention (§6.1, §6.11, §8.2–§8.4).
 use crate::endpoint::{Ctx, with_mls};
 use crate::space::{self, SpaceRecord};
+use crate::state_control::Author;
 use crate::{Compose, Endpoint, OutboxId, Result, SdkError, SpaceKind, SpacePolicy};
 use rtk_mls::{Group, GroupPolicy};
 use rtk_policy::{TemplateDocument, TemplatePolicy};
 use rtk_proto::{ControlPayload, HeaderBurnClass, Payload, Signed};
 use rtk_types::{
     BurnClass, BurnTrigger, DeviceId, DurationMs, Generation, Outcome, PrincipalId, RetentionClass,
-    SpaceId, ThreadId,
+    Seq, SpaceId, ThreadId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const CONTROL: &str = "rtk-sdk.space-policy";
 const PENDING: &str = "space-policy-pending";
 const THREAD_RETENTION: &str = "thread-retention-policy";
 const NATIVE_COMMIT: &str = "native-space-commit";
+/// By space, the change of its policy by this device that the broker has not been given yet: it reads
+/// what it enforces from [`Endpoint::publish_managed_policy`], not from the sealed change.
+const UNPUBLISHED: &str = "unpublished-space-policy";
+/// How long one round takes at most over the commits that were cut off.
+const FINISHING: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long the removal of a device from its spaces keeps whoever decided it waiting, in all of them
+/// together. Whoever asked the daemon gives up after a minute, and the revocation came before this.
+const TAKING_OUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// The admissions that [`Endpoint::admit_native`] began, by the digest of their invitation.
+const NATIVE_ADMISSION: &str = "native-admission";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct NativeCommit {
     carrier: Option<OutboxId>,
+}
+
+/// What became of revoked devices in the spaces they were in ([`Endpoint::take_out_revoked`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TakenOut {
+    /// The last commit that removed one.
+    pub at: Option<Seq>,
+    /// How many spaces still have one of them as a member.
+    pub left: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -61,6 +81,7 @@ pub struct CreationOptions {
     pub group: GroupPolicy,
     pub witness_k: Option<u64>,
     pub kt_max_staleness: Option<DurationMs>,
+    pub verified_within: Option<crate::VerifiedWithin>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct PolicyChange {
@@ -75,27 +96,48 @@ pub struct PolicyChange {
     pub auditor: Option<Option<PrincipalId>>,
     pub witness_k: Option<u64>,
     pub kt_max_staleness: Option<DurationMs>,
+    pub verified_within: Option<crate::VerifiedWithin>,
+    /// How many distinct named approvers an operation that needs approval requires (§6.9).
+    pub approval_threshold: Option<usize>,
+    /// Size-padding buckets (§5); an empty list takes the default ones.
+    pub size_buckets: Option<Vec<u32>>,
+    /// Who may write which register (§6.13): the complete table.
+    pub register_writers: Option<BTreeMap<String, crate::RegisterWriters>>,
+    /// The auto-admit rule to set, with the label its author was shown for it (§13.2). It sets
+    /// the join mode with it; any other join mode ends the rule.
+    pub auto_admit: Option<(crate::AutoAdmitRule, rtk_types::ConfidentialityLabel)>,
+    /// Directory card fields to change (§13.1).
+    pub card: Option<crate::CardEdit>,
+    /// Whoever makes a transparent space Listed was told that what is said in it from then on is
+    /// public. Without it the change is refused.
+    pub goes_public: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Change {
+pub(crate) struct Change {
     base: Generation,
     policy: SpacePolicy,
     group: GroupPolicy,
     statement: Signed<space::PolicyStatement>,
 }
 
-fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
+/// The most registers one space restricts.
+const MAX_RESTRICTED_REGISTERS: usize = 256;
+
+/// Whether a space can be what `policy` and `group` say, for whoever makes, changes or is asked to
+/// join it.
+pub(crate) fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
     policy
         .labels
         .validate()
         .map_err(|e| SdkError::from(rtk_types::HasOutcome::outcome(&e)))?;
-    // F1's product floor cannot be weakened by editing a built-in template.
-    let mut document = TemplateDocument::builtin(policy.template);
-    document.signature = vec![0; 64];
-    document.policy = policy.policy.clone();
-    document.validate()?;
-    if policy.policy.confidentiality == rtk_types::Confidentiality::Transparent {
-        return Err(Outcome::UnsupportedRequirementUnqualified.into());
+    policy.policy.floor.check()?;
+    crate::auto_admit::check_shape(policy)?;
+    crate::transparent::check_agreement(policy, group)?;
+    // The policy says what newcomers and later members see, and the group does it (§7.3).
+    if policy.kind == SpaceKind::Group
+        && policy.policy.history_none != matches!(group.history, rtk_mls::HistoryPolicy::None)
+    {
+        return Err(Outcome::PolicyDenied.into());
     }
     if policy.name.trim().is_empty()
         || policy.name.len() > 256
@@ -112,8 +154,22 @@ fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
     rtk_types::defaults::Param::KtMaxStaleness.check(rtk_types::defaults::Value::Duration(
         policy.kt_max_staleness,
     ))?;
+    policy.verified_within.check()?;
+    if !rtk_proto::SizeBucket::valid(policy.padding()) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    policy.card.check()?;
     rtk_types::defaults::Param::KtWitnessK
         .check(rtk_types::defaults::Value::Count(policy.witness_k))?;
+    if policy.register_writers.len() > MAX_RESTRICTED_REGISTERS
+        || policy.register_writers.iter().any(|(register, writers)| {
+            !crate::ops::is_register_name(register)
+                || writers.roles.len() > crate::governance::MAX_ROLES
+                || writers.principals.len() > crate::governance::MAX_HOLDERS
+        })
+    {
+        return Err(Outcome::Malformed.into());
+    }
     let envelope = policy.envelope()?;
     if let Some(options) = &policy.retention_options {
         let example = options.allowed_triggers.iter().map(|kind| match kind {
@@ -134,14 +190,63 @@ fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
     }
     Ok(())
 }
+/// A space asks its members for controller separation as it did when they joined, or for more: who
+/// joined under a floor is not told of a lower one yet (docs/FOLLOWUPS.md).
+fn keeps_floor(now: &SpacePolicy, next: &SpacePolicy) -> Result<()> {
+    if !next.policy.floor.is_at_least(&now.policy.floor) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+fn administers(policy: &SpacePolicy, principal: PrincipalId, at: rtk_types::Timestamp) -> bool {
+    policy.holds_at(principal, "space:admin", at)
+        || (policy.kind == SpaceKind::Solo && policy.creator == principal)
+}
 fn require_admin(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<()> {
     space::require_sendable(record)?;
-    if !record.policy.holds(ctx.principal()?, "space:admin")
-        && !(record.policy.kind == SpaceKind::Solo && record.policy.creator == ctx.principal()?)
-    {
+    if !administers(&record.policy, ctx.principal()?, ctx.now) {
         return Err(Outcome::PolicyDenied.into());
     }
     crate::recovery_evidence::require_ready(ctx)
+}
+/// The join mode of a space being listed without one being chosen: request-to-join (§13.2),
+/// where the space so far only took invitations.
+fn listed_join_mode(current: rtk_proto::JoinMode) -> rtk_proto::JoinMode {
+    match current {
+        rtk_proto::JoinMode::InviteOnly => rtk_policy::listed_space_join_mode(),
+        chosen => chosen,
+    }
+}
+
+/// Whether `author` may change the space from `record` to `next`. Every step into or out of
+/// Listed, and every edit of a listed card, takes `list` (§13.9). A change of that and nothing
+/// else takes no more; any other takes administration of the space.
+fn require_author(
+    record: &SpaceRecord,
+    next: &SpacePolicy,
+    group: &GroupPolicy,
+    author: PrincipalId,
+    at: rtk_types::Timestamp,
+) -> Result<()> {
+    use rtk_types::Discoverability::{Listed, Unlisted};
+    let current = &record.policy;
+    let (from, to) = (current.policy.discoverability, next.policy.discoverability);
+    let listing = (to == Listed) != (from == Listed) || (to == Listed && next.card != current.card);
+    if listing && !current.holds_at(author, "list", at) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if administers(current, author, at) {
+        return Ok(());
+    }
+    let mut expected = current.clone();
+    expected.generation = next.generation;
+    expected.policy.discoverability = to;
+    expected.card = next.card.clone();
+    let step = to == Listed || (from, to) == (Listed, Unlisted);
+    if listing && step && *group == record.group && *next == expected {
+        return Ok(());
+    }
+    Err(Outcome::PolicyDenied.into())
 }
 fn pending_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
     [space.as_bytes().as_slice(), device.as_bytes()].concat()
@@ -160,11 +265,18 @@ fn plan_named(
         .transpose()?;
     let mut planned = space::plan_space(ctx, template, kind, auditor)?;
     planned.policy.name = options.name;
+    let explicit = options.policy.is_some();
     if let Some(policy) = options.policy {
         planned.policy.policy = policy;
     }
-    planned.policy.policy.confidentiality = options.confidentiality;
-    planned.policy.policy.discoverability = options.discoverability;
+    planned
+        .policy
+        .policy
+        .set_axes(options.confidentiality, options.discoverability);
+    crate::transparent::require(&planned.policy, &mut planned.group)?;
+    if !explicit && options.discoverability == rtk_types::Discoverability::Listed {
+        planned.policy.policy.join_mode = listed_join_mode(planned.policy.policy.join_mode);
+    }
     planned.policy.label = match options.confidentiality {
         rtk_types::Confidentiality::Transparent => rtk_types::ConfidentialityLabel::Transparent,
         rtk_types::Confidentiality::Sealed
@@ -193,10 +305,11 @@ fn plan_named(
     if let Some(age) = options.kt_max_staleness {
         planned.policy.kt_max_staleness = age;
     }
-    policy_shape(&planned.policy, &planned.group)?;
-    for granted in planned.policy.rights.values_mut() {
-        *granted = BTreeSet::new();
+    if let Some(within) = options.verified_within {
+        planned.policy.verified_within = within;
     }
+    policy_shape(&planned.policy, &planned.group)?;
+    space::require_creator_floor(ctx, &planned.policy)?;
     let principals: Vec<_> = planned.policy.rights.keys().copied().collect();
     for principal in principals {
         let rights = space::expected_rights(&planned.policy, principal);
@@ -213,7 +326,7 @@ fn plan_named(
     )?;
     Ok(planned)
 }
-fn create_named(
+pub(crate) fn create_named(
     ctx: &mut Ctx<'_>,
     template: TemplateDocument,
     kind: SpaceKind,
@@ -289,12 +402,15 @@ impl Endpoint {
             for source in &sources {
                 let record = space::load(ctx.tx, source.space)?;
                 space::require_sendable(&record)?;
-                if !record.policy.holds(ctx.principal()?, "project") {
+                if !record.policy.holds_at(ctx.principal()?, "project", ctx.now) {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 if destination_label > space::info(ctx, source.space)?.label {
                     weaker = true;
-                    if !record.policy.holds(ctx.principal()?, "declassify") {
+                    if !record
+                        .policy
+                        .holds_at(ctx.principal()?, "declassify", ctx.now)
+                    {
                         return Err(Outcome::PolicyDenied.into());
                     }
                     crate::identity_journal::require_high_risk(ctx)?;
@@ -382,6 +498,21 @@ impl Endpoint {
             .await
     }
 
+    /// Whether `change` would make public what is said in `space` from then on.
+    pub async fn goes_public(&self, space: SpaceId, change: &PolicyChange) -> Result<bool> {
+        let listed = change
+            .discoverability
+            .or(change.policy.as_ref().map(|policy| policy.discoverability))
+            == Some(rtk_types::Discoverability::Listed);
+        self.run(move |ctx| {
+            let policy = space::load(ctx.tx, space)?.policy;
+            Ok(listed
+                && policy.policy.confidentiality == rtk_types::Confidentiality::Transparent
+                && !crate::transparent::is_public(&policy))
+        })
+        .await
+    }
+
     /// Queue a complete signed policy revision. CAS and administration are checked at both
     /// queue and sequence time. A changed GroupContext is applied only with its MLS commit.
     pub async fn change_space_policy(
@@ -392,28 +523,45 @@ impl Endpoint {
     ) -> Result<(OutboxId, Generation)> {
         self.run_changed(move |ctx| {
             let mut record = space::load(ctx.tx, space)?;
-            require_admin(ctx, &record)?;
+            space::require_sendable(&record)?;
+            crate::recovery_evidence::require_ready(ctx)?;
+            let me = ctx.principal()?;
             if record.policy.generation != base {
                 return Err(Outcome::PolicyInputStale.into());
             }
-            if record.pending_commit.is_some() {
+            // A change of this device's own that is on its way moves the generation this one is made on.
+            if record.pending_commit.is_some()
+                || crate::outbox::generation_in_flight(ctx.tx, space)?
+            {
                 return Err(Outcome::CasConflict.into());
             }
             let mut next = record.policy.clone();
             next.generation = base
                 .next()
                 .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+            if let Some(buckets) = options.size_buckets {
+                next.buckets = buckets;
+            }
+            let explicit = options.policy.is_some();
             if let Some(labels) = options.labels {
                 next.labels = labels;
             }
             if let Some(policy) = options.policy {
                 next.policy = policy;
             }
-            if let Some(value) = options.confidentiality {
-                next.policy.confidentiality = value;
-            }
-            if let Some(value) = options.discoverability {
-                next.policy.discoverability = value;
+            next.policy.set_axes(
+                options
+                    .confidentiality
+                    .unwrap_or(next.policy.confidentiality),
+                options
+                    .discoverability
+                    .unwrap_or(next.policy.discoverability),
+            );
+            if crate::transparent::is_public(&next)
+                && !crate::transparent::is_public(&record.policy)
+                && !options.goes_public
+            {
+                return Err(Outcome::PolicyDenied.into());
             }
             if let Some(value) = options.retention {
                 next.retention_floor = value.floor();
@@ -434,6 +582,48 @@ impl Endpoint {
             if let Some(value) = options.kt_max_staleness {
                 next.kt_max_staleness = value;
             }
+            if let Some(value) = options.verified_within {
+                next.verified_within = value;
+            }
+            if let Some(value) = options.approval_threshold {
+                // At least one approver, and no more than the space can name.
+                if value == 0 || value > next.rights.len() {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                next.approval_threshold = value;
+            }
+            if let Some(value) = options.register_writers {
+                // Judged here alone: members apply the table as it was sequenced.
+                if value
+                    .values()
+                    .flat_map(|writers| &writers.roles)
+                    .any(|role| !next.roles.contains_key(role))
+                {
+                    return Err(Outcome::NotFound.into());
+                }
+                next.register_writers = value;
+            }
+            let lists = |policy: &TemplatePolicy| {
+                policy.discoverability == rtk_types::Discoverability::Listed
+            };
+            // How people join is the administrators' to decide, not that of `list` alone.
+            if !explicit
+                && lists(&next.policy)
+                && !lists(&record.policy.policy)
+                && administers(&record.policy, me, ctx.now)
+            {
+                next.policy.join_mode = listed_join_mode(next.policy.join_mode);
+            }
+            if let Some(edit) = options.card {
+                next.card.edit(edit)?;
+            }
+            let stated = options.auto_admit.as_ref().map(|(_, label)| *label);
+            if let Some((rule, _)) = options.auto_admit {
+                next.policy.join_mode = rtk_proto::JoinMode::AutoAdmit;
+                next.auto_admit = Some(rule);
+            } else if next.policy.join_mode != rtk_proto::JoinMode::AutoAdmit {
+                next.auto_admit = None;
+            }
             let group = options.group.unwrap_or_else(|| record.group.clone());
             let mut before_hold = record.policy.clone();
             before_hold.generation = next.generation;
@@ -449,7 +639,7 @@ impl Endpoint {
                         _ => false,
                     });
             if !protective {
-                crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+                crate::facts::require_fresh_in(ctx, space)?;
             }
             next.policy.history_none = matches!(group.history, rtk_mls::HistoryPolicy::None);
             if group.membership != record.group.membership {
@@ -464,6 +654,8 @@ impl Endpoint {
                 next.rights.insert(principal, rights);
             }
             policy_shape(&next, &group)?;
+            keeps_floor(&record.policy, &next)?;
+            crate::auto_admit::choose(ctx, &record, &next, stated)?;
             if next.retention_ceiling.is_none()
                 && next
                     .retention_options
@@ -494,7 +686,10 @@ impl Endpoint {
                     .retention_options
                     .as_ref()
                     .is_none_or(|o| o.force_mls_update),
-                reporting_enabled: next.retention_options.as_ref().is_some_and(|o| o.reporting),
+                reporting_enabled: next
+                    .retention_options
+                    .as_ref()
+                    .map_or(next.policy.community_reporting, |o| o.reporting),
             }
             .validate_content_audit(
                 &space::roster(ctx, space)?
@@ -502,6 +697,9 @@ impl Endpoint {
                     .map(|c| c.principal)
                     .collect(),
             )?;
+            require_author(&record, &next, &group, me, ctx.now)?;
+            // Members keep their own record of who may do what (`keep_governance`).
+            next.clear_governance();
             let statement = Signed::sign(
                 space::PolicyStatement {
                     generation: next.generation,
@@ -528,7 +726,9 @@ impl Endpoint {
                     }),
                 ),
             )?;
+            crate::outbox::note_change(ctx, space, carrier)?;
             let outbox = if group != record.group {
+                crate::outbox::require_lasting(ctx, &record, "space:admin")?;
                 crate::outbox::prepare_membership(ctx, space, Some(carrier))?;
                 record = space::load(ctx.tx, space)?;
                 let header = crate::outbox::commit_header(ctx, &mut record)?;
@@ -544,6 +744,7 @@ impl Endpoint {
                     commit,
                     space::CommitPurpose::Update,
                 )?;
+                crate::outbox::commit_rests_on(ctx, &record, id, Some("space:admin"), None)?;
                 ctx.tx.put(
                     NATIVE_COMMIT,
                     &id.0,
@@ -557,6 +758,7 @@ impl Endpoint {
             } else {
                 carrier
             };
+            ctx.tx.put(UNPUBLISHED, space.as_bytes(), &outbox)?;
             Ok((outbox, change.policy.generation))
         })
         .await
@@ -571,8 +773,8 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             space::require_sendable(&record)?;
-            if !record.policy.holds(ctx.principal()?, "send")
-                || !record.policy.holds(ctx.principal()?, "read")
+            if !record.policy.holds_at(ctx.principal()?, "send", ctx.now)
+                || !record.policy.holds_at(ctx.principal()?, "read", ctx.now)
             {
                 return Err(Outcome::PolicyDenied.into());
             }
@@ -631,7 +833,7 @@ impl Endpoint {
             let record = space::load(ctx.tx, space)?;
             space::require_sendable(&record)?;
             let me = ctx.principal()?;
-            if removing && me != principal && !record.policy.holds(me, "space:admin") {
+            if removing && me != principal && !record.policy.holds_at(me, "space:admin", ctx.now) {
                 return Err(Outcome::PolicyDenied.into());
             }
             let devices: Vec<_> = space::roster(ctx, space)?
@@ -654,13 +856,37 @@ impl Endpoint {
         client: &crate::BrokerClient,
         space: SpaceId,
     ) -> Result<()> {
-        let (policy, retention) = self
+        let (policy, retention, change) = self
             .run(move |ctx| {
+                crate::contradiction::require_whole(ctx.tx, space)?;
                 let record = space::load(ctx.tx, space)?;
-                Ok((
-                    crate::local_broker::initial_policy(&record)?,
-                    record.policy.envelope()?.retention,
-                ))
+                let stored = ctx
+                    .tx
+                    .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?;
+                // A listing change must preserve the broker's role assignments and budget slices.
+                let mut policy = match &stored {
+                    Some(previous) => previous.clone(),
+                    None => crate::local_broker::initial_policy(ctx, &record)?,
+                };
+                policy.visibility = record.policy.policy.discoverability;
+                policy.confidentiality = record.policy.policy.confidentiality;
+                policy.webhooks = record.policy.policy.webhooks_allowed;
+                let departures = crate::local_broker::departures(ctx, &record)?;
+                let mut policy = policy.with_departures(&departures);
+                crate::join::apply_listing(ctx, &record, stored.as_ref(), &mut policy)?;
+                // The broker fences on its own generation, which a listing or floor change
+                // advances without a sealed policy revision: publish its successor.
+                if let Some(stored) = &stored {
+                    policy.generation = stored
+                        .generation
+                        .next()
+                        .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+                }
+                let change = match unpublished(ctx, space)? {
+                    Some((change, true)) => Some(change),
+                    _ => None,
+                };
+                Ok((policy, record.policy.envelope()?.retention, change))
             })
             .await?;
         let generation = policy.generation;
@@ -680,6 +906,9 @@ impl Endpoint {
                 )
                 .await?;
             let _: rtk_broker::wire::AuthorityAck = frame.open()?;
+            if let Some(change) = change {
+                self.settle_publication(space, change).await?;
+            }
             // Wait for the policy notice to install the acknowledged broker fence before
             // allowing subsequent writes to use it.
             loop {
@@ -701,6 +930,85 @@ impl Endpoint {
         .await
         .map_err(|_| SdkError::Outcome(Outcome::TimedOut))?
     }
+    /// Give the broker the changes of space policies that this device made and whose publication was
+    /// cut off, because the broker took the change late or the program stopped first. What is
+    /// published is the policy as it stands now, so a later decision of somebody else is kept: a
+    /// space of which this device has not read everything waits, and so does one where the broker
+    /// was given a policy that this device has not read. One that the broker refuses for good is
+    /// given up. Returns how many are left for the next time.
+    pub async fn publish_finished_changes(&self, client: &crate::BrokerClient) -> Result<usize> {
+        let mut changes = self
+            .run(|ctx| {
+                let mut changes = Vec::new();
+                for (key, _) in ctx.tx.scan::<OutboxId>(UNPUBLISHED, &[])? {
+                    let space = SpaceId::from_bytes(crate::store::exact(&key, "space key")?);
+                    if let Some((change, read)) = unpublished(ctx, space)? {
+                        changes.push((space, change, read));
+                    }
+                }
+                Ok(changes)
+            })
+            .await?;
+        let made = changes.len();
+        changes.retain(|(space, _, read)| *read && self.read_to_end().contains(space));
+        let mut left = made - changes.len();
+        for (space, change, _) in changes {
+            let Err(error) = self.publish_managed_policy(client, space).await else {
+                continue;
+            };
+            let outcome = rtk_types::HasOutcome::outcome(&error);
+            let refused = publication_refused(&outcome);
+            tracing::warn!(target: "rtk_service", %space, %outcome, refused, "the broker was not given a changed space policy");
+            match refused {
+                true => self.settle_publication(space, change).await?,
+                false => left += 1,
+            }
+        }
+        Ok(left)
+    }
+    /// Nothing is left to publish of `change`. One that this device made since stands.
+    async fn settle_publication(&self, space: SpaceId, change: OutboxId) -> Result<()> {
+        self.run(move |ctx| {
+            if ctx.tx.get::<OutboxId>(UNPUBLISHED, space.as_bytes())? == Some(change) {
+                ctx.tx.delete(UNPUBLISHED, space.as_bytes())?;
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+/// Whether the broker answers `outcome` for good when it is given a changed space policy: this device
+/// does not give it that policy again.
+pub fn publication_refused(outcome: &Outcome) -> bool {
+    matches!(
+        outcome,
+        Outcome::PolicyDenied
+            | Outcome::NotAdmitted
+            | Outcome::NotFound
+            | Outcome::BudgetDenied
+            | Outcome::Malformed
+    )
+}
+
+/// The last change of `space` that this device made and after which the broker was given no policy, and
+/// whether this device has read it where it was sequenced. One that was refused changes nothing, but
+/// it may have taken the place of one that was not, so the policy is published as it stands.
+fn unpublished(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<(OutboxId, bool)>> {
+    use crate::outbox::EntryState;
+    let Some(change) = ctx.tx.get::<OutboxId>(UNPUBLISHED, space.as_bytes())? else {
+        return Ok(None);
+    };
+    let record = space::find(ctx.tx, space)?;
+    let entry = crate::outbox::load(ctx.tx, change)?;
+    Ok(match (record, entry.map(|entry| entry.state)) {
+        (None, _) => None,
+        (Some(_), None | Some(EntryState::Failed(_))) => Some((change, true)),
+        (Some(record), Some(EntryState::Accepted { seq, .. })) => {
+            Some((change, record.cursor >= seq))
+        }
+        _ => Some((change, false)),
+    })
 }
 
 fn check_thread_retention(policy: &SpacePolicy, retention: RetentionClass) -> Result<()> {
@@ -767,7 +1075,9 @@ pub(crate) fn apply_thread(
         )
     };
     if !history_only {
-        if !record.policy.holds(sender, "send") || !record.policy.holds(sender, "read") {
+        if !record.policy.holds_at(sender, "send", ctx.now)
+            || !record.policy.holds_at(sender, "read", ctx.now)
+        {
             return Err(Outcome::PolicyDenied.into());
         }
         if let Some(retention) = retention {
@@ -801,40 +1111,21 @@ pub(crate) fn check_send(record: &SpaceRecord, class: &HeaderBurnClass) -> Resul
     Ok(())
 }
 
-pub(crate) fn apply(
-    ctx: &mut Ctx<'_>,
-    space: SpaceId,
-    sender: PrincipalId,
-    body: &[u8],
-) -> Result<()> {
+pub(crate) fn apply(ctx: &mut Ctx<'_>, space: SpaceId, author: &Author, body: &[u8]) -> Result<()> {
     let change: Change = rtk_codec::from_slice(body)?;
     let mut record = space::load(ctx.tx, space)?;
-    if !record.policy.holds(sender, "space:admin")
-        && !(record.policy.kind == SpaceKind::Solo && record.policy.creator == sender)
-    {
-        return Err(Outcome::PolicyDenied.into());
-    }
-    if change.base != record.policy.generation
-        || change.policy.generation
-            != change
-                .base
-                .next()
-                .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?
-    {
+    let sender = author.principal;
+    if change.base != record.policy.generation {
         return Err(Outcome::PolicyInputStale.into());
     }
-    if change.policy.creator != record.policy.creator
-        || change.policy.kind != record.policy.kind
-        || change.group.membership != record.group.membership
-        || crate::facts::principal_of(ctx.tx, change.statement.statement.creator_device)?
-            != Some(sender)
-    {
-        return Err(Outcome::PolicyDenied.into());
-    }
-    policy_shape(&change.policy, &change.group)?;
-    space::verify_policy(ctx, space, &change.policy, &change.statement)?;
+    let device = change.statement.statement.creator_device;
+    author.made(&change.statement, sender, device)?;
+    check_change(ctx, space, &change)?;
+    let next = keep_governance(&record.policy, change.policy.clone());
+    require_author(&record, &next, &change.group, sender, ctx.now)?;
     if change.group == record.group {
-        record.policy = change.policy;
+        crate::transparent::policy_changed(ctx, space, (&record.policy, &next), device)?;
+        record.policy = next;
         record.policy_statement = change.statement;
         space::store(ctx.tx, &record)
     } else {
@@ -845,15 +1136,125 @@ pub(crate) fn apply(
         )
     }
 }
+/// The most a policy change encodes to.
+const MAX_CHANGE: usize = 32 * 1024;
+
+/// Everything about a policy change that does not depend on when it is read, but whose it is: it
+/// continues its base for this very space, keeps its shape, says nothing about who is a member or
+/// what they may do, and is exactly what its statement names.
+fn check_change(ctx: &Ctx<'_>, space: SpaceId, change: &Change) -> Result<()> {
+    let record = space::load(ctx.tx, space)?;
+    if Some(change.policy.generation) != change.base.next() {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    if change.policy.creator != record.policy.creator
+        || change.policy.kind != record.policy.kind
+        || change.group.membership != record.group.membership
+        || change.group.is_transparent() != record.group.is_transparent()
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let mut own = change.policy.clone();
+    own.clear_governance();
+    if own != change.policy || rtk_codec::to_vec(change)?.len() > MAX_CHANGE {
+        return Err(Outcome::Malformed.into());
+    }
+    policy_shape(&change.policy, &change.group)?;
+    keeps_floor(&record.policy, &change.policy)?;
+    space::check_policy(ctx, space, &change.policy, &change.statement.statement)
+}
+
+/// A change by `device` in a handed state that still waits for its commit.
+pub(crate) fn verify_pending(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    device: DeviceId,
+    change: &Change,
+) -> Result<()> {
+    if change.statement.statement.creator_device != device {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    check_change(ctx, space, change)?;
+    space::verify_policy(ctx, space, &change.policy, &change.statement)
+}
+
+/// Drop the changes in `space` whose commit can no longer follow: their device left, or another
+/// revision took the generation they continue.
+pub(crate) fn drop_abandoned(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    roster: &[rtk_proto::DeviceCertificate],
+) -> Result<()> {
+    let generation = space::load(ctx.tx, space)?.policy.generation;
+    for (device, change) in pending_changes(ctx.tx, space)? {
+        if change.base != generation || roster.iter().all(|member| member.device != device) {
+            ctx.tx.delete(PENDING, &pending_key(space, device))?;
+        }
+    }
+    Ok(())
+}
+
+/// The policy changes sequenced in `space` whose group commit has not followed yet, by the device
+/// that makes them.
+pub(crate) fn pending_changes(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+) -> Result<BTreeMap<DeviceId, Change>> {
+    tx.scan::<Change>(PENDING, space.as_bytes())?
+        .into_iter()
+        .map(|(key, change)| {
+            let device = crate::store::exact(&key[16..], "pending policy change key")?;
+            Ok((DeviceId::from_bytes(device), change))
+        })
+        .collect()
+}
+
+/// Make `changes` the ones pending in `space`.
+pub(crate) fn replace_pending(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    changes: &BTreeMap<DeviceId, Change>,
+) -> Result<()> {
+    tx.delete_prefix(PENDING, space.as_bytes())?;
+    for (device, change) in changes {
+        tx.put(PENDING, &pending_key(space, *device), change)?;
+    }
+    Ok(())
+}
+
+/// A policy change replaces the policy bundle, never what changes only by its own sequenced,
+/// signed controls (§12.2): who is a member, the authority snapshots, named roles, grants,
+/// revocations, replacement authority, issuer keys and the moderator. Its author's copy of those says nothing.
+fn keep_governance(
+    current: &space::SpacePolicy,
+    mut next: space::SpacePolicy,
+) -> space::SpacePolicy {
+    next.rights = current
+        .rights
+        .keys()
+        .map(|member| (*member, space::expected_rights(&next, *member)))
+        .collect();
+    next.authority = current.authority.clone();
+    next.roles = current.roles.clone();
+    next.grants = current.grants.clone();
+    next.replacement = current.replacement.clone();
+    next.revoked = current.revoked.clone();
+    next.unsequenced = current.unsequenced.clone();
+    next.departed = current.departed.clone();
+    next.issuers = current.issuers.clone();
+    next.reporting = current.reporting.clone();
+    next
+}
 pub(crate) fn check_commit(
     tx: &crate::store::Tx<'_>,
     record: &SpaceRecord,
+    at: rtk_types::Timestamp,
     summary: &rtk_mls::CommitSummary,
 ) -> Result<()> {
     if summary.previous_policy != summary.policy {
         if !record
             .policy
-            .holds(summary.committer.principal, "space:admin")
+            .holds_at(summary.committer.principal, "space:admin", at)
             && !(record.policy.kind == SpaceKind::Solo
                 && record.policy.creator == summary.committer.principal)
         {
@@ -864,9 +1265,11 @@ pub(crate) fn check_commit(
                 PENDING,
                 &pending_key(record.space, summary.committer.device),
             )?
-            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+            .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+        // Whatever makes the change count was sequenced before its commit, so nothing is worth
+        // waiting for. The sequencer refuses a commit that another change overtook.
         if change.base != record.policy.generation || change.group != summary.policy {
-            return Err(Outcome::PolicyInputStale.into());
+            return Err(Outcome::PolicyDenied.into());
         }
     }
     Ok(())
@@ -884,7 +1287,9 @@ pub(crate) fn commit_applied(
         if change.base != record.policy.generation {
             return Err(Outcome::PolicyInputStale.into());
         }
-        record.policy = change.policy;
+        let next = keep_governance(&record.policy, change.policy);
+        crate::transparent::policy_changed(ctx, record.space, (&record.policy, &next), device)?;
+        record.policy = next;
         record.group = change.group;
         record.policy_statement = change.statement;
         ctx.tx.delete(PENDING, &key)?;
@@ -895,24 +1300,174 @@ pub(crate) fn commit_applied(
 pub(crate) fn native_commit(tx: &crate::store::Tx<'_>, id: OutboxId) -> Result<bool> {
     tx.exists(NATIVE_COMMIT, &id.0)
 }
+/// This device's commit under way in `space`, if only [`Endpoint::commit_native_change`] sends it.
+/// Until the broker answers it for good, nothing else that this device does there goes out.
+fn pending_native(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<Option<OutboxId>> {
+    Ok(match space::load(tx, space)?.pending_commit {
+        Some(id) if native_commit(tx, id)? => Some(id),
+        _ => None,
+    })
+}
+/// Queue the removal of `device`, or find the one that is under way.
+pub(crate) fn queue_removal(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    device: DeviceId,
+) -> Result<OutboxId> {
+    if let Some(id) = pending_native(ctx.tx, space)? {
+        let entry = crate::outbox::load(ctx.tx, id)?
+            .ok_or_else(|| crate::store::missing("pending commit entry"))?;
+        if let crate::outbox::EntryKind::Commit(purpose) = entry.kind
+            && matches!(*purpose, space::CommitPurpose::Remove { device: target } if target == device)
+        {
+            return Ok(id);
+        }
+    }
+    let id = space::remove_device(ctx, space, device)?;
+    ctx.tx
+        .put(NATIVE_COMMIT, &id.0, &NativeCommit { carrier: None })?;
+    Ok(id)
+}
+
 impl Endpoint {
     /// Queue a native broker removal atomically with its wire-binding marker. The generic
     /// outbox driver cannot send this commit as an ordinary application message.
     pub async fn queue_native_removal(&self, space: SpaceId, device: DeviceId) -> Result<OutboxId> {
+        self.run_changed(move |ctx| queue_removal(ctx, space, device))
+            .await
+    }
+    /// The commit that let `device` into `space`, if this endpoint was there then. What was decided
+    /// about a member holds for that admission, not for a later one of the same device.
+    pub async fn admitted_at(&self, space: SpaceId, device: DeviceId) -> Result<Option<Seq>> {
+        self.run(move |ctx| crate::acknowledgment::member_since(ctx.tx, space, device))
+            .await
+    }
+    /// [`Self::queue_native_removal`] of the device that was admitted at `since`. `None` once it is
+    /// out. One that somebody let in again meanwhile is not removed: `cas-conflict`.
+    pub async fn queue_removal_of(
+        &self,
+        space: SpaceId,
+        device: DeviceId,
+        since: Option<Seq>,
+    ) -> Result<Option<OutboxId>> {
         self.run_changed(move |ctx| {
-            let record = space::load(ctx.tx, space)?;
-            if let Some(id) = record.pending_commit && native_commit(ctx.tx, id)? {
-                let entry = crate::outbox::load(ctx.tx, id)?.ok_or_else(|| crate::store::missing("pending commit entry"))?;
-                if matches!(entry.kind, crate::outbox::EntryKind::Commit(ref purpose) if matches!(**purpose, space::CommitPurpose::Remove { device: target } if target == device)) { return Ok(id); }
+            space::require_sendable(&space::load(ctx.tx, space)?)?;
+            let members = space::roster(ctx, space)?;
+            if !members.iter().any(|member| member.device == device) {
+                return Ok(None);
             }
-            let id = space::remove_device(ctx, space, device, false)?;
-            ctx.tx.put(NATIVE_COMMIT, &id.0, &NativeCommit { carrier: None })?;
-            Ok(id)
-        }).await
+            if crate::acknowledgment::member_since(ctx.tx, space, device)? != since {
+                return Err(Outcome::CasConflict.into());
+            }
+            queue_removal(ctx, space, device).map(Some)
+        })
+        .await
     }
     /// Send a managed membership or GroupContext commit over the existing authenticated
     /// control channel. A lost acknowledgment preserves its frozen idempotency key for retry.
     pub async fn commit_native_change(
+        &self,
+        client: &crate::BrokerClient,
+        id: OutboxId,
+    ) -> Result<rtk_types::Seq> {
+        let one = crate::endpoint::shared_lock(&self.inner.commit_locks, id);
+        let _one = one.lock().await;
+        self.send_native_change(client, id).await
+    }
+    /// Whether the change that `commit` makes may happen yet, although the call that waited for it
+    /// failed: the broker gave no final answer, and [`Self::finish_native_changes`] sends it again.
+    pub async fn is_undecided(&self, commit: OutboxId) -> Result<bool> {
+        self.run(move |ctx| {
+            let entry = crate::outbox::load(ctx.tx, commit)?;
+            let refused = entry
+                .is_none_or(|entry| matches!(entry.state, crate::outbox::EntryState::Failed(_)));
+            Ok(!refused && native_commit(ctx.tx, commit)?)
+        })
+        .await
+    }
+    /// Send every commit of this device again whose fate it never learned, because the answer was
+    /// lost or took too long, or this program stopped first. It is the same sealed commit, so one that
+    /// the broker took after all counts once. One that a call is waiting for is left to that, and an
+    /// admission to the introduction that made it. What a call would have done after its commit is
+    /// not done here. What is left after [`FINISHING`] waits for the next time.
+    pub async fn finish_native_changes(&self, client: &crate::BrokerClient) -> Result<()> {
+        let left = self
+            .run(|ctx| {
+                let mut left = Vec::new();
+                for record in space::all(ctx.tx)? {
+                    if let Some(id) = pending_native(ctx.tx, record.space)?
+                        && !crate::contact::admits_with(ctx, record.space, id)?
+                    {
+                        left.push((record.space, id));
+                    }
+                }
+                Ok(left)
+            })
+            .await?;
+        // Side by side, so that one that gets no answer again keeps no other space waiting.
+        let finished = left.into_iter().map(async |(space, id)| {
+            let one = crate::endpoint::shared_lock(&self.inner.commit_locks, id);
+            let Ok(_one) = one.try_lock() else {
+                return;
+            };
+            match self.send_native_change(client, id).await {
+                Ok(_) => tracing::info!(target: "rtk_service", %space, "finished a change of a space that was cut off"),
+                Err(error) => {
+                    tracing::warn!(target: "rtk_service", %space, outcome = %rtk_types::HasOutcome::outcome(&error), "a change of a space that was cut off was refused or is not finished");
+                }
+            }
+        });
+        let _ = tokio::time::timeout(FINISHING, futures::future::join_all(finished)).await;
+        Ok(())
+    }
+    /// Take this principal's revoked devices out of the spaces they are in, as far as that goes
+    /// within [`TAKING_OUT`]. The spaces go side by side, so that one whose broker does not answer
+    /// keeps none of the others waiting. The revocation stands without it, and what is left here
+    /// follows in the rounds of maintenance (§4.7).
+    pub async fn take_out_revoked(
+        &self,
+        client: &crate::BrokerClient,
+        members: impl IntoIterator<Item = (SpaceId, DeviceId)>,
+    ) -> TakenOut {
+        let mut spaces: BTreeMap<SpaceId, Vec<DeviceId>> = BTreeMap::new();
+        for (space, device) in members {
+            spaces.entry(space).or_default().push(device);
+        }
+        let limit = tokio::time::Instant::now() + TAKING_OUT;
+        let spaces = spaces.into_iter().map(async |(space, devices)| {
+            let mut taken = TakenOut::default();
+            for device in devices {
+                let removal = async {
+                    let commit = self.queue_native_removal(space, device).await?;
+                    self.commit_native_change(client, commit).await
+                };
+                let outcome = match tokio::time::timeout_at(limit, removal).await {
+                    Ok(Ok(at)) => {
+                        taken.at = Some(at);
+                        continue;
+                    }
+                    Ok(Err(error)) => rtk_types::HasOutcome::outcome(&error),
+                    Err(_) => Outcome::TimedOut,
+                };
+                // Another member knows of the revocation by now, and may have been first.
+                let inside = self.run(move |ctx| {
+                    let members = space::roster(ctx, space)?;
+                    Ok(members.iter().any(|member| member.device == device))
+                });
+                if inside.await.unwrap_or(true) {
+                    tracing::warn!(target: "rtk_service", %space, %device, %outcome, "a revoked device is still in a space");
+                    taken.left = 1;
+                }
+            }
+            taken
+        });
+        let spaces = futures::future::join_all(spaces).await;
+        TakenOut {
+            at: spaces.iter().filter_map(|taken| taken.at).next_back(),
+            left: spaces.iter().map(|taken| taken.left).sum(),
+        }
+    }
+    async fn send_native_change(
         &self,
         client: &crate::BrokerClient,
         id: OutboxId,
@@ -929,6 +1484,22 @@ impl Endpoint {
             client
                 .wait_accepted(carrier, std::time::Duration::from_secs(20))
                 .await?;
+        }
+        // Its header follows what this device signed before it, which may still be tried again. Of
+        // that, whatever is refused takes the commit with it.
+        let signed_before = async || {
+            self.run(move |ctx| crate::outbox::signed_before(ctx, id))
+                .await
+        };
+        while let Some(earlier) = signed_before().await? {
+            let settled = client
+                .wait_accepted(earlier, std::time::Duration::from_secs(20))
+                .await;
+            if let Err(error) = settled
+                && signed_before().await? == Some(earlier)
+            {
+                return Err(error);
+            }
         }
         let commit = self
             .run(move |ctx| {
@@ -963,6 +1534,7 @@ impl Endpoint {
                         ref consent,
                         ref welcome,
                         candidate,
+                        replaces,
                         ..
                     } => {
                         let facts = crate::facts::load(ctx.tx, candidate)?
@@ -987,7 +1559,11 @@ impl Endpoint {
                             permissions.push(permission);
                         }
                         consents.push((**consent).clone());
-                        (vec![certificate], vec![], welcome.clone())
+                        (
+                            vec![certificate],
+                            replaces.into_iter().collect(),
+                            welcome.clone(),
+                        )
                     }
                 };
                 Ok(Ok(rtk_broker::wire::MembershipCommit {
@@ -1000,6 +1576,7 @@ impl Endpoint {
                     rotation,
                     consents,
                     permissions,
+                    rests_on: crate::outbox::commit_basis(ctx.tx, id)?,
                 }))
             })
             .await?;
@@ -1021,13 +1598,17 @@ impl Endpoint {
                 if matches!(
                     outcome,
                     Outcome::PolicyDenied
+                        | Outcome::PolicyInputStale
                         | Outcome::NotFound
                         | Outcome::EpochStale
                         | Outcome::HeaderMismatch
                         | Outcome::SignatureInvalid
                 ) {
                     self.run_changed(move |ctx| {
-                        if let Some(mut entry) = crate::outbox::load(ctx.tx, id)? {
+                        // Whoever else sent it may have had the same answer and made a new one since.
+                        if let Some(mut entry) = crate::outbox::load(ctx.tx, id)?
+                            && matches!(entry.state, crate::outbox::EntryState::Prepared { .. })
+                        {
                             crate::outbox::unlink_refused(ctx, &entry)?;
                             space::commit_refused(ctx, &entry)?;
                             entry.state = crate::outbox::EntryState::Failed(outcome);
@@ -1042,7 +1623,10 @@ impl Endpoint {
             }
         };
         self.run_changed(move |ctx| {
-            accepted.receipt.verify(&ctx.inner.trust.broker)?;
+            let space = accepted.annotation.statement.space;
+            accepted
+                .receipt
+                .verify(&crate::sequencer::key(ctx, space)?)?;
             crate::receive::take(
                 ctx,
                 crate::receive::Sequenced::Accepted {
@@ -1100,101 +1684,284 @@ impl Endpoint {
         .await
     }
 }
-pub(crate) fn admission_trust(
-    trust: &crate::KtTrust,
-    record: &SpaceRecord,
-) -> Result<crate::KtTrust> {
-    let mut selected = trust.clone();
-    selected.witnesses.k = u8::try_from(record.policy.witness_k)
-        .map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;
-    if !record.group.witness_keys.is_empty() {
-        selected.witnesses.witnesses.retain(|witness| {
-            record
-                .group
-                .witness_keys
-                .iter()
-                .any(|key| key.to_bytes() == witness.public_key.to_bytes())
-        });
+pub(crate) fn bind_admission(ctx: &Ctx<'_>, pending: crate::PendingAdmission) -> Result<()> {
+    let entry =
+        crate::outbox::load(ctx.tx, pending.commit)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    if !matches!(entry.kind, crate::outbox::EntryKind::Commit(ref purpose) if matches!(**purpose, space::CommitPurpose::Add { .. }))
+    {
+        return Err(Outcome::PolicyDenied.into());
     }
-    Ok(selected)
+    let carrier = crate::outbox::entries(ctx.tx, entry.space)?
+        .into_iter()
+        .filter(|prior| prior.order < entry.order)
+        .max_by_key(|prior| prior.order)
+        .map(|prior| prior.id);
+    ctx.tx
+        .put(NATIVE_COMMIT, &pending.commit.0, &NativeCommit { carrier })
 }
 
 impl Endpoint {
     /// Bind an already validated pending admission to the native membership operation before
     /// connecting a transport driver. Consent and admission were checked by `admit` already.
     pub async fn bind_native_admission(&self, pending: crate::PendingAdmission) -> Result<()> {
-        self.run(move |ctx| {
-            let entry = crate::outbox::load(ctx.tx, pending.commit)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if !matches!(entry.kind, crate::outbox::EntryKind::Commit(ref purpose) if matches!(**purpose, space::CommitPurpose::Add { .. })) { return Err(Outcome::PolicyDenied.into()); }
-            let carrier = crate::outbox::entries(ctx.tx, entry.space)?.into_iter().filter(|prior| prior.order < entry.order).max_by_key(|prior| prior.order).map(|prior| prior.id);
-            ctx.tx.put(NATIVE_COMMIT, &pending.commit.0, &NativeCommit { carrier })
-        }).await
+        self.run(move |ctx| bind_admission(ctx, pending)).await
+    }
+    /// [`admit`](Self::admit) and [`bind_native_admission`](Self::bind_native_admission) in one step,
+    /// kept by the invitation: whoever stops right after it finds the admission again.
+    pub async fn admit_native(&self, offer: crate::JoinOffer) -> Result<crate::PendingAdmission> {
+        self.run_changed(move |ctx| {
+            let invitation = space::invitation_digest(&offer.invitation)?;
+            let pending = space::admit(ctx, offer)?;
+            bind_admission(ctx, pending)?;
+            ctx.tx.put(NATIVE_ADMISSION, &invitation, &pending)?;
+            Ok(pending)
+        })
+        .await
+    }
+    /// The last admission that [`admit_native`](Self::admit_native) began by `invitation`.
+    pub async fn native_admission(
+        &self,
+        invitation: &Signed<crate::Invitation>,
+    ) -> Result<Option<crate::PendingAdmission>> {
+        let invitation = space::invitation_digest(invitation)?;
+        self.run(move |ctx| ctx.tx.get(NATIVE_ADMISSION, &invitation))
+            .await
     }
 }
 
 pub(crate) const LEAVE_CONTROL: &str = "rtk-sdk.leave-request";
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct LeaveRequest {
+const LEAVING: &str = "incoming-space-leave";
+/// The device that a commit of this device removes because it asked to leave, by outbox entry.
+const SELF_REMOVE: &str = "automatic-self-remove";
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LeaveRequest {
     principal: PrincipalId,
     devices: BTreeSet<DeviceId>,
 }
-impl Endpoint {
-    /// Request removal by another committer. MLS cannot create a commit that removes its own
-    /// signing leaf; a leave remains pending until a peer sequences that Remove.
-    pub async fn request_space_leave(&self, space: SpaceId) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
-            let mut record = space::load(ctx.tx, space)?;
-            let principal = ctx.principal()?;
-            let key = rtk_codec::to_vec(&(space, principal))?;
-            if let Some(id) = ctx.tx.get("outgoing-space-leave", &key)? {
-                return Ok(id);
-            }
-            space::require_sendable(&record)?;
-            let devices: BTreeSet<_> = space::roster(ctx, space)?
+/// When this device tries again to remove a member that asked to leave, after the sequencer refused
+/// its commit: by space and principal.
+const LEAVING_REFUSED: &str = "incoming-space-leave-refused";
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct RefusedRemoval {
+    times: u32,
+    at: Timestamp,
+}
+impl RefusedRemoval {
+    const FIRST: DurationMs = DurationMs::from_secs(2);
+    const LONGEST: DurationMs = DurationMs::from_mins(10);
+
+    /// How long to wait after the last refusal: twice as long after each, up to a limit (§10.1).
+    fn wait(self) -> DurationMs {
+        let doubled = 1_u64 << self.times.saturating_sub(1).min(16);
+        let wait = Self::FIRST.as_millis().saturating_mul(doubled);
+        DurationMs::from_millis(wait.min(Self::LONGEST.as_millis()))
+    }
+    /// A clock set back since does not make the wait longer.
+    fn is_over(self, now: Timestamp) -> bool {
+        now < self.at || now.saturating_since(self.at) >= self.wait()
+    }
+}
+fn leave_key(space: SpaceId, principal: PrincipalId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), principal.as_bytes()].concat()
+}
+
+/// Whether a member of `space` asked to leave it and is not removed yet.
+pub(crate) fn anyone_leaving(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<bool> {
+    tx.any_with_prefix(LEAVING, space.as_bytes())
+}
+
+/// The requests to leave `space` that a commit has yet to carry out, by principal.
+pub(crate) fn leaving(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+) -> Result<BTreeMap<PrincipalId, LeaveRequest>> {
+    Ok(tx
+        .scan::<LeaveRequest>(LEAVING, space.as_bytes())?
+        .into_iter()
+        .map(|(_, request)| (request.principal, request))
+        .collect())
+}
+
+/// The spaces this device is leaving, because its principal asked to and until it is out, and how
+/// far it has read each: its stay there began before that.
+pub(crate) fn leaving_here(ctx: &mut Ctx<'_>) -> Result<BTreeMap<SpaceId, Seq>> {
+    let mut spaces = BTreeMap::new();
+    if !ctx.tx.any_with_prefix(LEAVING, &[])? {
+        return Ok(spaces);
+    }
+    // The requests of a space that this device stays in are for the pass that carries them out,
+    // which names the space where one cannot be read.
+    for record in space::all(ctx.tx)? {
+        if record.state == crate::SpaceState::Leaving
+            && leaving(ctx.tx, record.space)?
+                .values()
+                .any(|request| request.devices.contains(&ctx.inner.device))
+        {
+            spaces.insert(record.space, record.cursor);
+        }
+    }
+    Ok(spaces)
+}
+
+/// Forget what a commit that `removes` devices and leaves `roster` carried out of the requests to
+/// leave: each device's with its own removal, so that one which comes back while another device of
+/// its principal still waits is not taken out again.
+pub(crate) fn drop_left(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    roster: &[rtk_proto::DeviceCertificate],
+    removes: &[rtk_proto::DeviceCertificate],
+) -> Result<()> {
+    let among = |devices: &[rtk_proto::DeviceCertificate], device: &DeviceId| {
+        devices.iter().any(|member| member.device == *device)
+    };
+    for (principal, mut request) in leaving(tx, space)? {
+        let asked = request.devices.len();
+        request
+            .devices
+            .retain(|device| among(roster, device) && !among(removes, device));
+        if request.devices.len() == asked {
+            continue;
+        }
+        let key = leave_key(space, principal);
+        tx.delete(LEAVING_REFUSED, &key)?;
+        if request.devices.is_empty() {
+            tx.delete(LEAVING, &key)?;
+        } else {
+            tx.put(LEAVING, &key, &request)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether each handed request to leave is one its principal could have made: it carries no
+/// signature of its own, so a second holder's word stands for the rest ([`crate::newcomer`]).
+pub(crate) fn check_leaving(
+    leaving: &BTreeMap<PrincipalId, LeaveRequest>,
+    roster: &[rtk_proto::DeviceCertificate],
+) -> Result<()> {
+    let sound = leaving.iter().all(|(principal, request)| {
+        *principal == request.principal
+            && roster
                 .iter()
-                .filter(|device| device.principal == principal)
-                .map(|device| device.device)
-                .collect();
-            if devices.is_empty() {
-                return Err(Outcome::NotFound.into());
-            }
-            crate::outbox::cancel_space_sends(ctx, space)?;
-            let request = LeaveRequest { principal, devices };
-            let id = crate::outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: LEAVE_CONTROL.into(),
-                        body: rtk_codec::to_vec(&request)?,
-                    }),
-                ),
-            )?;
-            ctx.tx.put("outgoing-space-leave", &key, &id)?;
-            // The leaver must authorize the peer's Remove too, including before its own
-            // leave control is echoed back (§12.9).
-            ctx.tx.put("incoming-space-leave", &key, &request)?;
-            crate::outbox::prepare_space(ctx, space)?;
-            record = space::load(ctx.tx, space)?;
-            record.state = crate::SpaceState::Leaving;
-            space::store(ctx.tx, &record)?;
-            Ok(id)
+                .any(|member| request.devices.contains(&member.device))
+            && roster.iter().all(|member| {
+                member.principal == *principal || !request.devices.contains(&member.device)
+            })
+    });
+    if sound {
+        Ok(())
+    } else {
+        Err(Outcome::HeaderMismatch.into())
+    }
+}
+
+/// Make `leaving` the requests to leave `space`.
+pub(crate) fn replace_leaving(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    leaving: &BTreeMap<PrincipalId, LeaveRequest>,
+) -> Result<()> {
+    tx.delete_prefix(LEAVING, space.as_bytes())?;
+    for (principal, request) in leaving {
+        tx.put(LEAVING, &leave_key(space, *principal), request)?;
+    }
+    Ok(())
+}
+impl Endpoint {
+    /// Whether this principal administers `space` and nobody else of its other members does: once
+    /// it left, nobody could. Nothing is said of a space it is not at work in.
+    pub async fn administers_alone(&self, space: SpaceId) -> Result<bool> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let me = ctx.principal()?;
+            let administers = |member| administers(&record.policy, member, ctx.now);
+            let mut others = record.policy.rights.keys().filter(|member| **member != me);
+            Ok(record.state == crate::SpaceState::Active
+                && record.policy.kind == SpaceKind::Group
+                && administers(me)
+                && record.policy.rights.len() > 1
+                && !others.any(|member| administers(*member)))
         })
         .await
     }
+
+    /// Request removal by another committer. MLS cannot create a commit that removes its own
+    /// signing leaf; a leave remains pending until a peer sequences that Remove.
+    pub async fn request_space_leave(&self, space: SpaceId) -> Result<OutboxId> {
+        self.run_changed(move |ctx| leave(ctx, space)).await
+    }
+}
+/// The entry with which this device asked to leave `space`, in this stay or an earlier one.
+pub(crate) fn own_leave(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<OutboxId>> {
+    let key = rtk_codec::to_vec(&(space, ctx.principal()?))?;
+    ctx.tx.get("outgoing-space-leave", &key)
+}
+
+/// [`Endpoint::request_space_leave`] inside a transaction.
+pub(crate) fn leave(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
+    let mut record = space::load(ctx.tx, space)?;
+    let principal = ctx.principal()?;
+    let key = rtk_codec::to_vec(&(space, principal))?;
+    // Asked again before a peer committed it, this is the same leave. One from an earlier
+    // stay is over: this device was removed then and has joined again.
+    if record.state == crate::SpaceState::Leaving
+        && let Some(id) = ctx.tx.get("outgoing-space-leave", &key)?
+    {
+        return Ok(id);
+    }
+    space::require_sendable(&record)?;
+    // A commit that goes out by itself may have been sequenced without this device knowing, and the
+    // leave would take its place in the chain.
+    if let Some(commit) = record.pending_commit
+        && native_commit(ctx.tx, commit)?
+    {
+        return Err(Outcome::CasConflict.into());
+    }
+    let devices: BTreeSet<_> = space::roster(ctx, space)?
+        .iter()
+        .filter(|device| device.principal == principal)
+        .map(|device| device.device)
+        .collect();
+    if devices.is_empty() {
+        return Err(Outcome::NotFound.into());
+    }
+    crate::outbox::cancel_unsent(ctx, space)?;
+    let request = LeaveRequest { principal, devices };
+    let id = crate::outbox::queue(
+        ctx,
+        Compose::new(
+            space,
+            record.main_thread,
+            Payload::Control(ControlPayload::Domain {
+                name: LEAVE_CONTROL.into(),
+                body: rtk_codec::to_vec(&request)?,
+            }),
+        ),
+    )?;
+    ctx.tx.put("outgoing-space-leave", &key, &id)?;
+    // The leaver must authorize the peer's Remove too, including before its own
+    // leave control is echoed back (§12.9).
+    ctx.tx
+        .put(LEAVING, &leave_key(space, principal), &request)?;
+    crate::outbox::prepare_space(ctx, space)?;
+    record = space::load(ctx.tx, space)?;
+    record.state = crate::SpaceState::Leaving;
+    space::store(ctx.tx, &record)?;
+    Ok(id)
 }
 pub(crate) fn apply_leave(
     ctx: &mut Ctx<'_>,
-    record: &SpaceRecord,
-    sender: PrincipalId,
+    space: SpaceId,
+    members: &[rtk_proto::DeviceCertificate],
+    author: &Author,
     body: &[u8],
 ) -> Result<()> {
+    let sender = author.principal;
     let request: LeaveRequest = rtk_codec::from_slice(body)?;
     if request.principal != sender || request.devices.is_empty() || request.devices.len() > 256 {
         return Err(Outcome::PolicyDenied.into());
     }
-    let members = space::roster(ctx, record.space)?;
     let expected: BTreeSet<_> = members
         .iter()
         .filter(|member| member.principal == sender)
@@ -1203,11 +1970,11 @@ pub(crate) fn apply_leave(
     if expected != request.devices {
         return Err(Outcome::PolicyDenied.into());
     }
-    let key = rtk_codec::to_vec(&(record.space, sender))?;
-    ctx.tx.put("incoming-space-leave", &key, &request)?;
+    ctx.tx.put(LEAVING, &leave_key(space, sender), &request)?;
+    ctx.tx.delete(LEAVING_REFUSED, &leave_key(space, sender))?;
     if sender == ctx.principal()? {
-        crate::outbox::cancel_space_sends(ctx, record.space)?;
-        let mut record = space::load(ctx.tx, record.space)?;
+        crate::outbox::cancel_unsent(ctx, space)?;
+        let mut record = space::load(ctx.tx, space)?;
         record.state = crate::SpaceState::Leaving;
         return space::store(ctx.tx, &record);
     }
@@ -1221,10 +1988,7 @@ pub(crate) fn self_remove_requested(
     device: DeviceId,
 ) -> Result<bool> {
     Ok(tx
-        .get::<LeaveRequest>(
-            "incoming-space-leave",
-            &rtk_codec::to_vec(&(space, principal))?,
-        )?
+        .get::<LeaveRequest>(LEAVING, &leave_key(space, principal))?
         .is_some_and(|request| request.devices.contains(&device)))
 }
 
@@ -1235,21 +1999,51 @@ pub(crate) fn queue_self_removes(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
     if !record.is_operational() || record.pending_commit.is_some() {
         return Ok(());
     }
-    for (key, request) in ctx.tx.scan::<LeaveRequest>("incoming-space-leave", &[])? {
-        if key != rtk_codec::to_vec(&(space, request.principal))? {
-            continue;
+    // The roster loads the space's MLS group, so read it only where somebody is leaving.
+    let mut due = Vec::new();
+    for (principal, request) in leaving(ctx.tx, space)? {
+        let key = leave_key(space, principal);
+        match ctx.tx.get::<RefusedRemoval>(LEAVING_REFUSED, &key)? {
+            None => due.push((request, 0)),
+            Some(refused) if refused.is_over(ctx.now) => due.push((request, refused.times)),
+            Some(_) => {}
         }
-        let members = space::roster(ctx, space)?;
+    }
+    if due.is_empty() {
+        return Ok(());
+    }
+    let members = space::roster(ctx, space)?;
+    for (request, refused) in due {
         let remaining = members
             .iter()
             .filter(|member| request.devices.contains(&member.device))
             .collect::<Vec<_>>();
-        if let Some(member) = remaining.first() {
-            let id = space::remove_device(ctx, space, member.device, false)?;
-            ctx.tx.put("automatic-self-remove", &id.0, &member.device)?;
+        // Each device asks the sequencer for itself: after a refusal it is another one's turn.
+        let turn = usize::try_from(refused).unwrap_or(0) % remaining.len().max(1);
+        if let Some(member) = remaining.get(turn) {
+            let id = space::remove_device(ctx, space, member.device)?;
+            ctx.tx.put(SELF_REMOVE, &id.0, &member.device)?;
             return Ok(());
         }
-        ctx.tx.delete("incoming-space-leave", &key)?;
+    }
+    Ok(())
+}
+
+/// The sequencer refused this device's commit `id`. If that was to remove a member that asked to
+/// leave, the next try waits: every pass over the outbox would make another one otherwise.
+pub(crate) fn self_remove_refused(ctx: &Ctx<'_>, space: SpaceId, id: OutboxId) -> Result<()> {
+    let Some(device) = ctx.tx.get::<DeviceId>(SELF_REMOVE, &id.0)? else {
+        return Ok(());
+    };
+    ctx.tx.delete(SELF_REMOVE, &id.0)?;
+    for (principal, request) in leaving(ctx.tx, space)? {
+        if request.devices.contains(&device) {
+            let key = leave_key(space, principal);
+            let before = ctx.tx.get::<RefusedRemoval>(LEAVING_REFUSED, &key)?;
+            let times = before.map_or(0, |before| before.times).saturating_add(1);
+            let refused = RefusedRemoval { times, at: ctx.now };
+            ctx.tx.put(LEAVING_REFUSED, &key, &refused)?;
+        }
     }
     Ok(())
 }
@@ -1261,7 +2055,7 @@ pub(crate) async fn self_remove_frame(
     corr: u64,
 ) -> Result<Option<rtk_proto::Frame>> {
     let device = endpoint
-        .run(move |ctx| ctx.tx.get::<DeviceId>("automatic-self-remove", &id.0))
+        .run(move |ctx| ctx.tx.get::<DeviceId>(SELF_REMOVE, &id.0))
         .await?;
     device
         .map(|device| {
@@ -1277,6 +2071,7 @@ pub(crate) async fn self_remove_frame(
                     rotation: None,
                     consents: vec![],
                     permissions: vec![],
+                    rests_on: None,
                 },
             )
             .map_err(SdkError::from)

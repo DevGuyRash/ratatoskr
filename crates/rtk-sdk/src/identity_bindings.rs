@@ -374,7 +374,7 @@ fn grant(
             evidence.external_key_expiry,
             verifier,
         )?,
-        KeyMaterial::Ssh(_) | KeyMaterial::OpenPgp { .. } => {
+        KeyMaterial::Ssh(_) | KeyMaterial::OpenPgp { .. } | KeyMaterial::X509 { .. } => {
             let certificate = openpgp_certificate(evidence)?;
             let openpgp = match (&certificate, &binding.key) {
                 (Some(certificate), KeyMaterial::OpenPgp { fingerprint, .. }) => {
@@ -789,6 +789,39 @@ fn verify_records(
         .collect()
 }
 
+/// One of this principal's stored bindings, for a backup (§7.9): the statements and evidence a
+/// restoring endpoint verifies again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredBinding {
+    id: [u8; 32],
+    record: BindingRecord,
+}
+
+/// This principal's installed bindings that verify.
+pub(crate) fn export(ctx: &Ctx<'_>) -> Result<Vec<StoredBinding>> {
+    Ok(verified(ctx, ctx.principal()?)?
+        .into_iter()
+        .map(|(id, record, _)| StoredBinding { id, record })
+        .collect())
+}
+
+/// Keep the backed-up bindings this endpoint does not hold and can verify itself. Their status
+/// since the backup comes from the principal's journal, as for every device.
+pub(crate) fn import(ctx: &Ctx<'_>, bindings: Vec<StoredBinding>) -> Result<()> {
+    let principal = ctx.principal()?;
+    for binding in bindings {
+        if ctx.tx.exists(kind::BINDING, &binding.id)? {
+            continue;
+        }
+        ctx.tx.put(kind::BINDING, &binding.id, &binding.record)?;
+        let verified = crate::receive::verdict(verified(ctx, principal))?;
+        if !verified.is_ok_and(|held| held.iter().any(|(id, _, _)| *id == binding.id)) {
+            ctx.tx.delete(kind::BINDING, &binding.id)?;
+        }
+    }
+    Ok(())
+}
+
 /// The role bindings of `principal` this endpoint can verify: its own principal's installed
 /// bindings, and those of a principal it is the org identity authority of, installed from that
 /// principal's journal. Any other principal's external controller keys verify only through
@@ -926,8 +959,9 @@ pub(crate) fn suspect_actions(
         .collect())
 }
 
-/// Keep the consent manifest a controller statement is about to replace, so a suspect range
-/// can return to the version in force before it (§4.11).
+/// Keep a consent manifest that is about to be replaced: a suspect range can return to the
+/// version in force before it (§4.11), and an allowance's age counts from the version that
+/// introduced it (§12.9).
 pub(crate) fn retain_manifest(ctx: &Ctx<'_>, manifest: &ConsentManifest) -> Result<()> {
     let key = [
         ctx.now.as_millis().to_be_bytes().as_slice(),
@@ -942,6 +976,21 @@ pub(crate) fn retain_manifest(ctx: &Ctx<'_>, manifest: &ConsentManifest) -> Resu
             manifest: manifest.clone(),
         },
     )
+}
+
+/// The consent manifests this principal replaced here, oldest first.
+pub(crate) fn replaced_manifests(ctx: &Ctx<'_>) -> Result<Vec<ConsentManifest>> {
+    let principal = ctx.principal()?;
+    let mut replaced: Vec<ConsentManifest> = ctx
+        .tx
+        .scan::<ConsentVersion>(kind::CONSENT_HISTORY, &[])?
+        .into_iter()
+        .map(|(_, version)| version.manifest)
+        .filter(|manifest| manifest.principal == principal)
+        .collect();
+    replaced.sort_by_key(|manifest| manifest.version);
+    replaced.dedup_by_key(|manifest| manifest.version);
+    Ok(replaced)
 }
 
 /// Revert the consent manifest to the version in force when a compromised key's suspect range
@@ -984,12 +1033,14 @@ pub(crate) fn revert_suspect(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()>
             .get::<ConsentManifest>(kind::SINGLETON, b"consent-manifest")?
         {
             Some(current) => {
+                retain_manifest(ctx, &current)?;
                 rtk_policy::revert_consent_to_floor(&current, &version.manifest, ctx.now)?
             }
             None => version.manifest,
         };
         ctx.tx
             .put(kind::SINGLETON, b"consent-manifest", &reverted)?;
+        crate::consent_review::forget(ctx)?;
     }
     Ok(())
 }
@@ -1291,7 +1342,7 @@ impl Endpoint {
                     &held,
                     evidence.clone(),
                     set,
-                    ctx.now,
+                    crate::identity_journal::own_present(ctx)?,
                     None,
                     None,
                 )?;
@@ -1356,7 +1407,7 @@ impl Endpoint {
                         } => {
                             binding.revoke_by_device_and_recovery(
                                 statement,
-                                &facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?,
+                                &facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?,
                                 device_signature,
                                 recovery_signature,
                                 requested_at.into(),

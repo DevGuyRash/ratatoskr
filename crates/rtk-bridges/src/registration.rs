@@ -15,7 +15,16 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
-pub const MIRROR_APPROVAL: &str = "this platform keeps what it receives.";
+/// The control name a notify registration's sequenced declaration carries.
+pub const DECLARATION: &str = "rtk-bridges.registration";
+/// The control name a mirror or relay-sealed attachment's sequenced declaration carries.
+// Every member's endpoint renders an attachment's approval and reads its announcement, so both are
+// the SDK's.
+pub use rtk_sdk::{
+    BRIDGE_ATTACHMENT_CONTROL as ATTACHMENT, BridgeAnnouncement as Attachment,
+    BridgeApproved as Approved, BridgeDeclaration as Declaration, MIRROR_APPROVAL, RELAY_LABEL,
+    UNPROTECTED_FIELDS,
+};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cadence {
     Immediate,
@@ -56,6 +65,14 @@ impl Mode {
         }
     }
 }
+/// The bridge operator's local provisioning for one platform channel: the credential handle in
+/// the bridge's custody, the provider workspace and the conversation it mirrors.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Local {
+    pub credential: SecretHandleId,
+    pub namespace: String,
+    pub target: String,
+}
 /// Credential handles and local recipient IDs only; no token or password fields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
@@ -76,18 +93,13 @@ pub struct Config {
     pub placement: Placement,
     pub expires: Timestamp,
 }
-/// Sequenced member-visible declaration. Local platform credential handles are deliberately
-/// absent; they belong only to the endpoint/custodian configuration, never the space feed.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Declaration {
-    pub registration: RegistrationId,
-    pub generation: Generation,
-    pub space: SpaceId,
-    pub registrant: PrincipalId,
-    pub device: DeviceId,
-    pub destination: Destination,
-    pub expires: Timestamp,
-    pub approval_text: String,
+/// The typed arguments the space's approvers sign for `declaration`, as every endpoint derives them.
+pub fn attachment_of(
+    declaration: &Declaration,
+    bridge: PrincipalId,
+    reach_bound: u64,
+) -> Result<rtk_sdk::BridgeAttachment> {
+    rtk_sdk::attachment_of(declaration, bridge, reach_bound).map_err(mapped)
 }
 impl Config {
     pub fn approval_text(&self) -> String {
@@ -104,9 +116,14 @@ impl Config {
         }
     }
 }
-pub const RELAY_LABEL: &str =
-    "encrypted from the bridge to your key; the bridge operator can read it,";
-pub const UNPROTECTED_FIELDS: &str = "envelope and header sender and recipient addresses; Date; message size; outer MIME structure (one encrypted part); Message-ID; In-Reply-To; References; transport path; timing";
+/// Whether relay-sealed mode can run for `platform` in this build: OpenPGP mail to the key the
+/// recipient's live mail-encryption binding names (PRD §17.6, §4.11), which needs the email
+/// bridge and the OpenPGP feature. Elsewhere its exact refusal is `capability-absent` (§22.8), at
+/// the ceremony and again at the attachment, so no destination grows for a bridge that cannot
+/// send. S/MIME is not built.
+pub fn relay_sealed_built(platform: Platform) -> bool {
+    cfg!(feature = "openpgp") && platform == Platform::Email
+}
 /// Domain decisions from the SDK/policy projection, freshly evaluated at attachment time.
 pub struct RegistrationChecks {
     pub caller: PrincipalId,
@@ -140,6 +157,48 @@ impl Registration {
         now: Timestamp,
     ) -> Result<Self> {
         config.platform.require(config.credential)?;
+        Self::declare(config, None, checks, milestones, store, journal, now).await
+    }
+    /// The attaching principal's half of a mirror or relay-sealed attachment (PRD §17.6): the
+    /// same checks and journal-first declaration as [`Self::create`], naming the bridge
+    /// endpoint that will join the space. The platform credential belongs to the bridge
+    /// process's custody, so the attacher's record holds none.
+    pub async fn attach(
+        config: Config,
+        bridge: PrincipalId,
+        checks: RegistrationChecks,
+        milestones: &Milestones,
+        store: BridgeStore,
+        journal: &impl RegistrationJournal,
+        now: Timestamp,
+    ) -> Result<Self> {
+        if matches!(config.mode, Mode::Notify { .. })
+            || !config.platform.compiled()
+            || config.credential.is_some()
+            || bridge == config.registrant
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Self::declare(
+            config,
+            Some(bridge),
+            checks,
+            milestones,
+            store,
+            journal,
+            now,
+        )
+        .await
+    }
+    async fn declare(
+        config: Config,
+        bridge: Option<PrincipalId>,
+        checks: RegistrationChecks,
+        milestones: &Milestones,
+        store: BridgeStore,
+        journal: &impl RegistrationJournal,
+        now: Timestamp,
+    ) -> Result<Self> {
         checks.authority.map_err(Error)?;
         checks.space_policy.map_err(Error)?;
         check_id(&config.namespace)?;
@@ -172,9 +231,7 @@ impl Registration {
         ) {
             return Err(Outcome::CapabilityAbsent.into());
         }
-        if matches!(config.mode, Mode::RelaySealed)
-            && (config.platform != Platform::Email || !cfg!(feature = "openpgp"))
-        {
+        if matches!(config.mode, Mode::RelaySealed) && !relay_sealed_built(config.platform) {
             return Err(Outcome::CapabilityAbsent.into());
         }
         let lock = store.gate(config.id, false)?;
@@ -191,12 +248,128 @@ impl Registration {
         // Publishing is the assembler's journal-first authority + sealed egress declaration
         // operation. A failure never makes the local registration usable.
         journal
-            .declare(&ControlPayload::Domain {
-                name: "rtk-bridges.registration".into(),
-                body: rtk_codec::to_vec(&reg.declaration()?).map_err(malformed)?,
+            .declare(&match bridge {
+                None => ControlPayload::Domain {
+                    name: DECLARATION.into(),
+                    body: rtk_codec::to_vec(&reg.declaration()?).map_err(malformed)?,
+                },
+                Some(bridge) => reg.attachment(bridge, None)?,
             })
             .await
             .map_err(mapped)?;
+        if let Some(bridge) = bridge {
+            reg.store
+                .put(key("attachment-bridge", &reg.config.id)?, bridge)
+                .await?;
+        }
+        reg.store
+            .put(
+                reg.key()?,
+                Stored {
+                    config: reg.config.clone(),
+                    removed: false,
+                },
+            )
+            .await?;
+        Ok(reg)
+    }
+    /// The bridge endpoint's record of an attachment, built from a declaration whose sender,
+    /// rights, approval and authority-journal state the caller has already verified. The
+    /// platform credential, workspace and target are the bridge operator's local provisioning
+    /// and never travel in the sequenced declaration.
+    pub async fn adopt(
+        declaration: &Declaration,
+        platform: Platform,
+        local: Local,
+        milestones: &Milestones,
+        store: BridgeStore,
+        now: Timestamp,
+    ) -> Result<Self> {
+        let DestinationKind::Bridge {
+            platform: declared,
+            mode,
+        } = &declaration.destination.kind
+        else {
+            return Err(Outcome::PolicyDenied.into());
+        };
+        let mode = match mode {
+            BridgeMode::Mirror => Mode::Mirror,
+            BridgeMode::RelaySealed => Mode::RelaySealed,
+            BridgeMode::Notify => return Err(Outcome::PolicyDenied.into()),
+        };
+        if declared != platform.name() || declaration.expires <= now {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let config = Config {
+            id: declaration.registration,
+            generation: declaration.generation,
+            space: declaration.space,
+            registrant: declaration.registrant,
+            device: declaration.device,
+            platform,
+            mode,
+            credential: Some(local.credential),
+            destination_name: declaration.destination.name.clone(),
+            namespace: local.namespace,
+            target: local.target,
+            placement: declaration.destination.placement.clone(),
+            expires: declaration.expires,
+        };
+        platform.require(config.credential)?;
+        check_id(&config.namespace)?;
+        check_id(&config.target)?;
+        if declaration.approval_text != config.approval_text()
+            || declaration.destination != Self::destination_of(&config)?
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if !milestones.has(platform, Stage::IngestMirror) {
+            return Err(Outcome::CapabilityAbsent.into());
+        }
+        if matches!(config.mode, Mode::RelaySealed) && !relay_sealed_built(platform) {
+            return Err(Outcome::CapabilityAbsent.into());
+        }
+        Self::persisted(config, store).await
+    }
+    /// A bridged pair's registration (PRD §6.11): made by the bridge itself when the pair space
+    /// is live. There is no attacher and no declaration to adopt; the pair's lock and the
+    /// bridge's own plaintext-recipient declaration are what name it.
+    pub async fn pair(config: Config, store: BridgeStore) -> Result<Self> {
+        if !matches!(config.mode, Mode::Mirror)
+            || !matches!(config.placement, Placement::Service { .. })
+            || matches!(config.platform, Platform::Voice)
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        config.platform.require(config.credential)?;
+        check_id(&config.namespace)?;
+        check_id(&config.target)?;
+        store
+            .put(key("pair-registration", &config.id)?, true)
+            .await?;
+        Self::persisted(config, store).await
+    }
+    /// Whether this registration is a bridged pair's: the pair's lock, not an authority
+    /// registration, says whether it still stands.
+    pub async fn is_pair(&self) -> Result<bool> {
+        Ok(self
+            .store
+            .get::<bool>(key("pair-registration", &self.config.id)?)
+            .await?
+            .unwrap_or(false))
+    }
+    async fn persisted(config: Config, store: BridgeStore) -> Result<Self> {
+        let reg = Self {
+            lock: store.gate(config.id, false)?,
+            ingest: store.ingest_gate(config.id)?,
+            config,
+            store,
+        };
+        match reg.store.get::<Stored>(reg.key()?).await? {
+            Some(stored) if stored.config == reg.config => return Ok(reg),
+            Some(_) => return Err(Outcome::CasConflict.into()),
+            None => {}
+        }
         reg.store
             .put(
                 reg.key()?,
@@ -229,20 +402,140 @@ impl Registration {
     pub fn config(&self) -> &Config {
         &self.config
     }
+    /// Whether the registration may act now: not removed, not revoked, not expired.
+    pub async fn is_live(&self, now: Timestamp) -> bool {
+        self.admit(now).await.is_ok()
+    }
+    /// The sequenced announcement of a mirror or relay-sealed attachment that admitted `bridge`.
+    pub fn attachment(
+        &self,
+        bridge: PrincipalId,
+        approved: Option<Approved>,
+    ) -> Result<ControlPayload> {
+        Ok(ControlPayload::Domain {
+            name: ATTACHMENT.into(),
+            body: rtk_codec::to_vec(&Attachment {
+                declaration: self.declaration()?,
+                bridge,
+                approved,
+            })
+            .map_err(malformed)?,
+        })
+    }
+    /// What the attacher relied on for this attachment, kept until it is announced.
+    pub async fn approved(&self) -> Result<Option<Approved>> {
+        self.store
+            .get(key("attach-approved", &self.config.id)?)
+            .await
+    }
+    /// The grant a bridge holds for an attachment it verified, and how much of it is spent: the
+    /// standing scope's reach bound (PRD §6.9).
+    pub async fn grant(&self) -> Result<Option<u64>> {
+        self.store
+            .get(key("standing-grant", &self.config.id)?)
+            .await
+    }
+    /// Whether `message` may be admitted under the standing-scope approval the bridge verified:
+    /// either it was already counted against the approval's reach or reach is left. The
+    /// approval's expiry is the registration's, which every pass checks before it reads a
+    /// message.
+    pub async fn standing(
+        &self,
+        message: rtk_types::MessageRef,
+    ) -> core::result::Result<(), Outcome> {
+        // A bridged pair has no attachment to approve; its lock is what names it.
+        if self.is_pair().await.map_err(|error| error.0)? {
+            return Ok(());
+        }
+        let counted: Option<bool> = self
+            .store
+            .get(key("standing-counted", &(self.config.id, message.seq)).map_err(|e| e.0)?)
+            .await
+            .map_err(|error| error.0)?;
+        if counted.is_some() {
+            return Ok(());
+        }
+        let bound = self
+            .grant()
+            .await
+            .map_err(|error| error.0)?
+            .ok_or(Outcome::CeremonyRequired)?;
+        let spent: u64 = self
+            .store
+            .get(key("standing-spent", &self.config.id).map_err(|error| error.0)?)
+            .await
+            .map_err(|error| error.0)?
+            .unwrap_or(0);
+        if spent >= bound {
+            return Err(Outcome::PolicyDenied);
+        }
+        Ok(())
+    }
+    /// Spend one message of the standing scope's reach, once per message however often it is tried.
+    pub async fn spend(&self, message: rtk_types::MessageRef) -> Result<()> {
+        if self.is_pair().await? {
+            return Ok(());
+        }
+        let id = self.config.id;
+        let marker = key("standing-counted", &(id, message.seq))?;
+        let spent_key = key("standing-spent", &id)?;
+        let grant_key = key("standing-grant", &id)?;
+        self.store
+            .transaction(move |tx| {
+                if crate::store::get::<bool>(tx, &marker)?.is_some() {
+                    return Ok(());
+                }
+                let bound: u64 =
+                    crate::store::get(tx, &grant_key)?.ok_or(Error(Outcome::CeremonyRequired))?;
+                let spent: u64 = crate::store::get(tx, &spent_key)?.unwrap_or(0);
+                if spent >= bound {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                crate::store::put(tx, &spent_key, &(spent + 1))?;
+                crate::store::put(tx, &marker, &true)
+            })
+            .await
+    }
+    /// Whether the bridge of this attachment has been admitted to the space.
+    pub async fn admitted(&self) -> Result<bool> {
+        Ok(self
+            .store
+            .get::<bool>(key("attachment-admitted", &self.config.id)?)
+            .await?
+            .unwrap_or(false))
+    }
+    pub(crate) async fn mark_admitted(&self) -> Result<()> {
+        self.store
+            .put(key("attachment-admitted", &self.config.id)?, true)
+            .await
+    }
+    /// The bridge endpoint an attacher admitted for this registration.
+    pub async fn bridge(&self) -> Result<Option<PrincipalId>> {
+        self.store
+            .get(key("attachment-bridge", &self.config.id)?)
+            .await
+    }
     pub fn declaration(&self) -> Result<Declaration> {
+        Self::declaration_of(&self.config)
+    }
+    /// The declaration `config` makes, before any registration exists to make it.
+    pub fn declaration_of(config: &Config) -> Result<Declaration> {
         Ok(Declaration {
-            registration: self.config.id,
-            generation: self.config.generation,
-            space: self.config.space,
-            registrant: self.config.registrant,
-            device: self.config.device,
-            destination: self.destination()?,
-            expires: self.config.expires,
-            approval_text: self.config.approval_text(),
+            registration: config.id,
+            generation: config.generation,
+            space: config.space,
+            registrant: config.registrant,
+            device: config.device,
+            destination: Self::destination_of(config)?,
+            expires: config.expires,
+            approval_text: config.approval_text(),
         })
     }
     pub fn destination(&self) -> Result<Destination> {
-        let kind = match self.config.mode {
+        Self::destination_of(&self.config)
+    }
+    fn destination_of(config: &Config) -> Result<Destination> {
+        let kind = match config.mode {
             Mode::Notify { opt_ins, .. } => {
                 let mut events = [
                     "new-message",
@@ -261,24 +554,24 @@ impl Registration {
                     events.insert("reply".into());
                 }
                 DestinationKind::Notify {
-                    platform: self.config.platform.name().into(),
+                    platform: config.platform.name().into(),
                     event_types: events,
                 }
             }
             _ => DestinationKind::Bridge {
-                platform: self.config.platform.name().into(),
-                mode: self.config.mode.wire(),
+                platform: config.platform.name().into(),
+                mode: config.mode.wire(),
             },
         };
         let mut d = Destination {
             id: DestinationId([0; 16]),
-            name: if self.config.destination_name.is_empty() {
-                self.config.namespace.clone()
+            name: if config.destination_name.is_empty() {
+                config.namespace.clone()
             } else {
-                self.config.destination_name.clone()
+                config.destination_name.clone()
             },
             kind,
-            placement: self.config.placement.clone(),
+            placement: config.placement.clone(),
         };
         d.id = d.expected_id().map_err(mapped)?;
         Ok(d)
@@ -415,5 +708,109 @@ impl rtk_broker::registration::DeclarationPublisher for EndpointPublisher<'_> {
             .await
             .map_err(convert)?;
         self.endpoint.sent_ref(id).await.map_err(convert)
+    }
+}
+
+/// The authority-journal and inventory half of a notify registration (PRD §17.6, §19, §7.5).
+/// Declaring is journal-first: the broker records the registration for its owner, the
+/// declaration is sealed into the space, and only then does the plaintext inventory name the
+/// notify destination. Removal is an authority event the broker commits before this returns.
+pub struct NotifyJournal<'a> {
+    endpoint: &'a rtk_sdk::Endpoint,
+    client: &'a rtk_sdk::BrokerClient,
+    space: SpaceId,
+    registration: RegistrationId,
+    removal: std::sync::OnceLock<rtk_broker::wire::NotifyRemoved>,
+}
+impl<'a> NotifyJournal<'a> {
+    pub fn new(
+        endpoint: &'a rtk_sdk::Endpoint,
+        client: &'a rtk_sdk::BrokerClient,
+        space: SpaceId,
+        registration: RegistrationId,
+    ) -> Self {
+        Self {
+            endpoint,
+            client,
+            space,
+            registration,
+            removal: Default::default(),
+        }
+    }
+    /// The broker's acknowledgement of the removal this journal committed, once it has.
+    pub fn into_removal(self) -> Option<rtk_broker::wire::NotifyRemoved> {
+        self.removal.into_inner()
+    }
+}
+impl RegistrationJournal for NotifyJournal<'_> {
+    async fn declare(&self, declaration: &ControlPayload) -> rtk_webhooks::Result<()> {
+        use rtk_broker::registration::DeclarationPublisher;
+        use rtk_types::HasOutcome;
+        let convert = |error: rtk_sdk::SdkError| {
+            rtk_webhooks::Error::new(error.outcome(), "notify publication")
+        };
+        let wait = std::time::Duration::from_secs(30);
+        let _: rtk_broker::wire::AuthorityAck = self
+            .client
+            .request(
+                &rtk_broker::wire::NotifyDeclare {
+                    space: self.space,
+                    registration: self.registration,
+                },
+                wait,
+            )
+            .await
+            .map_err(convert)?;
+        EndpointPublisher {
+            endpoint: self.endpoint,
+            client: self.client,
+        }
+        .publish(self.space, declaration)
+        .await
+        .map_err(|error| rtk_webhooks::Error::new(error.outcome(), "notify declaration"))?;
+        let ControlPayload::Domain { body, .. } = declaration else {
+            return Err(rtk_webhooks::Error::new(
+                Outcome::Malformed,
+                "notify declaration",
+            ));
+        };
+        let declaration: Declaration = rtk_codec::from_slice(body)
+            .map_err(|_| rtk_webhooks::Error::new(Outcome::Malformed, "notify declaration"))?;
+        let id = self
+            .endpoint
+            .publish_notify_destination(self.space, declaration.destination, false)
+            .await
+            .map_err(convert)?;
+        self.client.wait_accepted(id, wait).await.map_err(convert)?;
+        Ok(())
+    }
+    async fn remove(&self, event: &AuthorityEvent) -> rtk_webhooks::Result<()> {
+        use rtk_types::HasOutcome;
+        if event
+            != &(AuthorityEvent::RegistrationRemoved {
+                space: self.space,
+                registration: self.registration,
+                kind: RegistrationKind::Notify,
+            })
+        {
+            return Err(rtk_webhooks::Error::new(
+                Outcome::PolicyDenied,
+                "notify removal binding",
+            ));
+        }
+        let committed: rtk_broker::wire::NotifyRemoved = self
+            .client
+            .request(
+                &rtk_broker::wire::NotifyRemove {
+                    space: self.space,
+                    registration: self.registration,
+                },
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .map_err(|error| rtk_webhooks::Error::new(error.outcome(), "notify removal journal"))?;
+        self.removal.set(committed).map_err(|_| {
+            rtk_webhooks::Error::new(Outcome::CasConflict, "duplicate notify acknowledgement")
+        })
     }
 }

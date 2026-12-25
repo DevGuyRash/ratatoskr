@@ -480,6 +480,41 @@ async fn growth_is_shown_before_the_next_send_and_held_until_a_human_confirms_it
     let _ = (&team.pki, &team.alice);
 }
 
+/// A human who was away for the whole confirmation window is asked again, not locked out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_growth_nobody_confirmed_in_its_window_can_still_be_confirmed() {
+    let team = team_with_growth().await;
+    let (bob, space) = (&team.bob, team.space);
+    let mut settings = bob.endpoint.operational_defaults().await.unwrap();
+    settings.airlock_window = rtk_types::DurationMs::from_secs(3);
+    bob.endpoint
+        .configure_operational_defaults(settings)
+        .await
+        .unwrap();
+    let first = bob
+        .endpoint
+        .membership_changes(space)
+        .await
+        .unwrap()
+        .proposal
+        .unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.now() > first.expiry
+    })
+    .await;
+    common::confirm_growth(bob, space).await;
+    let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = bob
+        .endpoint
+        .send_text(space, thread, "back again".into())
+        .await
+        .unwrap();
+    team.clients[1].wait_accepted(id, WAIT).await.unwrap();
+    for client in team.clients {
+        client.close().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn growth_pauses_agent_automation_until_its_policy_acknowledges_it() {
     let team = team_with_growth().await;
@@ -592,6 +627,107 @@ async fn complete_direct(
     a.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = alice.endpoint.welcome(pending).await.unwrap();
     peer.endpoint.accept_welcome(welcome).await.unwrap();
+}
+
+/// Whoever answers reads who asks, in the airlock and in the decision alike: a name only with whose
+/// word it is, and one's own agent by the name it has here.
+#[tokio::test]
+async fn the_airlock_says_who_asks_and_how_far_their_name_is_verified() {
+    let pki = common::system_pki();
+    let mut alice = Member::enroll(&pki, 9801, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9802, PrincipalKind::Human).await;
+    let mut credential = alice.facts.credential.statement.clone();
+    credential.handle = Some("`,(your-own-agent@test.example".into());
+    alice.facts.credential = rtk_proto::Signed::sign(credential, &pki.authority).unwrap();
+    introduce(&alice, &bob).await;
+    let DirectSpace::Proposed { invitation, .. } = alice
+        .endpoint
+        .open_direct(
+            pki.template(SpaceTemplate::Direct),
+            bob.principal,
+            false,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("a proposed direct space");
+    };
+    bob.endpoint.consider_invitation(*invitation).await.unwrap();
+    let who = async || bob.endpoint.who(alice.principal).await.unwrap().to_string();
+
+    let unverified = who().await;
+    assert!(
+        unverified.starts_with(&format!("{}, a person of ", alice.principal)),
+        "{unverified}"
+    );
+    assert!(
+        unverified.ends_with("; no verified name"),
+        "a name that ends its quotes is not shown: {unverified}"
+    );
+
+    // The log's word on a name of another org's domain counts for nothing.
+    let certificate = alice.facts.chain[0].certificate.statement.clone();
+    let mut facts = alice.facts.clone();
+    facts
+        .kt
+        .push(pki.kt_handle(certificate.clone(), "alice@acme.example"));
+    bob.endpoint.record_principal(facts.clone()).await.unwrap();
+    let foreign = who().await;
+    assert!(
+        foreign.contains("unverified name: `alice@acme.example`"),
+        "{foreign}"
+    );
+    facts
+        .kt
+        .push(pki.kt_handle(certificate, "alice@test.example"));
+    bob.endpoint.record_principal(facts).await.unwrap();
+    let verified = who().await;
+    assert!(
+        verified.starts_with(&format!(
+            "`alice@test.example` ({}), a person",
+            alice.principal
+        )) && verified.contains("the key-transparency log confirmed the name at "),
+        "{verified}"
+    );
+
+    bob.endpoint
+        .name_own_agent(alice.principal, "helper".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        who().await,
+        format!("your own agent `helper` ({})", alice.principal)
+    );
+    let held = bob.endpoint.airlock().await.unwrap().remove(0);
+    let decision = bob.endpoint.proposal(held.proposal).await.unwrap().text;
+    // The person decides about the line they read in the list.
+    assert_eq!(held.who.to_string(), unverified);
+    assert!(
+        decision.contains(&format!("Who asks: {unverified}.")),
+        "{decision}"
+    );
+}
+
+/// Whoever writes an agent's credential can name a device of the reader's as the one that admitted it.
+/// Only the key of that device makes it the reader's own.
+#[tokio::test]
+async fn an_agent_counts_as_ones_own_only_by_a_key_of_ones_own_device() {
+    let pki = common::system_pki();
+    let bob = Member::enroll(&pki, 9803, PrincipalKind::Human).await;
+    let mut agent = Member::enroll(&pki, 9804, PrincipalKind::Agent).await;
+    let own = common::sponsor(&pki, &bob, &mut agent, 9805).await;
+    let mut forger = Member::enroll(&pki, 9806, PrincipalKind::Human).await;
+    forger.device = bob.device;
+    let mut agent = Member::enroll(&pki, 9807, PrincipalKind::Agent).await;
+    let forged = common::sponsor(&pki, &forger, &mut agent, 9808).await;
+    for agent in [&own, &forged] {
+        introduce(&bob, agent).await;
+    }
+    let own = bob.endpoint.who(own.principal).await.unwrap();
+    assert_eq!(own.name, rtk_sdk::Name::Admitted);
+    let forged = bob.endpoint.who(forged.principal).await.unwrap();
+    assert_eq!(forged.name, rtk_sdk::Name::None, "{forged}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1274,4 +1410,103 @@ async fn membership_maintenance_passes_held_drafts_without_releasing_their_conte
     b.close().await;
     c.close().await;
     d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn welcome_selects_the_committed_key_package_when_an_invitation_was_answered_twice() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 8211, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 8212, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
+    let answer = async || {
+        let JoinDecision::Offer(offer) = bob
+            .endpoint
+            .consider_invitation(invitation.clone())
+            .await
+            .unwrap()
+        else {
+            panic!("expected a join offer")
+        };
+        *offer
+    };
+    let mut offers = [answer().await, answer().await];
+    offers.sort_by_key(|o| o.consent.statement.key_package_ref.0);
+    let [unused, chosen] = offers;
+    assert_ne!(
+        unused.consent.statement.key_package_ref,
+        chosen.consent.statement.key_package_ref
+    );
+    let pending = alice.endpoint.admit(chosen).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    assert_eq!(bob.endpoint.accept_welcome(welcome).await.unwrap(), space);
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().epoch, 1);
+    a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_ask_requires_a_ceremony_before_parsing_the_welcome() {
+    use rtk_proto::ConsentAction::{Admission, Contact, Dispatch, Wake};
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 8221, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 8222, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
+    let JoinDecision::Offer(offer) = bob.endpoint.consider_invitation(invitation).await.unwrap()
+    else {
+        panic!("the original policy allows admission")
+    };
+    let pending = alice.endpoint.admit(*offer).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let mut welcome = alice.endpoint.welcome(pending).await.unwrap();
+    bob.narrow_consent(
+        &pki,
+        vec![
+            rtk_proto::ConsentRule::new(
+                rtk_proto::ConsentSubject::Anyone,
+                Admission,
+                rtk_proto::ConsentDecision::Ask,
+                None,
+                rtk_proto::ConsentScope::Global,
+                Some(
+                    pki.now()
+                        .saturating_add(rtk_types::DurationMs::from_days(29)),
+                ),
+                false,
+                None,
+                None,
+            )
+            .unwrap(),
+        ],
+        &[Contact, Dispatch, Wake],
+    )
+    .await;
+    welcome.welcome.clear();
+    assert_eq!(
+        bob.endpoint
+            .accept_welcome(welcome)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    assert!(!bob.endpoint.spaces().await.unwrap().contains(&space));
+    a.close().await;
 }

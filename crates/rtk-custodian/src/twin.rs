@@ -151,7 +151,7 @@ impl Custodian {
             release: admitted.release(),
             primary_slice: record.leak_slice,
             twin_slice: twin.leak_slice,
-            custodian: self.inner.keys.custodian_id(),
+            custodian: self.inner.keys.ledger_owner(),
         };
         self.transact(|txn, _| {
             let current = txn
@@ -212,7 +212,6 @@ impl Custodian {
                     request,
                     record,
                     &value,
-                    now,
                     &primary_received,
                 );
                 let run_twin = self.execute(
@@ -221,7 +220,6 @@ impl Custodian {
                     request,
                     &twin,
                     &twin_value,
-                    now,
                     &twin_received,
                 );
                 let (primary, twin_projection) = if primary_first {

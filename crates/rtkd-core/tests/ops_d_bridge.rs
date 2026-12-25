@@ -1,0 +1,951 @@
+#![cfg(all(any(unix, windows), feature = "notify"))]
+//! A member attaches, uses and detaches a mirror bridge through the daemon's local API (PRD
+//! §17.6, §6.9, §4.3, §12.9, §19). The member's endpoint sits behind the real operation
+//! dispatcher; the bridge is a second member endpoint of the same real broker, as its own
+//! process would be, reaching a TLS platform fake.
+#[path = "../../rtk-bridges/tests/support/deployment.rs"]
+mod deployment;
+#[path = "../../rtk-bridges/tests/support/enrollment.rs"]
+mod enrollment;
+#[path = "support/member_daemon.rs"]
+mod member_daemon;
+#[path = "../../rtk-bridges/tests/support/platform.rs"]
+mod platform;
+#[path = "../../rtk-sdk/tests/common/mod.rs"]
+mod sdk;
+#[path = "../../rtk-bridges/tests/support/world.rs"]
+mod world;
+
+use member_daemon::Daemon;
+use rtk_api::{
+    dto::{
+        BridgeAttachRequest, BridgeLinkRequest, BridgeView, Committed, ConfirmRequest,
+        ExplainRequest, ExplainTarget, PageRequest, PreflightAction, PreflightRequest, Rce,
+        RegistrationKind, RegistrationMode, RegistrationRequest, Reply, Response,
+    },
+    ops,
+};
+use rtk_bridges::{
+    Platform, bridge::Adoption, inbound::Inbound, outbound::operation_descriptors, principal,
+};
+use rtk_proto::{BridgeMode, CeremonyChannel, CeremonyConfirmation, CeremonyDecision, Signed};
+use rtk_types::{Outcome, ProposalId, RegistrationId};
+use std::{sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
+use world::{Base, NoFiles, OPERATOR, SERIAL};
+
+fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
+    match response.reply {
+        Reply::Completed { result } => result,
+        reply => panic!("expected completed, got {reply:?}"),
+    }
+}
+fn outcome<T: std::fmt::Debug>(response: Response<T>, expected: Outcome) {
+    match response.reply {
+        reply @ Reply::Reported { .. } => {
+            let Reply::Reported { outcome, .. } = &reply else {
+                unreachable!()
+            };
+            assert_eq!(*outcome, expected, "{reply:?}");
+        }
+        reply => panic!("expected {expected}, got {reply:?}"),
+    }
+}
+fn ceremony_id<T: std::fmt::Debug>(response: Response<T>) -> ProposalId {
+    match response.reply {
+        Reply::Reported {
+            outcome: Outcome::CeremonyRequired,
+            proposal_id: Some(id),
+            ..
+        } => id,
+        reply => panic!("expected a ceremony, got {reply:?}"),
+    }
+}
+fn page() -> PageRequest {
+    PageRequest {
+        space: None,
+        cursor: None,
+        limit: 10,
+    }
+}
+
+/// The words a proposal is rendered in: the space's approvals by the SDK, a bridge's own
+/// ceremonies by the bridge.
+fn render(base: &Base, proposal: &rtk_proto::Proposal) -> String {
+    match proposal.class {
+        rtk_proto::CeremonyClass::HumanApproval => {
+            base.alice.endpoint.render_proposal(proposal).unwrap().text
+        }
+        _ => rtk_bridges::identity::render(proposal).unwrap(),
+    }
+}
+
+/// What the member's enrolled device signs after the proposal is rendered to them.
+fn signed(
+    base: &Base,
+    proposal: &rtk_proto::Proposal,
+    channel: CeremonyChannel,
+) -> Rce<Signed<CeremonyConfirmation>> {
+    let key = rtk_crypto::KeyStore::signing_key(&*base.alice.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let rendered = render(base, proposal);
+    Rce::new(
+        &Signed::sign(
+            CeremonyConfirmation {
+                proposal: proposal.id,
+                class: proposal.class,
+                decision: CeremonyDecision::Confirm,
+                rendered: rtk_proto::rendered_digest(proposal, &rendered).unwrap(),
+                channel,
+                device: base.alice.device,
+                confirmed_at: base.alice.endpoint.now(),
+            },
+            &key,
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+async fn proposal_of(daemon: &Daemon, id: ProposalId) -> rtk_proto::Proposal {
+    completed(
+        daemon
+            .call::<ops::ProposalGet>(&rtk_api::dto::ProposalRequest { proposal: id })
+            .await,
+    )
+    .proposal
+    .decode()
+    .unwrap()
+}
+fn confirm(
+    proposal: ProposalId,
+    confirmation: Option<Rce<Signed<CeremonyConfirmation>>>,
+) -> ConfirmRequest {
+    ConfirmRequest {
+        secret_grants: Vec::new(),
+        proposal,
+        confirmation,
+    }
+}
+
+#[test]
+fn a_member_attaches_uses_and_detaches_a_bridge_through_the_daemon() {
+    world::on_large_stack(scenario);
+}
+
+async fn scenario() {
+    let _serial = SERIAL.lock().await;
+    let base = Base::build(Arc::new(rtk_env::SystemClock)).await;
+    let daemon = Daemon::start(&base).await;
+    let (space, bridge) = (base.space, base.member.principal);
+    let attach = BridgeAttachRequest {
+        space,
+        principal: bridge,
+        platform: rtk_api::dto::Platform::Slack,
+        mode: BridgeMode::Mirror,
+        operator: OPERATOR.into(),
+        infrastructure: "Acme Cloud".into(),
+        stance: Platform::Slack.outbound_kind().default_stance(),
+        approval: None,
+        relay_certificate: None,
+    };
+    assert!(
+        completed(daemon.call::<ops::BridgeList>(&page()).await)
+            .items
+            .is_empty()
+    );
+
+    // A preflight predicts the attachment and attaches nothing: every author is withheld until
+    // their own manifest names the bridge.
+    let predicted = completed(
+        daemon
+            .call::<ops::Preflight>(&PreflightRequest {
+                action: PreflightAction::Bridge(attach.clone()),
+                cached_only: false,
+            })
+            .await,
+    );
+    let registration = predicted
+        .registration
+        .expect("a bridge attachment predicts its registration");
+    assert_eq!(registration.kind, Some(RegistrationKind::Bridge));
+    assert_eq!(registration.readers, [bridge]);
+    assert!(registration.withheld_authors.contains(&base.bob.principal));
+    assert!(
+        completed(daemon.call::<ops::BridgeList>(&page()).await)
+            .items
+            .is_empty()
+    );
+    // Relay-sealed mail goes only to the attacher's bound key, so a request that names no
+    // certificate is malformed, before any ceremony (PRD §17.6, §4.11).
+    outcome(
+        daemon
+            .call::<ops::BridgeAttach>(&BridgeAttachRequest {
+                platform: rtk_api::dto::Platform::Email,
+                mode: BridgeMode::RelaySealed,
+                stance: Platform::Email.outbound_kind().default_stance(),
+                ..attach.clone()
+            })
+            .await,
+        Outcome::Malformed,
+    );
+    // Attaching is a ceremony on an enrolled device. The approval names the platform and states
+    // what it keeps (PRD §17.6).
+    let first = ceremony_id(daemon.call::<ops::BridgeAttach>(&attach).await);
+    let proposal = proposal_of(&daemon, first).await;
+    let text = render(&base, &proposal);
+    assert!(text.contains("Slack"), "{text}");
+    assert!(
+        text.contains("this platform keeps what it receives."),
+        "{text}"
+    );
+    assert!(text.contains(OPERATOR), "{text}");
+    assert!(
+        text.contains("Approves future deliveries matching"),
+        "{text}"
+    );
+    let with = |approval| BridgeAttachRequest {
+        approval: Some(approval),
+        relay_certificate: None,
+        ..attach.clone()
+    };
+    outcome(
+        daemon.call::<ops::BridgeAttach>(&with(first)).await,
+        Outcome::CeremonyRequired,
+    );
+    outcome(
+        daemon.call::<ops::Confirm>(&confirm(first, None)).await,
+        Outcome::CeremonyRequired,
+    );
+    outcome(
+        daemon
+            .call::<ops::Confirm>(&confirm(
+                first,
+                Some(signed(&base, &proposal, CeremonyChannel::SharedShell)),
+            ))
+            .await,
+        Outcome::SeparationRequired,
+    );
+    let _: Committed = completed(
+        daemon
+            .call::<ops::Confirm>(&confirm(
+                first,
+                Some(signed(&base, &proposal, CeremonyChannel::SeparateDevice)),
+            ))
+            .await,
+    );
+    // The approval is for exactly what it rendered.
+    outcome(
+        daemon
+            .call::<ops::BridgeAttach>(&BridgeAttachRequest {
+                operator: "Another Operator".into(),
+                ..with(first)
+            })
+            .await,
+        Outcome::PolicyDenied,
+    );
+    assert!(
+        base.bridge
+            .serve_handoffs(space)
+            .await
+            .unwrap()
+            .answered
+            .is_empty(),
+        "nothing was attached, so the bridge was never invited"
+    );
+
+    // The approved attachment is declared and the bridge invited.
+    let second = ceremony_id(daemon.call::<ops::BridgeAttach>(&attach).await);
+    let proposal = proposal_of(&daemon, second).await;
+    let _: Committed = completed(
+        daemon
+            .call::<ops::Confirm>(&confirm(
+                second,
+                Some(signed(&base, &proposal, CeremonyChannel::SeparateDevice)),
+            ))
+            .await,
+    );
+    // Alice's own approval never counts: approval is the space's, on top of her right to attach
+    // (PRD §17.6, §6.9). Bob, who may approve, decides on his separated device.
+    outcome(
+        daemon.call::<ops::BridgeAttach>(&with(second)).await,
+        Outcome::PolicyDenied,
+    );
+    let asks = sdk_until(&base, || async {
+        base.bob
+            .endpoint
+            .approval_asks(space)
+            .await
+            .ok()
+            .filter(|asks| asks.len() >= 2)
+    })
+    .await;
+    for ask in &asks {
+        let attachment = rtk_codec::from_slice(&ask.request.args).unwrap();
+        base.decide(&base.bob, &attachment).await;
+    }
+    // The approval is sequenced and returns to this endpoint before it can attach anything.
+    let view: BridgeView = sdk_until(&base, || async {
+        match daemon.call::<ops::BridgeAttach>(&with(second)).await.reply {
+            Reply::Completed { result } => Some(result),
+            _ => None,
+        }
+    })
+    .await;
+    assert_eq!(view.space, space);
+    assert_eq!(view.principal, bridge);
+    assert_eq!(view.operator, OPERATOR);
+    assert_eq!(view.infrastructure, "Acme Cloud");
+    let id: RegistrationId = view.registration;
+    assert!(
+        completed(daemon.call::<ops::BridgeList>(&page()).await)
+            .items
+            .is_empty(),
+        "a bridge that is not yet a member is not yet an attachment of the space"
+    );
+
+    // The bridge answers, the daemon admits it, the humans acknowledge the growth and the
+    // attachment is announced (PRD §4.3).
+    assert_eq!(
+        base.bridge.serve_handoffs(space).await.unwrap().answered,
+        [id]
+    );
+    daemon.worker_pass().await;
+    assert!(base.bridge.serve_handoffs(space).await.unwrap().joined);
+    for human in [&base.bob, &base.carol] {
+        world::acknowledge_growth(human, space, bridge).await;
+    }
+    daemon.worker_pass().await;
+    let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
+    assert_eq!(listed, std::slice::from_ref(&view));
+
+    // `explain bridge` shows what the member and the platform read.
+    let explained = completed(
+        daemon
+            .call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Bridge(id),
+                diagram: true,
+            })
+            .await,
+    );
+    let trace = explained.registration.expect("a registration trace");
+    assert_eq!(trace.kind, Some(RegistrationKind::Bridge));
+    assert_eq!(
+        trace.mode,
+        Some(RegistrationMode::Bridge(BridgeMode::Mirror))
+    );
+    assert!(!trace.revoked);
+    assert!(explained.mermaid.is_some());
+    let detail = explained.detail.expect("detail").to_string();
+    assert!(detail.contains(OPERATOR), "{detail}");
+    // The bridge adopts what was announced and nothing else.
+    let adopted = sdk_until(&base, || async {
+        let found = base.bridge.adopt().await.unwrap();
+        (!found.is_empty()).then_some(found)
+    })
+    .await;
+    assert_eq!(adopted, [Adoption::Adopted(id)]);
+    let registration = base.bridge.registration(id).await.unwrap();
+
+    // The attachment is a declared plaintext recipient of the space (PRD §3.5, §7.5).
+    let mut inventory = None;
+    for _ in 0..40 {
+        let held = completed(
+            daemon
+                .call::<ops::SpaceInventory>(&rtk_api::dto::SpaceRequest { space })
+                .await,
+        );
+        if held.declared_destinations.contains("via mirror bridge") {
+            inventory = Some(held);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(inventory.is_some(), "the inventory names the bridge");
+
+    // The author's own manifest opts in, and the daemon publishes it; a message is then posted
+    // once, and an author who published nothing is only ever a placeholder (PRD §12.9).
+    sdk_until(&base, || async {
+        base.member
+            .endpoint
+            .consent_projections(space, [base.alice.principal].into())
+            .await
+            .ok()
+            .and_then(|projections| {
+                projections
+                    .fresh(
+                        base.alice.principal,
+                        space,
+                        base.world.pki.now(),
+                        rtk_types::defaults::CONSENT_FRESHNESS,
+                    )
+                    .filter(|p| p.bridge_attachments.contains(&id))
+                    .map(|_| ())
+            })
+    })
+    .await;
+    base.says(&base.alice, &base.a, "hello from alice").await;
+    base.says(&base.bob, &base.b, "bob never published an opt-in")
+        .await;
+    let report = base.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!((report.posted, report.withheld), (1, 1), "{report:?}");
+    assert!(base.texts().contains(&"hello from alice".to_owned()));
+    assert!(
+        !base
+            .texts()
+            .iter()
+            .any(|text| text.contains("bob never published")),
+        "an author who did not opt in is never mirrored as content"
+    );
+
+    // Linking: the bridge posts a one-time code to the platform account, the member confirms it
+    // on an enrolled device (PRD §17.6 identity).
+    let dialogue = {
+        let (bridge, registration) = (base.bridge.clone(), registration.clone());
+        let stop = CancellationToken::new();
+        let task = tokio::spawn({
+            let stop = stop.clone();
+            async move {
+                while !stop.is_cancelled() {
+                    let _ = bridge.serve_dialogue(&registration).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        });
+        (stop, task)
+    };
+    let link = BridgeLinkRequest {
+        registration: id,
+        principal: base.alice.principal,
+        platform_account: "team/U-alice".into(),
+        proposal: None,
+        code: None,
+        confirmation: None,
+    };
+    outcome(
+        daemon
+            .call::<ops::BridgeLink>(&BridgeLinkRequest {
+                principal: base.bob.principal,
+                ..link.clone()
+            })
+            .await,
+        Outcome::PolicyDenied,
+    );
+    let challenge = completed(daemon.call::<ops::BridgeLink>(&link).await)
+        .proposal
+        .decode()
+        .unwrap();
+    let code = base.code_sent_to("U-alice");
+    let second_phase = |code: &str, channel| BridgeLinkRequest {
+        proposal: Some(challenge.id),
+        code: Some(code.to_owned()),
+        confirmation: Some(signed(&base, &challenge, channel)),
+        ..link.clone()
+    };
+    outcome(
+        daemon
+            .call::<ops::BridgeLink>(&second_phase(
+                "not-the-code",
+                CeremonyChannel::SeparateDevice,
+            ))
+            .await,
+        Outcome::PolicyDenied,
+    );
+    outcome(
+        daemon
+            .call::<ops::BridgeLink>(&second_phase(&code, CeremonyChannel::SharedShell))
+            .await,
+        Outcome::SeparationRequired,
+    );
+    completed(
+        daemon
+            .call::<ops::BridgeLink>(&second_phase(&code, CeremonyChannel::SeparateDevice))
+            .await,
+    );
+    assert!(
+        base.bridge
+            .identities()
+            .linked(&world::account_of("U-alice"))
+            .await
+            .unwrap()
+            .is_some_and(|linked| linked.principal == base.alice.principal)
+    );
+
+    // A typed operation from the linked account is a proposal; it runs only after its
+    // principal confirms it on an enrolled device, once, under that principal's authority.
+    base.grant(&base.alice, |rights| {
+        rights.insert(rtk_policy::Right::new("deploy").unwrap());
+    })
+    .await;
+    let command = base.slack_command("U-alice", "/deploy", "prod").await;
+    base.bridge
+        .ingest_event(&registration, Inbound::Event(command), &NoFiles, &*base.m)
+        .await
+        .unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let reader = rtk_bridges::store::BridgeStore::new(
+        rtk_store::EndpointStore::open(scratch.path().join("reader.db")).unwrap(),
+        base.world.pki.pool.clone(),
+    );
+    let (operation, shown) = sdk_until(&base, || async {
+        principal::operation_proposals(&base.alice.endpoint, &reader, space, bridge)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+    })
+    .await;
+    assert_eq!(shown.name, "deploy");
+    outcome(
+        daemon
+            .call::<ops::BridgeConfirm>(&confirm(operation.id, None))
+            .await,
+        Outcome::CeremonyRequired,
+    );
+    outcome(
+        daemon
+            .call::<ops::BridgeConfirm>(&confirm(
+                operation.id,
+                Some(signed(&base, &operation, CeremonyChannel::SharedShell)),
+            ))
+            .await,
+        Outcome::SeparationRequired,
+    );
+    let _: Committed = completed(
+        daemon
+            .call::<ops::BridgeConfirm>(&confirm(
+                operation.id,
+                Some(signed(&base, &operation, CeremonyChannel::SeparateDevice)),
+            ))
+            .await,
+    );
+    let mut ran = Vec::new();
+    for row in base.alice.endpoint.history(space).await.unwrap() {
+        if row.kind == rtk_types::Kind::Request
+            && let Ok(body) = base.alice.endpoint.body(row.message).await
+            && let rtk_proto::Payload::Request(request) = body.payload
+        {
+            ran.push((row.sender, request.op));
+        }
+    }
+    assert_eq!(
+        ran,
+        [(base.alice.principal, "deploy".to_owned())],
+        "the operation runs as its principal, never as the bridge"
+    );
+    outcome(
+        daemon
+            .call::<ops::BridgeConfirm>(&confirm(
+                operation.id,
+                Some(signed(&base, &operation, CeremonyChannel::SeparateDevice)),
+            ))
+            .await,
+        Outcome::NotFound,
+    );
+    dialogue.0.cancel();
+    dialogue.1.await.unwrap();
+
+    // Detaching is journal-first: once it returns the bridge posts nothing more.
+    let posts = base.fake.count();
+    let _: Committed = completed(
+        daemon
+            .call::<ops::BridgeDetach>(&RegistrationRequest { registration: id })
+            .await,
+    );
+    assert!(
+        completed(daemon.call::<ops::BridgeList>(&page()).await)
+            .items
+            .is_empty()
+    );
+    let explained = completed(
+        daemon
+            .call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Bridge(id),
+                diagram: false,
+            })
+            .await,
+    );
+    assert!(
+        explained
+            .registration
+            .expect("a registration trace")
+            .revoked
+    );
+    base.says(&base.alice, &base.a, "after the detach").await;
+    let _ = base.bridge.mirror_pass(&registration).await;
+    assert_eq!(base.fake.count(), posts, "nothing reaches the platform");
+    // The bridge saw the removal in the authority journal and withdrew its declaration: the
+    // plaintext inventory stops naming it.
+    let mut named = true;
+    for _ in 0..40 {
+        let held = completed(
+            daemon
+                .call::<ops::SpaceInventory>(&rtk_api::dto::SpaceRequest { space })
+                .await,
+        );
+        named = held.declared_destinations.contains("via mirror bridge");
+        if !named {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        !named,
+        "a detached bridge is no longer a declared recipient"
+    );
+    daemon.close().await;
+}
+
+/// Retry `step` as the bridge's endpoint receives, until it yields.
+async fn sdk_until<T, F, Fut>(base: &Base, step: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    world::until(&base.member.endpoint, step).await
+}
+
+/// Hands over the events it is given, once.
+#[derive(Default)]
+struct Events(std::sync::Mutex<Vec<rtk_bridges::ingest::VerifiedEvent>>);
+struct Connection(Arc<Events>);
+impl rtk_bridges::inbound::InboundSource for Connection {
+    type Ack = ();
+    async fn next(
+        &self,
+        _: &rtk_bridges::registration::Registration,
+    ) -> rtk_bridges::Result<Vec<(rtk_bridges::Result<Inbound>, ())>> {
+        Ok(std::mem::take(&mut *self.0.0.lock().unwrap())
+            .into_iter()
+            .map(|event| (Ok(Inbound::Event(event)), ()))
+            .collect())
+    }
+    async fn commit(
+        &self,
+        _: &rtk_bridges::registration::Registration,
+        _: Vec<()>,
+    ) -> rtk_bridges::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_platform_users_request_reaches_the_counterparts_daemon_and_is_answered_by_its_worker() {
+    world::on_large_stack(start_talking);
+}
+
+async fn start_talking() {
+    let _serial = SERIAL.lock().await;
+    let s = world::Scenario::new().await;
+    s.bridge_knows_handles().await;
+    s.adopted().await;
+    // Bob's daemon runs its worker as `rtkd run` does; the bridge runs its service rounds as
+    // `rtkd bridge` does. Neither calls the other's helpers.
+    let daemon = Daemon::start_for(&s, &s.bob, s.b.clone()).await;
+    let events = Arc::new(Events::default());
+    let service = rtk_bridges::service::Service {
+        bridge: s.bridge.clone(),
+        source: Connection(events.clone()),
+        files: NoFiles,
+        spaces: vec![s.space],
+        pair_template: s.world.pki.template(rtk_policy::SpaceTemplate::Team),
+    };
+    let command = s.slack_command("U-dan", "/talk", world::BOB_HANDLE).await;
+    events.0.lock().unwrap().push(command);
+    service.round().await;
+    let bob = s.bob.principal;
+    let pair = sdk_until(&s, || async {
+        service.round().await;
+        daemon.worker_pass().await;
+        for space in s.bob.endpoint.spaces().await.unwrap() {
+            let info = s.bob.endpoint.space_info(space).await.unwrap();
+            if matches!(
+                info.kind,
+                rtk_sdk::SpaceKind::BridgedPair { counterpart, .. } if counterpart == bob
+            ) {
+                return Some(info);
+            }
+        }
+        None
+    })
+    .await;
+    assert!(
+        pair.label_text
+            .contains("The bridge operator and slack read everything here."),
+        "{}",
+        pair.label_text
+    );
+    daemon.close().await;
+}
+
+/// Alice asks her daemon to attach this world's bridge, Bob approves, and the bridge is invited.
+async fn approved(base: &Base, daemon: &Daemon) -> BridgeView {
+    let space = base.space;
+    let mut request = BridgeAttachRequest {
+        space,
+        principal: base.member.principal,
+        platform: rtk_api::dto::Platform::Slack,
+        mode: BridgeMode::Mirror,
+        operator: OPERATOR.into(),
+        infrastructure: "Acme Cloud".into(),
+        stance: Platform::Slack.outbound_kind().default_stance(),
+        approval: None,
+        relay_certificate: None,
+    };
+    request.approval = Some(ceremony_id(
+        daemon.call::<ops::BridgeAttach>(&request).await,
+    ));
+    let ask = sdk_until(base, || async {
+        base.bob.endpoint.approval_asks(space).await.unwrap().pop()
+    })
+    .await;
+    let attachment = rtk_codec::from_slice(&ask.request.args).unwrap();
+    base.decide(&base.bob, &attachment).await;
+    sdk_until(base, || async {
+        match daemon.call::<ops::BridgeAttach>(&request).await.reply {
+            Reply::Completed { result } => Some(result),
+            _ => None,
+        }
+    })
+    .await
+}
+/// The same, up to where the bridge is a member and the attachment stands at everybody.
+async fn attached(base: &Base, daemon: &Daemon) -> RegistrationId {
+    let (space, bridge) = (base.space, base.member.principal);
+    let view = approved(base, daemon).await;
+    base.bridge.serve_handoffs(space).await.unwrap();
+    daemon.worker_pass().await;
+    assert!(base.bridge.serve_handoffs(space).await.unwrap().joined);
+    for human in [&base.bob, &base.carol] {
+        world::acknowledge_growth(human, space, bridge).await;
+    }
+    daemon.worker_pass().await;
+    held_by(&base.bob, space, &[view.registration]).await;
+    view.registration
+}
+/// Wait until `member` holds exactly `expected` as the attachments that stand in `space`.
+async fn held_by(member: &sdk::Member, space: rtk_types::SpaceId, expected: &[RegistrationId]) {
+    sdk::eventually(&member.endpoint, || async {
+        let held = member.endpoint.bridge_attachments(space).await.unwrap();
+        let held: Vec<_> = held.iter().map(|row| row.attachment.registration).collect();
+        held == expected
+    })
+    .await;
+}
+
+/// Bob let somebody in and Alice has not confirmed that yet, so nothing she says goes out. That she
+/// detached the bridge does, and whoever joins next is handed a space without it.
+#[test]
+fn a_detach_reaches_the_space_while_growth_waits() {
+    world::on_large_stack(detach_while_growth_waits);
+}
+async fn detach_while_growth_waits() {
+    let _serial = SERIAL.lock().await;
+    let base = Base::build(Arc::new(rtk_env::SystemClock)).await;
+    let daemon = Daemon::start(&base).await;
+    let id = attached(&base, &daemon).await;
+    base.grant(&base.bob, |rights| {
+        rights.extend(["invite", "admit"].map(|right| rtk_policy::Right::new(right).unwrap()));
+    })
+    .await;
+    let (dora, _d) = base.admits_late(&base.bob, base.space, 9205, &[]).await;
+    held_by(&dora, base.space, &[id]).await;
+    let alice_waits = || async {
+        let changes = base.alice.endpoint.membership_changes(base.space).await;
+        changes.unwrap().proposal.is_some()
+    };
+    sdk::eventually(&base.alice.endpoint, &alice_waits).await;
+    let _: Committed = completed(
+        daemon
+            .call::<ops::BridgeDetach>(&RegistrationRequest { registration: id })
+            .await,
+    );
+    for member in [&base.bob, &base.carol, &dora, &base.member] {
+        held_by(member, base.space, &[]).await;
+    }
+    assert!(alice_waits().await, "Alice still has the growth to confirm");
+    let (erin, _e) = base
+        .admits_late(&base.bob, base.space, 9206, &[&dora])
+        .await;
+    held_by(&erin, base.space, &[]).await;
+    daemon.close().await;
+}
+
+/// Alice's daemon stops right after the authority journal took the detach. Started again, it tells
+/// the space, once.
+#[test]
+fn a_detach_the_space_was_not_told_of_is_said_after_a_restart() {
+    world::on_large_stack(detach_after_restart);
+}
+async fn detach_after_restart() {
+    let _serial = SERIAL.lock().await;
+    let base = Base::build(Arc::new(rtk_env::SystemClock)).await;
+    let state = tempfile::tempdir().unwrap();
+    let start = || {
+        let state = state.path().to_owned();
+        Daemon::start_in(&base, &base.alice, base.a.clone(), state, false, None)
+    };
+    let daemon = start().await;
+    let id = attached(&base, &daemon).await;
+    daemon.close().await;
+    let _: rtk_broker::wire::BridgeRemoved = base
+        .a
+        .request(
+            &rtk_broker::wire::BridgeRemove {
+                space: base.space,
+                registration: id,
+            },
+            sdk::WAIT,
+        )
+        .await
+        .unwrap();
+    held_by(&base.bob, base.space, &[id]).await;
+    let daemon = start().await;
+    daemon.worker_pass().await;
+    for member in [&base.bob, &base.carol] {
+        held_by(member, base.space, &[]).await;
+    }
+    daemon.worker_pass().await;
+    let said = base
+        .bob
+        .endpoint
+        .control_records(
+            base.space,
+            "rtk-bridges.detached".into(),
+            rtk_types::Seq(0),
+            8,
+        )
+        .await
+        .unwrap();
+    assert_eq!(said.len(), 1);
+    daemon.close().await;
+}
+
+/// The members judged the announcement void, because its only approver left meanwhile. Alice's
+/// daemon takes the attachment out of the journal, so nobody is left who believes in it.
+#[test]
+fn an_attachment_the_space_does_not_take_is_withdrawn() {
+    world::on_large_stack(void_attachment);
+}
+async fn void_attachment() {
+    let _serial = SERIAL.lock().await;
+    let base = Base::build(Arc::new(rtk_env::SystemClock)).await;
+    let space = base.space;
+    let daemon = Daemon::start(&base).await;
+    let view = approved(&base, &daemon).await;
+    let removal = base.alice.endpoint.remove_device(space, base.bob.device);
+    base.a
+        .wait_accepted(removal.await.unwrap(), sdk::WAIT)
+        .await
+        .unwrap();
+    base.bridge.serve_handoffs(space).await.unwrap();
+    daemon.worker_pass().await;
+    assert!(base.bridge.serve_handoffs(space).await.unwrap().joined);
+    daemon.worker_pass().await;
+    // Alice reads why in her list, and nobody else is shown it.
+    let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
+    assert_eq!(listed.len(), 1);
+    let why = listed[0].withdrawn.as_deref().expect("it lapsed");
+    assert!(why.contains("did not take this attachment"), "{why}");
+    held_by(&base.carol, space, &[]).await;
+    let status: rtk_broker::wire::BridgeStatus = base
+        .a
+        .request(
+            &rtk_broker::wire::BridgeGet {
+                space,
+                registration: view.registration,
+                device: base.alice.device,
+            },
+            sdk::WAIT,
+        )
+        .await
+        .unwrap();
+    assert!(status.removed);
+    let _: Committed = completed(
+        daemon
+            .call::<ops::BridgeDetach>(&RegistrationRequest {
+                registration: view.registration,
+            })
+            .await,
+    );
+    let listed = completed(daemon.call::<ops::BridgeList>(&page()).await);
+    assert!(listed.items.is_empty());
+    daemon.close().await;
+}
+
+/// Carol administers the space and did not attach the bridge. Without that right she cannot detach
+/// it, and with it she does, for everybody.
+#[test]
+fn an_administrator_detaches_what_somebody_else_attached() {
+    world::on_large_stack(administrator_detaches);
+}
+async fn administrator_detaches() {
+    let _serial = SERIAL.lock().await;
+    let base = Base::build(Arc::new(rtk_env::SystemClock)).await;
+    let alice = Daemon::start(&base).await;
+    let id = attached(&base, &alice).await;
+    let carol = Daemon::start_for(&base, &base.carol, base.c.clone()).await;
+    held_by(&base.carol, base.space, &[id]).await;
+    let detach = RegistrationRequest { registration: id };
+    outcome(
+        carol.call::<ops::BridgeDetach>(&detach).await,
+        Outcome::PolicyDenied,
+    );
+    base.grant(&base.carol, |rights| {
+        rights.insert(rtk_policy::Right::new("space:admin").unwrap());
+    })
+    .await;
+    let _: Committed = completed(carol.call::<ops::BridgeDetach>(&detach).await);
+    for member in [&base.alice, &base.bob, &base.carol, &base.member] {
+        held_by(member, base.space, &[]).await;
+    }
+    alice.worker_pass().await;
+    let listed = completed(alice.call::<ops::BridgeList>(&page()).await);
+    assert!(listed.items.is_empty());
+    alice.close().await;
+    carol.close().await;
+}
+
+/// The expiry ends an attachment for everybody without a word: it is on no list, and what the
+/// bridge sealed before stays the bridge's.
+#[test]
+fn an_expired_attachment_is_not_listed() {
+    world::on_large_stack(expired_attachment);
+}
+async fn expired_attachment() {
+    let _serial = SERIAL.lock().await;
+    let clock = world::OffsetClock::default();
+    let terms = world::Terms {
+        hours: 1,
+        ..Default::default()
+    };
+    let s = world::Scenario::with_terms(Arc::new(clock.clone()), Platform::Slack, terms).await;
+    s.adopted().await;
+    let daemon = Daemon::start_for(&s, &s.bob, s.b.clone()).await;
+    held_by(&s.bob, s.space, &[s.id]).await;
+    assert_eq!(
+        completed(daemon.call::<ops::BridgeList>(&page()).await)
+            .items
+            .len(),
+        1
+    );
+    let says = async |text| {
+        world::seals_as_bridge(&s.member, &s.m, s.space, s.platform, text).await;
+    };
+    says("in time").await;
+    let bridges = world::bridges_word(s.platform);
+    world::vouched_as(&s.bob, s.space, "in time", &bridges).await;
+    for _ in 0..2 {
+        s.pass_time(&clock, rtk_types::DurationMs::from_mins(35))
+            .await;
+    }
+    assert!(
+        completed(daemon.call::<ops::BridgeList>(&page()).await)
+            .items
+            .is_empty()
+    );
+    says("too late").await;
+    world::vouched_as(&s.bob, s.space, "too late", world::MEMBERS_WORD).await;
+    world::vouched_as(&s.bob, s.space, "in time", &bridges).await;
+    daemon.close().await;
+}

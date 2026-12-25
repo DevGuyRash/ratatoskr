@@ -31,10 +31,12 @@ pub use endpoint::EndpointStore;
 pub use journal_sqlite::SqliteJournalStore;
 pub use label_records::{LabelRecord, LabelRecordKind, LabelRecordStore};
 #[cfg(feature = "object-journal")]
-pub use object_journal::ObjectJournalStore;
+pub use object_journal::{MAX_OBJECT_BYTES, ObjectJournalStore, ObjectKey};
 #[cfg(feature = "object-journal")]
 pub use object_qualification::{ObjectJournalDeployment, StoreResources};
-pub use primary_sqlite::{SqlitePrimaryStore, SqliteSequencedTxn, SqliteShardRouter};
+pub use primary_sqlite::{
+    SpacePlacement, SqlitePrimaryStore, SqliteSequencedTxn, SqliteShardRouter,
+};
 pub use restore::{
     EvidenceGap, JournalHealth, RestoreDecision, RestoreFailure, RestoreStore, decide_restore,
     evidence_gap_id, evidence_gap_requests, inspect_journal, mark_evidence_gaps,
@@ -124,6 +126,10 @@ pub enum StoreError {
     /// A journal or database failed an integrity check.
     #[error("invalid storage state: {0}")]
     Invalid(String),
+    /// An object of the journal does not carry the MAC of this broker, or of its cluster, for the
+    /// place it was read from.
+    #[error("the journal object {0} was not written with this broker's key")]
+    Forged(String),
     /// A bounded configuration was rejected.
     #[error("bound-violated:{parameter}")]
     BoundViolated { parameter: Param },
@@ -151,7 +157,7 @@ impl HasOutcome for StoreError {
             Self::BoundViolated { parameter } => Outcome::BoundViolated {
                 parameter: *parameter,
             },
-            Self::Invalid(_) | Self::Backend(_) => Outcome::Failed,
+            Self::Invalid(_) | Self::Forged(_) | Self::Backend(_) => Outcome::Failed,
         }
     }
 }
@@ -269,6 +275,13 @@ pub trait PrimaryStore: Send + Sync {
         async { Err(StoreError::Refused(Outcome::CapabilityAbsent)) }
     }
 
+    /// Reads what a recipient acknowledged last, without the space's writer session.
+    fn read_cursor(
+        &self,
+        space: SpaceId,
+        recipient: DeviceId,
+    ) -> impl Future<Output = StoreResult<Option<Seq>>> + Send;
+
     /// Locks/checks the space's fence and returns a live transaction. The final check is
     /// repeated while committing, so a succession racing with a paused writer cannot be passed.
     fn sequenced(
@@ -295,12 +308,17 @@ pub trait SequencedTxn: Sized + Send {
         dedup_key: DedupKey,
         ciphertext: Vec<u8>,
     ) -> impl Future<Output = StoreResult<SequencedItem>> + Send;
-    /// Adds a pointer into the space log for a recipient. Already acknowledged positions
-    /// are ignored, so replay or a cursor ahead of the log cannot resurrect dead pointers.
-    fn queue_pointer(
+    /// Read one live ciphertext on the connection that already owns this space fence.
+    fn ciphertext(&mut self, seq: Seq)
+    -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send;
+    /// Queue at most one pointer per device, subject to the unacknowledged
+    /// queue limit under this fence. Return only newly queued devices.
+    fn queue_recipients(
         &mut self,
-        pointer: QueuePointer,
-    ) -> impl Future<Output = StoreResult<()>> + Send;
+        seq: Seq,
+        recipients: Vec<DeviceId>,
+        limit: usize,
+    ) -> impl Future<Output = StoreResult<Vec<DeviceId>>> + Send;
     /// Stores a recipient cursor.
     fn set_cursor(
         &mut self,
@@ -386,15 +404,6 @@ pub struct SequencedItem {
     /// Exactly one ciphertext stored per space.
     #[serde(with = "serde_bytes")]
     pub ciphertext: Vec<u8>,
-}
-
-/// A generic per-recipient pointer into the space log.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QueuePointer {
-    /// Recipient device.
-    pub recipient: DeviceId,
-    /// Pointed-to space sequence.
-    pub seq: Seq,
 }
 
 /// A recorded claim; the broker records its admitted executor key under the sequencer fence.

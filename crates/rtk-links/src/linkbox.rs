@@ -105,7 +105,8 @@ pub fn open(
 }
 
 /// Authenticated age plaintext whose author is not yet trusted. Only lookup hints are
-/// exposed; content and holder credentials stay inaccessible until provenance verifies.
+/// exposed; content and holder credentials stay inaccessible until provenance verifies. A
+/// ticket's content is such a hint too: it carries identity facts that authenticate themselves.
 pub struct UnverifiedBox {
     provenance: Signed<Provenance>,
     content: Zeroizing<Vec<u8>>,
@@ -117,6 +118,11 @@ impl UnverifiedBox {
             self.provenance.statement.creator,
             self.provenance.statement.device,
         )
+    }
+    /// The content of a ticket box, without its credential, for a redeemer that has yet to learn
+    /// who the creator is.
+    pub fn ticket_hint(&self) -> Option<&[u8]> {
+        crate::ticket::content_of(&self.content)
     }
     pub fn verify(
         self,
@@ -295,13 +301,18 @@ fn derive_identity(
     salt: &[u8; 16],
 ) -> Result<age::x25519::Identity> {
     let key = params.derive_key(passphrase.expose_secret().as_bytes(), salt)?;
+    identity_from_secret(key.expose_secret())
+}
+
+/// The standard age X25519 identity whose secret scalar is `secret`.
+pub(crate) fn identity_from_secret(secret: &[u8; 32]) -> Result<age::x25519::Identity> {
     use bech32::ToBase32;
     // Write directly into the zeroizing string, without an intermediate key-bearing Vec<u5>.
     let mut encoded = Zeroizing::new(String::new());
     let mut writer =
         bech32::Bech32Writer::new("age-secret-key-", bech32::Variant::Bech32, &mut *encoded)
             .map_err(|_| Error::malformed())?;
-    key.expose_secret()
+    secret
         .write_base32(&mut writer)
         .map_err(|_| Error::malformed())?;
     writer.finalize().map_err(|_| Error::malformed())?;

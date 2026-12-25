@@ -17,10 +17,6 @@ use rtk_labels::{
         self, BrokerObservationView, CohortId, DetailView, DisclosureEntryView, DisclosureLedger,
         JournalAppend, RetentionEntry, SinkDetail, detail_view,
     },
-    ux::{
-        ControllerAnswer, ControllerSeparation, ConversationAnswer, MembershipEvent, PreSendInput,
-        ProbabilityBound, SecretUseWording, VerificationAnswer,
-    },
 };
 use rtk_proto::{
     AttemptEvent, AttemptRecord, BrokerId, DisclosedObject, DisclosureIntent, DisclosurePath,
@@ -468,6 +464,49 @@ fn reattestation_clears_provenance_without_an_epoch_advance_but_removal_does_not
         removed_history.current().unwrap().decision.label,
         ConfidentialityLabel::HostConfidential
     );
+}
+
+#[test]
+fn enrollment_stays_visible_on_short_labels_without_repeating_the_sealed_path() {
+    let org = rtk_types::OrgId::from_bytes([29; 16]);
+    let mut input = base_input();
+    let mut certificate = unsafe_cert();
+    certificate.admitted_by = rtk_proto::Admitter::OrgEnrollment(org);
+    input.roster.push(inventory::Member {
+        certificate,
+        custodian_class: rtk_types::CustodianClass::Sc1,
+        admission: AdmissionProvenance::new(Epoch(1), "org enrollment".into(), true, true),
+    });
+    let note = format!("admitted by {org} enrollment");
+    let assert_note = |input: &LabelInputs, expected| {
+        let decision = labels::evaluate(input, Timestamp::UNIX_EPOCH);
+        assert_eq!(decision.label, expected);
+        let lines = decision.render_lines(
+            &LabelHistory::new(),
+            &inventory::PlaintextInventory {
+                destinations: vec![],
+                notify: vec![],
+                members: vec![],
+            },
+            &ledger::ExportedObjects {
+                live: BTreeMap::new(),
+                historical: BTreeMap::new(),
+                revoked: BTreeMap::new(),
+                host_readable_disclosures: 0,
+            },
+        );
+        assert_eq!(lines.label.matches(&note).count(), 1);
+    };
+    assert_note(&input, ConfidentialityLabel::Sealed);
+    input.member_embedded_sequencer = true;
+    input.kt.independent_witnesses = 0;
+    assert_note(&input, ConfidentialityLabel::Sealed);
+    input.violated_bounds.insert(Param::KtWitnessK);
+    assert_note(&input, ConfidentialityLabel::Sealed);
+    input.admission = AdmissionPolicy::Open;
+    assert_note(&input, ConfidentialityLabel::OpenSealed);
+    input.broker_readable = true;
+    assert_note(&input, ConfidentialityLabel::Transparent);
 }
 
 #[test]
@@ -1423,13 +1462,24 @@ fn pass_through_opacity_is_not_provided_in_ux18() {
         view.record.statement,
         "Reveal-equivalent, acknowledged by the creator, and labeled."
     );
-    let answer = rtk_labels::SecurityAnswer::guarantee(&view);
+    let answer = rtk_labels::SecurityAnswer::guarantee(
+        std::slice::from_ref(&view),
+        &view
+            .record
+            .conditions
+            .iter()
+            .map(|condition| condition.name.clone())
+            .collect(),
+    );
     let rtk_labels::TypedAnswer::Guarantee(answer) = answer.answer() else {
         panic!("UX-18 answer kind")
     };
-    assert!(answer.available);
-    assert_eq!(answer.assurance.as_deref(), Some("not-provided"));
-    assert_eq!(answer.reason, None);
+    assert_eq!(answer.guarantees[0].in_force, Some(true));
+    assert_eq!(
+        answer.guarantees[0].assurance.as_deref(),
+        Some("not-provided")
+    );
+    assert_eq!(answer.guarantees[0].unavailable, None);
 
     let unmet = BTreeSet::from([guarantees::ConditionId::named(
         "creator acknowledged reveal-equivalence",
@@ -1958,79 +2008,6 @@ fn link_retention_uses_the_earliest_expiry_or_revocation() {
 }
 
 #[test]
-fn security_answers_have_normative_wording_and_distinct_verification() {
-    assert_eq!(
-        MembershipEvent::NewDeviceApprovedByD2.render(None),
-        "new device (approved by D2)"
-    );
-    assert_eq!(
-        MembershipEvent::IdentityReissuedNoContinuity.render(Some("Acme")),
-        "identity re-issued by Acme, no continuity"
-    );
-    assert!(
-        matches!(ConversationAnswer::direct("Q"),ConversationAnswer::Direct{text,..} if text=="locked to you and Q")
-    );
-    assert!(
-        matches!(ConversationAnswer::bridged("U","B","Slack"),ConversationAnswer::BridgedPair{text,..} if !text.contains("never") && text.contains("read everything"))
-    );
-    assert!(VerificationAnswer::Contradicted.automation_paused());
-}
-
-#[test]
-fn security_answer_constructors_bind_questions_and_normative_text() {
-    let secret = SecretUseWording::TwinGatedBearerRead {
-        m: 8,
-        p_f: ProbabilityBound::new(1, 256).unwrap(),
-    };
-    assert!(secret.render().contains("The destination holds the value."));
-    assert_eq!(
-        rtk_labels::SecurityAnswer::secret(rtk_labels::ux::SecretAnswer::from_input(
-            rtk_labels::SecretAnswerInput {
-                mode: "S2".into(),
-                use_class: "mediated".into(),
-                custodian_class: "SC-1".into(),
-                attestation: "fresh".into(),
-                enforcement_paths: vec![],
-                bits_spent: 0,
-                bits_remaining: Some(48),
-                lifetime_cap: 48,
-                use_ledger: vec![],
-                recorded_echoes: vec![],
-                wording: secret,
-            },
-        ))
-        .question(),
-        rtk_labels::QuestionId::Ux8
-    );
-    let controller = rtk_labels::SecurityAnswer::controller(ControllerAnswer {
-        controllers: vec!["one".into()],
-        threshold: 1,
-        pending_objection_until: None,
-        text: String::new(),
-    });
-    assert!(matches!(
-        controller.answer(),
-        rtk_labels::TypedAnswer::Controller(answer) if answer.text == "Controller takeover: one key."
-    ));
-    let consent =
-        rtk_labels::SecurityAnswer::consent_self_loosening(ControllerSeparation::Cc3, false);
-    assert!(matches!(
-        consent.answer(),
-        rtk_labels::TypedAnswer::ConsentSelfLoosening {
-            separation: ControllerSeparation::Cc3,
-            allowed: false
-        }
-    ));
-    let pre_send = rtk_labels::ux::pre_send(PreSendInput {
-        changes: vec!["bridge added".into()],
-        hold: true,
-        confirmed: false,
-        bridge: true,
-    });
-    assert_eq!(pre_send.question(), rtk_labels::QuestionId::Ux2);
-}
-
-#[test]
 fn normative_catalogs_and_status_registries_are_complete() {
     assert_eq!(rtk_labels::catalog::EXPOSURE_PATHS.len(), 26);
     assert_eq!(rtk_labels::guarantees::GUARANTEES.len(), 28);
@@ -2083,157 +2060,6 @@ fn normative_catalogs_and_status_registries_are_complete() {
             .collect::<Vec<_>>(),
         expected_ids
     );
-}
-
-#[test]
-fn all_eighteen_security_answers_are_constructible() {
-    use rtk_labels::{QuestionId::*, SecurityAnswer as Answer, TypedAnswer, ux::*};
-    let label = labels::evaluate(&base_input(), Timestamp::UNIX_EPOCH);
-    let history = LabelHistory::new();
-    let objects =
-        DisclosureLedger::new(SpaceId::from_bytes([1; 16])).exported_objects(Timestamp::UNIX_EPOCH);
-    let view = guarantees::evaluate("receipts", &Bounds::ok(), &BTreeSet::new(), None).unwrap();
-    let answers = [
-        (Ux1, Answer::membership(MembershipEvent::NewPrincipal)),
-        (
-            Ux2,
-            pre_send(PreSendInput {
-                changes: vec![],
-                hold: false,
-                confirmed: false,
-                bridge: false,
-            }),
-        ),
-        (
-            Ux3,
-            Answer::confidentiality(
-                &label,
-                &history,
-                "declared".into(),
-                &objects,
-                &rtk_labels::CryptographicMembershipInventory::new(Epoch(0), vec![]),
-            ),
-        ),
-        (
-            Ux4,
-            Answer::conversation(ConversationAnswer::direct("peer")),
-        ),
-        (Ux5, visibility(Visibility::Private)),
-        (Ux6, disclosure(DisclosureAnswer::new(vec![], vec![]))),
-        (
-            Ux7,
-            Answer::link(LinkAnswer {
-                level: "L1".into(),
-                verb: "view".into(),
-                retrieval_mode: "once".into(),
-                expiry: Timestamp::from_millis(10),
-                uses: "one".into(),
-                shortener_sees_clicks: false,
-                readers: "key holders".into(),
-                host_proof_paths: vec!["native".into()],
-            }),
-        ),
-        (
-            Ux8,
-            Answer::secret(SecretAnswer::from_input(SecretAnswerInput {
-                mode: "S2".into(),
-                use_class: "MRA-1".into(),
-                custodian_class: "SC-1".into(),
-                attestation: "fresh".into(),
-                enforcement_paths: vec![],
-                bits_spent: 0,
-                bits_remaining: Some(48),
-                lifetime_cap: 48,
-                use_ledger: vec![],
-                recorded_echoes: vec![],
-                wording: SecretUseWording::KeyBound,
-            })),
-        ),
-        (
-            Ux9,
-            Answer::consent(ConsentAnswer {
-                rules: vec![],
-                disclosed_to_host: vec![],
-                role_growth: vec![],
-                bridge_opt_ins: vec![],
-                controller_separation: ControllerSeparation::Cc1,
-            }),
-        ),
-        (
-            Ux10,
-            Answer::consent_self_loosening(ControllerSeparation::Cc1, false),
-        ),
-        (
-            Ux11,
-            Answer::controller(ControllerAnswer {
-                controllers: vec!["controller".into()],
-                threshold: 1,
-                pending_objection_until: None,
-                text: String::new(),
-            }),
-        ),
-        (Ux12, Answer::keys(KeyAnswer { keys: vec![] })),
-        (Ux13, verification(VerificationAnswer::Stale)),
-        (
-            Ux14,
-            Answer::burn(BurnAnswer {
-                accepted: true,
-                warning: Some("not guaranteed".into()),
-                outcome: None,
-            }),
-        ),
-        (
-            Ux15,
-            Answer::revocation(RevocationAnswer {
-                stopped_now: false,
-                stops_at: Some(Timestamp::from_millis(10)),
-                already_escaped: vec![],
-                rotate_at_source: true,
-            }),
-        ),
-        (
-            Ux16,
-            Answer::loss(LossAnswer {
-                statement: "content is unrecoverable".into(),
-                requires_acknowledgment: true,
-            }),
-        ),
-        (
-            Ux17,
-            Answer::outcome_unknown(UnknownAnswer {
-                attempts: vec!["attempt".into()],
-                evidence_gap: true,
-            }),
-        ),
-        (Ux18, Answer::guarantee(&view)),
-    ];
-    for (question, answer) in answers {
-        assert_eq!(answer.question(), question);
-        let encoded = rtk_codec::to_vec(&answer).unwrap();
-        assert_eq!(rtk_codec::from_slice::<Answer>(&encoded).unwrap(), answer);
-    }
-    for view in [
-        view,
-        guarantees::evaluate(
-            "host-confidentiality",
-            &Bounds::ok(),
-            &BTreeSet::from([guarantees::ConditionId::Parameter(Param::KtWitnessK)]),
-            None,
-        )
-        .unwrap(),
-    ] {
-        let answer = Answer::guarantee(&view);
-        let TypedAnswer::Guarantee(answer) = answer.answer() else {
-            panic!("UX-18 answer kind")
-        };
-        assert_eq!(answer.available, !view.is_unavailable());
-        assert_eq!(
-            answer.assurance,
-            view.assurance.map(|level| level.to_string())
-        );
-        assert_eq!(answer.reason, view.unavailable.map(|reason| reason.reason));
-        assert_eq!(answer.evidence, view.evidence);
-    }
 }
 
 #[test]
@@ -3200,6 +3026,7 @@ fn broker_observations_require_matching_kind_and_path() {
         false,
     );
     let link_attempt = link.record().statement.clone();
+    let link_id = LinkId::from_bytes([13; 16]);
     let mut ledger = DisclosureLedger::new(space);
     let mut history = LabelHistory::new();
     ledger
@@ -3210,8 +3037,9 @@ fn broker_observations_require_matching_kind_and_path() {
         )
         .unwrap();
     ledger
-        .replay(
-            rtk_proto::EvidenceEvent::Attempt(Box::new(link)),
+        .replay_for_exported_object(
+            link,
+            ledger::ExportedObjectId::Link(link_id),
             Seq(2),
             &mut history,
         )
@@ -3237,6 +3065,22 @@ fn broker_observations_require_matching_kind_and_path() {
                     ReceiptSubject::Effect {
                         effect_id: webhook_attempt.effect_id,
                         attempt_id: webhook_attempt.attempt_id,
+                    },
+                ),
+                &broker_key.verifying_key(),
+            )
+            .unwrap_err()
+            .outcome(),
+        rtk_types::Outcome::NotFound
+    );
+    assert_eq!(
+        ledger
+            .observe(
+                receipt(
+                    ReceiptKind::WebhookDelivered,
+                    ReceiptSubject::Link {
+                        link: link_id,
+                        ip_class: "public".into(),
                     },
                 ),
                 &broker_key.verifying_key(),
@@ -3436,6 +3280,42 @@ fn exported_object_identity_correlates_receipts_counts_and_visibility() {
 }
 
 #[test]
+fn a_replayed_disclosure_cannot_reopen_a_revoked_link() {
+    let key = SigningKey::generate(&mut SeededRng::from_u64(410), KeyClass::Device);
+    let space = SpaceId::from_bytes([1; 16]);
+    let mut ledger = DisclosureLedger::new(space);
+    let mut history = LabelHistory::new();
+    let object = ledger::ExportedObjectId::Link(LinkId::from_bytes([3; 16]));
+    let revoked = Timestamp::from_millis(2_000);
+    let now = Timestamp::from_millis(3_000);
+    let path = DisclosurePath::Link(rtk_types::LinkLevel::L1);
+    for number in [1, 2] {
+        let attempt = disclosure_event(&key, number, space, path.clone(), false);
+        let id = attempt.disclosure().unwrap().statement.ledger_id;
+        ledger
+            .replay_for_exported_object(attempt, object, Seq(number.into()), &mut history)
+            .unwrap();
+        if number == 1 {
+            ledger.revoke_exported_object(object, revoked).unwrap();
+        }
+        let entry = ledger.entry(id).unwrap();
+        assert!(!entry.live(now));
+        assert_eq!(entry.retention(now, None).exposure_end, Some(revoked));
+        let access = ledger::DisclosureAccess {
+            inspect_disclosure: true,
+            ..Default::default()
+        };
+        let view = ledger.visible_entry(id, access).unwrap();
+        assert_eq!(view.revoked_at, Some(revoked));
+        assert_eq!(view.state, DisclosureState::Possible);
+    }
+    let counts = ledger.exported_objects(now);
+    assert!(counts.live.is_empty());
+    assert_eq!(counts.historical["sealed link"], 1);
+    assert_eq!(counts.revoked["sealed link"], 1);
+}
+
+#[test]
 fn revoked_exported_objects_stay_historical_and_reject_later_intents() {
     use ledger::ExportedObjectId;
     let mut rng = SeededRng::from_u64(408);
@@ -3592,6 +3472,14 @@ fn host_ingest_is_gated_by_the_label_without_the_exports_policy_flag() {
     let mut input = base_input();
     input.admission = AdmissionPolicy::Open;
     let mut history = LabelHistory::new();
+    let path = HostDisclosurePath::HostTerminatedIngest;
+    assert_eq!(
+        history
+            .check_host_disclosure(path, Generation(1))
+            .unwrap_err()
+            .outcome(),
+        rtk_types::Outcome::PolicyInputStale
+    );
     history
         .advance(
             Position {
@@ -3607,11 +3495,14 @@ fn host_ingest_is_gated_by_the_label_without_the_exports_policy_flag() {
         history.current().unwrap().decision.label,
         ConfidentialityLabel::OpenSealed
     );
-    assert!(
+    assert_eq!(
         history
-            .check_host_disclosure(HostDisclosurePath::HostTerminatedIngest, Generation(1))
-            .is_ok()
+            .check_host_disclosure(path, Generation(0))
+            .unwrap_err()
+            .outcome(),
+        rtk_types::Outcome::Fenced
     );
+    history.check_host_disclosure(path, Generation(1)).unwrap();
 }
 
 #[test]
@@ -3956,156 +3847,6 @@ fn history_uses_prd_epoch_range_thread_and_date_wording() {
 }
 
 #[test]
-fn security_answers_preserve_roster_disclosures_uses_echoes_and_key_bindings() {
-    use rtk_labels::ux::*;
-    let member = inventory::Member {
-        certificate: unsafe_cert(),
-        custodian_class: rtk_types::CustodianClass::Sc1,
-        admission: AdmissionProvenance::new(Epoch(3), "out-of-band invite".into(), true, false),
-    };
-    let roster = rtk_labels::CryptographicMembershipInventory::new(Epoch(3), vec![member.clone()]);
-    let input = base_input();
-    let label = labels::evaluate(&input, Timestamp::UNIX_EPOCH);
-    let mut rng = SeededRng::from_u64(405);
-    let key = SigningKey::generate(&mut rng, KeyClass::Device);
-    let space = SpaceId::from_bytes([1; 16]);
-    let mut ledger = DisclosureLedger::new(space);
-    let mut history = LabelHistory::new();
-    let event = disclosure_event(&key, 2, space, DisclosurePath::Webhook, false);
-    let id = event.disclosure().unwrap().statement.ledger_id;
-    ledger
-        .replay(
-            rtk_proto::EvidenceEvent::Attempt(Box::new(event)),
-            Seq(1),
-            &mut history,
-        )
-        .unwrap();
-    let confidentiality = rtk_labels::SecurityAnswer::confidentiality(
-        &label,
-        &history,
-        "declared".into(),
-        &ledger.exported_objects(Timestamp::from_millis(1_000)),
-        &roster,
-    );
-    let rtk_labels::TypedAnswer::Confidentiality(c) = confidentiality.answer() else {
-        panic!("UX-3")
-    };
-    assert_eq!(c.roster.members[0], member);
-    assert_eq!(c.roster.epoch, Epoch(3));
-    let entry = ledger
-        .visible_entry(
-            id,
-            ledger::DisclosureAccess {
-                member: true,
-                object_visible: true,
-                inspect_disclosure: false,
-            },
-        )
-        .unwrap();
-    let disclosure = disclosure(DisclosureAnswer::new(
-        vec![entry],
-        ledger.broker_observation_views(),
-    ));
-    let rtk_labels::TypedAnswer::Disclosure(d) = disclosure.answer() else {
-        panic!("UX-6")
-    };
-    assert_eq!(d.endpoint_declarations[0].state, DisclosureState::Possible);
-    assert_eq!(
-        d.endpoint_declarations[0].intent.path,
-        DisclosurePath::Webhook
-    );
-    assert!(
-        d.limits
-            .contains("An empty ledger does not mean nothing was disclosed.")
-    );
-    let use_entry = SecretUseEntry {
-        attempt: Some(AttemptId::from_bytes([2; 16])),
-        at: Timestamp::from_millis(3_000),
-        use_name: "provider-read".into(),
-        destination: "provider".into(),
-        use_class: rtk_types::UseClass::Veiled,
-        enforcement: rtk_types::EnforcementClass::X2,
-        outcome: rtk_types::Outcome::PolicyDenied,
-        reveal_equivalent: false,
-        wording: SecretUseWording::Veiled { q_l: 48 },
-    };
-    let echo = SecretEcho {
-        attempt: use_entry.attempt,
-        at: use_entry.at,
-        adapter: "provider-read".into(),
-        destination: "provider".into(),
-        detection: EchoDetection::ReflectedFunction,
-    };
-    let secret = rtk_labels::SecurityAnswer::secret(SecretAnswer::from_input(SecretAnswerInput {
-        mode: "S2".into(),
-        use_class: "veiled".into(),
-        custodian_class: "SC-1".into(),
-        attestation: "attested".into(),
-        enforcement_paths: vec!["X2".into()],
-        bits_spent: 8,
-        bits_remaining: Some(40),
-        lifetime_cap: 48,
-        wording: SecretUseWording::Veiled { q_l: 48 },
-        use_ledger: vec![use_entry.clone()],
-        recorded_echoes: vec![echo.clone()],
-    }));
-    let rtk_labels::TypedAnswer::Secret(s) = secret.answer() else {
-        panic!("UX-8")
-    };
-    assert_eq!(s.use_ledger, [use_entry]);
-    assert_eq!(s.recorded_echoes, [echo]);
-    let mut attestation = IdentityAttestationView {
-        principal: member.certificate.principal,
-        principal_to_key: Some(AttestationDirection {
-            statement_digest: [1; 32],
-            verified: true,
-        }),
-        key_to_principal: None,
-    };
-    assert!(!attestation.two_way_verified());
-    attestation.key_to_principal = Some(AttestationDirection {
-        statement_digest: [2; 32],
-        verified: true,
-    });
-    assert!(attestation.two_way_verified());
-    let key_view = KeyMaterialView {
-        material: rtk_proto::KeyMaterial::Ed25519(key.verifying_key()),
-        roles: vec![
-            KeyRoleView {
-                role: KeyRole::Controller,
-                binding_expiry: Some(Timestamp::from_millis(10_000)),
-            },
-            KeyRoleView {
-                role: KeyRole::RecoverySigner,
-                binding_expiry: Some(Timestamp::from_millis(20_000)),
-            },
-        ],
-        external_status: ExternalKeyStatus::Stale {
-            last_checked_at: Timestamp::from_millis(100),
-        },
-        revocation: KeyRevocation::Revoked {
-            at: Timestamp::from_millis(500),
-            compromised_since: Some(Timestamp::from_millis(200)),
-        },
-        identity_attestations: vec![attestation],
-    };
-    let keys = rtk_labels::SecurityAnswer::keys(KeyAnswer {
-        keys: vec![key_view.clone()],
-    });
-    let rtk_labels::TypedAnswer::Keys(k) = keys.answer() else {
-        panic!("UX-12")
-    };
-    assert_eq!(k.keys[0], key_view);
-    for answer in [confidentiality, disclosure, secret, keys] {
-        let bytes = rtk_codec::to_vec(&answer).unwrap();
-        assert_eq!(
-            rtk_codec::from_slice::<rtk_labels::SecurityAnswer>(&bytes).unwrap(),
-            answer
-        );
-    }
-}
-
-#[test]
 fn disclosure_answer_filters_attempt_and_link_observations_by_entry() {
     let mut rng = SeededRng::from_u64(410);
     let device_key = SigningKey::generate(&mut rng, KeyClass::Device);
@@ -4144,7 +3885,7 @@ fn disclosure_answer_filters_attempt_and_link_observations_by_entry() {
             resolution: None,
         },
     ];
-    let observation = |kind, subject| BrokerObservationView {
+    let observation = |kind, subject, statement: &str| BrokerObservationView {
         receipt: Signed::sign(
             Receipt::new(
                 kind,
@@ -4156,10 +3897,10 @@ fn disclosure_answer_filters_attempt_and_link_observations_by_entry() {
             &broker_key,
         )
         .unwrap(),
-        statement: "test observation".into(),
+        statement: statement.into(),
     };
     let answer = rtk_labels::ux::DisclosureAnswer::new(
-        entries,
+        &entries,
         vec![
             observation(
                 ReceiptKind::WebhookDelivered,
@@ -4167,6 +3908,7 @@ fn disclosure_answer_filters_attempt_and_link_observations_by_entry() {
                     effect_id: webhook_attempt.effect_id,
                     attempt_id: webhook_attempt.attempt_id,
                 },
+                "webhook delivered",
             ),
             observation(
                 ReceiptKind::WebhookDelivered,
@@ -4174,6 +3916,7 @@ fn disclosure_answer_filters_attempt_and_link_observations_by_entry() {
                     effect_id: unrelated_attempt.effect_id,
                     attempt_id: unrelated_attempt.attempt_id,
                 },
+                "unrelated webhook delivered",
             ),
             observation(
                 ReceiptKind::LinkRedeemed,
@@ -4181,6 +3924,7 @@ fn disclosure_answer_filters_attempt_and_link_observations_by_entry() {
                     link: link_id,
                     ip_class: "public".into(),
                 },
+                "link redeemed",
             ),
             observation(
                 ReceiptKind::LinkRedeemed,
@@ -4188,22 +3932,16 @@ fn disclosure_answer_filters_attempt_and_link_observations_by_entry() {
                     link: LinkId::from_bytes([12; 16]),
                     ip_class: "public".into(),
                 },
+                "unrelated link redeemed",
             ),
         ],
     );
-    assert_eq!(answer.broker_observations.len(), 2);
-    assert!(answer.broker_observations.iter().any(|observation| {
-        matches!(
-            observation.receipt.statement.subject(),
-            ReceiptSubject::Effect { attempt_id, .. } if *attempt_id == webhook_attempt.attempt_id
-        )
-    }));
-    assert!(answer.broker_observations.iter().any(|observation| {
-        matches!(
-            observation.receipt.statement.subject(),
-            ReceiptSubject::Link { link, .. } if *link == link_id
-        )
-    }));
+    assert_eq!(
+        answer.observed_by_broker,
+        ["webhook delivered", "link redeemed"]
+    );
+    // An exposure that may have happened is never reported as harmless.
+    assert!(answer.declared.iter().all(|line| line.state == "possible"));
     assert_ne!(link_attempt.attempt_id, unrelated_attempt.attempt_id);
 }
 
@@ -4282,30 +4020,6 @@ fn object_counts_follow_identity_even_when_a_registration_path_changes() {
     assert_eq!(
         ledger.exported_objects(Timestamp::from_millis(1_000)).live,
         BTreeMap::from([("egress webhook".into(), 1), ("registration".into(), 1),])
-    );
-}
-
-#[test]
-fn unavailable_confidentiality_answer_emits_no_weaker_assurance_label() {
-    let mut input = base_input();
-    input.violated_bounds.insert(Param::KtMaxStaleness);
-    let label = labels::evaluate(&input, Timestamp::UNIX_EPOCH);
-    let ledger = DisclosureLedger::new(SpaceId::from_bytes([1; 16]));
-    let answer = rtk_labels::SecurityAnswer::confidentiality(
-        &label,
-        &LabelHistory::new(),
-        "declared".into(),
-        &ledger.exported_objects(Timestamp::UNIX_EPOCH),
-        &rtk_labels::CryptographicMembershipInventory::new(Epoch(1), vec![]),
-    );
-    let rtk_labels::TypedAnswer::Confidentiality(answer) = answer.answer() else {
-        panic!("UX-3")
-    };
-    assert_eq!(answer.label, None);
-    assert!(
-        answer
-            .label_text
-            .starts_with("Host-confidential unavailable: bound-violated:")
     );
 }
 

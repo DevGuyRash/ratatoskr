@@ -7,6 +7,8 @@ use rtk_types::{
 };
 use rtkd_core::{config::*, forms::*, frontend::*, platform::*, process::*, service::*};
 
+const RUN_DIR: &str = if cfg!(windows) { "C:/run" } else { "/run" };
+
 #[test]
 fn websocket_broker_configuration_accepts_the_shipped_session_path() {
     let config =
@@ -17,6 +19,34 @@ fn websocket_broker_configuration_accepts_the_shipped_session_path() {
         DaemonConfig::from_toml("broker_endpoint = \"wss://broker.example/v1/ws?token=value\"")
             .is_err()
     );
+}
+
+#[test]
+fn call_provisioning_has_no_defaults_and_refuses_unusable_values() {
+    // B4 sets the participant cap from a measurement, and only the operator knows which address
+    // the other members reach: neither is assumed.
+    let defaults = DaemonConfig::from_toml("").unwrap();
+    assert_eq!(defaults.calls().measured_downlink_bps, None);
+    assert_eq!(defaults.calls().bind_ip, None);
+    let toml = "[calls]\nbind_ip=\"192.0.2.7\"\nmeasured_downlink_bps=160000\ncomponent_directory=\"/usr/libexec/rtk\"\n";
+    let config = DaemonConfig::from_toml(toml).unwrap();
+    assert_eq!(config.calls().measured_downlink_bps, Some(160_000));
+    let again = DaemonConfig::from_toml(&config.to_toml().unwrap()).unwrap();
+    assert_eq!(again.calls().bind_ip, config.calls().bind_ip);
+    assert_eq!(
+        again.calls().component_directory,
+        config.calls().component_directory
+    );
+    for refused in [
+        "[calls]\nbind_ip=\"0.0.0.0\"\n",
+        "[calls]\nbind_ip=\"224.0.0.1\"\n",
+        // Below the 80 kbit/s one stream costs, not even a two-party call fits.
+        "[calls]\nmeasured_downlink_bps=79999\n",
+        "[calls]\ncomponent_directory=\"relative/path\"\n",
+        "[calls]\nreview_record=\"present\"\n",
+    ] {
+        assert!(DaemonConfig::from_toml(refused).is_err(), "{refused}");
+    }
 }
 
 #[test]
@@ -61,18 +91,19 @@ fn real_toml_files_use_canonical_handles_bounds_and_closed_fields() {
     let config = DaemonConfig::load(&path).unwrap();
     assert_eq!(config.credentials()["provider"], handle);
     assert_eq!(config.install(), InstallType::User);
-    let assembled = DaemonConfig::from_toml(
-        "broker_endpoint=\"wss://broker.example/\"\nsocket_directory=\"/run/rtk-endpoint\"\n[agent]\nwake_tier=\"A\"\nwake=\"none\"\n",
-    );
+    let assembled = DaemonConfig::from_toml(&format!(
+        "broker_endpoint=\"wss://broker.example/\"\nsocket_directory=\"{RUN_DIR}/rtk-endpoint\"\n[agent]\nwake_tier=\"A\"\nwake=\"none\"\n",
+    ));
     let assembled = assembled.unwrap();
     assert_eq!(assembled.broker_endpoint(), Some("wss://broker.example/"));
     assert_eq!(
         assembled.socket_directory(),
-        Some(std::path::Path::new("/run/rtk-endpoint"))
+        Some(std::path::Path::new(RUN_DIR).join("rtk-endpoint").as_path())
     );
+    let agent = assembled.agent().unwrap();
     assert_eq!(
-        assembled.agent_wake(),
-        Some((rtk_types::WakeTier::A, rtk_types::WakeLevel::None))
+        (agent.wake_tier, agent.wake),
+        (rtk_types::WakeTier::A, rtk_types::WakeLevel::None)
     );
     let rendered = config.to_toml().unwrap();
     let again = DaemonConfig::from_toml(&rendered).unwrap();
@@ -141,7 +172,7 @@ fn real_toml_files_use_canonical_handles_bounds_and_closed_fields() {
 fn secret_formats_refuse_tokens_without_refusing_ordinary_names() {
     let handle = SecretHandleId::from_bytes([7; 16]);
     let input = format!(
-        "broker_endpoint=\"https://disk-broker.example/\"\nsocket_directory=\"/run/user/1000/task-sock\"\n[credentials]\ntask-runner=\"{handle}\"\n"
+        "broker_endpoint=\"https://disk-broker.example/\"\nsocket_directory=\"{RUN_DIR}/user/1000/task-sock\"\n[credentials]\ntask-runner=\"{handle}\"\n"
     );
     let config = DaemonConfig::from_toml(&input).unwrap();
     assert_eq!(config.credentials()["task-runner"], handle);
@@ -151,7 +182,11 @@ fn secret_formats_refuse_tokens_without_refusing_ordinary_names() {
     );
     assert_eq!(
         config.socket_directory(),
-        Some(std::path::Path::new("/run/user/1000/task-sock"))
+        Some(
+            std::path::Path::new(RUN_DIR)
+                .join("user/1000/task-sock")
+                .as_path()
+        )
     );
     DaemonConfig::from_json(&serde_json::to_vec(&config).unwrap()).unwrap();
     for (prefix, minimum, body) in [
@@ -163,7 +198,7 @@ fn secret_formats_refuse_tokens_without_refusing_ordinary_names() {
         (["xo", "xb-"].concat(), 10, 'x'),
     ] {
         let token = format!("{prefix}{}", body.to_string().repeat(minimum));
-        let path = format!("/run/{token}");
+        let path = format!("{RUN_DIR}/{token}");
         let error = DaemonConfig::from_toml(&format!("socket_directory=\"{path}\"")).unwrap_err();
         assert_eq!(error.outcome(), Outcome::PolicyDenied);
         assert!(!error.to_string().contains(&token));
@@ -179,12 +214,12 @@ fn secret_formats_refuse_tokens_without_refusing_ordinary_names() {
             format!("task{token}"),
             format!("{prefix}{}", body.to_string().repeat(minimum - 1)),
         ] {
-            DaemonConfig::from_toml(&format!("socket_directory=\"/run/{ordinary}\"")).unwrap();
+            DaemonConfig::from_toml(&format!("socket_directory=\"{RUN_DIR}/{ordinary}\"")).unwrap();
         }
     }
     let pem = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
     assert_eq!(
-        DaemonConfig::from_toml(&format!("socket_directory=\"/run/{pem}\""))
+        DaemonConfig::from_toml(&format!("socket_directory=\"{RUN_DIR}/{pem}\""))
             .unwrap_err()
             .outcome(),
         Outcome::PolicyDenied
@@ -372,7 +407,7 @@ fn unavailable_reports_name_constructions_failed_layers_and_s2_guidance() {
         let report = classify(&host, ClassContext::default());
         let guidance = report.s2_guidance.unwrap();
         assert!(guidance.contains("rtk install --system"));
-        assert!(guidance.contains("remote custodian (SC-1) provides S2"));
+        assert!(guidance.contains("rtkd remote-custodian"));
         assert!(guidance.contains("unavailable in this build"));
         assert_eq!(
             report.require_s2().unwrap_err().outcome(),
@@ -435,101 +470,153 @@ fn unavailable_reports_name_constructions_failed_layers_and_s2_guidance() {
 }
 
 #[test]
-fn systemd_generation_stages_text_and_installation_requires_root_before_mutation() {
+fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
     let directory = tempfile::tempdir().unwrap();
     let target = directory.path().join("etc");
-    let roles = vec![
-        ProcessRole::Run,
-        ProcessRole::Custodian,
-        ProcessRole::Broker,
-        ProcessRole::Bridge(BridgePlatform::Email),
-        ProcessRole::ExtHost,
-        ProcessRole::Authority,
-        ProcessRole::Witness,
-        ProcessRole::Verifier,
-    ];
     let install = SystemInstall::generate(&SystemInstallRequest {
         executable: "/usr/bin/true".into(),
-        roles,
+        services: [Service::Endpoint, Service::Bridge(BridgePlatform::Email)].into(),
+        cells: false,
     })
     .unwrap();
     let files = install.write(&target).unwrap();
-    assert_eq!(files.len(), 10);
-    let root = directory.path().join("root");
-    std::fs::create_dir(&root).unwrap();
-    std::fs::write(root.join("unrelated"), "preserved").unwrap();
-    for result in [install.apply(&root), install.uninstall(&root)] {
-        assert_eq!(
-            result.unwrap_err().outcome().to_string(),
-            if cfg!(target_os = "linux") {
-                "policy-denied"
-            } else {
-                "capability-absent"
-            }
-        );
-    }
-    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
-    assert_eq!(
-        std::fs::read_to_string(root.join("unrelated")).unwrap(),
-        "preserved"
-    );
+    assert_eq!(files.len(), 6);
     let users = std::fs::read_to_string(target.join("sysusers.d/ratatoskr.conf")).unwrap();
-    assert!(users.contains("u rtk-endpoint "));
-    assert!(users.contains("u rtk-custodian "));
-    assert!(users.contains("u rtk-broker "));
-    for name in [
-        "run",
-        "custodian",
-        "broker",
-        "bridge-email",
-        "ext-host",
-        "authority",
-        "witness",
-        "verifier",
+    for user in ["rtk-custodian", "rtk-endpoint", "rtk-bridge-email"] {
+        assert!(users.contains(&format!("u {user} ")), "{users}");
+    }
+    let unit =
+        |name: &str| std::fs::read_to_string(target.join("systemd/system").join(name)).unwrap();
+    for (service, user, command, custodian, client) in [
+        (
+            "rtkd-run.service",
+            "rtk-endpoint",
+            "run --service",
+            "rtkd-custodian.service",
+            "endpoint",
+        ),
+        (
+            "rtkd-bridge-email.service",
+            "rtk-bridge-email",
+            "bridge email --service",
+            "rtkd-custodian-bridge-email.service",
+            "bridge-email",
+        ),
     ] {
-        let text =
-            std::fs::read_to_string(target.join(format!("systemd/system/rtkd-{name}.service")))
-                .unwrap();
-        assert!(
-            !text.contains("Environment="),
-            "no unused installation environment contract"
-        );
-        for directive in [
-            "NoNewPrivileges=true",
-            "StateDirectoryMode=0700",
-            "UMask=0077",
-            "KillMode=control-group",
-            "Restart=on-failure",
-            "StartLimitBurst=5",
-            "ProtectSystem=strict",
-            "ProtectHome=true",
+        let text = unit(service);
+        for line in [
+            format!("User={user}"),
+            format!("ExecStart=/usr/bin/true {command}"),
+            format!("Requires={custodian}"),
+            format!("After={custodian}"),
         ] {
-            assert!(text.lines().any(|l| l == directive), "missing {directive}");
+            assert!(text.lines().any(|l| l == line), "{service} lacks {line}");
+        }
+        let text = unit(custodian);
+        for line in [
+            "User=rtk-custodian".to_owned(),
+            format!("ExecStart=/usr/bin/true custodian --service {client}"),
+            format!("StateDirectory=rtk-custodian/{client}"),
+        ] {
+            assert!(text.lines().any(|l| l == line), "{custodian} lacks {line}");
+        }
+        // The seed that authenticates this pair comes from root's directory to these two alone.
+        for name in [service, custodian] {
+            let text = unit(name);
+            assert_eq!(
+                text.matches("LoadCredential=link:").count(),
+                1,
+                "{name}: {text}"
+            );
+            assert!(text.contains(&format!("credentials/{client}.link")));
+            for directive in [
+                "Type=notify",
+                "NoNewPrivileges=true",
+                "StateDirectoryMode=0700",
+                "UMask=0077",
+                "LimitCORE=0",
+                "KillMode=control-group",
+                "StartLimitBurst=5",
+                "ProtectSystem=strict",
+                "ProtectHome=true",
+            ] {
+                assert!(
+                    text.lines().any(|l| l == directive),
+                    "{name} lacks {directive}"
+                );
+            }
         }
     }
-    let endpoint = std::fs::read_to_string(target.join("systemd/system/rtkd-run.service")).unwrap();
-    assert!(endpoint.contains("User=rtk-endpoint\n"));
-    assert!(endpoint.contains("Requires=rtkd-custodian.service\n"));
-    let custodian =
-        std::fs::read_to_string(target.join("systemd/system/rtkd-custodian.service")).unwrap();
-    assert!(custodian.contains("User=rtk-custodian\n"));
     assert!(
         install.write(&target).is_err(),
         "never overwrite a generated install"
     );
-    assert!(
-        SystemInstall::generate(&SystemInstallRequest {
-            executable: "/usr/bin/%injected".into(),
-            roles: vec![ProcessRole::Run, ProcessRole::Custodian]
-        })
-        .is_err()
-    );
+    for invalid in [
+        "usr/bin/relative",
+        "/usr/../bin/relative",
+        "/usr/bin/%injected",
+    ] {
+        assert!(
+            SystemInstall::generate(&SystemInstallRequest {
+                executable: invalid.into(),
+                services: [Service::Endpoint].into(),
+                cells: false,
+            })
+            .is_err()
+        );
+    }
+    // Telephones need call media, which not every build has (PRD §17.6).
+    let voice = SystemInstall::generate(&SystemInstallRequest {
+        executable: "/usr/bin/true".into(),
+        services: [Service::Endpoint, Service::Bridge(BridgePlatform::Voice)].into(),
+        cells: false,
+    });
+    if cfg!(feature = "voice") {
+        assert!(
+            voice
+                .unwrap()
+                .files
+                .iter()
+                .any(|file| file.text.contains("/usr/bin/true bridge voice --service"))
+        );
+    } else {
+        assert_eq!(voice.unwrap_err().outcome(), Outcome::CapabilityAbsent);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_system_installation_requires_root_before_mutation() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("unrelated"), "preserved").unwrap();
+    let installer = rtkd_core::service::SystemInstaller {
+        root: root.path().to_owned(),
+        operator: Some("nobody".into()),
+        executable: Some("/usr/bin/true".into()),
+        release: Some("/dev/null".into()),
+        conformance: None,
+        cell_init: None,
+        release_trust: None,
+        bridges: Default::default(),
+        networks: Default::default(),
+        brokers: Default::default(),
+        kt_trust: Default::default(),
+        partner_orgs: Default::default(),
+        backup_keys: Default::default(),
+    };
+    for result in [
+        installer.apply(),
+        rtkd_core::service::uninstall(root.path()),
+    ] {
+        assert_eq!(result.unwrap_err().outcome(), Outcome::PolicyDenied);
+    }
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
 }
 
 #[test]
 fn bridge_roles_are_limited_to_the_specified_platforms() {
     for platform in [
-        "email", "slack", "github", "discord", "sms", "teams", "voice",
+        "email", "slack", "github", "discord", "sms", "teams", "voice", "matrix", "telegram",
     ] {
         let role = ProcessRole::parse(&["bridge".into(), platform.into()]).unwrap();
         assert_eq!(role.name(), format!("bridge-{platform}"));
@@ -538,7 +625,7 @@ fn bridge_roles_are_limited_to_the_specified_platforms() {
             vec![std::ffi::OsString::from("bridge"), platform.into()]
         );
     }
-    for platform in ["matrix", "telegram"] {
+    for platform in ["xmpp", "irc"] {
         assert_eq!(
             ProcessRole::parse(&["bridge".into(), platform.into()])
                 .unwrap_err()
@@ -557,7 +644,7 @@ fn process_form_contracts_leave_the_placeholder_to_the_custodian_and_refuse_name
             handle,
             origin,
             variable,
-            rtkd_core::sandbox::SandboxRequest::new("/usr/bin/true"),
+            rtkd_core::sandbox::SandboxRequest::new(std::env::current_exe().unwrap()),
         )
     };
     let a = plan("https://service.example", "API_KEY").unwrap();

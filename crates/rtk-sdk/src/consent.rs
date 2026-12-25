@@ -8,13 +8,30 @@ use rtk_types::{Outcome, PrincipalId, SpaceId, ThreadId};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Ctx;
-use crate::error::{Result, SdkError};
+use crate::error::{NotifyRefused, Result, SdkError};
 use crate::facts;
 use crate::space::SpaceRecord;
 use crate::store::kind;
 
 pub(crate) const PUBLISHED_CONTROL: &str = "rtk-sdk.contact-consent";
 pub(crate) const PUBLISHED: &str = "published-contact-consent";
+/// The actions a space projection speaks about: how its members reach the publisher (§12.9).
+const PUBLISHED_ACTIONS: [ConsentAction; 5] = [
+    ConsentAction::Contact,
+    ConsentAction::Dispatch,
+    ConsentAction::Wake,
+    ConsentAction::Mention,
+    ConsentAction::ReplyNotification,
+];
+
+fn concerns(scope: rtk_proto::ConsentScope, space: SpaceId) -> bool {
+    match scope {
+        rtk_proto::ConsentScope::Global => true,
+        rtk_proto::ConsentScope::Space(named) | rtk_proto::ConsentScope::Thread(named, _) => {
+            named == space
+        }
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct ContactProjection {
@@ -31,30 +48,38 @@ impl crate::Endpoint {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             if !record.policy.policy.notify_allowed {
-                return Err(Outcome::PolicyDenied.into());
+                return Err(SdkError::NotifyRefused(NotifyRefused::Space));
             }
-            if !record.policy.holds(ctx.principal()?, "read") {
-                return Err(Outcome::PolicyDenied.into());
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
+                return Err(SdkError::NotifyRefused(NotifyRefused::Unreadable));
             }
             let mut world = world(ctx, &record, ctx.principal()?, None)?;
-            world.destination = Some(platform);
+            let accepted = evaluate(ctx, ConsentAction::SpacePosture, &world)?.is_allow();
+            world.destination = Some(platform.clone());
             if !evaluate(ctx, ConsentAction::SpacePosture, &world)?.is_allow() {
-                return Err(Outcome::PolicyDenied.into());
+                let agent =
+                    ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Agent;
+                return Err(SdkError::NotifyRefused(match (accepted, agent) {
+                    (false, _) => NotifyRefused::Posture,
+                    (true, true) => NotifyRefused::AgentDestination(platform),
+                    (true, false) => NotifyRefused::Destination(platform),
+                }));
             }
             Ok(())
         })
         .await
     }
-    /// Deliberately publish only the caller's contact rules and contact operator policy.
-    /// Unpublished rules for every other action remain local (§12.9).
+    /// Deliberately publish into `space` the caller's rules about reaching it there, and its
+    /// operator policy, replacing what it published before. Rules of any other action, and rules
+    /// that name another space, remain local (§12.9).
     pub async fn publish_contact_consent(&self, space: SpaceId) -> Result<crate::OutboxId> {
         self.run_changed(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             let (mut manifest, policy) = crate::ops::consent_config(ctx.tx)?;
             if let Some(manifest) = &mut manifest {
-                manifest
-                    .rules
-                    .retain(|rule| rule.action() == ConsentAction::Contact);
+                manifest.rules.retain(|rule| {
+                    PUBLISHED_ACTIONS.contains(&rule.action()) && concerns(rule.scope(), space)
+                });
             }
             let principal = ctx.principal()?;
             let key = rtk_codec::to_vec(&(space, principal))?;
@@ -102,6 +127,23 @@ impl crate::Endpoint {
         })
         .await
     }
+
+    /// Every standing allowance of this principal's consent manifest, with the flags of
+    /// `rtk consent ls` (§12.9). The private manifest is its owner's to read.
+    pub async fn standing_allowances(
+        &self,
+    ) -> Result<Vec<rtk_explain::consent::StandingAllowance>> {
+        self.run(|ctx| {
+            let Some(manifest) = crate::ops::consent_config(ctx.tx)?.0 else {
+                return Ok(Vec::new());
+            };
+            let mut replaced = crate::identity_bindings::replaced_manifests(ctx)?;
+            replaced.retain(|previous| previous.version < manifest.version);
+            rtk_explain::consent::list(&manifest, &replaced, ctx.now)
+                .map_err(|error| SdkError::Outcome(error.0))
+        })
+        .await
+    }
 }
 
 pub(crate) fn apply_published(
@@ -114,10 +156,9 @@ pub(crate) fn apply_published(
     if projection.principal != sender
         || projection.manifest.as_ref().is_some_and(|manifest| {
             manifest.principal != sender
-                || manifest
-                    .rules
-                    .iter()
-                    .any(|rule| rule.action() != ConsentAction::Contact)
+                || manifest.rules.iter().any(|rule| {
+                    !PUBLISHED_ACTIONS.contains(&rule.action()) || !concerns(rule.scope(), space)
+                })
         })
     {
         return Err(Outcome::PolicyDenied.into());
@@ -176,17 +217,40 @@ pub(crate) fn world(
     sender: PrincipalId,
     thread: Option<ThreadId>,
 ) -> Result<rtk_policy::ConsentWorld> {
-    let sender_org = facts::load(ctx.tx, sender)?.map(|f| f.credential.statement.org);
+    let credential = facts::load(ctx.tx, sender)?.map(|f| f.credential.statement);
     Ok(rtk_policy::ConsentWorld {
         sender: Some(sender),
-        sender_org,
+        sender_roles: named_roles(ctx, sender)?,
+        sender_org: credential.as_ref().map(|c| c.org),
+        sender_kind: credential.as_ref().map(|c| c.kind),
         space: Some(record.space),
         thread,
         shared_space: true,
-        sender_rights: record.policy.rights_of(sender),
+        sender_rights: record.policy.rights_at(sender, ctx.now),
         space_confidentiality: Some(record.policy.policy.confidentiality),
         ..Default::default()
     })
+}
+
+/// The roles that this principal's own rules name and `sender` holds.
+pub(crate) fn named_roles(
+    ctx: &Ctx<'_>,
+    sender: PrincipalId,
+) -> Result<std::collections::BTreeSet<(SpaceId, String)>> {
+    let mut held = std::collections::BTreeSet::new();
+    let Some(manifest) = crate::ops::consent_config(ctx.tx)?.0 else {
+        return Ok(held);
+    };
+    for rule in &manifest.rules {
+        if let rtk_proto::ConsentSubject::Role { space, role } = rule.subject()
+            && let Some(record) = crate::space::find(ctx.tx, *space)?
+            && crate::governance::current_role(ctx, &record, role)?
+                .is_some_and(|role| role.holders.contains(&sender))
+        {
+            held.insert((*space, role.clone()));
+        }
+    }
+    Ok(held)
 }
 
 /// Evaluate `action` by `sender` in `record`'s space under this principal's consent.

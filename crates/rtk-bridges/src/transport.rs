@@ -18,17 +18,83 @@ pub trait BoundUseAuthorizer: Send + Sync {
         request: &Request,
         effect: Option<&EffectPermit>,
     ) -> impl Future<Output = Result<UseCall>> + Send;
+    /// Publish the custodian-signed use-ledger record of a finished use to the secret's
+    /// space (PRD §7.11). The default has nowhere to publish.
+    fn record_use(
+        &self,
+        ledger: rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = ledger;
+        async { Ok(()) }
+    }
+    /// Publish the record of a verification use that found no valid signature. Whoever knows a
+    /// callback's URL can cause one, so an endpoint may gather them before it tells the space.
+    fn record_rejection(
+        &self,
+        ledger: rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        self.record_use(ledger)
+    }
 }
-/// Native platform client over the custodian's authenticated local socket. This object
-/// contains a client token for IPC and a SecretHandleId at call time, never provider values.
-pub struct CustodianPlatform<A> {
+/// How an endpoint reaches its custodian's gate: the authenticated local socket of a
+/// separately run custodian, or the supervisor's channel to the managed custodian child.
+pub trait Gate: Send + Sync {
+    fn call(&self, call: GateCall) -> impl Future<Output = Result<GateAnswer>> + Send;
+}
+impl<A: BoundUseAuthorizer + ?Sized> BoundUseAuthorizer for Arc<A> {
+    fn authorize_bound(
+        &self,
+        handle: SecretHandleId,
+        profile: &Profile,
+        request: &Request,
+        effect: Option<&EffectPermit>,
+    ) -> impl Future<Output = Result<UseCall>> + Send {
+        (**self).authorize_bound(handle, profile, request, effect)
+    }
+    fn record_use(
+        &self,
+        ledger: rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        (**self).record_use(ledger)
+    }
+    fn record_rejection(
+        &self,
+        ledger: rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        (**self).record_rejection(ledger)
+    }
+}
+impl<G: Gate + ?Sized> Gate for Arc<G> {
+    fn call(&self, call: GateCall) -> impl Future<Output = Result<GateAnswer>> + Send {
+        (**self).call(call)
+    }
+}
+/// The custodian's authenticated use socket. The token is for IPC only.
+pub struct SocketGate {
     socket: PathBuf,
     token: Arc<rtk_ipc::ClientToken>,
+}
+impl SocketGate {
+    pub fn new(socket: PathBuf, token: Arc<rtk_ipc::ClientToken>) -> Self {
+        Self { socket, token }
+    }
+}
+impl Gate for SocketGate {
+    async fn call(&self, call: GateCall) -> Result<GateAnswer> {
+        rtk_custodian::serve::gate(&self.socket, &self.token, &call)
+            .await
+            .map_err(crate::error::mapped)
+    }
+}
+/// Native platform client over the custodian's gate. This object contains a gate and a
+/// SecretHandleId at call time, never provider values.
+pub struct CustodianPlatform<A, G = SocketGate> {
+    gate: G,
     origin: rtk_net::Origin,
     profile: Profile,
     authorizer: A,
 }
-impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
+impl<A: BoundUseAuthorizer> CustodianPlatform<A, SocketGate> {
     pub fn new(
         socket: PathBuf,
         token: Arc<rtk_ipc::ClientToken>,
@@ -36,9 +102,13 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
         profile: Profile,
         authorizer: A,
     ) -> Self {
+        Self::with_gate(SocketGate::new(socket, token), origin, profile, authorizer)
+    }
+}
+impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
+    pub fn with_gate(gate: G, origin: rtk_net::Origin, profile: Profile, authorizer: A) -> Self {
         Self {
-            socket,
-            token,
+            gate,
             origin,
             profile,
             authorizer,
@@ -83,24 +153,57 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
         }
         let answer = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            rtk_custodian::serve::gate(&self.socket, &self.token, &GateCall::Use(Box::new(call))),
+            self.gate.call(GateCall::Use(Box::new(call))),
         )
         .await
-        .map_err(|_| crate::Error(Outcome::OutcomeUnknown { reason: None }))?
-        .map_err(crate::error::mapped)?;
+        .map_err(|_| crate::Error(Outcome::OutcomeUnknown { reason: None }))??;
         match answer {
-            GateAnswer::Use(answer) => match answer.result {
-                rtk_proto::UseResult::Done { output, .. } => {
-                    Output::decode(&output).map_err(crate::error::mapped)
+            GateAnswer::Use(answer) => {
+                let result = match answer.result {
+                    rtk_proto::UseResult::Done { output, .. } => {
+                        Output::decode(&output).map_err(crate::error::mapped)
+                    }
+                    rtk_proto::UseResult::Refused(o) => Err(o.into()),
+                };
+                if let Some(ledger) = answer.ledger {
+                    // The use happened or was refused on the record; if that record cannot be
+                    // published the caller cannot know what the space was told.
+                    let rejected = request.operation() == "verify"
+                        && !result
+                            .as_ref()
+                            .is_ok_and(|(_, body)| valid(body) == Some(true));
+                    let recorded = if rejected {
+                        self.authorizer.record_rejection(ledger).await
+                    } else {
+                        self.authorizer.record_use(ledger).await
+                    };
+                    recorded.map_err(|_| crate::Error(Outcome::OutcomeUnknown { reason: None }))?;
                 }
-                rtk_proto::UseResult::Refused(o) => Err(o.into()),
-            },
+                result
+            }
             GateAnswer::Refused(o) => Err(o.into()),
             _ => Err(Outcome::Malformed.into()),
         }
     }
 }
-impl<A: BoundUseAuthorizer> PlatformTransport for CustodianPlatform<A> {
+/// What a verification use answered of the signature it was asked about.
+fn valid(body: &[u8]) -> Option<bool> {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()?
+        .get("valid")?
+        .as_bool()
+}
+impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
+    /// Whether the custodian finds the signature in `request`, a verification use, valid.
+    pub(crate) async fn verdict(&self, handle: SecretHandleId, request: Request) -> Result<bool> {
+        let (status, bytes) = self.use_bound(handle, request, None).await?;
+        match valid(&bytes) {
+            Some(valid) if status == 200 => Ok(valid),
+            _ => Err(Outcome::TargetUnavailable.into()),
+        }
+    }
+}
+impl<A: BoundUseAuthorizer, G: Gate> PlatformTransport for CustodianPlatform<A, G> {
     fn origin(&self) -> &str {
         self.origin.as_str()
     }
@@ -166,13 +269,23 @@ impl<A: BoundUseAuthorizer> PlatformTransport for CustodianPlatform<A> {
 
 /// Non-secret session continuation. Persist it only after committing the event's SDK receipt.
 /// Slack acknowledgments are sent by the next poll, after the caller has persisted that receipt.
+pub enum Session {
+    /// Nothing new.
+    Quiet,
+    /// The connection's own position moved with nothing to take in.
+    Position(rtk_custodian::adapter::platform::Cursor),
+    /// The platform ended the session for good: its position is forgotten and the next read
+    /// starts a new one.
+    Ended,
+    Event(SessionEvent),
+}
 pub struct SessionEvent {
     /// A refused event still carries its acknowledgment/cursor and must be advanced.
     pub event: Result<crate::ingest::VerifiedEvent>,
     pub acknowledge: Option<String>,
     pub cursor: Option<rtk_custodian::adapter::platform::Cursor>,
 }
-impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
+impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
     pub async fn receive(
         &self,
         handle: SecretHandleId,
@@ -180,7 +293,7 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
         acknowledge: Option<String>,
         resume: Option<rtk_custodian::adapter::platform::Cursor>,
         now: rtk_types::Timestamp,
-    ) -> Result<Option<SessionEvent>> {
+    ) -> Result<Session> {
         let (status, bytes) = self
             .use_bound(
                 handle,
@@ -201,9 +314,18 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
             "discord" => Platform::Discord,
             _ => return Err(Outcome::CapabilityAbsent.into()),
         };
-        let empty = json.get("event").is_none_or(serde_json::Value::is_null);
-        if empty {
-            return Ok(None);
+        let cursor = json
+            .get("cursor")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(crate::error::malformed)?;
+        if json.get("invalid_session") == Some(&serde_json::Value::Bool(true)) {
+            return Ok(Session::Ended);
+        }
+        if json.get("event").is_none_or(serde_json::Value::is_null) {
+            return Ok(cursor.map_or(Session::Quiet, Session::Position));
         }
         let event = crate::ingest::connection_event(
             platform,
@@ -218,25 +340,20 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
             .get("acknowledge")
             .and_then(|v| v.as_str())
             .map(str::to_owned);
-        let cursor = json
-            .get("cursor")
-            .filter(|v| !v.is_null())
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(crate::error::malformed)?;
-        Ok(Some(SessionEvent {
+        Ok(Session::Event(SessionEvent {
             event,
             acknowledge,
             cursor,
         }))
     }
 }
-pub struct AuthenticatedFiles<'a, A> {
-    pub transport: &'a CustodianPlatform<A>,
+pub struct AuthenticatedFiles<'a, A, G = SocketGate> {
+    pub transport: &'a CustodianPlatform<A, G>,
     pub credential: SecretHandleId,
 }
-impl<A: BoundUseAuthorizer> crate::ingest::AttachmentSource for AuthenticatedFiles<'_, A> {
+impl<A: BoundUseAuthorizer, G: Gate> crate::ingest::AttachmentSource
+    for AuthenticatedFiles<'_, A, G>
+{
     async fn fetch(
         &self,
         file: &crate::ingest::IncomingFile,
@@ -282,7 +399,7 @@ pub struct MailboxEvent {
     pub uid_validity: u32,
 }
 #[cfg(feature = "email")]
-impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
+impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
     pub async fn receive_mail(
         &self,
         handle: SecretHandleId,
@@ -344,178 +461,22 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
     }
 }
 
-/// Commit every event's SDK receipt before persisting `next_cursor` and polling again.
-pub struct PollBatch {
-    pub events: Vec<crate::ingest::VerifiedEvent>,
-    pub next_cursor: String,
-    /// Typed per-event refusals; they do not hold the batch cursor back.
-    pub skipped: Vec<Outcome>,
-}
-impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
-    pub async fn poll(
-        &self,
-        handle: SecretHandleId,
-        source: &str,
-        namespace: &str,
-        cursor: Option<String>,
-        now: rtk_types::Timestamp,
-    ) -> Result<PollBatch> {
-        let platform = match self.profile.platform.as_str() {
-            "matrix" => Platform::Matrix,
-            "telegram" => Platform::Telegram,
-            _ => return Err(Outcome::CapabilityAbsent.into()),
-        };
-        platform.require(Some(handle))?;
-        let (status, bytes) = self
-            .use_bound(
-                handle,
-                Request::Poll {
-                    cursor: cursor.clone(),
-                },
-                None,
-            )
-            .await?;
-        if status != 200 {
-            return Err(Outcome::TargetUnavailable.into());
-        }
-        let json: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(crate::error::malformed)?;
-        let mut events = vec![];
-        let mut skipped = vec![];
-        let next_cursor = if platform == Platform::Matrix {
-            let next = json
-                .get("next_batch")
-                .and_then(|v| v.as_str())
-                .ok_or(crate::Error(Outcome::Malformed))?
-                .to_owned();
-            if let Some(rooms) = json.pointer("/rooms/join").and_then(|v| v.as_object()) {
-                for (room, state) in rooms {
-                    if let Some(items) =
-                        state.pointer("/timeline/events").and_then(|v| v.as_array())
-                    {
-                        for item in items {
-                            let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                            if kind == "m.room.encrypted" {
-                                skipped.push(Outcome::CapabilityAbsent);
-                                continue;
-                            }
-                            if kind != "m.room.message"
-                                || item
-                                    .pointer("/content/org.ratatoskr.bridge")
-                                    .and_then(|v| v.as_bool())
-                                    == Some(true)
-                                || item.get("sender").and_then(|v| v.as_str())
-                                    == Some(&self.profile.account)
-                            {
-                                continue;
-                            }
-                            let parsed = (|| -> Result<crate::ingest::VerifiedEvent> {
-                                let mut event = item.clone();
-                                event["bridge_workspace"] = namespace.into();
-                                event["room_id"] = room.as_str().into();
-                                if let Some(uri) =
-                                    item.pointer("/content/url").and_then(|v| v.as_str())
-                                {
-                                    let (server, id) = uri
-                                        .strip_prefix("mxc://")
-                                        .and_then(|s| s.split_once('/'))
-                                        .ok_or(crate::Error(Outcome::Malformed))?;
-                                    let enc = |s: &str| {
-                                        url::form_urlencoded::byte_serialize(s.as_bytes())
-                                            .collect::<String>()
-                                    };
-                                    event["attachments"] = serde_json::json!([{"url":format!("{}/_matrix/client/v1/media/download/{}/{}",self.origin.as_str(),enc(server),enc(id)),"name":item.pointer("/content/body"),"content_type":item.pointer("/content/info/mimetype")}]);
-                                }
-                                crate::ingest::connection_event(platform, source, event, None, now)
-                            })();
-                            match parsed {
-                                Ok(event) => events.push(event),
-                                Err(error) => skipped.push(error.0),
-                            }
-                            if events.len() > 128 {
-                                return Err(Outcome::Overloaded.into());
-                            }
-                        }
-                    }
-                }
-            }
-            next
-        } else {
-            if json.get("ok") != Some(&serde_json::Value::Bool(true)) {
-                return Err(Outcome::TargetUnavailable.into());
-            }
-            let items = json
-                .get("result")
-                .and_then(|v| v.as_array())
-                .ok_or(crate::Error(Outcome::Malformed))?;
-            if items.len() > 16 {
-                return Err(Outcome::Overloaded.into());
-            }
-            let mut next = cursor
-                .as_deref()
-                .unwrap_or("0")
-                .parse::<u64>()
-                .map_err(crate::error::malformed)?;
-            for item in items {
-                let id = item
-                    .get("update_id")
-                    .and_then(|v| v.as_u64())
-                    .ok_or(crate::Error(Outcome::Malformed))?;
-                next = next.max(id.checked_add(1).ok_or(crate::Error(Outcome::Malformed))?);
-                let message = item
-                    .get("message")
-                    .or_else(|| item.pointer("/callback_query/message"));
-                let Some(message) = message else {
-                    continue;
-                };
-                if item
-                    .pointer("/callback_query/from/is_bot")
-                    .or_else(|| message.pointer("/from/is_bot"))
-                    .and_then(|v| v.as_bool())
-                    == Some(true)
-                {
-                    continue;
-                }
-                let parsed = (|| -> Result<crate::ingest::VerifiedEvent> {
-                    let mut event = item.clone();
-                    event["bridge_workspace"] = namespace.into();
-                    let document = message.get("document").or_else(|| {
-                        message
-                            .get("photo")
-                            .and_then(|v| v.as_array())
-                            .and_then(|v| v.last())
-                    });
-                    if let Some(file) = document {
-                        let id = file
-                            .get("file_id")
-                            .and_then(|v| v.as_str())
-                            .ok_or(crate::Error(Outcome::Malformed))?;
-                        event["attachments"] = serde_json::json!([{"url":format!("https://telegram.invalid/file/{}",url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()),"name":file.get("file_name").and_then(|v|v.as_str()).unwrap_or("attachment"),"content_type":file.get("mime_type").and_then(|v|v.as_str()).unwrap_or("application/octet-stream")}]);
-                    }
-                    crate::ingest::connection_event(platform, source, event, None, now)
-                })();
-                match parsed {
-                    Ok(event) => events.push(event),
-                    Err(error) => skipped.push(error.0),
-                }
-            }
-            next.to_string()
-        };
-        Ok(PollBatch {
-            events,
-            next_cursor,
-            skipped,
-        })
-    }
-}
+mod poll;
+pub use poll::{Known, PollBatch};
 
 #[cfg(feature = "sms")]
-impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
+impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
     /// Twilio does not timestamp its request signature. Verify the exact configured callback
     /// URL/form, then fetch the message over authenticated TLS to check its creation time and
     /// sender. An old signed request cannot become a new event after dedup retention expires.
+    ///
+    /// `self` reads the message and `verify` judges the signature: they are two uses of one
+    /// credential whose creator fixes different routing for each (the sending number, and the
+    /// callback URL the signature covers).
+    #[allow(clippy::too_many_arguments)]
     pub async fn verify_twilio(
         &self,
+        verify: &Self,
         handle: SecretHandleId,
         source: &str,
         url: String,
@@ -540,27 +501,27 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
         };
         let sid = get("MessageSid")?;
         crate::store::check_id(&sid)?;
-        let (status, bytes) = self
-            .use_bound(
+        if !verify
+            .verdict(
                 handle,
                 Request::VerifyTwilio {
                     url,
                     form,
                     signature,
                 },
-                None,
             )
-            .await?;
-        let result: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(crate::error::malformed)?;
-        if status != 200 || result.get("valid") != Some(&serde_json::Value::Bool(true)) {
+            .await?
+        {
             return Err(Outcome::SignatureInvalid.into());
         }
         let (status, bytes) = self
             .use_bound(handle, Request::TwilioMessage { sid: sid.clone() }, None)
             .await?;
-        if status != 200 {
-            return Err(Outcome::SignatureInvalid.into());
+        match status {
+            200 => {}
+            // Signed by the account and unknown to it: not a message this account received.
+            404 => return Err(Outcome::SignatureInvalid.into()),
+            _ => return Err(Outcome::TargetUnavailable.into()),
         }
         let message: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(crate::error::malformed)?;
@@ -595,5 +556,224 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
         }
         let json = serde_json::json!({"data":{"payload":{"id":sid,"messaging_profile_id":self.profile.account,"from":{"phone_number":get("From")?},"text":get("Body")?,"media":media}}});
         crate::ingest::twilio_event(source, json)
+    }
+}
+
+/// Where a bound connection last left off, per attachment: the acknowledgment the next socket
+/// read sends, the mailbox position, or the poll cursor. Written only after the SDK holds the
+/// receipts of everything before it.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Position {
+    acknowledge: Option<String>,
+    resume: Option<rtk_custodian::adapter::platform::Cursor>,
+    poll: Option<String>,
+    mail: Option<(u32, u32)>,
+}
+pub enum Progress {
+    None,
+    Socket {
+        acknowledge: Option<String>,
+        resume: Option<rtk_custodian::adapter::platform::Cursor>,
+    },
+    /// The session cannot be resumed: its position is forgotten.
+    Ended,
+    /// Where the next poll starts, or nowhere in particular.
+    Poll(Option<String>),
+    Mail(u32, u32),
+}
+
+/// The outbound-connected inbound transports of a platform (PRD §17.6 platform table): Slack
+/// Socket Mode and the Discord gateway, IMAP mailbox reads, and Matrix and Telegram polling,
+/// each a bound use of the bridge's own credential through the custodian.
+pub struct CustodianInbound<A, G = SocketGate> {
+    pub transport: Arc<CustodianPlatform<A, G>>,
+    pub credential: SecretHandleId,
+    pub store: crate::store::BridgeStore,
+    pub clock: Arc<dyn rtk_env::Clock>,
+}
+impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
+    async fn position(&self, registration: &crate::registration::Registration) -> Result<Position> {
+        Ok(self
+            .store
+            .get(crate::store::key(
+                "inbound-position",
+                &crate::inbound::source_of(registration),
+            )?)
+            .await?
+            .unwrap_or_default())
+    }
+}
+impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for CustodianInbound<A, G> {
+    type Ack = Progress;
+    async fn next(
+        &self,
+        registration: &crate::registration::Registration,
+    ) -> Result<Vec<(Result<crate::inbound::Inbound>, Progress)>> {
+        use crate::inbound::Inbound;
+        let config = registration.config();
+        let position = self.position(registration).await?;
+        let source = crate::inbound::source_of(registration);
+        let now = self.clock.now();
+        match self.transport.profile.platform.as_str() {
+            "slack" | "discord" => {
+                let mut position = position;
+                loop {
+                    let read = self
+                        .transport
+                        .receive(
+                            self.credential,
+                            &source,
+                            position.acknowledge.clone(),
+                            position.resume.clone(),
+                            now,
+                        )
+                        .await?;
+                    return match read {
+                        Session::Quiet => Ok(Vec::new()),
+                        // Nothing to receipt: the position is kept at once, and read on.
+                        Session::Position(cursor) => {
+                            if position.resume.as_ref() == Some(&cursor) {
+                                return Ok(Vec::new());
+                            }
+                            position.resume = Some(cursor);
+                            self.commit_position(
+                                registration,
+                                vec![Progress::Socket {
+                                    acknowledge: position.acknowledge.clone(),
+                                    resume: position.resume.clone(),
+                                }],
+                            )
+                            .await?;
+                            continue;
+                        }
+                        // Discord asks a bot to wait before it identifies again: the next round
+                        // does.
+                        Session::Ended => {
+                            self.commit_position(registration, vec![Progress::Ended])
+                                .await?;
+                            Err(Outcome::TargetUnavailable.into())
+                        }
+                        Session::Event(session) => Ok(vec![(
+                            session.event.map(Inbound::Event),
+                            Progress::Socket {
+                                acknowledge: session.acknowledge,
+                                resume: session.cursor,
+                            },
+                        )]),
+                    };
+                }
+            }
+            "matrix" | "telegram" => {
+                let known_key = crate::store::key("poll-known", &source)?;
+                let before: poll::Known =
+                    self.store.get(known_key.clone()).await?.unwrap_or_default();
+                let mut known = before.clone();
+                // One bot's updates are read on the turn of any of its attachments.
+                let mut targets = std::collections::BTreeSet::new();
+                for id in self.store.attachments().await? {
+                    match crate::registration::Registration::open(self.store.clone(), id).await {
+                        Ok(held) if held.is_live(now).await => {
+                            targets.insert(held.config().target.clone());
+                        }
+                        Ok(_) | Err(crate::Error(Outcome::NotFound)) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                let batch = self
+                    .transport
+                    .poll(
+                        self.credential,
+                        &source,
+                        &config.namespace,
+                        &targets,
+                        position.poll.clone(),
+                        &mut known,
+                        now,
+                    )
+                    .await?;
+                // Kept before the position moves past the message that told of it.
+                if known != before {
+                    self.store.put(known_key, known).await?;
+                }
+                let mut items: Vec<_> = batch
+                    .events
+                    .into_iter()
+                    .map(|event| (Ok(Inbound::Event(event)), Progress::None))
+                    .chain(
+                        batch
+                            .skipped
+                            .into_iter()
+                            .map(|outcome| (Err(outcome.into()), Progress::None)),
+                    )
+                    .collect();
+                match items.last_mut() {
+                    Some(last) => last.1 = Progress::Poll(batch.next_cursor),
+                    // Nothing to receipt: the cursor can move at once.
+                    None if position.poll != batch.next_cursor => {
+                        self.commit_position(registration, vec![Progress::Poll(batch.next_cursor)])
+                            .await?;
+                    }
+                    None => {}
+                }
+                Ok(items)
+            }
+            #[cfg(feature = "email")]
+            "email" => {
+                let (after, validity) = position.mail.map_or((0, None), |(uid, v)| (uid, Some(v)));
+                Ok(self
+                    .transport
+                    .receive_mail(self.credential, "INBOX".into(), after, validity, false)
+                    .await?
+                    .into_iter()
+                    .map(|mail| {
+                        let progress = Progress::Mail(mail.uid, mail.uid_validity);
+                        (Ok(Inbound::Mail(mail)), progress)
+                    })
+                    .collect())
+            }
+            _ => Err(Outcome::CapabilityAbsent.into()),
+        }
+    }
+    async fn commit(
+        &self,
+        registration: &crate::registration::Registration,
+        acks: Vec<Progress>,
+    ) -> Result<()> {
+        self.commit_position(registration, acks).await
+    }
+}
+impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
+    async fn commit_position(
+        &self,
+        registration: &crate::registration::Registration,
+        acks: Vec<Progress>,
+    ) -> Result<()> {
+        let mut position = self.position(registration).await?;
+        for ack in acks {
+            match ack {
+                Progress::None => {}
+                Progress::Ended => {
+                    position.acknowledge = None;
+                    position.resume = None;
+                }
+                Progress::Socket {
+                    acknowledge,
+                    resume,
+                } => {
+                    position.acknowledge = acknowledge;
+                    if resume.is_some() {
+                        position.resume = resume;
+                    }
+                }
+                Progress::Poll(cursor) => position.poll = cursor,
+                Progress::Mail(uid, validity) => position.mail = Some((uid, validity)),
+            }
+        }
+        self.store
+            .put(
+                crate::store::key("inbound-position", &crate::inbound::source_of(registration))?,
+                position,
+            )
+            .await
     }
 }

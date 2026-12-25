@@ -4,7 +4,7 @@ use crate::endpoint::{Ctx, Endpoint};
 use crate::{Result, SdkError};
 use rtk_crypto::{AttachmentOpener, AttachmentSealer, CHUNK_SIZE, SEALED_CHUNK_SIZE};
 use rtk_proto::Attachment;
-use rtk_types::{MessageRef, Outcome, SpaceId};
+use rtk_types::{HasOutcome, MessageRef, Outcome, SpaceId};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom, Write};
 use zeroize::Zeroizing;
@@ -42,33 +42,47 @@ pub trait BlobTransport: Send + Sync {
 /// Uploaded attachment ready for exactly one space. Its key cannot be logged or serialized;
 /// moving it into `Compose.attachments` puts the key only in the sealed message body.
 pub struct PreparedAttachment {
+    pub(crate) source: Option<MessageRef>,
     pub(crate) space: SpaceId,
     pub(crate) attachment: Attachment,
 }
 impl PreparedAttachment {
+    /// The attachment of `source` as it is, for a copy inside the same space (§7.3).
+    pub(crate) fn shared(source: MessageRef, attachment: &Attachment) -> Self {
+        copy_prepared(&Self {
+            source: Some(source),
+            space: source.space,
+            attachment: Attachment {
+                name: attachment.name.clone(),
+                media_type: attachment.media_type.clone(),
+                size: attachment.size,
+                sealed: rtk_crypto::SealedAttachment {
+                    key: rtk_crypto::AttachmentKey::from_bytes(
+                        *attachment.sealed.key.expose_secret(),
+                    ),
+                    ciphertext_hash: attachment.sealed.ciphertext_hash,
+                },
+            },
+        })
+    }
     /// Non-secret metadata for presentation.
     pub fn info(&self) -> AttachmentInfo {
         AttachmentInfo::of(&self.attachment)
     }
 }
-/// Attachment metadata, without its key.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AttachmentInfo {
-    pub name: String,
-    pub media_type: String,
-    pub size: u64,
-    pub ciphertext_hash: [u8; 32],
-}
-impl AttachmentInfo {
-    pub(crate) fn of(value: &Attachment) -> Self {
-        Self {
-            name: value.name.clone(),
-            media_type: value.media_type.clone(),
-            size: value.size,
-            ciphertext_hash: value.sealed.ciphertext_hash,
-        }
+pub use rtk_delivery::AttachmentInfo;
+
+fn validate_metadata(name: &str, media_type: &str) -> Result<()> {
+    if name.len() > 255
+        || media_type.len() > 255
+        || name.chars().any(char::is_control)
+        || media_type.chars().any(char::is_control)
+    {
+        return Err(Outcome::Malformed.into());
     }
+    Ok(())
 }
+
 fn io_error(_: std::io::Error) -> SdkError {
     Outcome::TargetUnavailable.into()
 }
@@ -82,6 +96,41 @@ fn fill(reader: &mut impl Read, buffer: &mut [u8]) -> Result<usize> {
         used += count;
     }
     Ok(used)
+}
+
+/// The length the last chunk of an attachment is padded to, with zeros (§5): `tail` bytes of it
+/// end the `size` bytes of content. Buckets divide the chunk, so padding never adds a chunk.
+fn padded_tail(size: u64, tail: usize, buckets: &[u32]) -> Result<usize> {
+    let size = usize::try_from(size).map_err(|_| SdkError::Outcome(Outcome::Overloaded))?;
+    let padded = rtk_proto::SizeBucket::choose(size, buckets)
+        .and_then(|bucket| usize::try_from(bucket.0).ok())
+        .ok_or(SdkError::Outcome(Outcome::Overloaded))?;
+    Ok(tail + (padded - size))
+}
+
+/// How many bytes of content the last chunk of an attachment of `size` bytes holds.
+fn tail(size: u64) -> usize {
+    match size {
+        0 => 0,
+        size => ((size - 1) % CHUNK_SIZE as u64) as usize + 1,
+    }
+}
+
+/// Whether the last sealed chunk can hold its content: that many bytes, and padding.
+fn last_chunk_fits(size: u64, sealed: usize) -> bool {
+    (tail(size) + 16..=SEALED_CHUNK_SIZE).contains(&sealed)
+}
+
+/// Take the padding off the opened last chunk.
+fn unpad(mut plain: Zeroizing<Vec<u8>>, size: u64) -> Result<Zeroizing<Vec<u8>>> {
+    if plain
+        .get(tail(size)..)
+        .is_none_or(|rest| rest.iter().any(|byte| *byte != 0))
+    {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    plain.truncate(tail(size));
+    Ok(plain)
 }
 
 const CACHE: &str = "attachment-ciphertext-cache";
@@ -101,7 +150,7 @@ fn cache_key(message: MessageRef, attachment: usize) -> Result<Vec<u8>> {
 
 fn read_gate(ctx: &mut Ctx<'_>, message: MessageRef) -> Result<std::result::Result<(), Outcome>> {
     let space = crate::space::load(ctx.tx, message.space)?;
-    if !space.policy.holds(ctx.principal()?, "read") {
+    if !space.policy.holds_at(ctx.principal()?, "read", ctx.now) {
         return Ok(Err(Outcome::NotVisible));
     }
     crate::dispatch::retention_gate(ctx, message)
@@ -215,12 +264,12 @@ impl Endpoint {
                 let bytes = blobs
                     .get(message.space, selected.sealed.ciphertext_hash, index)
                     .await?;
-                let expected = if chunk + 1 == count {
-                    (selected.size - chunk * CHUNK_SIZE as u64) as usize + 16
+                let fits = if chunk + 1 == count {
+                    last_chunk_fits(selected.size, bytes.len())
                 } else {
-                    SEALED_CHUNK_SIZE
+                    bytes.len() == SEALED_CHUNK_SIZE
                 };
-                if bytes.len() != expected {
+                if !fits {
                     return Err(Outcome::HeaderMismatch.into());
                 }
                 hash.update(&bytes);
@@ -304,20 +353,18 @@ impl Endpoint {
         max_bytes: u64,
         blobs: &B,
     ) -> Result<PreparedAttachment> {
-        if name.len() > 255
-            || media_type.len() > 255
-            || name.chars().any(char::is_control)
-            || media_type.chars().any(char::is_control)
-        {
-            return Err(Outcome::Malformed.into());
-        }
-        let sealer = self
+        validate_metadata(&name, &media_type)?;
+        let (sealer, buckets) = self
             .run(move |ctx| {
-                crate::space::require_sendable(&crate::space::load(ctx.tx, space)?)?;
-                Ok(AttachmentSealer::new(&mut *ctx.rng))
+                let record = crate::space::load(ctx.tx, space)?;
+                crate::space::require_sendable(&record)?;
+                Ok((
+                    AttachmentSealer::new(&mut *ctx.rng),
+                    record.policy.padding().to_vec(),
+                ))
             })
             .await?;
-        let (mut file, attachment, chunks) = self
+        let (file, attachment, chunks) = self
             .pool
             .submit(move || -> Result<_> {
                 let mut sealer = sealer;
@@ -333,6 +380,7 @@ impl Endpoint {
                     }
                     let following = fill(&mut reader, &mut next)?;
                     if following == 0 {
+                        let count = padded_tail(size, count, &buckets)?;
                         let (bytes, sealed) = sealer.seal_final(&current[..count])?;
                         file.write_all(&bytes).map_err(io_error)?;
                         file.seek(SeekFrom::Start(0)).map_err(io_error)?;
@@ -356,6 +404,8 @@ impl Endpoint {
                     file.write_all(&sealer.seal_chunk(&current[..count])?)
                         .map_err(io_error)?;
                     std::mem::swap(&mut current, &mut next);
+                    // What is left of the chunk before is not what the last one is padded with.
+                    current[following..].fill(0);
                     count = following;
                     chunks = chunks
                         .checked_add(1)
@@ -363,6 +413,29 @@ impl Endpoint {
                 }
             })?
             .await??;
+        self.upload(
+            space,
+            attachment.sealed.ciphertext_hash,
+            file,
+            chunks,
+            blobs,
+        )
+        .await?;
+        Ok(PreparedAttachment {
+            space,
+            attachment,
+            source: None,
+        })
+    }
+
+    async fn upload<B: BlobTransport>(
+        &self,
+        space: SpaceId,
+        hash: [u8; 32],
+        mut file: std::fs::File,
+        chunks: u32,
+        blobs: &B,
+    ) -> Result<()> {
         for index in 0..chunks {
             let (returned, bytes) = self
                 .pool
@@ -374,14 +447,139 @@ impl Endpoint {
                 })?
                 .await??;
             file = returned;
-            blobs
-                .put(space, attachment.sealed.ciphertext_hash, index, bytes)
-                .await?;
+            blobs.put(space, hash, index, bytes).await?;
         }
-        blobs
-            .seal(space, attachment.sealed.ciphertext_hash, chunks)
+        blobs.seal(space, hash, chunks).await?;
+        Ok(())
+    }
+
+    /// Copy a stored attachment into a new message of the same space (§7.9): the original's
+    /// complete STREAM is authenticated chunk by chunk while it is resealed under a fresh key, so
+    /// the copy shares no key or ciphertext with its source and burns independently of it. Only
+    /// one plaintext chunk is resident. The prepared copy carries its source into the new
+    /// message's lineage, inheriting burn and retention classes (§6.6, §8.8). Copying into another
+    /// space is a managed derivative and goes through a cross-post, never this path.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn copy_stored_attachment<B: BlobTransport>(
+        &self,
+        source: MessageRef,
+        index: usize,
+        destination: SpaceId,
+        name: String,
+        media_type: String,
+        max_bytes: u64,
+        blobs: &B,
+    ) -> Result<PreparedAttachment> {
+        validate_metadata(&name, &media_type)?;
+        if source.space != destination {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let (original, once, sealer, buckets) = self
+            .run_changed(move |ctx| {
+                let (original, once) = match attachment(ctx, source, index)? {
+                    Ok(original) => original,
+                    Err(outcome) => return Ok(Err(outcome)),
+                };
+                if original.size > max_bytes {
+                    return Ok(Err(Outcome::Overloaded));
+                }
+                // An in-space copy is a quote of the attachment: the author's quote policy and
+                // any published narrowing apply (§6.7, §12.9).
+                let held = crate::receive::held(ctx.tx, source)?;
+                let body = crate::receive::held_body(ctx.tx, &held)?;
+                crate::derivation::quote_consent(ctx, source, held.sender, &body)?;
+                let record = crate::space::load(ctx.tx, destination)?;
+                crate::space::require_sendable(&record)?;
+                Ok(Ok((
+                    original,
+                    once,
+                    AttachmentSealer::new(&mut *ctx.rng),
+                    record.policy.padding().to_vec(),
+                )))
+            })
+            .await?
+            .map_err(SdkError::Outcome)?;
+        if once {
+            self.dispatch_part(
+                source,
+                u64::try_from(index)
+                    .ok()
+                    .and_then(|index| index.checked_add(1))
+                    .ok_or(SdkError::Outcome(Outcome::Malformed))?,
+            )
             .await?;
-        Ok(PreparedAttachment { space, attachment })
+        }
+        let hash = original.sealed.ciphertext_hash;
+        let size = original.size;
+        let chunks = u32::try_from(size.max(1).div_ceil(CHUNK_SIZE as u64))
+            .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+        let mut opener = AttachmentOpener::new(&original.sealed.key, hash);
+        let mut sealer = sealer;
+        let mut file = self
+            .pool
+            .submit(|| tempfile::tempfile().map_err(io_error))?
+            .await??;
+        let mut sealed = None;
+        for chunk in 0..chunks {
+            let ciphertext = blobs.get(source.space, hash, chunk).await?;
+            let last = chunk + 1 == chunks;
+            let fits = if last {
+                last_chunk_fits(size, ciphertext.len())
+            } else {
+                ciphertext.len() == SEALED_CHUNK_SIZE
+            };
+            if !fits {
+                return Err(Outcome::HeaderMismatch.into());
+            }
+            if last {
+                let (returned, value) = self
+                    .pool
+                    .submit(move || -> Result<_> {
+                        let mut plain =
+                            unpad(Zeroizing::new(opener.open_final(&ciphertext)?), size)?;
+                        let padded = padded_tail(size, plain.len(), &buckets)?;
+                        plain.resize(padded, 0);
+                        let (bytes, value) = sealer.seal_final(&plain)?;
+                        file.write_all(&bytes).map_err(io_error)?;
+                        file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+                        Ok((file, value))
+                    })?
+                    .await??;
+                file = returned;
+                sealed = Some(value);
+                break;
+            }
+            let (returned, next_opener, next_sealer) = self
+                .pool
+                .submit(move || -> Result<_> {
+                    let plain = Zeroizing::new(opener.open_chunk(&ciphertext)?);
+                    file.write_all(&sealer.seal_chunk(&plain)?)
+                        .map_err(io_error)?;
+                    Ok((file, opener, sealer))
+                })?
+                .await??;
+            file = returned;
+            opener = next_opener;
+            sealer = next_sealer;
+        }
+        let sealed = sealed.ok_or(SdkError::Outcome(Outcome::HeaderMismatch))?;
+        // The source authenticated completely; it must still be readable before the copy is
+        // uploaded where other members can fetch it.
+        self.run_changed(move |ctx| read_gate(ctx, source))
+            .await?
+            .map_err(SdkError::Outcome)?;
+        self.upload(destination, sealed.ciphertext_hash, file, chunks, blobs)
+            .await?;
+        Ok(PreparedAttachment {
+            source: Some(source),
+            space: destination,
+            attachment: Attachment {
+                sealed,
+                size,
+                name,
+                media_type,
+            },
+        })
     }
 
     /// Retrieve and authenticate an attachment. No plaintext is returned until the final
@@ -411,15 +609,30 @@ impl Endpoint {
             self.dispatch_part(message, (index as u64).saturating_add(1))
                 .await?;
         }
-        let count = attachment.size.max(1).div_ceil(CHUNK_SIZE as u64);
-        let mut opener =
-            AttachmentOpener::new(&attachment.sealed.key, attachment.sealed.ciphertext_hash);
+        let plaintext = self
+            .fetch_sealed(message.space, &attachment.sealed, attachment.size, blobs)
+            .await?;
+        let visible = self.run_changed(move |ctx| read_gate(ctx, message)).await?;
+        visible.map_err(SdkError::Outcome)?;
+        Ok(plaintext)
+    }
+
+    /// Fetch what was sealed as one blob of `space`, with its complete STREAM authenticated.
+    pub(crate) async fn fetch_sealed<B: BlobTransport>(
+        &self,
+        space: SpaceId,
+        sealed: &rtk_crypto::SealedAttachment,
+        size: u64,
+        blobs: &B,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let count = size.max(1).div_ceil(CHUNK_SIZE as u64);
+        let mut opener = AttachmentOpener::new(&sealed.key, sealed.ciphertext_hash);
         let mut plaintext = Zeroizing::new(Vec::new());
         for index in 0..count {
             let bytes = blobs
                 .get(
-                    message.space,
-                    attachment.sealed.ciphertext_hash,
+                    space,
+                    sealed.ciphertext_hash,
                     u32::try_from(index).map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
                 )
                 .await?;
@@ -431,7 +644,7 @@ impl Endpoint {
                     .pool
                     .submit(move || opener.open_final(&bytes).map(Zeroizing::new))?
                     .await??;
-                plaintext.extend_from_slice(&last);
+                plaintext.extend_from_slice(&unpad(last, size)?);
                 break;
             }
             let (returned, bytes) = self
@@ -444,16 +657,18 @@ impl Endpoint {
             opener = returned;
             plaintext.extend_from_slice(&bytes);
         }
-        if plaintext.len() as u64 != attachment.size {
+        if plaintext.len() as u64 != size {
             return Err(Outcome::HeaderMismatch.into());
         }
-        let visible = self.run_changed(move |ctx| read_gate(ctx, message)).await?;
-        visible.map_err(SdkError::Outcome)?;
         Ok(plaintext)
     }
 
-    /// Retry bounded broker chunk deletion work after global burns. Local-copy burns never
-    /// delete another recipient's ciphertext. Failed deletion remains queued for retry.
+    /// Delete at the broker what global burns left there: the attachments of burned messages
+    /// (§8.1, §8.5). A driver calls this for as long as it has a session. Local-copy burns never
+    /// delete another recipient's ciphertext, and an attachment that another message here still
+    /// has stays until that one burns too. The broker lets the device that uploaded an attachment
+    /// delete it, and members with `burn`; for anybody else there is nothing to do. What fails for
+    /// another reason stays queued.
     pub async fn flush_blob_deletions<B: BlobTransport>(
         &self,
         blobs: &B,
@@ -465,9 +680,26 @@ impl Endpoint {
                     .scan_after::<(MessageRef, [u8; 32])>(DELETE, &[], None, limit.min(128))
             })
             .await?;
-        let count = pending.len();
+        let mut count = 0;
         for (key, (message, hash)) in pending {
-            blobs.delete(message.space, hash, message).await?;
+            let shared = self
+                .run(move |ctx| {
+                    Ok(ctx
+                        .tx
+                        .scan::<(MessageRef, Vec<[u8; 32]>)>(REFS, message.space.as_bytes())?
+                        .iter()
+                        .any(|(_, (_, hashes))| hashes.contains(&hash)))
+                })
+                .await?;
+            if !shared {
+                match blobs.delete(message.space, hash, message).await {
+                    Ok(()) => count += 1,
+                    Err(error)
+                        if matches!(error.outcome(), Outcome::NotFound | Outcome::PolicyDenied) => {
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             self.run(move |ctx| ctx.tx.delete(DELETE, &key)).await?;
         }
         Ok(count)
@@ -481,7 +713,10 @@ pub(crate) fn record(
     message: MessageRef,
     body: &rtk_proto::SealedBody,
 ) -> Result<()> {
-    if !body.attachments.is_empty() {
+    // A message shared again carries its original's attachments, which burn with the original.
+    let shared = matches!(&body.payload, rtk_proto::Payload::External(value)
+        if value.source == rtk_delivery::RESHARE_SOURCE);
+    if !body.attachments.is_empty() && !shared {
         let hashes: Vec<_> = body
             .attachments
             .iter()
@@ -515,6 +750,7 @@ pub(crate) fn global_burn(
 pub(crate) fn copy_prepared(value: &PreparedAttachment) -> PreparedAttachment {
     let a = &value.attachment;
     PreparedAttachment {
+        source: value.source,
         space: value.space,
         attachment: Attachment {
             name: a.name.clone(),

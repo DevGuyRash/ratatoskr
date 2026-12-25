@@ -10,7 +10,9 @@ use rtk_delivery::{
 };
 use rtk_proto::{Audience, PrincipalKind, ResultStatus};
 use rtk_sdk::{BrokerClient, EffectRunner, RequestSpec, SpaceKind};
-use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, RequestId, Seq, SpaceId, WakeLevel};
+use rtk_types::{
+    DurationMs, Generation, HasOutcome, Outcome, PrincipalId, RequestId, Seq, SpaceId, WakeLevel,
+};
 use std::sync::Arc;
 
 struct Team {
@@ -123,41 +125,16 @@ impl Team {
         self.submit_as(&self.alice, &self.a).await
     }
     async fn submit_as(&self, author: &Member, client: &BrokerClient) -> RequestId {
-        let thread = author
-            .endpoint
-            .space_info(self.space)
-            .await
-            .unwrap()
-            .main_thread;
-        let capability = self
-            .alice
-            .endpoint
-            .grant_capability(
-                self.space,
-                author.endpoint.device_key(),
-                [rtk_policy::Right::new("send").unwrap()].into(),
-                DurationMs::from_hours(2),
-            )
-            .await
-            .unwrap();
-        let (outbox, request) = author
-            .endpoint
-            .request(RequestSpec {
-                space: self.space,
-                thread,
-                op: "send".into(),
-                args: Vec::new(),
-                capability,
-                deadline: self.pki.now().saturating_add(DurationMs::from_hours(2)),
-                parent: None,
-                audience: Audience::ThreadSubscribers,
-                wake: WakeLevel::Normal,
-                wake_targets: [self.bob.principal].into_iter().collect(),
-            })
-            .await
-            .unwrap();
-        self.through(client.wait_accepted(outbox, WAIT).await.unwrap())
-            .await;
+        let (seq, request) = ask(
+            &self.pki,
+            self.space,
+            &self.alice,
+            author,
+            client,
+            self.bob.principal,
+        )
+        .await;
+        self.through(seq).await;
         request
     }
     async fn coordinate_as(&self, actor: &Member, client: &BrokerClient, command: Coordinate) {
@@ -275,12 +252,55 @@ impl Team {
         );
         self
     }
+    async fn main_thread(&self) -> rtk_types::ThreadId {
+        let info = self.alice.endpoint.space_info(self.space).await.unwrap();
+        info.main_thread
+    }
     async fn close(self) {
         self.a.close().await;
         self.b.close().await;
         self.c.close().await;
     }
 }
+/// `author` asks for something in `space` under a capability `issuer` grants.
+async fn ask(
+    pki: &Pki,
+    space: SpaceId,
+    issuer: &Member,
+    author: &Member,
+    client: &BrokerClient,
+    wakes: PrincipalId,
+) -> (Seq, RequestId) {
+    let info = author.endpoint.space_info(space).await.unwrap();
+    let capability = issuer
+        .endpoint
+        .grant_capability(
+            space,
+            author.endpoint.device_key(),
+            [rtk_policy::Right::new("send").unwrap()].into(),
+            DurationMs::from_hours(2),
+        )
+        .await
+        .unwrap();
+    let (outbox, request) = author
+        .endpoint
+        .request(RequestSpec {
+            space,
+            thread: info.main_thread,
+            op: "send".into(),
+            args: Vec::new(),
+            capability,
+            deadline: pki.now().saturating_add(DurationMs::from_hours(2)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: [wakes].into_iter().collect(),
+        })
+        .await
+        .unwrap();
+    (client.wait_accepted(outbox, WAIT).await.unwrap(), request)
+}
+
 async fn through(member: &Member, space: SpaceId, seq: Seq) {
     eventually(&member.endpoint, || async {
         member.endpoint.space_info(space).await.unwrap().cursor >= seq
@@ -1660,6 +1680,50 @@ async fn handling_retries_reach_quarantine_after_exhausting_the_senders_wake_buc
             == RequestState::OperationallyClosed
     })
     .await;
+    // The executor derives a signal from the quarantine (§13.3), and the sender is shown it.
+    let quarantine = |views: Vec<rtk_sdk::ReputationView>| {
+        views
+            .into_iter()
+            .map(|view| {
+                assert!(!view.evidence_unavailable);
+                (view.signal.subject, view.signal.kind, view.signal.evidence)
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = vec![(
+        team.alice.principal,
+        rtk_sdk::SignalKind::Quarantine,
+        message,
+    )];
+    assert_eq!(
+        quarantine(
+            team.bob
+                .endpoint
+                .reputation_observations(None)
+                .await
+                .unwrap()
+        ),
+        expected
+    );
+    eventually(&team.alice.endpoint, || async {
+        quarantine(
+            team.alice
+                .endpoint
+                .reputation_observations(None)
+                .await
+                .unwrap(),
+        ) == expected
+    })
+    .await;
+    assert!(
+        team.carol
+            .endpoint
+            .reputation_observations(None)
+            .await
+            .unwrap()
+            .is_empty(),
+        "nobody else is told"
+    );
     team.close().await;
 }
 
@@ -2012,6 +2076,7 @@ async fn a_never_uploaded_fork_copy_is_bounded_and_releases_later_sends() {
                 group: rtk_mls::GroupPolicy::default(),
                 witness_k: None,
                 kt_max_staleness: None,
+                verified_within: None,
             },
             false,
         )
@@ -2900,7 +2965,8 @@ async fn delayed_acceptance_uses_the_device_set_at_its_sequenced_time() {
             .find(|row| row.message == text_message)
             .unwrap()
             .status,
-        rtk_sdk::HistoryStatus::Denied(Outcome::NotAdmitted)
+        rtk_sdk::HistoryStatus::Validated,
+        "it was a member's device when it said so"
     );
     assert!(
         team.carol
@@ -2908,7 +2974,7 @@ async fn delayed_acceptance_uses_the_device_set_at_its_sequenced_time() {
             .inbox_entry(text_message)
             .await
             .unwrap()
-            .is_none()
+            .is_some()
     );
     team.b.close().await;
     team.c.close().await;
@@ -3005,5 +3071,366 @@ async fn successful_dispatch_clears_previous_dispatch_failures() {
         message
     );
     drop(db);
+    team.close().await;
+}
+
+/// Carol is away while Alice asks for something. When she comes back, her device reads the authority
+/// feeds up to now before it reads what was sent meanwhile. The request counts all the same (§5.1,
+/// §6.13).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_read_after_fresher_feeds_counts() {
+    let mut team = Team::new(8015).await;
+    team.c.close().await;
+    let (seq, request) = ask(
+        &team.pki,
+        team.space,
+        &team.alice,
+        &team.alice,
+        &team.a,
+        team.carol.principal,
+    )
+    .await;
+    team.clock.advance(DurationMs::from_mins(1));
+    let carol = &team.carol.endpoint;
+    carol.apply_feeds(team.pki.feeds(2)).await.unwrap();
+    team.c = BrokerClient::start(carol.clone(), team.broker.connector());
+    through(&team.carol, team.space, seq).await;
+    let history = carol.history(team.space).await.unwrap();
+    let row = history.iter().find(|row| row.message.seq == seq).unwrap();
+    assert_eq!(row.status, rtk_sdk::HistoryStatus::Validated);
+    let held = carol.request_snapshot(team.space, request).await.unwrap();
+    assert!(held.is_some());
+    team.close().await;
+}
+
+/// Carol is away while Alice asks for something and Bob does it, until nobody could run it any more
+/// and its capability has run out. She holds the request and its result as the others do (§6.13), and
+/// cannot run it (§5.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_away_past_a_deadline_holds_the_request_and_its_result() {
+    let mut team = Team::new(8010).await;
+    let thread = team.main_thread().await;
+    team.c.close().await;
+    let rights = [rtk_policy::Right::new("send").unwrap()].into();
+    let key = team.alice.endpoint.device_key();
+    let hour = DurationMs::from_hours(1);
+    let capability = team
+        .alice
+        .endpoint
+        .grant_capability(team.space, key, rights, hour);
+    let (outbox, request) = team
+        .alice
+        .endpoint
+        .request(RequestSpec {
+            space: team.space,
+            thread,
+            op: "send".into(),
+            args: Vec::new(),
+            capability: capability.await.unwrap(),
+            deadline: team.pki.now().saturating_add(hour),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::None,
+            wake_targets: Default::default(),
+        })
+        .await
+        .unwrap();
+    let asked = team.a.wait_accepted(outbox, WAIT).await.unwrap();
+    through(&team.bob, team.space, asked).await;
+    EffectRunner::new(team.bob.endpoint.clone())
+        .claim(&team.b, team.space, request, Generation(1))
+        .await
+        .unwrap();
+    let bob = &team.bob.endpoint;
+    let done = bob.send_result(
+        team.space,
+        thread,
+        request,
+        ResultStatus::Completed,
+        Vec::new(),
+    );
+    let seq = team.b.wait_accepted(done.await.unwrap(), WAIT).await;
+    let seq = seq.unwrap();
+    through(&team.alice, team.space, seq).await;
+    team.clock.advance(DurationMs::from_hours(3));
+    team.c = BrokerClient::start(team.carol.endpoint.clone(), team.broker.connector());
+    through(&team.carol, team.space, seq).await;
+    for member in [&team.alice, &team.bob, &team.carol] {
+        let snapshot = member.endpoint.request_snapshot(team.space, request).await;
+        let snapshot = snapshot.unwrap().expect("the request is held");
+        assert_eq!(snapshot.state, RequestState::OperationallyClosed);
+        let history = member.endpoint.history(team.space).await.unwrap();
+        let result = history.iter().find(|row| row.message.seq == seq).unwrap();
+        assert!(!matches!(result.status, rtk_sdk::HistoryStatus::Denied(_)));
+    }
+    let history = team.carol.endpoint.history(team.space).await.unwrap();
+    let asked = history.iter().find(|row| row.message.seq == asked).unwrap();
+    let carol = &team.carol.endpoint;
+    let run = carol.authorize_tool(asked.message, "send".into(), Vec::new());
+    assert!(run.await.is_err());
+    team.close().await;
+}
+
+/// Answers every call, and knows nothing of it later.
+struct Answers;
+impl rtk_sdk::ExternalSystem for Answers {
+    fn declaration(&self) -> rtk_sdk::ExternalDeclaration {
+        rtk_sdk::ExternalDeclaration {
+            durable_external_keys: false,
+            external_lookup: false,
+            external_retention: DurationMs::ZERO,
+            duplicate_tolerant: false,
+        }
+    }
+    fn target(&self) -> &str {
+        "https://answers.invalid/"
+    }
+    async fn call(&self, _: &rtk_sdk::EffectPermit, _: &str, _: &[u8]) -> rtk_sdk::CallResult {
+        rtk_sdk::CallResult::Done(rtk_sdk::ExternalResponse {
+            status: Some(200),
+            body: b"for Alice".to_vec(),
+        })
+    }
+    async fn lookup(&self, _: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
+        rtk_sdk::LookupAnswer::Unknown
+    }
+}
+
+/// Alice asks Bob alone. What he says about it, what his call returned, the result and why she
+/// disputes it go to the two of them, and to Carol, who has the keys of the space, only as headers
+/// (§6.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_comes_of_a_request_goes_to_nobody_it_was_not_made_to() {
+    let team = Team::new(8015).await;
+    let thread = team.main_thread().await;
+    let (alice, bob, carol) = (&team.alice, &team.bob, &team.carol.endpoint);
+    let rights = [rtk_policy::Right::new(common::NOTIFY_E3).unwrap()].into();
+    let key = alice.endpoint.device_key();
+    let hour = DurationMs::from_hours(1);
+    let capability = alice
+        .endpoint
+        .grant_capability(team.space, key, rights, hour);
+    let asked = alice.endpoint.request(RequestSpec {
+        space: team.space,
+        thread,
+        op: common::NOTIFY_E3.into(),
+        args: Vec::new(),
+        capability: capability.await.unwrap(),
+        deadline: team.pki.now().saturating_add(hour),
+        parent: None,
+        audience: Audience::Principals([bob.principal].into()),
+        wake: WakeLevel::None,
+        wake_targets: Default::default(),
+    });
+    let (asked, request) = asked.await.unwrap();
+    let asked = team.a.wait_accepted(asked, WAIT).await.unwrap();
+    team.through(asked).await;
+    let runner = EffectRunner::new(bob.endpoint.clone());
+    let claimed = runner.claim(&team.b, team.space, request, Generation(1));
+    claimed.await.unwrap();
+    let said = bob
+        .endpoint
+        .progress_for_request(team.space, request, "half of it".into());
+    let said = team.b.wait_accepted(said.await.unwrap(), WAIT).await;
+    said.unwrap();
+    let ran = runner.run(&team.b, team.space, request, &Answers).await;
+    ran.unwrap();
+    let last = bob.endpoint.space_info(team.space).await.unwrap().cursor;
+    team.through(last).await;
+    let disputed =
+        alice
+            .endpoint
+            .dispute_request(team.space, request, "not what I asked".into(), false);
+    let disputed = team.a.wait_accepted(disputed.await.unwrap(), WAIT).await;
+    let disputed = disputed.unwrap();
+    team.through(disputed).await;
+
+    let result = alice.endpoint.request_result(team.space, request).await;
+    assert_eq!(result.unwrap(), Some(ResultStatus::Completed));
+    let both = Audience::Principals([alice.principal, bob.principal].into());
+    let theirs = carol.history(team.space).await.unwrap();
+    let (mut progress, mut details, mut results, mut disputes) = (0, 0, 0, 0);
+    for delivery in team.broker.log(team.space).await {
+        let message = delivery.annotation.statement.message_ref();
+        if message.seq <= asked {
+            continue;
+        }
+        let Ok(body) = alice.endpoint.body(message).await else {
+            continue;
+        };
+        match body.payload {
+            rtk_proto::Payload::Progress(_) => progress += 1,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::OutcomeDetails { .. }) => {
+                details += 1;
+            }
+            rtk_proto::Payload::Result(result) => {
+                assert_eq!(result.output, b"for Alice");
+                results += 1;
+            }
+            _ if message.seq == disputed => disputes += 1,
+            _ => continue,
+        }
+        assert_eq!(delivery.header.statement.audience, both);
+        let row = theirs.iter().find(|row| row.message == message).unwrap();
+        assert_eq!(row.status, rtk_sdk::HistoryStatus::NotAddressed);
+        assert!(carol.body(message).await.is_err());
+    }
+    // The claim is a progress report too.
+    assert_eq!((progress, details, results, disputes), (2, 1, 1, 1));
+    team.close().await;
+}
+
+/// Bob administers the space for ten minutes, says something, opens a thread and cancels Alice's
+/// request. By the time Carol reads that his right has run out, and she knows already that his
+/// device was removed. What he did counts at her as it does at Alice (§6.13).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_former_member_did_counts_for_who_reads_it_late() {
+    let mut team = Team::new(8020).await;
+    let request = team.submit().await;
+    let role = rtk_sdk::RoleWrite {
+        role: "steward".into(),
+        expected: Generation(0),
+        rights: [rtk_policy::Right::new("space:admin").unwrap()].into(),
+        constraints: Default::default(),
+        holders: [team.bob.principal].into(),
+        parents: Vec::new(),
+        expires: Some(team.pki.now().saturating_add(DurationMs::from_mins(10))),
+        reason: "for the afternoon".into(),
+        stop: Default::default(),
+    };
+    let alice = &team.alice.endpoint;
+    let role = alice.write_role(team.space, role, rtk_sdk::RoleMutation::Create);
+    let seq = team.a.wait_accepted(role.await.unwrap(), WAIT).await;
+    team.through(seq.unwrap()).await;
+    let thread = team.main_thread().await;
+    team.c.close().await;
+
+    let bob = &team.bob.endpoint;
+    let said = bob.send_text(team.space, thread, "I did".into()).await;
+    let said = said.unwrap();
+    team.b.wait_accepted(said, WAIT).await.unwrap();
+    let said = bob.sent_ref(said).await.unwrap();
+    let opened = bob.create_thread(team.space, "leftovers".into()).await;
+    let opened = opened.unwrap();
+    let cancel = SafetyCommand::Cancel {
+        request,
+        cleanup: Vec::new(),
+        reason: "not needed".into(),
+    };
+    let cancel = bob.safety_control(team.space, cancel).await.unwrap();
+    let seq = team.b.wait_accepted(cancel, WAIT).await.unwrap();
+    through(&team.alice, team.space, seq).await;
+
+    team.clock.advance(DurationMs::from_mins(11));
+    let key = rtk_crypto::KeyStore::signing_key(&*team.bob.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let mut facts = team.bob.facts.clone();
+    facts.removals.push(rtk_sdk::DeviceRemoval {
+        after_certificates: facts.chain.len(),
+        removal: rtk_proto::Signed::sign(
+            rtk_identity::DeviceSetRemoval {
+                principal: team.bob.principal,
+                device: team.bob.device,
+                removed_at: team.pki.now(),
+            },
+            &key,
+        )
+        .unwrap(),
+        signer: key.verifying_key(),
+    });
+    let carol = &team.carol.endpoint;
+    carol.record_principal(facts).await.unwrap();
+    team.c = BrokerClient::start(carol.clone(), team.broker.connector());
+    through(&team.carol, team.space, seq).await;
+    let state = async |member: &Member| {
+        let snapshot = member.endpoint.request_snapshot(team.space, request).await;
+        snapshot.unwrap().unwrap().state
+    };
+    assert_eq!(state(&team.carol).await, state(&team.alice).await);
+    assert_eq!(state(&team.carol).await, RequestState::OperationallyClosed);
+    assert!(carol.body(said).await.is_ok());
+    let threads = carol.threads(team.space).await.unwrap();
+    assert!(threads.iter().any(|(thread, _)| *thread == opened));
+    team.close().await;
+}
+
+/// The first membership commit a client hears comes without its content.
+struct Stripped<C> {
+    inner: C,
+    done: Arc<std::sync::atomic::AtomicBool>,
+}
+struct StrippedTransport<T> {
+    inner: T,
+    done: Arc<std::sync::atomic::AtomicBool>,
+}
+impl<C: rtk_sdk::Connector> rtk_sdk::Connector for Stripped<C> {
+    type Transport = StrippedTransport<C::Transport>;
+    async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
+        let (inner, exporter) = self.inner.connect().await?;
+        let done = self.done.clone();
+        Ok((StrippedTransport { inner, done }, exporter))
+    }
+}
+impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for StrippedTransport<T> {
+    fn max_frame_len(&self) -> usize {
+        self.inner.max_frame_len()
+    }
+    async fn send(&mut self, frame: rtk_proto::Frame) -> Result<(), rtk_proto::TransportError> {
+        self.inner.send(frame).await
+    }
+    async fn recv(&mut self) -> Result<rtk_proto::Frame, rtk_proto::TransportError> {
+        let frame = self.inner.recv().await?;
+        if frame.is::<rtk_proto::Deliver>() {
+            let mut item: rtk_proto::Deliver = frame.open().unwrap();
+            let commit = item.header.statement.op_class == rtk_types::OpClass::Membership;
+            if commit && !self.done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                item.mls.clear();
+                return Ok(rtk_proto::Frame::wrap(frame.corr, &item).unwrap());
+            }
+        }
+        Ok(frame)
+    }
+}
+
+/// Carol is connected all along. A commit that cannot be applied yet holds up more items than she
+/// keeps. When it can, she reads those she dropped, on the connection she has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_wait_loses_nothing_that_came_behind_it() {
+    let mut team = Team::new(8030).await;
+    team.c.close().await;
+    let connector = Stripped {
+        inner: team.broker.connector(),
+        done: Default::default(),
+    };
+    team.c = BrokerClient::start(team.carol.endpoint.clone(), connector);
+    team.c.connected(WAIT).await.unwrap();
+    let dave = Member::enroll(&team.pki, 8034, PrincipalKind::Human).await;
+    for member in [&team.alice, &team.bob, &team.carol] {
+        introduce(member, &dave).await;
+    }
+    let before = team.carol.endpoint.space_info(team.space).await.unwrap();
+    // A newcomer holds the space's locator key once it is online.
+    let d = BrokerClient::start(dave.endpoint.clone(), team.broker.connector());
+    d.connected(WAIT).await.unwrap();
+    join(&team.pki, &team.alice, &team.a, &dave, team.space).await;
+    d.close().await;
+    let thread = team.main_thread().await;
+    let mut last = Seq(0);
+    for n in 0..1_060 {
+        let alice = &team.alice.endpoint;
+        let id = alice.send_text(team.space, thread, format!("{n}")).await;
+        last = team.a.wait_accepted(id.unwrap(), WAIT).await.unwrap();
+    }
+    let log = team.broker.log(team.space).await;
+    let commit = log.into_iter().find(|item| {
+        item.annotation.statement.seq > before.cursor
+            && item.header.statement.op_class == rtk_types::OpClass::Membership
+    });
+    let commit = commit.unwrap();
+    let held = team.carol.endpoint.space_info(team.space).await.unwrap();
+    assert!(held.cursor < commit.annotation.statement.seq);
+    team.carol.endpoint.process_delivery(commit).await.unwrap();
+    through(&team.carol, team.space, last).await;
     team.close().await;
 }

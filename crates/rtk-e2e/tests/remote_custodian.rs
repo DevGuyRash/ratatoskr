@@ -1,0 +1,214 @@
+//! DMN-17.5-REMOTE-CUSTODIAN, DEC-F2-CUSTODIAN-FLOOR (PRD §17.5 "Any platform, remote custodian",
+//! §7.11 SC-1, §25 F2): the shipped `rtkd` and `rtk` keep a person's signing key with a custodian
+//! on another machine. The person's laptop uses that custodian, their desk puts the key there, and
+//! the laptop signs with it and never holds it, until the desk takes it back. The other machine is a
+//! disposable guest with its own kernel and identity.
+//!
+//! A passing run writes `remote-custodian-proof.json` to the target directory: the exact build it
+//! proved. `rtkd release sign-conformance` takes it for that build's conformance record.
+//!
+//! What this cannot show: a guest is run by this machine, so whoever controls this machine controls
+//! it. The product cannot tell such a guest from a separate machine either.
+#![cfg(target_os = "linux")]
+#[path = "../../rtk-broker/tests/common/mod.rs"]
+mod common;
+#[path = "support/guest.rs"]
+#[allow(dead_code)]
+mod guest;
+#[path = "support/own_devices.rs"]
+#[allow(dead_code)]
+mod own_devices;
+#[path = "../examples/release-records.rs"]
+#[allow(dead_code)]
+mod release_records;
+#[path = "support/remote_custodian.rs"]
+mod remote;
+#[allow(dead_code)]
+#[path = "support/secret.rs"]
+mod secret;
+mod support;
+use own_devices::{eventually, joins, provision, puts_on_the_laptop, rtk};
+use rtk_api::{dto::*, ops};
+use rtk_testkit::canary::{Canary, CanaryScanner};
+use rtk_types::{CustodianClass, SecretHandleId};
+use serde_json::{Value, json};
+use support::{Daemon, completed};
+
+/// How the other machine's clock stands to this one's, in milliseconds, while everything is set up.
+const BEHIND: i64 = -400;
+
+/// The classes `device` reports, once its custodian's is `class`.
+async fn reports(device: &Daemon, class: CustodianClass) -> ClassReport {
+    eventually("the custodian class", async || {
+        let classes = completed(device.call::<ops::DaemonStatus>(&Empty {}).await).classes;
+        if classes.custodian == class {
+            Ok(classes)
+        } else {
+            Err(json!(classes))
+        }
+    })
+    .await
+}
+/// The metadata the guide tells a person to write for a key that signs JWTs.
+fn documented_key() -> Value {
+    let guide = include_str!("../../rtkd-core/README.md");
+    let (_, example) = guide.split_once("write this to `key.json`").unwrap();
+    let (_, example) = example.split_once("```json").unwrap();
+    let (example, _) = example.split_once("```").unwrap();
+    serde_json::from_str(example).unwrap()
+}
+/// The laptop's own `rtk secret use` of the signing key `handle`.
+async fn signs(laptop: &Daemon, space: rtk_types::SpaceId, handle: SecretHandleId) -> Value {
+    let mut request = [0; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut request);
+    let deadline = rtk_env::Clock::now(&rtk_env::SystemClock)
+        .saturating_add(rtk_types::DurationMs::from_mins(5));
+    let ask = json!({
+        "space": space,
+        "request": rtk_types::RequestId::from_bytes(request),
+        "handle": handle,
+        "use_name": "bound:jwt:sign_jwt",
+        "args": {"parameters": {
+            "iss": "https://issuer.example", "aud": "api.example", "kid": "k1", "sub": "laptop",
+            "scope": "read", "lifetime_s": 60,
+        }},
+        "deadline": deadline,
+    })
+    .to_string();
+    rtk(laptop, &["secret", "use", "--args", &ask]).await
+}
+
+/// A custodian the laptop's own machine runs works, and is no separation: SC-3, with the reason.
+/// One on another machine is SC-1 once the person's KT entry carries its statement, and only then
+/// takes the key and signs. What the desk takes back ends there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_person_keeps_a_signing_key_on_another_machine() {
+    if let Some(reason) = guest::unavailable() {
+        assert!(
+            std::env::var_os("RTK_ALLOW_SKIP_GUEST").is_some_and(|value| value == "1"),
+            "a separate machine needs a guest: {reason}"
+        );
+        eprintln!("skipped, SC-1 is unproven in this run: {reason}");
+        return;
+    }
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut desk = secret::Fixture::of_person(common::Backend::Sqlite, &canary).await;
+    let rtkd = desk.binary.clone();
+
+    // ---- On the laptop's own machine: every key and statement is right, and it is SC-3 ----
+    let (home, state) = (
+        rtk_testkit::private_tempdir().unwrap(),
+        rtk_testkit::private_tempdir().unwrap(),
+    );
+    let (serving, connected) =
+        tokio::task::block_in_place(|| remote::beside(&rtkd, home.path(), state.path()));
+    let reason = connected["reason"].as_str().unwrap_or_default();
+    assert!(connected["reached"] == true, "{connected}");
+    assert!(reason.contains("runs on this machine"), "{connected}");
+    let laptop = Daemon::resume_binary_with_failpoints(state, rtkd.clone(), None).await;
+    let classes = reports(&laptop, CustodianClass::Sc3).await;
+    let guidance = classes.s2_guidance.unwrap_or_default();
+    assert!(guidance.contains("runs on this machine"), "{guidance}");
+    drop(laptop);
+    drop(serving);
+
+    // ---- On another machine ----
+    let machine = tokio::task::block_in_place(|| remote::Machine::start(&rtkd, BEHIND));
+    assert_eq!(machine.status["states"], "SC-1", "{}", machine.status);
+    let state = rtk_testkit::private_tempdir().unwrap();
+    provision(&desk, state.path());
+    let connected = tokio::task::block_in_place(|| machine.connect(&rtkd, state.path()));
+    assert_eq!(
+        connected["custodian_key"], machine.status["custodian_key"],
+        "both screens show one custodian"
+    );
+    let reason = connected["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("key-transparency entry yet"), "{connected}");
+    let mut laptop = Daemon::resume_binary_with_failpoints(state, rtkd.clone(), None).await;
+    joins(&desk, &mut laptop).await;
+    let classes = reports(&laptop, CustodianClass::Sc1).await;
+    assert_eq!(classes.construction_id.as_deref(), Some("remote-use-api"));
+    assert!(!laptop.state.path().join("custodian").exists());
+
+    // ---- The desk puts the key there, and the laptop signs with it ----
+    let mut random = [0; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
+    // A seed that is text, so that it is found wherever it is kept as it was typed.
+    let seed = zeroize::Zeroizing::new(data_encoding::HEXLOWER.encode(&random).into_bytes());
+    let key = ed25519_dalek::SigningKey::from_bytes(seed.as_slice().try_into().unwrap());
+    let (handle, proposal) = puts_on_the_laptop(&desk, &laptop, &seed, |metadata| {
+        let mut documented = documented_key();
+        for own in ["space", "recipients", "value_len"] {
+            documented[own] = metadata[own].take();
+        }
+        documented["policy"]["expiry"] = metadata["policy"]["expiry"].take();
+        *metadata = documented;
+    })
+    .await;
+    let (policy, _) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
+    let sealed_to: Vec<_> = policy
+        .recipients
+        .iter()
+        .map(|recipient| data_encoding::HEXLOWER.encode(&recipient.custodian.0))
+        .collect();
+    assert_eq!(
+        json!(sealed_to),
+        json!([machine.status["custodian_key"]]),
+        "the phone shows the custodian whose machine shows the same key"
+    );
+    let space = desk.up.solo.space;
+    let verifying = key.verifying_key();
+    let signed = async || {
+        let used = signs(&laptop, space, handle).await;
+        assert_eq!(used["status"], "completed", "{used}");
+        let token = used["result"]["output"]["token"].as_str().unwrap();
+        let (signed, signature) = token.rsplit_once('.').unwrap();
+        let signature = data_encoding::BASE64URL_NOPAD
+            .decode(signature.as_bytes())
+            .unwrap();
+        verifying
+            .verify_strict(
+                signed.as_bytes(),
+                &ed25519_dalek::Signature::from_slice(&signature).unwrap(),
+            )
+            .expect("the key on the other machine signed it");
+    };
+    signed().await;
+
+    // ---- The clocks of two machines never agree, and only one far off stops a use ----
+    let set_clock = |ahead| tokio::task::block_in_place(|| machine.set_clock(ahead));
+    set_clock(400);
+    signed().await;
+    set_clock(-120_000);
+    let refused = signs(&laptop, space, handle).await;
+    assert_eq!(refused["outcome"], "policy-input-stale", "{refused}");
+    let reason = refused["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("clocks of this machine"), "{refused}");
+    set_clock(400);
+    signed().await;
+
+    // ---- Nothing the laptop keeps holds it ----
+    let scanner = CanaryScanner::new([Canary::new(seed.to_vec()).unwrap()]).unwrap();
+    secret::scan_endpoint(&scanner, laptop.process.as_ref().unwrap().child.id());
+
+    // ---- And it signs nothing more once the desk took it back ----
+    let get = json!({ "handle": handle }).to_string();
+    let revoked = rtk(&desk.daemon, &["secret", "revoke", "--args", &get]).await;
+    assert_eq!(revoked["status"], "completed", "{revoked}");
+    eventually("the end of the key on the laptop", async || {
+        let reply = signs(&laptop, space, handle).await;
+        if reply["outcome"] == "secret-use-denied" {
+            Ok(())
+        } else {
+            Err(reply)
+        }
+    })
+    .await;
+    drop(laptop.process.take());
+    let found = scanner.scan_dir(laptop.state.path()).unwrap();
+    assert!(found.is_empty(), "in the laptop's files: {found:?}");
+    drop(laptop);
+    desk.stop().await;
+    tokio::task::block_in_place(|| machine.stop());
+    remote::write_proof(&rtkd);
+}

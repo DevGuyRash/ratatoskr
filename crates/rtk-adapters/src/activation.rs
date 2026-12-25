@@ -1,386 +1,652 @@
-//! Tier D lazy activation and the bounded process-launch seam.
+//! Tier D: a validated wake starts the agent's configured command once (§11.7, §17.1).
+//!
+//! The daemon does not run the agent itself. It starts a **keeper** (its own binary, re-executed)
+//! for each run, and the keeper runs the command, bounds its time, kills it when the daemon
+//! goes away and records how it ended. The run's private directory carries that record across
+//! a daemon crash:
+//!
+//! - `lock` is held by the keeper for its whole life, so a new daemon knows when the old run
+//!   is really over;
+//! - `started` is created exclusively before the command can run. Whoever creates it decides:
+//!   the keeper, and the command runs; or a recovering daemon, and it never will;
+//! - `agent` names the process and the class the agent really got (§12.6);
+//! - `exit` says how the run ended.
 
-use std::collections::BTreeMap;
-use std::io::{Seek, Write};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, OnceLock};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use rtk_proto::DispatchableMessage;
-use rtk_types::{MessageRef, PrincipalId, SecretHandle, UseClass, WakeLevel};
-use rtk_wake::NotificationFlags;
+use rtk_proto::WakeCleared;
+use rtk_types::{CustodianClass, EnforcementClass, Outcome, PrincipalId};
+use serde::{Deserialize, Serialize};
 
 use crate::AdapterError;
+use crate::briefing::Rendered;
 
-const MAX_BRIEFING_ITEMS: usize = 256;
-const MAX_BRIEFING_TEXT: usize = 16 * 1024;
+const LOCK: &str = "lock";
+const STARTED: &str = "started";
+const AGENT: &str = "agent";
+const EXIT: &str = "exit";
+const MAX_PLAN: usize = 1024 * 1024;
+const MAX_RECORD: u64 = 64 * 1024;
+const MAX_ARGUMENTS: usize = 256;
+const MAX_ARGUMENT: usize = 16 * 1024;
+const POLL: Duration = Duration::from_millis(50);
+/// How long an agent that is told to stop may take before it is killed.
+const GRACE: Duration = Duration::from_secs(5);
 
-/// The seven pieces of context a dormant agent receives on a validated wake.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Briefing {
-    /// Unread message summaries and references.
-    pub unread_messages: Vec<BriefingMessage>,
-    /// Active notices.
-    pub active_notices: Vec<String>,
-    /// Open requests.
-    pub open_requests: Vec<String>,
-    /// Current values of the registers the agent follows.
-    pub followed_registers: Vec<RegisterValue>,
-    /// Secret handles and use classes, never secret values.
-    pub secret_handles: Vec<SecretHandleInfo>,
-    /// Inherited constraints.
-    pub inherited_constraints: Vec<String>,
-    /// Locally computed flags.
-    pub flags: NotificationFlags,
-}
-
-impl Briefing {
-    /// Checks the bounded fields before passing the briefing to a process launcher.
-    pub fn validate(&self) -> Result<(), AdapterError> {
-        if self.unread_messages.len() > MAX_BRIEFING_ITEMS
-            || self.active_notices.len() > MAX_BRIEFING_ITEMS
-            || self.open_requests.len() > MAX_BRIEFING_ITEMS
-            || self.followed_registers.len() > MAX_BRIEFING_ITEMS
-            || self.secret_handles.len() > MAX_BRIEFING_ITEMS
-            || self.inherited_constraints.len() > MAX_BRIEFING_ITEMS
-        {
-            return Err(AdapterError::RecordTooLarge);
-        }
-        for value in self
-            .active_notices
-            .iter()
-            .chain(self.open_requests.iter())
-            .chain(self.inherited_constraints.iter())
-        {
-            if value.len() > MAX_BRIEFING_TEXT
-                || value
-                    .chars()
-                    .any(|c| c.is_control() && c != '\n' && c != '\t')
-            {
-                return Err(AdapterError::InvalidInput("briefing text"));
-            }
-        }
-        for message in &self.unread_messages {
-            if message.summary.len() > MAX_BRIEFING_TEXT
-                || message
-                    .summary
-                    .chars()
-                    .any(|c| c.is_control() && c != '\n' && c != '\t')
-            {
-                return Err(AdapterError::InvalidInput("briefing message"));
-            }
-        }
-        for register in &self.followed_registers {
-            if register.name.len() > MAX_BRIEFING_TEXT
-                || register.name.chars().any(char::is_control)
-                || register.value.len() > MAX_BRIEFING_TEXT
-                || register
-                    .value
-                    .chars()
-                    .any(|c| c.is_control() && c != '\n' && c != '\t')
-            {
-                return Err(AdapterError::InvalidInput("briefing register"));
-            }
-        }
-        Ok(())
-    }
-
-    /// Renders a bounded, human-readable briefing. Secret values never appear: only handles,
-    /// kinds and use classes are included.
-    pub fn render(&self) -> Result<String, AdapterError> {
-        self.validate()?;
-        let mut output = String::new();
-        output.push_str("Unread messages:\n");
-        for message in &self.unread_messages {
-            output.push_str("- ");
-            output.push_str(&format!(
-                "space={} seq={} header={}",
-                message.message.space, message.message.seq.0, message.message.header_digest
-            ));
-            output.push_str(": ");
-            push_briefing_text(&mut output, &message.summary);
-            output.push('\n');
-        }
-        output.push_str("Active notices:\n");
-        for notice in &self.active_notices {
-            output.push_str("- ");
-            push_briefing_text(&mut output, notice);
-            output.push('\n');
-        }
-        output.push_str("Open requests:\n");
-        for request in &self.open_requests {
-            output.push_str("- ");
-            push_briefing_text(&mut output, request);
-            output.push('\n');
-        }
-        output.push_str("Followed registers:\n");
-        for register in &self.followed_registers {
-            output.push_str("- ");
-            output.push_str(&crate::pty::strip_terminal_controls(&register.name));
-            output.push_str(" = ");
-            push_briefing_text(&mut output, &register.value);
-            output.push('\n');
-        }
-        output.push_str("Secret handles:\n");
-        for secret in &self.secret_handles {
-            output.push_str("- ");
-            output.push_str(&secret.handle.id().to_string());
-            output.push_str(" (use class: ");
-            output.push_str(&secret.use_class.to_string());
-            output.push_str(")\n");
-        }
-        output.push_str("Inherited constraints:\n");
-        for constraint in &self.inherited_constraints {
-            output.push_str("- ");
-            push_briefing_text(&mut output, constraint);
-            output.push('\n');
-        }
-        output.push_str(&format!(
-            "Flags: mentioned={}, replied-to={}\n",
-            self.flags.mentioned, self.flags.replied_to
-        ));
-        Ok(output)
-    }
-}
-
-fn push_briefing_text(output: &mut String, value: &str) {
-    let clean = crate::pty::strip_terminal_controls(value);
-    for (index, line) in clean.split('\n').enumerate() {
-        if index != 0 {
-            output.push_str("\n  | ");
-        }
-        output.push_str(line);
-    }
-}
-
-/// One unread message entry in a Tier D briefing.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BriefingMessage {
-    /// The stable message reference.
-    pub message: MessageRef,
-    /// A bounded, already-rendered untrusted summary.
-    pub summary: String,
-}
-
-/// One followed register value.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RegisterValue {
-    /// The register's display name.
-    pub name: String,
-    /// The current value as a bounded, untrusted rendering.
-    pub value: String,
-}
-
-/// A secret handle plus the use class the policy grants to the activated agent.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SecretHandleInfo {
-    /// The non-secret handle.
-    pub handle: SecretHandle,
-    /// The policy class shown beside the handle.
-    pub use_class: UseClass,
-}
-
-/// The command a daemon is asked to launch for a dormant member.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The operator's command for an activated agent: a program and its arguments, passed to the
+/// operating system as they are. No shell reads them, and nothing from a message is added.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<String>", into = "Vec<String>")]
 pub struct ActivationCommand {
-    /// Executable or configured headless harness command.
     program: String,
-    /// Arguments supplied as distinct argv values.
     args: Vec<String>,
 }
 
 impl ActivationCommand {
-    /// Builds a command and rejects shell-control characters and empty programs.
-    pub fn new(
-        program: impl Into<String>,
-        args: impl IntoIterator<Item = String>,
-    ) -> Result<Self, AdapterError> {
-        let program = program.into();
-        let args: Vec<_> = args.into_iter().collect();
-        if program.is_empty()
-            || program.len() > MAX_BRIEFING_TEXT
-            || program.chars().any(char::is_control)
+    /// The program.
+    pub fn program(&self) -> &str {
+        &self.program
+    }
+
+    /// Its arguments.
+    pub fn args(&self) -> &[String] {
+        &self.args
+    }
+}
+
+impl TryFrom<Vec<String>> for ActivationCommand {
+    type Error = AdapterError;
+
+    fn try_from(argv: Vec<String>) -> Result<Self, AdapterError> {
+        let mut argv = argv.into_iter();
+        let program = argv
+            .next()
+            .filter(|program| !program.is_empty())
+            .ok_or(AdapterError::InvalidInput("activation program"))?;
+        let args: Vec<String> = argv.collect();
+        if args.len() > MAX_ARGUMENTS
+            || std::iter::once(&program)
+                .chain(&args)
+                .any(|arg| arg.len() > MAX_ARGUMENT || arg.contains('\0'))
         {
-            return Err(AdapterError::InvalidInput("activation program"));
-        }
-        if args.len() > MAX_BRIEFING_ITEMS
-            || args
-                .iter()
-                .any(|arg| arg.len() > MAX_BRIEFING_TEXT || arg.chars().any(char::is_control))
-        {
-            return Err(AdapterError::InvalidInput("activation argument"));
+            return Err(AdapterError::InvalidInput("activation command"));
         }
         Ok(Self { program, args })
     }
 }
 
-/// Context assembled by the endpoint for one dormant agent. The dispatch evidence is passed
-/// separately to `activate`; there is no caller-set validation flag.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ActivationRequest {
-    pub agent: PrincipalId,
-    pub command: ActivationCommand,
-    pub briefing: Briefing,
+impl From<ActivationCommand> for Vec<String> {
+    fn from(command: ActivationCommand) -> Self {
+        std::iter::once(command.program)
+            .chain(command.args)
+            .collect()
+    }
 }
 
-/// A single-use completion token owned by the caller. It cannot be cloned or fabricated.
-///
-/// ```compile_fail
-/// use rtk_adapters::activation::{Activation, ActivationAdapter};
-/// fn finish_twice(adapter: &mut ActivationAdapter, run: Activation) {
-///     adapter.finish(run).unwrap();
-///     adapter.finish(run).unwrap(); // the completion token was consumed
-/// }
-/// ```
+/// An agent's whole environment. It carries the run's credential, so it shows only names.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Environment(pub Vec<(String, String)>);
+
+impl std::fmt::Debug for Environment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|(name, _)| name))
+            .finish()
+    }
+}
+
+/// How an agent is run, as the operator configured it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSettings {
+    /// The command.
+    pub command: ActivationCommand,
+    /// The directory it works in.
+    pub workspace: PathBuf,
+    /// Whether it runs inside the platform's confinement (X2) or directly as this user (X0).
+    pub confined: bool,
+    /// How long a run may take, in milliseconds.
+    pub limit_ms: u64,
+    /// Its whole environment. Nothing else of the daemon's is inherited.
+    pub environment: Environment,
+    /// Cores a confined agent may not run on (§7.11 T-CELL).
+    pub excluded_cores: Vec<usize>,
+}
+
+/// A run that validated wakes authorize. It can be made only from the dispatch evidence of
+/// messages that passed the pipeline and the gates and that name this agent (§11.4): a ping,
+/// a forged delivery or a message for someone else never becomes one.
 #[derive(Debug)]
 pub struct Activation {
-    agent: PrincipalId,
-    token: Arc<OnceLock<ExitStatus>>,
+    plan: Plan,
 }
 
-/// Tier D process owner. One run per principal, bounded globally; repeated wakes for a running
-/// principal stay in the durable inbox and return `None`. The runtime is responsible for
-/// confinement and credentials; this launcher grants neither an enforcement nor custody class.
-/// This adapter exclusively owns/reaps its direct children; the embedding daemon must not
-/// globally reap them or ignore SIGCHLD. An unknown wait failure retains its slot fail-closed.
-#[derive(Debug)]
-pub struct ActivationAdapter {
-    concurrency_cap: usize,
-    running: BTreeMap<PrincipalId, (Arc<OnceLock<ExitStatus>>, Child)>,
+/// What the keeper is told, on its standard input.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plan {
+    directory: PathBuf,
+    settings: RunSettings,
+    briefing: String,
 }
 
-impl ActivationAdapter {
-    pub fn new(concurrency_cap: usize) -> Self {
-        Self {
-            concurrency_cap,
-            running: BTreeMap::new(),
-        }
-    }
-
-    /// Launches only a normal/urgent dispatch addressed to this agent. Program and arguments
-    /// are passed directly to `Command`, with no shell and only basic identity/locale variables.
-    /// The briefing is an anonymous file on stdin, avoiding a blocking pipe write when a harness
-    /// delays reading it. Failed starts reserve no slot.
-    pub fn activate(
-        &mut self,
-        request: ActivationRequest,
-        wake: &DispatchableMessage,
-    ) -> Result<Option<Activation>, AdapterError> {
-        if !matches!(wake.level(), WakeLevel::Normal | WakeLevel::Urgent)
-            || !wake
-                .message()
-                .header()
-                .statement
-                .wake_targets
-                .contains(&request.agent)
-        {
+impl Activation {
+    /// Authorize a run of `agent` for `wakes`, which must all have reached it as wakes.
+    pub fn authorize<'a>(
+        agent: PrincipalId,
+        wakes: impl IntoIterator<Item = &'a WakeCleared>,
+        settings: RunSettings,
+        briefing: &Rendered,
+        directory: PathBuf,
+    ) -> Result<Self, AdapterError> {
+        let mut wakes = wakes.into_iter().peekable();
+        if wakes.peek().is_none() || !wakes.all(|wake| wake.starts(agent)) {
             return Err(AdapterError::NotValidated);
         }
-        // Reap before admission even when a caller lost its completion token. Status lives
-        // with any surviving token, so finishing an old run cannot release a newer run's slot.
-        let mut wait_error = None;
-        self.running
-            .retain(|_, (token, child)| match child.try_wait() {
-                Ok(Some(status)) => {
-                    let _ = token.set(status);
-                    false
-                }
-                Ok(None) => true,
-                Err(error) => {
-                    wait_error.get_or_insert(error);
-                    true
-                }
+        Ok(Self {
+            plan: Plan {
+                directory,
+                settings,
+                briefing: briefing.text.clone(),
+            },
+        })
+    }
+
+    /// Start the keeper, which starts the agent. `keeper` runs [`keep`] on its standard input.
+    pub fn launch(self, mut keeper: Command) -> Result<Run, AdapterError> {
+        let plan = serde_json::to_vec(&self.plan)
+            .ok()
+            .filter(|plan| plan.len() <= MAX_PLAN)
+            .ok_or(AdapterError::RecordTooLarge)?;
+        create_private_directory(&self.plan.directory)?;
+        // The keeper outlives a signal sent to the daemon's process group, so that it can end
+        // the agent and record how.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut keeper, 0);
+        let mut child = keeper.stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
+        let sent = child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))
+            .and_then(|stdin| {
+                stdin.write_all(&(plan.len() as u64).to_be_bytes())?;
+                stdin.write_all(&plan)?;
+                stdin.flush()
             });
-        if let Some(error) = wait_error {
+        if let Err(error) = sent {
+            // Without its plan the keeper ends by itself and launches nothing.
+            drop(child.stdin.take());
+            let _ = child.wait();
             return Err(error.into());
         }
-        if self.running.contains_key(&request.agent) {
-            return Ok(None);
-        }
-        if self.running.len() >= self.concurrency_cap {
-            return Err(AdapterError::Overloaded);
-        }
-        let briefing = request.briefing.render()?;
-        let mut stdin = tempfile::tempfile()?;
-        stdin.write_all(briefing.as_bytes())?;
-        stdin.rewind()?;
-        let mut command = Command::new(&request.command.program);
-        command
-            .args(&request.command.args)
-            .env_clear()
-            .stdin(Stdio::from(stdin))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        for name in ["PATH", "HOME", "USER", "LANG", "LC_ALL"] {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-        let child = command.spawn()?;
-        let token = Arc::new(OnceLock::new());
-        self.running
-            .insert(request.agent, (Arc::clone(&token), child));
-        Ok(Some(Activation {
-            agent: request.agent,
-            token,
-        }))
-    }
-
-    /// Polls the exact owned child without blocking. A completed child is reaped and its slot is
-    /// released; the one-use token can still be passed to [`Self::finish`] for the same status.
-    pub fn try_finish(
-        &mut self,
-        activation: &Activation,
-    ) -> Result<Option<ExitStatus>, AdapterError> {
-        if let Some(status) = activation.token.get() {
-            return Ok(Some(*status));
-        }
-        let status = {
-            let (token, child) = self
-                .running
-                .get_mut(&activation.agent)
-                .ok_or(AdapterError::InvalidInput("unknown activation"))?;
-            if !Arc::ptr_eq(token, &activation.token) {
-                return Err(AdapterError::InvalidInput("foreign activation"));
-            }
-            match child.try_wait()? {
-                Some(status) => {
-                    let _ = token.set(status);
-                    Some(status)
-                }
-                None => None,
-            }
-        };
-        if status.is_some() {
-            self.running.remove(&activation.agent);
-        }
-        Ok(status)
-    }
-
-    /// Waits for the exact owned child and consumes its slot once. A token from another adapter
-    /// cannot release a slot here. Calling this twice for one activation is a compile-time error.
-    pub fn finish(&mut self, activation: Activation) -> Result<ExitStatus, AdapterError> {
-        if let Some(status) = activation.token.get() {
-            return Ok(*status);
-        }
-        let (token, child) = self
-            .running
-            .get_mut(&activation.agent)
-            .ok_or(AdapterError::InvalidInput("unknown activation"))?;
-        if !Arc::ptr_eq(token, &activation.token) {
-            return Err(AdapterError::InvalidInput("foreign activation"));
-        }
-        let status = child.wait()?;
-        let _ = token.set(status);
-        self.running.remove(&activation.agent);
-        Ok(status)
+        Ok(Run {
+            child,
+            directory: self.plan.directory,
+        })
     }
 }
 
-impl Drop for ActivationAdapter {
+/// How a run ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "end", content = "detail")]
+pub enum RunEnd {
+    /// The command read the whole briefing and exited with success.
+    Completed,
+    /// The command could not be started.
+    StartFailed(String),
+    /// The confinement could not be constructed; the command did not run.
+    ConfinementAbsent(String),
+    /// The command exited with this status.
+    Exited(i32),
+    /// A signal ended the command.
+    Killed,
+    /// The command exited with success without reading the briefing.
+    BriefingUnread,
+    /// The command ran past its limit and was stopped.
+    TimeLimit,
+    /// The daemon stopped or failed while the command ran, and the command was stopped.
+    Interrupted,
+}
+
+impl RunEnd {
+    /// The typed outcome of a run that did not complete.
+    pub fn failure(&self) -> Option<Outcome> {
+        match self {
+            Self::Completed => None,
+            Self::ConfinementAbsent(_) => Some(Outcome::CapabilityAbsent),
+            Self::TimeLimit => Some(Outcome::TimedOut),
+            _ => Some(Outcome::Failed),
+        }
+    }
+
+    /// One line for the operator.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Completed => "completed".into(),
+            Self::StartFailed(reason) => format!("the command could not start: {reason}"),
+            Self::ConfinementAbsent(layer) => {
+                format!("confinement could not be constructed: {layer}")
+            }
+            Self::Exited(code) => format!("the command exited with status {code}"),
+            Self::Killed => "a signal ended the command".into(),
+            Self::BriefingUnread => "the command did not read the briefing".into(),
+            Self::TimeLimit => "the command ran past its time limit".into(),
+            Self::Interrupted => "the daemon stopped while the command ran".into(),
+        }
+    }
+}
+
+/// The class an agent really got, from the construction it runs in (§12.6, §17.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunClass {
+    /// What Ratatoskr can stop the agent from doing.
+    pub enforcement: EnforcementClass,
+    /// How separated the custodian is from it.
+    pub custodian: CustodianClass,
+}
+
+impl RunClass {
+    /// An agent started directly as the daemon's user: its tools, files and network are
+    /// outside Ratatoskr.
+    pub const UNCONFINED: RunClass = RunClass {
+        enforcement: EnforcementClass::X0,
+        custodian: CustodianClass::Sc3,
+    };
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct AgentRecord {
+    class: RunClass,
+    /// The agent's process group and its leader's start time, where this process can name them.
+    process: Option<(i32, u64)>,
+}
+
+/// A run in progress. Dropping it stops the agent.
+#[derive(Debug)]
+pub struct Run {
+    child: Child,
+    directory: PathBuf,
+}
+
+impl Run {
+    /// What became of the run: [`Recovered::Ending`] until it is over. Never blocks.
+    pub fn poll(&mut self) -> Result<Recovered, AdapterError> {
+        if self.child.try_wait()?.is_none() {
+            return Ok(Recovered::Ending);
+        }
+        recover(&self.directory)
+    }
+
+    /// The class the agent got, once it is running.
+    pub fn class(&self) -> Option<RunClass> {
+        read_record::<AgentRecord>(&self.directory.join(AGENT)).map(|record| record.class)
+    }
+
+    /// Tell the keeper to end the agent. [`poll`](Self::poll) reports when it has.
+    pub fn stop(&mut self) {
+        drop(self.child.stdin.take());
+    }
+}
+
+impl Drop for Run {
     fn drop(&mut self) {
-        for (_, mut child) in std::mem::take(&mut self.running).into_values() {
-            let _ = child.kill();
-            let _ = child.wait();
+        self.stop();
+        let _ = self.child.try_wait();
+    }
+}
+
+/// What a run's directory says about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Recovered {
+    /// The command never ran, and now never will.
+    NotStarted,
+    /// The keeper still has the agent, or is ending it.
+    Ending,
+    /// The run is over.
+    Ended(RunEnd),
+}
+
+/// Settle a run whose launcher is gone. After [`Recovered::NotStarted`] or
+/// [`Recovered::Ended`] no process of the run is left that could still act on the wake, as far
+/// as the platform lets this process establish it.
+pub fn recover(directory: &Path) -> Result<Recovered, AdapterError> {
+    match fs::symlink_metadata(directory) {
+        Ok(_) => {}
+        // Nothing can have run from a directory that was never made.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(Recovered::NotStarted);
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let lock = open_lock(directory)?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(Recovered::Ending),
+        Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
+    if let Some(end) = read_record(&directory.join(EXIT)) {
+        return Ok(Recovered::Ended(end));
+    }
+    if create_marker(directory)? {
+        return Ok(Recovered::NotStarted);
+    }
+    // The keeper was killed before it could end the agent.
+    if let Some(AgentRecord {
+        process: Some((group, started)),
+        ..
+    }) = read_record(&directory.join(AGENT))
+    {
+        end_orphan(group, started);
+    }
+    Ok(Recovered::Ended(RunEnd::Interrupted))
+}
+
+fn create_private_directory(directory: &Path) -> io::Result<()> {
+    if let Some(parent) = directory.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(directory)
+    }
+    #[cfg(windows)]
+    {
+        rtk_crypto::private_fs::directory(directory)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::create_dir(directory)
+    }
+}
+
+fn open_lock(directory: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(directory.join(LOCK))
+}
+
+/// Create `started`. `false` when it exists.
+fn create_marker(directory: &Path) -> io::Result<bool> {
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(directory.join(STARTED))
+    {
+        Ok(file) => {
+            file.sync_all()?;
+            rtk_crypto::private_fs::sync_directory(directory)?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(MAX_RECORD)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn write_record(directory: &Path, name: &str, record: &impl Serialize) -> io::Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(&serde_json::to_vec(record)?)?;
+    file.as_file().sync_all()?;
+    file.persist(directory.join(name))
+        .map_err(|error| error.error)?;
+    rtk_crypto::private_fs::sync_directory(directory)
+}
+
+/// An agent the keeper started inside the platform's confinement.
+pub trait Confined {
+    /// The class the live construction earns.
+    fn class(&self) -> RunClass;
+    /// The end of the agent, once it has ended: its exit status, or `None` for a signal.
+    fn try_wait(&mut self) -> io::Result<Option<Option<i32>>>;
+    /// End every process of the confinement.
+    fn terminate(&mut self);
+    /// Whether the agent left part of the briefing unread. Asked after it was terminated.
+    fn left_unread(&mut self) -> bool;
+}
+
+/// Start `settings.command` confined, with `briefing` on its standard input. The error names the
+/// layer that is missing.
+pub type Confine = fn(&RunSettings, String) -> Result<Box<dyn Confined>, String>;
+
+/// The keeper's whole life: read a plan from `input`, run the agent, record how it ended. The
+/// end of `input` is the daemon's end, or its order to stop.
+pub fn keep(mut input: impl Read + Send + 'static, confine: Confine) -> Result<(), AdapterError> {
+    let mut length = [0; 8];
+    input.read_exact(&mut length)?;
+    let length = u64::from_be_bytes(length);
+    if length > MAX_PLAN as u64 {
+        return Err(AdapterError::RecordTooLarge);
+    }
+    let mut plan = vec![0; length as usize];
+    input.read_exact(&mut plan)?;
+    let plan: Plan =
+        serde_json::from_slice(&plan).map_err(|_| AdapterError::InvalidInput("activation plan"))?;
+
+    let lock = open_lock(&plan.directory)?;
+    // A recovering daemon holds it only while it decides this run.
+    lock.lock()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let watched = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        let _ = input.read(&mut [0]);
+        watched.store(true, Ordering::Release);
+    });
+    if stop.load(Ordering::Acquire) || !create_marker(&plan.directory)? {
+        return Ok(());
+    }
+    let end = if plan.settings.confined {
+        run_confined(&plan, &stop, confine)?
+    } else {
+        run_unconfined(&plan, &stop)?
+    };
+    write_record(&plan.directory, EXIT, &end)?;
+    drop(lock);
+    Ok(())
+}
+
+/// A briefing on its way to an agent. A pipe takes a whole briefing before anybody reads it, so
+/// that it was written says nothing; what is still in it when the agent has ended does.
+pub struct GivenBriefing<R> {
+    unread: R,
+}
+
+impl<R: Read> GivenBriefing<R> {
+    /// Write `briefing` without waiting for the agent. `unread` is a second hold on the end the
+    /// agent reads from.
+    pub fn write(mut writer: impl Write + Send + 'static, unread: R, briefing: String) -> Self {
+        std::thread::spawn(move || writer.write_all(briefing.as_bytes()));
+        Self { unread }
+    }
+
+    /// Whether the agent, which has ended with every process that could still read, left any of
+    /// it. What it left is read here, so the writer always finishes.
+    pub fn left_unread(mut self) -> bool {
+        let mut left = false;
+        let mut rest = [0; 8192];
+        loop {
+            match self.unread.read(&mut rest) {
+                Ok(0) => return left,
+                Ok(_) => left = true,
+                // The agent shared this end and may have made it non-blocking.
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(POLL);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return true,
+            }
         }
     }
 }
+
+/// Wait for the agent to end, its limit, or the order to stop.
+fn supervise<T>(
+    limit_ms: u64,
+    stop: &AtomicBool,
+    mut ended: impl FnMut() -> io::Result<Option<T>>,
+) -> io::Result<Result<T, RunEnd>> {
+    let deadline = Instant::now().checked_add(Duration::from_millis(limit_ms));
+    loop {
+        if let Some(status) = ended()? {
+            return Ok(Ok(status));
+        }
+        if stop.load(Ordering::Acquire) {
+            return Ok(Err(RunEnd::Interrupted));
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Ok(Err(RunEnd::TimeLimit));
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+fn run_confined(plan: &Plan, stop: &AtomicBool, confine: Confine) -> Result<RunEnd, AdapterError> {
+    let mut agent = match confine(&plan.settings, plan.briefing.clone()) {
+        Ok(agent) => agent,
+        Err(layer) => return Ok(RunEnd::ConfinementAbsent(layer)),
+    };
+    let record = AgentRecord {
+        class: agent.class(),
+        process: None,
+    };
+    write_record(&plan.directory, AGENT, &record)?;
+    let end = supervise(plan.settings.limit_ms, stop, || agent.try_wait());
+    agent.terminate();
+    Ok(match end? {
+        Ok(Some(0)) if agent.left_unread() => RunEnd::BriefingUnread,
+        Ok(Some(0)) => RunEnd::Completed,
+        Ok(Some(code)) => RunEnd::Exited(code),
+        Ok(None) => RunEnd::Killed,
+        Err(end) => end,
+    })
+}
+
+fn run_unconfined(plan: &Plan, stop: &AtomicBool) -> Result<RunEnd, AdapterError> {
+    let settings = &plan.settings;
+    let (reader, writer) = io::pipe()?;
+    let mut command = Command::new(settings.command.program());
+    command
+        .args(settings.command.args())
+        .stdin(reader.try_clone()?)
+        .current_dir(&settings.workspace)
+        .env_clear()
+        .envs(
+            settings
+                .environment
+                .0
+                .iter()
+                .map(|(name, value)| (name, value)),
+        )
+        // What an agent prints can repeat sealed content; it is kept nowhere (§8).
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return Ok(RunEnd::StartFailed(error.kind().to_string())),
+    };
+    let record = AgentRecord {
+        class: RunClass::UNCONFINED,
+        process: process_identity(child.id()),
+    };
+    if let Err(error) = write_record(&plan.directory, AGENT, &record) {
+        end_group(&mut child);
+        return Err(error.into());
+    }
+    let briefing = GivenBriefing::write(writer, reader, plan.briefing.clone());
+    let end = supervise(settings.limit_ms, stop, || child.try_wait());
+    // The run is over for every process it started that stayed in its group.
+    end_group(&mut child);
+    Ok(match end? {
+        Ok(status) if status.success() => {
+            if briefing.left_unread() {
+                RunEnd::BriefingUnread
+            } else {
+                RunEnd::Completed
+            }
+        }
+        Ok(status) => status.code().map_or(RunEnd::Killed, RunEnd::Exited),
+        Err(end) => end,
+    })
+}
+
+/// Ask the agent's process group to end, then make it.
+#[cfg(unix)]
+fn end_group(child: &mut Child) {
+    use nix::sys::signal::{Signal, killpg};
+    let Ok(group) = i32::try_from(child.id()).map(nix::unistd::Pid::from_raw) else {
+        return;
+    };
+    let deadline = Instant::now() + GRACE;
+    let _ = killpg(group, Signal::SIGTERM);
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        std::thread::sleep(POLL);
+    }
+    let _ = killpg(group, Signal::SIGKILL);
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
+fn end_group(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// The process group and start time of `pid`. The start time tells it from a later process with
+/// the same number.
+fn process_identity(pid: u32) -> Option<(i32, u64)> {
+    Some((i32::try_from(pid).ok()?, start_time(pid)?))
+}
+
+#[cfg(target_os = "linux")]
+fn start_time(pid: u32) -> Option<u64> {
+    // Field 22 of proc_pid_stat(5); the name in parentheses can hold anything.
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn start_time(_pid: u32) -> Option<u64> {
+    None
+}
+
+#[cfg(unix)]
+fn end_orphan(group: i32, started: u64) {
+    if u32::try_from(group).ok().and_then(start_time) == Some(started) {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(group),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn end_orphan(_group: i32, _started: u64) {}

@@ -143,7 +143,7 @@ impl Drop for Daemon {
 }
 
 #[tokio::test]
-async fn unassembled_integrations_are_typed_and_gateway_is_evidence_gated() {
+async fn registration_inventory_is_readable_and_gateway_is_evidence_gated() {
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(state.path()).await;
 
@@ -206,13 +206,7 @@ async fn unassembled_integrations_are_typed_and_gateway_is_evidence_gated() {
         .unwrap();
     assert!(matches!(
         response.reply,
-        Reply::Reported {
-            outcome: Outcome::TargetUnavailable,
-            result: None,
-            proposal_id: None,
-            reason: Some(reason),
-            ..
-        } if reason == "webhook registration service assembly"
+        Reply::Completed { result } if result.items.is_empty() && result.next_cursor.is_none()
     ));
 
     let response = daemon
@@ -220,15 +214,15 @@ async fn unassembled_integrations_are_typed_and_gateway_is_evidence_gated() {
         .call::<ops::BridgeList>(&PageRequest::default(), DEADLINE)
         .await
         .unwrap();
+    // Attachments live at the broker: a daemon that is not up cannot read any, and says so.
     assert!(matches!(
         response.reply,
         Reply::Reported {
-            outcome: Outcome::CapabilityAbsent,
+            outcome: Outcome::TargetUnavailable,
             result: None,
             proposal_id: None,
-            reason: Some(reason),
             ..
-        } if reason == "bridge milestone not present in this build"
+        }
     ));
 
     let response = daemon
@@ -266,16 +260,22 @@ async fn unassembled_integrations_are_typed_and_gateway_is_evidence_gated() {
         )
         .await
         .unwrap();
-    assert!(matches!(
-        response.reply,
-        Reply::Reported {
-            outcome: Outcome::CapabilityAbsent,
-            result: None,
-            proposal_id: None,
-            reason: Some(reason),
-            ..
-        } if reason == "unproven in this build"
-    ));
+    // The shipped daemon serves calls: a space that is not there is simply not found, and
+    // a missing §22.4 record is no reason to refuse (it only labels the media unproven).
+    assert!(
+        matches!(
+            response.reply,
+            Reply::Reported {
+                outcome: Outcome::NotFound,
+                result: None,
+                proposal_id: None,
+                reason: Some(_),
+                ..
+            }
+        ),
+        "{:?}",
+        response.reply
+    );
 
     daemon.stop().await;
 }

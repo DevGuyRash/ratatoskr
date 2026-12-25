@@ -66,6 +66,17 @@ impl OperationDescriptor {
             external_retention_window: None,
         })
     }
+
+    /// This descriptor read for a join or enrollment link (§13.8). Such a link discloses nothing
+    /// of its space and lets somebody in, so creating one asks for `invite` where the creation
+    /// of a snapshot link asks for `declassify`.
+    #[must_use]
+    pub fn admitting(mut self) -> Self {
+        self.required_rights
+            .retain(|right| right.as_str() != "declassify");
+        self.required_rights.insert(Right::literal("invite"));
+        self
+    }
 }
 
 /// Maximum canonical argument encoding accepted before the owning API decodes typed arguments.
@@ -102,6 +113,17 @@ impl OperationRegistry {
         self.descriptors
             .insert(descriptor.op_name.clone(), descriptor);
         Ok(())
+    }
+
+    /// Read the link creation `op` as [`OperationDescriptor::admitting`] does, for a check of an
+    /// operation that admits. No other operation changes.
+    pub fn admit_by_link(&mut self, op: &str) {
+        if op.starts_with("link:create:")
+            && let Some(descriptor) = self.descriptors.remove(op)
+        {
+            self.descriptors
+                .insert(op.to_owned(), descriptor.admitting());
+        }
     }
 
     /// Look up a descriptor, applying the undeclared-external E3 default.
@@ -200,6 +222,70 @@ struct CoreSpec {
 
 const CORE_SPECS: &[CoreSpec] = &[
     CoreSpec {
+        op: "ext:grant:metadata",
+        rights: &["ext:grant:metadata"],
+        class: OpClass::Act,
+        effect: EffectClass::E1,
+        approval: false,
+        ceremony: false,
+    },
+    CoreSpec {
+        op: "ext:grant:plaintext",
+        rights: &["ext:grant:plaintext"],
+        class: OpClass::Act,
+        effect: EffectClass::E1,
+        approval: false,
+        ceremony: false,
+    },
+    CoreSpec {
+        op: "ext:grant:output",
+        rights: &["ext:grant:output"],
+        class: OpClass::Act,
+        effect: EffectClass::E1,
+        approval: false,
+        ceremony: false,
+    },
+    CoreSpec {
+        op: "ext:grant:log",
+        rights: &["ext:grant:log"],
+        class: OpClass::Act,
+        effect: EffectClass::E1,
+        approval: false,
+        ceremony: false,
+    },
+    CoreSpec {
+        op: "ext:grant:state",
+        rights: &["ext:grant:state"],
+        class: OpClass::Act,
+        effect: EffectClass::E1,
+        approval: false,
+        ceremony: false,
+    },
+    CoreSpec {
+        op: "ext:grant:resources",
+        rights: &["ext:grant:resources"],
+        class: OpClass::Act,
+        effect: EffectClass::E1,
+        approval: false,
+        ceremony: false,
+    },
+    CoreSpec {
+        op: "ext:grant:timer",
+        rights: &["ext:grant:timer"],
+        class: OpClass::Act,
+        effect: EffectClass::E1,
+        approval: false,
+        ceremony: false,
+    },
+    CoreSpec {
+        op: "ext:grant:network",
+        rights: &["ext:grant:network"],
+        class: OpClass::Act,
+        effect: EffectClass::E1,
+        approval: false,
+        ceremony: false,
+    },
+    CoreSpec {
         op: "send",
         rights: &["send"],
         class: OpClass::Act,
@@ -244,6 +330,16 @@ const CORE_SPECS: &[CoreSpec] = &[
         rights: &["secret:use"],
         class: OpClass::Act,
         effect: EffectClass::E2,
+        approval: false,
+        ceremony: false,
+    },
+    // §10.6: creating a secret by `exchange` is an E3 effect under the creator's
+    // `secret:create` right; the effect identity is the creation request's.
+    CoreSpec {
+        op: "secret.create",
+        rights: &["secret:create"],
+        class: OpClass::Act,
+        effect: EffectClass::E3,
         approval: false,
         ceremony: false,
     },

@@ -6,7 +6,7 @@ use crate::adapter::schema::outside;
 use crate::value::SecretValue;
 use crate::{Custodian, Error, Result};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
-use rtk_secrets::policy::{ContainedForm, Destination, UseClause, UseForm};
+use rtk_secrets::policy::{ContainedForm, Destination, UseClause, UseForm, path_within};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 mod server;
@@ -88,6 +88,14 @@ impl ContainedPlan {
         if *form == ContainedForm::HttpHeader {
             clean_headers(&[(position.clone(), String::new())])?;
         }
+        if (method.is_some() || path_prefix.is_some())
+            && request
+                .headers
+                .iter()
+                .any(|(name, _)| REROUTING.contains(&name.to_ascii_lowercase().as_str()))
+        {
+            return Err(Error::denied("a header names another method or path"));
+        }
         Ok(Self {
             request,
             form: *form,
@@ -144,6 +152,16 @@ impl HttpUse {
     }
 }
 
+/// Headers by which some servers act on another method or path than the request's own, which is
+/// what the creator limited.
+const REROUTING: [&str; 5] = [
+    "x-http-method",
+    "x-http-method-override",
+    "x-method-override",
+    "x-original-url",
+    "x-rewrite-url",
+];
+
 fn clean_headers(headers: &[(String, String)]) -> Result<HeaderMap> {
     if headers
         .iter()
@@ -170,6 +188,10 @@ fn clean_headers(headers: &[(String, String)]) -> Result<HeaderMap> {
                 | "x-real-ip"
         ) {
             return Err(outside());
+        }
+        // The answer is scrubbed as it is received, so none is asked for in another coding.
+        if matches!(name.as_str(), "accept-encoding" | "te") {
+            continue;
         }
         if map
             .insert(name, HeaderValue::from_str(value).map_err(|_| outside())?)
@@ -270,7 +292,8 @@ fn replace_once(input: &[u8], needle: &[u8], value: &[u8]) -> Result<Zeroizing<V
 /// holding the value or an encoding of it anywhere is replaced as a whole by the handle, keeping
 /// only its status, so where it matched, and which candidate, never shows (§7.11 Tier L); a
 /// header that cannot be released fails the use only there, and a match replaces that failure
-/// too. What that check reads, every reply of the use as it was received, the caller supplies.
+/// too. A response whose body came compressed is never released: the use fails instead.
+/// What that check reads, every reply of the use as it was received, the caller supplies.
 /// Otherwise a header named by it is dropped and every other match is replaced by the handle.
 fn released(
     scrubber: crate::scrub::Scrubber,
@@ -282,6 +305,10 @@ fn released(
     let handle = handle.to_string();
     let opaque = placeholder.as_bytes();
     let status = response.status.as_u16();
+    let coded = crate::net::coded(&response.headers, &response.body);
+    if coded && !whole {
+        return Err(Error::unknown(crate::net::CODED));
+    }
     let headers: Vec<_> = response
         .headers
         .iter()
@@ -304,6 +331,7 @@ fn released(
             })
             .collect();
         let released = match kept {
+            _ if coded => Err(Error::unknown(crate::net::CODED)),
             Ok(headers) => Ok(rtk_codec::to_vec(&HttpOutput {
                 status,
                 headers,
@@ -456,7 +484,7 @@ impl Custodian {
                             && !plan
                                 .path_constraint
                                 .as_deref()
-                                .is_some_and(|p| !next.path().starts_with(p))
+                                .is_some_and(|p| !path_within(p, next.path()))
                         {
                             if hop == MAX_REDIRECTS {
                                 return Err(Error::unknown("redirect limit"));

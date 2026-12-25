@@ -24,7 +24,7 @@
 //!   before the record.
 
 use rtk_crypto::VerifyingKey;
-use rtk_types::{EffectClass, HeaderDigest, Kind, OpClass, SecretHandle, WakeLevel};
+use rtk_types::{EffectClass, HeaderDigest, Kind, OpClass, PrincipalId, SecretHandle, WakeLevel};
 
 use crate::ProtoError;
 use crate::annotation::SignedAnnotation;
@@ -67,14 +67,42 @@ impl UnvalidatedMessage {
 
     /// Step 1: verify the annotation under the sequencer's key and the header under the sender
     /// device's key, check that the annotation names this header and space, that `aad` (what MLS
-    /// authenticated when it decrypted [`Self::mls`]) is exactly the signed header, and decode the
-    /// padded `plaintext` MLS returned. On success the endpoint issues `delivered-to-endpoint`.
+    /// authenticated when it decrypted [`Self::mls`]) is exactly the signed header, decode the
+    /// padded `plaintext` MLS returned, and check that it opens the commitment the sender signed
+    /// (§9.4). Without that a sender could deliver what nobody can report, and a copy that came
+    /// another way than MLS could carry any text. On success the endpoint issues
+    /// `delivered-to-endpoint`.
     pub fn open(
         self,
         sequencer_key: &VerifyingKey,
         sender_key: &VerifyingKey,
         aad: &[u8],
         plaintext: &[u8],
+    ) -> Result<Opened, ProtoError> {
+        self.opened(sequencer_key, sender_key, aad, plaintext, false)
+    }
+
+    /// [`Self::open`] for a copy whose holder took the quoted excerpt out because the quoted
+    /// message burned (§8.5). What is left opens the commitment no more: the holder checked that
+    /// when the message arrived, and vouches for its own storage since. Never for a copy from
+    /// anybody else. A copy that still quotes is refused.
+    pub fn open_redacted(
+        self,
+        sequencer_key: &VerifyingKey,
+        sender_key: &VerifyingKey,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Opened, ProtoError> {
+        self.opened(sequencer_key, sender_key, aad, plaintext, true)
+    }
+
+    fn opened(
+        self,
+        sequencer_key: &VerifyingKey,
+        sender_key: &VerifyingKey,
+        aad: &[u8],
+        plaintext: &[u8],
+        redacted: bool,
     ) -> Result<Opened, ProtoError> {
         let annotation = self.annotation.verify(sequencer_key)?;
         let header = self.header.verify(sender_key)?;
@@ -87,11 +115,25 @@ impl UnvalidatedMessage {
             return Err(ProtoError::Invalid("header is not bound to the ciphertext"));
         }
         let body = SealedBody::from_plaintext(plaintext)?;
+        if redacted {
+            if body.quote.is_some() {
+                return Err(ProtoError::Invalid("a redacted copy that still quotes"));
+            }
+        } else {
+            rtk_crypto::verify_opening(
+                &header.content_commitment,
+                &body.franking_key,
+                &header.commitment_input()?,
+                rtk_codec::read_bytes(&mut &plaintext[..])?,
+            )
+            .map_err(|_| ProtoError::HeaderMismatch("content_commitment"))?;
+        }
         Ok(Opened {
             message: self,
             digest,
             body,
             padded_len: plaintext.len(),
+            host_readable: false,
         })
     }
 }
@@ -103,9 +145,17 @@ pub struct Opened {
     digest: HeaderDigest,
     body: SealedBody,
     padded_len: usize,
+    host_readable: bool,
 }
 
 impl Opened {
+    /// Record that the message travels in the clear in its space, as the pipeline that opened it
+    /// knows from the space and the header's kind (§6.2). Sealed unless it says so.
+    pub fn in_the_clear(mut self, clear: bool) -> Self {
+        self.host_readable = clear;
+        self
+    }
+
     /// The verified annotation.
     pub fn annotation(&self) -> &SignedAnnotation {
         &self.message.annotation
@@ -236,6 +286,7 @@ pub struct ValidatedMessage {
     annotation: SignedAnnotation,
     header: SignedHeader,
     digest: HeaderDigest,
+    host_readable: bool,
     body: SealedBody,
 }
 
@@ -258,6 +309,7 @@ impl ValidatedMessage {
         }
         Ok(ValidatedMessage {
             annotation: opened.message.annotation,
+            host_readable: opened.host_readable,
             header: opened.message.header,
             digest,
             body: opened.body,
@@ -282,6 +334,11 @@ impl ValidatedMessage {
     /// The body.
     pub fn body(&self) -> &SealedBody {
         &self.body
+    }
+
+    /// Whether the message travelled in the clear, so that its space's host can read it (§3.5).
+    pub fn host_readable(&self) -> bool {
+        self.host_readable
     }
 
     /// Whether `dispatch-attempted` must be recorded durably before injection: the message
@@ -317,6 +374,39 @@ impl GatesPassed {
     /// The dispatched level; `none` means an inbox entry and flags only, no model run.
     pub fn level(&self) -> WakeLevel {
         self.level
+    }
+}
+
+/// A wake that passed the gates, without what its message says: the evidence that starts an agent
+/// (§11.4, §11.7). A message with limited views is never opened for it, because the agent takes
+/// the view itself (§8.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WakeCleared {
+    level: WakeLevel,
+    targets: std::collections::BTreeSet<PrincipalId>,
+}
+
+impl WakeCleared {
+    /// The wake of `message`, which passed `gates`; refused with
+    /// [`ProtoError::EvidenceMismatch`] when they are another message's.
+    pub fn new(message: &ValidatedMessage, gates: &GatesPassed) -> Result<Self, ProtoError> {
+        if gates.digest != message.digest {
+            return Err(ProtoError::EvidenceMismatch);
+        }
+        Ok(WakeCleared {
+            level: gates.level,
+            targets: message.header.statement.wake_targets.clone(),
+        })
+    }
+
+    /// The level it wakes at.
+    pub fn level(&self) -> WakeLevel {
+        self.level
+    }
+
+    /// Whether it starts `agent`: it names the agent, at a level that starts model work.
+    pub fn starts(&self, agent: PrincipalId) -> bool {
+        matches!(self.level, WakeLevel::Normal | WakeLevel::Urgent) && self.targets.contains(&agent)
     }
 }
 
@@ -395,6 +485,14 @@ impl DispatchableMessage {
     /// The level it is dispatched at.
     pub fn level(&self) -> WakeLevel {
         self.level
+    }
+
+    /// Its wake.
+    pub fn wake(&self) -> WakeCleared {
+        WakeCleared {
+            level: self.level,
+            targets: self.message.header.statement.wake_targets.clone(),
+        }
     }
 
     /// Whether the message carries a per-principal burn trigger, so its `dispatch-attempted`

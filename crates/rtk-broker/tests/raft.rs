@@ -92,12 +92,35 @@ impl Drop for Gate {
     }
 }
 
+fn private_space(creator: &Identity) -> SpaceCreate {
+    SpaceCreate {
+        space: SpaceId::from_bytes(random16()),
+        epoch: 0,
+        policy: rtk_broker::SpacePolicy::new_private(creator.principal),
+    }
+}
+
+/// Create a space as the SDK's `publish_space` does: a cluster that is electing a leader refuses
+/// with `fenced` before it writes anything, and the same request is sent again until it leads.
+async fn create_when_led(client: &mut Client, create: &SpaceCreate, expect: &str) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let reply = client.call(create).await;
+        if reply.open::<SpaceCreated>().is_ok() {
+            return;
+        }
+        assert_eq!(refused(&reply), Outcome::Fenced);
+        assert!(tokio::time::Instant::now() < deadline, "{expect}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn cluster(env: Env) {
     let ca = PeerCa::new();
     let mut sites = Vec::new();
     for i in 0..3 {
         let state = env.path(&format!("raft-{i}"));
-        std::fs::create_dir_all(&state).unwrap();
+        broker_directory(&state);
         let name = format!("raft-{i}.peers.test");
         let key = rtk_broker::BrokerKeys::load_or_create(&state, "rtk.broker.kt")
             .unwrap()
@@ -160,22 +183,9 @@ async fn cluster(env: Env) {
     let space = SpaceId::from_bytes(random16());
     let create = SpaceCreate {
         space,
-        epoch: 0,
-        policy: rtk_broker::SpacePolicy::new_private(owner.principal),
+        ..private_space(&owner)
     };
-    let deadline = tokio::time::Instant::now() + WAIT;
-    loop {
-        let reply = first.call(&create).await;
-        if reply.open::<SpaceCreated>().is_ok() {
-            break;
-        }
-        assert_eq!(refused(&reply), Outcome::Fenced);
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "Raft establishes a majority"
-        );
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+    create_when_led(&mut first, &create, "Raft establishes a majority").await;
     add_members(&mut first, space, 0, &[&successor]).await;
     let mut before = send_text(&mut first, space, 1, b"before partition").await;
     first_gate.partition();
@@ -233,53 +243,62 @@ async fn cluster(env: Env) {
     );
     // Advance beyond the configured Raft snapshot threshold while the first node is absent.
     // Its return must support future quorum commits, including snapshot catch-up.
-    for _ in 0..160 {
-        create_space(&mut next).await;
+    for _ in 0..200 {
+        let create = private_space(&owner);
+        create_when_led(&mut next, &create, "the majority keeps its lease").await;
     }
     first_gate.heal();
     second_gate.heal();
     first.abort();
-    brokers[0].signal("KILL");
+    brokers[0].kill();
     brokers[0].exit().await;
-    brokers[0] = Process::spawn(&configs[0], None, false).await;
+    // It returns over a slow link. Catching up one log entry per round trip would take longer than
+    // WAIT, and the third broker is gone before it has: until then nothing can be committed.
+    brokers[0] = Process::spawn(&configs[0], Some("raft.rpc=sleep(350)"), false).await;
     let mut restarted = Client::connect(brokers[0].addr, &env.ca, &owner).await;
-    assert_eq!(
-        refused(
-            &restarted
-                .call(&message(
-                    &owner,
-                    space,
-                    1,
-                    &Spec::text(),
-                    b"old holder restarted"
-                ))
-                .await
-        ),
-        Outcome::Fenced
-    );
-    brokers.pop().unwrap().stop().await;
-    let new_space = SpaceCreate {
-        space: SpaceId::from_bytes(random16()),
-        epoch: 0,
-        policy: rtk_broker::SpacePolicy::new_private(owner.principal),
-    };
-    let deadline = tokio::time::Instant::now() + WAIT;
-    loop {
-        let reply = next.call(&new_space).await;
-        if reply.open::<SpaceCreated>().is_ok() {
-            break;
+    // The restarted holder never sequences at the generation it lost. On a loaded machine the
+    // majority's lease may have lapsed meanwhile; then it may hold the space again, at a new one.
+    let request = message(&owner, space, 1, &Spec::text(), b"old holder restarted");
+    let regained = match open_or_refusal::<SendAccepted>(&restarted.call(&request).await) {
+        Ok(accepted) => {
+            assert!(
+                accepted.annotation.statement.generation > after.annotation.statement.generation
+            );
+            Some(accepted)
         }
-        assert_eq!(refused(&reply), Outcome::Fenced);
+        Err(outcome) => {
+            assert_eq!(outcome, Outcome::Fenced);
+            None
+        }
+    };
+    brokers.pop().unwrap().stop().await;
+    let create = private_space(&owner);
+    create_when_led(
+        &mut next,
+        &create,
+        "the restarted member rejoins the quorum",
+    )
+    .await;
+    let (holder, author, latest) = match regained {
+        Some(accepted) => (&mut restarted, &owner, accepted),
+        None => (&mut next, &successor, after),
+    };
+    let request = message(author, space, 1, &Spec::text(), b"majority continues");
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let last = loop {
+        match open_or_refusal::<SendAccepted>(&holder.call(&request).await) {
+            Ok(accepted) => break accepted,
+            Err(outcome) => assert_eq!(outcome, Outcome::Fenced),
+        }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the restarted member rejoins the quorum"
+            "the space has a holder again"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let last = send_text(&mut next, space, 1, b"majority continues").await;
+    };
     assert_eq!(
         last.annotation.statement.seq.0,
-        after.annotation.statement.seq.0 + 1
+        latest.annotation.statement.seq.0 + 1
     );
     restarted.close().await;
     next.close().await;

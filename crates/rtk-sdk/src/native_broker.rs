@@ -1,6 +1,7 @@
 //! Broker frame and notice binding (§5, §8.5, §13.9). Both SDK session bindings apply
 //! authenticated notices here, in sequence, using the owning SDK admission and burn paths.
 use crate::SdkError;
+use crate::receive::BurnedItem;
 use crate::{Endpoint, OutboxId, Result};
 use rtk_broker::wire::MembershipCommit;
 use rtk_proto::{Frame, SendMessage};
@@ -35,6 +36,7 @@ pub(crate) async fn outbox_frame(
             let crate::outbox::EntryKind::Commit(purpose) = entry.kind else {
                 return Ok(Frame::wrap(corr, &message)?);
             };
+            rtk_env::failpoint!("outbox.before_commit")?;
             let mut commit = MembershipCommit {
                 device_generation: message.device_generation,
                 header: message.header,
@@ -45,14 +47,17 @@ pub(crate) async fn outbox_frame(
                 rotation: None,
                 consents: Vec::new(),
                 permissions: Vec::new(),
+                rests_on: crate::outbox::commit_basis(ctx.tx, id)?,
             };
             match *purpose {
                 crate::space::CommitPurpose::Add {
                     consent,
                     welcome,
                     candidate,
+                    replaces,
                     ..
                 } => {
+                    commit.removes.extend(replaces);
                     let facts =
                         crate::facts::load(ctx.tx, candidate)?.ok_or(Outcome::PolicyInputStale)?;
                     let certificate = facts
@@ -94,7 +99,7 @@ pub(crate) fn apply_notice(
     ctx: &mut crate::endpoint::Ctx<'_>,
     notice: rtk_broker::wire::NoticeDeliver,
 ) -> Result<()> {
-    let annotation = notice.annotation.verify(&ctx.inner.trust.broker)?;
+    let annotation = crate::sequencer::verify_item(ctx, &notice.annotation)?;
     if notice
         .notice
         .digest()
@@ -109,7 +114,7 @@ pub(crate) fn apply_notice(
         .get::<rtk_broker::wire::NoticeDeliver>("native-broker-notice", &key)?
     {
         old.annotation
-            .verify(&ctx.inner.trust.broker)
+            .verify(&crate::sequencer::key(ctx, annotation.space)?)
             .map_err(|_| crate::store::corrupt("broker notice"))?;
         if old
             .notice
@@ -131,7 +136,7 @@ pub(crate) fn apply_notice(
         let record = crate::space::load(ctx.tx, annotation.space)?;
         if record.cursor != rtk_types::Seq(0)
             || record.policy.generation != rtk_types::Generation(1)
-            || **policy != crate::local_broker::initial_policy(&record)?
+            || **policy != crate::local_broker::initial_policy(ctx, &record)?
         {
             return Err(Outcome::PolicyDenied.into());
         }
@@ -151,10 +156,18 @@ pub(crate) fn apply_notice(
             if !crate::receive::item_error(&error) {
                 return Err(error);
             }
+            tracing::warn!(target: "rtk_sdk", space = %annotation.space, seq = annotation.seq.0, %error, "a notice of the sequencer had no effect here");
             if let SdkError::Retention(rtk_retention::Error::Contradicted(reason)) = &error {
                 crate::space::contradict_with(ctx, annotation.space, reason)?;
             }
             let outcome = error.outcome();
+            if outcome == Outcome::PolicyInputStale
+                && matches!(notice.notice, rtk_broker::wire::Notice::Burn(_))
+                && let Some((tombstone, _)) = notice.burn_proof.as_deref()
+                && tombstone.statement.message_ref()?.space == annotation.space
+            {
+                crate::facts::keep_burners(ctx, tombstone)?;
+            }
             if outcome == Outcome::PolicyInputStale
                 && matches!(
                     notice.notice,
@@ -171,7 +184,10 @@ pub(crate) fn apply_notice(
                     )? {
                         parked
                             .annotation
-                            .verify(&ctx.inner.trust.broker)
+                            .verify(&crate::sequencer::key(
+                                ctx,
+                                parked.annotation.statement.space,
+                            )?)
                             .map_err(|_| crate::store::corrupt("pending broker notice"))?;
                         if parked
                             .notice
@@ -246,7 +262,10 @@ fn apply_notice_payload(
 ) -> Result<()> {
     notice
         .annotation
-        .verify(&ctx.inner.trust.broker)
+        .verify(&crate::sequencer::key(
+            ctx,
+            notice.annotation.statement.space,
+        )?)
         .map_err(|_| crate::store::corrupt("broker notice payload"))?;
     if notice
         .notice
@@ -278,18 +297,29 @@ fn apply_notice_payload(
             }
             ctx.tx
                 .put("native-broker-policy", annotation.space.as_bytes(), policy)?;
+            let sealed = crate::space::load(ctx.tx, annotation.space)?
+                .policy
+                .generation;
+            crate::space::note_sealed_generation(
+                ctx.tx,
+                annotation.space,
+                policy.generation,
+                sealed,
+            )?;
         }
         rtk_broker::wire::Notice::Burn(burn) => {
             // The burned message must precede its notice in the ordered log (§8.5).
             if burn.space != annotation.space || burn.seq >= annotation.seq {
                 return Err(Outcome::Malformed.into());
             }
-            if let Some(held) = crate::receive::message(ctx.tx, burn.space, burn.seq)?
-                && held.reference().header_digest != burn.header_digest
-            {
-                return Err(
-                    rtk_retention::Error::Contradicted("burn-notice-header-conflict").into(),
-                );
+            match crate::receive::burned_item(ctx, notice, burn)? {
+                BurnedItem::Same | BurnedItem::NotShown => {}
+                BurnedItem::Another => return Ok(()),
+                BurnedItem::Unproven => {
+                    return Err(
+                        rtk_retention::Error::Contradicted("burn-notice-header-conflict").into(),
+                    );
+                }
             }
             // A sequencer signature alone cannot authorize suppression (§8.6). Reuse the
             // full feed's retention verifier before deleting any controlled copy or excerpt.
@@ -348,6 +378,21 @@ fn apply_notice_payload(
                 "budget-settlement",
                 &crate::request::key(annotation.space, *request),
                 &notice,
+            )?;
+        }
+        rtk_broker::wire::Notice::Acknowledged {
+            target,
+            acknowledgments,
+        } => {
+            if target.space != annotation.space || target.seq >= annotation.seq {
+                return Err(Outcome::Malformed.into());
+            }
+            crate::acknowledgment::receive(
+                ctx,
+                annotation.seq,
+                annotation.delivered_at,
+                *target,
+                acknowledgments,
             )?;
         }
         rtk_broker::wire::Notice::JoinRequest {

@@ -9,7 +9,7 @@ use rtk_proto::{
     ControllerStatementBody, KeyMaterial, Proposal, Signed, SignedControllerStatement, Statement,
     rendered_digest,
 };
-use rtk_types::{ControllerSeparation, DurationMs, Param, PrincipalId, Timestamp};
+use rtk_types::{ControllerSeparation, DeviceId, DurationMs, Param, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::core::{DeviceSet, JournalPoint};
@@ -100,6 +100,7 @@ pub fn statement_risk(statement: &rtk_proto::ControllerStatement) -> StatementRi
         | ControllerStatementBody::ConsentReplace(_)
         | ControllerStatementBody::ControllerChange { .. }
         | ControllerStatementBody::DerivativeRelax { .. }
+        | ControllerStatementBody::DerivativeLoosen { .. }
         | ControllerStatementBody::BridgeOptIn { .. }
         | ControllerStatementBody::Reveal { .. }
         | ControllerStatementBody::RoleBinding(_) => StatementRisk::HighRisk,
@@ -207,8 +208,7 @@ fn external_binding_is_live(
     if matching.peek().is_none() {
         return Ok(false);
     }
-    if kt_head_at > now || sequenced.at > now || now.saturating_since(kt_head_at) > kt_max_staleness
-    {
+    if sequenced.at > now || !kt_head_at.is_fresh(now, kt_max_staleness) {
         return Err(IdentityError::PolicyInputStale);
     }
     // The key holds its role while any of its bindings is live: a key bound again after an
@@ -313,7 +313,7 @@ pub(crate) fn verify_controller_material<T: serde::Serialize>(
         }
         #[cfg(not(feature = "openpgp"))]
         (KeyMaterial::OpenPgp { .. }, ControllerSignature::OpenPgp(_)) => {
-            Err(IdentityError::OpenPgpUnavailable)
+            Err(IdentityError::ExternalKeyUnavailable)
         }
         #[cfg(feature = "openpgp")]
         (
@@ -645,7 +645,7 @@ fn has_authority_veto(
     {
         return false;
     }
-    if certificate.verify(root, veto_at).is_err() {
+    if root.vouched(certificate, veto_at).is_err() {
         return false;
     }
     signed.verify(&certificate.key).is_ok()
@@ -670,6 +670,37 @@ pub(crate) fn has_device_veto(
             && signed.statement.change == change_digest
             && device_set
                 .active_device_keys_at(*veto_at)
+                .any(|key| signed.verify(&key).is_ok())
+    })
+}
+
+/// Whether any of `vetoes` is an objection to the recovery `digest`, which the journal holds first
+/// at `announced` and which brought the device `recovered` (§4.6). Whoever was in the set
+/// immediately before may object until `window` ends, also once a device of that recovery removed
+/// it: otherwise whoever holds a stolen code could silence everybody before they read of it. A
+/// device that was removed earlier has no voice, and neither has whom the recovery brought.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn has_objection(
+    principal: PrincipalId,
+    digest: [u8; 32],
+    vetoes: &[(Signed<DeviceControllerVeto>, JournalPoint)],
+    device_set: &DeviceSet,
+    announced: JournalPoint,
+    recovered: DeviceId,
+    now: Timestamp,
+    window: &Range<Timestamp>,
+) -> bool {
+    vetoes.iter().any(|(signed, veto_at)| {
+        window.contains(&veto_at.at)
+            && veto_at.at <= now
+            && signed.statement.principal == principal
+            && signed.statement.change == digest
+            && device_set
+                .members_before(announced)
+                .filter(|device| device_set.recovered_through(*device) != Some(recovered))
+                // With the key it had then, or one it rotated to until the journal held this. The
+                // broker takes an objection by the same rule (`rtk-broker` `identity.rs`).
+                .flat_map(|device| device_set.device_keys_between(device, announced, *veto_at))
                 .any(|key| signed.verify(&key).is_ok())
     })
 }

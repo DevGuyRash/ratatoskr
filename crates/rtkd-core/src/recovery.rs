@@ -1,0 +1,889 @@
+//! The native client of a person's recovery code (PRD §4.6, §4.2, §20.1): the only place a code is
+//! shown, and the only place it is typed.
+//!
+//! - A person's own device makes the code in force when it is linked and shows it once
+//!   ([`crate::second_device::finish`]).
+//! - [`save`], on a device that decides without having been linked that way: the daemon releases the
+//!   code its device made at enrollment, sealed to a key made here, once the person confirmed that
+//!   here.
+//! - [`change`], on any device of the person that hosts no agent, while they still have the code and
+//!   their devices: the code hands over to a fresh one, and a device agrees to it.
+//! - [`spend`], on any device of the person that hosts no agent, when every device of the principal
+//!   is lost: the new device's request and the code go in; a certificate for that device and the
+//!   change to a fresh code come out. The person has the fresh code before anything signed with the
+//!   old one leaves this process, so an interruption never costs both.
+//! - [`replace`], when only the person's own device is lost, the one that decided for them (§12.9):
+//!   it runs on the device that takes its place, and the code also names the controller keys made
+//!   there. They take over once the objection window closed without an objection. [`finish`] takes
+//!   on what the daemon hands back.
+//! - [`backup_key`]: the code says what its person's backups are sealed to (§7.9). Whoever makes a
+//!   new code says it for that one as well.
+//! - [`open_backup`]: the code unwraps the key of one backup. That key goes to the machine that
+//!   restores it, so neither the code nor what opens every other backup ever gets there.
+//!
+//! Each step that takes the code takes it from a file that the person's security key opens as well
+//! ([`crate::recovery_key`]).
+//!
+//! No code, and nothing it is derived from, goes into an argument or leaves the machine it was made
+//! on, except to the person's eyes.
+
+use crate::{
+    Error, Result,
+    endpoint::{EndpointRuntime, RemoteBrokerProvision},
+    ops::domain,
+    recovery_key::Sealed,
+    second_device,
+    secret_confirmation::DeviceInput,
+};
+use rtk_crypto::{HpkeEnvelope, OsRng, VerifyingKey, X25519Public, X25519Secret};
+use rtk_identity::{
+    BackupKeyBinding, CodeChangeRequest, ControllerRecovery, DeviceSetRecoveryRemoval,
+    LinkApproval, RecoveredControllers, RecoveryAdmission, RecoveryCode, RecoveryKeyRotation,
+    RecoveryProof, RecoveryRequest, RecoveryState, SettlementProof, SettlementRequest,
+};
+use rtk_proto::{Admitter, ControllerSet, DeviceCertificate, Signed};
+use rtk_sdk::{IdentityNotice, RecoverySetupDecision, TypedDecision};
+use rtk_types::{ClientClass, DurationMs, HasOutcome, KeyCustody, Outcome, PrincipalId, Timestamp};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{path::Path, time::Duration};
+use zeroize::Zeroizing;
+
+const MAX_TEXT: usize = 512 * 1024;
+const CODE_BYTES: usize = 16;
+/// A backup as `rtk backup create` or `rtk secret backup` hands it out.
+const MAX_BACKUP: u64 = 24 * 1024 * 1024;
+/// The admission a replacing device printed, beside its keys.
+const ADMISSION: &str = "recovery-admission.rce";
+/// How long a person has to find and type a code.
+pub(crate) const PERSON: Duration = Duration::from_secs(15 * 60);
+
+const NO_CODE: &str = "This identity has no recovery code, and none can be made any more. Keep at least one of its devices: if all are lost, only whoever runs its organization can issue it anew.";
+const UNREAD: &str = "This device could not read the journal of this identity from its server, which may be out of reach now. So it cannot tell whether a recovery code was made before, and makes none. Nothing was changed. Check that the server runs and that this computer reaches it, and run this command again.";
+/// The proposal to hand over the recovery code of this device's principal, which is made now where
+/// there is none ([`rtk_sdk::Endpoint::prepare_recovery_handoff`]). The journal is read before one is
+/// made: a device restored from an older backup does not know the code it made since, and a second
+/// one would never count (§4.6).
+pub(crate) async fn prepare_handoff(
+    runtime: &EndpointRuntime,
+) -> Result<Option<rtk_types::ProposalId>> {
+    let endpoint = runtime.endpoint();
+    let facts = endpoint.identity_facts(runtime.principal()).await;
+    let facts = facts.map_err(domain)?;
+    if facts.recovery_key.is_none() && facts.chain.len() == 1 {
+        match runtime.sequencer().await {
+            Ok(client) => {
+                let read = endpoint.sync_identity(&client).await;
+                read.map_err(|error| crate::endpoint::assembly(error, UNREAD))?;
+            }
+            // A device that never read its journal has not been at a server yet, so there is none.
+            Err(_) if endpoint.identity_journal_through().await.map_err(domain)? == 0 => {}
+            Err(error) => return Err(crate::endpoint::assembly(error, UNREAD)),
+        }
+    }
+    let proposal = endpoint.prepare_recovery_handoff().await;
+    proposal.map_err(|error| crate::endpoint::assembly(error, "recovery proposal"))
+}
+/// What a person reads about a first code that counts and that nobody confirmed (§4.6).
+pub(crate) fn unconfirmed(code: &rtk_kt::MonitorAlert) -> String {
+    format!(
+        "The identity journal names a {}.",
+        rtk_sdk::describe_alert(code)
+    )
+}
+/// Why this device has no recovery code to hand over.
+pub(crate) async fn no_handoff(endpoint: &rtk_sdk::Endpoint) -> Result<String> {
+    if let Some(code) = endpoint.foreign_first_code().await.map_err(domain)? {
+        return Ok(unconfirmed(&code));
+    }
+    if !endpoint.is_recoverable().await.map_err(domain)? {
+        return Ok(NO_CODE.to_owned());
+    }
+    let recorded = endpoint.recovery_code_recorded().await.map_err(domain)?;
+    let which = recorded.map_or_else(String::new, |(key, at)| {
+        format!(
+            " The server recorded it at {}. `rtkd device check-code --key {}`, on a computer of your own where no agent runs, says whether the code on your paper is this one.",
+            at.rfc3339(),
+            data_encoding::HEXLOWER.encode(&key.to_bytes())
+        )
+    });
+    let accepted = endpoint.accepted_first_codes().await.map_err(domain)?;
+    let accepted: String = accepted
+        .iter()
+        .map(|code| format!(" {}", code.describe()))
+        .collect();
+    Ok(format!(
+        "This identity already has a recovery code. It is not kept on this device, so it cannot be shown here.{which} If nobody has it on paper, losing every device means a new identity from your organization.{accepted}"
+    ))
+}
+/// Whether the recovery code brings back a lost device that decides for a person (§12.9). Without
+/// it, a recovery brings a device and never a controller.
+const REPLACES_DECIDING_DEVICE: bool = true;
+/// Refuse a recovery that brings controllers where this build does not offer it.
+pub(crate) fn offered() -> Result<()> {
+    if REPLACES_DECIDING_DEVICE {
+        return Ok(());
+    }
+    Err(Error::refused(
+        Outcome::CapabilityAbsent,
+        "this version cannot replace the device that decides for you: the recovery code brings back your computer, and whoever runs your organization can issue your identity anew",
+    ))
+}
+
+/// The code as a person writes it down: its 128 bits and a check byte, in groups of four.
+pub fn written(code: &[u8; CODE_BYTES]) -> Zeroizing<String> {
+    let mut bytes = Zeroizing::new([0; CODE_BYTES + 1]);
+    bytes[..CODE_BYTES].copy_from_slice(code);
+    bytes[CODE_BYTES] = rtk_crypto::sha256(code)[0];
+    let text = Zeroizing::new(data_encoding::BASE32_NOPAD.encode(bytes.as_ref()));
+    let mut grouped = Zeroizing::new(String::with_capacity(text.len() * 2));
+    for (index, symbol) in text.chars().enumerate() {
+        if index > 0 && index % 4 == 0 {
+            grouped.push('-');
+        }
+        grouped.push(symbol);
+    }
+    grouped
+}
+
+/// The code a person typed. A slip in one symbol is found here, before anything is signed.
+pub fn typed(text: &str) -> Result<Zeroizing<[u8; CODE_BYTES]>> {
+    let wrong = || Error::malformed("recovery code: compare it with what you wrote down");
+    // Base32 has no 0, 1 or 8: what looks like them is O, I or B.
+    let text: Zeroizing<String> = Zeroizing::new(
+        text.chars()
+            .filter(|symbol| !symbol.is_whitespace() && *symbol != '-')
+            .map(|symbol| match symbol.to_ascii_uppercase() {
+                '0' => 'O',
+                '1' => 'I',
+                '8' => 'B',
+                symbol => symbol,
+            })
+            .collect(),
+    );
+    let bytes = Zeroizing::new(
+        data_encoding::BASE32_NOPAD
+            .decode(text.as_bytes())
+            .map_err(|_| wrong())?,
+    );
+    let (code, check) = bytes.split_first_chunk::<CODE_BYTES>().ok_or_else(wrong)?;
+    if check != &rtk_crypto::sha256(code)[..1] {
+        return Err(wrong());
+    }
+    Ok(Zeroizing::new(*code))
+}
+
+/// Print one line for the person or the next step.
+pub(crate) fn print(value: &serde_json::Value) -> Result<()> {
+    use std::io::Write;
+    let mut output = std::io::stdout().lock();
+    writeln!(output, "{value}")?;
+    output.flush()?;
+    Ok(())
+}
+
+/// One record a daemon printed: its text, or the CLI's reply that holds it at `result/field`.
+async fn carried<T: DeserializeOwned + Serialize>(
+    input: &mut DeviceInput,
+    field: &str,
+    what: &'static str,
+) -> Result<T> {
+    let line = input.text(MAX_TEXT, what).await?;
+    printed(&line, field, what)
+}
+
+/// The same from a file. This client prints its own records at `field`.
+fn printed<T: DeserializeOwned + Serialize>(
+    line: &[u8],
+    field: &str,
+    what: &'static str,
+) -> Result<T> {
+    let line = std::str::from_utf8(line)
+        .map_err(|_| Error::malformed(what))?
+        .trim();
+    let reply = serde_json::from_str::<serde_json::Value>(line).ok();
+    let encoded = match &reply {
+        Some(reply) => reply
+            .pointer(&format!("/reply/result/{field}"))
+            .or_else(|| reply.get(field))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| Error::malformed(what))?,
+        None => line,
+    };
+    let bytes = data_encoding::BASE64
+        .decode(encoded.as_bytes())
+        .map_err(|_| Error::malformed(what))?;
+    rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed(what))
+}
+
+fn text<T: Serialize>(value: &T) -> Result<String> {
+    Ok(data_encoding::BASE64.encode(&rtk_codec::to_vec(value).map_err(domain)?))
+}
+
+/// What the person keeps. Whoever holds it can take over the identity, and it says so (§4.6).
+fn sheet(principal: PrincipalId, code: &[u8; CODE_BYTES]) -> serde_json::Value {
+    serde_json::json!({
+        "principal": principal,
+        "code": written(code).as_str(),
+        "note": "Write down the principal and the code and keep them apart from your devices. Anyone who holds the code can recover as you; type it only into `rtkd recovery` on a device of your own. It also opens the backups made while it counts. When another code replaces it, make a new backup, and then destroy this code and the old backups together.",
+    })
+}
+
+/// The same for the code a device of the person holds.
+pub(crate) fn sheet_of(principal: PrincipalId, code: &[u8]) -> Result<serde_json::Value> {
+    let code: Zeroizing<[u8; CODE_BYTES]> = Zeroizing::new(
+        code.try_into()
+            .map_err(|_| Error::malformed("recovery code"))?,
+    );
+    Ok(sheet(principal, &code))
+}
+
+/// On the person's second device: receive the recovery code of its principal, once.
+pub async fn save(state: &Path) -> Result<()> {
+    let device = crate::secret_confirmation::ConfirmingDevice::open(state).await?;
+    let mut input = DeviceInput::stdin();
+    // No proposal can name this key before now, and it is gone when this process ends.
+    let recipient = X25519Secret::generate(&mut OsRng);
+    print(&serde_json::json!({
+        "recipient": data_encoding::HEXLOWER.encode(&recipient.public_key().to_bytes()),
+        "device": device.endpoint.device(),
+    }))?;
+    let proposal = input
+        .artifact::<rtk_proto::Proposal>("proposal", "recovery proposal")
+        .await?;
+    let TypedDecision::RecoverySetup(RecoverySetupDecision {
+        key,
+        recipient: Some(named),
+    }) = rtk_codec::from_slice(&proposal.decision)
+        .map_err(|_| Error::malformed("recovery proposal"))?
+    else {
+        return Err(Error::malformed("recovery proposal"));
+    };
+    // One that names another key would release the code to whoever holds that one.
+    if named != recipient.public_key() {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "the proposal releases the code to another client",
+        ));
+    }
+    let confirmation = device.confirm(&mut input, &proposal).await?;
+    print(&serde_json::json!({ "confirmation": text(&confirmation)? }))?;
+    let sealed: HpkeEnvelope = carried(&mut input, "recovery_code", "sealed recovery code").await?;
+    let code = rtk_crypto::hpke_open(
+        &recipient,
+        rtk_sdk::RECOVERY_CODE_CONTEXT,
+        proposal.id.as_bytes(),
+        &sealed,
+    )
+    .map_err(|_| Error::refused(Outcome::DecryptFailed, "sealed recovery code"))?;
+    let code: Zeroizing<[u8; CODE_BYTES]> = Zeroizing::new(
+        code.as_slice()
+            .try_into()
+            .map_err(|_| Error::malformed("recovery code"))?,
+    );
+    if signer(&code)?.verifying_key() != key {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this is not the code the principal's devices know",
+        ));
+    }
+    print(&sheet(proposal.principal, &code))
+}
+
+fn signer(code: &[u8; CODE_BYTES]) -> Result<RecoveryCode> {
+    RecoveryCode::from_bytes(code).map_err(domain)
+}
+
+fn fingerprint(key: &VerifyingKey) -> String {
+    data_encoding::HEXLOWER.encode(&key.to_bytes()[..8])
+}
+
+/// Recover onto the device whose request comes first on the input, with the code typed after it.
+pub async fn spend(sealed: Option<&Sealed>) -> Result<()> {
+    let held = Held::of(sealed)?;
+    let mut input = DeviceInput::stdin();
+    let request: RecoveryRequest = carried(&mut input, "handover", "recovery request").await?;
+    let Authorized {
+        proof, backup_key, ..
+    } = authorize(&mut input, &request, None, held).await?;
+    print(&serde_json::json!({ "handover": text(&proof)?, "recovery_key": text(&backup_key)? }))
+}
+
+/// How a person tells one code's key from another's.
+pub(crate) fn backup_key_name(key: &X25519Public) -> String {
+    data_encoding::HEXLOWER.encode(&key.to_bytes()[..10])
+}
+
+/// What [`backup_key`] printed, in a file.
+#[cfg(target_os = "linux")]
+pub(crate) fn printed_backup_key(text: &[u8]) -> Result<Signed<BackupKeyBinding>> {
+    printed(text, "recovery_key", "backup key")
+}
+
+/// Have the code say what backups of `principal` are sealed to (§7.9). It is public: whoever has it
+/// can seal a backup and open none.
+pub async fn backup_key(principal: PrincipalId) -> Result<()> {
+    let mut input = DeviceInput::stdin();
+    print(&serde_json::json!({
+        "rendered": format!("Backups of principal {principal} will be sealed to your recovery code. Type the recovery code."),
+    }))?;
+    let code = typed_code(&mut input).await?;
+    print(&said_of_backups(principal, &signer(&code)?)?)
+}
+
+/// The same for a code that `device finish` just showed.
+pub(crate) fn named_backup_key(principal: PrincipalId, code: &[u8]) -> Result<serde_json::Value> {
+    said_of_backups(principal, &RecoveryCode::from_bytes(code).map_err(domain)?)
+}
+
+fn said_of_backups(principal: PrincipalId, code: &RecoveryCode) -> Result<serde_json::Value> {
+    let binding = code.bind_backup_key(principal).map_err(domain)?;
+    Ok(serde_json::json!({
+        "recovery_key": text(&binding)?,
+        "name": backup_key_name(&binding.statement.key),
+        "note": "So that this code opens your backups, give `recovery_key` once to `rtk backup create --recovery-key`. It opens nothing. Whoever installed a service as root gives it this text in a file and compares the name.",
+    }))
+}
+
+/// A backup as it was carried here: of an endpoint, or of a custodian's keys and secrets.
+enum Carried {
+    Endpoint(Box<rtk_sdk::BackupEnvelope>),
+    Custody(Box<rtk_proto::CustodyBackup>),
+}
+
+fn carried_backup(path: &Path) -> Result<Carried> {
+    use std::io::Read;
+    let what = "backup file";
+    // `rtk backup create` writes one file into a new directory, which names it too.
+    let path = match path.is_dir() {
+        true => path.join("000001.rtk"),
+        false => path.to_owned(),
+    };
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_BACKUP + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BACKUP {
+        return Err(Error::malformed(what));
+    }
+    let limits = rtk_codec::Limits {
+        max_size: bytes.len(),
+        ..rtk_codec::Limits::DEFAULT
+    };
+    match rtk_codec::from_slice_with_limits(&bytes, limits) {
+        Ok(envelope) => Ok(Carried::Endpoint(Box::new(envelope))),
+        Err(_) => {
+            printed(&bytes, "backup", what).map(|custody| Carried::Custody(Box::new(custody)))
+        }
+    }
+}
+
+/// Unwrap the key of the backup at `backup` with the code the person types, into the new file
+/// `key_file` (§7.9, §7.11).
+pub async fn open_backup(backup: &Path, key_file: &Path) -> Result<()> {
+    use std::io::Write;
+    let carried = carried_backup(backup)?;
+    let holds = match &carried {
+        Carried::Endpoint(envelope) => format!(
+            "This backup of your contacts and settings, and of the messages you put in, is readable until {}.",
+            envelope.expires().rfc3339()
+        ),
+        Carried::Custody(_) => "This backup holds a custodian's keys and secrets. Whoever gets its key can read them all.".to_owned(),
+    };
+    let mut input = DeviceInput::stdin();
+    print(&serde_json::json!({
+        "rendered": format!("{holds} Type the recovery code that was in force when it was made."),
+    }))?;
+    let code = typed_code(&mut input).await?;
+    let recovery = signer(&code)?.backup_key();
+    let key = match &carried {
+        Carried::Endpoint(envelope) => envelope.unwrap_key(&recovery).map_err(domain),
+        Carried::Custody(custody) => rtk_custodian::backup::unwrap_key(custody, &recovery)
+            .map(|seed| Zeroizing::new(seed.to_vec()))
+            .map_err(domain),
+    }
+    .map_err(|error| match error.outcome() {
+        Outcome::DecryptFailed => Error::refused(
+            Outcome::DecryptFailed,
+            "this code does not open the backup: it was made under another code, or with a passphrase alone",
+        ),
+        _ => error,
+    })?;
+    let mut file = rtk_crypto::private_fs::create(key_file)?;
+    file.write_all(&key)?;
+    file.sync_all()?;
+    print(&serde_json::json!({
+        "key_file": key_file.to_string_lossy(),
+        "note": "It opens this backup and no other. Give it to `rtk backup restore --key-file`, or for a custodian's backup to `rtk secret restore --key-file`, and delete it afterwards.",
+    }))
+}
+
+/// Say whether the code a person types is the one with `key`, as an alert or a note names it. The
+/// code is kept nowhere.
+pub async fn check_code(key: &str) -> Result<()> {
+    let key = data_encoding::HEXLOWER_PERMISSIVE
+        .decode(key.trim().as_bytes())
+        .ok()
+        .and_then(|bytes| VerifyingKey::from_bytes(&bytes.try_into().ok()?).ok())
+        .ok_or_else(|| Error::malformed("key of a recovery code"))?;
+    eprintln!(
+        "rtkd: type the recovery code from your paper. It stays visible in this terminal: clear it and its scrollback afterwards"
+    );
+    let code = typed_code(&mut DeviceInput::stdin()).await?;
+    let code = RecoveryCode::from_bytes(code.as_ref()).map_err(domain)?;
+    print(&serde_json::json!({ "same_code": code.verifying_key() == key }))
+}
+
+/// The code the person types now.
+pub(crate) async fn typed_code(input: &mut DeviceInput) -> Result<Zeroizing<[u8; CODE_BYTES]>> {
+    let line = input.text_within(256, "recovery code", PERSON).await?;
+    typed(std::str::from_utf8(&line).map_err(|_| Error::malformed("recovery code"))?)
+}
+
+/// Where the code in force comes from: the person types it, or their security key opened it
+/// ([`crate::recovery_key`]).
+enum Held {
+    Typed,
+    Opened(PrincipalId, RecoveryCode),
+}
+
+impl Held {
+    /// Before anything else reads the terminal, on which the security key's PIN is typed.
+    fn of(sealed: Option<&Sealed>) -> Result<Self> {
+        Ok(match sealed {
+            None => Self::Typed,
+            Some(sealed) => {
+                let (principal, code) = crate::recovery_key::open(sealed)?;
+                Self::Opened(principal, code)
+            }
+        })
+    }
+
+    /// Show what the code of `principal` is used for, and get it.
+    async fn asked(
+        self,
+        input: &mut DeviceInput,
+        principal: PrincipalId,
+        rendered: String,
+    ) -> Result<RecoveryCode> {
+        let how = match &self {
+            Self::Typed => "Type the recovery code.",
+            Self::Opened(..) => "Your security key opened the recovery code.",
+        };
+        print(&serde_json::json!({ "rendered": format!("{rendered} {how}") }))?;
+        match self {
+            Self::Typed => {
+                let code = typed_code(input).await?;
+                signer(&code)
+            }
+            Self::Opened(of, code) if of == principal => Ok(code),
+            Self::Opened(..) => Err(Error::refused(
+                Outcome::PolicyDenied,
+                "the file holds the code of another principal",
+            )),
+        }
+    }
+}
+
+/// The change of `principal`'s code from `old` to `next`, signed with the old one.
+fn handed_over(
+    old: &RecoveryCode,
+    principal: PrincipalId,
+    next: &[u8; CODE_BYTES],
+    at: Timestamp,
+) -> Result<Signed<RecoveryKeyRotation>> {
+    let rotation = RecoveryKeyRotation {
+        principal,
+        new_key: signer(next)?.verifying_key(),
+        rotated_at: at,
+    };
+    Ok(Signed {
+        signature: old.sign(&rotation).map_err(domain)?,
+        statement: rotation,
+    })
+}
+
+/// Refuse a change of the code where whoever admits a recovered device would not learn of it: the
+/// broker takes the old code no more then, and that authority not the new one.
+pub(crate) async fn require_changeable(runtime: &EndpointRuntime) -> Result<()> {
+    if crate::roles::enrollment::separate_authority(runtime).await? {
+        return Err(Error::refused(
+            Outcome::CapabilityAbsent,
+            "your organization runs its own authority service, which would not learn of a new recovery code: the one you have goes on counting",
+        ));
+    }
+    Ok(())
+}
+
+/// Replace the code while the person still has it and their devices (§4.6, §4.11). The daemon's
+/// request comes first on the input, with the code typed after it.
+pub async fn change(sealed: Option<&Sealed>) -> Result<()> {
+    let held = Held::of(sealed)?;
+    let mut input = DeviceInput::stdin();
+    let request: CodeChangeRequest =
+        carried(&mut input, "handover", "request for a new recovery code").await?;
+    dated(request.not_before)?;
+    let rendered = format!(
+        "Replace the recovery code of principal {}, which device {} asks for. The code you have now is used up by it.",
+        request.principal, request.device,
+    );
+    let old = held.asked(&mut input, request.principal, rendered).await?;
+    if old.verifying_key() != request.signer {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this is not the code that counts now, so nothing was changed: look for the one you wrote down last",
+        ));
+    }
+    let next = fresh();
+    let backup_key = signer(&next)?
+        .bind_backup_key(request.principal)
+        .map_err(domain)?;
+    written_down(&mut input, request.principal, &next).await?;
+    let at = dated(request.not_before)?;
+    let rotation = handed_over(&old, request.principal, &next, at)?;
+    print(&serde_json::json!({ "handover": text(&rotation)?, "recovery_key": text(&backup_key)? }))
+}
+
+/// The date of what is signed now for a daemon that asks for none before `not_before`. The next change
+/// of the code has to be dated later, so one far ahead would leave the person without another.
+fn dated(not_before: Timestamp) -> Result<Timestamp> {
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    if not_before > now.saturating_add(DurationMs::from_hours(1)) {
+        return Err(Error::refused(
+            Outcome::PolicyInputStale,
+            "the daemon asks for a date far ahead of this device's clock: compare the two clocks and start again",
+        ));
+    }
+    Ok(now.max(not_before))
+}
+
+fn fresh() -> Zeroizing<[u8; CODE_BYTES]> {
+    let mut next = Zeroizing::new([0; CODE_BYTES]);
+    rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, next.as_mut());
+    next
+}
+
+/// Show the code that will replace the one typed, until the person has it on paper.
+async fn written_down(
+    input: &mut DeviceInput,
+    principal: PrincipalId,
+    next: &[u8; CODE_BYTES],
+) -> Result<()> {
+    print(&sheet(principal, next))?;
+    input
+        .confirmed_by_human(tokio::time::Instant::now() + PERSON, |code| {
+            print(&serde_json::json!({
+                "rendered": "Confirm once you have written down the new code. Keep the old one as well until the step on your daemon says that the new one counts: until then the old one does.",
+                "code": code,
+            }))
+        })
+        .await
+}
+
+/// Agree with the code to the removal of a device (§4.6, §4.11). The daemon's request comes first on
+/// the input, with the code typed after it.
+pub async fn settle(sealed: Option<&Sealed>) -> Result<()> {
+    let held = Held::of(sealed)?;
+    let mut input = DeviceInput::stdin();
+    let request: SettlementRequest = carried(&mut input, "handover", "removal request").await?;
+    dated(request.not_before)?;
+    let rendered = format!(
+        "Remove device {} of principal {}, together with its device {}. It cannot object to that, also if it is the one that decides for you, and every objection to a recovery that was made so far is settled.",
+        request.removed, request.principal, request.device,
+    );
+    let old = held.asked(&mut input, request.principal, rendered).await?;
+    let next = fresh();
+    let backup_key = signer(&next)?
+        .bind_backup_key(request.principal)
+        .map_err(domain)?;
+    written_down(&mut input, request.principal, &next).await?;
+    let at = dated(request.not_before)?;
+    let consent = DeviceSetRecoveryRemoval {
+        principal: request.principal,
+        device: request.removed,
+        removed_at: at,
+    };
+    let proof = SettlementProof {
+        consent: Signed {
+            signature: old.sign(&consent).map_err(domain)?,
+            statement: consent,
+        },
+        rotation: handed_over(&old, request.principal, &next, at)?,
+    };
+    print(&serde_json::json!({ "handover": text(&proof)?, "recovery_key": text(&backup_key)? }))
+}
+
+/// What the person's old code signed, and what the next one says backups are sealed to.
+struct Authorized {
+    proof: RecoveryProof,
+    controllers: Option<Signed<ControllerRecovery>>,
+    backup_key: Signed<BackupKeyBinding>,
+}
+
+/// Have the person give the code and write down the next one, and sign with the old one what
+/// recovers the principal onto the device of `request`. `controllers` are the keys made there that
+/// take the place of the principal's controllers.
+async fn authorize(
+    input: &mut DeviceInput,
+    request: &RecoveryRequest,
+    controllers: Option<ControllerSet>,
+    held: Held,
+) -> Result<Authorized> {
+    let decides = if controllers.is_some() {
+        " In 72 hours, unless a device you had before objects, this device decides for you and the keys of the lost one decide nothing."
+    } else {
+        ""
+    };
+    let rendered = format!(
+        "Recover principal {} onto the new device {} (key {}).{decides}",
+        request.principal,
+        request.device,
+        fingerprint(&request.device_key),
+    );
+    let old = held.asked(input, request.principal, rendered).await?;
+    let next = fresh();
+    let at = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let certificate = DeviceCertificate {
+        device: request.device,
+        principal: request.principal,
+        device_key: request.device_key,
+        client_class: ClientClass::Native,
+        key_custody: KeyCustody::PrincipalHeld,
+        admitted_by: Admitter::RecoverySigner(request.principal),
+        issued_at: at,
+    };
+    let backup_key = signer(&next)?
+        .bind_backup_key(request.principal)
+        .map_err(domain)?;
+    written_down(input, request.principal, &next).await?;
+    let controllers = controllers
+        .map(|set| {
+            let named = ControllerRecovery {
+                principal: request.principal,
+                device: request.device,
+                set,
+                at,
+            };
+            Ok::<_, Error>(Signed {
+                signature: old.sign(&named).map_err(domain)?,
+                statement: named,
+            })
+        })
+        .transpose()?;
+    let proof = RecoveryProof {
+        certificate: Signed {
+            signature: old.sign(&certificate).map_err(domain)?,
+            statement: certificate,
+        },
+        rotation: handed_over(&old, request.principal, &next, at)?,
+    };
+    Ok(Authorized {
+        proof,
+        controllers,
+        backup_key,
+    })
+}
+
+/// What the daemon shows the device that takes the place of the person's lost one (§12.9). All of
+/// it is public, and none of it is trusted: the code signs for one principal only, which the person
+/// is shown, and what comes back is checked by its own signatures.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Replacement {
+    principal: PrincipalId,
+    broker: RemoteBrokerProvision,
+    log: rtk_sdk::KtTrust,
+}
+
+/// What comes back once that device is admitted: its identity, and the principal's identity journal,
+/// from which it knows whether anybody objected and which controllers are in force.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Recovered {
+    approval: LinkApproval,
+    journal: Vec<IdentityNotice>,
+}
+
+/// On the daemon: the text to carry to the device that takes the place of the person's lost one.
+pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
+    offered()?;
+    if runtime.endpoint().controller_set().await.is_err() {
+        return Err(Error::refused(
+            Outcome::NotFound,
+            "this principal has no controllers a device could take over",
+        ));
+    }
+    text(&Replacement {
+        principal: runtime.principal(),
+        broker: runtime.broker_provision().await?,
+        log: runtime.endpoint().kt_trust().clone(),
+    })
+}
+
+/// On the daemon: what to carry back to the device of `approval`, and until when others can object.
+pub(crate) async fn admitted(
+    runtime: &EndpointRuntime,
+    approval: &LinkApproval,
+) -> Result<(String, String)> {
+    let certificate = &approval.certificate.statement;
+    let endpoint = runtime.endpoint();
+    let journal = endpoint
+        .identity_notices_of(certificate.principal)
+        .await
+        .map_err(domain)?;
+    let state = endpoint
+        .identity_events(certificate.principal)
+        .await
+        .map_err(domain)?;
+    let mut note = "The recovery is not announced yet: repeat this step.".to_owned();
+    for record in &state.recoveries {
+        if record.announcement.statement.device != Some(certificate.device) {
+            continue;
+        }
+        note = match &record.state {
+            RecoveryState::WindowOpen { until } => format!(
+                "Every device you had before can object until {}: `rtk controller object`. Then the new device decides, unless your organization manages your controllers or a change of them is contested.",
+                until.rfc3339()
+            ),
+            RecoveryState::Vetoed => {
+                note = "A device you had before objected. The controllers stay as they are, and no other recovery changes them until that is settled: the device that decides removes this one, or `rtk enroll --remove-with-code <device>` removes the one that objected.".into();
+                break;
+            }
+            RecoveryState::Applied { .. } => {
+                "Nobody objected in time. `rtkd recovery finish` on the new device shows whether its keys are in force.".into()
+            }
+            RecoveryState::Refused(_) => continue,
+        };
+    }
+    let recovered = Recovered {
+        approval: approval.clone(),
+        journal,
+    };
+    Ok((text(&recovered)?, note))
+}
+
+/// On the device that takes the place of the person's lost one: make its keys, take the code that
+/// names them, and print the admission to carry to the daemon. Once printed it is printed again,
+/// because the code signs no second one after it was used.
+pub async fn replace(state: &Path, sealed: Option<&Sealed>) -> Result<()> {
+    offered()?;
+    let held = Held::of(sealed)?;
+    let mut input = DeviceInput::stdin();
+    let shown: Replacement = carried(&mut input, "handover", "replacement request").await?;
+    let runtime = second_device::begin(state, &shown.broker, &shown.log).await?;
+    let saved = state.join(ADMISSION);
+    if saved.try_exists()? {
+        let admission: RecoveryAdmission = rtk_codec::from_slice(&std::fs::read(&saved)?)
+            .map_err(|_| Error::malformed("recovery admission"))?;
+        if admission.certificate.statement.principal != shown.principal {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "this device recovered another principal; use a new --state-dir",
+            ));
+        }
+        return print(&serde_json::json!({ "handover": text(&admission)? }));
+    }
+    let endpoint = runtime.endpoint();
+    let keys = second_device::held(&runtime)?;
+    let set = ControllerSet::new(1, keys.iter().map(second_device::material).collect(), 1, 2)
+        .map_err(domain)?;
+    let request = RecoveryRequest {
+        principal: shown.principal,
+        device: runtime.device(),
+        device_key: endpoint.device_key(),
+    };
+    let Authorized {
+        proof,
+        controllers,
+        backup_key,
+    } = authorize(&mut input, &request, Some(set), held).await?;
+    let named = controllers.ok_or_else(|| Error::malformed("recovered controllers"))?;
+    let host = second_device::host_mark(shown.principal);
+    let standing = endpoint
+        .standing_for(shown.principal, host, keys)
+        .await
+        .map_err(domain)?;
+    let admission = endpoint
+        .prepare_recovery_admission(
+            proof.certificate,
+            proof.rotation,
+            Some(RecoveredControllers { named, standing }),
+        )
+        .await
+        .map_err(domain)?;
+    runtime.save_public(ADMISSION, &rtk_codec::to_vec(&admission).map_err(domain)?)?;
+    print(&serde_json::json!({ "handover": text(&admission)?, "recovery_key": text(&backup_key)? }))
+}
+
+/// On that device: take on its identity and the journal the daemon handed back, and say which of its
+/// keys are controllers in force. A later answer of the same step on the daemon brings a later
+/// journal.
+pub async fn finish(state: &Path) -> Result<()> {
+    let mut input = DeviceInput::stdin();
+    let recovered: Recovered = carried(&mut input, "handover", "recovery approval").await?;
+    let runtime = second_device::second_device(state).await?;
+    let endpoint = runtime.endpoint();
+    let principal = recovered.approval.certificate.statement.principal;
+    // A run that was cut off after this step finds the identity installed, and goes on.
+    let identity = match endpoint.identity().await {
+        Ok(identity) if identity.certificate == recovered.approval.certificate => identity,
+        _ => crate::identity::install_link(endpoint, recovered.approval).await?,
+    };
+    runtime.save_bootstrap(identity)?;
+    endpoint
+        .take_identity_notices(recovered.journal)
+        .await
+        .map_err(domain)?;
+    let set = endpoint.controller_set().await.map_err(domain)?;
+    let state = endpoint.identity_events(principal).await.map_err(domain)?;
+    let controllers = second_device::held(&runtime)?
+        .iter()
+        .filter(|key| set.keys().contains(&second_device::material(key)))
+        .map(|key| Ok(rtk_api::dto::ControllerKeyId::from(second_device::id(key)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let until = state.high_risk_withheld_until();
+    let note = if !controllers.is_empty() {
+        "This device decides for you."
+    } else if state.contested_recovery().is_some() {
+        "Somebody objected to a recovery. Until that is settled no recovery makes a device decide for you: see `rtk enroll --remove-with-code` on your daemon."
+    } else if until.is_some() {
+        "This device decides once the time to object is over. Until then no device of yours has a high-risk right."
+    } else {
+        "This device does not decide: your organization manages your controllers, a change of them is contested, or this device was removed before the time was over."
+    };
+    print(&serde_json::json!({
+        "principal": principal,
+        "device": runtime.device(),
+        "controllers": controllers,
+        "objection_until": until.map(|until| until.rfc3339()),
+        "note": note,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_written_code_reads_back_and_a_slip_is_found() {
+        for seed in 0..32u8 {
+            let code: [u8; CODE_BYTES] = rtk_crypto::sha256(&[seed])[..CODE_BYTES]
+                .try_into()
+                .unwrap();
+            let text = written(&code);
+            assert_eq!(*typed(&text).unwrap(), code);
+            let careless = text.to_lowercase().replace('-', " ").replace('o', "0");
+            assert_eq!(*typed(&careless).unwrap(), code);
+        }
+        let text = written(&[7; CODE_BYTES]);
+        let slip = |at: usize| {
+            let mut symbols: Vec<char> = text.chars().collect();
+            symbols[at] = if symbols[at] == 'A' { 'C' } else { 'A' };
+            symbols.into_iter().collect::<String>()
+        };
+        let found = (0..text.len())
+            .filter(|at| text.as_bytes()[*at] != b'-')
+            .filter(|at| typed(&slip(*at)).is_err())
+            .count();
+        // One byte of check misses about one slip in 256.
+        assert!(found >= 26, "{found} of 28 slips found");
+        assert!(typed("").is_err() && typed(&text[..text.len() - 1]).is_err());
+    }
+}

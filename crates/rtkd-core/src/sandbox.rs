@@ -21,6 +21,9 @@ pub struct SandboxRequest {
     /// Optional operator-approved workspace. No daemon state, keys or sockets may be stored here.
     /// It is the only persistent writable mount, exposed as /workspace.
     pub workspace: Option<PathBuf>,
+    /// Further executables bound read-only at /tools/<name>. The caller puts /tools on PATH.
+    #[serde(default)]
+    pub tools: BTreeMap<String, PathBuf>,
 }
 impl SandboxRequest {
     pub fn new(executable: impl Into<PathBuf>) -> Self {
@@ -29,11 +32,20 @@ impl SandboxRequest {
             args: Vec::new(),
             environment: BTreeMap::new(),
             workspace: None,
+            tools: BTreeMap::new(),
         }
     }
     pub fn validate(&self) -> Result<()> {
         if !self.executable.is_absolute() || self.args.len() > 256 || self.environment.len() > 128 {
             return Err(Error::malformed("sandbox command bounds"));
+        }
+        if self.tools.len() > 8
+            || self
+                .tools
+                .iter()
+                .any(|(name, path)| !valid_file_name(name) || !path.is_absolute())
+        {
+            return Err(Error::malformed("sandbox tools"));
         }
         if self
             .environment
@@ -52,6 +64,15 @@ impl SandboxRequest {
         }
         Ok(())
     }
+}
+
+/// One plain path component, so a name can never lead out of the directory it is made in.
+fn valid_file_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 /// Facts observed in a dedicated process. They report support, never a running agent's class.
@@ -76,6 +97,9 @@ pub struct SandboxEvidence {
 pub struct SandboxLauncher {
     #[cfg(target_os = "linux")]
     executable: PathBuf,
+    /// Cores no E cell this launcher starts may run on: T-CELL's L-cell cores (§7.11).
+    #[cfg(target_os = "linux")]
+    excluded: Vec<usize>,
 }
 impl SandboxLauncher {
     /// The binary must dispatch `sandbox` through `reexec_entry` before starting any runtime.
@@ -85,7 +109,22 @@ impl SandboxLauncher {
         Self {
             #[cfg(target_os = "linux")]
             executable: executable.into(),
+            #[cfg(target_os = "linux")]
+            excluded: Vec::new(),
         }
+    }
+    /// Keep every E cell off `cores`, the cores the custodian's L cells run on (§7.11 T-CELL:
+    /// "L cells run on cores not shared with E cells"). A launch is refused
+    /// (`capability-absent`) when no other core is allowed, and the cell may not move itself.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    pub fn excluding_cores(mut self, cores: Vec<usize>) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            self.excluded = cores;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = cores;
+        self
     }
 }
 
@@ -98,14 +137,32 @@ struct Plan {
     supervisor_pid: u32,
     #[serde(default)]
     proxy: bool,
+    /// The cores the cell may run on: every allowed one but the L cells'.
+    #[serde(default)]
+    cores: Option<Vec<usize>>,
 }
 
-/// Public material released to a paused, already-confined tool. Private CA keys and provider
-/// credentials never enter this message.
+/// What a paused, already-confined program is given before it starts: public material and the
+/// credentials meant for that program. Private CA keys and provider credentials never enter it.
 #[derive(Serialize, Deserialize)]
 pub struct ToolBootstrap {
     pub environment: BTreeMap<String, String>,
-    pub ca_pem: String,
+    /// Files the program finds at /tmp/<name>.
+    pub files: BTreeMap<String, String>,
+}
+impl ToolBootstrap {
+    /// Release the program waiting at the other end of `gate`.
+    pub fn send(&self, gate: &mut impl std::io::Write) -> Result<()> {
+        let bytes = zeroize::Zeroizing::new(
+            serde_json::to_vec(self).map_err(|_| Error::malformed("tool bootstrap"))?,
+        );
+        if bytes.len() > MAX_PLAN {
+            return Err(Error::malformed("tool bootstrap bounds"));
+        }
+        gate.write_all(&(bytes.len() as u32).to_be_bytes())?;
+        gate.write_all(&bytes)?;
+        Ok(())
+    }
 }
 #[cfg(unix)]
 #[derive(Serialize, Deserialize)]
@@ -185,6 +242,10 @@ mod linux_or_unix {
         pub fn id(&self) -> u32 {
             self.child.id()
         }
+        /// The sandbox's first process, whose namespaces are the sandbox's.
+        pub fn namespace_init(&self) -> u32 {
+            self.namespace_init
+        }
         pub fn evidence(&mut self) -> Result<&SandboxEvidence> {
             if self.child.try_wait()?.is_some() {
                 return Err(Error::refused(
@@ -227,16 +288,7 @@ mod linux_or_unix {
         /// The sole inherited application descriptor is `gate`, connected before confinement.
         /// Target fd 0/1/2 refer to it and RTK_GATE_FD=0. The gate owns request/output framing.
         /// No pathname to the custodian or daemon is exposed inside the private root.
-        pub fn launch(
-            &self,
-            mut request: SandboxRequest,
-            gate: UnixStream,
-        ) -> Result<SandboxChild> {
-            request.validate()?;
-            request.executable = request.executable.canonicalize()?;
-            if let Some(path) = &mut request.workspace {
-                *path = path.canonicalize()?;
-            }
+        pub fn launch(&self, request: SandboxRequest, gate: UnixStream) -> Result<SandboxChild> {
             self.launch_mode(request, gate, false)
         }
         /// Pause inside the complete construction before exec. A loopback listener is sent
@@ -259,6 +311,9 @@ mod linux_or_unix {
             request.validate()?;
             request.executable = request.executable.canonicalize()?;
             if let Some(path) = &mut request.workspace {
+                *path = path.canonicalize()?;
+            }
+            for path in request.tools.values_mut() {
                 *path = path.canonicalize()?;
             }
             let (mut child, root, status) = self.start(Some(request), gate, "launch", proxy)?;
@@ -326,6 +381,7 @@ mod linux_or_unix {
             }
             #[cfg(target_os = "linux")]
             {
+                let cores = self.e_cell_cores()?;
                 let root = tempfile::Builder::new().prefix("rtkd-cell-").tempdir()?;
                 let has_request = request.is_some();
                 let plan = serde_json::to_string(&Plan {
@@ -333,6 +389,7 @@ mod linux_or_unix {
                     request,
                     supervisor_pid: std::process::id(),
                     proxy,
+                    cores,
                 })
                 .map_err(|_| Error::malformed("sandbox plan"))?;
                 let (mut report, output) = UnixStream::pair()?;
@@ -355,6 +412,7 @@ mod linux_or_unix {
                     Ok(response) => {
                         let _ = child.kill();
                         child.wait()?;
+                        tracing::warn!(target: "rtk_service", layer = %response.layer, "sandbox setup");
                         Err(Error::refused(
                             response.outcome.unwrap_or(Outcome::CapabilityAbsent),
                             "sandbox setup",
@@ -367,6 +425,26 @@ mod linux_or_unix {
                     }
                 }
             }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    impl SandboxLauncher {
+        /// The cores an E cell may run on: every core this process may, but the excluded L-cell
+        /// cores. `None` when no core is excluded. With none left, the cell's keeper cannot
+        /// place itself, and the launch is refused.
+        fn e_cell_cores(&self) -> Result<Option<Vec<usize>>> {
+            if self.excluded.is_empty() {
+                return Ok(None);
+            }
+            let allowed = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(0))
+                .map_err(|_| Error::absent("E-cell cores"))?;
+            Ok(Some(
+                (0..nix::sched::CpuSet::count())
+                    .filter(|cpu| {
+                        allowed.is_set(*cpu).unwrap_or(false) && !self.excluded.contains(cpu)
+                    })
+                    .collect(),
+            ))
         }
     }
     #[cfg(target_os = "linux")]
@@ -411,13 +489,18 @@ mod linux {
     use nix::{
         mount::{MntFlags, MsFlags, mount, umount2},
         sched::{CloneFlags, unshare},
-        sys::{prctl, signal::Signal},
+        sys::{
+            prctl,
+            signal::Signal,
+            statvfs::{FsFlags, statvfs},
+        },
         unistd,
     };
     use std::{
         ffi::OsString,
         fs,
-        os::unix::process::CommandExt,
+        io::Write,
+        os::unix::{fs::OpenOptionsExt, process::CommandExt},
         path::Path,
         process::{Command, Stdio},
     };
@@ -473,6 +556,18 @@ mod linux {
         })
     }
     fn keeper(plan: &Plan, raw: &str) -> Result<i32> {
+        // Off the L cells' cores before anything of the cell exists: init, the program and
+        // every process they start inherit this set, and seccomp forbids changing it.
+        if let Some(cores) = &plan.cores {
+            let mut set = nix::sched::CpuSet::new();
+            for core in cores {
+                layer(set.set(*core), "E-cell cores")?;
+            }
+            layer(
+                nix::sched::sched_setaffinity(unistd::Pid::from_raw(0), &set),
+                "E-cell cores",
+            )?;
+        }
         let executable = std::env::current_exe()?;
         let (uid, gid) = (unistd::getuid().as_raw(), unistd::getgid().as_raw());
         layer(
@@ -582,7 +677,7 @@ mod linux {
             "private root tmpfs",
         )?;
         // Bind only system runtime files and the one executable, never /home, /run, /etc or host /proc.
-        for name in ["usr", "dev", "proc", "tmp", "workspace", ".old"] {
+        for name in ["usr", "dev", "proc", "tmp", "tools", "workspace", ".old"] {
             fs::create_dir(root.join(name))?;
         }
         bind(Path::new("/usr"), &root.join("usr"), true)?;
@@ -608,6 +703,11 @@ mod linux {
         if let Some(request) = &plan.request {
             fs::File::create(root.join("program"))?;
             bind(&request.executable, &root.join("program"), true)?;
+            for (name, executable) in &request.tools {
+                let target = root.join("tools").join(name);
+                fs::File::create(&target)?;
+                bind(executable, &target, true)?;
+            }
             if let Some(workspace) = &request.workspace {
                 bind(workspace, &root.join("workspace"), false)?;
             }
@@ -631,7 +731,7 @@ mod linux {
         fs::remove_dir("/.old")?;
         let writable = plan.request.as_ref().is_some_and(|r| r.workspace.is_some());
         let mut paths = vec![PathBuf::from("/usr"), PathBuf::from("/proc")];
-        for name in ["/bin", "/sbin", "/lib", "/lib64", "/program"] {
+        for name in ["/bin", "/sbin", "/lib", "/lib64", "/program", "/tools"] {
             if Path::new(name).exists() {
                 paths.push(name.into());
             }
@@ -659,7 +759,10 @@ mod linux {
         if let Some(listener) = proxy_listener {
             crate::descriptor::send(std::io::stdin(), &listener)?;
             drop(listener);
-            let mut input = std::io::stdin().lock();
+            // Read without a buffer: what follows the bootstrap is the program's own input, and
+            // whatever a buffer took of it would be lost to the program.
+            let mut input =
+                fs::File::from(std::os::fd::AsFd::as_fd(&std::io::stdin()).try_clone_to_owned()?);
             let mut prefix = [0; 4];
             use std::io::Read;
             input.read_exact(&mut prefix)?;
@@ -675,7 +778,17 @@ mod linux {
             validated.environment = bootstrap.environment;
             validated.validate()?;
             environment = validated.environment;
-            fs::write("/tmp/rtk-proxy-ca.pem", bootstrap.ca_pem)?;
+            for (name, content) in bootstrap.files {
+                if !valid_file_name(&name) {
+                    return Err(Error::malformed("tool bootstrap file"));
+                }
+                // Only for the program itself: the file may hold its credential.
+                let mut options = fs::OpenOptions::new();
+                options.write(true).create_new(true).mode(0o600);
+                options
+                    .open(Path::new("/tmp").join(name))?
+                    .write_all(content.as_bytes())?;
+            }
         }
         // stdout previously belonged only to the trusted setup channel. Untrusted code gets the
         // gate instead; it cannot forge a setup reply or inherit the parent's reporting stream.
@@ -706,17 +819,19 @@ mod linux {
             "bind mount",
         )?;
         if readonly {
+            let mut flags =
+                MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY | MsFlags::MS_NOSUID;
+            // What the source's mount forbids stays forbidden: in a user namespace the kernel
+            // refuses a remount that leaves it out.
+            let source = layer(statvfs(target), "mount flags")?.flags();
+            if source.contains(FsFlags::ST_NODEV) {
+                flags |= MsFlags::MS_NODEV;
+            }
+            if source.contains(FsFlags::ST_NOEXEC) {
+                flags |= MsFlags::MS_NOEXEC;
+            }
             layer(
-                mount(
-                    None::<&str>,
-                    target,
-                    None::<&str>,
-                    MsFlags::MS_BIND
-                        | MsFlags::MS_REMOUNT
-                        | MsFlags::MS_RDONLY
-                        | MsFlags::MS_NOSUID,
-                    None::<&str>,
-                ),
+                mount(None::<&str>, target, None::<&str>, flags, None::<&str>),
                 "read-only bind",
             )?;
         }
@@ -805,7 +920,6 @@ mod linux {
             libc::SYS_chroot,
             libc::SYS_unshare,
             libc::SYS_setns,
-            libc::SYS_socketpair,
             libc::SYS_recvmsg,
             libc::SYS_recvmmsg,
             libc::SYS_pidfd_getfd,
@@ -820,6 +934,8 @@ mod linux {
             libc::SYS_userfaultfd,
             libc::SYS_perf_event_open,
             libc::SYS_mknodat,
+            // An E cell stays off the L cells' cores (§7.11 T-CELL).
+            libc::SYS_sched_setaffinity,
         ];
         #[cfg(target_arch = "x86_64")]
         let denied = {
@@ -865,6 +981,39 @@ mod linux {
         #[cfg(target_arch = "x86_64")]
         rules.insert(libc::SYS_socket | 0x4000_0000, vec![socket_rule.clone()]);
         rules.insert(libc::SYS_socket, vec![socket_rule]);
+        // A connected stream pair has no address and cannot be given one, so it opens no way out;
+        // runtimes make one for signals and child processes. A datagram end could still be
+        // aimed at a host path, so every other pair stays denied.
+        let mut pair_rules = vec![layer(
+            SeccompRule::new(vec![layer(
+                SeccompCondition::new(
+                    0,
+                    SeccompCmpArgLen::Dword,
+                    SeccompCmpOp::Ne,
+                    libc::AF_UNIX as u64,
+                ),
+                "socket pair family",
+            )?]),
+            "socket pair rule",
+        )?];
+        const TYPE_MASK: u64 = 0xf;
+        for kind in (0..=TYPE_MASK).filter(|kind| *kind != libc::SOCK_STREAM as u64) {
+            pair_rules.push(layer(
+                SeccompRule::new(vec![layer(
+                    SeccompCondition::new(
+                        1,
+                        SeccompCmpArgLen::Dword,
+                        SeccompCmpOp::MaskedEq(TYPE_MASK),
+                        kind,
+                    ),
+                    "socket pair type",
+                )?]),
+                "socket pair rule",
+            )?);
+        }
+        #[cfg(target_arch = "x86_64")]
+        rules.insert(libc::SYS_socketpair | 0x4000_0000, pair_rules.clone());
+        rules.insert(libc::SYS_socketpair, pair_rules);
         let mut clone_rules = Vec::new();
         for flag in [
             libc::CLONE_NEWUSER,

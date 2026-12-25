@@ -93,8 +93,7 @@ pub struct KtStatus {
 impl KtStatus {
     pub fn fresh(&self, now: Timestamp) -> bool {
         self.head_at
-            .and_then(|at| now.checked_since(at))
-            .is_some_and(|age| age <= self.max_staleness)
+            .is_some_and(|at| at.is_fresh(now, self.max_staleness))
     }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +136,11 @@ pub struct LabelDecision {
     pub operator_statements: Vec<String>,
     pub member_embedded_without_witnesses: bool,
 }
+/// What every surface says of a transparent space (§3.5).
+pub const TRANSPARENT_TEXT: &str = "The host and its moderators can read this space.";
+/// What a transparent space that is Listed says besides (§6.9, §13.1, §17.5).
+pub const PUBLIC_TEXT: &str = "It is Listed: anyone can search what was said in it since then, and read the newest posts in a public feed.";
+
 impl LabelDecision {
     /// The assurance label is withheld when a security bound it depends on is outside §3.9.
     pub fn presentable_label(&self) -> Option<ConfidentialityLabel> {
@@ -147,6 +151,26 @@ impl LabelDecision {
         }
     }
     pub fn render(&self) -> String {
+        let mut rendered = self.render_base();
+        if self.label != ConfidentialityLabel::Sealed
+            || self.bound_unavailable_for_label()
+            || self.member_embedded_without_witnesses
+        {
+            self.append_device_disclosures(&mut rendered);
+        }
+        rendered
+    }
+
+    /// Short labels, including bridged conversations, omit the ordinary sealed path list.
+    pub fn append_device_disclosures(&self, rendered: &mut String) {
+        for path in &self.open_paths {
+            if path.path == Some(DisclosurePath::FraudulentDevice) {
+                rendered.push_str(&format!(" {}.", path.description));
+            }
+        }
+    }
+
+    fn render_base(&self) -> String {
         if self.bound_unavailable_for_label() {
             return format!(
                 "Host-confidential unavailable: {}.",
@@ -164,7 +188,7 @@ impl LabelDecision {
             ConfidentialityLabel::HostConfidential => "The host operator cannot read new content in this space unless it compromises a member's device or a declared plaintext service.".into(),
             ConfidentialityLabel::Sealed => format!("Encrypted between the sender's and recipients' devices. The host could obtain content through: {}.", self.open_paths.iter().map(|p| p.description.as_str()).collect::<Vec<_>>().join("; ")),
             ConfidentialityLabel::OpenSealed => "Encrypted between participants and at rest on the broker. Anyone who meets the admission rule can join and read, and that may include the host operator.".into(),
-            ConfidentialityLabel::Transparent => "The host and its moderators can read this space.".into(),
+            ConfidentialityLabel::Transparent => TRANSPARENT_TEXT.into(),
         };
         if self.label != ConfidentialityLabel::Sealed {
             for note in self
@@ -236,8 +260,8 @@ pub fn evaluate(input: &LabelInputs, now: Timestamp) -> LabelDecision {
             add(
                 Some(DisclosurePath::FraudulentDevice),
                 format!(
-                    "admitted by {} enrollment (same party as host)",
-                    admitter_text(member.certificate.admitted_by)
+                    "{} (same party as host)",
+                    enrollment_disclosure(member.certificate.admitted_by)
                 ),
             );
         }
@@ -357,12 +381,14 @@ fn removal_requires_epoch(
     })
 }
 
-fn admitter_text(admitter: Admitter) -> String {
-    match admitter {
+/// The §4.2 enrollment line shared by space labels and signed directory cards.
+pub fn enrollment_disclosure(admitter: Admitter) -> String {
+    let source = match admitter {
         Admitter::Device(device) => format!("device {device}"),
         Admitter::RecoverySigner(principal) => format!("recovery signer {principal}"),
-        Admitter::OrgEnrollment(org) => format!("org enrollment {org}"),
-    }
+        Admitter::OrgEnrollment(org) => org.to_string(),
+    };
+    format!("admitted by {source} enrollment")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

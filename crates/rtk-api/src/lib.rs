@@ -13,21 +13,23 @@
 //! Execution, including authorization and all domain decisions, belongs to the daemon.
 #![forbid(unsafe_code)]
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod client;
 mod sse;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use client::{LocalClient, LocalStream};
 pub use sse::{SSE_END, SseDecoder, SseEvent, encode_sse_response};
 
 mod documents;
 pub mod dto;
 mod error;
+mod numbers;
 pub mod outcomes;
 mod registry;
 mod schema;
 pub use documents::{McpAnnotations, McpTool, mcp_tools, openapi};
 pub use error::{ApiError, ErrorKind};
+pub use numbers::exact_numbers;
 pub use registry::{
     Operation, OperationId, OperationSpec, Request, StreamOperation, operation, operation_for_tool,
     operations, ops,

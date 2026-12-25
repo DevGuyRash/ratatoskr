@@ -36,19 +36,20 @@ mod retry;
 use common::{Member, Pki, WAIT, introduce, join};
 use damage::DamagedBody;
 use rtk_env::failpoints::{self, Action};
+use rtk_env::{Clock, SystemClock};
 use rtk_policy::{CapabilityToken, Right, SpaceTemplate};
 use rtk_proto::{AndonControl, Deliver, DispatchPayload, Payload, PrincipalKind};
 use rtk_sdk::{
     Andon, AndonScope, BrokerClient, ClientStatus, Connector, DelegateContext, Erasure,
-    HistoryStatus, InboxState, MAX_APPLY_ATTEMPTS, OutboxId, OutboxStatus, RoleMutation, SdkError,
-    SessionStep, SpaceKind, SpaceState, StartupState,
+    HistoryStatus, InboxState, MAX_APPLY_ATTEMPTS, OutboxId, OutboxStatus, RoleMutation, RoleWrite,
+    SdkError, SessionStep, SpaceKind, SpaceState, StartupState,
 };
 use rtk_types::{
     DurationMs, Generation, HasOutcome, MessageRef, Outcome, PrincipalId, RequestId, Seq, SpaceId,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 static FAILPOINTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -94,6 +95,17 @@ struct Pair {
     space: SpaceId,
 }
 
+fn short_backoff(member: &Member, attempts: u32) {
+    retry::set_retry_policy(
+        member,
+        rtk_delivery::RetryPolicy {
+            base: rtk_types::DurationMs::from_millis(1),
+            cap: rtk_types::DurationMs::from_millis(1),
+            ..rtk_delivery::RetryPolicy::webhook(attempts, 5).unwrap()
+        },
+    );
+}
+
 /// Alice and Bob in a team space; Bob's client is closed, so the test hands him every later
 /// item itself.
 async fn pair(seed: u64) -> Pair {
@@ -104,14 +116,7 @@ async fn pair(seed: u64) -> Pair {
     // These cases prove local failure counts, independently of the network retry schedule.
     // Bound that schedule explicitly; the client reconnect backoff remains in force.
     for member in [&alice, &bob] {
-        retry::set_retry_policy(
-            member,
-            rtk_delivery::RetryPolicy {
-                base: rtk_types::DurationMs::from_millis(1),
-                cap: rtk_types::DurationMs::from_millis(1),
-                ..rtk_delivery::RetryPolicy::webhook(8, 5).unwrap()
-            },
-        );
+        short_backoff(member, 8);
     }
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
@@ -1737,9 +1742,8 @@ async fn connections_that_keep_failing_do_not_hold_the_client() {
 /// broker, and each is answered with a refusal, the outcomes in turn, counted across sessions.
 struct Refusing<T> {
     inner: T,
-    answers: std::collections::VecDeque<rtk_proto::Frame>,
-    outcomes: Vec<Outcome>,
-    sent: Arc<AtomicUsize>,
+    answers: std::collections::VecDeque<(tokio::time::Instant, rtk_proto::Frame)>,
+    replies: Arc<Refusals>,
 }
 impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for Refusing<T> {
     fn max_frame_len(&self) -> usize {
@@ -1757,13 +1761,16 @@ impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for Refusing<T> {
                 .map(|frame| frame.corr)
                 .collect();
             if !sends.is_empty() {
+                if !self.answers.is_empty() {
+                    self.replies.overlap.store(true, Ordering::SeqCst);
+                }
+                let due = tokio::time::Instant::now() + self.replies.delay;
                 for corr in sends {
-                    let turn = self.sent.fetch_add(1, Ordering::SeqCst);
-                    let refusal = rtk_proto::Refused {
-                        outcome: self.outcomes[turn % self.outcomes.len()].clone(),
-                    };
-                    self.answers
-                        .push_back(rtk_proto::Frame::wrap(corr, &refusal).unwrap());
+                    let turn = self.replies.sent.fetch_add(1, Ordering::SeqCst);
+                    let sequence = &self.replies.sequence;
+                    let mut reply = rtk_broker::refusal(&sequence[turn % sequence.len()]);
+                    reply.corr = corr;
+                    self.answers.push_back((due, reply));
                 }
                 return Ok(());
             }
@@ -1772,19 +1779,36 @@ impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for Refusing<T> {
     }
 
     async fn recv(&mut self) -> Result<rtk_proto::Frame, rtk_proto::TransportError> {
-        if let Some(answer) = self.answers.pop_front() {
+        if let Some((due, _)) = self.answers.front()
+            && *due > tokio::time::Instant::now()
+        {
+            tokio::time::sleep_until(*due).await;
+        }
+        if let Some((_, answer)) = self.answers.pop_front() {
             return Ok(answer);
         }
         self.inner.recv().await
     }
 }
 
-/// Connections over which the broker refuses every message, with each of `outcomes` in turn. The
-/// sends are counted in the second field.
-struct RefusingBroker<C>(C, Vec<Outcome>, Arc<AtomicUsize>);
-impl<C: Connector> RefusingBroker<C> {
-    fn new(connector: C, outcomes: impl Into<Vec<Outcome>>) -> Self {
-        Self(connector, outcomes.into(), Default::default())
+/// Keep the response sequence and counts across reconnects.
+#[derive(Default)]
+struct Refusals {
+    sequence: Vec<rtk_broker::BrokerError>,
+    delay: Duration,
+    sent: AtomicUsize,
+    overlap: AtomicBool,
+}
+struct RefusingBroker<C>(C, Arc<Refusals>);
+impl<C> RefusingBroker<C> {
+    fn denied(connector: C) -> Self {
+        Self(
+            connector,
+            Arc::new(Refusals {
+                sequence: vec![rtk_broker::BrokerError::Refused(Outcome::PolicyDenied)],
+                ..Default::default()
+            }),
+        )
     }
 }
 impl<C: Connector> Connector for RefusingBroker<C> {
@@ -1795,8 +1819,7 @@ impl<C: Connector> Connector for RefusingBroker<C> {
         let transport = Refusing {
             inner,
             answers: Default::default(),
-            outcomes: self.1.clone(),
-            sent: self.2.clone(),
+            replies: self.1.clone(),
         };
         Ok((transport, exporter))
     }
@@ -1852,10 +1875,7 @@ async fn a_refusal_that_cannot_be_recorded_holds_the_client_after_the_bound() {
     let sessions = Arc::new(AtomicUsize::new(0));
     let a = BrokerClient::start(
         alice.endpoint.clone(),
-        Counted(
-            RefusingBroker::new(broker.connector(), [Outcome::PolicyDenied]),
-            sessions.clone(),
-        ),
+        Counted(RefusingBroker::denied(broker.connector()), sessions.clone()),
     );
     assert_eq!(
         held(&a, &sessions).await,
@@ -1878,7 +1898,7 @@ async fn a_refusal_that_cannot_be_recorded_holds_the_client_after_the_bound() {
     failure.lift();
     let b = BrokerClient::start(
         alice.endpoint.clone(),
-        RefusingBroker::new(broker.connector(), [Outcome::PolicyDenied]),
+        RefusingBroker::denied(broker.connector()),
     );
     common::eventually(&alice.endpoint, || async {
         alice.endpoint.outbox_status(id).await.unwrap()
@@ -1914,11 +1934,16 @@ async fn refusals_that_cannot_be_recorded_hold_the_client_between_retryable_answ
 
     let failure = RefuseOutboxClose::on(&alice);
     let sessions = Arc::new(AtomicUsize::new(0));
-    let refusing = RefusingBroker::new(
-        broker.connector(),
-        [Outcome::PolicyDenied, Outcome::Overloaded],
-    );
-    let sent = refusing.2.clone();
+    let replies = Arc::new(Refusals {
+        sequence: vec![
+            rtk_broker::BrokerError::Refused(Outcome::PolicyDenied),
+            rtk_broker::BrokerError::Refused(Outcome::Overloaded),
+        ],
+        // Hold the reply across maintenance to expose a premature retransmission.
+        delay: Duration::from_millis(150),
+        ..Default::default()
+    });
+    let refusing = RefusingBroker(broker.connector(), replies.clone());
     let a = BrokerClient::start(alice.endpoint.clone(), Counted(refusing, sessions.clone()));
     assert_eq!(
         held(&a, &sessions).await,
@@ -1928,9 +1953,13 @@ async fn refusals_that_cannot_be_recorded_hold_the_client_between_retryable_answ
             outcome: Outcome::Failed,
         }
     );
+    assert!(
+        !replies.overlap.load(Ordering::SeqCst),
+        "resent before the prior reply"
+    );
     // A refusal for each attempt, and the answers between them: no more.
     assert_eq!(
-        sent.load(Ordering::SeqCst),
+        replies.sent.load(Ordering::SeqCst),
         2 * MAX_APPLY_ATTEMPTS as usize - 1
     );
     assert_eq!(
@@ -1941,7 +1970,7 @@ async fn refusals_that_cannot_be_recorded_hold_the_client_between_retryable_answ
     failure.lift();
     let b = BrokerClient::start(
         alice.endpoint.clone(),
-        RefusingBroker::new(broker.connector(), [Outcome::PolicyDenied]),
+        RefusingBroker::denied(broker.connector()),
     );
     common::eventually(&alice.endpoint, || async {
         alice.endpoint.outbox_status(id).await.unwrap()
@@ -1960,10 +1989,10 @@ struct PlantedRecord {
     key: Vec<u8>,
 }
 impl PlantedRecord {
-    fn undecodable(member: &Member, kind: &'static str) -> Self {
+    fn undecodable(member: &Member, kind: &'static str, space: SpaceId) -> Self {
         let database = rusqlite::Connection::open(&member.db).unwrap();
         database.busy_timeout(Duration::from_secs(5)).unwrap();
-        let key = vec![0xff; 4];
+        let key = [space.as_bytes().as_slice(), &[0xff; 4]].concat();
         database
             .execute(
                 "INSERT INTO sdk_records(kind, key, value) VALUES (?1, ?2, x'ffff')",
@@ -2010,7 +2039,7 @@ async fn a_leave_request_that_cannot_be_read_holds_the_client() {
         .await
         .unwrap();
 
-    let planted = PlantedRecord::undecodable(&alice, "incoming-space-leave");
+    let planted = PlantedRecord::undecodable(&alice, "incoming-space-leave", space);
     let sessions = Arc::new(AtomicUsize::new(0));
     let a = BrokerClient::start(
         alice.endpoint.clone(),
@@ -2211,20 +2240,23 @@ async fn a_control_that_meets_unreadable_state_is_not_void() {
         ..
     } = pair(137).await;
     let worker = || "worker".to_owned();
+    let write = |expected, rights: &[&str]| RoleWrite {
+        role: worker(),
+        expected: Generation(expected),
+        rights: rights.iter().map(|r| Right::new(*r).unwrap()).collect(),
+        constraints: BTreeSet::new(),
+        holders: BTreeSet::new(),
+        parents: Vec::new(),
+        expires: None,
+        reason: "named role".into(),
+        stop: BTreeSet::new(),
+    };
 
     // Bob holds version 1 of a role.
     let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
     let created = alice
         .endpoint
-        .write_role(
-            space,
-            worker(),
-            Generation(0),
-            BTreeSet::from([Right::new("send").unwrap()]),
-            Vec::new(),
-            None,
-            RoleMutation::Create,
-        )
+        .write_role(space, write(0, &["send"]), RoleMutation::Create)
         .await
         .unwrap();
     a.wait_accepted(created, WAIT).await.unwrap();
@@ -2243,20 +2275,12 @@ async fn a_control_that_meets_unreadable_state_is_not_void() {
     let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
     let edited = alice
         .endpoint
-        .write_role(
-            space,
-            worker(),
-            Generation(1),
-            BTreeSet::from([Right::new("send").unwrap(), Right::new("claim").unwrap()]),
-            Vec::new(),
-            None,
-            RoleMutation::Edit,
-        )
+        .write_role(space, write(1, &["send", "claim"]), RoleMutation::Edit)
         .await
         .unwrap();
     a.wait_accepted(edited, WAIT).await.unwrap();
     let edit = items_after(&broker, space, cursor).await.remove(0);
-    let damage = Damage::undecodable(&bob, "role");
+    let damage = Damage::undecodable(&bob, "role-edit-audit");
     assert!(
         bob.endpoint.process_delivery(edit.clone()).await.is_err(),
         "the delivery reports the endpoint's fault"
@@ -2453,6 +2477,56 @@ async fn unreadable_own_facts_do_not_send_a_restored_endpoint_to_readmission() {
             .unwrap(),
         StartupState::Restored
     );
+}
+
+/// The server dates what it says to a device that starts. That may be up to a minute ahead of the
+/// device's clock, and further apart the refusal names the clocks. The nonce keeps an old answer out,
+/// and which copy is older follows from the generation, whatever the date (§4.6 step 1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_is_compared_with_a_server_whose_clock_is_a_little_ahead() {
+    let start = SystemClock.now();
+    let clock = Arc::new(rtk_env::ManualClock::new(start));
+    let pki = Pki::new(clock);
+    let millisecond = DurationMs::from_millis(1);
+    let ahead = start.saturating_add(DurationMs::from_mins(1));
+    let old = start.checked_sub(DurationMs::from_mins(5)).unwrap();
+    for (seed, newer, state) in [
+        (140, 0, StartupState::Normal),
+        (141, 1, StartupState::Restored),
+    ] {
+        let member = Member::enroll(&pki, seed, PrincipalKind::Human).await;
+        let endpoint = rtk_sdk::Endpoint::open(
+            rtk_store::EndpointStore::open(&member.db).unwrap(),
+            pki.config(member.keystore.clone(), 3900 + seed),
+        )
+        .await
+        .unwrap();
+        let challenge = endpoint.startup_challenge().await.unwrap();
+        let recorded = challenge.local.statement;
+        let compare = |nonce, at| {
+            let evidence = rtk_sdk::StartupEvidence {
+                device: recorded.device,
+                nonce,
+                generation: recorded.generation + newer,
+                at,
+                epochs: Vec::new(),
+            };
+            let evidence = rtk_proto::Signed::sign(evidence, &pki.broker).unwrap();
+            endpoint.synchronize_startup(evidence, Vec::new())
+        };
+        for apart in [
+            ahead.saturating_add(millisecond),
+            old.checked_sub(millisecond).unwrap(),
+        ] {
+            let error = compare(challenge.nonce, apart).await.unwrap_err();
+            assert_eq!(error.outcome(), Outcome::PolicyInputStale);
+            assert!(error.explanation().unwrap().contains("clocks"));
+        }
+        let replayed = compare([0; 32], ahead).await.unwrap_err();
+        assert_eq!(replayed.outcome(), Outcome::PolicyInputStale);
+        assert_eq!(replayed.explanation(), None);
+        assert_eq!(compare(challenge.nonce, ahead).await.unwrap(), state);
+    }
 }
 
 /// This device's own message coming back from the broker completes the outbox entry it belongs
@@ -2700,6 +2774,14 @@ async fn a_tampered_ciphertext_is_refused_without_disturbing_the_ratchet() {
     let history = bob.endpoint.history(space).await.unwrap();
     let entry = history.iter().find(|e| e.message == sent[0]).unwrap();
     assert!(matches!(entry.status, HistoryStatus::Denied(_)));
+    assert!(
+        bob.endpoint
+            .reputation_observations(None)
+            .await
+            .unwrap()
+            .is_empty(),
+        "what the host did to a message is no signal about its sender (§13.3)"
+    );
 
     let reports = bob
         .endpoint
@@ -2768,4 +2850,132 @@ async fn a_delivery_with_a_lost_local_commit_reply_is_loaded_from_durable_state(
         "committed despite the lost reply"
     );
     a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_lookup_reuses_recorded_chains_but_still_checks_the_selected_peer() {
+    use rtk_explain::explain::{Item, Target};
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        pki,
+        mut alice,
+        bob,
+        a,
+        ..
+    } = pair(207).await;
+    let other = Member::enroll(&pki, 209, PrincipalKind::Human).await;
+    introduce(&other, &bob).await;
+    let device = alice.device;
+    let lookup = || bob.endpoint.explain_metadata(Target::Device(device));
+    let first = lookup().await.unwrap();
+    assert!(
+        matches!(first.detail(), Some(Item::Device(report)) if report.principal == alice.principal)
+    );
+    let db = rusqlite::Connection::open(&bob.db).unwrap();
+    let damage = |principal: PrincipalId| {
+        assert_eq!(
+            db.execute(
+                "UPDATE sdk_records SET value=x'ff' WHERE kind='peer' AND key=?1",
+                [principal.as_bytes().as_slice()]
+            )
+            .unwrap(),
+            1
+        );
+    };
+    damage(other.principal);
+    let known = lookup().await.unwrap();
+    assert!(
+        matches!(known.detail(), Some(Item::Device(report)) if report.principal == alice.principal)
+    );
+    let linked = alice.link_device(&pki, 210).await;
+    bob.endpoint
+        .record_principal(alice.facts.clone())
+        .await
+        .unwrap();
+    // Rebuilding after the peer write must now see the unreadable row. A stale
+    // positive cache hit would silently return the old chain here.
+    assert!(matches!(lookup().await, Err(SdkError::Store(_))));
+    db.execute(
+        "UPDATE sdk_records SET value=?2 WHERE kind='peer' AND key=?1",
+        rusqlite::params![
+            other.principal.as_bytes().as_slice(),
+            rtk_codec::to_vec(&other.facts).unwrap()
+        ],
+    )
+    .unwrap();
+    let newest = bob
+        .endpoint
+        .explain_metadata(Target::Device(linked.device))
+        .await
+        .unwrap();
+    assert!(
+        matches!(newest.detail(), Some(Item::Device(report)) if report.principal == alice.principal)
+    );
+    damage(alice.principal);
+    assert!(matches!(lookup().await, Err(SdkError::Store(_))));
+    a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_native_overload_whose_refusal_cannot_be_saved_holds_the_send() {
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        a,
+        space,
+        ..
+    } = pair(205).await;
+    a.close().await;
+    // A failed counter write cannot refund an admission. Leave one network
+    // attempt for recovery so the local hold is observable before exhaustion.
+    short_backoff(&alice, MAX_APPLY_ATTEMPTS + 1);
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "retry later".into())
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open(&alice.db).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_counter BEFORE INSERT ON sdk_records
+        WHEN NEW.kind = 'outbox-transmission-refusals'
+        BEGIN SELECT RAISE(ABORT, 'medium failure'); END;",
+    )
+    .unwrap();
+    let replies = Arc::new(Refusals {
+        sequence: vec![rtk_broker::BrokerError::Overloaded {
+            retry_after: rtk_types::DurationMs::from_millis(1),
+        }],
+        ..Default::default()
+    });
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let client = BrokerClient::start(
+        alice.endpoint.clone(),
+        Counted(
+            RefusingBroker(broker.connector(), replies.clone()),
+            sessions.clone(),
+        ),
+    );
+    assert_eq!(
+        held(&client, &sessions).await,
+        ClientStatus::SendHeld {
+            space: None,
+            entry: Some(id),
+            outcome: Outcome::Failed
+        }
+    );
+    assert_eq!(
+        replies.sent.load(Ordering::SeqCst),
+        MAX_APPLY_ATTEMPTS as usize
+    );
+    assert_eq!(
+        alice.endpoint.outbox_status(id).await.unwrap(),
+        OutboxStatus::Queued
+    );
+    client.close().await;
+    db.execute_batch("DROP TRIGGER refuse_counter").unwrap();
+    let recovered = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    recovered.wait_accepted(id, WAIT).await.unwrap();
+    recovered.close().await;
 }

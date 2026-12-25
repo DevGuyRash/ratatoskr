@@ -40,7 +40,8 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
     let mut bridge: BridgeAttachRequest = fixture("bridge.attach");
     bridge.space = space;
     let mut notify: NotifyAddRequest = fixture("notify.add");
-    notify.platform = Platform::Slack;
+    // Voice has no notices: no notify-egress evidence is recorded for it.
+    notify.platform = Platform::Voice;
     notify.destinations = vec![NotifySpace {
         space,
         space_alias: "solo".into(),
@@ -101,9 +102,28 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
             })
             .await;
         match action {
-            PreflightAction::Bridge(_) => assert!(matches!(response.reply, Reply::Reported {
-                outcome: Outcome::CapabilityAbsent, reason: Some(reason), ..
-            } if reason.contains("§25 E3"))),
+            PreflightAction::Bridge(_) if !cfg!(feature = "notify") => assert!(matches!(
+                response.reply,
+                Reply::Reported {
+                    outcome: Outcome::CapabilityAbsent,
+                    ..
+                }
+            )),
+            PreflightAction::Bridge(_) => {
+                // The fixture asks a solo space to attach a notify-mode bridge, which is not an
+                // attachment: the prediction says so, and a ceremony would be required.
+                let result = completed(response);
+                let registration = result.registration.unwrap();
+                assert_eq!(registration.kind, Some(RegistrationKind::Bridge));
+                assert!(result.approval_required && result.ceremony_required);
+                assert_eq!(result.effect, EffectClass::E3);
+                assert!(
+                    result
+                        .unavailable
+                        .iter()
+                        .any(|guarantee| guarantee.outcome == Outcome::PolicyDenied)
+                );
+            }
             PreflightAction::Notify(_) => assert!(matches!(
                 response.reply,
                 Reply::Reported {
@@ -274,9 +294,14 @@ async fn controller_key_bound_and_private_target_explanations_have_authorized_co
             diagram: false,
         })
         .await;
+    let expected = if cfg!(feature = "notify") {
+        Outcome::NotFound
+    } else {
+        Outcome::CapabilityAbsent
+    };
     assert!(
-        matches!(bridge.reply, Reply::Reported { outcome: Outcome::CapabilityAbsent,
-        reason: Some(reason), .. } if reason.contains("§25 E3"))
+        matches!(&bridge.reply, Reply::Reported { outcome, .. } if *outcome == expected),
+        "{bridge:?}"
     );
     assert_eq!(runtime.endpoint().spaces().await.unwrap(), vec![space]);
     api.close().await;
@@ -378,7 +403,7 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
         uses: None,
         sources: vec![],
         gateway: None,
-        shortener: None,
+        shortener: Some("https://short.example".into()),
         approve_on_redeem: false,
         join_target: None,
         guest_threads: Default::default(),
@@ -466,6 +491,10 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
             clock.now(),
             None,
         )
+        .unwrap()
+        .for_exported_object(rtk_labels::ledger::ExportedObjectId::Link(
+            plan.declaration().link,
+        ))
         .unwrap();
     let id = ledger
         .apply(
@@ -504,7 +533,6 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
         lease: rtk_store::SequencerLease::new(head.generation, keys.broker_id()),
         restore: &rtk_store::RestoreDecision::Serve,
         clock: &clock,
-        pending_deposits: &Default::default(),
         apply: apply_authority,
     };
     store.create(row, vec![1]).await.unwrap();
@@ -524,6 +552,14 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
     assert_eq!(registration.fetches, 0);
     assert_eq!(registration.redemptions, 0);
     assert!(!registration.revoked);
+    // The shortener operator is named in the link's disclosure (§13.7).
+    assert!(
+        registration
+            .declaration
+            .contains("shortener https://short.example sees click metadata."),
+        "{}",
+        registration.declaration
+    );
     assert!(result.mermaid.is_some());
 
     let outsider = Api::start(fixture.dirs[2].path(), fixture.members[2].clone()).await;
@@ -597,6 +633,32 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
     );
     assert!(!trace.advice.is_empty());
     assert!(result.mermaid.is_some());
+    // PRD §20: the same revocation, as what stopped, what stops when, and what escaped.
+    let answer = completed(
+        api.call::<ops::SecurityAnswer>(&SecurityQuestion::Revocation {
+            revocation: revocation.id.into(),
+        })
+        .await,
+    );
+    let rtk_labels::TypedAnswer::Revocation(revoked) = answer.answer() else {
+        panic!("UX-15")
+    };
+    assert!(
+        revoked
+            .stopped_now
+            .iter()
+            .any(|item| item == "its sessions")
+    );
+    // No capability token outlives a day (§3.9), so nothing it held does.
+    assert_eq!(
+        revoked.stops_at,
+        Some(
+            revocation
+                .sequenced_at
+                .saturating_add(rtk_types::DurationMs::from_hours(24))
+        )
+    );
+    assert!(!answer.not_established().is_empty());
     api.close().await;
     drop(runtime);
     fixture.close().await;

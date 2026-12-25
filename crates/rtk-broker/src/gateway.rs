@@ -1,34 +1,35 @@
 //! Authenticated L3 handlers installed by the normal broker launcher. LinkStore owns
 //! serving, consumption, fencing and replay decisions; the broker supplies live authority.
 use crate::context::Shared;
+use crate::links::deposits::{MAX_CIPHERTEXT, Posters};
 use crate::{BrokerError, BrokerResult, FrameService, ServiceRequest};
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_links::{
-    gateway::{PostRequest, ReadRequest},
+    gateway::{PostAnswer, PostRequest, ReadRequest},
     machine::ActionFacts,
-    serving::{BrokerSigner, LinkStore, PendingDeposits},
+    queue::{PostResult, Standing},
+    serving::BrokerSigner,
 };
 use rtk_proto::{Frame, Refused, Scope, Signed, Statement};
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, StateTable};
 use rtk_types::{HasOutcome, Outcome, SpaceId};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock, Weak};
 
 pub const CAPABILITY: &str = "link.l3";
 pub const READ: &str = "gateway.read";
 pub const POST: &str = "gateway.post";
+/// Asks how a post stands. Its body is the post's own claim.
+pub const STANDING: &str = "gateway.post-standing";
 pub const CREATE: &str = "link.create";
 pub const INSPECT: &str = "gateway.inspect";
 
-/// A device-signed package transports the claim, receiver-encrypted deposit and receiver's
-/// signed screening. It contains neither the reader's bearer nor plaintext. The receiver
-/// certificate is obtained from the current broker roster, not supplied as authority here.
+/// A device-signed package transports the gateway's claim and the deposit it sealed to the box's
+/// receiver. It contains neither the reader's bearer nor plaintext.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayPost {
     pub claim: Signed<PostRequest>,
     pub deposit: rtk_links::dropbox::Deposit,
-    pub screened: rtk_links::dropbox::ScreenedDeposit,
 }
 impl Statement for GatewayPost {
     fn statement_class(&self) -> StatementClass {
@@ -38,20 +39,24 @@ impl Statement for GatewayPost {
 
 pub(crate) struct Handler<P, J> {
     shared: OnceLock<Weak<Shared<P, J>>>,
-    pending: PendingDeposits,
+    posters: Arc<Posters>,
 }
-pub(crate) fn register<P, J>(router: &mut crate::router::Router) -> BrokerResult<Arc<Handler<P, J>>>
+pub(crate) fn register<P, J>(
+    router: &mut crate::router::Router,
+    posters: Arc<Posters>,
+) -> BrokerResult<Arc<Handler<P, J>>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let handler = Arc::new(Handler {
         shared: OnceLock::new(),
-        pending: PendingDeposits::default(),
+        posters,
     });
     for op in [
         READ,
         POST,
+        STANDING,
         CREATE,
         INSPECT,
         "gateway.register",
@@ -112,6 +117,10 @@ where
                     r.statement.claim.statement.link,
                 )
             }
+            STANDING => {
+                let r: Signed<PostRequest> = crate::wire::decode(&request.frame.body)?;
+                (r.statement.space, r.statement.link)
+            }
             INSPECT => {
                 let r: Signed<LinkLookup> = crate::wire::decode(&request.frame.body)?;
                 r.verify(&request.caller.key)?;
@@ -141,25 +150,8 @@ where
         if !crate::policy::holds(&rights, "read") {
             return Err(BrokerError::not_found());
         }
-        let lease = shared
-            .leases
-            .held(Scope::Space(space))
-            .ok_or(BrokerError::refused(Outcome::Fenced))?;
-        let restore = if shared.journals.mode() == crate::ServingMode::Serving {
-            rtk_store::RestoreDecision::Serve
-        } else {
-            return Err(BrokerError::refused(Outcome::JournalUnavailable));
-        };
-        let store = LinkStore {
-            primary: &shared.journals.primary,
-            authority: &shared.journals.authority,
-            space,
-            lease,
-            restore: &restore,
-            clock: shared.clock.as_ref(),
-            pending_deposits: &self.pending,
-            apply: crate::journal::apply_authority::<P::ApplyTxn>,
-        };
+        let restore = rtk_store::RestoreDecision::Serve;
+        let store = crate::links::store(&shared, space, &restore)?;
         let signer = BrokerSigner {
             id: shared.broker_id(),
             key: shared.keys.signing(),
@@ -191,24 +183,18 @@ where
                 {
                     return Err(BrokerError::not_found());
                 }
-                // Only an actually journaled attempt supplies a creation ledger. Client-provided
-                // attempt bytes alone never satisfy write-before-effect.
-                let mut ledger = rtk_labels::DisclosureLedger::new(space);
-                let mut history = rtk_labels::LabelHistory::new();
-                let event =
-                    rtk_proto::EvidenceEvent::Attempt(Box::new(signed.statement.attempt.clone()));
-                let committed = shared
-                    .journals
-                    .evidence
-                    .find_dedup(Scope::Space(space), event.dedup_key()?)
-                    .await?
-                    .ok_or(BrokerError::refused(Outcome::JournalUnavailable))?;
-                if committed.body() != event.to_body()? {
-                    return Err(BrokerError::refused(Outcome::JournalUnavailable));
+                if !shared.limiter.allow_identity(
+                    "links.create",
+                    &request.caller,
+                    shared.rates.link_creations,
+                    &shared.rates,
+                    shared.now(),
+                ) {
+                    return Err(BrokerError::refused(Outcome::Overloaded));
                 }
-                ledger
-                    .replay(event, rtk_types::Seq(committed.position()), &mut history)
-                    .map_err(|e| BrokerError::from_outcome(&e))?;
+                let ledger =
+                    crate::links::creation_ledger(&shared.journals.evidence, &signed.statement)
+                        .await?;
                 store
                     .create_request(
                         signed,
@@ -251,32 +237,49 @@ where
                     .await
                     .map_err(|e| BrokerError::from_outcome(&e))?;
                 let facts = facts(&shared, row.declaration()).await?;
-                let receiver = roster(&shared, space)
-                    .await?
-                    .members
-                    .get(&package.screened.receipt.statement.device)
-                    .ok_or_else(BrokerError::not_found)?
-                    .certificate
-                    .statement
-                    .clone();
-                if shared
-                    .is_revoked(receiver.principal, receiver.device)
-                    .await?
-                {
+                if package.deposit.ciphertext.len() > MAX_CIPHERTEXT {
                     return Err(BrokerError::not_found());
                 }
-                let permit = store
-                    .deposit_gateway(
+                let claim = package.claim.statement.clone();
+                // The frames of a session are answered in their order. Waiting here for the
+                // receiver would hold up everything else between this gateway and its broker, so
+                // the gateway asks how its post stands.
+                let posted = store
+                    .post_through_gateway(
                         package.claim,
                         request.caller.certificate.statement.clone(),
-                        &package.deposit,
-                        |_, _| async { Ok((package.screened, receiver)) },
-                        async { Ok(facts) },
+                        package.deposit,
+                        &facts,
                         &signer,
                     )
                     .await
                     .map_err(|e| BrokerError::from_outcome(&e))?;
-                rtk_codec::to_vec(&permit)?
+                self.posters.note(space);
+                let unknown = || BrokerError::refused(Outcome::OutcomeUnknown { reason: None });
+                let standing = match posted {
+                    PostResult::Refused => return Err(BrokerError::not_found()),
+                    PostResult::InDoubt => return Err(unknown()),
+                    PostResult::Stands(_, standing) => standing,
+                };
+                // It is there, whatever keeps this broker from saying how it stands.
+                let answer = answer(&store, claim, Some(standing), &signer)
+                    .await
+                    .map_err(|_| unknown())?;
+                rtk_codec::to_vec(&answer)?
+            }
+            STANDING => {
+                let signed: Signed<PostRequest> = crate::wire::decode(&request.frame.body)?;
+                let key = request.caller.key;
+                let claim = shared
+                    .journals
+                    .compute()
+                    .submit(move || signed.verify(&key).cloned())?
+                    .await??;
+                let standing = store
+                    .gateway_standing(&claim, request.caller.principal)
+                    .await
+                    .map_err(|e| BrokerError::from_outcome(&e))?;
+                rtk_codec::to_vec(&answer(&store, claim, standing, &signer).await?)?
             }
             _ => return Err(BrokerError::refused(Outcome::CapabilityAbsent)),
         };
@@ -288,7 +291,32 @@ where
         })
     }
 }
-async fn roster<P, J>(shared: &Shared<P, J>, space: SpaceId) -> BrokerResult<crate::wire::Roster>
+/// What the gateway is told of the post that `claim` names.
+async fn answer<P, J>(
+    store: &rtk_links::serving::LinkStore<'_, P, J>,
+    claim: PostRequest,
+    standing: Option<Standing>,
+    signer: &BrokerSigner<'_>,
+) -> BrokerResult<PostAnswer>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    Ok(match standing {
+        None => PostAnswer::Gone,
+        Some(Standing::Waiting) => PostAnswer::Waiting,
+        Some(Standing::Redeemed { redemption, .. }) => PostAnswer::Redeemed(
+            store
+                .post_permit(claim, redemption, signer)
+                .await
+                .map_err(|e| BrokerError::from_outcome(&e))?,
+        ),
+    })
+}
+pub(crate) async fn roster<P, J>(
+    shared: &Shared<P, J>,
+    space: SpaceId,
+) -> BrokerResult<crate::wire::Roster>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -312,43 +340,10 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    shared.journals.settle(Scope::Space(d.space)).await?;
-    let ended = shared
-        .journals
-        .authority_state(
-            Scope::Space(d.space),
-            crate::journal::link_ended_key(d.link),
-        )
-        .await?
-        .is_some();
-    let creator = roster(shared, d.space)
-        .await?
-        .members
-        .get(&d.device)
-        .is_some_and(|m| m.principal == d.creator);
-    let revoked = shared.is_revoked(d.creator, d.device).await?;
-    let mut burned = false;
-    if let rtk_proto::ApprovalScope::Resolved(sources) = &d.scope {
-        for (seq, _) in sources {
-            burned |= shared
-                .journals
-                .authority_state(Scope::Space(d.space), crate::journal::burn_key(*seq))
-                .await?
-                .is_some();
-        }
-    }
-    Ok(ActionFacts {
-        creator_authorized: creator && !revoked && !ended,
-        revoked_capabilities: BTreeSet::new(),
-        visible: true,
-        rate_allowed: true,
-        burned,
-        // Author consent, token revocation and delegate scope are private endpoint checks,
-        // attested by the named gateway's signed request. Never inferred from a bearer here.
-        author_allows: true,
-        delegate_authorized: true,
-        burn_synchronized: true,
-    })
+    let mut facts = crate::links::facts(shared, d).await?;
+    // The named gateway attests its private checks with the signed claim.
+    facts.delegate_authorized = true;
+    Ok(facts)
 }
 impl<P, J> FrameService for Handler<P, J>
 where
@@ -414,25 +409,8 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let lease = shared
-        .leases
-        .held(Scope::Space(space))
-        .ok_or(BrokerError::refused(Outcome::Fenced))?;
-    if shared.journals.mode() != crate::ServingMode::Serving {
-        return Err(BrokerError::refused(Outcome::JournalUnavailable));
-    }
-    let pending = PendingDeposits::default();
     let restore = rtk_store::RestoreDecision::Serve;
-    let store = LinkStore {
-        primary: &shared.journals.primary,
-        authority: &shared.journals.authority,
-        space,
-        lease,
-        restore: &restore,
-        clock: shared.clock.as_ref(),
-        pending_deposits: &pending,
-        apply: crate::journal::apply_authority::<P::ApplyTxn>,
-    };
+    let store = crate::links::store(shared, space, &restore)?;
     let row = store
         .inspect(link)
         .await

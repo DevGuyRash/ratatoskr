@@ -143,7 +143,6 @@ async fn signed(body: &[u8]) -> http::HeaderMap {
         body,
         &NoMac,
         &common::driver::compute(),
-        None,
     )
     .await
     .unwrap()
@@ -944,4 +943,98 @@ async fn configured_ingest_body_and_signed_attempt_windows_are_enforced_before_a
             expected
         );
     }
+}
+
+/// §25 E4: a sender with a symmetric `v1` secret is the reviewed generic sender too, and the member
+/// who holds the secret is named as someone who could forge with it (§17.3).
+#[tokio::test]
+async fn a_symmetric_sender_verifies_and_is_labeled_forgeable_by_the_member() {
+    let compute = common::driver::compute();
+    let custodian = common::Custodian(b"a shared secret".to_vec().into());
+    let handle = rtk_types::SecretHandleId::from_bytes([4; 16]);
+    let sender = Sender::from_capability("rtk.cap.webhook.ingest.standard-webhooks-v1/1").unwrap();
+    assert!(sender.shares_secret());
+    let source = sender.source(ingest_config().id);
+    let reg = registration(
+        sender.profile(source.clone()).unwrap(),
+        member(),
+        TrustedKey::CompatHmac(handle),
+    );
+    assert!(
+        reg.declaration_text()
+            .contains("forgeable by the source and the member")
+    );
+    let mut headers = http::HeaderMap::new();
+    SignedWebhookHeaders::sign(
+        &[&WebhookSigner::CompatHmac(handle)],
+        "event_1",
+        common::now(),
+        &body(),
+        &custodian,
+        &compute,
+    )
+    .await
+    .unwrap()
+    .insert_into(&mut headers)
+    .unwrap();
+    let verify = |bytes: Vec<u8>| {
+        reg.verify(
+            &headers,
+            Zeroizing::new(bytes),
+            common::now(),
+            &custodian,
+            &compute,
+        )
+    };
+    let event = verify(body()).await.unwrap();
+    assert_eq!(event.provenance(), Provenance::MemberVerified);
+    assert_eq!(event.forgeability(), Forgeability::SourceAndMember);
+    assert!(verify(b"{}".to_vec()).await.is_err());
+    // What is sealed says so, and only an ingest registration's content is read that way.
+    assert!(
+        Sender::registration(&source).is_some()
+            && Sender::registration("github/owner/repository").is_none()
+    );
+    let rtk_proto::Payload::External(sealed) = event.into_payload().unwrap() else {
+        panic!("an external message");
+    };
+    let sealed = Sealed::open(&sealed.content).unwrap();
+    assert_eq!(sealed.body, body());
+    assert_eq!(sealed.provenance, Provenance::MemberVerified);
+    // An asymmetric key is no key of this sender's.
+    assert!(
+        IngestRegistration::new(
+            ingest_config(),
+            sender.profile(source).unwrap(),
+            member(),
+            false,
+            Ok(()),
+            DurationMs::from_days(30),
+            vec![TrustedKey::Ed25519(common::key().verifying_key())],
+        )
+        .is_err()
+    );
+}
+
+/// §17.3 I-2: at the member, a host's event is the host's word. It ranks below a verified one, says
+/// so where it is read, and an I-1 registration takes none.
+#[test]
+fn a_host_asserted_event_never_reads_as_verified() {
+    let key = TrustedKey::Ed25519(common::key().verifying_key());
+    let hosted = registration(profile(), Placement::Host, key.clone());
+    let event = hosted
+        .host_asserted("event_1".into(), Zeroizing::new(body()), common::now())
+        .unwrap();
+    assert!(event.provenance() < Provenance::MemberVerified);
+    let rtk_proto::Payload::External(sealed) = event.into_payload().unwrap() else {
+        panic!("an external message");
+    };
+    let sealed = Sealed::open(&sealed.content).unwrap();
+    assert_eq!(sealed.provenance, Provenance::HostAsserted);
+    assert_eq!(sealed.forgeability.statement(), "forgeable by the host");
+    assert!(
+        registration(profile(), member(), key)
+            .host_asserted("event_1".into(), Zeroizing::new(body()), common::now())
+            .is_err()
+    );
 }

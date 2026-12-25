@@ -129,6 +129,7 @@ impl Fixture {
             devices: &self.devices,
             annotation: &self.annotation,
             envelope: &self.envelope,
+            applied_generation: self.envelope.generation,
             effective_burn: &self.header.statement.burn_class,
             recipient_endpoints: &self.endpoints,
             receipts: &self.receipts,
@@ -382,6 +383,7 @@ pub fn secret_body(f: &mut Fixture, expiry: Timestamp) -> SealedBody {
             ),
             envelopes: vec![],
             policy: vec![],
+            authority: None,
         }),
         rtk_crypto::FrankingKey::generate(&mut SeededRng::from_u64(99)),
     );

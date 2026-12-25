@@ -74,6 +74,76 @@ async fn daemon_binary() -> PathBuf {
     .unwrap()
 }
 
+/// `rtkd bridge` for the Slack bridge of `state`, by the configuration beside it.
+async fn bridge_command(state: &Path) -> Command {
+    let mut command = Command::new(daemon_binary().await);
+    command
+        .args(["bridge", "slack", "--state-dir"])
+        .arg(state)
+        .arg("--config")
+        .arg(state.join("bridge.toml"));
+    command
+}
+/// What a daemon that must not start says.
+async fn refused_start(mut command: Command) -> String {
+    command
+        .arg("--token-stdin")
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut seed = zeroize::Zeroizing::new([0; 32]);
+    OsRng.fill_bytes(&mut *seed);
+    // It may be gone before it reads this.
+    let _ = tokio::io::AsyncWriteExt::write_all(&mut child.stdin.take().unwrap(), &*seed).await;
+    let output = tokio::time::timeout(Duration::from_secs(180), child.wait_with_output())
+        .await
+        .expect("the daemon ends")
+        .unwrap();
+    assert!(!output.status.success());
+    String::from_utf8(output.stderr).unwrap()
+}
+
+/// Run `named`, a command for the Slack bridge of `state`, in a shell, until that daemon listens.
+async fn starts_as_written(state: &Path, named: &str) {
+    use nix::sys::signal::{Signal, killpg};
+    let program = daemon_binary().await;
+    let config = state.join("bridge.toml");
+    let line = named
+        .replace("rtkd bridge", &format!("{} bridge", program.display()))
+        .replace("PLATFORM", "slack")
+        .replace("DIRECTORY", state.to_str().unwrap())
+        .replace("FILE", config.to_str().unwrap());
+    let mut shell = tokio::process::Command::new("sh")
+        .args(["-c", &line])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let group = nix::unistd::Pid::from_raw(shell.id().unwrap().cast_signed());
+    let socket = state.join("api/rtkd.sock");
+    tokio::time::timeout(Duration::from_secs(180), async {
+        while tokio::net::UnixStream::connect(&socket).await.is_err() {
+            assert_eq!(shell.try_wait().unwrap(), None, "{line}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the bridge listens");
+    killpg(group, Signal::SIGTERM).unwrap();
+    shell.wait().await.unwrap();
+    // The shell may be gone before its bridge is.
+    while killpg(group, None).is_ok() {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 struct Daemon {
     child: Child,
     client: LocalClient,
@@ -81,14 +151,40 @@ struct Daemon {
 
 impl Daemon {
     async fn start(state: &Path) -> Self {
+        Self::start_binary(state, &daemon_binary().await).await
+    }
+    async fn start_binary(state: &Path, binary: &Path) -> Self {
+        Self::start_expecting(state, binary, true).await
+    }
+    /// Start the daemon, expecting a custodian of its own to run, or none (a remote one).
+    async fn start_expecting(state: &Path, binary: &Path, local_custodian: bool) -> Self {
+        let mut command = Command::new(binary);
+        command.args(["run", "--state-dir"]).arg(state);
+        Self::spawn(state, command, local_custodian).await
+    }
+    /// The daemon of a person, who founds an installation in `state`.
+    async fn start_person(state: &Path) -> Self {
+        let mut command = Command::new(daemon_binary().await);
+        command.args(["run", "--person", "--state-dir"]).arg(state);
+        Self::spawn(state, command, true).await
+    }
+    /// The Slack bridge of `state`, whose operator provisioned it with `credential`.
+    async fn start_bridge(state: &Path, space: SpaceId, credential: SecretHandleId) -> Self {
+        std::fs::write(
+            state.join("bridge.toml"),
+            format!(
+                "operator = \"Acme Bridges\"\nspaces = [\"{space}\"]\nworkspace = \"team\"\ntarget = \"channel\"\ncredential = \"{credential}\"\n"
+            ),
+        )
+        .unwrap();
+        Self::spawn(state, bridge_command(state).await, true).await
+    }
+    async fn spawn(state: &Path, mut command: Command, local_custodian: bool) -> Self {
         use std::io::Write;
-        let binary = daemon_binary().await;
         let mut seed = zeroize::Zeroizing::new([0; 32]);
         OsRng.fill_bytes(&mut *seed);
         let (_, token) = rtkd_core::api::bootstrap_token(seed.clone()).unwrap();
-        let mut child = Command::new(binary)
-            .args(["run", "--state-dir"])
-            .arg(state)
+        let mut child = command
             .arg("--token-stdin")
             .env_clear()
             .stdin(Stdio::piped())
@@ -123,7 +219,10 @@ impl Daemon {
                     let Reply::Completed { result } = response.reply else {
                         panic!("daemon status was refused");
                     };
-                    assert!(result.running.contains(&DaemonRole::Custodian));
+                    assert_eq!(
+                        result.running.contains(&DaemonRole::Custodian),
+                        local_custodian
+                    );
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -325,6 +424,8 @@ async fn seed(
         relays: Vec::new(),
         token: credential.token().to_bytes(),
         grant: None,
+        activation: None,
+        grants: Vec::new(),
     }
     .encode()
     .unwrap();
@@ -372,6 +473,8 @@ async fn seed(
                 origin: rtk_proto::IngestOrigin::Generate,
                 relay_signers: Vec::new(),
                 activation: None,
+                recipient_root: None,
+                held_before: false,
             },
         )
         .await
@@ -435,6 +538,28 @@ async fn secret_get_reads_current_custodian_metadata_after_restart() {
     assert!(trace.uses.is_empty());
     assert!(explanation.detail.as_ref().unwrap()["observed"]["policy"].is_object());
     assert!(explanation.mermaid.is_some());
+    // PRD §20: the same handle, as the answer to "Can my agent read this secret?".
+    let answer = daemon
+        .client
+        .call::<ops::SecurityAnswer>(&SecurityQuestion::Secret { handle }, DEADLINE)
+        .await
+        .unwrap();
+    let Reply::Completed { result: answer } = answer.reply else {
+        panic!("the handle panel: {answer:?}")
+    };
+    assert!(
+        answer
+            .text()
+            .contains("never given to your agent, but not secret from it if it tries"),
+        "{answer:?}"
+    );
+    let rtk_labels::TypedAnswer::Secret(panel) = answer.answer() else {
+        panic!("UX-8")
+    };
+    assert_eq!(panel.handle, handle);
+    assert_eq!(panel.uses.len(), 1);
+    assert_eq!(panel.uses[0].class, UseClass::Mediated(MraClass::Mra4));
+    assert!(panel.use_ledger.is_empty() && !panel.revoked);
     let up = daemon
         .client
         .call::<ops::Up>(
@@ -605,32 +730,28 @@ async fn secret_list_filters_by_recipient_principal_and_space() {
     daemon.stop().await;
 }
 
-/// Revocation reaches the creator's custodian before the authority journal: a pending import
-/// is discarded there, and the refusal of a broker with no secret-revocation authority service
-/// is reported as that refusal, never as a committed revocation.
+/// SEC-7.11-REVOKE-BURN: a creator's revocation is over for its own custodian and committed to
+/// the space's authority journal by the broker the daemon itself runs, also for an import that
+/// still waits for its activation; asked for again, it is the same one.
 #[tokio::test]
-async fn secret_revoke_stops_the_creators_custodian_before_the_journal() {
+async fn secret_revoke_is_committed_by_the_daemons_own_broker() {
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(state.path()).await;
     let up = up(&daemon).await;
     let handle = upload(&daemon, import_metadata(&up)).await;
-    let response = daemon
-        .client
-        .call::<ops::SecretRevoke>(&SecretRequest { handle }, DEADLINE)
-        .await
-        .unwrap();
-    assert!(
-        matches!(
-            &response.reply,
-            Reply::Reported {
-                outcome: Outcome::PolicyDenied,
-                reason: Some(reason),
-                ..
-            } if reason == "broker secret-revocation authority service"
-        ),
-        "revoke response: {:?}",
-        response.reply
-    );
+    let revoke = async || {
+        completed(
+            daemon
+                .client
+                .call::<ops::SecretRevoke>(&SecretRequest { handle }, DEADLINE)
+                .await
+                .unwrap(),
+        )
+        .seq
+    };
+    let first = revoke().await;
+    assert!(first.0 > 0);
+    assert_eq!(revoke().await, first);
     let unknown = daemon
         .client
         .call::<ops::SecretRevoke>(
@@ -724,7 +845,13 @@ async fn secret_reveal_follows_the_signed_reveal_policy() {
 #[tokio::test]
 async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
     let state = tempfile::tempdir().unwrap();
-    let daemon = Daemon::start(state.path()).await;
+    // The daemon alone in its directory, without the `rtk-cell-init` it ships with: its
+    // custodian constructs no T-CELL on any host.
+    let binary = daemon_binary().await;
+    let alone = tempfile::tempdir_in(binary.parent().unwrap()).unwrap();
+    let rtkd = alone.path().join("rtkd");
+    std::fs::hard_link(&binary, &rtkd).unwrap();
+    let daemon = Daemon::start_binary(state.path(), &rtkd).await;
     let up = up(&daemon).await;
     let mut bound = import_metadata(&up);
     bound.policy.bound_uses.push(BoundUseInput {
@@ -741,17 +868,58 @@ async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
         form: VeiledForm::Stdin {},
         executable_digest: [7; 32],
         arguments: Vec::new(),
+        alphabet_bits: 2,
     });
-    for (metadata, absent) in [
+    // Veiled uses exist only where the host constructs T-CELL (§7.11): the preflight predicts
+    // the refusal the import then makes.
+    let preview = daemon
+        .client
+        .call::<ops::Preflight>(
+            &PreflightRequest {
+                action: PreflightAction::Secret(SecretPutRequest {
+                    source: Default::default(),
+                    metadata: veiled.clone(),
+                    generate: None,
+                    exchange: None,
+                    rotates: None,
+                }),
+                cached_only: true,
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    let Reply::Completed { result: preview } = preview.reply else {
+        panic!("veiled preflight: {:?}", preview.reply)
+    };
+    assert_eq!(
+        preview
+            .secrets
+            .iter()
+            .find(|secret| secret.use_class == Some(UseClass::Veiled))
+            .and_then(|secret| secret.outcome.clone()),
+        Some(Outcome::CapabilityAbsent)
+    );
+    let cases = [
         (bound, "secret.adapter.acme-http is not built"),
         (
             veiled,
-            "veiled uses need the T-CELL hardware cell, which is not built",
+            "veiled uses need the T-CELL hardware cell, which this host does not construct",
         ),
-    ] {
+    ];
+    for (metadata, absent) in cases {
         let response = daemon
             .client
-            .call::<ops::SecretPut>(&SecretPutRequest { metadata }, DEADLINE)
+            .call::<ops::SecretPut>(
+                &SecretPutRequest {
+                    source: Default::default(),
+                    metadata,
+                    generate: None,
+                    exchange: None,
+                    rotates: None,
+                },
+                DEADLINE,
+            )
             .await
             .unwrap();
         assert!(
@@ -800,11 +968,325 @@ async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
     daemon.stop().await;
 }
 
+/// A bridge uses its credentials through bound adapters alone (§17.5, "Processes on an endpoint
+/// host"): a use a tool of its own would make, contained or veiled, is refused in a bridge whatever
+/// was confirmed for it, and no secret with such a use is created there. A bound use is the
+/// platform credential's own and stays, also through an adapter no one reviewed (MRA-4).
+#[tokio::test]
+async fn a_bridge_uses_a_secret_through_a_bound_adapter_alone() {
+    let state = tempfile::tempdir().unwrap();
+    // The space and the secret exist before this rule applies to them.
+    let daemon = Daemon::start(state.path()).await;
+    let up = up(&daemon).await;
+    let contained = import_metadata(&up);
+    let mut bound = contained.clone();
+    bound.policy.contained_uses.clear();
+    bound.policy.bound_uses = vec![platform_use()];
+    let mut mixed = contained.clone();
+    mixed.policy.bound_uses = vec![platform_use()];
+    let mut veiled = bound.clone();
+    veiled.policy.bound_uses.clear();
+    veiled.policy.veiled_uses.push(VeiledUseInput {
+        form: VeiledForm::Stdin {},
+        executable_digest: [7; 32],
+        arguments: Vec::new(),
+        alphabet_bits: 2,
+    });
+    let held = upload(&daemon, mixed.clone()).await;
+    let run = |destination: &str| RunRequest {
+        command: vec!["true".into()],
+        secrets: vec![SecretMount {
+            environment_name: "CREDENTIAL".into(),
+            handle: held,
+            destination: destination.into(),
+        }],
+        enforcement: EnforcementClass::X0,
+        budget: None,
+    };
+    // An endpoint that is no bridge is asked for the creator's confirmation, and no more.
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            reported(
+                daemon
+                    .client
+                    .call::<ops::Run>(&run("https://example.org"), DEADLINE)
+                    .await
+            ),
+            Outcome::CeremonyRequired
+        );
+    }
+    daemon.stop().await;
+
+    becomes_a_service(state.path()).await;
+    let bridge = Daemon::start_bridge(state.path(), up.solo.space, held).await;
+    let outside = Outcome::SecretUseDenied {
+        reason: Some(SecretUseDeniedReason::OutsideAdapter),
+    };
+    if cfg!(target_os = "linux") {
+        for (destination, answer) in [
+            ("https://example.org", &outside),
+            // Neither its form nor its class stops the same secret's bound use.
+            ("bridge-platform", &Outcome::CeremonyRequired),
+        ] {
+            let used = bridge
+                .client
+                .call::<ops::Run>(&run(destination), DEADLINE)
+                .await;
+            assert_eq!(&reported(used), answer, "{destination}");
+        }
+        // Its delegate gets no further with the secret than the bridge itself (§12.5).
+        let delegate = delegate_with(&bridge, up.solo.space, held).await;
+        let used = as_delegate(&delegate, "run", &run("https://example.org")).await;
+        let used: Reply<RunResult> = serde_json::from_value(used["reply"].clone()).unwrap();
+        assert!(
+            matches!(&used, Reply::Reported { outcome, .. } if *outcome == outside),
+            "{used:?}"
+        );
+    }
+    for metadata in [contained, veiled, mixed] {
+        let put = SecretPutRequest {
+            source: Default::default(),
+            metadata,
+            generate: None,
+            exchange: None,
+            rotates: None,
+        };
+        // The preflight predicts the refusal the import then makes.
+        let preview = PreflightRequest {
+            action: PreflightAction::Secret(put.clone()),
+            cached_only: true,
+        };
+        let preview = bridge.client.call::<ops::Preflight>(&preview, DEADLINE);
+        let Reply::Completed { result: preview } = preview.await.unwrap().reply else {
+            panic!("a bridge's preflight");
+        };
+        assert!(
+            preview
+                .secrets
+                .iter()
+                .filter(|secret| secret.mode == SecretMode::Contained)
+                .all(|secret| secret.outcome.as_ref() == Some(&outside)),
+            "{:?}",
+            preview.secrets
+        );
+        assert_eq!(
+            reported(bridge.client.call::<ops::SecretPut>(&put, DEADLINE).await),
+            outside
+        );
+    }
+    // A secret with bound uses alone is created.
+    upload(&bridge, bound).await;
+    bridge.stop().await;
+}
+
+/// What a daemon may do with its secrets follows from whom its state belongs to, not from the
+/// command that opens it: `rtk` starts `rtkd run` by itself where no daemon answers.
+#[tokio::test]
+async fn a_bridges_state_is_opened_by_a_bridge_alone() {
+    let [agents, bridges] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let (space, credential) = (
+        SpaceId::from_bytes([5; 16]),
+        SecretHandleId::from_bytes([7; 16]),
+    );
+    Daemon::start(agents.path()).await.stop().await;
+    let bridge = Daemon::start_bridge(bridges.path(), space, credential).await;
+    bridge.stop().await;
+
+    for person in [false, true] {
+        let mut command = Command::new(daemon_binary().await);
+        command.arg("run").args(person.then_some("--person"));
+        command.arg("--state-dir").arg(bridges.path());
+        let said = refused_start(command).await;
+        assert!(said.contains("belongs to a bridge"), "{said}");
+        // The command it names works as it stands there.
+        let named = said.split('`').find(|named| named.contains("rtkd bridge"));
+        starts_as_written(bridges.path(), named.unwrap()).await;
+    }
+    // Its configuration names somebody else than its spaces were told.
+    let config = bridges.path().join("bridge.toml");
+    let named = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, named.replace("Acme Bridges", "Somebody Else")).unwrap();
+    let said = refused_start(bridge_command(bridges.path()).await).await;
+    assert!(
+        said.contains("operated by `Acme Bridges`") && said.contains("`Somebody Else`"),
+        "{said}"
+    );
+    std::fs::write(&config, named).unwrap();
+    std::fs::copy(
+        bridges.path().join("bridge.toml"),
+        agents.path().join("bridge.toml"),
+    )
+    .unwrap();
+    let said = refused_start(bridge_command(agents.path()).await).await;
+    assert!(
+        said.contains("no bridge") && said.contains("rtk daemon run"),
+        "{said}"
+    );
+    // Neither attempt changed whose it is.
+    Daemon::start(agents.path()).await.stop().await;
+    let bridge = Daemon::start_bridge(bridges.path(), space, credential).await;
+    bridge.stop().await;
+}
+
+/// Certify the principal of the stopped daemon in `state` as a service, which is what a bridge is.
+/// A bridge whose custodian is not separated gets no space of its own (§25 F1), so a test here takes
+/// one that has a space and a secret already.
+async fn becomes_a_service(state: &Path) {
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(state)
+        .await
+        .unwrap();
+    let mut identity = runtime.endpoint().identity().await.unwrap();
+    drop(runtime);
+    let directory = state.join("endpoint");
+    let machine_key = MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
+    let keys = FileKeyStore::open(
+        &directory.join("keys.rce"),
+        Unlock::MachineKey(&machine_key),
+        &MachineId::detect().unwrap(),
+    )
+    .unwrap();
+    let authority = rtk_crypto::KeyStore::signing_key(&keys, "daemon-identity-authority")
+        .unwrap()
+        .unwrap();
+    drop(keys);
+    let mut credential = identity.credential.statement;
+    credential.kind = rtk_proto::PrincipalKind::Service;
+    credential.issued_at = SystemClock.now();
+    credential.expiry = credential.expiry.saturating_add(DurationMs::from_mins(1));
+    identity.credential = rtk_proto::Signed::sign(credential, &authority).unwrap();
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(state)
+        .await
+        .unwrap();
+    runtime.endpoint().install_identity(identity).await.unwrap();
+}
+
+/// A local delegate of `daemon`'s endpoint that was handed `secret`, by its credential.
+#[cfg(target_os = "linux")]
+async fn delegate_with(
+    daemon: &Daemon,
+    space: SpaceId,
+    secret: SecretHandleId,
+) -> rtkd_core::delegates::DelegateCredential {
+    let thread = ThreadCreateRequest {
+        space,
+        title: "handed out".into(),
+        retention: None,
+    };
+    let thread = daemon.client.call::<ops::ThreadCreate>(&thread, DEADLINE);
+    let Reply::Completed { result: thread } = thread.await.unwrap().reply else {
+        panic!("a thread for the delegate");
+    };
+    let create = DelegateCreateRequest {
+        principal: None,
+        class: Some(DelegateClass::D2),
+        space,
+        threads: vec![thread.thread],
+        rights: vec![rtk_policy::Right::new("read").unwrap()],
+        secrets: vec![secret],
+        expiry: SystemClock.now().saturating_add(DurationMs::from_mins(10)),
+        program: None,
+        services: Vec::new(),
+        assistant: None,
+    };
+    let created = daemon.client.call::<ops::DelegateCreate>(&create, DEADLINE);
+    let reply = created.await.unwrap().reply;
+    let Reply::Completed { result: view } = reply else {
+        panic!("a delegate: {reply:?}");
+    };
+    rtkd_core::delegates::DelegateCredential::read(view.credential_file.unwrap().as_ref()).unwrap()
+}
+
+/// The answer to `operation` asked with a delegate's credential.
+#[cfg(target_os = "linux")]
+async fn as_delegate(
+    credential: &rtkd_core::delegates::DelegateCredential,
+    operation: &str,
+    input: &impl serde::Serialize,
+) -> serde_json::Value {
+    use http_body_util::{BodyExt, Full};
+    let rtkd_core::delegates::DelegateRoute::Socket(socket) = &credential.route else {
+        panic!("a delegate without a sandbox");
+    };
+    let path = format!("/v1/operations/{operation}");
+    let body = serde_json::to_vec(input).unwrap();
+    let mut request = http::Request::post(&path)
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .header("authorization", credential.authorization())
+        .body(Full::new(bytes::Bytes::from(body.clone())))
+        .unwrap();
+    let signer = credential.signer().unwrap();
+    signer.sign(&path, request.headers_mut(), &body).unwrap();
+    let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+            .await
+            .unwrap();
+    let _driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
+    let response = sender.send_request(request).await.unwrap();
+    let answer = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&answer)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&answer)))
+}
+
+/// Humans keep pass-through (§25 D4), beside the rule for bridges: a person's own daemon creates a
+/// secret with a contained use, and a run with it is asked for the confirmation alone. That the
+/// confirmed use then works is `secret_second_device` of `rtk-e2e`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_person_keeps_the_contained_use_of_their_own_secret() {
+    let state = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_person(state.path()).await;
+    let up = up(&daemon).await;
+    let request = RunRequest {
+        command: vec!["true".into()],
+        secrets: vec![SecretMount {
+            environment_name: "CREDENTIAL".into(),
+            handle: upload(&daemon, import_metadata(&up)).await,
+            destination: "https://example.org".into(),
+        }],
+        enforcement: EnforcementClass::X0,
+        budget: None,
+    };
+    let asked = daemon.client.call::<ops::Run>(&request, DEADLINE).await;
+    assert_eq!(reported(asked), Outcome::CeremonyRequired);
+    daemon.stop().await;
+}
+
+/// What a bridge's own credential allows: one operation of its platform's adapter.
+fn platform_use() -> BoundUseInput {
+    let pin = |value: &str| serde_json::json!({"kind": "enumeration", "values": [value]});
+    serde_json::from_value(serde_json::json!({
+        "adapter": "bridge-platform",
+        "operation": "send",
+        "parameters": {
+            "platform": pin("slack"),
+            "account": pin("team"),
+            "gateway": pin("https://example.org"),
+            "gateway_pin": pin(&"0".repeat(64)),
+        },
+        "charged": false,
+        "twin": null,
+        "destination": {"kind": "origin", "origin": "https://example.org"},
+        "rate": {"uses": 600, "per": 60_000},
+    }))
+    .unwrap()
+}
+
+fn reported<T: std::fmt::Debug>(answer: Result<Response<T>, rtk_api::ApiError>) -> Outcome {
+    match answer.unwrap().reply {
+        Reply::Reported { outcome, .. } => outcome,
+        reply => panic!("expected a refusal, got {reply:?}"),
+    }
+}
+
 /// `secret.relay` needs `secret:share` (§7.11) under fresh authority before any policy or
 /// recipient check, and the note-to-self space never grants it (§6.11): a relayable secret
 /// there is refused for that right, and an unknown handle is not found.
+/// No secret is handed onward in this version, whatever its creator allowed (`secret_sharing`), and
+/// a relay says so before it looks at the secret.
 #[tokio::test]
-async fn secret_relay_requires_secret_share_before_anything_moves() {
+async fn a_secret_is_not_relayed_though_its_policy_allows_it() {
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(state.path()).await;
     let up = up(&daemon).await;
@@ -813,44 +1295,28 @@ async fn secret_relay_requires_secret_share_before_anything_moves() {
     metadata.policy.relay_to = vec![target.clone()];
     metadata.policy.max_relay_depth = 1;
     let handle = upload(&daemon, metadata).await;
-    let relay = |handle| SecretRelayRequest {
-        relay: RelayInput {
-            handle,
-            to: target.clone(),
-            uses: None,
-            narrowing: None,
-            request_id: RequestId::from_bytes([65; 16]),
-        },
-    };
-    let refused = daemon
-        .client
-        .call::<ops::SecretRelay>(&relay(handle), DEADLINE)
-        .await
-        .unwrap();
-    assert!(
-        matches!(
-            &refused.reply,
-            Reply::Reported {
-                outcome: Outcome::PolicyDenied,
-                reason: Some(reason),
-                ..
-            } if reason == "secret:share"
-        ),
-        "relay: {:?}",
-        refused.reply
-    );
-    let unknown = daemon
-        .client
-        .call::<ops::SecretRelay>(&relay(SecretHandleId::from_bytes([67; 16])), DEADLINE)
-        .await
-        .unwrap();
-    assert!(matches!(
-        unknown.reply,
-        Reply::Reported {
-            outcome: Outcome::NotFound,
-            ..
-        }
-    ));
+    for handle in [handle, SecretHandleId::from_bytes([67; 16])] {
+        let request = SecretRelayRequest {
+            relay: RelayInput {
+                handle,
+                to: target.clone(),
+                uses: None,
+                narrowing: None,
+                request_id: RequestId::from_bytes([65; 16]),
+            },
+        };
+        let refused = daemon
+            .client
+            .call::<ops::SecretRelay>(&request, DEADLINE)
+            .await
+            .unwrap();
+        assert_eq!(
+            refused.reply.outcome(),
+            Some(&Outcome::CapabilityAbsent),
+            "relay: {:?}",
+            refused.reply
+        );
+    }
     daemon.stop().await;
 }
 
@@ -878,9 +1344,20 @@ async fn up(daemon: &Daemon) -> UpResult {
 async fn upload(daemon: &Daemon, metadata: SecretMetadataInput) -> SecretHandleId {
     use http_body_util::{BodyExt, Full};
     use hyper_util::rt::TokioIo;
-    let Reply::Completed { result: plan } = daemon
+    let Reply::Completed {
+        result: SecretPutResult::Handoff(plan),
+    } = daemon
         .client
-        .call::<ops::SecretPut>(&SecretPutRequest { metadata }, DEADLINE)
+        .call::<ops::SecretPut>(
+            &SecretPutRequest {
+                source: Default::default(),
+                metadata,
+                generate: None,
+                exchange: None,
+                rotates: None,
+            },
+            DEADLINE,
+        )
         .await
         .unwrap()
         .reply
@@ -1001,9 +1478,20 @@ async fn import_plan_uploads_directly_and_does_not_skip_activation() {
         panic!("up");
     };
     let metadata = import_metadata(&up);
-    let Reply::Completed { result: plan } = daemon
+    let Reply::Completed {
+        result: SecretPutResult::Handoff(plan),
+    } = daemon
         .client
-        .call::<ops::SecretPut>(&SecretPutRequest { metadata }, DEADLINE)
+        .call::<ops::SecretPut>(
+            &SecretPutRequest {
+                source: Default::default(),
+                metadata,
+                generate: None,
+                exchange: None,
+                rotates: None,
+            },
+            DEADLINE,
+        )
         .await
         .unwrap()
         .reply
@@ -1061,11 +1549,17 @@ async fn a_stray_file_beside_the_policy_records_leaves_proposals_readable() {
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(state.path()).await;
     let up = up(&daemon).await;
-    let Reply::Completed { result: plan } = daemon
+    let Reply::Completed {
+        result: SecretPutResult::Handoff(plan),
+    } = daemon
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {
+                source: Default::default(),
                 metadata: import_metadata(&up),
+                generate: None,
+                exchange: None,
+                rotates: None,
             },
             DEADLINE,
         )
@@ -1101,7 +1595,7 @@ async fn a_stray_file_beside_the_policy_records_leaves_proposals_readable() {
 }
 
 #[tokio::test]
-async fn import_preparation_rejects_excessive_ceiling_and_wrong_recipient() {
+async fn import_preparation_rejects_an_excessive_ceiling_and_no_recipient() {
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(state.path()).await;
     let Reply::Completed { result: up } = daemon
@@ -1124,7 +1618,16 @@ async fn import_preparation_rejects_excessive_ceiling_and_wrong_recipient() {
     input.policy.q_l = Some(defaults::Q_L_CAP_BITS + 1);
     let error = daemon
         .client
-        .call::<ops::SecretPut>(&SecretPutRequest { metadata: input }, DEADLINE)
+        .call::<ops::SecretPut>(
+            &SecretPutRequest {
+                source: Default::default(),
+                metadata: input,
+                generate: None,
+                exchange: None,
+                rotates: None,
+            },
+            DEADLINE,
+        )
         .await
         .unwrap_err();
     assert_eq!(
@@ -1137,16 +1640,19 @@ async fn import_preparation_rejects_excessive_ceiling_and_wrong_recipient() {
     input.recipients.clear();
     let response = daemon
         .client
-        .call::<ops::SecretPut>(&SecretPutRequest { metadata: input }, DEADLINE)
+        .call::<ops::SecretPut>(
+            &SecretPutRequest {
+                source: Default::default(),
+                metadata: input,
+                generate: None,
+                exchange: None,
+                rotates: None,
+            },
+            DEADLINE,
+        )
         .await
         .unwrap();
-    assert!(matches!(
-        response.reply,
-        Reply::Reported {
-            outcome: Outcome::NotAdmitted,
-            ..
-        }
-    ));
+    assert_eq!(response.reply.outcome(), Some(&Outcome::PolicyDenied));
     daemon.stop().await;
 }
 
@@ -1178,4 +1684,415 @@ async fn explain_secret_hides_custodian_metadata_from_a_non_recipient() {
         "non-recipient must not see an existing custodian handle: {response:?}"
     );
     daemon.stop().await;
+}
+
+/// The completed result of a reply, or a panic naming the reply.
+fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
+    match response.reply {
+        Reply::Completed { result } => result,
+        reply => panic!("required completed operation, got {reply:?}"),
+    }
+}
+
+/// DMN-17.5-REMOTE-CUSTODIAN (§17.5 "Any platform, remote custodian": SC-1). A daemon configured
+/// with a remote custodian starts no custodian of its own: every gate call goes to that
+/// custodian's existing use API, over mutually authenticated TLS with pinned SPKIs, after its
+/// signed statement verifies against the configured identity. The daemon reports SC-1 once its KT
+/// entry carries that statement, and lists, reads and explains the remote custodian's secrets; what only a custodian on this host
+/// can do (ingest, cells) is `capability-absent`. Whoever answers in the
+/// custodian's place without its keys gets no call, and the daemon runs at SC-3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
+    use rtk_custodian::remote::serve_remote;
+    use rtk_net::tls::{SpkiPin, TlsIdentity, TrustRoots};
+    let remote_state = tempfile::tempdir().unwrap();
+    let directory = remote_state.path().join("custodian");
+    rtk_ipc::ensure_secure_socket_dir(&directory).unwrap();
+    let machine = MachineId::detect().unwrap();
+    let machine_key = MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
+    let keys = FileKeyStore::create(
+        &directory.join("keys.rce"),
+        Unlock::MachineKey(&machine_key),
+        Default::default(),
+        &machine,
+    )
+    .unwrap();
+    let now = SystemClock.now();
+    let custodian = Custodian::open(CustodianConfig {
+        deployment_keys: None,
+        verifier: None,
+        store: StoreConfig::Sqlite(directory.join("custodian.db")),
+        key_store: Arc::new(keys),
+        clock: Arc::new(SystemClock),
+        network: None,
+        compute: Arc::new(
+            ComputePool::new(NonZeroUsize::MIN, NonZeroUsize::new(16).unwrap()).unwrap(),
+        ),
+        conformance: ConformanceInput {
+            issued_at: now,
+            facts: Conformance {
+                claimed: CustodianClass::Sc1,
+                signed_build_statement: true,
+                kt_digest_bound: true,
+                every_construction_listed: true,
+                reproducible_harness_pass: true,
+                pinned_vendor_attestation: false,
+                key_build_binding: false,
+                attested_until: None,
+            },
+            build_digest: [7; 32],
+            constructions: vec![rtkd_core::custody::REMOTE.into()],
+        },
+        cells: CellBackend::Unavailable,
+        rng: Box::new(OsRng),
+        gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        reviewed_adapters: Default::default(),
+    })
+    .await
+    .unwrap();
+    let ca = rtk_testkit::TestCa::new();
+    let server = ca.issue_localhost();
+    let client = ca.issue_client("rtkd.test");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(serve_remote(
+        custodian.clone(),
+        listener,
+        TlsIdentity::from_pkcs8(
+            server.chain(),
+            zeroize::Zeroizing::new(server.key_der().secret_der().to_vec()),
+        )
+        .unwrap(),
+        TrustRoots::Private(vec![ca.cert_der()]),
+        vec![SpkiPin::from_certificate(&client.chain()[0]).unwrap()],
+        // This process stands in for the other machine.
+        |name| rtk_identity::HostMark::new(name, Some(b"another"), Some(b"another")),
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let state = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    std::fs::write(files.path().join("ca.der"), ca.cert_der().as_ref()).unwrap();
+    std::fs::write(files.path().join("client.der"), client.chain()[0].as_ref()).unwrap();
+    std::fs::write(
+        files.path().join("client.key"),
+        client.key_der().secret_der(),
+    )
+    .unwrap();
+    let identity = custodian.identity();
+    let configure = |port: u16, pin: [u8; 32]| {
+        let toml = format!(
+            "[custodian]\nendpoint = \"https://127.0.0.1:{port}\"\naddresses = [\"127.0.0.1\"]\nca = \"{ca}\"\nspki = [\"{pin}\", \"{backup}\"]\ncustodian_key = \"{key}\"\nstatement_key = \"{statement}\"\nclient_certificate = \"{certificate}\"\nclient_key = \"{client_key}\"\n",
+            ca = files.path().join("ca.der").display(),
+            pin = data_encoding::HEXLOWER.encode(&pin),
+            backup = "17".repeat(32),
+            key = data_encoding::HEXLOWER.encode(&identity.custodian_key.to_bytes()),
+            statement = data_encoding::HEXLOWER.encode(&identity.statement_key.to_bytes()),
+            certificate = files.path().join("client.der").display(),
+            client_key = files.path().join("client.key").display(),
+        );
+        rtk_ipc::ensure_secure_socket_dir(state.path()).unwrap();
+        std::fs::write(state.path().join("daemon.toml"), toml).unwrap();
+    };
+    let pin = SpkiPin::from_certificate(&server.chain()[0]).unwrap().0;
+    let classes = async |daemon: &Daemon| {
+        completed(
+            daemon
+                .client
+                .call::<ops::DaemonStatus>(&Empty {}, DEADLINE)
+                .await
+                .unwrap(),
+        )
+        .classes
+    };
+    // One that cannot be reached, a forwarder in front of one that is down, and one that has other
+    // keys than the pinned ones: the daemon runs all the same, with no S2.
+    let nobody = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed = nobody.local_addr().unwrap().port();
+    drop(nobody);
+    let forwarder = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hangs_up = forwarder.local_addr().unwrap().port();
+    let forwarding = tokio::spawn(async move {
+        loop {
+            drop(forwarder.accept().await);
+        }
+    });
+    for (port, pin) in [(closed, pin), (hangs_up, pin), (port, [24; 32])] {
+        configure(port, pin);
+        let daemon = Daemon::start_expecting(state.path(), &daemon_binary().await, false).await;
+        let classes = classes(&daemon).await;
+        assert_eq!(classes.custodian, CustodianClass::Sc3);
+        let guidance = classes.s2_guidance.unwrap_or_default();
+        assert!(guidance.contains("has not answered"), "{guidance}");
+        daemon.stop().await;
+    }
+    forwarding.abort();
+    configure(port, pin);
+    // No custodian runs beside this daemon: its custodian is the remote one, at SC-1.
+    let daemon = Daemon::start_expecting(state.path(), &daemon_binary().await, false).await;
+    let local = std::fs::read_dir(state.path())
+        .unwrap()
+        .flatten()
+        .any(|entry| entry.file_name() == "custodian");
+    assert!(!local, "no local custodian state");
+    let up = up(&daemon).await;
+    // SC-1 is in force once the principal's KT entry carries the custodian's statement.
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let classes = classes(&daemon).await;
+        if classes.custodian == CustodianClass::Sc1 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{classes:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (handle, _) = remote_secret(&custodian, up.principal, up.solo.space, now).await;
+    let listed = completed(
+        daemon
+            .client
+            .call::<ops::SecretList>(
+                &PageRequest {
+                    space: None,
+                    cursor: None,
+                    limit: 10,
+                },
+                DEADLINE,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        listed
+            .items
+            .iter()
+            .map(|view| view.handle.decode().unwrap().id())
+            .collect::<Vec<_>>(),
+        vec![handle],
+        "the remote custodian's inventory"
+    );
+    let view = completed(
+        daemon
+            .client
+            .call::<ops::SecretGet>(&SecretRequest { handle }, DEADLINE)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        view.handle.decode().unwrap().display_name(),
+        "remote fixture"
+    );
+    // SC-1 lets the daemon ask for a use, and what it has no record of is still not one: the policy
+    // it would act by is missing.
+    let used = daemon
+        .client
+        .call::<ops::SecretUse>(
+            &SecretUseRequest {
+                space: up.solo.space,
+                request: RequestId::from_bytes([66; 16]),
+                handle,
+                use_name: "http-header".into(),
+                args: serde_json::json!({}),
+                deadline: SystemClock.now().saturating_add(DurationMs::from_mins(1)),
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &used.reply,
+            Reply::Reported {
+                outcome: Outcome::NotFound,
+                ..
+            }
+        ),
+        "{:?}",
+        used.reply
+    );
+    // Ingest stays on the custodian's own host.
+    let put = daemon
+        .client
+        .call::<ops::SecretPut>(
+            &SecretPutRequest {
+                source: Default::default(),
+                metadata: import_metadata(&up),
+                generate: None,
+                exchange: None,
+                rotates: None,
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            put.reply,
+            Reply::Reported {
+                outcome: Outcome::CapabilityAbsent,
+                ..
+            }
+        ),
+        "{:?}",
+        put.reply
+    );
+    // Refused before anything is prepared: no activation proposal or policy record waits.
+    assert!(
+        std::fs::read_dir(state.path().join("secret-policies"))
+            .map(|entries| entries.count() == 0)
+            .unwrap_or(true),
+        "a refused put leaves no secret record"
+    );
+    daemon.stop().await;
+    let _ = stop.send(());
+    serving.await.unwrap().unwrap();
+}
+
+/// A generated token held by `custodian` for `principal` in `space`.
+async fn remote_secret(
+    custodian: &Custodian,
+    principal: PrincipalId,
+    space: SpaceId,
+    now: Timestamp,
+) -> (SecretHandleId, Timestamp) {
+    let key = custodian.identity().custodian_key;
+    let mut entropy = zeroize::Zeroizing::new([0; 32]);
+    OsRng.fill_bytes(&mut *entropy);
+    let issuer = rtk_policy::CapabilityIssuer::from_bytes(&entropy);
+    let holder = SigningKey::generate(&mut OsRng, KeyClass::Session);
+    let mut id = [0; 16];
+    OsRng.fill_bytes(&mut id);
+    let handle = SecretHandleId::from_bytes(id);
+    let expires = now.saturating_add(DurationMs::from_hours(1));
+    let policy = UsePolicy {
+        handle,
+        lineage: LineageId::from_bytes(id),
+        creator: principal,
+        generation: Generation(1),
+        evidence: CapabilityEvidence {
+            kind: SecretKind::Opaque,
+            recognized_kind: None,
+            policy_decrypts: false,
+            policy_mints: false,
+            destination_mints: false,
+            issuer_scope_mints: false,
+            creator_declares_minting: false,
+            production: false,
+        },
+        recipients: vec![Recipient {
+            principal,
+            agent: false,
+            custodian: key.into(),
+        }],
+        uses: vec![UseClause {
+            name: "http-header".into(),
+            form: UseForm::Contained {
+                form: ContainedForm::HttpHeader,
+                position: "authorization".into(),
+                method: Some("GET".into()),
+                path_prefix: Some("/resource".into()),
+            },
+            destination: Destination::Origin {
+                origin: "https://example.org".into(),
+                identity_pin: [3; 32],
+            },
+            class: UseClass::Mediated(MraClass::Mra4),
+            parameters: Default::default(),
+            effect: EffectClass::E1,
+            charged: false,
+            response_alphabet: Charge::bits(1).unwrap(),
+            rate: Some(Rate {
+                count: 1,
+                per: DurationMs::from_mins(1),
+            }),
+            twin: None,
+        }],
+        relay: None,
+        depth: 0,
+        budget: BudgetPolicy {
+            carry: None,
+            mode: BudgetMode::None,
+            count: None,
+            slices: Vec::new(),
+        },
+        expires,
+        reveal: Reveal::Never,
+        acknowledgments: Acknowledgments {
+            reviewed_not_tested: true,
+            ..Default::default()
+        },
+        high_value: false,
+        require_charged: false,
+        require_attested: false,
+        q_l: None,
+        revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
+    };
+    let credential = PolicyCredential::mint(
+        policy.clone(),
+        &issuer,
+        holder.verifying_key().to_bytes(),
+        now,
+        expires,
+        &mut OsRng,
+    )
+    .unwrap();
+    let bundle = PolicyBundle {
+        policy,
+        root: None,
+        relays: Vec::new(),
+        token: credential.token().to_bytes(),
+        grant: None,
+        activation: None,
+        grants: Vec::new(),
+    }
+    .encode()
+    .unwrap();
+    let creator = CreatorContext {
+        principal,
+        root: issuer.root().unwrap(),
+        source: ValueSource::Stdin,
+        unconfined_same_user_agent: false,
+    };
+    let IngestAnswer::Sealed { payload, .. } = custodian
+        .generate(
+            &creator,
+            rtk_proto::IngestRequest {
+                space,
+                display_name: "remote fixture".into(),
+                kind: SecretKind::Opaque,
+                origin: rtk_proto::IngestOrigin::Generate,
+                declared_entropy_bits: None,
+                policy: bundle,
+                recipients: vec![rtk_proto::CustodianRecipient {
+                    principal,
+                    device: DeviceId::from_bytes([9; 16]),
+                    custodian_key: key,
+                }],
+                value_len: 0,
+            },
+            GenerateSpec::Token { bytes: 32 },
+        )
+        .await
+    else {
+        panic!("custodian generation refused");
+    };
+    custodian
+        .accept(
+            payload,
+            AcceptFacts {
+                creator_root: creator.root,
+                space,
+                sequencer: None,
+                twin_of: None,
+                origin: rtk_proto::IngestOrigin::Generate,
+                relay_signers: Vec::new(),
+                activation: None,
+                recipient_root: None,
+                held_before: false,
+            },
+        )
+        .await
+        .unwrap();
+    (handle, expires)
 }

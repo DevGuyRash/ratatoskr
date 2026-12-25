@@ -1,0 +1,72 @@
+# Broker and sequencer
+
+`rtk-broker [--restore] CONFIG.toml` runs the standalone server. `rtkd broker --config CONFIG.toml [--restored] [--announce-lan]` runs the same library. `rtk up` runs it embedded, with a configuration the daemon writes. [`config.rs`](src/config.rs) documents every setting. The configuration holds no secret: keys and credentials are owner-only files that it names, and relative paths are resolved against `state.dir`.
+
+## Journals in an object store
+
+The authority and execution-evidence journals are the broker's commit log (PRD §19). On the same disk as the primary they are lost with it, and a restore from a backup then fails closed for authority changes and E2/E3 effects. An S3-compatible object store keeps both elsewhere. In place of `[journal.authority]` and `[journal.evidence]`:
+
+```toml
+[journal.object_store]
+endpoint = "https://s3.eu-central-1.amazonaws.com/my-bucket/broker"
+region = "eu-central-1"
+credentials = "object-store.credentials"
+retention_days = 37
+synchronous_ack_domains = ["eu-central-1a", "eu-central-1b"]
+
+[journal.object_store.primary]
+storage = ["broker-host-disk"]
+credentials = ["broker-host-user"]
+backup_repositories = ["backup-bucket"]
+
+[journal.object_store.journal]
+storage = ["my-bucket"]
+credentials = ["journal-writer-role"]
+```
+
+- **Credentials:** the file holds the access-key ID, the secret access key and an optional session token, one per line, with mode 0600. It is read for every request, so replacing it rotates the credential without a restart.
+- **What the store is trusted with:** keeping the objects, nothing else. Each object carries a code made with a key that is never in the bucket. A single broker derives that key from `state.dir/broker.seed`. The brokers of a cluster share their journals, so they need a key file, which `key = "journal.key"` in `[journal.object_store]` names on each node. A node of a cluster does not start without it. Which file depends on the journals: when a single broker already wrote them, export the key they carry with `rtk-broker --export-journal-key STATE_DIR journal.key`; for new journals make one with `(umask 077; openssl rand -hex 32 > journal.key)`. When an object was changed, moved or written by somebody else, the broker starts with `mode FailClosed`, serves only cursor reads, and names the object in a line that starts with `journal-failure`.
+- **Keep the key:** without `broker.seed`, or the key file of a cluster, the journals cannot be read again. Keep a copy apart from the disk, and never in the bucket. A restore without the seed is refused. The key cannot be replaced: objects under a retention lock cannot be written again, and with another key the broker starts with `mode FailClosed` until the old one is back. If the key leaks, protect the bucket's write credential, because the two together are enough to forge a record.
+- **When somebody puts older objects back:** the broker numbers each version of what it changes in the bucket and refuses an older one, so it starts with `mode FailClosed` and names the object. Do not give its credential `s3:DeleteObject`; it deletes nothing. Whoever runs the store itself could still withhold the newest objects. The primary shows that, and after a restore from an older backup only the last witnessed heads do. So after such a restore compare the removals of members and devices made since the last witness cycle, normally the last minute, with the list you have, and repeat what is missing.
+- **What the bucket needs:** versioning, object lock, and conditional writes (`If-Match` and `If-None-Match`). On AWS the credential needs `s3:GetObject`, `s3:PutObject`, `s3:GetObjectRetention` and `s3:PutObjectRetention` on the prefix, and `s3:ListBucket` on the bucket: without that one, S3 refuses a read of a missing object instead of reporting it missing. The broker tests the conditional writes and the lock at every start and refuses to start without them.
+- **What you declare:** the broker cannot see what the primary shares with the store, or where the store keeps a write before acknowledging it. State it truthfully. `retention_days` must be at least `operator.backup_retention_days` + 7.
+- **Private stores:** `ca` names the CA certificate (PEM), and `addresses` lists the store's private addresses, which are refused otherwise.
+- **Choose before the first start.** Journals are not moved from one store to another.
+- **Cost:** a journaled event takes about twelve requests, each over its own TLS connection. A start reads both journals from the beginning, one entry at a time.
+
+For the embedded broker, put the same `[journal…]` tables in `broker/journal.toml` under the daemon's state directory before the first `rtk up`. It declares `retention_days` − 7 as its backup retention.
+
+## Restoring from a backup
+
+The journals prove themselves complete only against heads that independent witnesses co-signed and that are kept apart from the broker. `journal.witnessing` names the witness policy: a `.json` file with the fields of [`JournalWitnessing`](src/witnessing.rs), whose `retained_heads` is an absolute path outside `state.dir` and its backups. The broker publishes heads there once a minute. The witness log and the audit log are kept beside them, because a restore must not rewind either: keep that directory on another disk than `state.dir`.
+
+To restore, stop the broker, put back `state.dir` and every database, and start once with `--restore`. With `journal.witnessing` the broker finds the retained heads by itself; otherwise set `journal.witnessed_heads` to a file of heads. The start line says `mode Serving` when everything committed since the backup was applied. Without those heads it says `mode FailClosed`, and only cursor reads are served. Then a session reads the messages stored for it and nothing else: somebody removed since the backup may still be on the old roster, so attachments and everything about other people come back only when the journals are complete. A space or principal that is newer than the last published heads is restored too, and named in a line that starts with `unwitnessed`: its chain is unbroken, but only the journal says that it is whole.
+
+The broker also recognizes a copy that nobody announced. The file `state.dir/place` names the machine, the path and the file itself for which it was written. A state whose `place` is missing or does not fit starts as if `--restore` had been given, at every start until its journals prove complete; then it claims its new place. So a changed disk or machine counts as a restore too. `rtkd server backup --final` and `rtkd server restore` move a server with its claim. A snapshot of the whole machine, or files written back over the existing ones, cannot be told from the original: start once with `--restore` after that. One process at a time runs on a `state.dir`.
+
+The key transparency log is completed from the authority journal, to the same heads that members and witnesses saw. It needs the broker's own seed for that. `state.dir/broker.seed` never changes, so keep a copy of it apart from the disk: with the seed, the journals and the witnessed heads, a broker comes back even when `state.dir` is lost completely. The journals hold no messages and no attachments, so of those a restore has what the last backup had. Each record of the log in the journal also carries a code made with a key derived from that seed, whatever store the journal is in, so somebody who can write to the journal cannot put a device into the log. While the log cannot be completed, or the journal holds a record that this broker did not write, the broker serves no part of it, opens no sessions except for cursor reads in `FailClosed`, and says `key-transparency incomplete`. Journals on the broker's own disk come back from the same backup as the log and cannot show that it is current, so after such a restore the log is not served either; who may connect is then decided by the entries it holds. The audit log does not record messages sent after a restore until their sequence numbers pass those it had recorded before.
+
+## Hot spaces
+
+On SQLite, one database has one writer. `[[store.spaces]]` gives a space its own database, a larger share of its database's writer, or both (PRD §15.2):
+
+```toml
+[store]
+backend = "sqlite"
+path = "primary.db"
+
+[[store.spaces]]
+space = "space:…"
+database = "hot.db"
+weight = 4
+```
+
+The space moves when the broker next acquires its lease, which is at its first use after a restart. It stays there when the entry is removed, and is never moved back into a database it left. An interrupted move is finished at the next start. Back up all databases together, and restore them to the same paths: a copy of a moved database elsewhere is refused.
+
+## On a local network
+
+`server.client_ca` admits only clients with a certificate from that CA, which makes TLS mutual (PRD §5.1). `rtkd broker --announce-lan`, which requires it, announces over mDNS that a sequencer is present, its port and its addresses. A daemon follows the announcement when its `lan.json` approves the network; see [the daemon's README](../rtkd-core/README.md#a-sequencer-on-the-lan).
+
+## Push
+
+`[push]` names the provider credentials: `fcm_credentials`, or `apns_credentials` with `apns_topic`. Without them a registration answers `capability-absent`. Devices register through the SDK or the [C ABI](../rtk-ffi/README.md) and present their token at every connection, because the broker keeps it only in memory. An empty token withdraws it.

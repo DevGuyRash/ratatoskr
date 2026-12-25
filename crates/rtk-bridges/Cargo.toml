@@ -12,6 +12,8 @@ publish.workspace = true
 default = []
 email = ["rtk-custodian/adapter-platform-email", "custodian-http", "dep:mailparse"]
 openpgp = ["email", "dep:pgp", "rtk-crypto/openpgp"]
+# S/MIME signatures on inbound mail. Relay-sealed mail is encrypted with OpenPGP only.
+smime = ["email", "rtk-crypto/smime"]
 slack = ["rtk-custodian/adapter-platform-slack", "custodian-http"]
 github = ["rtk-custodian/adapter-platform-github", "custodian-http", "dep:pulldown-cmark"]
 discord = ["rtk-custodian/adapter-platform-discord", "custodian-http"]
@@ -20,7 +22,7 @@ teams = ["rtk-custodian/adapter-platform-teams", "custodian-http", "dep:rsa"]
 custodian-http = ["dep:rtk-custodian", "dep:rtk-ipc"]
 matrix = ["rtk-custodian/adapter-platform-matrix", "custodian-http"]
 telegram = ["rtk-custodian/adapter-platform-telegram", "custodian-http"]
-voice = []
+voice = ["rtk-custodian/adapter-platform-voice", "custodian-http"]
 
 [dependencies]
 rtk-types.workspace = true
@@ -30,6 +32,7 @@ rtk-crypto.workspace = true
 rtk-proto.workspace = true
 rtk-policy.workspace = true
 rtk-delivery.workspace = true
+rtk-links.workspace = true
 rtk-labels.workspace = true
 rtk-net.workspace = true
 rtk-store.workspace = true
@@ -45,6 +48,7 @@ pulldown-cmark = { workspace = true, optional = true }
 time = { workspace = true, optional = true }
 serde_bytes.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 tokio.workspace = true
 http.workspace = true
 url.workspace = true
@@ -54,6 +58,7 @@ rusqlite.workspace = true
 ed25519-dalek.workspace = true
 pgp = { workspace = true, optional = true }
 rsa = { workspace = true, optional = true, features = ["sha2"] }
+futures = { workspace = true, features = ["std", "async-await"] }
 
 [dev-dependencies]
 rtk-testkit.workspace = true
@@ -67,7 +72,6 @@ deadpool-postgres.workspace = true
 tokio-postgres.workspace = true
 rustls.workspace = true
 tokio-tungstenite.workspace = true
-futures = { workspace = true, features = ["std", "async-await"] }
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 http-body-util.workspace = true

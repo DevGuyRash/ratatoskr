@@ -3,7 +3,7 @@
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod common;
 
-use common::{Member, Pki, WAIT, eventually, introduce, join};
+use common::{Member, Pki, WAIT, close_broker_client, eventually, introduce, join};
 use rtk_api::{Operation, Request, dto::*, ops};
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{Audience, Payload, PrincipalKind, TextPayload};
@@ -52,6 +52,7 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
     let (a, b) = team.sockets().await;
     let request = ReportRequest {
         messages: vec![source],
+        context: vec![],
         moderator: team.bob.principal,
         reason: "review this message".into(),
     };
@@ -93,8 +94,7 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
         .endpoint
         .declare_reporting(rtk_sdk::ReportingPolicy {
             space: team.space,
-            recipient,
-            enabled: true,
+            recipient: Some(recipient),
         })
         .await
         .unwrap();
@@ -128,9 +128,22 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
             .windows(b"franked source text".len())
             .any(|window| window == b"franked source text")
     );
-    let (reason, packets): (String, Vec<rtk_sdk::EncryptedReport>) =
-        rtk_codec::from_slice(&bytes).unwrap();
-    assert_eq!(reason, request.reason);
+    // Every member's group key opens this message, so the reason is sealed to Bob as well.
+    let reason = request.reason.as_bytes();
+    assert!(!bytes.windows(reason.len()).any(|window| window == reason));
+    let rtk_sdk::ReportBundle {
+        reported: packets,
+        context,
+        ..
+    } = rtk_codec::from_slice(&bytes).unwrap();
+    assert!(context.is_empty());
+    let read = team.bob.endpoint.read_report(sent.message).await.unwrap();
+    assert_eq!(read.reason, request.reason);
+    let shown = read.items[0].verified.as_ref().unwrap().body.as_ref();
+    assert!(
+        matches!(&shown.unwrap().payload, Payload::Text(text) if text.text == "franked source text"),
+        "the moderator reads what was reported"
+    );
     assert_eq!(packets.len(), 1);
     use rtk_types::HasOutcome;
     let mut wrong_device = packets[0].clone();
@@ -146,8 +159,11 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
                 .send_report_packets(
                     team.space,
                     team.bob.principal,
-                    vec![packet],
-                    "rejected packet".into(),
+                    rtk_sdk::ReportDraft {
+                        reason: "rejected packet".into(),
+                        reported: vec![packet],
+                        context: vec![],
+                    },
                     RequestId::from_bytes([ordinal as u8 + 19; 16]),
                     [ordinal as u8 + 19; 32]
                 )
@@ -183,6 +199,29 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
     )
     .unwrap();
     assert_eq!(verified.message, source);
+    // The moderator reads the reported content itself, checked. The reporter, who holds no
+    // moderator key, is told that its packet proves nothing here.
+    let shown = team.bob.endpoint.message_view(sent.message).await.unwrap();
+    assert_eq!(shown.text.as_deref(), Some(request.reason.as_str()));
+    let Some(MessageContent::Report { reported }) = shown.content else {
+        panic!("report content");
+    };
+    assert!(matches!(
+        reported.as_slice(),
+        [ReportedMessage::Verified { source: reported, sender, text: Some(text), .. }]
+            if *reported == source && *sender == team.bob.device && text == "franked source text"
+    ));
+    let sent_view = team
+        .alice
+        .endpoint
+        .message_view(sent.message)
+        .await
+        .unwrap();
+    assert!(matches!(
+        sent_view.content,
+        Some(MessageContent::Report { reported }) if reported
+            == [ReportedMessage::Unverified { source, outcome: Outcome::NotVisible }]
+    ));
     assert_eq!(
         team.alice
             .endpoint
@@ -270,6 +309,7 @@ impl Socket {
                 controller: rtk_types::ControllerSeparation::Cc3,
                 delegate: rtk_types::DelegateClass::D2,
                 basis: ClassBasis::Declared,
+                s2_guidance: None,
                 unavailable: vec![],
             },
             running: vec![DaemonRole::Endpoint],
@@ -278,6 +318,7 @@ impl Socket {
             state_dir: directory.path().to_owned(),
             embedded_broker: false,
             gateway: Default::default(),
+            delegates: Default::default(),
             join_driver: Default::default(),
             changes,
             tokens: tokens.clone(),
@@ -318,25 +359,6 @@ impl Socket {
         self.cancel.cancel();
         self.task.await.unwrap().unwrap();
     }
-}
-
-// API response completion can precede the final task dropping its executor. Wait for the
-// observable ownership condition, then join the test-owned transport driver.
-async fn close_broker_client(mut client: Arc<BrokerClient>) {
-    tokio::time::timeout(WAIT, async move {
-        loop {
-            match Arc::try_unwrap(client) {
-                Ok(client) => {
-                    client.close().await;
-                    return;
-                }
-                Err(held) => client = held,
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("API tasks must release the broker client before teardown completes");
 }
 
 struct Team {
@@ -408,6 +430,10 @@ impl Team {
     }
 
     async fn native() -> Self {
+        Self::native_with_network(None).await
+    }
+
+    async fn native_with_network(network: Option<rtk_net::Network>) -> Self {
         let mut pki = common::system_pki();
         let seed = [188; 32];
         let keys = rtk_broker::BrokerKeys::from_seed(&seed, "diagnostics-test").unwrap();
@@ -444,6 +470,7 @@ impl Team {
             transparency_report_cadence: "test fixture".into(),
             roles: vec![],
             inclusion: None,
+            moderators: Vec::new(),
         });
         let broker = rtk_broker::BrokerBuilder::new(
             rtk_store::SqlitePrimaryStore::open(directory.path().join("primary.db")).unwrap(),
@@ -457,17 +484,24 @@ impl Team {
             statement,
             Arc::new(rtk_broker::ProviderPush::new(None, None)),
             directory.path().join("state"),
-        )
-        .trust(vec![rtk_broker::TrustAnchor {
-            org: pki.org,
-            root: pki.root.verifying_key(),
-            authorities: vec![pki.authority_cert.clone()],
-            namespace: None,
-            probationary: false,
-        }])
-        .start()
-        .await
-        .unwrap();
+        );
+        let broker = match network {
+            Some(network) => broker.member_network(network),
+            None => broker,
+        };
+        let broker = broker
+            .trust(vec![rtk_broker::TrustAnchor {
+                org: pki.org,
+                root: pki.root.verifying_key(),
+                authorities: vec![pki.authority_cert.clone()],
+                namespace: None,
+                probationary: false,
+                generation: 0,
+                signers: None,
+            }])
+            .start()
+            .await
+            .unwrap();
         let alice = Member::enroll(&pki, 6501, PrincipalKind::Human).await;
         let bob = Member::enroll(&pki, 6502, PrincipalKind::Human).await;
         introduce(&alice, &bob).await;
@@ -486,6 +520,7 @@ impl Team {
                     },
                     pki.now(),
                 )
+                .await
                 .unwrap();
         }
         let port = broker.local_addr().port();
@@ -511,30 +546,8 @@ impl Team {
             .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
             .await
             .unwrap();
-        alice.endpoint.publish_space(&a, space).await.unwrap();
-        a.flush();
         b.flush();
-        let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
-        let rtk_sdk::JoinDecision::Offer(offer) =
-            bob.endpoint.consider_invitation(invitation).await.unwrap()
-        else {
-            panic!("fixture consent")
-        };
-        let pending = alice.endpoint.admit(*offer).await.unwrap();
-        alice.endpoint.bind_native_admission(pending).await.unwrap();
-        alice
-            .endpoint
-            .commit_native_change(&a, pending.commit)
-            .await
-            .unwrap();
-        bob.endpoint
-            .accept_welcome(alice.endpoint.welcome(pending).await.unwrap())
-            .await
-            .unwrap();
-        eventually(&bob.endpoint, || async {
-            bob.endpoint.create_space_locator(space).await.is_ok()
-        })
-        .await;
+        join_native(&alice, &a, &bob, space).await;
         let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
         Self {
             pki,
@@ -579,6 +592,34 @@ impl Team {
     }
 }
 
+/// Publish `alice`'s new space at a real broker, and admit `bob` into it.
+async fn join_native(alice: &Member, a: &BrokerClient, bob: &Member, space: SpaceId) {
+    alice.endpoint.publish_space(a, space).await.unwrap();
+    a.flush();
+    let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
+    let offer = match bob.endpoint.consider_invitation(invitation).await.unwrap() {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(bob, space).await,
+        rtk_sdk::JoinDecision::Declined => panic!("fixture consent"),
+    };
+    let pending = alice.endpoint.admit(offer).await.unwrap();
+    alice.endpoint.bind_native_admission(pending).await.unwrap();
+    alice
+        .endpoint
+        .commit_native_change(a, pending.commit)
+        .await
+        .unwrap();
+    bob.endpoint
+        .accept_welcome(alice.endpoint.welcome(pending).await.unwrap())
+        .await
+        .unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.create_space_locator(space).await.is_ok()
+    })
+    .await;
+}
+
+#[track_caller]
 fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
     match response.reply {
         Reply::Completed { result } => result,
@@ -609,8 +650,10 @@ fn send(space: SpaceId, text: &str) -> MessageSendRequest {
         text: text.into(),
         idempotency_key: RequestId::from_bytes([71; 16]),
         reply_to: None,
+        automatic: None,
         quote: None,
         mentions: Vec::new(),
+        role_mentions: Vec::new(),
         refs: Vec::new(),
         attachments: Vec::new(),
         wake: WakeLevel::None,
@@ -690,42 +733,203 @@ async fn notice_replacement_is_active_and_another_author_cannot_replace_it() {
     close_broker_client(team.b).await;
 }
 
+/// §6.8, §12.9: a mention reaches its target in a thread it does not follow only once the target
+/// has let the mentioner pull it in, which takes a ceremony; stopping that takes none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mention_pulls_its_target_in_only_with_a_confirmed_allowance() {
+    let team = Team::new().await;
+    let (a, b) = team.sockets().await;
+    let bob = team.bob.principal;
+    let followed = ThreadRequest {
+        space: team.space,
+        thread: team.thread,
+    };
+    completed(b.call::<ops::ThreadUnfollow>(&followed).await);
+    let id = team
+        .bob
+        .endpoint
+        .send_text(team.space, team.thread, "not following".into())
+        .await
+        .unwrap();
+    let seq = team.b.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&team.alice.endpoint, || async {
+        let info = team.alice.endpoint.space_info(team.space).await.unwrap();
+        info.cursor >= seq
+    })
+    .await;
+
+    // Whether Bob is flagged, and what Alice is told.
+    let mention = async |key: u8| {
+        let mut request = send(team.space, &format!("ask bob, {key}"));
+        request.idempotency_key = RequestId::from_bytes([key; 16]);
+        request.mentions = vec![rtk_proto::Mention {
+            target: rtk_proto::MentionTarget::Principal(bob),
+            start: 4,
+            end: 7,
+        }];
+        assert!(matches!(
+            a.call::<ops::MessageSend>(&request).await.reply,
+            Reply::Completed { .. }
+                | Reply::Reported {
+                    outcome: rtk_types::Outcome::DurablyQueued,
+                    ..
+                }
+        ));
+        let search = SearchRequest {
+            space: Some(team.space),
+            query: request.text.clone(),
+            page: page(team.space),
+        };
+        // Bob may hold the message before Alice has read that it was accepted.
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let mut found = Vec::new();
+                for member in [&a, &b] {
+                    let page = completed(member.call::<ops::MessageSearch>(&search).await);
+                    found.extend(page.items.into_iter().next());
+                }
+                if let [_, held] = &found[..] {
+                    break held.message;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let flagged = async |message| {
+        completed(
+            b.call::<ops::Inbox>(&InboxRequest {
+                page: page(team.space),
+                wait: DurationMs::ZERO,
+                mentioned: true,
+                replied_to: false,
+            })
+            .await,
+        )
+        .messages
+        .iter()
+        .any(|item| item.message == message)
+    };
+    let told = async |message, expected: Option<Outcome>| {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let results = a
+                    .call::<ops::MentionResults>(&MessageRequest { message })
+                    .await;
+                if completed(results)
+                    .iter()
+                    .any(|report| report.principal == bob && report.outcome == expected)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    let before = mention(81).await;
+    assert!(!flagged(before).await);
+    told(before, Some(Outcome::ValidNotDelivered)).await;
+
+    let mut pull = MentionPullRequest {
+        space: team.space,
+        principal: team.alice.principal,
+        allow: true,
+    };
+    let Reply::Reported {
+        outcome: Outcome::CeremonyRequired,
+        proposal_id: Some(proposal),
+        ..
+    } = b.call::<ops::MentionPull>(&pull).await.reply
+    else {
+        panic!("letting a member pull one in is a loosening");
+    };
+    team.bob
+        .endpoint
+        .verify_client_release(
+            common::release::trust(),
+            common::release::update(1, team.pki.now(), &[1, 2]),
+            0,
+        )
+        .await
+        .unwrap();
+    let rendered = team.bob.endpoint.proposal(proposal).await.unwrap();
+    let confirmation = team
+        .bob
+        .endpoint
+        .confirm_proposal(
+            rendered.proposal,
+            rtk_proto::CeremonyDecision::Confirm,
+            rtk_proto::CeremonyChannel::SeparateDevice,
+        )
+        .await
+        .unwrap();
+    completed(
+        b.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: Vec::new(),
+            confirmation: Some(Rce::new(&confirmation).unwrap()),
+            proposal,
+        })
+        .await,
+    );
+    let allowed = mention(82).await;
+    assert!(flagged(allowed).await);
+    told(allowed, None).await;
+
+    pull.allow = false;
+    completed(b.call::<ops::MentionPull>(&pull).await);
+    let after = mention(83).await;
+    assert!(!flagged(after).await);
+    a.close().await;
+    b.close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reputation_inputs_keep_signed_responses_and_burned_evidence_remains_an_attestation() {
     let team = Team::new().await;
     let id = team
-        .alice
-        .endpoint
-        .send_text(team.space, team.thread, "observed evidence".into())
-        .await
-        .unwrap();
-    team.a.wait_accepted(id, WAIT).await.unwrap();
-    let evidence = team.alice.endpoint.sent_ref(id).await.unwrap();
-    team.settle().await;
-    team.bob
-        .endpoint
-        .observe_reputation(team.alice.principal, evidence, DurationMs::from_hours(1))
-        .await
-        .unwrap();
-    let inputs = team
         .bob
         .endpoint
-        .reputation_inputs(team.alice.principal, None, 128)
+        .report_defect(
+            team.space,
+            Some(team.thread),
+            rtk_proto::DefectReport {
+                target: "build".into(),
+                steps: vec!["run it".into()],
+                observed: "fails".into(),
+                expected: "passes".into(),
+                severity: rtk_proto::Severity::High,
+                fingerprint: "E0001".into(),
+            },
+            false,
+            rtk_types::RequestId::from_bytes([77; 16]),
+            [77; 32],
+        )
         .await
         .unwrap();
-    team.alice
-        .endpoint
-        .inspect_reputation_input(inputs[0].clone())
-        .await
-        .unwrap();
+    team.b.wait_accepted(id, WAIT).await.unwrap();
+    let evidence = team.bob.endpoint.sent_ref(id).await.unwrap();
     let (a, b) = team.sockets().await;
-    assert_eq!(
-        completed(b.call::<ops::ReputationInspect>(&page(team.space)).await)
-            .items
-            .len(),
-        1,
-        "the observer can inspect an input about another member"
-    );
+    let observed = completed(b.call::<ops::ReputationInspect>(&page(team.space)).await).items;
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].subject, team.alice.principal);
+    assert_eq!(observed[0].observer, team.bob.device);
+    assert_eq!(observed[0].evidence, evidence);
+    assert_eq!(observed[0].observation, ReputationObservation::DefectReport);
+    assert_eq!(observed[0].weight_permille, 1000);
+    // The subject is shown the same signal, without asking anybody for it.
+    tokio::time::timeout(WAIT, async {
+        while completed(a.call::<ops::ReputationInspect>(&page(team.space)).await).items != observed
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     let response = ReputationResponseRequest {
         evidence,
         response: "Additional context from the subject.".into(),
@@ -1370,6 +1574,324 @@ async fn cross_post_needs_a_scoped_export_grant_and_a_bound_human_approval() {
     close_broker_client(team.b).await;
 }
 
+/// `member`'s human approves `request` in a ceremony confirmed on a separate device.
+async fn approve(
+    team: &Team,
+    member: &Member,
+    client: &BrokerClient,
+    space: SpaceId,
+    request: RequestId,
+) {
+    member
+        .endpoint
+        .verify_client_release(
+            common::release::trust(),
+            common::release::update(3, team.pki.now(), &[1, 2]),
+            0,
+        )
+        .await
+        .unwrap();
+    let ask = member
+        .endpoint
+        .approval_request(space, request)
+        .await
+        .unwrap();
+    let until = team.pki.now().saturating_add(DurationMs::from_mins(10));
+    let proposal = match member
+        .endpoint
+        .approve(ask, rtk_proto::ApprovalDecision::Approve, until)
+        .await
+        .unwrap_err()
+    {
+        rtk_sdk::SdkError::CeremonyRequired(proposal) => proposal,
+        error => panic!("a ceremony: {error:?}"),
+    };
+    let rendered = member.endpoint.proposal(proposal).await.unwrap();
+    let confirmation = member
+        .endpoint
+        .confirm_proposal(
+            rendered.proposal,
+            rtk_proto::CeremonyDecision::Confirm,
+            rtk_proto::CeremonyChannel::SeparateDevice,
+        )
+        .await
+        .unwrap();
+    let id = member
+        .endpoint
+        .approve_with_ceremony(proposal, confirmation)
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+}
+
+/// PRD §3.5, §3.7, §6.6: a sealed space's message reaches a transparent one only as a
+/// declassification, in the open, with a mark on the source that stays. A host-confidential space
+/// cannot do it at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cross_post_into_a_transparent_space_is_declassified_and_marked_for_good() {
+    // A burn takes the real broker: the one in memory knows none.
+    let team = Team::native().await;
+    let sealed = team
+        .alice
+        .endpoint
+        .create_space(
+            team.pki.template(SpaceTemplate::Community),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    join_native(&team.alice, &team.a, &team.bob, sealed).await;
+    let forum = team
+        .alice
+        .endpoint
+        .create_space(team.pki.template(SpaceTemplate::Forum), SpaceKind::Group)
+        .await
+        .unwrap();
+    join_native(&team.alice, &team.a, &team.bob, forum).await;
+    let destination = team.alice.endpoint.space_info(forum).await.unwrap();
+    let (a, b) = team.sockets().await;
+    let mut copies = Vec::new();
+    // `team.space` is held to the host-confidential label; the community space is not.
+    for (n, source) in [team.space, sealed].into_iter().enumerate() {
+        let thread = team
+            .alice
+            .endpoint
+            .space_info(source)
+            .await
+            .unwrap()
+            .main_thread;
+        let id = team
+            .alice
+            .endpoint
+            .publish_derivative_consent(source, rtk_proto::DerivativeValue::Allow)
+            .await
+            .unwrap();
+        team.a.wait_accepted(id, WAIT).await.unwrap();
+        let mut compose = Compose::new(
+            source,
+            thread,
+            Payload::Text(TextPayload {
+                text: "said among ourselves".into(),
+                supersedes: None,
+            }),
+        );
+        compose.derivative_policy.cross_post = rtk_proto::DerivativeValue::Allow;
+        let id = team.alice.endpoint.send(compose).await.unwrap();
+        let seq = team.a.wait_accepted(id, WAIT).await.unwrap();
+        let message = team.alice.endpoint.sent_ref(id).await.unwrap();
+        eventually(&team.bob.endpoint, || async {
+            team.bob.endpoint.space_info(source).await.unwrap().cursor >= seq
+        })
+        .await;
+        let rules = |host_exports| AuthorityRules {
+            host_exports,
+            export_grants: vec![rtk_sdk::ExportGrant {
+                right: Right::new("declassify").unwrap(),
+                source_thread: Some(thread),
+                destination: forum,
+                audience: destination.members.clone(),
+                issued_at: team.pki.now(),
+                expiry: team.pki.now().saturating_add(DurationMs::from_mins(30)),
+            }],
+            ..Default::default()
+        };
+        // A grant to declassify is not enough: the space has to allow host-readable exports.
+        let id = team
+            .alice
+            .endpoint
+            .publish_authority(source, team.alice.principal, rules(false))
+            .await
+            .unwrap();
+        team.a.wait_accepted(id, WAIT).await.unwrap();
+        let input = MessageCopyRequest {
+            sources: vec![message],
+            destination: forum,
+            thread: Some(destination.main_thread),
+            idempotency_key: RequestId::from_bytes([120 + n as u8; 16]),
+        };
+        refused(
+            a.call::<ops::MessageCrossPost>(&input).await,
+            Outcome::PolicyDenied,
+        );
+        let exports = team
+            .alice
+            .endpoint
+            .publish_authority(source, team.alice.principal, rules(true))
+            .await;
+        copies.push((source, input, exports));
+    }
+    let (source, _, exports) = copies.remove(0);
+    assert_eq!(
+        rtk_types::HasOutcome::outcome(&exports.unwrap_err()),
+        Outcome::PolicyDenied,
+        "a host-confidential space cannot allow it"
+    );
+    let untouched = team.alice.endpoint.space_info(source).await.unwrap();
+    assert!(
+        !untouched.label_text.contains("1 host-readable disclosure"),
+        "{}",
+        untouched.label_text
+    );
+
+    let (source, input, exports) = copies.remove(0);
+    let seq = team.a.wait_accepted(exports.unwrap(), WAIT).await.unwrap();
+    eventually(&team.bob.endpoint, || async {
+        team.bob.endpoint.space_info(source).await.unwrap().cursor >= seq
+    })
+    .await;
+    // The space's state and keys are never copied, whatever their sender allows.
+    let mut state = Compose::new(
+        source,
+        team.alice
+            .endpoint
+            .space_info(source)
+            .await
+            .unwrap()
+            .main_thread,
+        Payload::Control(rtk_proto::ControlPayload::Domain {
+            name: "example.space-key".into(),
+            body: vec![7; 32],
+        }),
+    );
+    state.derivative_policy.cross_post = rtk_proto::DerivativeValue::Allow;
+    let id = team.alice.endpoint.send(state).await.unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    let state = MessageCopyRequest {
+        sources: vec![team.alice.endpoint.sent_ref(id).await.unwrap()],
+        idempotency_key: RequestId::from_bytes([130; 16]),
+        ..input.clone()
+    };
+    refused(
+        a.call::<ops::MessageCrossPost>(&state).await,
+        Outcome::PolicyDenied,
+    );
+    let proposal = match a.call::<ops::MessageCrossPost>(&input).await.reply {
+        Reply::Reported {
+            outcome: Outcome::CeremonyRequired,
+            proposal_id: Some(proposal),
+            ..
+        } => proposal,
+        reply => panic!("a declassification needs a human approval: {reply:?}"),
+    };
+    let rendered = team.alice.endpoint.proposal(proposal).await.unwrap();
+    let decision: rtk_sdk::TypedDecision =
+        rtk_codec::from_slice(&rendered.proposal.decision).unwrap();
+    let rtk_sdk::TypedDecision::HumanApproval(decision) = decision else {
+        panic!("approval decision");
+    };
+    let request = decision.approval.request_id;
+    eventually(&team.bob.endpoint, || async {
+        team.bob
+            .endpoint
+            .approval_request(source, request)
+            .await
+            .is_ok()
+    })
+    .await;
+    approve(&team, &team.bob, &team.b, source, request).await;
+    let copy = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Reply::Completed { result } = a.call::<ops::MessageCrossPost>(&input).await.reply
+            {
+                break result[0].message;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the approved copy is sent");
+    assert_eq!(copy.space, forum);
+    eventually(&team.bob.endpoint, || async {
+        team.bob.endpoint.space_info(forum).await.unwrap().cursor >= copy.seq
+    })
+    .await;
+    let view = completed(
+        b.call::<ops::MessageRead>(&MessageRequest { message: copy })
+            .await,
+    );
+    assert_eq!(view.text.as_deref(), Some("said among ourselves"));
+    assert_eq!(view.host_readable, Some(true));
+    // In the open the copy names neither where it came from nor who is there. The members know.
+    let body = team.bob.endpoint.body(copy).await.unwrap();
+    let Payload::External(public) = &body.payload else {
+        panic!("a copy: {body:?}");
+    };
+    let shown = rtk_codec::to_vec(public).unwrap();
+    let names = |id: &str| shown.windows(id.len()).any(|part| part == id.as_bytes());
+    assert!(!names(&source.to_string()));
+    assert!(!names(&team.alice.principal.to_string()));
+    assert!(!names(&team.bob.principal.to_string()));
+    assert!(names(&forum.to_string()), "identifiers are written out");
+    assert!(body.lineage.derived_from.is_empty());
+    eventually(&team.bob.endpoint, || async {
+        let told = team.bob.endpoint.projection_manifest(copy).await.unwrap();
+        told.statement.selection.sources == input.sources
+            && told
+                .statement
+                .selection
+                .audience
+                .contains(&team.bob.principal)
+    })
+    .await;
+    // The note that told them ends with the copy, and the copy with its source: nobody can say any
+    // more what it was made from.
+    let notes = async || {
+        let mut notes = Vec::new();
+        for entry in team.bob.endpoint.history(forum).await.unwrap() {
+            if let Ok(body) = team.bob.endpoint.body(entry.message).await
+                && let Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) =
+                    body.payload
+                && name == "rtk-sdk.copy-provenance"
+            {
+                notes.push(entry.message);
+            }
+        }
+        notes
+    };
+    let told = notes().await;
+    assert_eq!(told.len(), 1);
+    assert!(told[0].seq > copy.seq, "there is no note before the copy");
+    completed(
+        a.call::<ops::Burn>(&BurnRequest {
+            message: input.sources[0],
+            preserve_for_report: None,
+        })
+        .await,
+    );
+    // The copy's broker is asked as well: it would go on showing the words, and members who are
+    // not in the source's space would keep them.
+    assert_eq!(team.a.burn_copies().await.unwrap(), 1);
+    assert_eq!(team.a.burn_copies().await.unwrap(), 0);
+    eventually(&team.bob.endpoint, || async {
+        team.bob.endpoint.projection_manifest(copy).await.is_err()
+    })
+    .await;
+    assert!(notes().await.is_empty());
+    // The source keeps the mark, whatever is changed afterwards.
+    for allowed in [true, false] {
+        if !allowed {
+            let id = team
+                .alice
+                .endpoint
+                .publish_authority(source, team.alice.principal, AuthorityRules::default())
+                .await
+                .unwrap();
+            team.a.wait_accepted(id, WAIT).await.unwrap();
+        }
+        let info = team.alice.endpoint.space_info(source).await.unwrap();
+        assert_ne!(info.label, rtk_types::ConfidentialityLabel::Transparent);
+        assert!(
+            info.label_text.contains("1 host-readable disclosure"),
+            "{}",
+            info.label_text
+        );
+    }
+    a.close().await;
+    b.close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn request_explanations_show_journaled_e2_and_uncertain_e3_without_opening_content() {
     use rtk_types::{EffectClass, HasOutcome};
@@ -1738,53 +2260,68 @@ async fn join_request_and_webhook_explanations_show_only_the_authorized_declared
         .receive_join_request(sealed)
         .await
         .unwrap();
-    let registration = rtk_types::RegistrationId::from_bytes([82; 16]);
-    let capability = team
-        .alice
-        .endpoint
-        .grant_capability(
-            team.space,
-            team.alice.endpoint.device_key(),
-            [Right::new("read").unwrap()].into(),
-            DurationMs::from_mins(20),
-        )
-        .await
-        .unwrap();
-    let declaration = rtk_webhooks::records::Declared {
-        registration: rtk_webhooks::registration::Config {
-            id: registration,
-            kind: rtk_webhooks::registration::Kind::MemberDelivery,
-            registrant: team.alice.principal,
-            device: team.alice.device,
-            space: team.space,
-            space_handle: "diagnostics fixture".into(),
-            sink_url: "https://example.org/member-delivery".into(),
-            sink_generation: Generation(1),
-            capability,
-            scope: rtk_webhooks::registration::EffectScope::Notify,
-            stance: rtk_webhooks::registration::Stance::AtMostOnce,
-            selector: "all".into(),
-            expires: team.pki.now().saturating_add(DurationMs::from_mins(20)),
-            signing_mode: rtk_webhooks::SigningMode::Ed25519,
-        },
-        approval_text: "ciphertext delivery to this device".into(),
-        internal_exception: None,
-    };
-    let id = team
-        .alice
-        .endpoint
-        .send(Compose::new(
-            team.space,
-            team.thread,
-            Payload::Control(rtk_proto::ControlPayload::Domain {
-                name: "webhook-declared".into(),
-                body: rtk_codec::to_vec(&declaration).unwrap(),
-            }),
-        ))
-        .await
-        .unwrap();
-    team.a.wait_accepted(id, WAIT).await.unwrap();
+    let declaration = publish_member_webhook(&team).await;
+    let registration = declaration.registration.id;
+    let mut expired = declaration.clone();
+    expired.registration.id = rtk_types::RegistrationId::from_bytes([83; 16]);
+    expired.registration.expires = team.pki.now();
+    let mut wrong_device = declaration.clone();
+    wrong_device.registration.device = team.bob.device;
+    wrong_device.registration.sink_generation = Generation(2);
+    for other in [&expired, &wrong_device] {
+        let id = team
+            .alice
+            .endpoint
+            .send(Compose::new(
+                team.space,
+                team.thread,
+                Payload::Control(rtk_proto::ControlPayload::Domain {
+                    name: "webhook-declared".into(),
+                    body: rtk_codec::to_vec(other).unwrap(),
+                }),
+            ))
+            .await
+            .unwrap();
+        team.a.wait_accepted(id, WAIT).await.unwrap();
+    }
+    team.settle().await;
     let (a, b) = team.sockets().await;
+    let lookup = RegistrationRequest { registration };
+    let view = completed(a.call::<ops::WebhookGet>(&lookup).await);
+    assert_eq!(view.state, WebhookState::PendingChallenge);
+    assert_eq!(view.scope, ExternalEffectScope::Notify);
+    assert_eq!(view.stance, WebhookStance::E3AtMostOnce);
+    assert_eq!(
+        view.sink_url.as_deref(),
+        Some("https://example.org/member-delivery")
+    );
+    assert_eq!(view.generation, Generation(1));
+    let member = completed(b.call::<ops::WebhookGet>(&lookup).await);
+    assert_eq!(member.sink_url, None);
+    assert_eq!(member.kind, WebhookKind::MemberDelivery);
+    let mut query = PageRequest {
+        space: Some(team.space),
+        cursor: None,
+        limit: 1,
+    };
+    let first = completed(a.call::<ops::WebhookList>(&query).await);
+    assert_eq!(first.items, [view]);
+    assert_eq!(first.next_cursor.as_deref(), Some("1"));
+    query.cursor = first.next_cursor;
+    let second = completed(a.call::<ops::WebhookList>(&query).await);
+    assert_eq!(second.items.len(), 1);
+    assert_eq!(second.items[0].registration, expired.registration.id);
+    assert_eq!(second.items[0].state, WebhookState::Removed);
+    assert!(second.next_cursor.is_none());
+    query.space = Some(listed);
+    query.cursor = None;
+    assert!(
+        completed(a.call::<ops::WebhookList>(&query).await)
+            .items
+            .is_empty()
+    );
+    query.cursor = Some("bad".into());
+    refused(a.call::<ops::WebhookList>(&query).await, Outcome::Malformed);
     let joined = completed(
         a.call::<ops::Explain>(&ExplainRequest {
             target: ExplainTarget::JoinRequest(request),
@@ -1845,6 +2382,19 @@ async fn join_request_and_webhook_explanations_show_only_the_authorized_declared
         &team.pki,
     )
     .await;
+    refused(
+        outsider_api.call::<ops::WebhookGet>(&lookup).await,
+        Outcome::NotFound,
+    );
+    assert!(
+        completed(
+            outsider_api
+                .call::<ops::WebhookList>(&PageRequest::default())
+                .await
+        )
+        .items
+        .is_empty()
+    );
     refused(
         outsider_api
             .call::<ops::Explain>(&ExplainRequest {
@@ -2052,4 +2602,343 @@ async fn approval_revoke_reports_whether_it_preceded_the_journal_commit_point() 
     close_broker_client(team.a).await;
     close_broker_client(team.b).await;
     close_broker_client(c).await;
+}
+
+async fn publish_member_webhook(team: &Team) -> rtk_webhooks::records::Declared {
+    let registration = rtk_types::RegistrationId::from_bytes([82; 16]);
+    let capability = team
+        .alice
+        .endpoint
+        .grant_capability(
+            team.space,
+            team.alice.endpoint.device_key(),
+            [Right::new("read").unwrap()].into(),
+            DurationMs::from_mins(20),
+        )
+        .await
+        .unwrap();
+    let declaration = rtk_webhooks::records::Declared {
+        registration: rtk_webhooks::registration::Config {
+            id: registration,
+            kind: rtk_webhooks::registration::Kind::MemberDelivery,
+            registrant: team.alice.principal,
+            device: team.alice.device,
+            space: team.space,
+            operator: None,
+            infrastructure: None,
+            space_handle: "diagnostics fixture".into(),
+            sink_url: "https://example.org/member-delivery".into(),
+            sink_generation: Generation(1),
+            capability,
+            scope: rtk_webhooks::registration::EffectScope::Notify,
+            stance: rtk_webhooks::registration::Stance::AtMostOnce,
+            selector: "all".into(),
+            expires: team.pki.now().saturating_add(DurationMs::from_mins(20)),
+            signing_mode: rtk_webhooks::SigningMode::Ed25519,
+        },
+        approval_text: "ciphertext delivery to this device".into(),
+        internal_exception: None,
+    };
+    let id = team
+        .alice
+        .endpoint
+        .send(Compose::new(
+            team.space,
+            team.thread,
+            Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: "webhook-declared".into(),
+                body: rtk_codec::to_vec(&declaration).unwrap(),
+            }),
+        ))
+        .await
+        .unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    declaration
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn webhook_removal_checks_owner_and_kind_and_returns_the_durable_head() {
+    let team = Team::native().await;
+    let ServiceBroker::Native { broker, .. } = &team._broker else {
+        unreachable!()
+    };
+    let registration = publish_member_webhook(&team).await.registration.id;
+    let authority = broker.authority();
+    let kind = rtk_proto::RegistrationKind::Webhook;
+    let declared = authority
+        .declare_registration(team.space, registration, kind, team.alice.principal)
+        .await
+        .unwrap();
+    team.settle().await;
+    let (a, b) = team.sockets().await;
+    let lookup = RegistrationRequest { registration };
+    refused(
+        b.call::<ops::WebhookRemove>(&lookup).await,
+        Outcome::PolicyDenied,
+    );
+    let wrong_kind = team
+        .a
+        .request::<_, rtk_broker::wire::NotifyRemoved>(
+            &rtk_broker::wire::NotifyRemove {
+                space: team.space,
+                registration,
+            },
+            WAIT,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        rtk_types::HasOutcome::outcome(&wrong_kind),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        authority
+            .registration_removed(team.space, registration)
+            .await
+            .unwrap(),
+        None
+    );
+    let committed = completed(a.call::<ops::WebhookRemove>(&lookup).await);
+    assert!(committed.seq.0 > declared.position);
+    assert_eq!(
+        authority
+            .registration_removed(team.space, registration)
+            .await
+            .unwrap(),
+        Some(kind)
+    );
+    let head = authority
+        .committed(rtk_proto::Scope::Space(team.space), committed.seq.0 - 1, 1)
+        .await
+        .unwrap();
+    assert_eq!(head[0].head.generation, committed.generation);
+    assert_eq!(head[0].head.position, committed.seq.0);
+    assert_eq!(
+        completed(a.call::<ops::WebhookRemove>(&lookup).await),
+        committed
+    );
+    assert_eq!(
+        completed(b.call::<ops::WebhookGet>(&lookup).await).state,
+        WebhookState::Removed
+    );
+    a.close().await;
+    b.close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
+    if let ServiceBroker::Native { broker, .. } = team._broker {
+        broker.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn webhook_registration_and_preflight_refuse_missing_rights_without_contacting_the_sink() {
+    let ca = rtk_testkit::TestCa::new();
+    let sink = rtk_testkit::WebhookSink::start(&ca).await;
+    let network = common::loopback_network(
+        &ca,
+        Arc::new(rtk_env::SystemClock),
+        &[common::port_of(&sink.url())],
+    );
+    let team = Team::native_with_network(Some(network)).await;
+    let (a, b) = team.sockets().await;
+    let before = team.bob.endpoint.history(team.space).await.unwrap().len();
+    for kind in [WebhookKind::Ping, WebhookKind::Egress, WebhookKind::Ingest] {
+        let request = WebhookRegisterRequest {
+            include: Vec::new(),
+            operator: None,
+            infrastructure: None,
+            signing_handle: None,
+            space: team.space,
+            kind,
+            sink_url: Some(sink.url()),
+            device: None,
+            selector: None,
+            expiry: None,
+            scope: ExternalEffectScope::Notify,
+            stance: WebhookStance::DuplicateTolerant,
+            signing: WebhookSigning::Ed25519,
+            ingest: None,
+            approval: None,
+            age_recipient: None,
+        };
+        refused(
+            b.call::<ops::Preflight>(&PreflightRequest {
+                action: PreflightAction::Webhook(request.clone()),
+                cached_only: true,
+            })
+            .await,
+            Outcome::PolicyDenied,
+        );
+        refused(
+            b.call::<ops::WebhookRegister>(&request).await,
+            Outcome::PolicyDenied,
+        );
+    }
+    assert!(sink.deliveries().is_empty());
+    assert!(
+        completed(b.call::<ops::WebhookList>(&page(team.space)).await)
+            .items
+            .is_empty()
+    );
+    assert_eq!(
+        team.bob.endpoint.history(team.space).await.unwrap().len(),
+        before
+    );
+    a.close().await;
+    b.close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
+    if let ServiceBroker::Native { broker, .. } = team._broker {
+        broker.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_member_transport_receives_the_offline_devices_signed_frame() {
+    use rtk_webhooks::member::{DeliveryProof, SessionBinding, verify_request};
+    let ca = rtk_testkit::TestCa::new();
+    let sink = rtk_testkit::WebhookSink::start(&ca).await;
+    let network = common::loopback_network(
+        &ca,
+        Arc::new(rtk_env::SystemClock),
+        &[common::port_of(&sink.url())],
+    );
+    let team = Team::native_with_network(Some(network)).await;
+    let (a, b) = team.sockets().await;
+    let mut request = WebhookRegisterRequest {
+        include: Vec::new(),
+        operator: None,
+        infrastructure: None,
+        signing_handle: None,
+        space: team.space,
+        kind: WebhookKind::MemberDelivery,
+        sink_url: Some(sink.url()),
+        device: Some(team.bob.device),
+        selector: None,
+        expiry: None,
+        scope: ExternalEffectScope::Notify,
+        stance: WebhookStance::E3AtMostOnce,
+        signing: WebhookSigning::Ed25519,
+        ingest: None,
+        approval: None,
+        age_recipient: None,
+    };
+    refused(
+        a.call::<ops::WebhookRegister>(&request).await,
+        Outcome::PolicyDenied,
+    );
+    assert!(sink.deliveries().is_empty());
+    request.device = Some(team.alice.device);
+    let first = completed(a.call::<ops::WebhookRegister>(&request).await);
+    assert_eq!(first.state, WebhookState::PendingChallenge);
+    let challenge = first.challenge.unwrap();
+    let lookup = RegistrationRequest {
+        registration: first.registration,
+    };
+    team.settle().await;
+    refused(b.call::<ops::WebhookGet>(&lookup).await, Outcome::NotFound);
+    refused(
+        b.call::<ops::WebhookVerify>(&lookup).await,
+        Outcome::NotFound,
+    );
+    refused(
+        a.call::<ops::WebhookRegister>(&request).await,
+        Outcome::CasConflict,
+    );
+    let listed = completed(a.call::<ops::WebhookList>(&page(team.space)).await);
+    assert_eq!(listed.items.len(), 1);
+    assert_eq!(listed.items[0].challenge.as_ref(), Some(&challenge));
+    assert!(sink.deliveries().is_empty());
+    refused(
+        a.call::<ops::WebhookVerify>(&lookup).await,
+        Outcome::SignatureInvalid,
+    );
+    let probe = sink.wait_for(1, WAIT).await;
+    let path = format!("/.well-known/ratatoskr-sink/{}", first.registration);
+    assert_eq!(probe[0].path, path);
+    assert_eq!(probe[0].method, "GET");
+    assert!(probe[0].body.is_empty());
+    assert_eq!(
+        challenge.url,
+        format!("{}{path}", sink.url().trim_end_matches("/hook"))
+    );
+    sink.install_challenge(path, challenge.token);
+    let verified = completed(a.call::<ops::WebhookVerify>(&lookup).await);
+    assert_eq!(verified.state, WebhookState::Verified);
+    assert!(verified.challenge.is_none());
+    assert_eq!(
+        completed(a.call::<ops::WebhookGet>(&lookup).await),
+        verified
+    );
+    a.close().await;
+    close_broker_client(team.a).await;
+    let id = team
+        .bob
+        .endpoint
+        .send_text(team.space, team.thread, "offline delivery".into())
+        .await
+        .unwrap();
+    let expected = team.b.wait_accepted(id, WAIT).await.unwrap();
+
+    let mut count = 2;
+    let mut replay = rtk_webhooks::http_signatures::ReplayCache::new(100).unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let requests = sink.wait_for(count, WAIT).await;
+            let delivered = &requests[count - 1];
+
+            assert_eq!(delivered.method, "POST");
+            assert_eq!(delivered.path, "/hook");
+            let batch: rtk_proto::FrameBatch = rtk_codec::from_slice(&delivered.body).unwrap();
+            let encoded = data_encoding::BASE64
+                .decode(delivered.headers["ratatoskr-request-proof"].as_bytes())
+                .unwrap();
+            let proof: rtk_proto::Signed<DeliveryProof> = rtk_codec::from_slice(&encoded).unwrap();
+            let binding = SessionBinding {
+                principal: team.alice.principal,
+                device: team.alice.device,
+                session: batch.session,
+                broker_key: team.pki.broker.verifying_key(),
+                expires: team.pki.now().saturating_add(DurationMs::from_secs(30)),
+            };
+            verify_request(
+                &proof,
+                &binding,
+                "POST",
+                "/hook",
+                &delivered.body,
+                team.pki.now(),
+                &mut replay,
+            )
+            .unwrap();
+            for frame in batch.frames {
+                if frame.is::<rtk_broker::wire::NoticeDeliver>() {
+                    let notice=frame.open::<rtk_broker::wire::NoticeDeliver>().unwrap();
+                    assert_eq!(notice.annotation.verify(&binding.broker_key).unwrap().space,team.space);
+                    team.alice.endpoint.apply_initial_broker_notice(notice).await.unwrap();
+                    continue;
+                }
+                let message: rtk_proto::Deliver = frame.open().unwrap();
+                let annotation = message.annotation.verify(&binding.broker_key).unwrap();
+                team.alice.endpoint.process_delivery(message.clone()).await.unwrap();
+                assert_eq!(annotation.space, team.space);
+                if annotation.seq == expected {
+                    assert_eq!(message.header.statement.sender_device, team.bob.device);
+                    assert_eq!(annotation.header_digest, message.header.digest().unwrap());
+                    let received=team.alice.endpoint.visible_message(annotation.message_ref()).await.unwrap();
+                    assert_eq!(received.author,team.bob.principal);
+                    assert!(matches!(received.payload,Payload::Text(body) if body.text=="offline delivery"));
+                    return;
+                }
+            }
+            count += 1;
+        }
+    })
+    .await
+    .unwrap();
+    b.close().await;
+    close_broker_client(team.b).await;
+    if let ServiceBroker::Native { broker, .. } = team._broker {
+        broker.shutdown().await;
+    }
 }

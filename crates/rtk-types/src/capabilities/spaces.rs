@@ -3,6 +3,10 @@
 use super::CapabilityDef;
 use super::CapabilityKind::{Optional, SpaceRequired};
 
+/// The requirement that makes a space transparent. Its MLS group requires it from its creation
+/// or never does.
+pub const SPACE_TRANSPARENT: &str = "space.transparent";
+
 pub(super) const ENTRIES: &[CapabilityDef] = &[
     CapabilityDef {
         id: "space.direct",
@@ -15,6 +19,13 @@ pub(super) const ENTRIES: &[CapabilityDef] = &[
         id: "space.bridged-pair",
         kind: SpaceRequired,
         semantics: "A bridged pair space locked to a bridge, the platform user it represents, and one counterpart; never called direct (§6.11).",
+        bounds: &[],
+        withdrawn: false,
+    },
+    CapabilityDef {
+        id: SPACE_TRANSPARENT,
+        kind: SpaceRequired,
+        semantics: "A transparent space: every message but control, checkpoint and secret travels in the clear, signed by its device over its space, MLS epoch and header; fixed when the group is created and never added or removed (§6.2).",
         bounds: &[],
         withdrawn: false,
     },

@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 use rtk_api::{LocalClient, Operation, dto::*, ops};
 use rtk_types::{DurationMs, Generation, Outcome, PrincipalId};
 use rtkd_core::{
@@ -12,6 +12,8 @@ use tokio_util::sync::CancellationToken;
 #[path = "../../rtk-sdk/tests/common/release.rs"]
 #[allow(dead_code)]
 mod release;
+#[path = "support/static_kt.rs"]
+mod static_kt;
 
 struct Executor(Arc<DispatchContext>);
 impl ApiExecutor for Executor {
@@ -63,7 +65,7 @@ pub(crate) struct Api {
 }
 impl Api {
     async fn start() -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rtk_testkit::private_tempdir().unwrap();
         let runtime = Arc::new(EndpointRuntime::open(directory.path()).await.unwrap());
         Self::with_runtime(directory, runtime).await
     }
@@ -89,6 +91,7 @@ impl Api {
                 controller: rtk_types::ControllerSeparation::Cc3,
                 delegate: rtk_types::DelegateClass::D2,
                 basis: ClassBasis::Declared,
+                s2_guidance: None,
                 unavailable: vec![],
             },
             running: vec![DaemonRole::Endpoint],
@@ -97,17 +100,25 @@ impl Api {
             state_dir: directory.path().to_owned(),
             embedded_broker: false,
             gateway: Default::default(),
+            delegates: Default::default(),
             join_driver: Default::default(),
             changes,
             tokens: tokens.clone(),
-            agents: rtkd_core::api::AgentDirectory::new(token.id()),
+            agents: rtkd_core::api::AgentDirectory::open(
+                token.id(),
+                &tokens,
+                directory.path(),
+                runtime.clone(),
+            )
+            .await
+            .unwrap(),
             caller: None,
             lifecycle: Default::default(),
         });
         let socket = directory.path().join("api.sock");
         let server = LocalApi::bind(
             &socket,
-            nix::unistd::geteuid().as_raw(),
+            rtk_ipc::current_user_id(),
             tokens,
             Arc::new(Executor(context.clone())),
             &Default::default(),
@@ -117,7 +128,7 @@ impl Api {
         let stop = CancellationToken::new();
         let cancel = stop.clone();
         let task = tokio::spawn(async move { server.run(cancel.cancelled()).await });
-        let mut client = LocalClient::new(&socket, nix::unistd::geteuid().as_raw());
+        let mut client = LocalClient::new(&socket, rtk_ipc::current_user_id());
         client.set_token(token.authorization_header());
         Self {
             directory,
@@ -135,9 +146,13 @@ impl Api {
             .await
             .unwrap()
     }
-    pub(crate) async fn close(self) {
+    async fn shutdown(self) -> tempfile::TempDir {
         self.stop.cancel();
         self.task.await.unwrap().unwrap();
+        self.directory
+    }
+    pub(crate) async fn close(self) {
+        drop(self.shutdown().await);
     }
 }
 fn complete<T: std::fmt::Debug>(response: Response<T>) -> T {
@@ -168,17 +183,15 @@ fn proposal<T: std::fmt::Debug>(response: Response<T>) -> rtk_types::ProposalId 
 async fn per_agent_tokens_select_the_calling_identity_and_revocation_closes_admission() {
     let api = Api::start().await;
     let socket = api.directory.path().join("api.sock");
-    let first =
-        rtkd_core::api::mint_local_agent(&socket, nix::unistd::geteuid().as_raw(), &api.header)
-            .await
-            .unwrap();
-    let second =
-        rtkd_core::api::mint_local_agent(&socket, nix::unistd::geteuid().as_raw(), &api.header)
-            .await
-            .unwrap();
+    let first = rtkd_core::api::mint_local_agent(&socket, rtk_ipc::current_user_id(), &api.header)
+        .await
+        .unwrap();
+    let second = rtkd_core::api::mint_local_agent(&socket, rtk_ipc::current_user_id(), &api.header)
+        .await
+        .unwrap();
     assert_ne!(first.principal, second.principal);
     assert_ne!(first.principal, api.runtime.principal());
-    let mut first_client = LocalClient::new(&socket, nix::unistd::geteuid().as_raw());
+    let mut first_client = LocalClient::new(&socket, rtk_ipc::current_user_id());
     first_client.set_token(
         rtk_ipc::BearerToken::from_authorization(zeroize::Zeroizing::new(
             first.authorization.as_str().to_owned(),
@@ -234,18 +247,14 @@ async fn per_agent_tokens_select_the_calling_identity_and_revocation_closes_admi
         Outcome::NotFound,
     );
     assert!(
-        rtkd_core::api::mint_local_agent(
-            &socket,
-            nix::unistd::geteuid().as_raw(),
-            &first.authorization
-        )
-        .await
-        .is_err()
+        rtkd_core::api::mint_local_agent(&socket, rtk_ipc::current_user_id(), &first.authorization)
+            .await
+            .is_err()
     );
     assert!(
         rtkd_core::api::revoke_local_agent(
             &socket,
-            nix::unistd::geteuid().as_raw(),
+            rtk_ipc::current_user_id(),
             &first.authorization,
             second.principal
         )
@@ -254,44 +263,58 @@ async fn per_agent_tokens_select_the_calling_identity_and_revocation_closes_admi
     );
     rtkd_core::api::revoke_local_agent(
         &socket,
-        nix::unistd::geteuid().as_raw(),
+        rtk_ipc::current_user_id(),
         &api.header,
         first.principal,
     )
     .await
     .unwrap();
-    assert!(
-        first_client
+    async fn assert_revoked(client: &LocalClient, principal: PrincipalId) {
+        let error = client
             .call::<ops::DeviceList>(
                 &PrincipalPageRequest {
-                    principal: first.principal,
+                    principal,
                     cursor: None,
-                    limit: 10
+                    limit: 10,
                 },
-                Duration::from_secs(20)
+                Duration::from_secs(20),
             )
             .await
-            .is_err()
-    );
-    let mut second_client = LocalClient::new(&socket, nix::unistd::geteuid().as_raw());
+            .unwrap_err();
+        assert_eq!(error.kind, rtk_api::ErrorKind::Authentication);
+    }
+    assert_revoked(&first_client, first.principal).await;
+    let directory = api.shutdown().await;
+    let stray = directory.path().join("agents/principal-noncanonical");
+    std::fs::create_dir(&stray).unwrap();
+    let runtime = Arc::new(EndpointRuntime::open(directory.path()).await.unwrap());
+    let api = Api::with_runtime(directory, runtime).await;
+    assert!(std::fs::read_dir(stray).unwrap().next().is_none());
+    assert_revoked(&first_client, first.principal).await;
+    let mut second_client = LocalClient::new(&socket, rtk_ipc::current_user_id());
     second_client.set_token(second.authorization);
+    let devices = complete(
+        second_client
+            .call::<ops::DeviceList>(
+                &PrincipalPageRequest {
+                    principal: second.principal,
+                    cursor: None,
+                    limit: 10,
+                },
+                Duration::from_secs(20),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(devices.items.len(), 1);
     assert_eq!(
-        complete(
-            second_client
-                .call::<ops::DeviceList>(
-                    &PrincipalPageRequest {
-                        principal: second.principal,
-                        cursor: None,
-                        limit: 10
-                    },
-                    Duration::from_secs(20)
-                )
-                .await
-                .unwrap()
-        )
-        .items
-        .len(),
-        1
+        devices.items[0]
+            .certificate
+            .decode()
+            .unwrap()
+            .statement
+            .device,
+        second.device
     );
     api.close().await;
 }
@@ -306,9 +329,11 @@ async fn identity_ceremonies_bind_the_operation_and_target_and_never_perform_a_m
             .await,
         Outcome::PolicyDenied,
     );
-    let rotate = proposal(
+    // Nobody here could confirm a change of this device's key, so none is proposed.
+    refuse(
         api.call::<ops::DeviceRotate>(&DeviceRequest { device })
             .await,
+        Outcome::SeparationRequired,
     );
     let recover = proposal(
         api.call::<ops::Recover>(&RecoverRequest {
@@ -317,32 +342,20 @@ async fn identity_ceremonies_bind_the_operation_and_target_and_never_perform_a_m
         })
         .await,
     );
-    assert_ne!(rotate, recover);
-    for (id, expected) in [
-        (
-            rotate,
-            rtk_sdk::identity_ops::IdentityDecision::RotateDevice { device },
-        ),
-        (
-            recover,
-            rtk_sdk::identity_ops::IdentityDecision::Recover {
-                principal,
-                lost_devices: vec![device],
-            },
-        ),
-    ] {
-        let pending = complete(
-            api.call::<ops::ProposalGet>(&ProposalRequest { proposal: id })
-                .await,
-        )
-        .proposal
-        .decode()
-        .unwrap();
-        assert_eq!(
-            rtk_codec::from_slice::<rtk_sdk::TypedDecision>(&pending.decision).unwrap(),
-            rtk_sdk::TypedDecision::Identity(expected)
-        );
-    }
+    let pending = complete(
+        api.call::<ops::ProposalGet>(&ProposalRequest { proposal: recover })
+            .await,
+    )
+    .proposal
+    .decode()
+    .unwrap();
+    assert_eq!(
+        rtk_codec::from_slice::<rtk_sdk::TypedDecision>(&pending.decision).unwrap(),
+        rtk_sdk::TypedDecision::Identity(rtk_sdk::identity_ops::IdentityDecision::Recover {
+            principal,
+            lost_devices: vec![device],
+        })
+    );
     assert_eq!(
         complete(api.call::<ops::DeviceGet>(&DeviceRequest { device }).await)
             .certificate
@@ -507,8 +520,29 @@ pub(crate) struct OrderedReceipts {
     franking: rtk_crypto::BrokerFrankingKey,
     next: u64,
     log: Vec<rtk_proto::Deliver>,
+    /// Where the log stands that the fixture's lookups come from.
+    kt: rtk_proto::KtTreeHead,
 }
 impl OrderedReceipts {
+    /// Start `runtime`'s own broker. Its log is not the one [`static_kt`] pins, so each round in
+    /// which the daemon asks it takes the freshness of the log away. It stops asking here, and the
+    /// broker's key says once more where the pinned log stands.
+    // Used where `ops_identity_native_members` includes this file.
+    #[allow(dead_code)]
+    pub(crate) async fn start_broker(&self, runtime: &EndpointRuntime) {
+        runtime.start_embedded_broker().await.unwrap();
+        runtime.stop_monitoring().await;
+        let feeds = rtk_sdk::AuthorityFeeds {
+            kt_head: Some(self.kt),
+            kt_at: Some(runtime.endpoint().now()),
+            ..Default::default()
+        };
+        runtime
+            .endpoint()
+            .apply_feeds(rtk_proto::Signed::sign(feeds, &self.key).unwrap())
+            .await
+            .unwrap();
+    }
     async fn drain(&mut self, sender: &rtk_sdk::Endpoint, recipient: Option<&rtk_sdk::Endpoint>) {
         for _ in 0..128 {
             let batch = sender.outbox_batch(128).await.unwrap();
@@ -609,33 +643,24 @@ async fn two_member_spaces_enforce_administration_invitation_projection_and_thre
     );
     // Bob's outbox must share the fixture sequencer's total order.
     receipts.drain(b, Some(a)).await;
-    let invite = complete(
-        alice
-            .call::<ops::SpaceInvite>(&MemberRequest {
-                space: space.space,
-                principal: bob.runtime.principal(),
-            })
-            .await,
-    );
-    assert!(matches!(
-        rtk_codec::from_slice::<rtk_sdk::TypedDecision>(
-            &invite.proposal.decode().unwrap().decision
-        )
-        .unwrap(),
-        rtk_sdk::TypedDecision::OutgoingInvitation { .. }
-    ));
+    // Bob is in already: there is nobody left to bring in.
+    let invite = |principal| InviteRequest {
+        space: space.space,
+        target: PrincipalTarget::Id { principal },
+        note: None,
+    };
+    let again = invite(bob.runtime.principal());
+    assert!(complete(alice.call::<ops::SpaceInvite>(&again).await).accepted);
     refuse(
-        bob.call::<ops::SpaceInvite>(&MemberRequest {
-            space: space.space,
-            principal: alice.runtime.principal(),
-        })
-        .await,
+        bob.call::<ops::SpaceInvite>(&invite(alice.runtime.principal()))
+            .await,
         Outcome::PolicyDenied,
     );
     refuse(
-        bob.call::<ops::SpaceRemove>(&MemberRequest {
+        bob.call::<ops::SpaceRemove>(&RemoveRequest {
             space: space.space,
             principal: alice.runtime.principal(),
+            device: None,
         })
         .await,
         Outcome::PolicyDenied,
@@ -788,12 +813,20 @@ async fn leaving_stops_send_and_processing_and_a_peer_consumes_the_self_remove()
         )
     };
     refuse(
-        bob.call::<ops::SpaceLeave>(&SpaceRequest { space }).await,
+        bob.call::<ops::SpaceLeave>(&SpaceLeaveRequest {
+            space,
+            leave_unadministered: true,
+        })
+        .await,
         Outcome::LeavePending,
     );
     let leave = b.request_space_leave(space).await.unwrap();
     refuse(
-        bob.call::<ops::SpaceLeave>(&SpaceRequest { space }).await,
+        bob.call::<ops::SpaceLeave>(&SpaceLeaveRequest {
+            space,
+            leave_unadministered: true,
+        })
+        .await,
         Outcome::LeavePending,
     );
     assert_eq!(
@@ -878,12 +911,22 @@ async fn a_non_admin_peer_commits_the_creators_self_remove() {
         )
     };
     refuse(
-        alice.call::<ops::SpaceLeave>(&SpaceRequest { space }).await,
+        alice
+            .call::<ops::SpaceLeave>(&SpaceLeaveRequest {
+                space,
+                leave_unadministered: true,
+            })
+            .await,
         Outcome::LeavePending,
     );
     let leave = b.request_space_leave(space).await.unwrap();
     refuse(
-        alice.call::<ops::SpaceLeave>(&SpaceRequest { space }).await,
+        alice
+            .call::<ops::SpaceLeave>(&SpaceLeaveRequest {
+                space,
+                leave_unadministered: true,
+            })
+            .await,
         Outcome::LeavePending,
     );
     assert_eq!(
@@ -1046,15 +1089,31 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
 
     // Frontend provenance follows nested message references and unfiltered space listings.
     let caller = ApiCaller {
-        uid: nix::unistd::geteuid().as_raw(),
+        uid: rtk_ipc::current_user_id(),
         token: alice
             .context
             .tokens
             .verify_authorization(alice.header.as_str())
             .unwrap(),
         frontend: Some(rtkd_core::frontend::FrontendClass::HostTrusting),
+        administrator: false,
     };
+    let locator = a
+        .create_locator_artifact(rtk_proto::LocatorTarget {
+            space: source,
+            kind: rtk_proto::LocatorKind::Message,
+            seq: reference.seq,
+            header_digest: reference.header_digest,
+        })
+        .await
+        .unwrap();
     for request in [
+        rtk_api::Request::LocatorResolve(LocatorResolveRequest {
+            locator: Rce::new(&locator).unwrap(),
+        }),
+        rtk_api::Request::Dm(DmRequest::FromBridged {
+            from_bridged: source,
+        }),
         rtk_api::Request::MessageRead(
             serde_json::from_value(serde_json::json!({"message": reference})).unwrap(),
         ),
@@ -1211,6 +1270,7 @@ pub(crate) fn support_create() -> SpaceCreateRequest {
         archive_custodians: vec![],
         witnesses: None,
         kt_max_staleness: None,
+        verified_within: None,
     }
 }
 
@@ -1225,8 +1285,12 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
         Signed,
     };
     use rtk_types::{DurationMs, Generation};
-    let alice = Api::start().await;
-    let directory = tempfile::tempdir().unwrap();
+    let alice = {
+        let directory = rtk_testkit::private_tempdir().unwrap();
+        let runtime = Arc::new(static_kt::open(directory.path()).await);
+        Api::with_runtime(directory, runtime).await
+    };
+    let directory = rtk_testkit::private_tempdir().unwrap();
     rtk_ipc::ensure_secure_socket_dir(directory.path().join("endpoint")).unwrap();
     rtk_ipc::ensure_secure_socket_dir(directory.path().join("broker")).unwrap();
     for file in [
@@ -1235,12 +1299,12 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
         "endpoint/keys.rce",
         "endpoint/keys.rce.params",
         "broker/broker.seed",
+        "remote-broker.rce",
+        "kt-trust.rce",
     ] {
-        std::fs::copy(
-            alice.directory.path().join(file),
-            directory.path().join(file),
-        )
-        .unwrap();
+        let mut source = std::fs::File::open(alice.directory.path().join(file)).unwrap();
+        let mut dest = rtk_crypto::private_fs::create(directory.path().join(file)).unwrap();
+        std::io::copy(&mut source, &mut dest).unwrap();
     }
     let machine = MachineId::detect().unwrap();
     let machine_key =
@@ -1323,11 +1387,15 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
         &mut rtk_crypto::SeededRng::from_seed(derive(b"signing")),
         rtk_crypto::KeyClass::Broker,
     );
-    let receipts = OrderedReceipts {
+    let mut receipts = OrderedReceipts {
         key: broker,
         franking: rtk_crypto::BrokerFrankingKey::from_bytes(derive(b"franking")),
         next: 0,
         log: Vec::new(),
+        kt: rtk_proto::KtTreeHead {
+            tree_size: 0,
+            root_hash: [0; 32],
+        },
     };
     let now = a.now();
     let mut log = rtk_kt::TransparencyLog::open(
@@ -1363,6 +1431,10 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
         facts.kt.clear();
         principals.push(facts);
     }
+    receipts.kt = rtk_proto::KtTreeHead {
+        tree_size: log.head().size,
+        root_hash: log.head().root,
+    };
     let log_key = rtk_kt::TransparencySigningKey::from_seed(
         "daemon-kt-log",
         rtk_kt::NoteRole::Log,
@@ -1425,6 +1497,7 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
                         on_agent_host: false,
                     })
                     .collect(),
+                issued: None,
             },
             &root,
         )
@@ -1473,6 +1546,25 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
             )
             .await
             .unwrap();
+        // `static_kt::open` opened this endpoint a second time, so it compares its state with the
+        // broker's before it creates a group (§4.6).
+        if endpoint.startup_state() == rtk_sdk::StartupState::Synchronizing {
+            let state = endpoint.device_state().await.unwrap().statement;
+            assert!(state.epochs.is_empty(), "no space is held yet");
+            let challenge = endpoint.startup_challenge().await.unwrap();
+            let evidence = rtk_sdk::StartupEvidence {
+                device: state.device,
+                nonce: challenge.nonce,
+                generation: state.generation,
+                at: endpoint.now(),
+                epochs: Vec::new(),
+            };
+            let compared = endpoint
+                .synchronize_startup(Signed::sign(evidence, &receipts.key).unwrap(), vec![])
+                .await
+                .unwrap();
+            assert_eq!(compared, rtk_sdk::StartupState::Normal);
+        }
         endpoint
             .apply_feeds(
                 Signed::sign(
@@ -1493,10 +1585,7 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
                             now,
                         )),
                         tombstones: vec![],
-                        kt_head: Some(rtk_proto::KtTreeHead {
-                            tree_size: log.head().size,
-                            root_hash: log.head().root,
-                        }),
+                        kt_head: Some(receipts.kt),
                         kt_at: Some(now),
                     },
                     &receipts.key,
@@ -1505,6 +1594,8 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
             )
             .await
             .unwrap();
+        // An endpoint that was opened before waits for these feeds before it acts on them.
+        endpoint.complete_resync().await.unwrap();
     }
     (alice, bob, receipts)
 }

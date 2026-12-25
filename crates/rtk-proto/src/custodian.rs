@@ -6,15 +6,17 @@
 //! value's metadata here and streams the value itself on the separate ingest socket straight to
 //! the custodian, so the endpoint process never receives it.
 
-use rtk_crypto::{StatementClass, VerifyingKey, X25519Public};
+use rtk_crypto::{HpkeEnvelope, StatementClass, VerifyingKey, X25519Public};
 use rtk_types::{
-    AttemptId, DeviceId, Outcome, PrincipalId, RequestId, SecretHandleId, SecretKind, Seq, SpaceId,
+    AttemptId, DeviceId, Generation, Outcome, PrincipalId, RequestId, SecretHandleId, SecretKind,
+    Seq, SpaceId,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::ProtoError;
 use crate::body::SecretPayload;
 use crate::effect::ExtKey;
-use crate::sign::{Statement, classes};
+use crate::sign::{Statement, classes, tagged_digest};
 
 /// The effect class a secret use serves, with the journal evidence an external one needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,7 +47,7 @@ pub enum ExternalClass {
 /// `secret.use{handle, use, parameters}` from the gate to the custodian's use API (§7.11). Signed
 /// by the attested cell's ephemeral key, which makes it the use passport: caller-bound proof over
 /// the request, a nonce, the policy clause, and the attestation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UseRequest {
     /// The secret.
     pub handle: SecretHandleId,
@@ -69,6 +71,48 @@ pub struct UseRequest {
     /// The attestation binding the cell key to its cell.
     #[serde(with = "serde_bytes")]
     pub attestation: Vec<u8>,
+    /// The caller's own delegate that asked for the use (§12.5), as the caller's gate says. The
+    /// use ledger names it. Omitted where the caller asks for itself, which keeps the encoding
+    /// passports had before they could name one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<PrincipalId>,
+}
+
+impl<'de> Deserialize<'de> for UseRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            handle: SecretHandleId,
+            use_name: String,
+            #[serde(with = "serde_bytes")]
+            parameters: Vec<u8>,
+            space: SpaceId,
+            request_id: RequestId,
+            effect: UseEffect,
+            clause: String,
+            nonce: [u8; 32],
+            cell_key: VerifyingKey,
+            #[serde(with = "serde_bytes")]
+            attestation: Vec<u8>,
+            #[serde(default)]
+            on_behalf_of: crate::compat::Newer<Option<PrincipalId>>,
+        }
+        let fields: Fields = crate::compat::fields(deserializer)?;
+        Ok(Self {
+            handle: fields.handle,
+            use_name: fields.use_name,
+            parameters: fields.parameters,
+            space: fields.space,
+            request_id: fields.request_id,
+            effect: fields.effect,
+            clause: fields.clause,
+            nonce: fields.nonce,
+            cell_key: fields.cell_key,
+            attestation: fields.attestation,
+            on_behalf_of: fields.on_behalf_of.0,
+        })
+    }
 }
 
 impl Statement for UseRequest {
@@ -110,6 +154,56 @@ pub enum IngestOrigin {
     ImportFromDevice,
 }
 
+/// A creator's statement of a secret's policy issuer (§7.11: "a use policy signed by the
+/// creator"), signed by the device that creates the secret. The issuer's key is made for one
+/// secret, so nothing else says whose it is to a recipient, or to the recipient of a relay, which
+/// receives the secret from someone other than its creator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretAuthority {
+    /// The creator.
+    pub creator: PrincipalId,
+    /// Its device that made the secret and sends every generation of it.
+    pub device: DeviceId,
+    /// What the secret's handle is made of, with the creator ([`secret_handle_id`]).
+    pub nonce: [u8; 32],
+    /// The generation this statement goes out with.
+    pub generation: Generation,
+    /// How far that device had read the space's log when it signed. Each device that comes into
+    /// the space later, itself included, is new to this gift.
+    pub after: Seq,
+    /// The space it was created in, whose sequencer orders a sequenced budget.
+    pub space: SpaceId,
+    /// How the value reached its first custodian.
+    pub origin: IngestOrigin,
+    /// The capability root every generation's policy is signed under.
+    pub root: [u8; 32],
+}
+
+impl SecretAuthority {
+    /// The secret this states the issuer of.
+    pub fn handle(&self) -> Result<SecretHandleId, ProtoError> {
+        secret_handle_id(self.creator, &self.nonce)
+    }
+}
+
+/// The handle of the secret `creator` makes from `nonce`. It holds its creator, so nobody else can
+/// claim one, take it over or keep its creator from using it.
+pub fn secret_handle_id(
+    creator: PrincipalId,
+    nonce: &[u8; 32],
+) -> Result<SecretHandleId, ProtoError> {
+    let digest = tagged_digest("ratatoskr.secret.handle", &(creator, nonce))?;
+    let mut handle = [0; 16];
+    handle.copy_from_slice(&digest[..16]);
+    Ok(SecretHandleId::from_bytes(handle))
+}
+
+impl Statement for SecretAuthority {
+    fn statement_class(&self) -> StatementClass {
+        classes::SECRET_AUTHORITY
+    }
+}
+
 /// A recipient custodian a new secret is sealed to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustodianRecipient {
@@ -147,6 +241,10 @@ pub struct IngestRequest {
 /// The custodian's answer to an ingest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "an answer is made once for each request and matched at once"
+)]
 pub enum IngestResult {
     /// The secret is sealed: the payload for the `secret` message, and who saw the value before
     /// sealing on the path used.
@@ -196,6 +294,10 @@ pub struct RelayRequest {
 /// The custodian's answer to a relay.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "an answer is made once for each request and matched at once"
+)]
 pub enum RelayResult {
     /// The child secret, re-sealed to the recipient custodian with policy original ∩ narrowing,
     /// carrying the transferred budget.
@@ -241,4 +343,26 @@ pub enum ReserveResult {
     Lost,
     /// The sequencer could not be reached (`secret-budget-unreachable`).
     Unreachable,
+}
+
+/// An opt-in custody backup (§7.9 "Endpoint backups", §7.11 "Backups"): a custodian's keys and
+/// the `secret` messages it holds, each part sealed (HPKE) to this backup's own key, which is
+/// sealed to the key of the user's recovery code, with the declaration the user opted in with. It is only ciphertext; whoever holds the recovery key can
+/// open every secret sealed to the custodian. No secret with a partitioned budget slice is in
+/// it, so a restore cannot re-spend uses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustodyBackup {
+    /// The custodian whose keys these are.
+    pub custodian: X25519Public,
+    /// The key of the recovery code this backup's own key is sealed to.
+    pub recovery_key: X25519Public,
+    /// The 32-byte seed of this backup's own key, to which both parts are sealed. It opens this
+    /// backup and no other.
+    pub backup_key: HpkeEnvelope,
+    /// The declaration the user opted in with, word for word.
+    pub declaration: String,
+    /// The custodian's key seeds.
+    pub keys: HpkeEnvelope,
+    /// The held secrets.
+    pub secrets: HpkeEnvelope,
 }

@@ -59,7 +59,8 @@ impl ReleaseSignerSet {
         }
         Ok(())
     }
-    pub(crate) fn verify<T: Serialize + ?Sized>(
+    /// Whether at least the threshold of distinct keys signed `value` as a statement of `class`.
+    pub fn verify<T: Serialize + ?Sized>(
         &self,
         class: StatementClass,
         value: &T,
@@ -82,12 +83,14 @@ impl ReleaseSignerSet {
         }
         Ok(())
     }
+    /// Whether the threshold of this generation released `artifact` in the log `origin`.
     pub fn verify_release(
         &self,
+        origin: &str,
         artifact: &ReleaseArtifact,
         signatures: &[ReleaseSignature],
     ) -> Result<(), KtError> {
-        self.verify(RELEASE, artifact, signatures)
+        self.verify(RELEASE, &(origin, self.generation, artifact), signatures)
     }
     /// Keys removed by the rotation do not contribute to its remaining threshold.
     pub fn accept_rotation(
@@ -118,11 +121,17 @@ fn sign<T: Serialize + ?Sized>(
         signature: key.sign(class, value)?,
     })
 }
+/// Release `artifact` in the log `origin`, as one of the signers of `generation`. The origin keeps
+/// the log's operator from offering one package line as another. The generation keeps a server
+/// from hiding that the signers changed: who does not know of the change cannot verify what the
+/// next signers release.
 pub fn sign_release(
     key: &SigningKey,
+    origin: &str,
+    generation: u64,
     artifact: &ReleaseArtifact,
 ) -> Result<ReleaseSignature, KtError> {
-    sign(key, RELEASE, artifact)
+    sign(key, RELEASE, &(origin, generation, artifact))
 }
 pub fn sign_release_signer_rotation(
     key: &SigningKey,
@@ -140,24 +149,37 @@ pub struct DowngradeStatement {
     pub signatures: Vec<ReleaseSignature>,
 }
 impl DowngradeStatement {
-    pub fn verify(&self, set: &ReleaseSignerSet) -> Result<(), KtError> {
+    pub fn verify(&self, set: &ReleaseSignerSet, origin: &str) -> Result<(), KtError> {
         if self.to_version >= self.from_version {
             return Err(KtError::ReleaseRollbackRefused);
         }
         set.verify(
             DOWNGRADE,
-            &(self.from_version, self.to_version, self.digest),
+            &(
+                origin,
+                set.generation,
+                self.from_version,
+                self.to_version,
+                self.digest,
+            ),
             &self.signatures,
         )
         .map_err(|_| KtError::ReleaseRollbackRefused)
     }
 }
+/// Let installations of version `from` go back to `artifact`, in the scope of [`sign_release`].
 pub fn sign_downgrade(
     key: &SigningKey,
+    origin: &str,
+    generation: u64,
     from: u64,
     artifact: &ReleaseArtifact,
 ) -> Result<ReleaseSignature, KtError> {
-    sign(key, DOWNGRADE, &(from, artifact.version, artifact.digest))
+    sign(
+        key,
+        DOWNGRADE,
+        &(origin, generation, from, artifact.version, artifact.digest),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +207,71 @@ pub struct ReleaseUpdate {
     pub downgrade: Option<DowngradeStatement>,
 }
 
+/// What an accepted release was checked against, for the person who installs it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseEvidence {
+    /// The signers in force whose signatures hold, how many there have to be, and how often the
+    /// signers have changed since the installer's.
+    pub signers: Vec<VerifyingKey>,
+    pub threshold: u8,
+    pub signer_generation: u64,
+    /// The witnesses that co-signed the log in time, and the oldest of those times.
+    pub witnesses: Vec<String>,
+    pub witnessed_at: Timestamp,
+    pub log_size: u64,
+}
+impl ReleaseEvidence {
+    /// Name what `verify_release_update` counted in `update`, which it has accepted.
+    pub(crate) fn of(
+        update: &ReleaseUpdate,
+        signers: &ReleaseSignerSet,
+        witnesses: &WitnessPolicy,
+        origin: &str,
+        now: Timestamp,
+        max_staleness: DurationMs,
+    ) -> Self {
+        let value = (origin, signers.generation, &update.artifact);
+        let signed = |key: &&VerifyingKey| {
+            update.signatures.iter().any(|signature| {
+                signature.signer == **key
+                    && key.verify(RELEASE, &value, &signature.signature).is_ok()
+            })
+        };
+        let note = &update.checkpoint;
+        let times = witnesses
+            .witnesses
+            .iter()
+            .filter_map(|witness| {
+                note.signatures()
+                    .iter()
+                    .filter_map(|line| crate::Cosignature::from_note_signature(line).ok())
+                    .filter(|cosignature| {
+                        cosignature.is_timely(now, max_staleness)
+                            && cosignature.verify(note.text(), &witness.public_key)
+                    })
+                    .map(|cosignature| cosignature.timestamp)
+                    .max()
+                    .map(|time| (witness.name.clone(), time))
+            })
+            .collect::<Vec<_>>();
+        Self {
+            signers: signers.keys.iter().filter(signed).cloned().collect(),
+            threshold: signers.threshold,
+            signer_generation: signers.generation,
+            witnessed_at: Timestamp::from_millis(
+                times
+                    .iter()
+                    .map(|(_, time)| *time)
+                    .min()
+                    .unwrap_or_default()
+                    .saturating_mul(1000),
+            ),
+            witnesses: times.into_iter().map(|(name, _)| name).collect(),
+            log_size: note.head().size,
+        }
+    }
+}
+
 // These arguments are independent trust anchors and inputs; no speculative policy wrapper.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_release_update(
@@ -198,7 +285,7 @@ pub fn verify_release_update(
     release_origin: &str,
     release_log_key: &crate::TransparencyPublicKey,
 ) -> Result<(), KtError> {
-    signer_set.verify_release(&update.artifact, &update.signatures)?;
+    signer_set.verify_release(release_origin, &update.artifact, &update.signatures)?;
     if update.artifact.version < installed_version {
         let downgrade = update
             .downgrade
@@ -210,7 +297,7 @@ pub fn verify_release_update(
         {
             return Err(KtError::ReleaseRollbackRefused);
         }
-        downgrade.verify(signer_set)?;
+        downgrade.verify(signer_set, release_origin)?;
     }
     let leaf: ReleaseLogLeaf = rtk_codec::from_slice(&update.log_leaf)?;
     if leaf.artifact != update.artifact {
@@ -228,6 +315,7 @@ pub fn verify_release_update(
         &update.inclusion_proof,
     )
     .map_err(|_| KtError::ReleaseNotLogged)?;
+    witness_policy.validate()?;
     let freshness = evaluate_freshness(
         &update.checkpoint,
         previous_head,
@@ -301,6 +389,7 @@ impl TestedListing {
             &self.inclusion_proof,
         )
         .map_err(|_| KtError::ReleaseNotLogged)?;
+        witness_policy.validate()?;
         if !matches!(
             evaluate_freshness(
                 &self.checkpoint,

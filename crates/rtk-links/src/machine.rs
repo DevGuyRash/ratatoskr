@@ -128,6 +128,16 @@ pub struct Declaration {
     pub serving_only: bool,
     pub admission_key: Option<rtk_crypto::X25519Public>,
 }
+/// A join link's declaration is part of the space's state, where it has to authenticate itself to
+/// members admitted later (docs/notes/join-links.md).
+impl rtk_proto::Statement for Declaration {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.link.declaration/1",
+            rtk_crypto::KeyClass::Device,
+        )
+    }
+}
 impl Declaration {
     /// Digest of the complete resolved decision, independent of preparation time. A caller
     /// confirming a draft must retain its absolute expiry when retrying creation.
@@ -145,7 +155,23 @@ impl Declaration {
             body: rtk_codec::to_vec(self)?,
         })
     }
+    /// Who gets what by the link (§13.5, §13.8).
     pub fn audience(&self) -> &'static str {
+        match (self.verb, self.approve_on_redeem) {
+            (LinkVerb::JoinGuest, true) => {
+                return "whoever redeems it joins as a guest once its creator compared a code; a guest reads every thread from then on and sends text in the named ones";
+            }
+            (LinkVerb::JoinGuest, false) => {
+                return "whoever obtains the URL joins as a guest, and the host can if the URL crossed a channel it reads: the space is open-sealed while the link is live; a guest reads every thread from then on and sends text in the named ones";
+            }
+            (LinkVerb::Enroll, true) => {
+                return "whoever redeems it becomes a principal of the org once its creator compared a code, and a member of no space";
+            }
+            (LinkVerb::Enroll, false) => {
+                return "whoever obtains the URL becomes a principal of the org, and a member of no space";
+            }
+            (LinkVerb::View | LinkVerb::Post, _) => {}
+        }
         match self.level {
             LinkLevel::L0 => "instructions only; no content or authority",
             LinkLevel::L1 | LinkLevel::L2 => "holders of link; age encrypted, not MLS protected",
@@ -217,6 +243,21 @@ impl CreationPlan {
             BTreeSet::new(),
         )?)
     }
+    /// An L0 handle discloses no content and grants nothing (§13.5), and its operation is the
+    /// broker's own E1 transaction, so it has no attempt to journal and no disclosure intent. It
+    /// is named by a ledger ID derived from the link, which the broker's one-ledger-one-link rule
+    /// then holds unique.
+    pub fn activate_handle(self) -> Result<LedgeredLink> {
+        let d = &self.declaration;
+        if d.level != LinkLevel::L0
+            || d.verb != LinkVerb::View
+            || d.admission_key.is_none()
+            || d.ledger != handle_ledger(d.link)
+        {
+            return Err(Error::denied());
+        }
+        Ok(LedgeredLink(self.declaration))
+    }
     /// A label ledger entry can reach Possible only after its signed intent was durably
     /// acknowledged. This guard precedes storage of the live row and sealed declaration.
     pub fn activate(
@@ -247,6 +288,10 @@ impl CreationPlan {
         }
         Ok(LedgeredLink(self.declaration))
     }
+}
+/// The ledger ID an L0 handle carries: no disclosure was ledgered, so the link names its own.
+pub fn handle_ledger(link: LinkId) -> rtk_proto::LedgerId {
+    rtk_proto::LedgerId::from_bytes(*link.as_bytes())
 }
 pub struct LedgeredLink(pub(crate) Declaration);
 impl LedgeredLink {
@@ -332,7 +377,10 @@ pub fn prepare_with_defaults(
             RetrievalMode::Repeatable
         },
     );
-    if (ticket && mode != RetrievalMode::Once)
+    // A ticket admits once unless its creator says how many it admits (§13.6: `once` is the
+    // default). Each redemption is one `POST` either way.
+    if (ticket && mode != RetrievalMode::Once && spec.uses.is_none())
+        || (spec.verb == LinkVerb::Enroll && mode != RetrievalMode::Once)
         || (spec.level == LinkLevel::L0
             && (mode != RetrievalMode::Repeatable || spec.uses.is_some()))
         || (mode == RetrievalMode::Once && spec.uses.is_some_and(|n| n != 1))
@@ -371,7 +419,7 @@ pub fn prepare_with_defaults(
         if !authority.gateway_accepted {
             return Err(Error::denied());
         }
-        rtk_net::Origin::parse(&gateway.origin)?;
+        crate::urls::require_https(&rtk_net::Origin::parse(&gateway.origin)?)?;
     } else if spec.gateway.is_some() {
         return Err(Error::denied());
     }
@@ -379,7 +427,7 @@ pub fn prepare_with_defaults(
         if ticket {
             return Err(Error::denied());
         }
-        rtk_net::Origin::parse(shortener)?;
+        crate::urls::require_https(&rtk_net::Origin::parse(shortener)?)?;
     }
     let (parameter, default) = lifetime(spec.level, ticket, settings);
     let requested = spec
@@ -525,7 +573,21 @@ fn lifetime(level: LinkLevel, ticket: bool, settings: &OperationalDefaults) -> (
         LinkLevel::L3 => (Param::LinkL3Lifetime, settings.link_l3_lifetime),
     }
 }
+/// The journaled disclosure of a link that is being made: nobody has said yet how it ended.
 pub(crate) fn check_ledger(
+    ledger: &DisclosureLedger,
+    declaration: &Declaration,
+    path: DisclosurePath,
+    now: Timestamp,
+) -> Result<()> {
+    check_disclosed(ledger, declaration, path, now)?;
+    match ledger.entry(declaration.ledger) {
+        Some(entry) if entry.state() == DisclosureState::Possible => Ok(()),
+        _ => Err(Error::denied()),
+    }
+}
+/// The journaled disclosure of a link, whether or not its creator has recorded that it was made.
+pub(crate) fn check_disclosed(
     ledger: &DisclosureLedger,
     declaration: &Declaration,
     path: DisclosurePath,
@@ -535,7 +597,7 @@ pub(crate) fn check_ledger(
         .entry(declaration.ledger)
         .ok_or_else(|| Error::new(Outcome::JournalUnavailable, "missing disclosure intent"))?;
     let intent = entry.intent();
-    if entry.state() != DisclosureState::Possible
+    if entry.exported_object() != Some(rtk_labels::ledger::ExportedObjectId::Link(declaration.link))
         || !entry.live(now)
         || intent.space != declaration.space
         || intent.actor != declaration.device
@@ -598,6 +660,9 @@ pub struct LinkRecord {
     pub(crate) redemptions: u32,
     pub(crate) fetches: u64,
     pub(crate) ips: BTreeMap<IpClass, u64>,
+    /// Always `None` in a new record: reservations have rows of their own (`crate::tickets`). A
+    /// record stored before may name one. Nothing reads it: that ticket was reserved and not used
+    /// up, so it is free again, and its redeemer redeems again like anybody else.
     pub(crate) pending: Option<crate::ticket::Redemption>,
 }
 /// An activated creation record. It cannot be decoded from wire/storage bytes: only a
@@ -689,6 +754,13 @@ impl NewLink {
     }
 }
 impl LinkRecord {
+    /// The hash of the bearer credential that posts to this link: a drop box's, at L1 and L2.
+    pub fn deposit_credential(&self) -> Option<[u8; 32]> {
+        self.credential_hash.filter(|_| {
+            self.declaration.verb == LinkVerb::Post
+                && matches!(self.declaration.level, LinkLevel::L1 | LinkLevel::L2)
+        })
+    }
     pub fn declaration(&self) -> &Declaration {
         &self.declaration
     }
@@ -844,6 +916,8 @@ impl ServingGate {
 /// Computed by the serving assembler from current authenticated policy/burn projections.
 #[derive(Clone, Debug)]
 pub struct ActionFacts {
+    /// The current public key from the sequenced policy, for L0 instructions only.
+    pub admission_key: Option<rtk_crypto::X25519Public>,
     pub creator_authorized: bool,
     pub revoked_capabilities: BTreeSet<Vec<u8>>,
     pub visible: bool,

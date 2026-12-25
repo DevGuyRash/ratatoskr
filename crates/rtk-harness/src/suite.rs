@@ -1,8 +1,31 @@
 //! Additional standing scenarios driving merged machines.
+mod access;
+mod admission;
 mod approvals;
+mod authority;
+mod bridge;
+mod controllers;
+mod exports;
+mod external_binding;
+mod links;
+mod membership;
+mod mls;
+pub(crate) use mls::exercise_pair;
+mod offline;
+mod origin;
 mod outbound;
+mod pairs;
+pub(crate) mod platforms;
+mod preflight;
+mod recovery;
+mod relay;
 mod retention;
+mod secrecy;
+mod spending;
+mod surfaces;
+mod swap;
 mod trust;
+mod webhooks;
 use rtk_labels::labels::{AdmissionPolicy, KtStatus, LabelInputs, OperatorStatementEffects};
 use rtk_types::{DurationMs, Timestamp};
 pub(crate) fn label_input(now: Timestamp) -> LabelInputs {
@@ -61,6 +84,13 @@ fn message() -> MessageRef {
 fn check(name: &str, value: bool) -> (String, bool) {
     (name.into(), value)
 }
+fn freshness_limit(param: rtk_types::Param) -> Result<DurationMs, Error> {
+    use rtk_types::defaults::{Bound, Value};
+    match param.spec().bound {
+        Bound::AtMost(Value::Duration(limit)) => Ok(limit),
+        _ => Err(Error::Malformed),
+    }
+}
 fn refused<T, E: HasOutcome>(result: Result<T, E>, outcome: Outcome) -> bool {
     result.is_err_and(|e| e.outcome() == outcome)
 }
@@ -71,6 +101,8 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
     let mut rng = SeededRng::from_u64(seed);
     let device_key = SigningKey::generate(&mut rng, KeyClass::Device);
     let broker_key = SigningKey::generate(&mut rng, KeyClass::Broker);
+    admission::run(&mut results, &device_key, now)?;
+    authority::run(&mut results, &mut rng, &device_key, now)?;
     // Claims, partitions, stale holders and all-declined anycast.
     let mut claims =
         rtk_delivery::ClaimCoordinator::anycast(request(), BTreeSet::from([d(1), d(2)]))?;
@@ -98,7 +130,7 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
     results.insert(
         "H-CNT-2",
         vec![check(
-            "minority cannot grant or renew",
+            "minority cannot renew a live claim",
             refused(
                 claims.renew(
                     d(2),
@@ -203,6 +235,12 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
     let mut early = rtk_retention::copy::RecipientCopy::new(message(), p(1), now);
     let delivered = early.deliver(&envelope, &class, now, Default::default())?;
     let burned = early.evaluate(&envelope, &class, later, Default::default())?;
+    results.entry("H-CNT-3").or_default().push(check(
+        "at-time burn follows the injected trigger even across a one millisecond skew",
+        delivered.refusal.is_none()
+            && denied.refusal == Some(Outcome::BurnedBeforeDelivery)
+            && early.is_deleted(),
+    ));
     results.insert(
         "H-RACE-1",
         vec![
@@ -271,37 +309,6 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
                 restored.record_attempt(&receipt, &roster).is_err(),
             ),
         ],
-    );
-    let mut feed = rtk_retention::feed::BurnFeed::new(space());
-    let head = Signed::sign(
-        rtk_retention::feed::BurnFeedHead {
-            space: space(),
-            journal: rtk_proto::FeedHead {
-                position: 0,
-                hash: [0; 32],
-            },
-            through: Seq(3),
-            at: now,
-        },
-        &broker_key,
-    )?;
-    feed.finish_sync(&head, &broker_key.verifying_key(), now)?;
-    let stale = now
-        .saturating_add(rtk_types::defaults::BURN_SYNC_MAX_STALENESS)
-        .saturating_add(DurationMs::from_millis(1));
-    results.insert(
-        "H-ADV-5",
-        vec![check(
-            "stale quote hidden",
-            refused(
-                feed.check_gate(
-                    rtk_retention::feed::GatedAction::Quote { reply: Seq(3) },
-                    stale,
-                    rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
-                ),
-                Outcome::QuoteHiddenSyncRequired,
-            ),
-        )],
     );
     // Label inputs are the authenticated facts a driver must supply, not mocked decisions.
     let mut labels = label_input(now);
@@ -385,34 +392,6 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
                     .is_some_and(|h| h.decision.label != ConfidentialityLabel::HostConfidential),
         )],
     );
-    let mut equivocation = rtk_delivery::EquivocationDetector::default();
-    equivocation.observe(Generation(1), Seq(1), [1; 32]);
-    results.insert(
-        "H-ADV-1",
-        vec![check(
-            "forked winners detected",
-            equivocation.observe(Generation(1), Seq(1), [2; 32])
-                == rtk_delivery::EquivocationResult::Contradicted
-                && equivocation.evidence().is_some(),
-        )],
-    );
-    let anchor = rtk_delivery::Anchor {
-        seq: Seq(1),
-        hash: [1; 32],
-    };
-    results.insert(
-        "H-FED-1",
-        vec![check(
-            "post-anchor E3 requires reconciliation",
-            rtk_delivery::reconcile_after_anchor(
-                Seq(2),
-                anchor,
-                Some(EffectClass::E3),
-                false,
-                false,
-            ) == rtk_delivery::AnchorReconciliation::OutcomeUnknownE3,
-        )],
-    );
     // Real wake storm, coalescing, global budget and activation limit under virtual time.
     let mut budgets = rtk_wake::WakeBudgetLedger::new(
         rtk_wake::WakeBudget::new(32, DurationMs::from_secs(1)),
@@ -432,50 +411,73 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
     let mut granted = 0;
     let mut active = 0;
     let mut overloaded = 0;
+    let mut coalesced = 0;
+    let mut limited = 0;
     for n in 0..500 {
         let recipient = p(n + 2);
         let request = rtk_wake::WakeRequest::new(WakeLevel::Normal, [recipient])?;
-        let grant = rtk_wake::grant_wake(rtk_wake::WakeGrantInput {
-            now,
-            sender: p(1),
-            recipient,
-            request: &request,
-            rights: &rights,
-            consent_ceiling: WakeLevel::Normal,
-            quiet_hours_ceiling: WakeLevel::Normal,
-            budgets: &mut budgets,
-            coalescer: &mut coalescer,
-            group: None,
-            role: None,
-            message_seq: None,
-            cycles: &cycles,
-        })?;
-        if grant.granted != WakeLevel::None {
+        let mut send = || {
+            rtk_wake::grant_wake(rtk_wake::WakeGrantInput {
+                now,
+                sender: p(1),
+                recipient,
+                request: &request,
+                rights: &rights,
+                consent_ceiling: WakeLevel::Normal,
+                quiet_hours_ceiling: WakeLevel::Normal,
+                budgets: &mut budgets,
+                coalescer: &mut coalescer,
+                group: None,
+                role: None,
+                message_seq: None,
+                cycles: &cycles,
+            })
+        };
+        let grant = send()?;
+        if grant.granted == WakeLevel::Normal {
             granted += 1;
-            if activations.try_start().is_ok() {
-                active += 1
-            } else {
-                overloaded += 1
+            let repeated = send()?;
+            if repeated.coalesced
+                && repeated.granted == WakeLevel::None
+                && repeated.coalesced_level == Some(WakeLevel::Normal)
+            {
+                coalesced += 1;
             }
+            match activations.try_start() {
+                Ok(()) => active += 1,
+                Err(e) if e.outcome() == Outcome::Overloaded => overloaded += 1,
+                Err(e) => return Err(e.into()),
+            }
+        } else if grant.reason == Some(rtk_types::WakeReason::RateLimit) && !grant.coalesced {
+            limited += 1;
         }
+    }
+    let mut recycled = true;
+    for _ in 0..active {
+        activations.finish();
+        recycled &= activations.try_start().is_ok()
+            && refused(activations.try_start(), Outcome::Overloaded);
     }
     results.insert(
         "H-CNT-4",
         vec![
-            check("500-agent storm obeys wake budget", granted == 32),
             check(
-                "activation cap and overload",
+                "500-agent storm obeys wake budget",
+                granted == 32 && limited == 468,
+            ),
+            check(
+                "repeat wakes coalesce without consuming new grants",
+                coalesced == 32,
+            ),
+            check(
+                "activation cap returns typed overload",
                 active == 8 && overloaded == 24,
             ),
+            check(
+                "each completed activation releases exactly one slot",
+                recycled,
+            ),
         ],
-    );
-    let mut pings =
-        rtk_wake::PingLimiter::new(rtk_wake::WakeBudget::new(1, DurationMs::from_secs(1)));
-    let first = pings.admit(now);
-    let second = pings.admit(now);
-    results.insert(
-        "H-ADV-3",
-        vec![check("forged pings rate limited", first != second)],
     );
     let request = rtk_wake::WakeRequest::new(WakeLevel::Urgent, [p(2)])?;
     let grant = rtk_wake::grant_wake(rtk_wake::WakeGrantInput {
@@ -527,24 +529,50 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
         downgraded.granted == WakeLevel::Normal
             && matches!(downgraded.outcome(), Some(Outcome::WakeDowngraded { .. })),
     ));
-    results.insert(
-        "H-RPL-17",
-        vec![check(
-            "derived reply depth cannot be understated",
-            rtk_wake::check_auto_reply_depth(
-                0,
-                Some(rtk_types::defaults::MAX_AUTO_REPLY_DEPTH),
-                rtk_types::defaults::MAX_AUTO_REPLY_DEPTH,
-            )
-            .is_err(),
-        )],
-    );
-    effect_cases(&mut results, &mut rng, now, &device_key)?;
-    disclosure_cases(&mut results, &mut rng, now, &device_key)?;
-    retention::run(&mut results, &mut rng, now)?;
+    access::reply_chain(&mut results)?;
+    // Membership consumes the witnessed lookup inside trust::run.
+    let (anchor, kt) = trust::run(&mut results, &mut rng, now, &rights)?;
+    effect_cases(&mut results, &mut rng, now, &device_key, anchor)?;
+    let notice = retention::run(&mut results, &mut rng, now, &rights, &cycles)?;
     approvals::run(&mut results, &mut rng, now)?;
-    outbound::run(&mut results, &mut rng, now, &device_key)?;
-    trust::run(&mut results, &mut rng, now)?;
+    access::run(&mut results, &mut rng, now)?;
+    surfaces::run(&mut results, &mut rng)?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Error::Worker)?
+        .block_on(async {
+            let pool = std::sync::Arc::new(
+                rtk_crypto::ComputePool::new(
+                    std::num::NonZeroUsize::MIN,
+                    std::num::NonZeroUsize::MIN,
+                )
+                .map_err(|_| Error::Worker)?,
+            );
+            Box::pin(links::run(
+                &mut results,
+                &mut rng,
+                &device_key,
+                &broker_key,
+                now,
+                pool.clone(),
+                &notice,
+            ))
+            .await?;
+            offline::run(
+                &mut results,
+                &mut rng,
+                now,
+                &broker_key,
+                kt,
+                pool.clone(),
+                notice,
+            )
+            .await?;
+            recovery::storage(&mut results).await?;
+            webhooks::run(&mut results, &mut rng, &device_key, now, &pool).await
+        })?;
+    external_binding::run(&mut results, &mut rng)?;
     Ok(results)
 }
 
@@ -553,6 +581,7 @@ fn effect_cases(
     rng: &mut SeededRng,
     now: Timestamp,
     key: &SigningKey,
+    anchor: rtk_delivery::Anchor,
 ) -> Result<(), Error> {
     use rtk_delivery::{
         AttemptState, EffectMachine, ExternalResult, JournalResult, ReconcilerDecision,
@@ -600,6 +629,7 @@ fn effect_cases(
         evidence_complete: true,
         broker_regressed: false,
     };
+    swap::run(results, rng, now, key, &checks)?;
     let make = || {
         EffectMachine::new(
             id,
@@ -631,7 +661,46 @@ fn effect_cases(
             unavailable && machine.start_call(&ek, &checks, now).is_err(),
         )],
     );
+    let mut intent = record.statement.clone();
+    intent.effect_class = EffectClass::E2;
+    let mut e2 = EffectMachine::new(
+        id,
+        request(),
+        crate::trace::Contract::rehearsal(EffectClass::E2, E3Stance::AtMostOnce)
+            .classification()
+            .map_err(|e| Error::Refused(e.outcome()))?,
+    )?;
+    let pending = e2.prepare(
+        AttemptEvent::new(Signed::sign(intent, key)?, None, BTreeSet::new())?,
+        &binding,
+        &ek,
+        "suite",
+        &false,
+        &space(),
+        &checks,
+        now,
+    )?;
+    results.entry("H-OFF-2").or_default().push(check(
+        "E2 cannot start while its authoritative journal is offline",
+        refused(
+            e2.journal_result(pending.dedup_key()?, JournalResult::Unavailable),
+            Outcome::JournalUnavailable,
+        ) && e2.start_call(&ek, &checks, now).is_err(),
+    ));
     machine.journal_result(event.dedup_key()?, JournalResult::DurableApplied)?;
+    let mut discarded = machine.clone();
+    results.entry("H-FED-1").or_default().push(check(
+        "post-anchor E3 is outcome-unknown and refuses an actual retry",
+        discarded.reconcile_succession(Seq(3), anchor, &ek) == Some(RecoveryAction::Reconcile)
+            && discarded.state() == AttemptState::OutcomeUnknown
+            && refused(
+                discarded.start_call(&ek, &checks, now),
+                Outcome::OutcomeUnknown {
+                    reason: Some(rtk_types::UnknownReason::EvidenceGap),
+                },
+            )
+            && machine.reconcile_succession(Seq(1), anchor, &ek).is_none(),
+    ));
     machine.start_call(&ek, &checks, now)?;
     let outcome = machine.observe(ExternalResult::Ambiguous, Some(Seq(2)), now)?;
     let event = machine.record_outcome(Signed::sign(outcome, key)?, &binding, &checks, now)?;
@@ -703,113 +772,6 @@ fn effect_cases(
             "asynchronous failover cannot claim E1",
             refused(e1.classification(), Outcome::CapabilityAbsent),
         )],
-    );
-    Ok(())
-}
-fn disclosure_cases(
-    results: &mut Results,
-    rng: &mut SeededRng,
-    now: Timestamp,
-    key: &SigningKey,
-) -> Result<(), Error> {
-    use rtk_labels::{
-        labels::{LabelHistory, Position},
-        ledger::JournalAppend,
-    };
-    use rtk_proto::{
-        ArgsCommitment, AttemptEvent, AttemptRecord, DisclosedObject, DisclosureIntent,
-        DisclosurePath, DisclosureState, EvidenceEvent, LedgerId, RecipientClass,
-    };
-    let ek = EffectKey::generate(rng);
-    let id = EffectId::from_bytes([2; 32]);
-    let attempt = AttemptId::from_bytes([2; 16]);
-    let ledger = LedgerId([2; 16]);
-    let record = Signed::sign(
-        AttemptRecord {
-            attempt_id: attempt,
-            effect_id: id,
-            request_id: request(),
-            claim_generation: Generation(1),
-            effect_class: EffectClass::E3,
-            executor: d(1),
-            time: now,
-            disclosure_ref: Some(ledger),
-            args_commitment: ArgsCommitment(rtk_crypto::args_commitment(
-                &ek,
-                "disclose",
-                &false,
-                &space(),
-                &id,
-            )?),
-        },
-        key,
-    )?;
-    let intent = Signed::sign(
-        DisclosureIntent {
-            ledger_id: ledger,
-            attempt_id: attempt,
-            space: space(),
-            object: DisclosedObject::Message(message()),
-            path: DisclosurePath::Webhook,
-            recipient_class: RecipientClass::NamedSink,
-            host_operated: true,
-            actor: d(1),
-            time: now,
-            expiry: None,
-        },
-        key,
-    )?;
-    let event = AttemptEvent::new(record, Some(intent), BTreeSet::new())?;
-    let mut input = label_input(now);
-    input.host_readable_exports_enabled = true;
-    let mut history = LabelHistory::new();
-    history.advance(
-        Position {
-            epoch: rtk_labels::Epoch(1),
-            seq: Seq(1),
-        },
-        Generation(1),
-        &input,
-        now,
-    )?;
-    let mut live = rtk_labels::DisclosureLedger::new(space());
-    let authorized = live.authorize_intent(
-        event.clone(),
-        &key.verifying_key(),
-        &history,
-        Generation(1),
-        now,
-        None,
-    )?;
-    let no_ack = refused(
-        live.apply(authorized.clone(), JournalAppend::Unavailable),
-        Outcome::JournalUnavailable,
-    ) && live.entry(ledger).is_none();
-    live.apply(
-        authorized,
-        JournalAppend::Durable {
-            position: Seq(1),
-            independent: true,
-        },
-    )?;
-    let mut restored = rtk_labels::DisclosureLedger::new(space());
-    restored.replay(
-        EvidenceEvent::Attempt(Box::new(event)),
-        Seq(1),
-        &mut history,
-    )?;
-    results.entry("H-ADM-5").or_default().push(check("durable disclosure creates exposure mark", history.exposures().iter().any(|e| matches!(e, rtk_labels::labels::ExposureRecord::Mark(mark) if mark.ledger == ledger && mark.possible))));
-    results.insert(
-        "H-EFF-8",
-        vec![
-            check("intent and attempt share durable append", no_ack),
-            check(
-                "crash leaves possible exposure",
-                restored
-                    .entry(ledger)
-                    .is_some_and(|e| e.state() == DisclosureState::Possible),
-            ),
-        ],
     );
     Ok(())
 }

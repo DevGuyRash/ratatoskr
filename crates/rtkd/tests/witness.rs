@@ -1,5 +1,5 @@
 //! Dedicated TLS witness pins and co-signed heads survive restart (PRD §7.6; spec 05 §7.6).
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_kt::{
     CheckpointNote, Cosignature, IndependenceStatement, LogHead, NoteRole, TransparencySigningKey,
@@ -38,7 +38,7 @@ async fn call(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tls_witness_persists_log_pins_and_actual_cosigned_checkpoints_after_role_restart() {
-    let state = tempfile::tempdir().unwrap();
+    let state = rtk_testkit::private_tempdir().unwrap();
     let public = rtkd_core::roles::witness_public_key(state.path(), "runtime-witness")
         .await
         .unwrap();
@@ -49,13 +49,7 @@ async fn tls_witness_persists_log_pins_and_actual_cosigned_checkpoints_after_rol
     let origin = format!("https://{address}");
     let ca = rtk_testkit::TestCa::new();
     let certificate = ca.issue_localhost();
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut key = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(directory.join("tls-key.der"))
-        .unwrap();
+    let mut key = rtk_crypto::private_fs::create(directory.join("tls-key.der")).unwrap();
     key.write_all(certificate.key_der().secret_der()).unwrap();
     key.sync_all().unwrap();
     drop(key);

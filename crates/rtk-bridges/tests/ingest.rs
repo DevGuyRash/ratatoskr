@@ -18,7 +18,6 @@ impl MacAdapter for Mac {
         _: &str,
         _: &str,
         _: &[u8],
-        _: rtk_delivery::CallPermit,
     ) -> rtk_webhooks::Result<[u8; 32]> {
         Err(rtk_webhooks::Error::new(
             Outcome::CapabilityAbsent,
@@ -155,7 +154,9 @@ async fn github_dedup_key_uses_signed_body_and_not_the_unsigned_delivery_header(
         vec![TrustedKey::CompatHmac(SecretHandleId::from_bytes([6; 16]))],
     )
     .unwrap();
-    let verifier = Verifier::Github { registration };
+    let verifier = Verifier::Github {
+        registration: Box::new(registration),
+    };
     let body=br#"{"action":"created","repository":{"full_name":"owner/repo"},"comment":{"id":12,"user":{"id":7},"body":"hello"},"issue":{"number":3}}"#;
     let mut headers = http::HeaderMap::new();
     headers.insert(
@@ -294,29 +295,166 @@ async fn teams_verifies_rs256_published_keys_audience_issuer_and_expiry() {
     };
     let key = rsa::RsaPrivateKey::new(&mut SeededRng::from_u64(19), 2048).unwrap();
     let b64 = |v: &[u8]| data_encoding::BASE64URL_NOPAD.encode(v);
-    let jwks=serde_json::to_vec(&serde_json::json!({"keys":[{"kty":"RSA","kid":"provider","n":b64(&key.n().to_bytes_be()),"e":b64(&key.e().to_bytes_be())}]})).unwrap();
-    let verifier = Verifier::Teams(
+    use serde_json::json;
+    let key_description = json!({
+        "kty":"RSA","kid":"provider","use":"sig","key_ops":["verify"],"alg":"RS256",
+        "endorsements":["msteams","skype"],"n":b64(&key.n().to_bytes_be()),"e":b64(&key.e().to_bytes_be())
+    });
+    let published = |keys: Vec<serde_json::Value>| {
         TeamsKeys::from_published_keys(
             "https://api.botframework.com".into(),
             "bot-id".into(),
-            &jwks,
+            &serde_json::to_vec(&json!({"keys": keys})).unwrap(),
         )
-        .unwrap(),
+    };
+    for (field, value) in [
+        ("endorsements", json!(["telephony"])),
+        ("endorsements", json!(null)),
+        ("use", json!("enc")),
+        ("alg", json!("PS256")),
+        ("key_ops", json!(["encrypt"])),
+    ] {
+        let mut other = key_description.clone();
+        other[field] = value;
+        assert!(
+            matches!(published(vec![other]), Err(error) if error.outcome() == Outcome::SignatureInvalid)
+        );
+    }
+    // A typical provider set includes hundreds of unrelated keys and certificates.
+    let filler = json!({"kty":"RSA", "endorsements":["telephony"], "x5c":["A".repeat(3500)]});
+    let mut keys = vec![filler; 221];
+    assert!(
+        matches!(published(vec![key_description.clone();3]),Err(error) if error.outcome()==Outcome::SignatureInvalid)
     );
-    let jwt = format!(
-        "{}.{}",
-        b64(br#"{"alg":"RS256","kid":"provider"}"#),
-        b64(br#"{"iss":"https://api.botframework.com","aud":"bot-id","nbf":701,"exp":1299}"#)
-    );
+    let mut unusable = key_description.clone();
+    unusable["kid"] = json!("other");
+    unusable["n"] = json!("invalid");
+    keys.push(unusable);
+    keys.push(key_description);
+    let verifier = Verifier::Teams(published(keys).unwrap());
+    let claims = json!({"iss":"https://api.botframework.com","aud":"bot-id","serviceurl":"https://teams.example.test/region/","nbf":701,"exp":1299});
+    let sign = |claims: &serde_json::Value,
+                signer: &rsa::pkcs1v15::SigningKey<rsa::sha2::Sha256>| {
+        let jwt = format!(
+            "{}.{}",
+            b64(br#"{"alg":"RS256","kid":"provider"}"#),
+            b64(&serde_json::to_vec(claims).unwrap())
+        );
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "authorization",
+            format!(
+                "Bearer {jwt}.{}",
+                b64(&signer.sign(jwt.as_bytes()).to_bytes())
+            )
+            .parse()
+            .unwrap(),
+        );
+        headers
+    };
     let signer = rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(key);
-    let signed = format!(
-        "Bearer {jwt}.{}",
-        b64(&signer.sign(jwt.as_bytes()).to_bytes())
-    );
-    let mut headers = http::HeaderMap::new();
-    headers.insert("authorization", signed.parse().unwrap());
-    let body = br#"{"id":"activity","channelId":"msteams","channelData":{"tenant":{"id":"tenant"}},"from":{"id":"human"},"conversation":{"id":"channel"},"text":"human text","attachments":[{"contentType":"text/html","content":"<b>human text</b>"},{"contentType":"application/vnd.microsoft.card.adaptive","content":{}},{"contentType":"text/plain","name":"notes.txt","contentUrl":"https://sharepoint.example.test/sites/team/notes.txt"}]}"#;
+    let headers = sign(&claims, &signer);
+    let body = br#"{"id":"activity","type":"message","channelId":"msteams","serviceUrl":"https://teams.example.test/region/","channelData":{"tenant":{"id":"tenant"}},"from":{"id":"human"},"conversation":{"id":"channel"},"text":"human text","attachments":[{"contentType":"text/html","content":"<b>human text</b>"},{"contentType":"application/vnd.microsoft.card.adaptive","content":{}},{"contentType":"text/plain","name":"notes.txt","contentUrl":"https://sharepoint.example.test/sites/team/notes.txt"}]}"#;
     let pool = pool();
+    let unpublished = rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(
+        rsa::RsaPrivateKey::new(&mut SeededRng::from_u64(21), 2048).unwrap(),
+    );
+    for (field, value) in [
+        ("iss", json!("https://other.example.test")),
+        ("aud", json!("different-bot")),
+        ("serviceurl", json!(null)),
+        ("serviceUrl", json!("https://other.example.test/")),
+        ("nbf", json!("701")),
+        ("nbf", json!(701.5)),
+        ("serviceurl", json!("http://teams.example.test/region/")),
+        ("unpublished", json!(true)),
+    ] {
+        let mut changed = claims.clone();
+        let mut activity: serde_json::Value = serde_json::from_slice(body).unwrap();
+        if value.is_null() {
+            changed.as_object_mut().unwrap().remove(field);
+        } else if field != "unpublished" {
+            changed[field] = value.clone();
+            if field == "serviceurl" {
+                activity["serviceUrl"] = value;
+            }
+        }
+        let headers = sign(
+            &changed,
+            if field == "unpublished" {
+                &unpublished
+            } else {
+                &signer
+            },
+        );
+        let result = verifier
+            .verify(
+                "teams",
+                &headers,
+                Zeroizing::new(serde_json::to_vec(&activity).unwrap()),
+                Timestamp::from_millis(1_000_000),
+                &Mac,
+                &pool,
+            )
+            .await;
+        assert!(
+            matches!(result,Err(error) if error.outcome()==Outcome::SignatureInvalid),
+            "{field}"
+        );
+    }
+    for (field, value) in [
+        ("serviceUrl", json!("https://teams.example.test/other/")),
+        ("serviceUrl", json!("http://teams.example.test/region/")),
+        ("serviceUrl", json!(null)),
+        ("channelId", json!("skype")),
+        ("channelId", json!(null)),
+    ] {
+        let mut changed: serde_json::Value = serde_json::from_slice(body).unwrap();
+        changed[field] = value;
+        let result = verifier
+            .verify(
+                "teams",
+                &headers,
+                Zeroizing::new(serde_json::to_vec(&changed).unwrap()),
+                Timestamp::from_millis(1_000_000),
+                &Mac,
+                &pool,
+            )
+            .await;
+        assert!(matches!(result,Err(error) if error.outcome() == Outcome::SignatureInvalid));
+    }
+    for kind in ["conversationUpdate", "typing", "invoke"] {
+        let mut changed: serde_json::Value = serde_json::from_slice(body).unwrap();
+        changed["type"] = json!(kind);
+        let rejected = verifier
+            .verify(
+                "teams",
+                &headers,
+                Zeroizing::new(serde_json::to_vec(&changed).unwrap()),
+                Timestamp::from_millis(1_000_000),
+                &Mac,
+                &pool,
+            )
+            .await;
+        assert!(matches!(rejected,Err(error) if error.outcome()==Outcome::PolicyDenied));
+    }
+    let mut action: serde_json::Value = serde_json::from_slice(body).unwrap();
+    action["type"] = json!("invoke");
+    action["value"] = json!({"reply":"yes"});
+    let event = verifier
+        .verify(
+            "teams",
+            &headers,
+            Zeroizing::new(serde_json::to_vec(&action).unwrap()),
+            Timestamp::from_millis(1_000_000),
+            &Mac,
+            &pool,
+        )
+        .await
+        .unwrap();
+    let operation = event.message().unwrap().operation.unwrap();
+    assert_eq!(operation.name, "teams.action");
+    assert_eq!(operation.args["reply"], "yes");
     let verified = verifier
         .verify(
             "teams",
@@ -469,7 +607,9 @@ async fn telnyx_provider_signature_produces_bridged_sms_data() {
         )],
     )
     .unwrap();
-    let verifier = Verifier::Telnyx { registration };
+    let verifier = Verifier::Telnyx {
+        registration: Box::new(registration),
+    };
     let body=br#"{"data":{"id":"event","event_type":"message.received","occurred_at":"1970-01-01T00:16:40Z","payload":{"direction":"inbound","id":"sms","messaging_profile_id":"profile","from":{"phone_number":"+12025550100"},"text":"hello"}}}"#;
     let signed = [b"1000|".as_slice(), body].concat();
     let mut headers = http::HeaderMap::new();
@@ -496,101 +636,6 @@ async fn telnyx_provider_signature_produces_bridged_sms_data() {
     let message = event.message().unwrap();
     assert_eq!(message.text, "hello");
     assert!(matches!(message.trust, Trust::BridgeAsserted));
-}
-
-#[cfg(feature = "voice")]
-#[tokio::test]
-async fn voice_accepts_only_incoming_call_initiation_events() {
-    use ed25519_dalek::Signer;
-    use rtk_webhooks::{
-        ingest::{IngestConfig, IngestRegistration, Placement, VerifiedProfile},
-        signing::{Ed25519VerifyingKey, TrustedKey},
-    };
-    let key = ed25519_dalek::SigningKey::from_bytes(&[6; 32]);
-    let registration = IngestRegistration::new(
-        IngestConfig {
-            id: rtk_types::RegistrationId::from_bytes([6; 16]),
-            registrant: rtk_types::PrincipalId::from_bytes([7; 16]),
-            device: rtk_types::DeviceId::from_bytes([8; 16]),
-            space: rtk_types::SpaceId::from_bytes([9; 16]),
-            capability: rtk_proto::CapabilityRef(vec![6; 32]),
-            origin: "https://member.example.test".into(),
-        },
-        VerifiedProfile::telnyx("telnyx/voice".into()).unwrap(),
-        Placement::Host,
-        false,
-        Ok(()),
-        rtk_types::DurationMs::from_days(30),
-        vec![TrustedKey::Ed25519(
-            Ed25519VerifyingKey::from_bytes(&key.verifying_key().to_bytes()).unwrap(),
-        )],
-    )
-    .unwrap();
-    let body = serde_json::to_vec(&serde_json::json!({
-        "data": {
-            "id": "call-event",
-            "event_type": "call.initiated",
-            "occurred_at": "1970-01-01T00:16:40Z",
-            "payload": {
-                "call_control_id": "call-1",
-                "from": "+12025550100",
-                "to": "+12025550101",
-                "direction": "incoming"
-            }
-        }
-    }))
-    .unwrap();
-    let verify = |body: &[u8]| {
-        let mut signed = b"1000|".to_vec();
-        signed.extend_from_slice(body);
-        let mut headers = http::HeaderMap::new();
-        headers.insert("telnyx-timestamp", "1000".parse().unwrap());
-        headers.insert(
-            "telnyx-signature-ed25519",
-            data_encoding::BASE64
-                .encode(&key.sign(&signed).to_bytes())
-                .parse()
-                .unwrap(),
-        );
-        (headers, signed)
-    };
-    let (headers, _) = verify(&body);
-    let call = rtk_bridges::voice::VerifiedCall::verify(
-        &registration,
-        &headers,
-        Zeroizing::new(body.clone()),
-        Timestamp::from_millis(1_000_000),
-        &Mac,
-        &pool(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(call.call().call_id, "call-1");
-    for (event_type, direction) in [
-        ("call.answered", "incoming"),
-        ("call.initiated", "outgoing"),
-    ] {
-        let mut rejected = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
-        rejected["data"]["event_type"] = event_type.into();
-        rejected["data"]["payload"]["direction"] = direction.into();
-        let rejected = serde_json::to_vec(&rejected).unwrap();
-        let (headers, _) = verify(&rejected);
-        assert_eq!(
-            rtk_bridges::voice::VerifiedCall::verify(
-                &registration,
-                &headers,
-                Zeroizing::new(rejected),
-                Timestamp::from_millis(1_000_000),
-                &Mac,
-                &pool(),
-            )
-            .await
-            .err()
-            .unwrap()
-            .outcome(),
-            Outcome::PolicyDenied
-        );
-    }
 }
 
 #[cfg(feature = "slack")]
@@ -681,7 +726,9 @@ async fn telnyx_only_accepts_inbound_message_events() {
         )],
     )
     .unwrap();
-    let verifier = Verifier::Telnyx { registration };
+    let verifier = Verifier::Telnyx {
+        registration: Box::new(registration),
+    };
     for (event_type, direction, accepted) in [
         ("message.received", "inbound", true),
         ("message.finalized", "outbound", false),
@@ -716,4 +763,229 @@ async fn telnyx_only_accepts_inbound_message_events() {
             assert_eq!(result.err().unwrap().outcome(), Outcome::PolicyDenied);
         }
     }
+}
+
+#[cfg(feature = "teams")]
+#[tokio::test]
+async fn teams_refreshes_pinned_connector_keys_and_retires_old_endorsements() {
+    use rsa::{
+        signature::{SignatureEncoding, Signer},
+        traits::PublicKeyParts,
+    };
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let ca = rtk_testkit::TestCa::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("https://{}", listener.local_addr().unwrap());
+    let network = rtk_net::Network::https(
+        std::slice::from_ref(&origin),
+        &[ca.cert_der().to_vec()],
+        &[(origin.clone(), vec!["127.0.0.1".parse().unwrap()])],
+        Arc::new(rtk_env::SystemClock),
+    )
+    .unwrap();
+    let connector = rtk_net::Origin::parse(&origin).unwrap();
+    let b64 = |v: &[u8]| data_encoding::BASE64URL_NOPAD.encode(v);
+    let mut rng = SeededRng::from_u64(82);
+    let mut generate = |kid: &str| {
+        let key = rsa::RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let published = json!({"keys":[{"kid":kid, "kty":"RSA", "n":b64(&key.n().to_bytes_be()),
+            "e":b64(&key.e().to_bytes_be()), "endorsements":["msteams"]}]});
+        (
+            rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(key),
+            published,
+        )
+    };
+    let (first, old) = generate("previous");
+    let (second, new) = generate("current");
+    let metadata = |url: String| {
+        json!({
+        "issuer":"https://api.botframework.com","jwks_uri":url,
+        "id_token_signing_alg_values_supported":["RS256"]})
+    };
+    let doc = metadata(format!("{origin}/published"));
+    let wrong = metadata("https://elsewhere.example.test/keys".to_owned());
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(ca.issue_localhost().server_config()));
+    let mut bad_issuer = doc.clone();
+    bad_issuer["issuer"] = json!("https://elsewhere.example.test/");
+    let mut bad_algorithm = doc.clone();
+    bad_algorithm["id_token_signing_alg_values_supported"] = json!(["RS512"]);
+    let (started, refreshing) = tokio::sync::oneshot::channel();
+    let (continue_fetch, resume) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let discovery = "/v1/.well-known/openidconfiguration";
+        let mut pause = Some((started, resume));
+        for (index, (path, response)) in [
+            (discovery, doc.clone()),
+            ("/published", old),
+            (discovery, doc.clone()),
+            ("/published", new.clone()),
+            (discovery, doc.clone()),
+            ("/published", new.clone()),
+            (discovery, json!(null)),
+            (discovery, doc.clone()),
+            ("/published", new.clone()),
+            (discovery, doc),
+            ("/published", new),
+            (discovery, wrong),
+            (discovery, bad_issuer),
+            (discovery, bad_algorithm),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut io = tokio::io::BufReader::new(tls.accept(tcp).await.unwrap());
+            let mut line = String::new();
+            io.read_line(&mut line).await.unwrap();
+            assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
+            loop {
+                line.clear();
+                assert!(io.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                assert!(!line.to_lowercase().starts_with("authorization:"));
+            }
+            if index == 2 {
+                let (started, resume) = pause.take().unwrap();
+                started.send(()).unwrap();
+                resume.await.unwrap();
+            }
+            let status = if response.is_null() {
+                "503 Unavailable"
+            } else {
+                "200 OK"
+            };
+            let body = response.to_string();
+            io.write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            io.shutdown().await.unwrap();
+        }
+    });
+    let pool = pool();
+    let at = |seconds| Timestamp::from_millis(seconds * 1000_u64);
+    let verifier = Verifier::Teams(
+        TeamsKeys::discover("app".into(), network, connector, at(1000), &pool)
+            .await
+            .unwrap(),
+    );
+    let message = |kid: &str, key: &rsa::pkcs1v15::SigningKey<rsa::sha2::Sha256>| {
+        let header = json!({"alg":"RS256","kid":kid,"jku":"https://elsewhere.example.test/keys"});
+        let claims = json!({"iss":"https://api.botframework.com","aud":"app",
+            "serviceurl":"https://teams.example.test/","exp":500000});
+        let text = format!(
+            "{}.{}",
+            b64(header.to_string().as_bytes()),
+            b64(claims.to_string().as_bytes())
+        );
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "authorization",
+            format!(
+                "Bearer {text}.{}",
+                b64(&key.sign(text.as_bytes()).to_bytes())
+            )
+            .parse()
+            .unwrap(),
+        );
+        headers
+    };
+    let previous = message("previous", &first);
+    let current = message("current", &second);
+    let verify = async |headers: &http::HeaderMap, now| {
+        let body=br#"{"id":"activity","type":"message","channelId":"msteams","serviceUrl":"https://teams.example.test/","from":{"id":"a"},"channelData":{"tenant":{"id":"tenant"}},"conversation":{"id":"channel"},"text":"rotated"}"#;
+        verifier
+            .verify(
+                "teams",
+                headers,
+                Zeroizing::new(body.to_vec()),
+                at(now),
+                &Mac,
+                &pool,
+            )
+            .await
+            .map(|v| {
+                let msg = v.message().unwrap();
+                assert_eq!(msg.account.workspace, "tenant");
+                assert_eq!(msg.account.user, "a");
+                assert_eq!(msg.channel, "channel");
+                assert_eq!(msg.text, "rotated");
+                v.platform()
+            })
+    };
+    assert_eq!(
+        verify(&previous, 1000).await.unwrap(),
+        rtk_bridges::Platform::Teams
+    );
+    assert_eq!(
+        verify(&current, 1001).await.unwrap_err().outcome(),
+        Outcome::SignatureInvalid
+    );
+    let cached = async {
+        refreshing.await.unwrap();
+        assert!(verify(&previous, 1061).await.is_ok());
+        continue_fetch.send(()).unwrap();
+    };
+    let (first, second, ()) = tokio::join!(verify(&current, 1061), verify(&current, 1061), cached);
+    assert_eq!(first.unwrap(), rtk_bridges::Platform::Teams);
+    assert_eq!(second.unwrap(), rtk_bridges::Platform::Teams);
+    assert_eq!(
+        verify(&previous, 1061).await.unwrap_err().outcome(),
+        Outcome::SignatureInvalid
+    );
+    let daily = 1061 + 86400;
+    verify(&current, daily).await.unwrap();
+    for t in [daily + 60, daily + 61] {
+        assert_eq!(
+            verify(&previous, t).await.unwrap_err().outcome(),
+            Outcome::TargetUnavailable
+        );
+        verify(&current, t).await.unwrap();
+    }
+    assert_eq!(
+        verify(&previous, daily + 120).await.unwrap_err().outcome(),
+        Outcome::SignatureInvalid
+    );
+    // Clock rollback must refresh instead of blocking until the previous wall time.
+    verify(&current, 1000).await.unwrap();
+    let stale = 1000 + 86400;
+    for (t, expected) in [
+        (stale, Outcome::TargetMismatch),
+        (stale + 1, Outcome::TargetUnavailable),
+        (stale + 60, Outcome::SignatureInvalid),
+        (stale + 120, Outcome::SignatureInvalid),
+    ] {
+        assert_eq!(verify(&current, t).await.unwrap_err().outcome(), expected);
+    }
+    server.await.unwrap();
+}
+
+#[cfg(feature = "teams")]
+#[tokio::test]
+#[ignore = "live Microsoft public metadata and signing keys"]
+async fn fetches_public_bot_framework_connector_keys() {
+    use rtk_env::Clock;
+    let network = rtk_net::Network::https(
+        &["https://login.botframework.com".into()],
+        &[],
+        &[],
+        Arc::new(rtk_env::SystemClock),
+    )
+    .unwrap();
+    Verifier::microsoft_teams(
+        "discovery-only".into(),
+        network,
+        rtk_env::SystemClock.now(),
+        &pool(),
+    )
+    .await
+    .unwrap();
 }

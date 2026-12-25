@@ -1,14 +1,21 @@
 //! Signed member declarations, sequenced growth holds, and standing paths (PRD §7.5, §3.5).
 use crate::{Compose, Endpoint, OutboxId, Result, SdkError, endpoint::Ctx};
 use rtk_labels::inventory::{
-    DestinationId, EgressDeclaration, OrgEgressAttestation, SequencedDeclaration,
+    DestinationId, DestinationKind, EgressDeclaration, OrgEgressAttestation, Placement,
+    SequencedDeclaration,
 };
 use rtk_proto::{ControlPayload, Payload, Signed};
 use rtk_types::{DeviceId, HasOutcome, Outcome, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 const HOLD: &str = "egress-growth-hold";
+/// The declaration this device will join a space with, by space.
+const PREPARED: &str = "prepared-join-egress";
+/// The room's notice of a link its creator made (§13.5).
+pub(crate) const LINK_CREATED: &str = "link-created";
 pub(crate) const REATTEST: &str = "rtk-sdk.admission-reattest";
+/// A member's human took note of new destinations before it sends on.
+pub(crate) const ACKNOWLEDGED_CONTROL: &str = "rtk-sdk.egress-growth-acknowledged";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EgressGrowth {
     pub member: rtk_types::PrincipalId,
@@ -20,6 +27,8 @@ pub struct EgressGrowth {
 pub struct StandingPath {
     pub id: rtk_labels::ledger::ExportedObjectId,
     pub destination: Option<rtk_labels::inventory::Destination>,
+    /// Always `None`, and ignored: a join link is part of the space's state
+    /// (`docs/notes/join-links.md`). It stays so that paths stored before keep their bytes.
     pub join: Option<rtk_labels::labels::JoinPath>,
     pub expires: rtk_types::Timestamp,
     pub revoked: bool,
@@ -46,7 +55,9 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
         let key = device.certificate.statement.device_key;
         // Assurance is recomputed from authenticated org posture, never from a stored label.
         let org = member.credential.statement.org;
-        let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, d.device, ctx.now)?;
+        // A locally enforced egress policy is the org's to declare (§7.5): what the device says of
+        // its own class does not establish one.
+        let posture = crate::posture::declared(ctx.tx, &ctx.inner.trust, d.device, ctx.now)?;
         let attestation: Option<Signed<OrgEgressAttestation>> = ctx.tx.get(
             "egress-org-attestation",
             &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),
@@ -117,7 +128,9 @@ pub(crate) fn check_publication(
     let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, d.member, d.device)?;
     let verified =
         SequencedDeclaration::verify(declaration.clone(), &key, Seq(0), None).map_err(error)?;
-    if d.space != space || d.policy_generation != record.policy.generation || d.issued_at > ctx.now
+    if d.space != space
+        || d.policy_generation != record.policy.generation
+        || d.issued_at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
     {
         return Err(Outcome::PolicyInputStale.into());
     }
@@ -199,10 +212,20 @@ pub(crate) fn applied(
 }
 pub(crate) fn check_send(ctx: &mut Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<()> {
     // Control traffic must still sequence declarations and confirmations while content is held.
-    if !matches!(payload, Payload::Control(_)) && ctx.tx.exists(HOLD, space.as_bytes())? {
-        return Err(SdkError::CeremonyRequired(hold_proposal(ctx, space)?));
+    if !matches!(payload, Payload::Control(_))
+        && let Some(proposal) = hold(ctx, space)?
+    {
+        return Err(SdkError::CeremonyRequired(proposal));
     }
     Ok(())
+}
+/// The proposal whose confirmation releases content held by a growth of declared destinations.
+pub(crate) fn hold(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<rtk_types::ProposalId>> {
+    if ctx.tx.exists(HOLD, space.as_bytes())? {
+        hold_proposal(ctx, space).map(Some)
+    } else {
+        Ok(None)
+    }
 }
 pub(crate) fn hold_proposal(ctx: &Ctx<'_>, space: SpaceId) -> Result<rtk_types::ProposalId> {
     let growth: EgressGrowth = ctx
@@ -232,7 +255,6 @@ pub(crate) fn standing(
     space: SpaceId,
     host: &BTreeSet<rtk_types::OperatingParty>,
 ) -> Result<(Vec<rtk_labels::labels::JoinPath>, Vec<String>)> {
-    let mut joins = Vec::new();
     let mut paths = Vec::new();
     for (_, path) in ctx
         .tx
@@ -240,9 +262,6 @@ pub(crate) fn standing(
     {
         if path.revoked || ctx.now >= path.expires {
             continue;
-        }
-        if let Some(join) = path.join {
-            joins.push(join);
         }
         if path
             .destination
@@ -252,6 +271,10 @@ pub(crate) fn standing(
             paths.push(path.description);
         }
     }
+    let policy = crate::space::find(ctx.tx, space)?.map(|record| record.policy);
+    let joins = policy.map_or_else(Vec::new, |policy| {
+        crate::join_link::label_paths(&policy, ctx.now)
+    });
     Ok((joins, paths))
 }
 impl Endpoint {
@@ -263,7 +286,7 @@ impl Endpoint {
         org: Option<Signed<OrgEgressAttestation>>,
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            crate::facts::require_fresh_in(ctx, declaration.space)?;
             if declaration.member != ctx.principal()? || declaration.device != ctx.inner.device {
                 return Err(Outcome::PolicyDenied.into());
             }
@@ -326,7 +349,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             crate::space::require_sendable(&record)?;
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            crate::facts::require_fresh_in(ctx, space)?;
             let declaration = declarations(ctx, space)?
                 .into_iter()
                 .find(|d| d.declaration().device == ctx.inner.device)
@@ -362,9 +385,9 @@ impl Endpoint {
     }
     pub async fn reattest_admission(&self, space: SpaceId, device: DeviceId) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            crate::facts::require_fresh_in(ctx, space)?;
             let record = crate::space::load(ctx.tx, space)?;
-            if !record.policy.holds(ctx.principal()?, "invite") {
+            if !record.policy.holds_at(ctx.principal()?, "invite", ctx.now) {
                 return Err(Outcome::PolicyDenied.into());
             }
             let snapshot = crate::endpoint::with_mls_read(ctx, |p, v| {
@@ -440,7 +463,7 @@ pub(crate) fn apply_reattestation(
         .reattest(
             signed.clone(),
             &key,
-            record.policy.holds(sender, "invite"),
+            record.policy.holds_at(sender, "invite", ctx.now),
             space,
             r.device,
         )
@@ -467,15 +490,63 @@ impl Endpoint {
                 None,
             )
             .map_err(error)?;
-            ctx.tx.put(
-                "prepared-join-egress",
-                signed.statement.space.as_bytes(),
-                &signed,
-            )
+            ctx.tx
+                .put(PREPARED, signed.statement.space.as_bytes(), &signed)
+        })
+        .await
+    }
+
+    /// Whether this service has to leave `space`, now that it runs at `placement` (§3.4 path 4,
+    /// §3.5, §13.6). It has to when the placement is on the host's side, the space does not let it
+    /// tell the members so, and either the host must not read the space at all or the members were
+    /// told that it runs somewhere else: the space's label would rest on that. Who the host is
+    /// comes from the space's policy and the broker's signed statements. What a member says about
+    /// the host counts for labels, but must not let it put another member out.
+    pub async fn must_leave_for_placement(
+        &self,
+        space: SpaceId,
+        placement: Placement,
+    ) -> Result<bool> {
+        self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            let host = crate::label_state::stated_host_parties(ctx, space, &record.policy)?;
+            if !placement.host_operated(&host)
+                || crate::space::host_export_for(&record, ctx.principal()?).is_ok()
+            {
+                return Ok(false);
+            }
+            let device = ctx.inner.device;
+            let published = crate::gateway_inventory::records(ctx, space)?
+                .into_iter()
+                .map(|inventory| inventory.statement.declaration.statement)
+                .find(|declaration| declaration.device == device);
+            let told = match published {
+                Some(declaration) => runs_at(&declaration, &placement),
+                None => prepared_at(ctx, space, &placement)?,
+            };
+            let kept_from_host =
+                record.policy.policy.min_label == rtk_types::ConfidentialityLabel::HostConfidential;
+            Ok(kept_from_host || !told)
         })
         .await
     }
 }
+
+/// Whether `declaration` says that its gateway runs at `placement`.
+fn runs_at(declaration: &EgressDeclaration, placement: &Placement) -> bool {
+    declaration.destinations.iter().any(|destination| {
+        destination.kind == DestinationKind::Gateway && destination.placement == *placement
+    })
+}
+
+/// Whether this gateway's request to join `space` said that it runs at `placement`.
+pub(crate) fn prepared_at(ctx: &Ctx<'_>, space: SpaceId, placement: &Placement) -> Result<bool> {
+    Ok(ctx
+        .tx
+        .get::<Signed<EgressDeclaration>>(PREPARED, space.as_bytes())?
+        .is_some_and(|prepared| runs_at(&prepared.statement, placement)))
+}
+
 pub(crate) fn check_join_declaration(
     declaration: Option<&Signed<EgressDeclaration>>,
     certificate: &rtk_proto::DeviceCertificate,
@@ -483,8 +554,18 @@ pub(crate) fn check_join_declaration(
     policy: &crate::SpacePolicy,
     now: rtk_types::Timestamp,
 ) -> Result<()> {
+    let host_confidential =
+        policy.policy.min_label == rtk_types::ConfidentialityLabel::HostConfidential;
     let Some(declaration) = declaration else {
-        return if policy.labels.approved_destinations.is_some() {
+        // A service that somebody operates and that declares no operator and infrastructure
+        // counts as host-operated (§3.4 path 4).
+        let undeclared_service = matches!(
+            certificate.key_custody,
+            rtk_types::KeyCustody::OperatedBy(_)
+        );
+        return if policy.labels.approved_destinations.is_some()
+            || (host_confidential && undeclared_service)
+        {
             Err(Outcome::NotAdmitted.into())
         } else {
             Ok(())
@@ -501,7 +582,8 @@ pub(crate) fn check_join_declaration(
     let verified =
         SequencedDeclaration::verify(declaration.clone(), &certificate.device_key, Seq(0), None)
             .map_err(error)?;
-    if verified.freshness(policy.generation, now)
+    // The newcomer dated it by its own clock, which may be a little ahead.
+    if verified.freshness(policy.generation, now.max(d.issued_at))
         != rtk_labels::inventory::DeclarationFreshness::Current
     {
         return Err(Outcome::PolicyInputStale.into());
@@ -509,7 +591,7 @@ pub(crate) fn check_join_declaration(
     if let Some(approved) = &policy.labels.approved_destinations {
         verified.check_admission(approved).map_err(error)?;
     }
-    if policy.policy.min_label == rtk_types::ConfidentialityLabel::HostConfidential
+    if host_confidential
         && d.destinations
             .iter()
             .any(|d| d.placement.host_operated(&policy.labels.host_parties))
@@ -519,9 +601,61 @@ pub(crate) fn check_join_declaration(
     Ok(())
 }
 
+/// What the endpoint that admits, and the one that joins, refuse beyond [`check_join_declaration`]:
+/// a destination of a host party that the space's sequenced policy does not name but this
+/// endpoint knows, from the broker's operator statement above all (§3.4 path 4, §3.8). The other
+/// members judge an Add by the sequenced policy alone, so that they all judge it alike.
+pub(crate) fn check_host_operated(
+    ctx: &Ctx<'_>,
+    declaration: Option<&Signed<EgressDeclaration>>,
+    space: SpaceId,
+    policy: &crate::SpacePolicy,
+) -> Result<()> {
+    if policy.policy.min_label != rtk_types::ConfidentialityLabel::HostConfidential {
+        return Ok(());
+    }
+    let host = crate::label_state::host_parties(ctx, space, policy)?;
+    if declaration.is_some_and(|declaration| {
+        declaration
+            .statement
+            .destinations
+            .iter()
+            .any(|destination| destination.placement.host_operated(&host))
+    }) {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    Ok(())
+}
+
+/// The declaration this device prepared for joining `invitation`'s space, signed for the policy
+/// generation the invitation names: whoever asks to join cannot know that generation.
+pub(crate) fn prepared_for(
+    ctx: &Ctx<'_>,
+    invitation: &crate::Invitation,
+) -> Result<Option<Signed<EgressDeclaration>>> {
+    let Some(prepared) = ctx
+        .tx
+        .get::<Signed<EgressDeclaration>>(PREPARED, invitation.space.as_bytes())?
+    else {
+        return Ok(None);
+    };
+    if prepared.statement.policy_generation == invitation.policy.generation {
+        return Ok(Some(prepared));
+    }
+    let signed = Signed::sign(
+        EgressDeclaration {
+            policy_generation: invitation.policy.generation,
+            issued_at: ctx.now,
+            ..prepared.statement
+        },
+        ctx.inner.keys().signing(),
+    )?;
+    ctx.tx.put(PREPARED, invitation.space.as_bytes(), &signed)?;
+    Ok(Some(signed))
+}
+
 /// Consume rtk-links' existing sealed `link-created` control, authenticated by its MLS header.
 /// This records declared standing paths; it never manufactures a link or a journal receipt.
-#[cfg(feature = "gateway")]
 pub(crate) fn record_link_declaration(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -534,7 +668,7 @@ pub(crate) fn record_link_declaration(
         || declaration.creator != sender
         || declaration.device != device
         || declaration.expiry <= declaration.created_at
-        || declaration.created_at > ctx.now
+        || declaration.created_at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -584,21 +718,14 @@ pub(crate) fn record_link_declaration(
     {
         crate::space::host_export_for(&record, sender)?;
     }
-    if record.policy.policy.min_label == rtk_types::ConfidentialityLabel::HostConfidential
-        && declaration.verb == rtk_links::LinkVerb::JoinGuest
-        && !declaration.approve_on_redeem
-    {
+    // A join link changes the space's state, so it travels as a control of that state.
+    if declaration.verb == rtk_links::LinkVerb::JoinGuest {
         return Err(Outcome::PolicyDenied.into());
     }
     let path = StandingPath {
         id: rtk_labels::ledger::ExportedObjectId::Link(declaration.link),
         destination,
-        join: (declaration.verb == rtk_links::LinkVerb::JoinGuest).then_some(
-            rtk_labels::labels::JoinPath {
-                approve_on_redeem: declaration.approve_on_redeem,
-                expires_at: declaration.expiry,
-            },
-        ),
+        join: None,
         expires: declaration.expiry,
         revoked: false,
         description: format!("link {} reaches a host-operated gateway", declaration.link),
@@ -615,5 +742,20 @@ pub(crate) fn record_link_declaration(
             Err(Outcome::PolicyDenied.into())
         };
     }
+    crate::links::note_declared(ctx, &declaration)?;
     ctx.tx.put("standing-plaintext-path", &storage, &path)
+}
+
+/// The link no longer serves: its join path and destination stop counting (§13.8).
+pub(crate) fn end_link_path(ctx: &Ctx<'_>, space: SpaceId, link: rtk_types::LinkId) -> Result<()> {
+    let object = rtk_codec::to_vec(&rtk_labels::ledger::ExportedObjectId::Link(link))?;
+    let storage = [space.as_bytes().as_slice(), object.as_slice()].concat();
+    if let Some(mut path) = ctx
+        .tx
+        .get::<StandingPath>("standing-plaintext-path", &storage)?
+    {
+        path.revoked = true;
+        ctx.tx.put("standing-plaintext-path", &storage, &path)?;
+    }
+    Ok(())
 }

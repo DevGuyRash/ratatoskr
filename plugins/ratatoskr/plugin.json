@@ -1,0 +1,30 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "ratatoskr",
+  "version": "0.1.0",
+  "description": "Read your Ratatoskr inbox, send messages and acknowledge deliveries through a local encrypted endpoint.",
+  "author": {
+    "name": "Ratatoskr contributors"
+  },
+  "repository": "https://github.com/DevGuyRash/ratatoskr",
+  "license": "Apache-2.0 OR MIT",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Ratatoskr",
+        "shortDescription": "Encrypted Ratatoskr inbox",
+        "category": "Productivity",
+        "capabilities": [
+          "Read",
+          "Write"
+        ],
+        "defaultPrompt": [
+          "Check my Ratatoskr inbox and summarize unread messages."
+        ],
+        "brandColor": "#102537",
+        "composerIcon": "./assets/icon.png",
+        "logo": "./assets/icon.png"
+      }
+    }
+  }
+}

@@ -109,12 +109,10 @@ where
         .prepare_read(message, recipients.clone())
         .await
         .unwrap();
-    assert!(
-        matches!(prepared.payload, Payload::Text(ref text) if text.text == "the authorized source")
-    );
-    assert_eq!(prepared.author, member.principal);
-    assert_eq!(prepared.thread, thread);
-    assert_eq!(prepared.reply_to, None);
+    assert_eq!(prepared.view.text.as_deref(), Some("the authorized source"));
+    assert_eq!(prepared.view.author, member.principal);
+    assert_eq!(prepared.view.thread, thread);
+    assert_eq!(prepared.view.reply_to, None);
     let key = [
         space.as_bytes().as_slice(),
         prepared.disclosure.intent.statement.ledger_id.as_bytes(),
@@ -281,8 +279,10 @@ where
         serving_only: true,
         admission_key: None,
     };
-    delegate
-        .prepare_l3_read(declaration, recipients.clone())
+    let request = rtk_types::RequestId::from_bytes([83; 16]);
+    member
+        .endpoint
+        .prepare_l3_read(declaration.clone(), request, recipients.clone())
         .await
         .unwrap();
     assert_eq!(
@@ -297,7 +297,7 @@ where
     member.endpoint.burn_local(message).await.unwrap();
     assert_eq!(
         delegate
-            .prepare_read(message, recipients)
+            .prepare_read(message, recipients.clone())
             .await
             .err()
             .unwrap()
@@ -313,6 +313,148 @@ where
             .len(),
         2
     );
+    // Reporting has a right of its own.
+    let mut rights = member
+        .endpoint
+        .authority_view(space, member.principal)
+        .await
+        .unwrap()
+        .rights;
+    rights.insert(Right::new("report").unwrap());
+    let rules = rtk_sdk::AuthorityRules {
+        rights: Some(rights),
+        ..Default::default()
+    };
+    let id = member
+        .endpoint
+        .publish_authority(space, member.principal, rules)
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    // A report is its moderator's and an introduction its controller's, not a delegate's, whatever
+    // consent the author gave (§9.4, §12.9).
+    let post = async |payload: Payload, reply: Option<(rtk_types::MessageRef, &str)>| {
+        let mut compose = Compose::new(space, thread, payload);
+        compose.derivative_policy.snapshot = DerivativeValue::Allow;
+        if let Some((target, excerpt)) = reply {
+            let excerpt = rtk_proto::Excerpt::Text(excerpt.into());
+            compose.reply_to = Some(target);
+            compose.quote = Some(rtk_proto::Quote {
+                excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
+                excerpt,
+            });
+        }
+        let id = member.endpoint.send(compose).await.unwrap();
+        client.wait_accepted(id, WAIT).await.unwrap();
+        let sent = member.endpoint.sent_ref(id).await.unwrap();
+        member
+            .endpoint
+            .apply_burn_feed(space, Vec::new(), pki.burn_head(space, sent.seq))
+            .await
+            .unwrap();
+        sent
+    };
+    let text = |text: &str| {
+        Payload::Text(TextPayload {
+            text: text.into(),
+            supersedes: None,
+        })
+    };
+    // As it travels: only its author can build one, for a moderator the space has.
+    #[derive(serde::Serialize)]
+    struct Bundle {
+        reason: rtk_crypto::HpkeEnvelope,
+        reported: Vec<rtk_sdk::EncryptedReport>,
+        context: Vec<rtk_sdk::EncryptedReport>,
+    }
+    let moderator = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(7341));
+    let report = rtk_codec::to_vec(&Bundle {
+        reason: rtk_crypto::hpke_seal(&moderator.public_key(), b"reason", b"", b"reason").unwrap(),
+        reported: Vec::new(),
+        context: Vec::new(),
+    })
+    .unwrap();
+    assert!(rtk_codec::from_slice::<rtk_sdk::ReportBundle>(&report).is_ok());
+    let report = post(Payload::Report(report), None).await;
+    assert_eq!(
+        delegate
+            .prepare_read(report, recipients.clone())
+            .await
+            .err()
+            .expect("a delegate reads no report")
+            .outcome(),
+        Outcome::NotVisible
+    );
+    // This library's own client quotes nothing but text, so a quote of one comes only from a
+    // client that is not ours.
+    let introduction = rtk_codec::to_vec(&rtk_proto::IntroductionPayload {
+        subject: member.principal,
+        note: "never for a model".into(),
+        proposed_space: space,
+    })
+    .unwrap();
+    let introduction = post(Payload::Introduction(introduction), None).await;
+    assert_eq!(
+        delegate
+            .prepare_read(introduction, recipients.clone())
+            .await
+            .err()
+            .expect("a delegate reads no introduction")
+            .outcome(),
+        Outcome::NotVisible
+    );
+    // An excerpt is the quoted author's: it needs that author's consent, not only the replier's.
+    let allowed = post(text("you may show this"), None).await;
+    for (target, excerpt, expected) in [
+        (allowed, "show this", None),
+        (
+            denied,
+            "author restriction",
+            Some(Outcome::QuoteDeniedByAuthor),
+        ),
+    ] {
+        let reply = post(text("see above"), Some((target, excerpt))).await;
+        let read = delegate
+            .prepare_read(reply, recipients.clone())
+            .await
+            .unwrap();
+        let quote = read.view.reply.unwrap().quote.unwrap();
+        match expected {
+            None => assert_eq!(
+                quote,
+                rtk_api::dto::QuoteView::Verified {
+                    text: excerpt.into()
+                }
+            ),
+            Some(outcome) => assert_eq!(quote, rtk_api::dto::QuoteView::Hidden { outcome }),
+        }
+    }
+    // A link's reader has no right of its own to lose, so the gateway's decides, and the space has
+    // to be one that still takes part in anything.
+    let declaration = rtk_sdk::services::links::machine::Declaration {
+        scope: rtk_proto::ApprovalScope::Resolved(vec![(allowed.seq, allowed.header_digest)]),
+        ..declaration
+    };
+    let read = async |request| {
+        member
+            .endpoint
+            .prepare_l3_read(
+                declaration.clone(),
+                RequestId::from_bytes([request; 16]),
+                recipients.clone(),
+            )
+            .await
+            .map(drop)
+            .map_err(|error| error.outcome())
+    };
+    assert_eq!(read(84).await, Ok(()));
+    let closed = member.endpoint.close_space(space).await.unwrap();
+    client.wait_accepted(closed, WAIT).await.unwrap();
+    common::eventually(&member.endpoint, || async {
+        member.endpoint.space_info(space).await.unwrap().state == rtk_sdk::SpaceState::Closed
+    })
+    .await;
+    assert_eq!(read(85).await, Err(Outcome::PolicyDenied));
     client.close().await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

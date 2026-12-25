@@ -23,7 +23,7 @@ pub enum Verifier {
     },
     #[cfg(feature = "github")]
     Github {
-        registration: rtk_webhooks::ingest::IngestRegistration,
+        registration: Box<rtk_webhooks::ingest::IngestRegistration>,
     },
     #[cfg(feature = "discord")]
     Discord {
@@ -31,24 +31,14 @@ pub enum Verifier {
     },
     #[cfg(feature = "sms")]
     Telnyx {
-        registration: rtk_webhooks::ingest::IngestRegistration,
+        registration: Box<rtk_webhooks::ingest::IngestRegistration>,
     },
     #[cfg(feature = "teams")]
     Teams(TeamsKeys),
     Unavailable,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Trust {
-    BridgeAsserted,
-    Linked {
-        principal: PrincipalId,
-        via: String,
-        on_behalf_of: PrincipalId,
-    },
-    MemberVerified {
-        principal: PrincipalId,
-    },
-}
+// Every member's endpoint reads these, so they are the SDK's.
+pub use rtk_sdk::external::{SignatureRefusal, Trust};
 #[derive(Clone, Serialize, Deserialize)]
 pub struct InboundMessage {
     pub account: Account,
@@ -66,16 +56,43 @@ pub struct InboundMessage {
     /// Per-attachment omissions; the human's text remains available.
     #[serde(default)]
     pub attachment_refusals: Vec<AttachmentRefusal>,
+    /// Said to the bridge's own account in private rather than in a shared conversation. It
+    /// decides where the message goes and is not part of what is sealed.
+    #[serde(skip)]
+    pub direct: bool,
+    /// Why a member's valid signature on a mail did not make it that member's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_signature: Option<SignatureRefusal>,
+    /// The member's signature on a mail names no recipient.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recipients_unsigned: bool,
     /// Linked Slack accounts only; offsets refer to this message's text.
     #[serde(default)]
     pub mentions: Vec<rtk_proto::Mention>,
 }
+
+/// Where a platform says a file is. Slack gives `url_private` for every file and
+/// `url_private_download` for some; either takes the same token.
+fn file_url(file: &serde_json::Value) -> Option<&str> {
+    ["url_private_download", "url_private", "contentUrl", "url"]
+        .into_iter()
+        .find_map(|name| file.get(name)?.as_str())
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AttachmentRefusal {
     pub index: usize,
     pub reason: Outcome,
 }
 impl InboundMessage {
+    /// Whether this message belongs to the conversation `config` serves: the platform
+    /// conversation it mirrors, or, for a bridged pair, what its one user says to the bridge.
+    pub(crate) fn addressed_to(&self, config: &crate::registration::Config) -> bool {
+        self.account.platform == config.platform
+            && self.account.workspace == config.namespace
+            && (self.channel == config.target
+                || (self.direct && self.account.direct_target() == config.target))
+    }
     fn encoded(&self) -> Result<(Vec<u8>, Vec<rtk_proto::Mention>)> {
         let content = serde_json::to_vec(self).map_err(malformed)?;
         let marker = b"\"text\":\"";
@@ -113,7 +130,75 @@ pub struct VerifiedEvent {
     post: String,
     body: Zeroizing<Vec<u8>>,
 }
+/// What an authenticated delivery is.
+pub enum Delivered {
+    /// Something a platform user said.
+    Event(VerifiedEvent),
+    /// Authentic, and nothing a bridge takes in: a delivery receipt, a bot's own message, an edit
+    /// or a deletion on the platform. The sender is answered so that it does not retry, and
+    /// nothing about it enters the space.
+    Ignored(Outcome),
+}
+
+/// A verified event as a bridge's own store holds it between acceptance and sealing. Only this
+/// crate reads it back, so it never turns unauthenticated bytes into an event.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct StoredEvent {
+    platform: Platform,
+    source: String,
+    id: String,
+    post: String,
+    #[serde(with = "serde_bytes")]
+    body: Vec<u8>,
+}
+impl From<VerifiedEvent> for StoredEvent {
+    fn from(event: VerifiedEvent) -> Self {
+        Self {
+            platform: event.platform,
+            source: event.source,
+            id: event.id,
+            post: event.post,
+            body: event.body.to_vec(),
+        }
+    }
+}
+impl From<StoredEvent> for VerifiedEvent {
+    fn from(event: StoredEvent) -> Self {
+        Self {
+            platform: event.platform,
+            source: event.source,
+            id: event.id,
+            post: event.post,
+            body: Zeroizing::new(event.body),
+        }
+    }
+}
+
 impl VerifiedEvent {
+    /// The latest moment at which this was said, on a platform that also tells of what was said
+    /// before anybody listened. A pressed button has no time of its own.
+    pub(crate) fn said_by(&self) -> Option<Timestamp> {
+        let json: serde_json::Value = serde_json::from_slice(&self.body).ok()?;
+        match self.platform {
+            Platform::Matrix => json.get("origin_server_ts")?.as_u64(),
+            // Telegram counts whole seconds.
+            Platform::Telegram if json.get("pressed").is_none() => json
+                .pointer("/message/date")?
+                .as_u64()?
+                .checked_mul(1000)?
+                .checked_add(999),
+            _ => None,
+        }
+        .map(Timestamp::from_millis)
+    }
+    /// A Teams `adaptiveCard/action`, whose sender's client waits for a typed answer.
+    pub(crate) fn is_card_action(&self) -> bool {
+        self.platform == Platform::Teams
+            && serde_json::from_slice::<serde_json::Value>(&self.body).is_ok_and(|event| {
+                event.get("type").and_then(|v| v.as_str()) == Some("invoke")
+                    && event.get("name").and_then(|v| v.as_str()) == Some("adaptiveCard/action")
+            })
+    }
     /// Authenticated file metadata. Binary content is fetched separately through custody
     /// and re-encrypted with the SDK; platform URLs never become native attachment keys.
     pub fn files(&self) -> Result<Vec<Result<IncomingFile>>> {
@@ -144,12 +229,7 @@ impl VerifiedEvent {
                     result.push(Err(Outcome::CapabilityAbsent.into()));
                     continue;
                 }
-                let Some(url) = f
-                    .get("url_private_download")
-                    .or_else(|| f.get("contentUrl"))
-                    .or_else(|| f.get("url"))
-                    .and_then(|v| v.as_str())
-                else {
+                let Some(url) = file_url(f) else {
                     result.push(Err(Outcome::CapabilityAbsent.into()));
                     continue;
                 };
@@ -254,8 +334,26 @@ fn id_at(v: &serde_json::Value, pointer: &str) -> Result<String> {
     Ok(id)
 }
 impl Verifier {
-    // All real match arms are removed in a build without HTTP ingest features.
-    #[allow(unreachable_code, unused_variables)]
+    /// Fetch Microsoft’s published signing keys over the supplied network policy.
+    #[cfg(feature = "teams")]
+    pub async fn microsoft_teams(
+        audience: String,
+        network: rtk_net::Network,
+        now: Timestamp,
+        pool: &ComputePool,
+    ) -> Result<Self> {
+        TeamsKeys::discover(
+            audience,
+            network,
+            rtk_net::Origin::parse("https://login.botframework.com").map_err(mapped)?,
+            now,
+            pool,
+        )
+        .await
+        .map(Self::Teams)
+    }
+
+    /// As [`Self::judge`], for a caller that takes only events: anything else is `policy-denied`.
     pub async fn verify(
         &self,
         source: &str,
@@ -265,6 +363,25 @@ impl Verifier {
         mac: &impl MacAdapter,
         pool: &ComputePool,
     ) -> Result<VerifiedEvent> {
+        match self.judge(source, headers, body, now, mac, pool).await? {
+            Delivered::Event(event) => Ok(event),
+            Delivered::Ignored(outcome) => Err(outcome.into()),
+        }
+    }
+
+    /// Authenticate one delivery and say what it is. An error means it was not authenticated or
+    /// is not in the platform's grammar.
+    // All real match arms are removed in a build without HTTP ingest features.
+    #[allow(unreachable_code, unused_variables)]
+    pub async fn judge(
+        &self,
+        source: &str,
+        headers: &http::HeaderMap,
+        body: Zeroizing<Vec<u8>>,
+        now: Timestamp,
+        mac: &impl MacAdapter,
+        pool: &ComputePool,
+    ) -> Result<Delivered> {
         if body.len() > MAX_EVENT {
             return Err(Outcome::Malformed.into());
         }
@@ -301,7 +418,7 @@ impl Verifier {
                     || json.pointer("/event/subtype").and_then(|v| v.as_str())
                         == Some("bot_message")
                 {
-                    return Err(Outcome::PolicyDenied.into());
+                    return Ok(Delivered::Ignored(Outcome::PolicyDenied));
                 }
                 (
                     Platform::Slack,
@@ -316,10 +433,19 @@ impl Verifier {
                     .await
                     .map_err(mapped)?;
                 let json: serde_json::Value = serde_json::from_slice(&body).map_err(malformed)?;
+                // Only a new comment on an issue or pull request is something said in the
+                // bridged thread. Every other event the hook delivers, its first `ping`, edits and
+                // deletions included, and anything this bridge or another bot posted, is not.
+                let text = json.pointer("/comment/body").and_then(|v| v.as_str());
                 if json.get("action").and_then(|v| v.as_str()) != Some("created")
+                    || json.pointer("/issue/number").is_none()
                     || json.pointer("/comment/user/type").and_then(|v| v.as_str()) == Some("Bot")
+                    || text.is_none_or(|text| {
+                        text.trim_end()
+                            .ends_with(rtk_custodian::adapter::platform::GITHUB_MARK)
+                    })
                 {
-                    return Err(Outcome::PolicyDenied.into());
+                    return Ok(Delivered::Ignored(Outcome::PolicyDenied));
                 }
                 (
                     Platform::Github,
@@ -372,7 +498,7 @@ impl Verifier {
                         .and_then(|v| v.as_str())
                         != Some("inbound")
                 {
-                    return Err(Outcome::PolicyDenied.into());
+                    return Ok(Delivered::Ignored(Outcome::PolicyDenied));
                 }
                 (
                     Platform::Sms,
@@ -382,24 +508,36 @@ impl Verifier {
             }
             #[cfg(feature = "teams")]
             Self::Teams(keys) => {
-                keys.verify(header(headers, "authorization")?, now, pool)
-                    .await?;
                 let json: serde_json::Value = serde_json::from_slice(&body).map_err(malformed)?;
-                if json.pointer("/from/role").and_then(|v| v.as_str()) == Some("bot") {
-                    return Err(Outcome::PolicyDenied.into());
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(
+                        rtk_types::defaults::INGEST_ACK_DEADLINE.as_millis(),
+                    ),
+                    keys.verify(header(headers, "authorization")?, &json, now, pool),
+                )
+                .await
+                .map_err(|_| Error(Outcome::TargetUnavailable))??;
+                let supported = match json.get("type").and_then(|v| v.as_str()) {
+                    Some("message") => true,
+                    Some("invoke") => json.get("value").is_some_and(|v| v.is_object()),
+                    _ => false,
+                };
+                if !supported || json.pointer("/from/role").and_then(|v| v.as_str()) == Some("bot")
+                {
+                    return Ok(Delivered::Ignored(Outcome::PolicyDenied));
                 }
                 let id = id_at(&json, "/id")?;
                 (Platform::Teams, id.clone(), id)
             }
             Self::Unavailable => return Err(Outcome::CapabilityAbsent.into()),
         };
-        Ok(VerifiedEvent {
+        Ok(Delivered::Event(VerifiedEvent {
             platform,
             source: source.into(),
             id,
             post,
             body,
-        })
+        }))
     }
 }
 /// The bridge's verifier key is bound to IngestRoute.verifier by the endpoint assembler.
@@ -434,8 +572,7 @@ impl Ingest {
         let mut message = event.message()?;
         if event.platform != registration.config().platform
             || namespace != registration.config().namespace
-            || message.account.workspace != registration.config().namespace
-            || message.channel != registration.config().target
+            || !message.addressed_to(registration.config())
         {
             return Err(Outcome::TargetMismatch.into());
         }
@@ -572,8 +709,7 @@ impl Ingest {
         let mut message = event.message()?;
         if event.platform != registration.config().platform
             || namespace != registration.config().namespace
-            || message.account.workspace != registration.config().namespace
-            || message.channel != registration.config().target
+            || !message.addressed_to(registration.config())
         {
             return Err(Outcome::TargetMismatch.into());
         }
@@ -695,7 +831,102 @@ fn slack_action(json: &serde_json::Value, signed: &[u8]) -> Result<serde_json::V
         serde_json::json!({"team_id":text_at(json,"/team/id")?,"event_id":id,"event":{"user":text_at(json,"/user/id")?,"channel":text_at(json,"/channel/id")?,"ts":id,"text":""},"bridge_command":op}),
     )
 }
+/// The one-line command of a platform with no commands of its own: `rtk <operation> <arguments>`,
+/// as an email's subject carries it. Everything else a user types is only text.
+fn typed_command(text: &str) -> Option<Operation> {
+    let command = text.trim().strip_prefix("rtk ")?;
+    if command.contains('\n') {
+        return None;
+    }
+    let (name, args) = command
+        .trim()
+        .split_once(char::is_whitespace)
+        .unwrap_or((command.trim(), ""));
+    Some(Operation {
+        name: name.into(),
+        args: serde_json::json!({"text": args.trim()}),
+    })
+}
+/// A Telegram command: `/name words`, or `/name@bot words` in a group with more than one bot, where
+/// one for another bot is only text. What Telegram itself sends when someone opens the bot is a
+/// question about what to say.
+fn telegram_command(text: &str, bot: &str, direct: bool) -> Option<Operation> {
+    let (command, words) = text
+        .strip_prefix('/')?
+        .split_once(char::is_whitespace)
+        .unwrap_or((&text[1..], ""));
+    let name = match command.split_once('@') {
+        Some((name, to)) if to.eq_ignore_ascii_case(bot) => name,
+        Some(_) => return None,
+        None => command,
+    };
+    let (name, words) = match name {
+        "start" | "help" if direct => (crate::start::START, ""),
+        "start" | "help" => return None,
+        name => (name, words.trim()),
+    };
+    let operation = Operation {
+        name: name.into(),
+        args: serde_json::json!({"text": words}),
+    };
+    operation.validate().is_ok().then_some(operation)
+}
+/// `talk <handle>`, said to the bridge itself (PRD §17.6 "Start talking").
+fn start_request(text: &str) -> Option<Operation> {
+    let (word, rest) = text.trim().split_once(char::is_whitespace)?;
+    (word.eq_ignore_ascii_case(crate::start::START) && !rest.contains('\n')).then(|| Operation {
+        name: crate::start::START.into(),
+        args: serde_json::json!({"text": rest.trim()}),
+    })
+}
+/// A Teams message without the mention of the bot that a channel message must carry to reach it.
+fn without_own_mention(json: &serde_json::Value) -> String {
+    let mut text = json
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let own = json.pointer("/recipient/id").and_then(|v| v.as_str());
+    for entity in json
+        .get("entities")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .take(64)
+    {
+        if entity.get("type").and_then(|v| v.as_str()) == Some("mention")
+            && own.is_some()
+            && entity.pointer("/mentioned/id").and_then(|v| v.as_str()) == own
+            && let Some(mention) = entity
+                .get("text")
+                .and_then(|v| v.as_str())
+                .filter(|mention| !mention.is_empty())
+        {
+            text = text.replacen(mention, "", 1).trim().to_owned();
+        }
+    }
+    text
+}
 fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<InboundMessage> {
+    // Whether it was said to the bridge alone. A phone has no shared conversation.
+    let direct = match platform {
+        Platform::Slack => {
+            json.pointer("/event/channel_type").and_then(|v| v.as_str()) == Some("im")
+        }
+        Platform::Discord | Platform::Matrix => {
+            json.get("bridge_direct") == Some(&serde_json::Value::Bool(true))
+        }
+        Platform::Telegram => {
+            json.pointer("/message/chat/type").and_then(|v| v.as_str()) == Some("private")
+        }
+        Platform::Sms | Platform::Email => true,
+        Platform::Teams => {
+            json.pointer("/conversation/conversationType")
+                .and_then(|v| v.as_str())
+                == Some("personal")
+        }
+        _ => false,
+    };
     let (workspace, user, channel, thread, text, operation) = match platform {
         Platform::Slack => (
             id_at(json, "/team_id")?,
@@ -781,10 +1012,7 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
                 id_at(json, "/from/id")?,
                 channel,
                 conversation,
-                json.get("text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
+                without_own_mention(json),
                 json.get("value").map(|args| Operation {
                     name: "teams.action".into(),
                     args: args.clone(),
@@ -803,40 +1031,42 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
             None,
         ),
         Platform::Telegram => {
-            let message = json
-                .get("message")
-                .or_else(|| json.pointer("/callback_query/message"))
-                .ok_or(Error(Outcome::Malformed))?;
-            let user = json
-                .pointer("/callback_query/from/id")
-                .or_else(|| message.pointer("/from/id"))
-                .ok_or(Error(Outcome::Malformed))?;
-            let user = if let Some(s) = user.as_str() {
-                s.to_owned()
-            } else {
-                user.as_u64().ok_or(Error(Outcome::Malformed))?.to_string()
+            let text = json
+                .pointer("/message/text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let operation = match json.get("pressed") {
+                Some(pressed) => Some(Operation {
+                    name: "telegram.action".into(),
+                    args: pressed.clone(),
+                }),
+                None => telegram_command(&text, text_at(json, "/bridge_account")?, direct),
             };
             (
                 id_at(json, "/bridge_workspace")?,
-                user,
-                id_at(message, "/chat/id")?,
-                id_at(message, "/chat/id")?,
-                message
-                    .get("text")
-                    .or_else(|| message.get("caption"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-                json.pointer("/callback_query/data")
-                    .and_then(|v| v.as_str())
-                    .map(|s| Operation {
-                        name: "telegram.action".into(),
-                        args: serde_json::json!({"data":s}),
-                    }),
+                id_at(json, "/message/from/id")?,
+                id_at(json, "/message/chat/id")?,
+                id_at(json, "/message/chat/id")?,
+                text,
+                operation,
             )
         }
         _ => return Err(Outcome::CapabilityAbsent.into()),
     };
+    let operation = operation.or_else(|| {
+        let typed = match platform {
+            Platform::Github
+            | Platform::Discord
+            | Platform::Sms
+            | Platform::Teams
+            | Platform::Matrix
+            | Platform::Telegram => typed_command(&text),
+            _ => None,
+        };
+        let typed = typed.filter(|operation| operation.validate().is_ok());
+        typed.or_else(|| direct.then(|| start_request(&text)).flatten())
+    });
     let account = Account {
         platform,
         workspace,
@@ -858,12 +1088,7 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
     let mut attachment_urls = Vec::new();
     if let Some(files) = files {
         for f in files.iter().take(16) {
-            if let Some(url) = f
-                .get("url_private_download")
-                .or_else(|| f.get("contentUrl"))
-                .or_else(|| f.get("url"))
-                .and_then(|v| v.as_str())
-            {
+            if let Some(url) = file_url(f) {
                 attachment_urls.push(url.to_owned());
             }
         }
@@ -875,138 +1100,23 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
         text,
         operation,
         trust: Trust::BridgeAsserted,
+        refused_signature: None,
+        recipients_unsigned: false,
         attachment_urls,
         attachment_refusals: vec![],
+        direct,
         mentions: vec![],
     })
 }
 
 #[cfg(feature = "teams")]
-/// Pinned Bot Framework RS256 issuer/audience/key verification. This ingress verifier does
-/// not validate the `serviceurl` claim or channel endorsements. Activities cannot select a
-/// reply endpoint: outbound calls use only the creator-fixed custodian origin. Do not reuse
-/// this verifier to authorize activity-supplied service URLs or cross-channel bot routing.
-pub struct TeamsKeys {
-    issuer: String,
-    audience: String,
-    keys: std::collections::BTreeMap<String, rsa::RsaPublicKey>,
-}
+mod teams;
 #[cfg(feature = "teams")]
-impl TeamsKeys {
-    /// `jwks` must be fetched from the operator-pinned Bot Framework discovery origin via
-    /// rtk-net. An arbitrary URL or a JWT's untrusted jku/x5u is never followed.
-    pub fn from_published_keys(issuer: String, audience: String, jwks: &[u8]) -> Result<Self> {
-        if jwks.len() > 64 * 1024 || issuer.is_empty() || audience.is_empty() {
-            return Err(Outcome::Malformed.into());
-        }
-        let json: serde_json::Value = serde_json::from_slice(jwks).map_err(malformed)?;
-        let items = json
-            .get("keys")
-            .and_then(|v| v.as_array())
-            .ok_or(Error(Outcome::Malformed))?;
-        if items.len() > 16 {
-            return Err(Outcome::Malformed.into());
-        }
-        let mut keys = std::collections::BTreeMap::new();
-        for k in items {
-            if k.get("kty").and_then(|v| v.as_str()) != Some("RSA") {
-                continue;
-            }
-            let decode = |name: &str| -> Result<Vec<u8>> {
-                let encoded = k
-                    .pointer(name)
-                    .and_then(|v| v.as_str())
-                    .filter(|s| s.len() <= 1400)
-                    .ok_or(Error(Outcome::Malformed))?;
-                data_encoding::BASE64URL_NOPAD
-                    .decode(encoded.as_bytes())
-                    .map_err(malformed)
-            };
-            let n = decode("/n")?;
-            let e = decode("/e")?;
-            if !(256..=1024).contains(&n.len()) || e.len() > 8 {
-                return Err(Outcome::Malformed.into());
-            }
-            let key = rsa::RsaPublicKey::new(
-                rsa::BigUint::from_bytes_be(&n),
-                rsa::BigUint::from_bytes_be(&e),
-            )
-            .map_err(malformed)?;
-            if keys.insert(text_at(k, "/kid")?.into(), key).is_some() {
-                return Err(Outcome::Malformed.into());
-            }
-        }
-        if keys.is_empty() {
-            return Err(Outcome::SignatureInvalid.into());
-        }
-        Ok(Self {
-            issuer,
-            audience,
-            keys,
-        })
-    }
-    async fn verify(&self, authorization: &str, now: Timestamp, pool: &ComputePool) -> Result<()> {
-        use rsa::signature::Verifier;
-        let token = authorization
-            .strip_prefix("Bearer ")
-            .ok_or(Error(Outcome::SignatureInvalid))?;
-        if token.len() > 16 * 1024 {
-            return Err(Outcome::Malformed.into());
-        }
-        let pieces: Vec<_> = token.split('.').collect();
-        if pieces.len() != 3 {
-            return Err(Outcome::Malformed.into());
-        }
-        let decode = |v: &str| {
-            data_encoding::BASE64URL_NOPAD
-                .decode(v.as_bytes())
-                .map_err(malformed)
-        };
-        let header: serde_json::Value =
-            serde_json::from_slice(&decode(pieces[0])?).map_err(malformed)?;
-        if header.get("alg").and_then(|v| v.as_str()) != Some("RS256") {
-            return Err(Outcome::SignatureInvalid.into());
-        }
-        let key = self
-            .keys
-            .get(text_at(&header, "/kid")?)
-            .ok_or(Error(Outcome::SignatureInvalid))?
-            .clone();
-        let signature =
-            rsa::pkcs1v15::Signature::try_from(decode(pieces[2])?.as_slice()).map_err(malformed)?;
-        let signed = format!("{}.{}", pieces[0], pieces[1]);
-        pool.submit(move || {
-            rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha256>::new(key)
-                .verify(signed.as_bytes(), &signature)
-        })
-        .map_err(mapped)?
-        .await
-        .map_err(mapped)?
-        .map_err(|_| Error(Outcome::SignatureInvalid))?;
-        let claims: serde_json::Value =
-            serde_json::from_slice(&decode(pieces[1])?).map_err(malformed)?;
-        let sec = now.as_millis() / 1000;
-        let skew = rtk_types::defaults::SIGNATURE_FRESHNESS.as_millis() / 1000;
-        if claims.get("iss").and_then(|v| v.as_str()) != Some(&self.issuer)
-            || claims.get("aud").and_then(|v| v.as_str()) != Some(&self.audience)
-            || claims
-                .get("exp")
-                .and_then(|v| v.as_u64())
-                .is_none_or(|t| t.saturating_add(skew) <= sec)
-            || claims
-                .get("nbf")
-                .and_then(|v| v.as_u64())
-                .is_some_and(|t| t > sec.saturating_add(skew))
-        {
-            return Err(Outcome::SignatureInvalid.into());
-        }
-        Ok(())
-    }
-}
+pub use teams::TeamsKeys;
 
 /// Only the authenticated custodian IPC driver can construct a connection-authenticated
 /// event. Its caller never supplies a boolean asserting that a session is authenticated.
-#[cfg(all(unix, feature = "custodian-http"))]
+#[cfg(all(any(unix, windows), feature = "custodian-http"))]
 pub(crate) fn connection_event(
     platform: Platform,
     source: &str,
@@ -1063,6 +1173,15 @@ pub(crate) fn connection_event(
             {
                 return Err(Outcome::PolicyDenied.into());
             }
+            // A direct message names no guild. The bridge serves one guild, whose name its
+            // authenticated source carries, and accounts are the same everywhere on Discord.
+            if json.get("guild_id").is_none() {
+                let (_, guild) = source.split_once('/').ok_or(Error(Outcome::Malformed))?;
+                json["guild_id"] = guild.into();
+                json["bridge_direct"] = true.into();
+            } else if json.get("bridge_direct").is_some() {
+                return Err(Outcome::Malformed.into());
+            }
             let id = id_at(&json, "/id")?;
             let snowflake: u64 = id.parse().map_err(malformed)?;
             let at = Timestamp::from_millis((snowflake >> 22).saturating_add(1_420_070_400_000));
@@ -1079,9 +1198,6 @@ pub(crate) fn connection_event(
             )
         }
         Platform::Matrix => {
-            if json.get("type").and_then(|v| v.as_str()) == Some("m.room.encrypted") {
-                return Err(Outcome::CapabilityAbsent.into());
-            }
             let id = id_at(&json, "/event_id")?;
             let at = json
                 .get("origin_server_ts")
@@ -1098,34 +1214,30 @@ pub(crate) fn connection_event(
             )
         }
         Platform::Telegram => {
-            let message = json
-                .get("message")
-                .or_else(|| json.pointer("/callback_query/message"))
-                .ok_or(Error(Outcome::Malformed))?;
-            if json
-                .pointer("/callback_query/from/is_bot")
-                .or_else(|| message.pointer("/from/is_bot"))
-                .and_then(|v| v.as_bool())
-                == Some(true)
-            {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            let stamp = if json.get("callback_query").is_some() {
-                i64::try_from(now.as_millis() / 1000).map_err(malformed)?
-            } else {
-                message
-                    .get("date")
+            // A press is as old as the read that brings it.
+            let id = id_at(&json, "/update_id")?;
+            let pressed = json.get("pressed").is_some();
+            if !pressed {
+                let stamp = json
+                    .pointer("/message/date")
                     .and_then(|v| v.as_i64())
-                    .ok_or(Error(Outcome::Malformed))?
-            };
-            if !connection_fresh(stamp, now) {
-                return Err(Outcome::SignatureInvalid.into());
+                    .ok_or(Error(Outcome::Malformed))?;
+                if !connection_fresh(stamp, now) {
+                    return Err(Outcome::SignatureInvalid.into());
+                }
             }
-            (
-                id_at(&json, "/update_id")?,
-                id_at(message, "/message_id")?,
-                serde_json::to_vec(&json).map_err(malformed)?,
-            )
+            // The message a button is under is the bot's own, and pressing it is not. Telegram
+            // numbers messages within a chat, and anew in one that goes on under another number.
+            let post = if pressed {
+                format!("pressed/{id}")
+            } else {
+                format!(
+                    "{}/{}",
+                    id_at(&json, "/message/chat/here")?,
+                    id_at(&json, "/message/message_id")?
+                )
+            };
+            (id, post, serde_json::to_vec(&json).map_err(malformed)?)
         }
         _ => return Err(Outcome::CapabilityAbsent.into()),
     };
@@ -1143,7 +1255,7 @@ pub(crate) fn connection_event(
     Ok(event)
 }
 
-#[cfg(all(unix, feature = "custodian-http"))]
+#[cfg(all(any(unix, windows), feature = "custodian-http"))]
 pub(crate) fn connection_fresh(created_seconds: i64, now: Timestamp) -> bool {
     // The authenticated live connection supplies attempt freshness. Creation time instead
     // limits replay to the deployment's full E4 retention; delayed legitimate events are
@@ -1159,7 +1271,18 @@ pub(crate) fn connection_fresh(created_seconds: i64, now: Timestamp) -> bool {
         && now < created.saturating_add(rtk_types::defaults::DEDUP_RETENTION)
 }
 
-#[cfg(all(unix, feature = "email"))]
+/// What taking one mail did.
+#[cfg(all(any(unix, windows), feature = "email"))]
+pub(crate) struct TakenMail {
+    pub outbox: rtk_sdk::OutboxId,
+    pub event_id: String,
+    /// The SDK already held its receipt.
+    pub replay: bool,
+    /// The command in its subject, the address it says it is from, and the member whose own
+    /// signature carried both, if one did.
+    pub command: Option<(Option<PrincipalId>, Account, Operation)>,
+}
+#[cfg(all(any(unix, windows), feature = "email"))]
 impl Ingest {
     /// Native attachments from the authenticated mailbox, deduplicated by account/UIDVALIDITY/
     /// UID. From and DKIM alone remain bridge-asserted. Signature verification belongs on the
@@ -1175,6 +1298,7 @@ impl Ingest {
         let mail = crate::email::ReceivedMail::parse(&event.mime)?;
         self.accept_mail_inner(endpoint, event, space, now, blobs, mail)
             .await
+            .map(|taken| taken.outbox)
     }
     #[cfg(feature = "openpgp")]
     #[allow(clippy::too_many_arguments)]
@@ -1188,16 +1312,19 @@ impl Ingest {
         signer: crate::email::BoundEmailSigner,
         pool: &ComputePool,
     ) -> Result<rtk_sdk::OutboxId> {
-        let mime = event.mime.clone();
+        let (mime, bridge) = (event.mime.clone(), event.namespace.clone());
         let mail = pool
-            .submit(move || crate::email::ReceivedMail::parse(&mime)?.verify(&mime, &signer, now))
+            .submit(move || {
+                crate::email::ReceivedMail::parse(&mime)?.verify(&mime, &signer, &bridge, now)
+            })
             .map_err(mapped)?
             .await
             .map_err(mapped)??;
         self.accept_mail_inner(endpoint, event, space, now, blobs, mail)
             .await
+            .map(|taken| taken.outbox)
     }
-    async fn accept_mail_inner<B: rtk_sdk::BlobTransport>(
+    pub(crate) async fn accept_mail_inner<B: rtk_sdk::BlobTransport>(
         &self,
         endpoint: &rtk_sdk::Endpoint,
         event: crate::transport::MailboxEvent,
@@ -1205,7 +1332,7 @@ impl Ingest {
         now: Timestamp,
         blobs: &B,
         mail: crate::email::ReceivedMail,
-    ) -> Result<rtk_sdk::OutboxId> {
+    ) -> Result<TakenMail> {
         if mail.bridge_origin {
             return Err(Outcome::PolicyDenied.into());
         }
@@ -1225,12 +1352,37 @@ impl Ingest {
             .store
             .receive_time(event.source, event_id.clone(), digest, now)
             .await?;
+        // A command is its signer's own proposal; one nobody signed is anybody's words. One whose
+        // signature does not say for whom is neither: anyone who received the mail could have sent
+        // it here in its author's name, so nothing acts on it.
+        let signed = matches!(mail.trust, Trust::MemberVerified { .. });
+        let command = mail
+            .operation
+            .clone()
+            .filter(|_| !(signed && mail.recipients_unsigned));
+        let command = command.map(|operation| {
+            let signer = match &mail.trust {
+                Trust::MemberVerified { principal } => Some(*principal),
+                _ => None,
+            };
+            let account = Account {
+                platform: Platform::Email,
+                workspace: event.namespace.clone(),
+                user: mail.claimed_from.clone(),
+            };
+            (signer, account, operation)
+        });
         if let Some(receipt) = endpoint
             .ingest_receipt(self.registration, event_id.clone())
             .await
             .map_err(mapped)?
         {
-            return Ok(receipt);
+            return Ok(TakenMail {
+                outbox: receipt,
+                event_id,
+                replay: true,
+                command,
+            });
         }
         let mut message = InboundMessage {
             account: Account {
@@ -1243,8 +1395,11 @@ impl Ingest {
             text: mail.text,
             operation: mail.operation,
             trust: mail.trust,
+            refused_signature: mail.refused_signature,
+            recipients_unsigned: mail.recipients_unsigned,
             attachment_urls: vec![],
             attachment_refusals: vec![],
+            direct: true,
             mentions: vec![],
         };
         message.account.validate()?;
@@ -1293,7 +1448,7 @@ impl Ingest {
                 mentions,
                 event: rtk_sdk::IngestEvent {
                     registration: self.registration,
-                    event_id,
+                    event_id: event_id.clone(),
                     received_at: at,
                     content,
                 },
@@ -1306,14 +1461,20 @@ impl Ingest {
         )
         .map_err(mapped)?;
         let _handoff = registration.admit(now).await?;
-        endpoint
+        let outbox = endpoint
             .ingest_attachments(signed, files)
             .await
-            .map_err(mapped)
+            .map_err(mapped)?;
+        Ok(TakenMail {
+            outbox,
+            event_id,
+            replay: false,
+            command,
+        })
     }
 }
 
-#[cfg(all(unix, feature = "sms"))]
+#[cfg(all(any(unix, windows), feature = "sms"))]
 pub(crate) fn twilio_event(source: &str, json: serde_json::Value) -> Result<VerifiedEvent> {
     check_id(source)?;
     let id = id_at(&json, "/data/payload/id")?;

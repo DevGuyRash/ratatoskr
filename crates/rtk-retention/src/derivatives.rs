@@ -44,6 +44,16 @@ impl SourceClass {
     }
 }
 
+/// When something made of `sources` at `now` is made. The sequencer dated them, and by the clock of
+/// whoever makes it they may lie ahead (§3.9). Nothing is older than what it is made of, so it is
+/// made no earlier than the latest of them. That needs no limit: the time only says how long the
+/// source still lasts, whose end the sequencer's date decides either way.
+pub fn made_at(sources: &[SourceClass], now: Timestamp) -> Timestamp {
+    sources
+        .iter()
+        .fold(now, |latest, source| latest.max(source.sequenced_at))
+}
+
 /// Normalize relative source times against their original sequencing time. This prevents a
 /// newly created quote, summary or cross-post from resetting an older object's lifetime.
 pub fn inherit(
@@ -545,15 +555,31 @@ pub fn burned_citation(authority: impl core::fmt::Display, at: Timestamp) -> Str
         .to_string()
         .chars()
         .map(|c| {
-            if c.is_alphanumeric() || matches!(c, '@' | '.' | '_' | '-' | ':') {
+            if (c.is_alphanumeric()
+                && !matches!(c, '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'))
+                || matches!(c, '@' | '.' | '_' | '-' | ':')
+            {
                 c.to_string()
             } else {
                 format!("\\u{{{:x}}}", u32::from(c))
             }
         })
         .collect();
+    let time = utc(at);
+    format!("attested by {authority} at {time}; content no longer available.")
+}
+
+/// What a view says of a message whose sender chose `hide-until-floor` (§8.3).
+pub fn hide_until_floor_label(floor: Timestamp) -> String {
+    format!(
+        "A burn trigger hides this message from every view at once. It is deleted at the retention floor, {}.",
+        utc(floor)
+    )
+}
+
+fn utc(at: Timestamp) -> String {
     let millis = at.as_millis();
-    let time = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
         .ok()
         .and_then(|at| {
             at.format(&time::format_description::well_known::Rfc3339)
@@ -568,8 +594,7 @@ pub fn burned_citation(authority: impl core::fmt::Display, at: Timestamp) -> Str
                 (millis / 1_000) % 60,
                 millis % 1_000,
             )
-        });
-    format!("attested by {authority} at {time}; content no longer available.")
+        })
 }
 
 // Compare with the payload's actual text/data fields, never metadata, opening keys or an

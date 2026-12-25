@@ -62,6 +62,9 @@ pub struct BurnVerification<'a> {
     pub devices: &'a DeviceRoster,
     pub annotation: &'a SignedAnnotation,
     pub envelope: &'a Envelope,
+    /// How far the caller has applied the policy that headers name. The sequencer counts it apart
+    /// from the envelope's generation, so the two are not comparable (§4.10).
+    pub applied_generation: rtk_types::Generation,
     pub effective_burn: &'a rtk_proto::HeaderBurnClass,
     pub recipient_endpoints: &'a BTreeSet<DeviceId>,
     pub receipts: &'a [Signed<Receipt>],
@@ -116,11 +119,28 @@ pub fn verify_tombstone(
     tombstone: &Signed<Tombstone>,
     context: &BurnVerification<'_>,
 ) -> Result<VerifiedTombstone, Error> {
+    verify(tombstone, context, false)
+}
+
+/// [`verify_tombstone`] for a message whose signed header the caller authenticated when it took
+/// it: its sender may have replaced the key it signed with since (§4.5).
+pub fn verify_authenticated_tombstone(
+    tombstone: &Signed<Tombstone>,
+    context: &BurnVerification<'_>,
+) -> Result<VerifiedTombstone, Error> {
+    verify(tombstone, context, true)
+}
+
+fn verify(
+    tombstone: &Signed<Tombstone>,
+    context: &BurnVerification<'_>,
+    header_authenticated: bool,
+) -> Result<VerifiedTombstone, Error> {
     // A forged outer signature cannot implicate the broker. Missing historical inputs
     // require synchronization, not the stop-sending response for authenticated suppression.
     tombstone.verify(context.broker_key)?;
     context.annotation.verify(context.broker_key)?;
-    verify_tombstone_inner(tombstone, context).map_err(|error| match error {
+    verify_tombstone_inner(tombstone, context, header_authenticated).map_err(|error| match error {
         Error::Unverifiable(_) => error,
         _ => Error::Contradicted("invalid tombstone authorization"),
     })
@@ -129,9 +149,10 @@ pub fn verify_tombstone(
 fn verify_tombstone_inner(
     tombstone: &Signed<Tombstone>,
     c: &BurnVerification<'_>,
+    header_authenticated: bool,
 ) -> Result<VerifiedTombstone, Error> {
     let t = &tombstone.statement;
-    let (cause, principal) = verify_authorization(t, c)?;
+    let (cause, principal) = verify_authorization(t, c, header_authenticated)?;
     require(
         t.time >= c.envelope.floor_at(c.annotation.statement.delivered_at)?,
         "burn before floor",
@@ -157,10 +178,11 @@ pub fn verify_trigger_authorization(
         burn_authorization: authorization.clone(),
         time: now,
     };
-    let (cause, principal) = verify_authorization(&record, c).map_err(|error| match error {
-        Error::Contradicted(_) => Error::Refused(rtk_types::Outcome::PolicyDenied),
-        _ => error,
-    })?;
+    let (cause, principal) =
+        verify_authorization(&record, c, false).map_err(|error| match error {
+            Error::Contradicted(_) => Error::Refused(rtk_types::Outcome::PolicyDenied),
+            _ => error,
+        })?;
     Ok(TriggerFacts {
         target: Some(c.annotation.statement.message_ref()),
         principal,
@@ -172,16 +194,30 @@ pub fn verify_trigger_authorization(
     })
 }
 
+/// Whether `request` dates itself between its message and the burn, by the sequencer's time. Its
+/// signer chooses that date. The sequencer refuses a burn by this rule before it takes it, because
+/// every member that finds it broken holds that against the sequencer and stops the space (§8.6).
+pub fn asked_in_time(
+    request: &rtk_proto::BurnRequest,
+    sequenced_at: Timestamp,
+    burned_at: Timestamp,
+) -> bool {
+    (sequenced_at..=burned_at).contains(&request.requested_at)
+}
+
 fn verify_authorization(
     t: &Tombstone,
     c: &BurnVerification<'_>,
+    header_authenticated: bool,
 ) -> Result<(BurnCause, Option<PrincipalId>), Error> {
     let h = &t.signed_header.statement;
     let sender = c
         .devices
         .get(&h.sender_device)
         .ok_or(Error::Unverifiable("unknown sender"))?;
-    t.signed_header.verify(&sender.key)?;
+    if !header_authenticated {
+        t.signed_header.verify(&sender.key)?;
+    }
     h.validate()?;
     let a = c.annotation.verify(c.broker_key)?;
     require(
@@ -192,7 +228,7 @@ fn verify_authorization(
         "annotation binding",
     )?;
     require(t.time >= a.delivered_at, "burn predates sequencing")?;
-    if c.envelope.generation < h.policy_generation {
+    if c.applied_generation < h.policy_generation {
         return Err(Error::Unverifiable("policy predates signed message"));
     }
     require(
@@ -261,7 +297,9 @@ fn verify_authorization(
                 acknowledgments,
                 ReceiptKind::AcknowledgedByAgent,
                 target,
-                a.delivered_at..=t.time,
+                // The receipt names the message by its header digest, so none can predate it. Its
+                // time is the recipient's own clock, which decides nothing here.
+                Timestamp::from_millis(0)..=Timestamp::from_millis(u64::MAX),
                 &receipt_index,
                 c,
             )?;
@@ -300,9 +338,7 @@ fn verify_authorization(
                 .ok_or(Error::Unverifiable("unknown burner"))?;
             let request = request.verify(&d.key)?;
             require(
-                request.target == target
-                    && request.requested_at >= a.delivered_at
-                    && request.requested_at <= t.time,
+                request.target == target && asked_in_time(request, a.delivered_at, t.time),
                 "burn request binding",
             )?;
             if c.own_copy_principal == Some(d.principal) {
@@ -356,9 +392,8 @@ fn verify_authorization(
                 close.operational_closed_at
             };
             require(
-                close.request == h.request_id
+                close.request == h.subject_request()
                     && closed_at <= t.time
-                    && closed_at >= a.delivered_at
                     && !transitions.is_empty()
                     && *transitions == close.transitions,
                 "request transition binding",
@@ -369,7 +404,7 @@ fn verify_authorization(
                 require(unique.insert(*digest), "duplicate transition")?;
                 let m = verify_state_message(*digest, h.space, &state_index, c)?;
                 require(
-                    m.header.statement.request_id == h.request_id
+                    m.header.statement.subject_request() == h.subject_request()
                         && m.annotation.statement.delivered_at <= closed_at,
                     "transition belongs to another request or future",
                 )?;
@@ -394,7 +429,7 @@ fn verify_authorization(
                 )?;
                 let end = window_end.ok_or(Error::Contradicted("missing dispute window"))?;
                 require(
-                    record.header.statement.request_id == h.request_id
+                    record.header.statement.subject_request() == h.subject_request()
                         && record.annotation.statement.delivered_at <= end
                         && end <= closed_at,
                     "dispute window not closed",

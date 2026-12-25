@@ -15,6 +15,7 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 rtk-sdk.workspace = true
 rtkd-core.workspace = true
 rtk-api.workspace = true
+rtk-env.workspace = true
 rtk-types.workspace = true
 rtk-store.workspace = true
 rtk-identity.workspace = true
@@ -28,11 +29,10 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 proptest.workspace = true
 tempfile.workspace = true
 rtk-crypto.workspace = true
-rtk-env.workspace = true
 rtk-codec.workspace = true
 rtk-delivery.workspace = true
 rtk-retention.workspace = true
-rtk-broker.workspace = true
+rtk-broker = { workspace = true, features = ["postgres"] }
 rtk-mls = { workspace = true, features = ["test-support"] }
 rtk-net.workspace = true
 rtk-kt.workspace = true
@@ -45,10 +45,17 @@ tokio-rustls.workspace = true
 rustls.workspace = true
 tokio-tungstenite.workspace = true
 futures = { workspace = true, features = ["std", "async-await"] }
-hyper = { workspace = true, features = ["server", "http1"] }
+hyper = { workspace = true, features = ["client", "server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 http-body-util.workspace = true
 http.workspace = true
+bytes.workspace = true
+h2.workspace = true
+data-encoding.workspace = true
+rusqlite.workspace = true
+ct-merkle.workspace = true
+rcgen.workspace = true
+sha2.workspace = true
 zeroize.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tokio-util = { workspace = true, features = ["codec"] }

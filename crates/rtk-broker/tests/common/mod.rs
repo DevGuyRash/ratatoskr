@@ -92,6 +92,7 @@ macro_rules! on_both {
 /// A pinned org with its identity authority.
 pub struct Org {
     pub id: OrgId,
+    pub root: SigningKey,
     authority: SigningKey,
     pub anchor: TrustAnchor,
 }
@@ -177,26 +178,30 @@ impl Org {
             &root,
         )
         .unwrap();
+        let anchor = TrustAnchor {
+            org: id,
+            root: root.verifying_key(),
+            authorities: vec![certificate],
+            namespace: Some(
+                Signed::sign(
+                    rtk_identity::OrgNamespace {
+                        org: id,
+                        domain: "example.test".into(),
+                        root_generation: 0,
+                    },
+                    &root,
+                )
+                .unwrap(),
+            ),
+            probationary,
+            generation: 0,
+            signers: None,
+        };
         Self {
             id,
+            root,
             authority,
-            anchor: TrustAnchor {
-                org: id,
-                root: root.verifying_key(),
-                authorities: vec![certificate],
-                namespace: Some(
-                    Signed::sign(
-                        rtk_identity::OrgNamespace {
-                            org: id,
-                            domain: "example.test".into(),
-                            root_generation: 0,
-                        },
-                        &root,
-                    )
-                    .unwrap(),
-                ),
-                probationary,
-            },
+            anchor,
         }
     }
 
@@ -359,6 +364,12 @@ pub struct PgEnv {
 
 impl PgEnv {
     pub fn conninfo(&self, db: &str) -> String {
+        let config = self.cluster.config(db);
+        if let [primary, first, second] = config.get_ports() {
+            return format!(
+                "host=localhost,localhost,localhost hostaddr=127.0.0.1,127.0.0.1,127.0.0.1 port={primary},{first},{second} user=postgres dbname={db} target_session_attrs=read-write connect_timeout=3"
+            );
+        }
         format!(
             "host=localhost hostaddr=127.0.0.1 port={} user=postgres dbname={db} connect_timeout=10",
             self.cluster.primary().port()
@@ -398,7 +409,11 @@ pub async fn pg_with_tls(ca: &TestCa) -> Option<PgEnv> {
     let dir = cluster.primary().data_dir().to_owned();
     cluster.stop("primary").await;
     std::fs::write(dir.join("server.crt"), cert.cert_pem()).unwrap();
+    #[cfg(not(windows))]
     private_file(&dir.join("server.key"), cert.key_pem().as_bytes());
+    // initdb owns this separate cluster directory and its permissions.
+    #[cfg(windows)]
+    std::fs::write(dir.join("server.key"), cert.key_pem().as_bytes()).unwrap();
     std::fs::OpenOptions::new()
         .append(true)
         .open(dir.join("postgresql.conf"))
@@ -420,25 +435,66 @@ pub async fn pg_with_tls(ca: &TestCa) -> Option<PgEnv> {
     })
 }
 
-/// Write `bytes` to a file only its owner can read.
+/// Create the state directory before its operator files, using a private parent on Windows.
+pub fn broker_directory(path: &Path) {
+    #[cfg(windows)]
+    rtk_crypto::private_fs::directory(path).unwrap();
+    #[cfg(not(windows))]
+    std::fs::create_dir_all(path).unwrap();
+}
+
+/// Write an owner-only file in this fixture.
 pub fn private_file(path: &Path, bytes: &[u8]) {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    let mut file = match rtk_crypto::private_fs::create(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .unwrap(),
+        Err(e) => panic!("create private fixture {}: {e}", path.display()),
+    };
+    file.write_all(bytes).unwrap();
+}
+
+/// Change access on an owned disposable fixture only.
+pub fn extra_reader(path: &Path, enable: bool) {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            path,
+            std::fs::Permissions::from_mode(if enable { 0o640 } else { 0o600 }),
+        )
+        .unwrap();
     }
-    options.open(path).unwrap().write_all(bytes).unwrap();
+    #[cfg(windows)]
+    {
+        // Local System has a well-known SID independent of the machine's language.
+        let change = if enable {
+            ["/grant", "*S-1-5-18:(R)"]
+        } else {
+            ["/remove:g", "*S-1-5-18"]
+        };
+        let status = std::process::Command::new("icacls.exe")
+            .arg(path)
+            .args(change)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
 }
 
 /// Options for one broker start.
 #[derive(Clone)]
 pub struct Start {
+    pub member_network: Option<rtk_net::Network>,
     pub secret_revocations: Option<Arc<dyn rtk_broker::SecretRevocations>>,
     pub limits: Limits,
     pub rates: RateLimits,
     pub restored: bool,
+    /// Inside a member's own daemon, and not a server for others.
+    pub embedded: bool,
     pub push: Option<Arc<dyn PushDispatcher>>,
     pub trust: Option<Vec<TrustAnchor>>,
     /// The broker's clock (the system clock when `None`).
@@ -458,11 +514,14 @@ pub struct Start {
     pub witnessing: Option<rtk_broker::witnessing::JournalWitnessing>,
     /// The operator statement's inclusion in the release transparency log.
     pub inclusion: Option<rtk_broker::OperatorInclusion>,
+    /// Who moderates transparent spaces for the operator.
+    pub moderators: Vec<PrincipalId>,
 }
 
 impl Default for Start {
     fn default() -> Self {
         Self {
+            member_network: None,
             secret_revocations: None,
             limits: Limits {
                 compute_threads: 2,
@@ -470,6 +529,7 @@ impl Default for Start {
             },
             rates: RateLimits::default(),
             restored: false,
+            embedded: false,
             push: None,
             trust: None,
             clock: None,
@@ -479,6 +539,7 @@ impl Default for Start {
             witnessed: None,
             witnessing: None,
             inclusion: None,
+            moderators: Vec::new(),
         }
     }
 }
@@ -495,8 +556,18 @@ pub struct Env {
     pub pg: Option<PgEnv>,
 }
 
+type AuditRecords<'a> = Pin<
+    Box<
+        dyn Future<
+                Output = rtk_broker::BrokerResult<Vec<Signed<rtk_retention::audit::AuditRecord>>>,
+            > + Send
+            + 'a,
+    >,
+>;
+
 /// A broker running in this process, its store types erased.
 pub trait Running: Send + Sync {
+    fn audit_records(&self, scope: rtk_proto::Scope) -> AuditRecords<'_>;
     fn checkpoint_journals(
         &self,
     ) -> Pin<
@@ -521,7 +592,11 @@ pub trait Running: Send + Sync {
         org: OrgId,
         checkpoint: rtk_kt::CheckpointNote,
     ) -> Pin<Box<dyn Future<Output = Result<(), rtk_broker::BrokerError>> + Send + '_>>;
-    fn kt_append(&self, identifier: rtk_kt::LookupIdentifier, entry: rtk_kt::KtEntry);
+    fn kt_append(
+        &self,
+        identifier: rtk_kt::LookupIdentifier,
+        entry: rtk_kt::KtEntry,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
     fn attach_sink(
         &self,
         class: rtk_broker::PoolClass,
@@ -550,6 +625,9 @@ where
 
     fn authority(&self) -> rtk_broker::Authority {
         Broker::authority(self)
+    }
+    fn audit_records(&self, scope: rtk_proto::Scope) -> AuditRecords<'_> {
+        Box::pin(Broker::audit_records(self, scope, 1))
     }
     fn delivery_outcome(
         &self,
@@ -589,8 +667,16 @@ where
         ))
     }
 
-    fn kt_append(&self, identifier: rtk_kt::LookupIdentifier, entry: rtk_kt::KtEntry) {
-        Broker::kt_append(self, identifier, entry, now()).unwrap();
+    fn kt_append(
+        &self,
+        identifier: rtk_kt::LookupIdentifier,
+        entry: rtk_kt::KtEntry,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            Broker::kt_append(self, identifier, entry, now())
+                .await
+                .unwrap();
+        })
     }
 
     fn attach_sink(
@@ -650,6 +736,7 @@ pub fn operator() -> OperatorConfig {
         transparency_report_cadence: "yearly".into(),
         roles: Vec::new(),
         inclusion: None,
+        moderators: Vec::new(),
     }
 }
 
@@ -666,7 +753,7 @@ impl Env {
         rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, &mut seed);
         Some(Self {
             backend,
-            dir: tempfile::tempdir().unwrap(),
+            dir: rtk_testkit::private_tempdir().unwrap(),
             ca,
             cert,
             org: Org::new(false),
@@ -818,6 +905,7 @@ impl Env {
         )
         .limits(options.limits)
         .rates(options.rates)
+        .moderators(options.moderators)
         .trust(
             options
                 .trust
@@ -825,7 +913,12 @@ impl Env {
         )
         .allowed_origins(vec!["https://app.example".into()])
         .restored(options.restored)
+        .embedded(options.embedded)
         .postgres(postgres);
+        let broker = match options.member_network {
+            Some(network) => broker.member_network(network),
+            None => broker,
+        };
         let broker = match options.secret_revocations {
             Some(service) => broker.secret_revocations(service),
             None => broker,
@@ -1105,24 +1198,70 @@ impl Env {
                     .await
                     .unwrap()
             }
-            Backend::Postgres => {
-                let pg = self.pg.as_ref().unwrap();
-                let primary =
-                    rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, 2))
-                        .await
-                        .unwrap();
-                let journal = rtk_store_pg::PostgresJournalStore::from_pool(
-                    pg.pool(&self.pg_db(db), 2),
-                    &primary,
-                )
+            Backend::Postgres => rtk_store::JournalStore::head(&self.pg_journal(db).await, scope)
                 .await
+                .unwrap(),
+        }
+    }
+
+    async fn pg_journal(&self, db: Db) -> rtk_store_pg::PostgresJournalStore {
+        let pg = self.pg.as_ref().unwrap();
+        let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, 2))
+            .await
+            .unwrap();
+        rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&self.pg_db(db), 2), &primary)
+            .await
+            .unwrap()
+    }
+
+    /// Do what anybody can who may write to the authority journal's store: append to `scope` a
+    /// body made from the one at its head. The chain is unbroken afterwards.
+    pub async fn append_after_last(
+        &self,
+        scope: rtk_proto::Scope,
+        body: impl FnOnce(&[u8]) -> Vec<u8>,
+    ) {
+        match self.backend {
+            Backend::Sqlite => {
+                let journal = rtk_store::SqliteJournalStore::open(
+                    self.path(Self::sqlite_file(Db::Authority)),
+                )
                 .unwrap();
-                rtk_store::JournalStore::head(&journal, scope)
-                    .await
-                    .unwrap()
+                append_after_last(&journal, scope, body).await;
+            }
+            Backend::Postgres => {
+                append_after_last(&self.pg_journal(Db::Authority).await, scope, body).await;
             }
         }
     }
+}
+
+async fn append_after_last<J: rtk_store::JournalStore>(
+    journal: &J,
+    scope: rtk_proto::Scope,
+    body: impl FnOnce(&[u8]) -> Vec<u8>,
+) {
+    let head = journal.head(scope).await.unwrap();
+    let last = journal.read_from(scope, head.position, 1).await.unwrap();
+    let lease = rtk_store::SequencerLease::new(
+        head.generation.next().unwrap(),
+        BrokerId::from_bytes([0xee; 32]),
+    );
+    journal
+        .advance_generation(scope, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    journal
+        .append_cas(
+            scope,
+            head.position + 1,
+            lease,
+            head.hash,
+            rtk_proto::DedupKey([0xee; 32]),
+            body(last[0].body()),
+        )
+        .await
+        .unwrap();
 }
 
 /// A witness's key and its pinned record, independent of every other witness made here.
@@ -1223,6 +1362,7 @@ pub fn peer_kt(
                     log_key: key.public_key(),
                     witnesses: log.policy,
                     checkpoint: log.note,
+                    source: None,
                 },
             )
         })
@@ -1342,6 +1482,8 @@ pub struct Client {
     reader: tokio::task::JoinHandle<()>,
     pub id: Identity,
     pub session: SessionId,
+    /// When the session has to be established again.
+    pub expires: Timestamp,
     session_key: SigningKey,
     batch: u64,
     corr: u64,
@@ -1354,9 +1496,9 @@ const READ_AHEAD: usize = 16;
 impl Client {
     /// Connect and establish a session, panicking on refusal.
     pub async fn connect(addr: SocketAddr, ca: &TestCa, id: &Identity) -> Client {
-        Self::establish(addr, ca, id, Binding::Exporter)
+        Self::establish_with(addr, ca, id, Binding::Exporter, None)
             .await
-            .unwrap_or_else(|outcome| panic!("session refused: {outcome}"))
+            .unwrap_or_else(|(_, reason)| panic!("{reason}"))
     }
 
     /// Connect with a tiny socket receive buffer: once the test stops consuming, the broker's
@@ -1364,7 +1506,7 @@ impl Client {
     pub async fn connect_slow(addr: SocketAddr, ca: &TestCa, id: &Identity) -> Client {
         Self::establish_with(addr, ca, id, Binding::Exporter, Some(4_096))
             .await
-            .unwrap_or_else(|outcome| panic!("session refused: {outcome}"))
+            .unwrap_or_else(|(_, reason)| panic!("{reason}"))
     }
 
     /// Connect and try to establish a session; the refusal's outcome on failure.
@@ -1374,7 +1516,9 @@ impl Client {
         id: &Identity,
         binding: Binding,
     ) -> Result<Client, Outcome> {
-        Self::establish_with(addr, ca, id, binding, None).await
+        Self::establish_with(addr, ca, id, binding, None)
+            .await
+            .map_err(|(outcome, _)| outcome)
     }
 
     /// Connect offering `extra` optional capabilities besides the mandatory ones.
@@ -1396,16 +1540,16 @@ impl Client {
             CapabilityOffer::local(ids).unwrap(),
         )
         .await
-        .unwrap_or_else(|outcome| panic!("session refused: {outcome}"))
+        .unwrap_or_else(|(_, reason)| panic!("{reason}"))
     }
 
-    async fn establish_with(
+    pub(super) async fn establish_with(
         addr: SocketAddr,
         ca: &TestCa,
         id: &Identity,
         binding: Binding,
         receive_buffer: Option<u32>,
-    ) -> Result<Client, Outcome> {
+    ) -> Result<Client, (Outcome, String)> {
         Self::establish_offer(addr, ca, id, binding, receive_buffer, offer()).await
     }
 
@@ -1416,7 +1560,7 @@ impl Client {
         binding: Binding,
         receive_buffer: Option<u32>,
         offer: CapabilityOffer,
-    ) -> Result<Client, Outcome> {
+    ) -> Result<Client, (Outcome, String)> {
         let tls = tls_connect_buffered(addr, ca, receive_buffer).await;
         let bound = match binding {
             Binding::Exporter => Some(exporter(&tls)),
@@ -1433,15 +1577,18 @@ impl Client {
                 .headers_mut()
                 .insert("origin", http::HeaderValue::from_static(origin));
         }
-        let mut ws = match tokio_tungstenite::client_async(upgrade, tls).await {
-            Ok((ws, _)) => ws,
-            Err(tokio_tungstenite::tungstenite::Error::Http(response))
-                if response.status() == http::StatusCode::FORBIDDEN =>
-            {
-                return Err(Outcome::PolicyDenied);
-            }
-            Err(error) => panic!("websocket upgrade failed: {error}"),
-        };
+        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+            .read_buffer_size(rtk_net::WEBSOCKET_READ_BUFFER_BYTES);
+        let mut ws =
+            match tokio_tungstenite::client_async_with_config(upgrade, tls, Some(config)).await {
+                Ok((ws, _)) => ws,
+                Err(tokio_tungstenite::tungstenite::Error::Http(response))
+                    if response.status() == http::StatusCode::FORBIDDEN =>
+                {
+                    return Err((Outcome::PolicyDenied, "websocket upgrade forbidden".into()));
+                }
+                Err(error) => panic!("websocket upgrade failed: {error}"),
+            };
         let session_key = SigningKey::generate(&mut OsRng, KeyClass::Session);
         let hello = ClientHello {
             device: id.device,
@@ -1450,10 +1597,7 @@ impl Client {
             offer,
         };
         send_frame(&mut ws, &Frame::wrap(1, &hello).unwrap()).await;
-        let reply = recv_frame(&mut ws)
-            .await
-            .ok_or(Outcome::TargetUnavailable)?;
-        let challenge: Signed<BrokerChallenge> = open_or_refusal(&reply)?;
+        let challenge: Signed<BrokerChallenge> = session_reply(&mut ws).await?;
         challenge.statement.check(&hello).unwrap();
         let proof = SessionProof {
             device: id.device,
@@ -1467,12 +1611,10 @@ impl Client {
             proof: Signed::sign(proof, &id.key).unwrap(),
             certificate: id.certificate.clone(),
             credential: id.credential.clone(),
+            authority: None,
         };
         send_frame(&mut ws, &Frame::wrap(2, &prove).unwrap()).await;
-        let reply = recv_frame(&mut ws)
-            .await
-            .ok_or(Outcome::TargetUnavailable)?;
-        let ready: SessionReady = open_or_refusal(&reply)?;
+        let ready: SessionReady = session_reply(&mut ws).await?;
         let (sink, mut stream) = ws.split();
         let (tx, incoming) = tokio::sync::mpsc::channel(READ_AHEAD);
         let reader = tokio::spawn(async move {
@@ -1496,6 +1638,7 @@ impl Client {
             reader,
             id: id.clone(),
             session: ready.session,
+            expires: ready.expires,
             session_key,
             batch: 0,
             corr: 100,
@@ -1611,6 +1754,13 @@ impl Client {
         }
     }
 
+    /// Drain forwarded traffic accumulated while waiting on a request.
+    pub fn drain_unsolicited(&mut self) -> usize {
+        let count = self.inbox.len();
+        self.inbox.retain(|frame| frame.corr != 0);
+        count - self.inbox.len()
+    }
+
     /// The next unsolicited frame (a delivery, a forwarded receipt, a close) within `wait`.
     pub async fn next(&mut self, wait: Duration) -> Option<Frame> {
         if let Some(i) = self.inbox.iter().position(|frame| frame.corr == 0) {
@@ -1685,16 +1835,45 @@ where
         .unwrap();
 }
 
-pub async fn recv_frame<S>(ws: &mut WebSocketStream<S>) -> Option<Frame>
+pub(super) async fn session_reply<B: FrameBody>(
+    ws: &mut WebSocketStream<Tls>,
+) -> Result<B, (Outcome, String)> {
+    let started = std::time::Instant::now();
+    let frame = recv_frame(ws).await.map_err(|reason| {
+        let detail = format!(
+            "{} after {:?}: transport {reason}",
+            B::OP,
+            started.elapsed()
+        );
+        (Outcome::TargetUnavailable, detail)
+    })?;
+    open_or_refusal(&frame).map_err(|outcome| {
+        let detail = format!(
+            "{} after {:?}: broker refused {outcome}",
+            B::OP,
+            started.elapsed()
+        );
+        (outcome, detail)
+    })
+}
+
+async fn recv_frame<S>(ws: &mut WebSocketStream<S>) -> Result<Frame, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
     loop {
-        match ws.next().await? {
+        match ws.next().await.ok_or("end of stream")? {
             Ok(Message::Binary(bytes)) => {
-                return Some(Frame::decode(&bytes, rtk_proto::MAX_FRAME_LEN).unwrap());
+                return Ok(Frame::decode(&bytes, rtk_proto::MAX_FRAME_LEN).unwrap());
             }
-            Ok(Message::Close(_)) | Err(_) => return None,
+            Ok(Message::Close(_)) => return Err("close".into()),
+            Err(Error::Io(error)) => return Err(format!("I/O {:?} ({error})", error.kind())),
+            Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)) => {
+                return Err("reset without close".into());
+            }
+            Err(Error::Protocol(_)) => return Err("protocol error".into()),
+            Err(_) => return Err("WebSocket error".into()),
             Ok(_) => {}
         }
     }
@@ -1723,6 +1902,7 @@ pub fn open_or_refusal<B: FrameBody>(frame: &Frame) -> Result<B, Outcome> {
 }
 
 /// The outcome a response refused with.
+#[track_caller]
 pub fn refused(frame: &Frame) -> Outcome {
     if let Ok(refused) = frame.open::<rtk_proto::Refused>() {
         return refused.outcome;
@@ -2014,6 +2194,38 @@ pub fn message(id: &Identity, space: SpaceId, epoch: u64, spec: &Spec, body: &[u
     }
 }
 
+/// A message in the clear at `epoch`, as a member of a transparent space sends it.
+pub fn clear_message(
+    id: &Identity,
+    space: SpaceId,
+    epoch: u64,
+    spec: &Spec,
+    payload: rtk_proto::Payload,
+) -> SendMessage {
+    let franking = rtk_crypto::FrankingKey::from_bytes(random16().repeat(2).try_into().unwrap());
+    let body = rtk_proto::SealedBody::new(payload, franking);
+    let (bucket, plaintext) = body.to_plaintext(&[]).unwrap();
+    let encoded = body.encode().unwrap();
+    let mut statement = header(id, space, spec, &[]).statement;
+    statement.kind = body.payload.kind();
+    statement.size_bucket = bucket;
+    statement.content_commitment = rtk_crypto::commit(
+        &body.franking_key,
+        &statement.commitment_input().unwrap(),
+        &encoded,
+    );
+    let header = Signed::sign(statement, &id.key).unwrap();
+    let mls = rtk_proto::ClearMessage::sign(&header, epoch, plaintext.to_vec(), &id.key)
+        .unwrap()
+        .encode()
+        .unwrap();
+    SendMessage {
+        header,
+        mls,
+        device_generation: 1,
+    }
+}
+
 /// The message for an already signed header (for headers a test altered and re-signed).
 pub fn message_with(header: SignedHeader, space: SpaceId, epoch: u64, body: &[u8]) -> SendMessage {
     let mls = mls_private(space, epoch, 1, &header.aad().unwrap(), body);
@@ -2049,6 +2261,7 @@ pub fn join_consent(
             key_package_ref: rtk_proto::KeyPackageRef([7; 32]),
             inviter_principal: inviter,
             expiry: now().saturating_add(rtk_types::DurationMs::from_hours(1)),
+            redemption: None,
         },
         &invitee.key,
     )
@@ -2115,7 +2328,47 @@ pub fn commit(
         rotation: None,
         permissions: Vec::new(),
         consents,
+        rests_on: None,
     }
+}
+
+/// Add the permission of each of `invitees`, whom `commit` adds in this order.
+pub fn permit(
+    commit: &mut MembershipCommit,
+    invitees: &[&Identity],
+    space: SpaceId,
+    sequencer: rtk_proto::BrokerId,
+) {
+    for (invitee, consent) in invitees.iter().zip(commit.consents.clone()) {
+        commit.permissions.push(
+            Signed::sign(
+                rtk_broker::identity_admission::JournalPermission {
+                    principal: invitee.principal,
+                    org: invitee.credential.statement.org,
+                    device: invitee.device,
+                    space,
+                    sequencer,
+                    expires: consent.statement.expiry,
+                    consent: Some(consent),
+                },
+                &invitee.key,
+            )
+            .unwrap(),
+        );
+    }
+}
+
+/// The commit that adds `invitee`, with its device's permission for the sequencer to validate.
+pub fn permitted_commit(
+    owner: &Identity,
+    invitee: &Identity,
+    space: SpaceId,
+    epoch: u64,
+    sequencer: rtk_proto::BrokerId,
+) -> rtk_broker::wire::MembershipCommit {
+    let mut commit = commit(owner, space, epoch, Generation(1), &[invitee], &[]);
+    permit(&mut commit, &[invitee], space, sequencer);
+    commit
 }
 
 /// Send a root request of effect class `class` and claim it with the same client; the request.
@@ -2338,6 +2591,7 @@ pub struct Reply {
 /// The HTTPS bindings: hello and prove on one connection, then proof-carrying requests.
 pub struct Https {
     addr: SocketAddr,
+    pub local_address: Option<std::net::Ipv4Addr>,
     config: Arc<rustls::ClientConfig>,
     pub session: Option<SessionId>,
     session_key: SigningKey,
@@ -2349,6 +2603,7 @@ impl Https {
     pub fn new(addr: SocketAddr, ca: &TestCa) -> Self {
         Self {
             addr,
+            local_address: None,
             config: Arc::new(ca.client_config()),
             session: None,
             session_key: SigningKey::generate(&mut OsRng, KeyClass::Session),
@@ -2371,7 +2626,13 @@ impl Https {
     }
 
     async fn connection(&self) -> (Sender, [u8; 32]) {
-        let tcp = TcpStream::connect(self.addr).await.unwrap();
+        let tcp = if let Some(local) = self.local_address {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind((local, 0).into()).unwrap();
+            socket.connect(self.addr).await.unwrap()
+        } else {
+            TcpStream::connect(self.addr).await.unwrap()
+        };
         let tls = tokio_rustls::TlsConnector::from(self.config.clone())
             .connect("localhost".try_into().unwrap(), tcp)
             .await
@@ -2436,6 +2697,7 @@ impl Https {
             proof: Signed::sign(proof, &id.key).unwrap(),
             certificate: id.certificate.clone(),
             credential: id.credential.clone(),
+            authority: None,
         };
         let reply = send(
             &mut sender,
@@ -2629,7 +2891,7 @@ pub fn write_config_for(
     anchors: &[&TrustAnchor],
     extra: &str,
 ) -> PathBuf {
-    std::fs::create_dir_all(state).unwrap();
+    broker_directory(state);
     std::fs::write(state.join("cert.pem"), env.cert.cert_pem()).unwrap();
     private_file(&state.join("key.pem"), env.cert.key_pem().as_bytes());
     std::fs::write(state.join("ca.pem"), env.ca.cert_pem()).unwrap();
@@ -2646,7 +2908,7 @@ pub fn write_config_for(
     let anchors = files.join(", ");
     let stores = match env.backend {
         Backend::Sqlite => {
-            let dir = env.dir.path().display();
+            let dir = env.dir.path().to_string_lossy().replace('\\', "/");
             format!(
                 "[store]\nbackend = \"sqlite\"\npath = \"{dir}/{}\"\n\
                  [journal.authority]\nbackend = \"sqlite\"\npath = \"{dir}/{}\"\n\
@@ -2690,7 +2952,7 @@ pub fn write_config_for(
          transparency_report_cadence = \"yearly\"\n\
          [limits]\ncompute_threads = 2\n\
         {extra}\n",
-        state = state.display(),
+        state = state.to_string_lossy().replace('\\', "/"),
     );
     let path = state.join("broker.toml");
     std::fs::write(&path, text).unwrap();
@@ -2710,15 +2972,13 @@ impl Process {
     /// Start `rtk-broker` on `config` (without core dumps, since some runs crash on purpose)
     /// and wait for its listening line.
     pub async fn spawn(config: &Path, failpoints: Option<&str>, restore: bool) -> Process {
-        let mut command = tokio::process::Command::new("sh");
+        let binary = option_env!("CARGO_BIN_EXE_rtk-broker")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| rtk_testkit::bin_path("rtk-broker", "rtk-broker"));
+        let mut command = tokio::process::Command::from(rtk_testkit::crash_command(binary));
         command
-            .arg("-c")
-            .arg("ulimit -c 0; exec \"$0\" \"$@\"")
-            .arg(
-                option_env!("CARGO_BIN_EXE_rtk-broker")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| rtk_testkit::bin_path("rtk-broker", "rtk-broker")),
-            );
+            .arg("--parent-stdin")
+            .stdin(std::process::Stdio::piped());
         if restore {
             command.arg("--restore");
         }
@@ -2805,13 +3065,18 @@ impl Process {
             .unwrap()
     }
 
-    /// Stop it with SIGINT (its orderly shutdown) and wait for it to exit.
+    /// Ask the supervised process for an orderly shutdown.
     pub async fn stop(mut self) {
-        self.signal("INT");
+        drop(self.child.stdin.take());
         let status = self.exit().await;
         assert!(status.success(), "orderly shutdown: {status:?}");
     }
 
+    pub fn kill(&mut self) {
+        self.child.start_kill().unwrap();
+    }
+
+    #[cfg(unix)]
     /// Send a signal by its `kill -s` name.
     pub fn signal(&self, name: &str) {
         let pid = self.child.id().expect("the broker is running");

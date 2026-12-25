@@ -1,0 +1,680 @@
+//! §7.6, §7.11 zero-trust table, §17.5: a custodian that stands apart from its endpoint lets a value
+//! out only to a key whose owner it verified itself, from what root pinned beside it.
+
+mod common;
+
+use common::*;
+use rtk_crypto::rand_core::OsRng;
+use rtk_crypto::{KeyClass, SigningKey, X25519Public, X25519Secret};
+use rtk_custodian::protocol::{GenerateSpec, GrantFacts, IngestAnswer, RevealCall};
+use rtk_custodian::{Custodian, KeyEvidence, KeyPins};
+use rtk_identity::{IdentityAuthorityKeyCertificate, NamedDevice, OrgRoot};
+use rtk_kt::{
+    CheckpointNote, KtEntry, LookupIdentifier, LookupResult, MemoryStore, NoteRole,
+    TransparencyLog, TransparencySigningKey, VrfKey, WitnessPolicy,
+};
+use rtk_proto::{
+    Admitter, CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision,
+    ControllerSet, CustodianKeyCertificate, CustodianRecipient, DeviceCertificate, IngestOrigin,
+    KeyMaterial, SecretPayload, Signed,
+};
+use rtk_secrets::policy::{ControllerGrant, ControllerGrantKind, Destination, Reveal, UsePolicy};
+use rtk_types::{
+    ClientClass, CustodianClass, DeviceId, DurationMs, EffectClass, KeyCustody, MraClass, OrgId,
+    Outcome, PrincipalId, SecretKind, Timestamp,
+};
+use zeroize::Zeroizing;
+
+const ORIGIN: &str = "log.test/kt";
+
+fn key(class: KeyClass) -> SigningKey {
+    SigningKey::generate(&mut OsRng, class)
+}
+
+/// One device of a principal, with its custodian where it has one.
+struct Device {
+    id: DeviceId,
+    key: SigningKey,
+    custodian: Option<X25519Public>,
+}
+impl Device {
+    fn new(n: u8, custodian: Option<X25519Public>) -> Self {
+        Self {
+            id: DeviceId::from_bytes([n; 16]),
+            key: device_key(),
+            custodian,
+        }
+    }
+    fn certified(&self) -> Option<Signed<CustodianKeyCertificate>> {
+        self.custodian.map(|custodian_key| {
+            Signed::sign(
+                CustodianKeyCertificate {
+                    device: self.id,
+                    custodian_key,
+                    custodian_class: CustodianClass::Sc2,
+                    issued_at: START,
+                },
+                &self.key,
+            )
+            .unwrap()
+        })
+    }
+}
+
+/// An org with its identity authority and its log, which the log's operator dates.
+struct Org {
+    root: SigningKey,
+    id: OrgId,
+    authority: SigningKey,
+    log: TransparencyLog<MemoryStore>,
+    log_key: TransparencySigningKey,
+    operator: TransparencySigningKey,
+}
+impl Org {
+    fn new() -> Self {
+        Self {
+            root: key(KeyClass::OrgRoot),
+            id: OrgId::from_bytes([7; 16]),
+            authority: key(KeyClass::IdentityAuthority),
+            log: TransparencyLog::open(
+                ORIGIN,
+                VrfKey::from_secret(&[0x32; 32]),
+                MemoryStore::new(),
+            )
+            .unwrap(),
+            log_key: TransparencySigningKey::generate("log.test", NoteRole::Log, &mut OsRng)
+                .unwrap(),
+            operator: TransparencySigningKey::generate(
+                "operator.test",
+                NoteRole::Witness,
+                &mut OsRng,
+            )
+            .unwrap(),
+        }
+    }
+
+    fn pins(&self) -> KeyPins {
+        let declaration = key(KeyClass::Witness);
+        let operator = rtk_kt::WitnessRecord {
+            name: "operator.test".into(),
+            public_key: self.operator.public_key(),
+            declared_operator: "operator".into(),
+            declared_infrastructure: "rack".into(),
+            cosigning_endpoint: "https://operator.test".into(),
+            independence: rtk_kt::IndependenceStatement {
+                controlling_entity: "operator".into(),
+                administrators: vec!["admin".into()],
+                hosting_account: "account".into(),
+                state_backend: "disk".into(),
+                infrastructure: vec!["rack".into()],
+            },
+            declaration_key: declaration.verifying_key(),
+            declaration_signature: None,
+        }
+        .sign_declaration(&declaration)
+        .unwrap();
+        KeyPins {
+            root: OrgRoot::new(self.id, self.root.verifying_key()),
+            origin: ORIGIN.into(),
+            log_key: self.log_key.public_key(),
+            vrf: VrfKey::from_secret(&[0x32; 32]).public_key(),
+            witnesses: WitnessPolicy::member_operated(operator).unwrap(),
+        }
+    }
+
+    /// Put `principal`'s devices and its controller in force into the log.
+    fn publish(
+        &mut self,
+        principal: PrincipalId,
+        devices: &[&Device],
+        controller: &SigningKey,
+        now: Timestamp,
+    ) {
+        let entry = KtEntry {
+            principal,
+            devices: devices
+                .iter()
+                .map(|device| DeviceCertificate {
+                    device: device.id,
+                    principal,
+                    device_key: device.key.verifying_key(),
+                    client_class: ClientClass::Native,
+                    key_custody: KeyCustody::PrincipalHeld,
+                    admitted_by: Admitter::Device(device.id),
+                    issued_at: START,
+                })
+                .collect(),
+            custodian_keys: devices
+                .iter()
+                .filter_map(|device| device.certified())
+                .map(|certificate| certificate.statement)
+                .collect(),
+            credentials: vec![],
+            controller_set: Some(
+                ControllerSet::new(
+                    1,
+                    vec![KeyMaterial::Ed25519(controller.verifying_key())],
+                    1,
+                    1,
+                )
+                .unwrap(),
+            ),
+            attributes: vec![],
+        };
+        self.log
+            .append(LookupIdentifier::Principal(principal), entry, now)
+            .unwrap();
+    }
+
+    /// What the authority says of `device`, with the log's entry as it is now.
+    fn names(
+        &self,
+        principal: PrincipalId,
+        device: &Device,
+        controllers: &[&SigningKey],
+        now: Timestamp,
+    ) -> KeyEvidence {
+        let checkpoint = CheckpointNote::sign(self.log.head(), &self.log_key).unwrap();
+        let dated = rtk_kt::Cosignature::sign(&self.operator, &checkpoint, now)
+            .unwrap()
+            .to_note_signature(&self.operator.public_key());
+        let LookupResult::Found(lookup) = self
+            .log
+            .lookup(LookupIdentifier::Principal(principal))
+            .unwrap()
+        else {
+            panic!("the principal is not in the log");
+        };
+        KeyEvidence {
+            authority: IdentityAuthorityKeyCertificate::sign(
+                self.id,
+                self.authority.verifying_key(),
+                START,
+                START.checked_add(DurationMs::from_days(30)).unwrap(),
+                &self.root,
+            )
+            .unwrap(),
+            named: Signed::sign(
+                NamedDevice {
+                    principal,
+                    device: device.id,
+                    key: device.key.verifying_key(),
+                    controllers: controllers
+                        .iter()
+                        .map(|key| KeyMaterial::Ed25519(key.verifying_key()))
+                        .collect(),
+                    custodian: device.certified(),
+                    at: START,
+                    expires: START.checked_add(DurationMs::from_days(7)).unwrap(),
+                },
+                &self.authority,
+            )
+            .unwrap(),
+            checkpoint: checkpoint.with_signature(dated).unwrap(),
+            lookup: *lookup,
+        }
+    }
+}
+
+/// A token for the person `creator` themself, held by `custodian`.
+fn own_policy(creator: &Creator, custodian: X25519Public, now: Timestamp) -> UsePolicy {
+    let clause = bound(
+        "acme-http",
+        "create_order",
+        "acme",
+        executable(),
+        MraClass::Mra3,
+        EffectClass::E3,
+    );
+    let mut policy = policy(
+        creator,
+        custodian,
+        SecretKind::Token,
+        vec![clause],
+        None,
+        now,
+    );
+    policy.recipients[0].principal = creator.principal;
+    policy.recipients[0].agent = false;
+    policy.reveal = Reveal::Controller;
+    policy
+}
+
+fn token() -> Vec<u8> {
+    [
+        b"acme_".as_slice(),
+        data_encoding::HEXLOWER.encode(&random16()).as_bytes(),
+    ]
+    .concat()
+}
+
+/// A reveal of `policy` to `creator` on `device`, confirmed there and granted by `controller`.
+struct Reveals<'a> {
+    creator: &'a Creator,
+    policy: &'a UsePolicy,
+    payload: &'a SecretPayload,
+    to: X25519Public,
+    now: Timestamp,
+}
+impl Reveals<'_> {
+    fn on(
+        &self,
+        device: DeviceId,
+        key: &SigningKey,
+        controller: &SigningKey,
+        evidence: Option<KeyEvidence>,
+    ) -> RevealCall {
+        let recipient = self.creator.principal;
+        let grant = Signed::sign(
+            ControllerGrant {
+                kind: ControllerGrantKind::Reveal,
+                creator: recipient,
+                handle: self.policy.handle,
+                generation: self.policy.generation,
+                recipient,
+                destination: Destination::Executable {
+                    digest: [0; 32],
+                    arguments: Vec::new(),
+                },
+                use_name: "reveal".into(),
+                expires: self.policy.expires,
+                acknowledgment: "reveal".into(),
+            },
+            controller,
+        )
+        .unwrap();
+        let rendered = rtk_custodian::reveal::reveal_digest(
+            self.policy,
+            recipient,
+            device,
+            &self.to,
+            std::slice::from_ref(&grant),
+        );
+        let holder = self::key(KeyClass::Session).verifying_key();
+        let mut facts = gate_facts(self.now);
+        facts.caller_is_agent = false;
+        RevealCall {
+            handle: self.policy.handle,
+            payload: self.payload.clone(),
+            accept: self.creator.facts(IngestOrigin::Import),
+            recipient,
+            device,
+            reveal_key: self.to,
+            token: self.creator.token(self.policy, &holder, self.now),
+            holder: holder.to_bytes(),
+            facts,
+            grants: vec![GrantFacts {
+                grant,
+                key: controller.verifying_key(),
+                human: true,
+                separation: rtk_types::ControllerSeparation::Cc1,
+                user_verified: true,
+                ceremony_completed: true,
+            }],
+            confirmation: Signed::sign(
+                CeremonyConfirmation {
+                    proposal: rtk_types::ProposalId::from_bytes(random16()),
+                    class: CeremonyClass::SecretReveal,
+                    decision: CeremonyDecision::Confirm,
+                    rendered,
+                    channel: CeremonyChannel::SeparateDevice,
+                    device,
+                    confirmed_at: self.now,
+                },
+                key,
+            )
+            .unwrap(),
+            device_key: key.verifying_key(),
+            evidence: evidence.map(Box::new),
+        }
+    }
+}
+
+async fn refused(custodian: &Custodian, call: RevealCall) -> Outcome {
+    custodian.reveal(call).await.unwrap_err().outcome
+}
+
+/// A breached endpoint names keys of its own in every way it can, and gets nothing; the person's
+/// deciding device gets the value. The newest log head outlives a restart.
+#[tokio::test]
+async fn a_reveal_goes_only_to_the_device_its_person_decides_with() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let me = creator.principal;
+    let now = env.now();
+    let own = custodian.identity().custodian_key;
+    let policy = own_policy(&creator, own, now);
+    let value = token();
+    let payload = import_payload(&custodian, &creator, &policy, &value, now).await;
+
+    let laptop = Device::new(20, Some(own));
+    let phone = Device::new(3, None);
+    let controller = key(KeyClass::Controller);
+    let shown = X25519Secret::generate(&mut OsRng);
+    let reveals = Reveals {
+        creator: &creator,
+        policy: &policy,
+        payload: &payload,
+        to: shown.public_key(),
+        now,
+    };
+    let mut org = Org::new();
+    org.publish(me, &[&laptop, &phone], &controller, now);
+    let good = org.names(me, &phone, &[&controller], now);
+    let on_phone = |evidence| reveals.on(phone.id, &phone.key, &controller, evidence);
+
+    // Nobody pinned an org and a log here: it can check nothing.
+    assert_eq!(
+        refused(&custodian, on_phone(Some(good.clone()))).await,
+        Outcome::CapabilityAbsent
+    );
+    custodian.pin_keys(org.pins());
+    assert_eq!(
+        refused(&custodian, on_phone(None)).await,
+        Outcome::PolicyInputStale
+    );
+
+    // The phone's evidence for another key, and the phone's identifier with another key.
+    let stolen = device_key();
+    assert_eq!(
+        refused(
+            &custodian,
+            reveals.on(phone.id, &stolen, &controller, Some(good.clone()))
+        )
+        .await,
+        Outcome::PolicyDenied
+    );
+    let forged = Device {
+        id: phone.id,
+        key: stolen.clone(),
+        custodian: None,
+    };
+    let on_forged = |evidence| reveals.on(phone.id, &stolen, &controller, Some(evidence));
+    // The log does not list it, whoever named it.
+    assert_eq!(
+        refused(
+            &custodian,
+            on_forged(org.names(me, &forged, &[&controller], now))
+        )
+        .await,
+        Outcome::PolicyInputStale
+    );
+    // A log that does list it, without the org's authority.
+    let mut other = Org::new();
+    other.publish(me, &[&laptop, &forged], &controller, now);
+    let named = other.names(me, &forged, &[&controller], now);
+    assert_eq!(
+        refused(
+            &custodian,
+            on_forged(KeyEvidence {
+                authority: good.authority.clone(),
+                ..named.clone()
+            })
+        )
+        .await,
+        Outcome::SignatureInvalid
+    );
+    custodian.reveal(on_forged(named)).await.unwrap_err();
+
+    // The laptop itself, and another device it let in: both named and listed, neither decides.
+    let planted = Device::new(21, None);
+    org.publish(me, &[&laptop, &phone, &planted], &controller, now);
+    for device in [&laptop, &planted] {
+        assert_eq!(
+            refused(
+                &custodian,
+                reveals.on(
+                    device.id,
+                    &device.key,
+                    &controller,
+                    Some(org.names(me, device, &[], now))
+                )
+            )
+            .await,
+            Outcome::SeparationRequired
+        );
+    }
+    // Not even where the laptop once said it holds the controllers.
+    assert_eq!(
+        refused(
+            &custodian,
+            reveals.on(
+                laptop.id,
+                &laptop.key,
+                &controller,
+                Some(org.names(me, &laptop, &[&controller], now))
+            )
+        )
+        .await,
+        Outcome::SeparationRequired
+    );
+    // A grant of a key that is no controller of the person.
+    let newer = org.names(me, &phone, &[&controller], now);
+    assert_eq!(
+        refused(
+            &custodian,
+            reveals.on(
+                phone.id,
+                &phone.key,
+                &key(KeyClass::Controller),
+                Some(newer.clone())
+            )
+        )
+        .await,
+        Outcome::PolicyDenied
+    );
+
+    // The log grew since the first evidence: from before the growth nothing counts any more.
+    assert_eq!(
+        refused(&custodian, on_phone(Some(good.clone()))).await,
+        Outcome::PolicyInputStale
+    );
+    drop(custodian);
+    env.closed().await;
+    let custodian = env.open().await;
+    custodian.pin_keys(org.pins());
+    assert_eq!(
+        refused(&custodian, on_phone(Some(good))).await,
+        Outcome::PolicyInputStale
+    );
+
+    let (sealed, _) = custodian
+        .reveal(on_phone(Some(newer.clone())))
+        .await
+        .unwrap();
+    let opened = rtk_crypto::hpke_open(
+        &shown,
+        rtk_custodian::reveal::REVEAL_INFO,
+        &rtk_custodian::reveal::reveal_aad(&policy, me, phone.id),
+        &sealed.envelope,
+    )
+    .unwrap();
+    assert_eq!(opened.as_slice(), value.as_slice());
+
+    // The person moved their controllers: the old name still stands, and counts for nothing.
+    let replaced = key(KeyClass::Controller);
+    org.publish(me, &[&laptop, &phone, &planted], &replaced, now);
+    let old_name = org.names(me, &phone, &[&controller], now);
+    assert_eq!(
+        refused(&custodian, on_phone(Some(old_name))).await,
+        Outcome::PolicyInputStale
+    );
+
+    // A log head nobody dated for longer than `kt-max-staleness`.
+    let newer = org.names(me, &phone, &[&replaced], now);
+    let on_phone = |evidence| reveals.on(phone.id, &phone.key, &replaced, evidence);
+    env.clock.advance(DurationMs::from_mins(61));
+    assert_eq!(
+        refused(&custodian, on_phone(Some(newer))).await,
+        Outcome::PolicyInputStale
+    );
+}
+
+/// An imported value goes to the custodian of another device only once its person confirmed exactly
+/// that on the device they decide with, and the org and the log say whose custodian it is.
+#[tokio::test]
+async fn an_import_is_sealed_to_another_custodian_only_by_name() {
+    let (here, there) = (Env::new(), Env::new());
+    let custodian = here.open().await;
+    let target = there.open().await.identity().custodian_key;
+    let creator = Creator::new(1);
+    let me = creator.principal;
+    let now = here.now();
+    let laptop = Device::new(20, Some(custodian.identity().custodian_key));
+    let desktop = Device::new(22, Some(target));
+    let phone = Device::new(3, None);
+    let controller = key(KeyClass::Controller);
+    let mut org = Org::new();
+    org.publish(me, &[&laptop, &desktop, &phone], &controller, now);
+
+    let policy = own_policy(&creator, target, now);
+    let value = token();
+    let request = |origin, len| {
+        let mut request = creator.request(&policy, origin, target, len, now);
+        request.recipients = vec![CustodianRecipient {
+            principal: me,
+            device: desktop.id,
+            custodian_key: target,
+        }];
+        request
+    };
+    let put = async || {
+        custodian
+            .put(
+                &creator.context(),
+                request(IngestOrigin::ImportFromDevice, value.len()),
+                Zeroizing::new(value.clone()),
+            )
+            .await
+    };
+    assert_eq!(
+        put().await,
+        IngestAnswer::Refused(Outcome::CapabilityAbsent)
+    );
+    custodian.pin_keys(org.pins());
+    // A value made here would leave before anybody confirmed whom it goes to.
+    let made = custodian
+        .generate(
+            &creator.context(),
+            request(IngestOrigin::Generate, 0),
+            GenerateSpec::Token { bytes: 32 },
+        )
+        .await;
+    assert_eq!(made, IngestAnswer::Refused(Outcome::CapabilityAbsent));
+    assert!(matches!(
+        put().await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+
+    let whole = creator.confirm_with_grants(&phone.key, &policy, &[], now);
+    let activate = async |confirmation: &Signed<CeremonyConfirmation>, evidence: &[KeyEvidence]| {
+        custodian
+            .activate_named(
+                &creator.context(),
+                policy.handle,
+                confirmation,
+                &phone.key.verifying_key(),
+                &[],
+                evidence,
+            )
+            .await
+    };
+    let by_phone = org.names(me, &phone, &[&controller], now);
+    let to_desktop = org.names(me, &desktop, &[], now);
+    // The endpoint's own custodian under the desktop's name.
+    let swapped = org.names(
+        me,
+        &Device {
+            id: desktop.id,
+            key: desktop.key.clone(),
+            custodian: Some(X25519Secret::generate(&mut OsRng).public_key()),
+        },
+        &[],
+        now,
+    );
+    let both = [by_phone.clone(), to_desktop.clone()];
+    // The bare confirmation does not show whom it goes to.
+    let bare = creator.confirm(&phone.key, policy.handle, policy.generation, now);
+    assert_eq!(
+        activate(&bare, &both).await,
+        IngestAnswer::Refused(Outcome::CeremonyRequired)
+    );
+    for missing in [
+        vec![],
+        vec![by_phone.clone()],
+        vec![to_desktop.clone()],
+        vec![by_phone.clone(), swapped],
+    ] {
+        assert_eq!(
+            activate(&whole, &missing).await,
+            IngestAnswer::Refused(Outcome::PolicyInputStale)
+        );
+    }
+    // A device the agents reach confirms nothing.
+    let reached = org.names(me, &phone, &[], now);
+    assert_eq!(
+        activate(&whole, &[reached, to_desktop]).await,
+        IngestAnswer::Refused(Outcome::SeparationRequired)
+    );
+    let payload = sealed(activate(&whole, &both).await);
+    assert_eq!(payload.envelopes.len(), 1);
+    assert_eq!(payload.envelopes[0].custodian_key, target);
+    assert_eq!(payload.envelopes[0].device, desktop.id);
+}
+
+/// The policy the person confirms says the value is theirs, and the request beside it names another
+/// member, whose genuine custodian it is.
+#[tokio::test]
+async fn a_custodian_confirmed_as_ones_own_is_not_somebody_elses() {
+    let (here, there) = (Env::new(), Env::new());
+    let custodian = here.open().await;
+    let target = there.open().await.identity().custodian_key;
+    let creator = Creator::new(1);
+    let me = creator.principal;
+    let mallory = principal(66);
+    let now = here.now();
+    let laptop = Device::new(20, Some(custodian.identity().custodian_key));
+    let phone = Device::new(3, None);
+    let theirs = Device::new(67, Some(target));
+    let controller = key(KeyClass::Controller);
+    let mut org = Org::new();
+    org.publish(me, &[&laptop, &phone], &controller, now);
+    org.publish(mallory, &[&theirs], &key(KeyClass::Controller), now);
+    custodian.pin_keys(org.pins());
+
+    let policy = own_policy(&creator, target, now);
+    let value = token();
+    let mut request = creator.request(
+        &policy,
+        IngestOrigin::ImportFromDevice,
+        target,
+        value.len(),
+        now,
+    );
+    request.recipients = vec![CustodianRecipient {
+        principal: mallory,
+        device: theirs.id,
+        custodian_key: target,
+    }];
+    assert!(matches!(
+        custodian
+            .put(&creator.context(), request, Zeroizing::new(value))
+            .await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+    let answer = custodian
+        .activate_named(
+            &creator.context(),
+            policy.handle,
+            &creator.confirm_with_grants(&phone.key, &policy, &[], now),
+            &phone.key.verifying_key(),
+            &[],
+            &[
+                org.names(me, &phone, &[&controller], now),
+                org.names(mallory, &theirs, &[], now),
+            ],
+        )
+        .await;
+    assert_eq!(answer, IngestAnswer::Refused(Outcome::PolicyDenied));
+}

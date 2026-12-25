@@ -45,6 +45,20 @@ impl CreateRequest {
         ledger: &rtk_labels::DisclosureLedger,
         now: Timestamp,
     ) -> Result<(NewLink, Vec<u8>)> {
+        let (link, sealed) = Self::verify_created(signed, certificate, ledger, now)?;
+        let d = link.declaration();
+        crate::machine::check_ledger(ledger, d, rtk_proto::DisclosurePath::Link(d.level), now)?;
+        Ok((link, sealed))
+    }
+
+    /// The same for a link the broker has, whose creator may have recorded that it was made: what
+    /// the gateway that serves it checks before it takes the link over.
+    pub fn verify_created(
+        signed: Signed<Self>,
+        certificate: &DeviceCertificate,
+        ledger: &rtk_labels::DisclosureLedger,
+        now: Timestamp,
+    ) -> Result<(NewLink, Vec<u8>)> {
         let request = signed.verify(&certificate.device_key)?;
         let d = &request.record.declaration;
         if certificate.principal != d.creator
@@ -56,7 +70,7 @@ impl CreateRequest {
         {
             return Err(Error::denied());
         }
-        crate::machine::check_ledger(ledger, d, rtk_proto::DisclosurePath::Link(d.level), now)?;
+        crate::machine::check_disclosed(ledger, d, rtk_proto::DisclosurePath::Link(d.level), now)?;
         let entry = ledger.entry(d.ledger).ok_or_else(Error::denied)?;
         let attempt = request.attempt.record().verify(&certificate.device_key)?;
         let intent = request
@@ -86,6 +100,63 @@ impl CreateRequest {
         if factor {
             expected.0.credential_hash = request.record.credential_hash;
         }
+        if expected.0 != request.record {
+            return Err(Error::denied());
+        }
+        Ok((expected, signed.statement.sealed_declaration))
+    }
+}
+
+/// Create an L0 handle (§13.5): signed by the creating device, with no attempt to journal
+/// because a handle discloses nothing and its operation is the broker's own E1 transaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateHandle {
+    pub record: LinkRecord,
+    pub sealed_declaration: Vec<u8>,
+}
+impl Statement for CreateHandle {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.link.create-handle/1", KeyClass::Device)
+    }
+}
+impl NewLink {
+    pub fn into_handle_request(
+        self,
+        sealed_declaration: Vec<u8>,
+        signer: &SigningKey,
+    ) -> Result<Signed<CreateHandle>> {
+        Ok(Signed::sign(
+            CreateHandle {
+                record: self.0,
+                sealed_declaration,
+            },
+            signer,
+        )?)
+    }
+}
+impl CreateHandle {
+    /// The certificate is the broker's authenticated, current projection of the signing device.
+    pub fn verify(
+        signed: Signed<Self>,
+        certificate: &DeviceCertificate,
+        now: Timestamp,
+    ) -> Result<(NewLink, Vec<u8>)> {
+        let request = signed.verify(&certificate.device_key)?;
+        let d = &request.record.declaration;
+        if certificate.principal != d.creator
+            || certificate.device != d.device
+            || d.created_at > now.saturating_add(MAX_CLOCK_SKEW)
+            || d.expiry <= now
+            || request.sealed_declaration.is_empty()
+            || request.sealed_declaration.len() > 1024 * 1024
+            || d.level != LinkLevel::L0
+            || d.verb != crate::LinkVerb::View
+            || d.admission_key.is_none()
+            || d.ledger != handle_ledger(d.link)
+        {
+            return Err(Error::denied());
+        }
+        let expected = NewLink::construct(LedgeredLink(d.clone()), None, None)?;
         if expected.0 != request.record {
             return Err(Error::denied());
         }

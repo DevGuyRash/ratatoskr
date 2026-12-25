@@ -1,14 +1,11 @@
 use super::*;
 use rtk_sdk::identity_ops::IdentityDecision;
 
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("key operation mismatch"));
-    }
     let runtime = context.endpoint()?;
     let endpoint = runtime.endpoint();
     match (operation, request) {
@@ -22,6 +19,17 @@ pub async fn dispatch(
                 rtk_proto::ControllerStatementBody::RoleBinding(_)
             ) {
                 return Err(Error::malformed("key binding statement"));
+            }
+            // It would say that this key recovers the principal, and none but the code does.
+            if matches!(
+                &statement.statement.body,
+                rtk_proto::ControllerStatementBody::RoleBinding(binding)
+                    if binding.role == rtk_proto::BindingRole::RecoverySigner
+            ) {
+                return Err(Error::refused(
+                    Outcome::CapabilityAbsent,
+                    "no key recovers you by itself: a FIDO2 key keeps your recovery code, with `rtkd recovery seal` on a device of your own",
+                ));
             }
             let evidence = input
                 .evidence
@@ -54,85 +62,7 @@ pub async fn dispatch(
             .await
         }
         (OperationId::KeyList, Request::KeyList(input)) => {
-            let set = endpoint
-                .principal_controller_set(input.principal)
-                .await
-                .map_err(domain)?;
-            let mut items = Vec::new();
-            let bindings = if input.principal == runtime.principal()
-                && context
-                    .state_dir
-                    .join("identity-authority/configuration.rce")
-                    .try_exists()?
-            {
-                let (authority, _) =
-                    crate::identity_authority::open(&runtime, &context.state_dir).await?;
-                authority
-                    .key_bindings(input.principal)
-                    .await
-                    .map_err(domain)?
-            } else {
-                Vec::new()
-            };
-            let mut bindings = bindings;
-            if input.principal == runtime.principal() {
-                // Bindings this principal's identity journal installed (§4.11).
-                for binding in endpoint.external_bindings().await.map_err(domain)? {
-                    if bindings
-                        .iter()
-                        .any(|(held, _, _)| &held.key == binding.key())
-                    {
-                        continue;
-                    }
-                    bindings.push((
-                        rtk_proto::RoleBinding {
-                            role: binding.role(),
-                            key: binding.key().clone(),
-                            validity_start: binding.validity_start(),
-                            expiry: binding.expiry(),
-                            status_sources: binding.status_sources().to_vec(),
-                        },
-                        binding.revoked_at().is_some(),
-                        binding.status_high_water(),
-                    ));
-                }
-            }
-            for material in set.keys() {
-                let matching = bindings
-                    .iter()
-                    .filter(|(binding, _, _)| &binding.key == material)
-                    .collect::<Vec<_>>();
-                items.push(rtk_api::dto::KeyView {
-                    key: material.id().map_err(domain)?.into(),
-                    material: rtk_api::dto::Rce::new(material)
-                        .map_err(|_| Error::malformed("controller key"))?,
-                    bindings: matching
-                        .iter()
-                        .map(|(binding, _, _)| {
-                            rtk_api::dto::Rce::new(binding)
-                                .map_err(|_| Error::malformed("role binding"))
-                        })
-                        .collect::<Result<_>>()?,
-                    revoked: matching.iter().any(|(_, revoked, _)| *revoked),
-                    external_status_checked_at: matching.iter().filter_map(|(_, _, at)| *at).max(),
-                });
-            }
-            for (binding, revoked, checked_at) in bindings {
-                let key = binding.key.id().map_err(domain)?;
-                if !items.iter().any(|item| item.key == key.into()) {
-                    items.push(rtk_api::dto::KeyView {
-                        key: key.into(),
-                        material: rtk_api::dto::Rce::new(&binding.key)
-                            .map_err(|_| Error::malformed("external key"))?,
-                        bindings: vec![
-                            rtk_api::dto::Rce::new(&binding)
-                                .map_err(|_| Error::malformed("role binding"))?,
-                        ],
-                        revoked,
-                        external_status_checked_at: checked_at,
-                    });
-                }
-            }
+            let (items, _) = views(&context, &runtime, input.principal, None).await?;
             crate::api::completed(
                 operation,
                 super::thread::page(
@@ -147,4 +77,110 @@ pub async fn dispatch(
         }
         _ => Err(Error::malformed("key operation mismatch")),
     }
+}
+
+pub(super) async fn views(
+    context: &DispatchContext,
+    runtime: &EndpointRuntime,
+    principal: rtk_types::PrincipalId,
+    key: Option<rtk_proto::ControllerKeyId>,
+) -> Result<(
+    Vec<rtk_api::dto::KeyView>,
+    Option<rtk_authority::ExternalStatus>,
+)> {
+    let endpoint = runtime.endpoint();
+    let set = endpoint
+        .principal_controller_set(principal)
+        .await
+        .map_err(domain)?;
+    let mut items = Vec::new();
+    for material in set.keys() {
+        items.push(rtk_api::dto::KeyView {
+            key: material.id().map_err(domain)?.into(),
+            material: rtk_api::dto::Rce::new(material).map_err(domain)?,
+            bindings: Vec::new(),
+            revoked: false,
+            external_status_checked_at: None,
+        });
+    }
+    if principal != runtime.principal() {
+        return Ok((items, None));
+    }
+
+    let mut bindings = Vec::new();
+    let mut status = None;
+    if let Some((_, peer)) = context
+        .peers
+        .iter()
+        .find(|(role, _)| *role == ProcessRole::Authority)
+    {
+        if let Some(crate::roles::AuthorityResponse::MonitoredKeys {
+            bindings: observed,
+            status: poll,
+        }) = crate::roles::monitored_keys(
+            peer,
+            endpoint.identity().await.map_err(domain)?.authority,
+            principal,
+            key,
+        )
+        .await?
+        {
+            bindings = observed;
+            status = poll.map(|s| *s);
+        }
+    } else if context
+        .state_dir
+        .join("identity-authority/configuration.rce")
+        .try_exists()?
+        && !context.state_dir.join("remote-broker.rce").try_exists()?
+    {
+        let (authority, _) = crate::identity_authority::open(runtime, &context.state_dir).await?;
+        bindings = authority.key_bindings(principal).await.map_err(domain)?;
+        if let Some(key) = key {
+            status = match authority.external_status(principal, key).await {
+                Ok(status) => Some(status),
+                Err(error)
+                    if matches!(error.outcome(), Outcome::NotFound | Outcome::PolicyDenied) =>
+                {
+                    None
+                }
+                Err(error) => return Err(domain(error)),
+            };
+        }
+    }
+
+    // The endpoint's journal can already contain a revocation the monitor has not seen.
+    for binding in endpoint.external_bindings().await.map_err(domain)? {
+        bindings.push((
+            rtk_proto::RoleBinding {
+                role: binding.role(),
+                key: binding.key().clone(),
+                validity_start: binding.validity_start(),
+                expiry: binding.expiry(),
+                status_sources: binding.status_sources().to_vec(),
+            },
+            binding.revoked_at().is_some(),
+            binding.status_high_water(),
+        ));
+    }
+    for (binding, revoked, checked_at) in bindings {
+        let id = binding.key.id().map_err(domain)?;
+        let encoded = rtk_api::dto::Rce::new(&binding).map_err(domain)?;
+        if let Some(item) = items.iter_mut().find(|item| item.key == id.into()) {
+            if !item.bindings.contains(&encoded) {
+                item.bindings.push(encoded);
+            }
+            item.revoked |= revoked;
+            item.external_status_checked_at = item.external_status_checked_at.max(checked_at);
+        } else {
+            items.push(rtk_api::dto::KeyView {
+                key: id.into(),
+                material: rtk_api::dto::Rce::new(&binding.key).map_err(domain)?,
+                bindings: vec![encoded],
+                revoked,
+                external_status_checked_at: checked_at,
+            });
+        }
+    }
+    Ok((items, status))
 }

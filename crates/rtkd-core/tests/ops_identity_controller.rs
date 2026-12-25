@@ -11,13 +11,14 @@ mod identity;
 mod support;
 
 use identity::{
-    confirmation, enroll, install, new_device, new_device_with_key, posture, proposed, reported,
+    approve_link, confirmation, enroll, install, new_device, new_device_with_key, posture,
+    proposed, reported,
 };
 use rtk_api::{dto::*, ops};
 use rtk_broker::wire::{KtCurrent, KtRead};
 use rtk_crypto::{KeyClass, KeyStore, SeededRng, SigningKey};
 use rtk_proto::{ControllerSetChange, ControllerStatementBody, KeyMaterial, Signed};
-use rtk_types::{DurationMs, HasOutcome, Outcome, PrincipalId};
+use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, PrincipalId};
 use rtkd_core::endpoint::EndpointRuntime;
 use std::{sync::Arc, time::Duration};
 use support::{Fixture, WAIT, until};
@@ -165,7 +166,7 @@ async fn a_linked_device_vetoes_a_broadcast_controller_change() {
     let d_runtime = Arc::new(EndpointRuntime::open(d_dir.path()).await.unwrap());
     assert_eq!(d_runtime.principal(), principal);
     assert_eq!(d_runtime.device(), device);
-    d_runtime.start_remote_broker(&f.address).await.unwrap();
+    support::connect(&d_runtime, &f.address).await;
     let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
 
     // §12.9 path 2: one key signs, the change is journaled and broadcast when proposed.
@@ -354,7 +355,7 @@ impl Clocked {
         .unwrap();
         let release_key = release.verifying_key();
         let trust = rtk_sdk::TrustAnchors {
-            kt: rtkd_core::endpoint::local_kt_trust(),
+            kt: support::static_kt::trust(),
             org_roots: vec![rtk_identity::OrgRoot::new(anchor.org, anchor.root)],
             broker: rtk_sdk::local_broker::key(&directory).unwrap(),
             release_signers: vec![release.verifying_key()],
@@ -378,49 +379,43 @@ impl Clocked {
         }
     }
 
-    /// Endorse fresh authority heads at the clock's time, as the broker serves them: a binding
-    /// is installed only at a fresh KT head (§4.11).
-    async fn endorse_feeds(&self) {
-        let endpoint = self.runtime.endpoint();
-        endpoint
-            .apply_feeds(
-                Signed::sign(
-                    rtk_sdk::AuthorityFeeds {
-                        kt_head: Some(rtk_proto::KtTreeHead {
-                            tree_size: 1,
-                            root_hash: [0; 32],
-                        }),
-                        kt_at: Some(endpoint.now()),
-                        ..Default::default()
-                    },
-                    &self.broker_signer,
-                )
-                .unwrap(),
-            )
-            .await
-            .unwrap();
+    /// Read the broker's authority heads as they are at the clock's time: a binding is installed
+    /// only at a fresh KT head (§4.11). The daemon reads them by itself too, so a head that a test
+    /// made up would be a step back behind what it already holds. A clock set on by more than the
+    /// broker's session lasts ends the session, and what was asked in it is asked again.
+    async fn read_feeds(&self) {
+        tokio::time::timeout(WAIT, async {
+            while let Err(error) = self.client.refresh_authority().await {
+                assert!(
+                    matches!(
+                        error.outcome(),
+                        Outcome::OutcomeUnknown { .. } | Outcome::TargetUnavailable
+                    ),
+                    "{error}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!self.runtime.endpoint().authority_due().await.unwrap());
     }
 
-    /// Record the daemon's device as its org declares it: separated from any agent's host, so
-    /// it confirms ceremonies as a separate device (§20.1).
+    /// Record the daemon's device as its org declares it with the controllers it has now: separated
+    /// from any agent's host, so it confirms ceremonies as a separate device (§20.1).
     async fn declare_separated(&self) {
         let endpoint = self.runtime.endpoint();
         let now = endpoint.now();
-        let set = endpoint
-            .identity()
-            .await
-            .unwrap()
-            .credential
-            .statement
-            .controller_set
-            .unwrap();
+        let set = endpoint.controller_set().await.unwrap();
+        let held = endpoint.posture(self.runtime.device()).await.unwrap();
+        let generation = held.map_or(1, |held| held.statement.generation.0 + 1);
         endpoint
             .record_posture(
                 Signed::sign(
                     rtk_sdk::MemberPosture {
                         principal: self.runtime.principal(),
                         device: self.runtime.device(),
-                        generation: rtk_types::Generation(1),
+                        generation: rtk_types::Generation(generation),
                         at: now,
                         expires: now.saturating_add(DurationMs::from_days(30)),
                         declaration: rtk_policy::MemberDeclaration {
@@ -437,6 +432,7 @@ impl Clocked {
                                 on_agent_host: false,
                             })
                             .collect(),
+                        issued: None,
                     },
                     &self.root,
                 )
@@ -664,45 +660,229 @@ async fn an_unvetoed_change_matures_after_its_window_and_is_published_through_kt
     daemon.broker.shutdown().await;
 }
 
-/// Run the out-of-band link between member 0's daemon `a` and the new device's daemon `d`:
-/// invitation, offer, and the device-linking ceremony confirmed on the approving device.
-async fn approve_link(f: &Fixture, a: &api::Api, d: &api::Api) -> Rce<rtk_identity::LinkApproval> {
-    let invitation = api::completed(a.call::<ops::Enroll>(&enroll(EnrollLink::Invite)).await)
-        .invitation
-        .unwrap();
-    let offer = api::completed(
-        d.call::<ops::Enroll>(&enroll(EnrollLink::Offer {
-            invitation: invitation.clone(),
-        }))
-        .await,
-    )
-    .offer
-    .unwrap();
-    let approve = enroll(EnrollLink::Approve { invitation, offer });
-    let proposal = proposed(
-        a.call::<ops::Enroll>(&approve).await,
-        Outcome::CeremonyRequired,
-    );
-    reported(
-        a.call::<ops::Confirm>(&ConfirmRequest {
-            secret_grants: vec![],
-            confirmation: Some(
-                confirmation(a, f.members[0].endpoint(), &f.devices[0], proposal).await,
-            ),
-            proposal,
-        })
-        .await,
-        Outcome::DurablyQueued,
-    );
-    api::completed(a.call::<ops::Enroll>(&approve).await)
-        .approval
-        .unwrap()
+/// What `daemon` accepts now.
+async fn consent_of(daemon: &Clocked) -> rtk_proto::ConsentManifest {
+    let endpoint = daemon.runtime.endpoint();
+    let held = endpoint.consent_manifest(daemon.runtime.principal());
+    held.await.unwrap().unwrap().statement
 }
 
-fn invite(f: &Fixture) -> MemberRequest {
-    MemberRequest {
+/// `from` without its contact allowance, as the version after `base`.
+fn without_contact(from: &rtk_proto::ConsentManifest, base: u64) -> rtk_proto::ConsentManifest {
+    let mut next = from.clone();
+    next.rules
+        .retain(|rule| rule.action() != rtk_proto::ConsentAction::Contact);
+    next.base_version = Some(base);
+    next.version = base + 1;
+    next
+}
+
+fn allows_contact(manifest: &rtk_proto::ConsentManifest) -> bool {
+    let mut rules = manifest.rules.iter();
+    rules.any(|rule| rule.action() == rtk_proto::ConsentAction::Contact)
+}
+
+fn replace_consent(
+    daemon: &Clocked,
+    manifest: rtk_proto::ConsentManifest,
+    keys: &[&SigningKey],
+) -> ControllerStatementRequest {
+    let statement = rtk_proto::SignedControllerStatement::sign_ed25519(
+        rtk_proto::ControllerStatement {
+            principal: daemon.runtime.principal(),
+            signed_at: daemon.runtime.endpoint().now(),
+            body: ControllerStatementBody::ConsentReplace(manifest),
+        },
+        keys,
+    )
+    .unwrap();
+    ControllerStatementRequest {
+        statement: Rce::new(&statement).unwrap(),
+    }
+}
+
+/// §12.9: what one controller key signed waits out its objection window and then applies, however
+/// often the allowances were issued again meanwhile. A lost replacement would go on renewing an
+/// allowance that its controller withdrew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_consent_replacement_outlives_every_renewal_in_its_window() {
+    let daemon = Clocked::start().await;
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let lists = rtkd_core::config::ConsentConfig::default();
+    let round = async || {
+        maintain_clocked(&daemon).await;
+        rtkd_core::consent::apply(&daemon.runtime, &daemon.runtime, &lists)
+            .await
+            .unwrap();
+        consent_of(&daemon).await
+    };
+    // The founder signs its own first version, whose allowances are due again after 20 days.
+    let decided = round().await;
+    assert_eq!(decided.version, 1);
+    daemon.clock.advance(DurationMs::from_days(19));
+    assert_eq!(round().await, decided);
+
+    // A day before that renewal, one key of two withdraws the contact allowance.
+    let withdrawn = without_contact(&decided, decided.version);
+    let change = replace_consent(&daemon, withdrawn, &[&daemon.working]);
+    proposed(
+        a.call::<ops::ConsentReplace>(&change).await,
+        Outcome::DurablyQueued,
+    );
+    daemon.clock.advance(DurationMs::from_days(2));
+    assert_eq!(
+        round().await,
+        decided,
+        "nothing is renewed while a controller's statement is pending"
+    );
+    // A version issued all the same says what the controller decided about.
+    let endpoint = daemon.runtime.endpoint();
+    let again = endpoint
+        .consent_approved_again(decided.clone())
+        .await
+        .unwrap();
+    let again = replace_consent(&daemon, again, &[&daemon.working]);
+    endpoint
+        .approve_consent_again(again.statement.decode().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(consent_of(&daemon).await.version, 2);
+
+    daemon.clock.advance(DurationMs::from_days(1));
+    daemon.clock.advance(DurationMs::from_mins(1));
+    let settled = round().await;
+    assert!(!allows_contact(&settled), "the replacement was lost");
+    // A round may renew it on the same day; it says nothing else than what was decided.
+    assert!(settled.version >= 3);
+    assert_eq!(settled.rules.len(), decided.rules.len() - 1);
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+/// §12.9: devices count their versions on their own. A replacement made on another device from its
+/// version 2 names a version 2 here that is this device's own block, which its controller never
+/// saw: the replacement applies, and the block stays. One made here has seen it and may lift it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_consent_replacement_from_elsewhere_keeps_what_this_device_blocked() {
+    let daemon = Clocked::start().await;
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let endpoint = daemon.runtime.endpoint();
+    let lists = rtkd_core::config::ConsentConfig::default();
+    rtkd_core::consent::apply(&daemon.runtime, &daemon.runtime, &lists)
+        .await
+        .unwrap();
+    let first = consent_of(&daemon).await;
+    let block = rtk_proto::ConsentRule::new(
+        rtk_proto::ConsentSubject::Principal(rtk_types::PrincipalId::from_bytes([9; 16])),
+        rtk_proto::ConsentAction::Secrets,
+        rtk_proto::ConsentDecision::Deny,
+        None,
+        rtk_proto::ConsentScope::Global,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut blocked = first.clone();
+    blocked.base_version = Some(first.version);
+    blocked.version += 1;
+    blocked.rules.push(block.clone());
+    endpoint.narrow_consent(blocked).await.unwrap();
+
+    // The other device journals its controller's statement, which waits out its window. The same
+    // statement given to this device too was still made from the other device's version.
+    let elsewhere = replace_consent(&daemon, without_contact(&first, 2), &[&daemon.working]);
+    let statement = elsewhere.statement.decode().unwrap();
+    let _: rtk_broker::wire::IdentityReceipt = daemon
+        .client
+        .request(
+            &rtk_broker::wire::IdentitySubmit {
+                event: rtk_proto::AuthorityEvent::ControllerSetChange(statement),
+                authority: None,
+            },
+            REQUEST,
+        )
+        .await
+        .unwrap();
+    proposed(
+        a.call::<ops::ConsentReplace>(&elsewhere).await,
+        Outcome::DurablyQueued,
+    );
+    daemon.clock.advance(DurationMs::from_hours(72));
+    daemon.clock.advance(DurationMs::from_mins(1));
+    maintain_clocked(&daemon).await;
+    let held = consent_of(&daemon).await;
+    assert!(!allows_contact(&held), "the replacement applied");
+    assert!(held.rules.contains(&block), "and removed a block");
+
+    let both = [&daemon.working, &daemon.recovery];
+    let mut lifted = without_contact(&held, held.version);
+    lifted.rules.retain(|rule| *rule != block);
+    let reply = a
+        .call::<ops::ConsentReplace>(&replace_consent(&daemon, lifted.clone(), &both))
+        .await;
+    let Reply::Reported {
+        outcome: Outcome::DurablyQueued,
+        reason: Some(reason),
+        ..
+    } = reply.reply
+    else {
+        panic!("the reply names the block it lifts: {reply:?}");
+    };
+    assert!(
+        reason.contains("lifts what was blocked on this device: Secrets"),
+        "{reason}"
+    );
+    assert_eq!(consent_of(&daemon).await.rules, lifted.rules);
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+/// A device linked later starts from the unsigned reference, while the statement was made from the
+/// version another device of the principal holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_consent_replacement_from_another_devices_version_applies_where_nobody_decided() {
+    let daemon = Clocked::start().await;
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let endpoint = daemon.runtime.endpoint();
+    endpoint.install_reference_consent().await.unwrap();
+    let both = [&daemon.working, &daemon.recovery];
+    let elsewhere = without_contact(&consent_of(&daemon).await, 6);
+    reported(
+        a.call::<ops::ConsentReplace>(&replace_consent(&daemon, elsewhere.clone(), &both))
+            .await,
+        Outcome::DurablyQueued,
+    );
+    let held = consent_of(&daemon).await;
+    assert_eq!(held.version, 7);
+    assert!(!allows_contact(&held));
+
+    // This device now holds a decision: another one made from somewhere else is refused.
+    reported(
+        a.call::<ops::ConsentReplace>(&replace_consent(
+            &daemon,
+            without_contact(&elsewhere, 4),
+            &both,
+        ))
+        .await,
+        Outcome::CasConflict,
+    );
+    assert_eq!(consent_of(&daemon).await, held);
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+fn invite(f: &Fixture) -> InviteRequest {
+    InviteRequest {
         space: f.space,
-        principal: f.members[2].principal(),
+        target: PrincipalTarget::Id {
+            principal: f.members[2].principal(),
+        },
+        note: None,
     }
 }
 
@@ -1211,6 +1391,7 @@ async fn a_passkey_bound_to_the_controller_role_signs_through_its_binding() {
     .unwrap();
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     let confirm = async |proposal| {
+        declare_as_is(&f).await;
         reported(
             a.call::<ops::Confirm>(&ConfirmRequest {
                 secret_grants: vec![],
@@ -1477,6 +1658,7 @@ async fn a_passkey_bound_to_the_controller_role_signs_through_its_binding() {
             a.call::<ops::KeyBind>(&request).await,
             Outcome::CeremonyRequired,
         );
+        declare_as_is(&f).await;
         reported(
             a.call::<ops::Confirm>(&ConfirmRequest {
                 secret_grants: vec![],
@@ -1711,6 +1893,7 @@ async fn a_controller_revoked_in_the_same_instant_keeps_the_binding_it_authorize
     let endpoint = f.members[0].endpoint();
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     let confirm = async |proposal| {
+        declare_as_is(&f).await;
         reported(
             a.call::<ops::Confirm>(&ConfirmRequest {
                 secret_grants: vec![],
@@ -1881,8 +2064,10 @@ async fn a_controller_revoked_in_the_same_instant_keeps_the_binding_it_authorize
         })
         .unwrap();
     let revocation = state.revocations.last().unwrap();
-    assert_eq!(authorized.sequenced_at, instant);
-    assert_eq!(revocation.sequenced_at, instant);
+    // The clock stood still: the journal dates each entry a millisecond after the one before.
+    let shortly = instant.saturating_add(DurationMs::from_millis(100));
+    assert!(instant <= authorized.sequenced_at && revocation.sequenced_at < shortly);
+    assert!(authorized.sequenced_at < revocation.sequenced_at);
     assert!(authorized.position < revocation.position);
     assert_eq!(revocation.state, rtk_identity::RevocationState::Authorized);
     assert!(matches!(revoked_at(&external).await, Some(Some(_))));
@@ -1933,6 +2118,7 @@ async fn a_controller_revoked_in_the_same_instant_keeps_the_binding_it_authorize
         .await,
         Outcome::CeremonyRequired,
     );
+    declare_as_is(&f).await;
     reported(
         a.call::<ops::Confirm>(&ConfirmRequest {
             secret_grants: vec![],
@@ -2013,7 +2199,8 @@ async fn a_controller_revoked_in_the_same_instant_keeps_the_binding_it_authorize
             )
             .await
             .unwrap();
-        assert_eq!(receipt.receipt.statement.sequenced_at, instant);
+        let at = receipt.receipt.statement.sequenced_at;
+        assert!(instant <= at && at < instant.saturating_add(DurationMs::from_millis(100)));
     }
     clock.resume();
     rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
@@ -2038,6 +2225,7 @@ async fn a_compromised_keys_loosening_is_reverted_and_explained() {
     let endpoint = f.members[0].endpoint();
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     let confirm = async |proposal| {
+        declare_as_is(&f).await;
         reported(
             a.call::<ops::Confirm>(&ConfirmRequest {
                 secret_grants: vec![],
@@ -2231,7 +2419,8 @@ async fn a_compromised_keys_loosening_is_reverted_and_explained() {
     );
     let client = f.members[0].sequencer().await.unwrap();
     let published = async || {
-        rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+        // The daemon's own round may publish at the same time, and one of the two is refused.
+        until(async || rtkd_core::identity::maintain(&f.members[0]).await.is_ok()).await;
         let kt: KtCurrent = client
             .request(&KtRead { principal }, REQUEST)
             .await
@@ -2488,6 +2677,19 @@ async fn a_confirmed_decision_whose_step_failed_completes_when_retried() {
     f.close().await;
 }
 
+/// The org's classifier declares the first member's device again, with the controllers it has now.
+/// What the member's own identity authority declares after each change of the set names a device
+/// that holds them next to agents, which confirms nothing (§12.9).
+async fn declare_as_is(f: &Fixture) {
+    let endpoint = f.members[0].endpoint();
+    let (principal, device) = (f.members[0].principal(), f.members[0].device());
+    let controllers = endpoint.controller_set().await.unwrap();
+    endpoint
+        .record_posture(posture(f, principal, device, &controllers, endpoint.now()))
+        .await
+        .unwrap();
+}
+
 /// Admit `principal`'s device behind `joiner` into `space`, created by `owner`, through the
 /// ordinary consent-gated join: an invitation, the joiner's offer, the commit and its Welcome.
 async fn admit(
@@ -2617,6 +2819,7 @@ async fn a_device_carries_an_open_proposal_into_a_space_it_joins_later() {
     let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
     let approval = approve_link(&f, &a, &d).await;
     let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+    f.list(&d_runtime).await;
     let controllers = f.members[0].endpoint().controller_set().await.unwrap();
     let now = d_runtime.endpoint().now();
     // The linked device and the third member hold each other's authenticated facts.
@@ -2848,7 +3051,14 @@ async fn a_linked_device_holds_and_keeps_publishing_a_binding_another_device_mad
             .any(|binding| binding.key().id().unwrap() == id.into()
                 && binding.revoked_at().is_some())
     );
-    assert!(recorded().await.unwrap().revoked_at.is_some());
+    // The first device publishes it, in its next round if another publication came first.
+    until(async || {
+        let _ = rtkd_core::identity::maintain(&f.members[0]).await;
+        recorded()
+            .await
+            .is_some_and(|binding| binding.revoked_at.is_some())
+    })
+    .await;
     d.close().await;
     a.close().await;
     drop(d_runtime);
@@ -3658,15 +3868,17 @@ async fn a_re_issuance_of_a_principal_with_no_device_left_reaches_its_spaces() {
 
 /// Send `text` in `space` through a daemon's local API.
 async fn say(api: &api::Api, space: rtk_types::SpaceId, text: &str, key: u8) {
-    reported(
+    assert!(matches!(
         api.call::<ops::MessageSend>(&MessageSendRequest {
             space,
             thread: None,
             text: text.into(),
             idempotency_key: rtk_types::RequestId::from_bytes([key; 16]),
             reply_to: None,
+            automatic: None,
             quote: None,
             mentions: vec![],
+            role_mentions: Vec::new(),
             refs: vec![],
             attachments: vec![],
             wake: rtk_types::WakeLevel::None,
@@ -3675,9 +3887,14 @@ async fn say(api: &api::Api, space: rtk_types::SpaceId, text: &str, key: u8) {
             burn: None,
             derivative_policy: None,
         })
-        .await,
-        Outcome::DurablyQueued,
-    );
+        .await
+        .reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
 }
 
 /// Wait until a daemon finds `text` in `space`.
@@ -3818,13 +4035,215 @@ async fn a_device_rotates_its_key_through_its_spaces_and_kt() {
         &f.dirs[0].path().join("broker").join("evidence.db"),
     )
     .await;
-    runtime.start_remote_broker(&f.address).await.unwrap();
+    support::connect(&runtime, &f.address).await;
     f.members[0] = runtime.clone();
     let a = api::Api::start(f.dirs[0].path(), runtime).await;
     say(&a, f.space, "said after a restart", 4).await;
     heard(&b, f.space, "said after a restart").await;
     a.close().await;
     b.close().await;
+    f.close().await;
+}
+
+/// §4.5, §12.2 with §7.7: whoever signed a space's policy, its authority snapshots and its roles may
+/// have rotated its device key since. The signatures stay what they were, and the signer's history
+/// certifies both keys, so a device admitted afterwards takes the documents and is confirmed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_is_admitted_after_the_policys_author_rotated_its_key() {
+    let f = Fixture::new().await;
+    let alice = f.members[0].endpoint();
+    let (principal, device) = (f.members[0].principal(), f.members[0].device());
+    let bob = &f.members[1];
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let old = alice.device_key();
+    let base = alice.space_info(f.space).await.unwrap().policy_generation;
+    let client = f.members[0].sequencer().await.unwrap();
+    let (changed, generation) = alice
+        .change_space_policy(
+            f.space,
+            base,
+            rtk_sdk::space_management::PolicyChange {
+                kt_max_staleness: Some(DurationMs::from_mins(50)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(changed, WAIT).await.unwrap();
+    let mut rights = alice
+        .authority_view(f.space, bob.principal())
+        .await
+        .unwrap()
+        .rights;
+    rights.insert(rtk_policy::Right::new("call:join").unwrap());
+    let snapshot = alice
+        .publish_authority(
+            f.space,
+            bob.principal(),
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(snapshot, WAIT).await.unwrap();
+
+    let proposal = proposed(
+        a.call::<ops::DeviceRotate>(&DeviceRequest { device }).await,
+        Outcome::CeremonyRequired,
+    );
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(confirmation(&a, alice, &f.devices[0], proposal).await),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    assert_ne!(alice.device_key(), old);
+    until(async || {
+        bob.endpoint()
+            .device_rotations(principal)
+            .await
+            .unwrap()
+            .len()
+            == 1
+    })
+    .await;
+
+    let carol = &f.members[2];
+    carol
+        .endpoint()
+        .record_principal(alice.identity_facts(principal).await.unwrap())
+        .await
+        .unwrap();
+    admit(&f.members[0], carol, f.space, carol.principal()).await;
+    let held = carol.endpoint().managed_policy(f.space).await.unwrap();
+    assert_eq!(held.kt_max_staleness, DurationMs::from_mins(50));
+    assert!(held.generation > generation);
+    assert_eq!(
+        carol
+            .endpoint()
+            .authority_view(f.space, bob.principal())
+            .await
+            .unwrap()
+            .rights,
+        rights
+    );
+    until(async || {
+        carol.endpoint().state_confirmation(f.space).await.unwrap()
+            == rtk_sdk::StateConfirmation::Confirmed
+    })
+    .await;
+    a.close().await;
+    drop(client);
+    f.close().await;
+}
+
+/// §4.5 with §5.1: a member that was away reads a rotation, the commit that installs the new key and
+/// a role signed under it from a bundle that is older than what it has heard of since. Content in
+/// it would be history only; these are the next steps of the space, and it takes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_bundle_carries_a_member_across_a_key_rotation() {
+    let f = Fixture::new().await;
+    let alice = f.members[0].endpoint();
+    let (principal, device) = (f.members[0].principal(), f.members[0].device());
+    let bob = f.members[1].endpoint();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    // Carol stays connected and writes the file: Bob knows her key, and not yet the new one of Alice.
+    let carol = f.members[2].endpoint();
+    admit(
+        &f.members[0],
+        &f.members[2],
+        f.space,
+        f.members[2].principal(),
+    )
+    .await;
+    until(async || {
+        let known = bob.space_info(f.space).await.unwrap().epoch;
+        known == alice.space_info(f.space).await.unwrap().epoch
+    })
+    .await;
+    f.members[1]
+        .sequencer()
+        .await
+        .unwrap()
+        .stop()
+        .await
+        .unwrap();
+    let old = alice.device_key();
+    let proposal = proposed(
+        a.call::<ops::DeviceRotate>(&DeviceRequest { device }).await,
+        Outcome::CeremonyRequired,
+    );
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(confirmation(&a, alice, &f.devices[0], proposal).await),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    assert_ne!(alice.device_key(), old);
+    let client = f.members[0].sequencer().await.unwrap();
+    let role = alice
+        .write_role(
+            f.space,
+            rtk_sdk::RoleWrite {
+                role: "caller".into(),
+                expected: Generation(0),
+                rights: [rtk_policy::Right::new("call:start").unwrap()].into(),
+                constraints: Default::default(),
+                holders: [f.members[1].principal()].into(),
+                parents: vec![],
+                expires: None,
+                reason: "signed with the new key".into(),
+                stop: Default::default(),
+            },
+            rtk_sdk::RoleMutation::Create,
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(role, WAIT).await.unwrap();
+    assert!(bob.device_rotations(principal).await.unwrap().is_empty());
+    until(async || carol.role_record(f.space, "caller".into()).await.is_ok()).await;
+
+    let bundles = carol
+        .export_bundle(
+            f.space,
+            rtk_types::Seq(0),
+            rtk_proto::MAX_BUNDLE_LEN,
+            100_000,
+        )
+        .await
+        .unwrap();
+    // Bob has heard since of a log that went on without the file's author.
+    let mut feeds = f.feeds.clone();
+    (feeds.revocation_head, feeds.burn_head) = (None, None);
+    feeds.kt_at = Some(bob.now());
+    feeds.kt_head = Some(rtk_proto::KtTreeHead {
+        tree_size: 1_000,
+        root_hash: [9; 32],
+    });
+    bob.apply_feeds(Signed::sign(feeds, &f.broker_signer).unwrap())
+        .await
+        .unwrap();
+    for bundle in bundles {
+        let imported = bob.import_bundle(bundle).await.unwrap();
+        assert_eq!(imported.freshness, Some(Outcome::BundleStale));
+    }
+    assert_eq!(bob.device_rotations(principal).await.unwrap().len(), 1);
+    assert_eq!(
+        bob.space_info(f.space).await.unwrap().epoch,
+        alice.space_info(f.space).await.unwrap().epoch
+    );
+    let held = bob.role_record(f.space, "caller".into()).await.unwrap();
+    assert_eq!(held.version, Generation(1));
+    a.close().await;
+    drop(client);
     f.close().await;
 }
 
@@ -3843,6 +4262,7 @@ async fn a_linked_device_rotates_its_key_and_authenticates_with_it_through_kt() 
     let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
     let approval = approve_link(&f, &a, &d).await;
     let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+    f.list(&d_runtime).await;
     let device = d_runtime.device();
     let controllers = f.members[0].endpoint().controller_set().await.unwrap();
     let now = d_runtime.endpoint().now();
@@ -4064,6 +4484,8 @@ async fn confirm_binding(
         a.call::<ops::KeyBind>(request).await,
         Outcome::CeremonyRequired,
     );
+    // A declaration counts for the controllers it names, and those may have changed since.
+    daemon.declare_separated().await;
     a.call::<ops::Confirm>(&ConfirmRequest {
         secret_grants: vec![],
         confirmation: Some(
@@ -4161,6 +4583,7 @@ async fn revoke_compromised(
         .await,
         Outcome::CeremonyRequired,
     );
+    daemon.declare_separated().await;
     reported(
         a.call::<ops::Confirm>(&ConfirmRequest {
             secret_grants: vec![],
@@ -4254,13 +4677,13 @@ async fn bindings_of(daemon: &Clocked) -> Vec<(KeyMaterial, bool, rtk_types::Tim
 async fn a_binding_one_key_signs_takes_effect_only_after_an_unvetoed_window() {
     let daemon = Clocked::start().await;
     daemon.declare_separated().await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     let principal = daemon.runtime.principal();
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
     let window = async || {
         daemon.clock.advance(DurationMs::from_hours(72));
         daemon.clock.advance(DurationMs::from_mins(1));
-        daemon.endorse_feeds().await;
+        daemon.read_feeds().await;
         maintain_clocked(&daemon).await;
     };
 
@@ -4348,7 +4771,7 @@ async fn a_binding_one_key_signs_takes_effect_only_after_an_unvetoed_window() {
 async fn a_renewal_a_later_binding_co_signs_keeps_the_binding_that_authorized_it() {
     let daemon = Clocked::start().await;
     daemon.declare_separated().await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     let principal = daemon.runtime.principal();
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
     let (first, second) = (external_controller(321), external_controller(322));
@@ -4415,7 +4838,7 @@ async fn a_renewal_a_later_binding_co_signs_keeps_the_binding_that_authorized_it
 async fn a_binding_granted_through_a_compromised_key_counts_for_nothing() {
     let daemon = Clocked::start().await;
     daemon.declare_separated().await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     let principal = daemon.runtime.principal();
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
     let (e, t) = (external_controller(331), external_controller(332));
@@ -4424,7 +4847,7 @@ async fn a_binding_granted_through_a_compromised_key_counts_for_nothing() {
     let day = start.saturating_add(DurationMs::from_days(1));
     let second = async || {
         daemon.clock.advance(DurationMs::from_secs(1));
-        daemon.endorse_feeds().await;
+        daemon.read_feeds().await;
     };
     in_force(
         confirm_binding(
@@ -4461,7 +4884,7 @@ async fn a_binding_granted_through_a_compromised_key_counts_for_nothing() {
         Some(start.saturating_add(DurationMs::from_millis(1))),
     )
     .await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     maintain_clocked(&daemon).await;
 
     let digest = t_request.statement.decode().unwrap().digest().unwrap();
@@ -4531,7 +4954,7 @@ async fn a_binding_granted_through_a_compromised_key_counts_for_nothing() {
         bindings_of(&daemon).await,
         vec![(external_material(&e), true, day)]
     );
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     maintain_clocked(&daemon).await;
     assert_eq!(published(&daemon, &t).await, None);
     drop(daemon.runtime);
@@ -4548,7 +4971,7 @@ async fn a_binding_granted_through_a_compromised_key_counts_for_nothing() {
 async fn a_renewal_caught_up_after_the_old_expiry_holds_where_the_journal_put_it() {
     let daemon = Clocked::start().await;
     daemon.declare_separated().await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     let principal = daemon.runtime.principal();
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
     let e = external_controller(341);
@@ -4592,7 +5015,7 @@ async fn a_renewal_caught_up_after_the_old_expiry_holds_where_the_journal_put_it
         vec![(external_material(&e), false, day4)]
     );
     daemon.clock.advance(DurationMs::from_days(5));
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     maintain_clocked(&daemon).await;
     assert_eq!(
         bindings_of(&daemon).await,
@@ -4809,7 +5232,7 @@ mod before_journal_points {
 async fn bindings_stored_before_journal_points_were_kept_reopen_in_journal_order() {
     let daemon = Clocked::start().await;
     daemon.declare_separated().await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     let principal = daemon.runtime.principal();
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
     let (external, target) = (external_controller(331), external_controller(332));
@@ -4879,7 +5302,7 @@ async fn bindings_stored_before_journal_points_were_kept_reopen_in_journal_order
 async fn a_transitively_voided_key_cannot_remain_a_second_controller() {
     let daemon = Clocked::start().await;
     daemon.declare_separated().await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     let principal = daemon.runtime.principal();
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
     let (e, t, u, r) = (
@@ -4904,7 +5327,7 @@ async fn a_transitively_voided_key_cannot_remain_a_second_controller() {
     }
     add_controller(&a, &daemon, &e, 1).await;
     daemon.clock.advance(DurationMs::from_hours(1));
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     maintain_clocked(&daemon).await;
     let at = daemon.runtime.endpoint().now();
     in_force(
@@ -4925,7 +5348,7 @@ async fn a_transitively_voided_key_cannot_remain_a_second_controller() {
     );
     add_controller(&a, &daemon, &t, 2).await;
     daemon.clock.advance(DurationMs::from_hours(1));
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     maintain_clocked(&daemon).await;
     let at = daemon.runtime.endpoint().now();
     in_force(
@@ -4970,7 +5393,7 @@ async fn a_transitively_voided_key_cannot_remain_a_second_controller() {
         day20
     );
     daemon.clock.advance(DurationMs::from_days(4));
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     maintain_clocked(&daemon).await;
     add_controller(&a, &daemon, &u, 3).await;
     maintain_clocked(&daemon).await;
@@ -4982,7 +5405,7 @@ async fn a_transitively_voided_key_cannot_remain_a_second_controller() {
         Some(start.saturating_add(DurationMs::from_mins(30))),
     )
     .await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     maintain_clocked(&daemon).await;
     let held = bindings_of(&daemon).await;
     assert!(
@@ -5036,7 +5459,7 @@ async fn a_transitively_voided_key_cannot_remain_a_second_controller() {
     a.close().await;
     let daemon = daemon.restart().await;
     assert_eq!(bindings_of(&daemon).await, held);
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     maintain_clocked(&daemon).await;
     assert_eq!(published(&daemon, &u).await, None);
     drop(daemon.runtime);
@@ -5049,7 +5472,7 @@ async fn a_transitively_voided_key_cannot_remain_a_second_controller() {
 async fn a_binding_with_a_suspect_attestation_is_removed_from_kt() {
     let daemon = Clocked::start().await;
     daemon.declare_separated().await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     let principal = daemon.runtime.principal();
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
     let (e, target) = (external_controller(911), external_controller(912));
@@ -5066,7 +5489,7 @@ async fn a_binding_with_a_suspect_attestation_is_removed_from_kt() {
     );
     add_controller(&a, &daemon, &e, 1).await;
     daemon.clock.advance(DurationMs::from_secs(1));
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     let at = daemon.runtime.endpoint().now();
     in_force(
         confirm_binding(
@@ -5082,7 +5505,7 @@ async fn a_binding_with_a_suspect_attestation_is_removed_from_kt() {
         Some((false, Some(expiry)))
     );
     daemon.clock.advance(DurationMs::from_secs(1));
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     revoke_compromised(
         &a,
         &daemon,
@@ -5090,7 +5513,7 @@ async fn a_binding_with_a_suspect_attestation_is_removed_from_kt() {
         Some(start.saturating_add(DurationMs::from_millis(1))),
     )
     .await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     maintain_clocked(&daemon).await;
     assert!(
         !bindings_of(&daemon)
@@ -5101,7 +5524,7 @@ async fn a_binding_with_a_suspect_attestation_is_removed_from_kt() {
     assert_eq!(published(&daemon, &target).await, None);
     a.close().await;
     let daemon = daemon.restart().await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     maintain_clocked(&daemon).await;
     assert_eq!(published(&daemon, &target).await, None);
     drop(daemon.runtime);
@@ -5114,7 +5537,7 @@ async fn a_binding_with_a_suspect_attestation_is_removed_from_kt() {
 async fn a_renewals_self_attesting_controller_cannot_escape_its_compromise() {
     let daemon = Clocked::start().await;
     daemon.declare_separated().await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     let principal = daemon.runtime.principal();
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
     let e = external_controller(921);
@@ -5132,7 +5555,7 @@ async fn a_renewals_self_attesting_controller_cannot_escape_its_compromise() {
     );
     add_controller(&a, &daemon, &e, 1).await;
     daemon.clock.advance(DurationMs::from_secs(1));
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     let at = daemon.runtime.endpoint().now();
     in_force(
         confirm_binding(
@@ -5147,7 +5570,7 @@ async fn a_renewals_self_attesting_controller_cannot_escape_its_compromise() {
         vec![(external_material(&e), false, next)]
     );
     daemon.clock.advance(DurationMs::from_secs(1));
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     revoke_compromised(
         &a,
         &daemon,
@@ -5175,7 +5598,7 @@ async fn a_renewals_self_attesting_controller_cannot_escape_its_compromise() {
 async fn a_legacy_renewal_keeps_its_authority_before_same_instant_revocation() {
     let daemon = Clocked::start().await;
     daemon.declare_separated().await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     let principal = daemon.runtime.principal();
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
     let (e, f) = (external_controller(931), external_controller(932));
@@ -5252,7 +5675,7 @@ async fn a_legacy_renewal_keeps_its_authority_before_same_instant_revocation() {
 async fn maintenance_upgrades_a_legacy_membership_before_device_loss() {
     let daemon = Clocked::start().await;
     daemon.declare_separated().await;
-    daemon.endorse_feeds().await;
+    daemon.read_feeds().await;
     // This identity-only fixture starts a fresh broker after local enrollment. Publish its
     // pre-existing local spaces and register the initial state, as ordinary startup does.
     for space in daemon.runtime.endpoint().spaces().await.unwrap() {
@@ -5280,6 +5703,7 @@ async fn maintenance_upgrades_a_legacy_membership_before_device_loss() {
             archive_custodians: vec![],
             witnesses: None,
             kt_max_staleness: None,
+            verified_within: None,
         })
         .await,
     );
@@ -5320,6 +5744,258 @@ async fn maintenance_upgrades_a_legacy_membership_before_device_loss() {
     daemon.client.synchronize_endpoint().await.unwrap();
     maintain_clocked(&daemon).await;
     assert_eq!(stored(daemon.dir.path()), Some(bytes));
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+/// §7.6: an alert about something the principal did add is cleared by its owner, in a ceremony
+/// that shows the entry. An alert the owner did not name stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_accepts_a_key_transparency_alert_about_its_own_addition() {
+    let f = Fixture::new().await;
+    let endpoint = f.members[0].endpoint();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let before = api::completed(a.call::<ops::DeviceAlerts>(&Empty {}).await);
+    // The daemon asked the log once, and none of its witnesses answers here.
+    assert_eq!(before.state, SelfMonitorState::Stale);
+    // The log grew with the other members since, and this device has seen that: only an answer from
+    // where the log stands now is no replay.
+    f.list(&f.members[0]).await;
+
+    let proof = endpoint
+        .identity_facts(f.members[0].principal())
+        .await
+        .unwrap()
+        .kt
+        .last()
+        .cloned()
+        .unwrap();
+    let (trust, _, _) = endpoint.monitoring_inputs().await.unwrap();
+    let direct: Vec<_> = trust
+        .witnesses
+        .witnesses
+        .iter()
+        .map(|witness| (witness.name.clone(), proof.checkpoint.clone()))
+        .collect();
+    // The log lists no controllers for this principal, and the device knows of its own two.
+    assert!(proof.lookup.entry.controller_set.is_none());
+    let observe = async || {
+        endpoint
+            .monitor_transparency(
+                proof.checkpoint.clone(),
+                vec![],
+                proof.lookup.clone(),
+                direct.clone(),
+            )
+            .await
+            .unwrap()
+    };
+    observe().await;
+    let raised = api::completed(a.call::<ops::DeviceAlerts>(&Empty {}).await);
+    assert_eq!(raised.state, SelfMonitorState::Alert);
+    assert_eq!(raised.alerts.len(), 1);
+    assert!(raised.alerts[0].description.contains("controller set"));
+
+    reported(
+        a.call::<ops::DeviceAcceptAlerts>(&IdentityAlertsAcceptRequest {
+            alerts: vec!["00".into()],
+        })
+        .await,
+        Outcome::NotFound,
+    );
+    let proposal = proposed(
+        a.call::<ops::DeviceAcceptAlerts>(&IdentityAlertsAcceptRequest {
+            alerts: vec![raised.alerts[0].id.clone()],
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    );
+    let still = api::completed(a.call::<ops::DeviceAlerts>(&Empty {}).await);
+    assert_eq!(still.alerts, raised.alerts, "asking clears nothing");
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(confirmation(&a, endpoint, &f.devices[0], proposal).await),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let after = api::completed(a.call::<ops::DeviceAlerts>(&Empty {}).await);
+    assert_eq!(after.state, SelfMonitorState::Fresh);
+    assert!(after.alerts.is_empty());
+    // What was accepted is expected from now on.
+    assert_eq!(observe().await.state, rtk_sdk::MonitorState::Fresh);
+    a.close().await;
+    f.close().await;
+}
+
+/// §20.1: "acknowledging … evidence-gap decisions" needs a person. Whoever holds an API token gets
+/// a proposal; the resolution is recorded when a separated device confirms it, and not before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_evidence_gap_is_settled_only_by_a_confirmed_decision() {
+    let f = Fixture::new().await;
+    let endpoint = f.members[0].endpoint();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    // An operation nobody declared acts outside the space, once at most (§10.2).
+    let client = f.members[0].sequencer().await.unwrap();
+    client.refresh_authority().await.unwrap();
+    let right = endpoint
+        .extend_authority(
+            &client,
+            f.space,
+            f.members[0].principal(),
+            ["pager.notify".parse().unwrap()].into(),
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(right, WAIT).await.unwrap();
+    drop(client);
+    let request = rtk_types::RequestId::from_bytes([171; 16]);
+    api::completed(
+        a.call::<ops::RequestSubmit>(&RequestSubmitRequest {
+            independently_reproducible_evidence: false,
+            space: f.space,
+            thread: endpoint.space_info(f.space).await.unwrap().main_thread,
+            request,
+            operation: "pager.notify".into(),
+            args: serde_json::json!({"text": "work"}),
+            capability_ref: None,
+            parent_request: None,
+            deadline: endpoint
+                .now()
+                .saturating_add(rtk_types::DurationMs::from_mins(10)),
+            wake: rtk_types::WakeLevel::None,
+            targets: vec![],
+            idempotency_key: rtk_types::RequestId::from_bytes([172; 16]),
+        })
+        .await,
+    );
+    let reconcile = async |note: &str| {
+        a.call::<ops::Reconcile>(&ReconcileRequest {
+            request,
+            attempt: None,
+            resolution: rtk_proto::Resolution::Abandoned,
+            note: note.into(),
+        })
+        .await
+    };
+    let asked = serde_json::to_value(reconcile("the agent's words").await.reply).unwrap();
+    let way_out = asked["reason"].as_str().unwrap();
+    assert!(
+        way_out.contains("rtk enroll --add-device") && way_out.contains("rtkd device confirm"),
+        "{way_out}"
+    );
+    let proposal = proposed(
+        reconcile("the agent's words").await,
+        Outcome::CeremonyRequired,
+    );
+    assert_eq!(
+        proposed(reconcile("other words").await, Outcome::CeremonyRequired),
+        proposal,
+        "asking again records nothing and asks for the same decision"
+    );
+    let text = endpoint.proposal(proposal).await.unwrap().text;
+    assert!(text.contains(&request.to_string()) && text.contains("evidence-gap"));
+    assert!(text.contains("Abandon it?"), "{text}");
+    assert!(
+        !text.contains("the agent's words"),
+        "what a person confirms never shows the asker's prose: {text}"
+    );
+    let noted = async || {
+        let mut noted = false;
+        for entry in endpoint.history(f.space).await.unwrap() {
+            if entry.kind == rtk_types::Kind::Control
+                && let Reply::Completed { result } = a
+                    .call::<ops::MessageRead>(&MessageRequest {
+                        message: entry.message,
+                    })
+                    .await
+                    .reply
+            {
+                noted |= result
+                    .text
+                    .is_some_and(|text| text.ends_with("the agent's words"));
+            }
+        }
+        noted
+    };
+    assert!(!noted().await, "nothing is said before the decision");
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(confirmation(&a, endpoint, &f.devices[0], proposal).await),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    assert!(
+        endpoint.proposal(proposal).await.is_err(),
+        "the decision is spent"
+    );
+    tokio::time::timeout(WAIT, async {
+        while !noted().await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the reason is in the space once the decision was confirmed");
+    a.close().await;
+    f.close().await;
+}
+
+/// A custodian whose class changed changes what the authority declares of its device, and the
+/// declaration goes to the journal that the log's entry has to reflect (§7.11, §12.9). A round that
+/// left it out would be refused, and SC-2 would wait for the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_round_declares_a_device_and_publishes_its_custodian() {
+    let daemon = Clocked::start().await;
+    let (endpoint, client) = (daemon.runtime.endpoint(), &daemon.client);
+    let principal = daemon.runtime.principal();
+    let carried = async || {
+        let kt: KtCurrent = client
+            .request(&KtRead { principal }, REQUEST)
+            .await
+            .unwrap();
+        endpoint
+            .custodian_published(kt.entry.unwrap())
+            .await
+            .unwrap()
+    };
+    for (round, class) in [
+        rtk_types::CustodianClass::Sc3,
+        rtk_types::CustodianClass::Sc2,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        endpoint
+            .state_standing(
+                client,
+                rtkd_core::second_device::host_mark(principal),
+                rtkd_core::platform::device_classes(endpoint.device()),
+                vec![daemon.working.clone()],
+            )
+            .await
+            .unwrap();
+        endpoint
+            .certify_custodian(
+                rtk_crypto::X25519Public::from_bytes([9; 32]),
+                endpoint.device_key(),
+                Vec::new(),
+                class,
+                [round as u8; 32],
+            )
+            .await
+            .unwrap();
+        endpoint.state_custodian(client).await.unwrap();
+        assert!(!carried().await);
+        rtkd_core::identity::maintain_with(endpoint, client, Some(&daemon.authority))
+            .await
+            .unwrap();
+        assert!(carried().await, "{class:?}");
+    }
     drop(daemon.runtime);
     daemon.broker.shutdown().await;
 }

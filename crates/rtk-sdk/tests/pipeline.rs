@@ -59,6 +59,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
                 group: Default::default(),
                 witness_k: None,
                 kt_max_staleness: None,
+                verified_within: None,
             },
         )
         .await
@@ -331,7 +332,6 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
             raw.signer.verifying_key().unwrap(),
             BTreeSet::from([rtk_policy::Right::new("send").unwrap()]),
             pki.now().saturating_add(DurationMs::from_mins(5)),
-            None,
             None,
         )
         .await
@@ -842,12 +842,25 @@ async fn authority_and_consent_failures_are_refused_before_injection_and_the_sen
     let entry = history.iter().find(|e| e.message == message).unwrap();
     assert_eq!(
         entry.status,
-        HistoryStatus::Denied(Outcome::DeclinedByRecipientPolicy)
+        HistoryStatus::Denied(Outcome::DeclinedByExecutor)
     );
     eventually(&alice.endpoint, || async {
-        alice.endpoint.denial(message).await.unwrap() == Some(Outcome::DeclinedByRecipientPolicy)
+        alice.endpoint.denial(message).await.unwrap() == Some(Outcome::DeclinedByExecutor)
     })
     .await;
+    // The bounce is a local signal that cites the refused message, and its sender sees it (§13.3).
+    for endpoint in [&bob.endpoint, &alice.endpoint] {
+        eventually(endpoint, || async {
+            let views = endpoint.reputation_observations(None).await.unwrap();
+            views.iter().any(|view| {
+                view.signal.subject == alice.principal
+                    && view.signal.kind == rtk_sdk::SignalKind::Bounce
+                    && view.signal.evidence == message
+                    && !view.evidence_unavailable
+            })
+        })
+        .await;
+    }
     a.close().await;
     b.close().await;
 }
@@ -923,6 +936,7 @@ async fn a_secret_reaches_a_model_context_only_as_its_handle() {
                     envelope,
                 }],
                 policy: vec![1, 2, 3],
+                authority: None,
             }),
         ))
         .await

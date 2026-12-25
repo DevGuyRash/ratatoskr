@@ -575,3 +575,105 @@ async fn directly_reached_witnesses_count_at_verified_prefixes_and_keep_their_or
         Outcome::PolicyInputStale
     );
 }
+
+/// PRD §25 F2, §7.6: a custodian's class rests on the statement digest in its key's KT entry. The
+/// device certifies its custodian, its principal's next entry carries it in place of an earlier
+/// one, and the owner's own monitor expects exactly that key.
+#[tokio::test]
+async fn a_certified_custodian_is_published_replaced_and_expected() {
+    use rtk_kt::KtAttribute;
+    use rtk_types::CustodianClass;
+    let pki = system_pki();
+    let alice = Member::enroll(&pki, 19004, PrincipalKind::Human).await;
+    let endpoint = &alice.endpoint;
+    let before = endpoint.kt_entry(None, 10).await.unwrap().unwrap();
+    assert!(before.custodian_keys.is_empty());
+    let key = |seed: u8| rtk_crypto::X25519Public::from_bytes([seed; 32]);
+    let statement_key = alice.endpoint.device_key();
+    endpoint
+        .certify_custodian(
+            key(1),
+            statement_key,
+            Vec::new(),
+            CustodianClass::Sc2,
+            [1; 32],
+        )
+        .await
+        .unwrap();
+    assert!(!endpoint.custodian_published(before.clone()).await.unwrap());
+    let first = endpoint
+        .kt_entry(Some(before), 11)
+        .await
+        .unwrap()
+        .expect("a new custodian is news to the log");
+    assert_eq!(first.custodian_keys.len(), 1);
+    let certificate = &first.custodian_keys[0];
+    assert_eq!(
+        (
+            certificate.device,
+            certificate.custodian_key,
+            certificate.custodian_class
+        ),
+        (alice.device, key(1), CustodianClass::Sc2)
+    );
+    let published = |seed: u8| KtAttribute::CustodianConformance {
+        custodian_key: key(seed),
+        statement_key,
+        earlier: Vec::new(),
+        digest: [seed; 32],
+    };
+    assert!(first.attributes.contains(&published(1)));
+    assert!(endpoint.custodian_published(first.clone()).await.unwrap());
+    // Certifying the same custodian again is not a change, whatever the time.
+    endpoint
+        .certify_custodian(
+            key(1),
+            statement_key,
+            Vec::new(),
+            CustodianClass::Sc2,
+            [1; 32],
+        )
+        .await
+        .unwrap();
+    assert!(
+        endpoint
+            .kt_entry(Some(first.clone()), 12)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // An upgrade states a new digest under a new key: the old key and digest leave the entry, and
+    // so does the custodian of a device that is not one of the principal's.
+    let mut current = first;
+    let mut other_device = current.devices[0].clone();
+    other_device.device = rtk_types::DeviceId::from_bytes([197; 16]);
+    let mut others = current.custodian_keys[0].clone();
+    others.device = other_device.device;
+    others.custodian_key = key(8);
+    current.custodian_keys.push(others.clone());
+    current.attributes.push(published(8));
+    endpoint
+        .certify_custodian(
+            key(2),
+            statement_key,
+            Vec::new(),
+            CustodianClass::Sc2,
+            [2; 32],
+        )
+        .await
+        .unwrap();
+    assert!(!endpoint.custodian_published(current.clone()).await.unwrap());
+    let second = endpoint.kt_entry(Some(current), 13).await.unwrap().unwrap();
+    assert!(
+        !second
+            .devices
+            .iter()
+            .any(|device| device.device == others.device)
+    );
+    assert_eq!(second.custodian_keys.len(), 1);
+    assert_eq!(second.custodian_keys[0].custodian_key, key(2));
+    assert!(second.attributes.contains(&published(2)));
+    assert!(!second.attributes.contains(&published(1)));
+    assert!(!second.attributes.contains(&published(8)));
+}

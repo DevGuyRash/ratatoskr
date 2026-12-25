@@ -1,27 +1,188 @@
 //! Persistent self monitoring and operator change alerts (PRD §3.8, §7.6–§7.7).
+use crate::partner::OrgLog;
 use crate::store::{Tx, kind};
 use crate::{Endpoint, Result, SdkError};
 use rtk_kt::{CheckpointNote, KtEntry, MonitorAlert, SignedOperatorStatement};
-use rtk_types::{Outcome, Timestamp};
+use rtk_types::{OrgId, Outcome, Timestamp};
 use serde::{Deserialize, Serialize};
 
 const STATUS: &[u8] = b"transparency-status";
 const EXPECTED: &[u8] = b"expected-own-kt-entry";
 const OPERATORS: &str = "monitored-operator";
 
+/// The entry this endpoint's owner approved, or its own enrollment, with the custodian this
+/// device itself certified: §7.6 alerts on a custodian key the principal's endpoints did not add.
 fn expected_entry(ctx: &crate::endpoint::Ctx<'_>) -> Result<KtEntry> {
-    if let Some(expected) = ctx.tx.get(kind::SINGLETON, EXPECTED)? {
-        return Ok(expected);
+    let mut expected = match ctx.tx.get(kind::SINGLETON, EXPECTED)? {
+        Some(expected) => expected,
+        None => {
+            let identity = ctx.identity()?;
+            KtEntry {
+                principal: ctx.principal()?,
+                devices: vec![identity.certificate.statement],
+                custodian_keys: Vec::new(),
+                credentials: vec![identity.credential.statement.clone()],
+                controller_set: identity.credential.statement.controller_set,
+                attributes: Vec::new(),
+            }
+        }
+    };
+    // This device knows its own certificate, whichever key rotation it is on.
+    let own = ctx.identity()?.certificate.statement;
+    if !expected.devices.contains(&own) {
+        expected.devices.push(own);
     }
-    let identity = ctx.identity()?;
-    Ok(KtEntry {
-        principal: ctx.principal()?,
-        devices: vec![identity.certificate.statement],
-        custodian_keys: Vec::new(),
-        credentials: vec![identity.credential.statement.clone()],
-        controller_set: identity.credential.statement.controller_set,
-        attributes: Vec::new(),
-    })
+    if let Some(own) = crate::custodian_kt::own(ctx)? {
+        crate::custodian_kt::publish(&mut expected, ctx.inner.device, Some(&own));
+    }
+    Ok(expected)
+}
+
+/// Make `expected` the baseline this principal's entry is watched against, and clear the alerts
+/// it answers.
+fn expect(ctx: &crate::endpoint::Ctx<'_>, expected: &KtEntry) -> Result<()> {
+    if let Some(mut status) = ctx.tx.get::<TransparencyStatus>(kind::SINGLETON, STATUS)? {
+        let mut accepted = Vec::new();
+        for alert in &status.alerts {
+            if let MonitorAlert::UnexpectedRecoveryKey { key, .. } = alert
+                && crate::first_code::is_accepted(ctx, *key)?
+            {
+                accepted.push(*key);
+            }
+        }
+        status.alerts.retain(|alert| match alert {
+            MonitorAlert::UnexpectedDevice(device) => !expected.devices.contains(device),
+            MonitorAlert::UnexpectedCustodianKey(key) => !expected.custodian_keys.contains(key),
+            MonitorAlert::UnexpectedControllerSet {
+                principal,
+                controller_set,
+            } => *principal != expected.principal || *controller_set != expected.controller_set,
+            MonitorAlert::UnexpectedAttribute(attribute) => {
+                !expected.attributes.contains(attribute)
+            }
+            MonitorAlert::UnexpectedRecoveryKey { key, .. } => !accepted.contains(key),
+        });
+        if status.state == MonitorState::Alert && status.alerts.is_empty() {
+            let fresh = crate::facts::marks(ctx.tx)?
+                .kt_at
+                .is_some_and(|at| at.is_fresh(ctx.now, rtk_types::defaults::KT_MAX_STALENESS));
+            status.state = if fresh {
+                MonitorState::Fresh
+            } else {
+                MonitorState::Stale
+            };
+        }
+        ctx.tx.put(kind::SINGLETON, STATUS, &status)?;
+    }
+    ctx.tx.put(kind::SINGLETON, EXPECTED, expected)
+}
+
+/// Take exactly `alerts`, which a ceremony on `device` approved, into the expected entry. One that is
+/// no longer raised leaves nothing to approve.
+pub(crate) fn accept(
+    ctx: &crate::endpoint::Ctx<'_>,
+    alerts: &[MonitorAlert],
+    device: rtk_types::DeviceId,
+) -> Result<()> {
+    let raised = raised(ctx.tx)?;
+    if alerts.is_empty() || alerts.iter().any(|alert| !raised.contains(alert)) {
+        return Err(Outcome::NotFound.into());
+    }
+    let mut expected = expected_entry(ctx)?;
+    for alert in alerts {
+        match alert.clone() {
+            MonitorAlert::UnexpectedDevice(device) => expected.devices.push(device),
+            MonitorAlert::UnexpectedCustodianKey(key) => expected.custodian_keys.push(key),
+            MonitorAlert::UnexpectedControllerSet { controller_set, .. } => {
+                expected.controller_set = controller_set;
+            }
+            MonitorAlert::UnexpectedAttribute(attribute) => expected.attributes.push(attribute),
+            MonitorAlert::UnexpectedRecoveryKey { key, .. } => {
+                crate::first_code::accept(ctx, key, device)?;
+            }
+        }
+    }
+    expect(ctx, &expected)
+}
+
+/// A device this one admitted in its own ceremony is one its principal added (§7.6).
+pub(crate) fn expect_device(
+    ctx: &crate::endpoint::Ctx<'_>,
+    device: &rtk_proto::DeviceCertificate,
+) -> Result<()> {
+    let mut expected = expected_entry(ctx)?;
+    expected.devices.push(device.clone());
+    expect(ctx, &expected)
+}
+
+pub(crate) fn raised(tx: &Tx<'_>) -> Result<Vec<MonitorAlert>> {
+    Ok(tx
+        .get::<TransparencyStatus>(kind::SINGLETON, STATUS)?
+        .map(|status| status.alerts)
+        .unwrap_or_default())
+}
+
+/// Raise an alert about a first recovery code, in the place of an earlier one about the same.
+pub(crate) fn raise(ctx: &crate::endpoint::Ctx<'_>, alert: MonitorAlert) -> Result<()> {
+    let code = |alert: &MonitorAlert| match alert {
+        MonitorAlert::UnexpectedRecoveryKey { key, .. } => Some(*key),
+        _ => None,
+    };
+    let mut status = status(ctx)?;
+    status.alerts.retain(|held| code(held) != code(&alert));
+    status.alerts.push(alert);
+    if status.state != MonitorState::Contradicted {
+        status.state = MonitorState::Alert;
+    }
+    ctx.tx.put(kind::SINGLETON, STATUS, &status)
+}
+
+/// The name an alert is approved by.
+pub fn alert_id(alert: &MonitorAlert) -> Result<String> {
+    let digest = rtk_proto::tagged_digest("ratatoskr.kt-alert", alert)?;
+    Ok(data_encoding::HEXLOWER.encode(&digest[..16]))
+}
+
+/// What an alert found in key transparency or the identity journal under this principal's name, for
+/// its owner.
+pub fn describe_alert(alert: &MonitorAlert) -> String {
+    match alert {
+        MonitorAlert::UnexpectedDevice(device) => format!(
+            "device {} with key {}, issued at {} milliseconds since the epoch and admitted by {:?}",
+            device.device,
+            data_encoding::HEXLOWER.encode(&device.device_key.to_bytes()),
+            device.issued_at.as_millis(),
+            device.admitted_by,
+        ),
+        MonitorAlert::UnexpectedCustodianKey(key) => format!("custodian key {key:?}"),
+        MonitorAlert::UnexpectedControllerSet {
+            controller_set: None,
+            ..
+        } => "no controller set".into(),
+        MonitorAlert::UnexpectedControllerSet {
+            controller_set: Some(set),
+            ..
+        } => format!("controller set {set:?}"),
+        MonitorAlert::UnexpectedAttribute(attribute) => format!("attribute {attribute:?}"),
+        MonitorAlert::UnexpectedRecoveryKey {
+            key,
+            counts,
+            recorded_at,
+        } => {
+            let key = data_encoding::HEXLOWER.encode(&key.to_bytes());
+            let then = if *counts {
+                format!(
+                    "Nobody confirmed it on a device of yours yet, and it is the code that counts for this identity: a recovery with it takes effect after 72 hours. Find out first whether it is yours. It is if `rtkd device check-code --key {key}`, on a computer of your own where no agent runs, says that it is the code on your paper, or if you know that your first computer was put back from a copy older than the code.\nIf it is yours: 1. Link a device that your agents cannot reach with `rtk enroll --add-device`, unless you have one. 2. Accept the code with `rtk device accept-alerts`, and confirm it on that device. If you do not have it on paper, you cannot recover with it, and there is no other: if you then lose every device, your organization has to issue you a new identity.\nIf it is not yours, somebody else has had the key of your first computer. Do not accept the code. 1. Link a device of yours with `rtk enroll --add-device`. If that is refused because there is one that you never linked, somebody else decides for this identity, and step 2 does not help: go on with step 3. 2. Give your first computer a new key with `rtk device rotate`. 3. Object to every recovery that you did not begin: `rtk` then tells you how. 4. Ask whoever runs your organization to issue this identity anew"
+                )
+            } else {
+                "It counts for nobody, because another code or a further device stood in the journal before it. If you did not make it, somebody else has the key of this identity's first device: remove that device with `rtk device revoke` on another one of yours, and link another one first if you have none".to_owned()
+            };
+            format!(
+                "recovery code with the key {key}, recorded in the identity journal at {}, which the device that reports this did not make. {then}",
+                recorded_at.rfc3339()
+            )
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,15 +251,71 @@ fn merge_roles(
     }
 }
 
+/// `log` signed two heads that cannot both be: the evidence stays, and the spaces with people it
+/// names stop. Those are all of them where it is the own org's log (§7.7), and its status is
+/// returned.
 pub(crate) fn record_conflict(
     ctx: &mut crate::endpoint::Ctx<'_>,
+    log: &OrgLog,
     left: CheckpointNote,
     right: CheckpointNote,
 ) -> Result<TransparencyStatus> {
-    ctx.tx
-        .put(kind::SINGLETON, b"kt-contradiction", &(left, right))?;
+    let evidence = log.key(crate::partner::CONFLICT);
+    ctx.tx.put(kind::SINGLETON, &evidence, &(left, right))?;
+    halt(ctx, log.partner())?;
+    status(ctx)
+}
+
+/// The fresh head a checkpoint of `log` shows, as the log's pinned witnesses signed it: it extends
+/// what this endpoint knows of the log, by `consistency`. `None` when the log contradicts itself
+/// with it, which is recorded.
+pub(crate) fn judge_checkpoint(
+    ctx: &mut crate::endpoint::Ctx<'_>,
+    log: &OrgLog,
+    checkpoint: &CheckpointNote,
+    consistency: &[u8],
+) -> Result<Option<rtk_kt::FreshHead>> {
+    let known = crate::verification::known_kt_head(ctx.tx, log)?;
+    let conflict = crate::verification::kt_conflict(ctx.tx, log, checkpoint, ctx.now)?;
+    let freshness = match conflict {
+        Some((left, right)) => rtk_kt::KtFreshness::Contradicted { left, right },
+        None => rtk_kt::evaluate_freshness(
+            checkpoint,
+            known.as_ref(),
+            consistency,
+            &log.kt.witnesses,
+            ctx.now,
+            rtk_types::defaults::KT_MAX_STALENESS,
+            &log.kt.origin,
+            &log.kt.log_key,
+        )?,
+    };
+    if let rtk_kt::KtFreshness::Contradicted { left, right } = freshness {
+        record_conflict(ctx, log, left, right)?;
+        return Ok(None);
+    }
+    Ok(Some(freshness.require_fresh(ctx.now)?.clone()))
+}
+
+/// The log of `org` was found to have contradicted itself, and the evidence is kept already.
+pub(crate) fn conflict_found(ctx: &mut crate::endpoint::Ctx<'_>, org: OrgId) -> Result<()> {
+    let own = &ctx.inner.trust.org_roots;
+    let partner = (!own.iter().any(|root| root.org() == org)).then_some(org);
+    halt(ctx, partner)
+}
+
+fn halt(ctx: &mut crate::endpoint::Ctx<'_>, partner: Option<OrgId>) -> Result<()> {
     for space in crate::space::all(ctx.tx)? {
-        crate::space::contradict_with(ctx, space.space, "authenticated-kt-conflict")?;
+        let concerned = match &partner {
+            Some(org) => crate::partner::orgs_in(ctx, space.space)?.contains(org),
+            None => true,
+        };
+        if concerned {
+            crate::space::contradict_with(ctx, space.space, "authenticated-kt-conflict")?;
+        }
+    }
+    if partner.is_some() {
+        return Ok(());
     }
     let mut status = ctx
         .tx
@@ -111,11 +328,72 @@ pub(crate) fn record_conflict(
         });
     status.state = MonitorState::Contradicted;
     status.at = ctx.now;
-    ctx.tx.put(kind::SINGLETON, STATUS, &status)?;
-    Ok(status)
+    ctx.tx.put(kind::SINGLETON, STATUS, &status)
+}
+
+/// What the watch over the own org's log last found.
+fn status(ctx: &crate::endpoint::Ctx<'_>) -> Result<TransparencyStatus> {
+    Ok(ctx
+        .tx
+        .get(kind::SINGLETON, STATUS)?
+        .unwrap_or(TransparencyStatus {
+            state: MonitorState::Unchecked,
+            at: ctx.now,
+            alerts: Vec::new(),
+            operator_changes: Vec::new(),
+        }))
+}
+
+/// When the log was last asked for a principal whose lookup did not show what was needed.
+const ASKED: &str = "lookup-asked";
+/// How long an answer that did not help is left before the log is asked again: what waits for it is
+/// tried every few seconds.
+const ASK_AGAIN: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(15);
+const ASK_AGAIN_FOR_OWN: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(1);
+
+/// Whether to ask the log for `principal` now, noting that it is.
+fn ask_again(ctx: &crate::endpoint::Ctx<'_>, principal: rtk_types::PrincipalId) -> Result<bool> {
+    // This principal's own entry was published a moment ago, and everybody it writes to waits for it.
+    let pause = match principal == ctx.principal()? {
+        true => ASK_AGAIN_FOR_OWN,
+        false => ASK_AGAIN,
+    };
+    let asked: Option<Timestamp> = ctx.tx.get(ASKED, principal.as_bytes())?;
+    if asked.is_some_and(|at| ctx.now.saturating_since(at) < pause) {
+        return Ok(false);
+    }
+    ctx.tx.put(ASKED, principal.as_bytes(), &ctx.now)?;
+    Ok(true)
+}
+
+/// Where this endpoint reads key-transparency lookups: the broker's public KT surface through
+/// the monitoring network the release channel or org provisioned (§7.6), never a broker response.
+#[derive(Clone)]
+pub struct KtSource {
+    pub network: rtk_net::Network,
+    /// The broker's `https` base URL, without a trailing `/`.
+    pub broker: String,
 }
 
 impl Endpoint {
+    /// Read the operator statement of this endpoint's broker over its public surface and record
+    /// it (§3.8): whose the host is decides which services count as host-operated. Without the
+    /// release log's inclusion proof it stays marked as unlogged.
+    pub async fn refresh_operator_statement(
+        &self,
+        network: &rtk_net::Network,
+        broker: &str,
+    ) -> Result<()> {
+        let bytes = fetch(
+            network,
+            &format!("{broker}/v1/operator-statement"),
+            Vec::new(),
+        )
+        .await?;
+        self.record_broker_operator_statement(rtk_codec::from_slice(&bytes)?, None, None)
+            .await
+    }
+
     /// One bounded monitoring cycle. The driver owns scheduling; every witness connection
     /// goes directly through rtk-net, independently of the authenticated broker session.
     pub async fn refresh_transparency(
@@ -131,36 +409,19 @@ impl Endpoint {
             )?;
             let consistency = match old {
                 Some(old) if old.head() != checkpoint.head() => {
-                    fetch(
-                        network,
-                        &format!(
-                            "{broker}/v1/kt/consistency?size={}&root={}",
-                            old.head().size,
-                            data_encoding::HEXLOWER.encode(&old.head().root)
-                        ),
-                        Vec::new(),
-                    )
-                    .await?
+                    fetch_consistency(network, broker, old.head()).await?
                 }
                 _ => Vec::new(),
             };
-            let lookup = fetch(
-                network,
-                &format!("{broker}/v1/kt/lookup"),
-                rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Principal(expected.principal))?,
-            )
-            .await?;
-            let lookup = rtk_codec::from_slice_with_limits(
-                &lookup,
-                rtk_codec::Limits {
-                    max_size: rtk_proto::MAX_FRAME_LEN,
-                    max_depth: 32,
-                    max_seq_len: 65536,
-                },
-            )?;
+            let lookup = fetch_lookup(network, broker, expected.principal).await?;
             let hash = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(trust.origin.as_bytes()));
             use futures::{StreamExt, stream};
-            let direct = stream::iter(trust.witnesses.witnesses.iter().cloned())
+            // A member-operated log has no witness to reach: its broker dated the checkpoint.
+            let witnesses = match trust.witnesses.is_member_operated() {
+                true => &[],
+                false => trust.witnesses.witnesses.as_slice(),
+            };
+            let mut direct: Vec<_> = stream::iter(witnesses.iter().cloned())
                 .map(|witness| {
                     let network = network.clone();
                     let hash = hash.clone();
@@ -180,17 +441,9 @@ impl Endpoint {
                         let proof = if observed.head() == checkpoint.head() {
                             Vec::new()
                         } else {
-                            fetch(
-                                &network,
-                                &format!(
-                                    "{broker}/v1/kt/consistency?size={}&root={}",
-                                    observed.head().size,
-                                    data_encoding::HEXLOWER.encode(&observed.head().root)
-                                ),
-                                Vec::new(),
-                            )
-                            .await
-                            .ok()?
+                            fetch_consistency(&network, broker, observed.head())
+                                .await
+                                .ok()?
                         };
                         Some((witness.name, observed, proof))
                     }
@@ -199,6 +452,15 @@ impl Endpoint {
                 .filter_map(std::future::ready)
                 .collect()
                 .await;
+            if trust.witnesses.is_member_operated() {
+                direct.extend(
+                    trust
+                        .witnesses
+                        .witnesses
+                        .iter()
+                        .map(|host| (host.name.clone(), checkpoint.clone(), Vec::new())),
+                );
+            }
             let status = self
                 .monitor_transparency_with_prefixes(checkpoint, consistency, lookup, direct)
                 .await?;
@@ -209,6 +471,11 @@ impl Endpoint {
             self.monitoring_unavailable().await?;
         }
         let status = result?;
+        let source = KtSource {
+            network: network.clone(),
+            broker: broker.to_owned(),
+        };
+        self.prove_waiting_heads(None, &source).await?;
         // Operator inclusion has its own failure boundary. A release-log outage cannot
         // erase a successful direct KT quorum (PRD §3.8 and §7.6).
         if let Some((trust, release_endpoint)) = release {
@@ -261,6 +528,217 @@ impl Endpoint {
         }
         Ok(status)
     }
+    /// Read the log of the partner `org` from `source` as far as it has grown, and judge what waited
+    /// for that. Its witnesses' signatures on the checkpoint are checked against the pinned ones.
+    pub(crate) async fn refresh_partner_log(
+        &self,
+        org: rtk_types::OrgId,
+        source: &KtSource,
+    ) -> Result<()> {
+        let (network, broker) = (&source.network, source.broker.as_str());
+        let known = self
+            .run(move |ctx| {
+                let log = crate::partner::log_of(ctx.tx, &ctx.inner.trust, org)?;
+                crate::verification::known_kt_head(ctx.tx, &log)
+            })
+            .await?;
+        let checkpoint = CheckpointNote::from_note(
+            fetch(
+                network,
+                &format!("{broker}{KT_CHECKPOINT_PATH}"),
+                Vec::new(),
+            )
+            .await?,
+        )?;
+        let consistency = match known {
+            Some(known) if known.head() != checkpoint.head() => {
+                fetch_consistency(network, broker, known.head()).await?
+            }
+            _ => Vec::new(),
+        };
+        self.run_changed(move |ctx| {
+            let log = crate::partner::log_of(ctx.tx, &ctx.inner.trust, org)?;
+            if judge_checkpoint(ctx, &log, &checkpoint, &consistency)?.is_none() {
+                return Ok(Err(Outcome::PolicyDenied));
+            }
+            crate::verification::keep_verified(ctx.tx, &log, &checkpoint)?;
+            crate::verification::judge_waiting(ctx)?;
+            Ok(Ok(()))
+        })
+        .await?
+        .map_err(SdkError::Outcome)?;
+        self.prove_waiting_heads(Some(org), source).await
+    }
+
+    /// A peer may have compared at a head this device never read itself. It counts once the log
+    /// proves it a prefix of the head it did read (PRD §7.7); a failure leaves it waiting.
+    async fn prove_waiting_heads(
+        &self,
+        partner: Option<rtk_types::OrgId>,
+        source: &KtSource,
+    ) -> Result<()> {
+        for head in self.unproved_kt_heads(partner).await? {
+            if let Ok(proof) = fetch_consistency(&source.network, &source.broker, &head).await {
+                let _ = self.prove_kt_head(partner, head, proof).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fetch `principal`'s current lookup from the broker together with the checkpoint it was
+    /// answered at, and record it beside the principal's facts after the pinned log-signature,
+    /// VRF, principal and fork checks `facts::record` makes (§7.6). A reader that needs a fresh
+    /// view of a peer's key-transparency entry, such as the email bridge's relay-sealed key
+    /// (§4.11, §17.6), calls this when the lookup it holds is stale or lacks what it needs.
+    /// Freshness itself is judged by the reader, on the proof it reads.
+    pub async fn refresh_principal_kt(
+        &self,
+        source: &KtSource,
+        principal: rtk_types::PrincipalId,
+    ) -> Result<()> {
+        let source = self.log_source(source, principal).await?;
+        let proof = fetch_proof(&source.network, &source.broker, principal).await?;
+        let mut facts = self
+            .run(move |ctx| crate::facts::load(ctx.tx, principal))
+            .await?
+            .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+        if facts.kt.contains(&proof) {
+            return Ok(());
+        }
+        facts.kt.push(proof);
+        self.record_principal(facts).await
+    }
+    /// Read this principal's own lookup again when it ages or lacks a device of its own. Whoever
+    /// never met this principal believes its card by that lookup, and admits it only while the
+    /// lookup is fresh (§4.3).
+    pub async fn refresh_own_lookup(&self, source: &KtSource) -> Result<()> {
+        let principal = self.run(|ctx| ctx.principal()).await?;
+        self.refresh_aged_lookup(source, principal)
+            .await
+            .map(|_| ())
+    }
+
+    /// Read `principal`'s lookup again when it ages or lacks a device this endpoint knows of. `false`
+    /// when what is held then is no word of the log's: it was asked too short a time ago to be asked
+    /// again, or whoever answers for it still shows what it said before.
+    pub(crate) async fn refresh_aged_lookup(
+        &self,
+        source: &KtSource,
+        principal: rtk_types::PrincipalId,
+    ) -> Result<bool> {
+        let (current, due) = self
+            .run(move |ctx| {
+                let current = crate::facts::load(ctx.tx, principal)?
+                    .ok_or(SdkError::Outcome(Outcome::NotFound))?
+                    .log_current(ctx.tx, ctx.now, &ctx.inner.trust)?;
+                Ok((current, !current && ask_again(ctx, principal)?))
+            })
+            .await?;
+        if !due {
+            return Ok(current);
+        }
+        self.refresh_principal_kt(source, principal).await?;
+        self.run(move |ctx| {
+            crate::facts::load(ctx.tx, principal)?.map_or(Ok(false), |facts| {
+                facts.log_recent(ctx.tx, ctx.now, &ctx.inner.trust)
+            })
+        })
+        .await
+    }
+
+    /// Read again what the log has to show before `newcomer` is admitted to `space`: a fresh
+    /// lookup of it and of this principal, and one of every member whose held lookup lacks a device,
+    /// because that joined it since, or is too old for an admission to rest on. One that cannot be
+    /// read now is left as it is.
+    pub(crate) async fn refresh_members(
+        &self,
+        source: &KtSource,
+        space: rtk_types::SpaceId,
+        newcomer: rtk_types::PrincipalId,
+    ) -> Result<()> {
+        let due = self
+            .run(move |ctx| {
+                let parties = [newcomer, ctx.principal()?];
+                // A direct space that waits for its answer has no roster yet.
+                let roster = match crate::space::find(ctx.tx, space)? {
+                    Some(_) => crate::space::roster(ctx, space)?,
+                    None => Vec::new(),
+                };
+                let members: std::collections::BTreeSet<_> = roster
+                    .into_iter()
+                    .map(|member| member.principal)
+                    .chain(parties)
+                    .collect();
+                let mut due = Vec::new();
+                for member in members {
+                    let Some(facts) = crate::facts::load(ctx.tx, member)? else {
+                        continue;
+                    };
+                    let (now, trust) = (ctx.now, &ctx.inner.trust);
+                    let shown = if parties.contains(&member) {
+                        facts.log_current(ctx.tx, now, trust)?
+                    } else {
+                        facts.log_recent(ctx.tx, now, trust)?
+                            && facts.in_log(ctx.tx, None, now, trust)?
+                    };
+                    if !shown && ask_again(ctx, member)? {
+                        due.push(member);
+                    }
+                }
+                Ok(due)
+            })
+            .await?;
+        self.refresh_all(source, due).await;
+        Ok(())
+    }
+
+    /// Read the lookups of those `principals` again whose held one is too old for an admission to rest
+    /// on (§4.3 check (b)), and say how many still are.
+    pub async fn refresh_old_lookups(
+        &self,
+        source: &KtSource,
+        principals: Vec<rtk_types::PrincipalId>,
+    ) -> Result<usize> {
+        let old = |ctx: &crate::endpoint::Ctx<'_>, principals: &[rtk_types::PrincipalId]| {
+            let mut old = Vec::new();
+            for principal in principals {
+                if let Some(facts) = crate::facts::load(ctx.tx, *principal)?
+                    && !facts.log_recent(ctx.tx, ctx.now, &ctx.inner.trust)?
+                {
+                    old.push(*principal);
+                }
+            }
+            Ok::<_, SdkError>(old)
+        };
+        let asked = principals.clone();
+        let due = self
+            .run(move |ctx| {
+                let mut due = Vec::new();
+                for principal in old(ctx, &asked)? {
+                    if ask_again(ctx, principal)? {
+                        due.push(principal);
+                    }
+                }
+                Ok(due)
+            })
+            .await?;
+        self.refresh_all(source, due).await;
+        self.run(move |ctx| Ok(old(ctx, &principals)?.len())).await
+    }
+
+    /// Ask the log for each of `principals`. It answers for one at a time, so several are asked at
+    /// once.
+    async fn refresh_all(&self, source: &KtSource, principals: Vec<rtk_types::PrincipalId>) {
+        use futures::{StreamExt, stream};
+        stream::iter(principals)
+            .for_each_concurrent(8, |principal| async move {
+                if let Err(error) = self.refresh_principal_kt(source, principal).await {
+                    tracing::debug!(%principal, outcome = %rtk_types::HasOutcome::outcome(&error), "lookup not refreshed");
+                }
+            })
+            .await;
+    }
+
     /// The owner explicitly approves an expected self entry; remote observations never replace
     /// this baseline. A newly observed device or controller therefore remains an alert.
     pub async fn expect_kt_entry(&self, expected: KtEntry) -> Result<()> {
@@ -268,38 +746,7 @@ impl Endpoint {
             if expected.principal != ctx.principal()? {
                 return Err(Outcome::PolicyDenied.into());
             }
-            if let Some(mut status) = ctx.tx.get::<TransparencyStatus>(kind::SINGLETON, STATUS)? {
-                status.alerts.retain(|alert| match alert {
-                    MonitorAlert::UnexpectedDevice(device) => !expected.devices.contains(device),
-                    MonitorAlert::UnexpectedCustodianKey(key) => {
-                        !expected.custodian_keys.contains(key)
-                    }
-                    MonitorAlert::UnexpectedControllerSet {
-                        principal,
-                        controller_set,
-                    } => {
-                        *principal != expected.principal
-                            || *controller_set != expected.controller_set
-                    }
-                    MonitorAlert::UnexpectedAttribute(attribute) => {
-                        !expected.attributes.contains(attribute)
-                    }
-                });
-                if status.state == MonitorState::Alert && status.alerts.is_empty() {
-                    let fresh = crate::facts::marks(ctx.tx)?.kt_at.is_some_and(|at| {
-                        ctx.now
-                            .checked_since(at)
-                            .is_some_and(|age| age <= rtk_types::defaults::KT_MAX_STALENESS)
-                    });
-                    status.state = if fresh {
-                        MonitorState::Fresh
-                    } else {
-                        MonitorState::Stale
-                    };
-                }
-                ctx.tx.put(kind::SINGLETON, STATUS, &status)?;
-            }
-            ctx.tx.put(kind::SINGLETON, EXPECTED, &expected)
+            expect(ctx, &expected)
         })
         .await
     }
@@ -312,7 +759,7 @@ impl Endpoint {
             Ok((
                 ctx.inner.trust.kt.clone(),
                 expected,
-                crate::verification::known_kt_head(ctx.tx)?,
+                crate::verification::known_kt_head(ctx.tx, &OrgLog::own(&ctx.inner.trust))?,
             ))
         })
         .await
@@ -347,18 +794,7 @@ impl Endpoint {
     }
 
     pub async fn transparency_status(&self) -> Result<TransparencyStatus> {
-        self.run(move |ctx| {
-            Ok(ctx
-                .tx
-                .get(kind::SINGLETON, STATUS)?
-                .unwrap_or(TransparencyStatus {
-                    state: MonitorState::Unchecked,
-                    at: ctx.now,
-                    alerts: Vec::new(),
-                    operator_changes: Vec::new(),
-                }))
-        })
-        .await
+        self.run(|ctx| status(ctx)).await
     }
 
     /// Every direct observation must have an actual timely signature from its pinned witness.
@@ -392,16 +828,17 @@ impl Endpoint {
         direct: Vec<(String, CheckpointNote, Vec<u8>)>,
     ) -> Result<TransparencyStatus> {
         self.run_changed(move |ctx| {
-            let trust = &ctx.inner.trust.kt;
+            let log = OrgLog::own(&ctx.inner.trust);
+            let trust = &log.kt;
             if checkpoint.head().origin != trust.origin {
                 return Err(Outcome::SignatureInvalid.into());
             }
             checkpoint.verify_log_signature(&trust.log_key)?;
-            let old = crate::verification::known_kt_head(ctx.tx)?;
+            let old = crate::verification::known_kt_head(ctx.tx, &log)?;
             if let Some((left, right)) =
-                crate::verification::kt_conflict(ctx.tx, trust, &checkpoint, ctx.now)?
+                crate::verification::kt_conflict(ctx.tx, &log, &checkpoint, ctx.now)?
             {
-                return Ok(Ok(record_conflict(ctx, left, right)?));
+                return Ok(Ok(record_conflict(ctx, &log, left, right)?));
             }
             let freshness = rtk_kt::evaluate_observed_freshness(
                 &checkpoint,
@@ -415,7 +852,7 @@ impl Endpoint {
                 &trust.log_key,
             )?;
             if let rtk_kt::KtFreshness::Contradicted { left, right } = &freshness {
-                return Ok(Ok(record_conflict(ctx, left.clone(), right.clone())?));
+                return Ok(Ok(record_conflict(ctx, &log, left.clone(), right.clone())?));
             }
             let fresh = match freshness.require_fresh(ctx.now) {
                 Ok(fresh) => fresh,
@@ -456,10 +893,7 @@ impl Endpoint {
                     tree_size: anchor.head().size,
                     root_hash: anchor.head().root,
                 });
-                ctx.tx
-                    .put(kind::SINGLETON, b"verified-kt-checkpoint", anchor)?;
-                ctx.tx
-                    .put(kind::SINGLETON, crate::verification::KT_NOTE, anchor)?;
+                crate::verification::keep_verified(ctx.tx, &log, anchor)?;
             }
             marks.kt_at = Some(Timestamp::from_millis(
                 fresh
@@ -470,6 +904,8 @@ impl Endpoint {
             marks.kt_witnesses = fresh.counted() as u64;
             crate::facts::put_marks(ctx.tx, &marks)?;
             ctx.tx.put(kind::SINGLETON, STATUS, &status)?;
+            crate::verification::witnessed(ctx.tx, marks.kt_witnesses)?;
+            crate::verification::judge_waiting(ctx)?;
             Ok(Ok(status))
         })
         .await?
@@ -487,6 +923,7 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             let trust = &observation.trust;
+            trust.witnesses.validate()?;
             let freshness = rtk_kt::evaluate_freshness(
                 &observation.inclusion.checkpoint,
                 old.as_ref().map(|o| &o.inclusion.checkpoint),
@@ -536,7 +973,114 @@ impl Endpoint {
     }
 }
 
+/// `principal`'s current lookup with the checkpoint it was answered at, neither verified yet.
+pub(crate) async fn fetch_proof(
+    network: &rtk_net::Network,
+    broker: &str,
+    principal: rtk_types::PrincipalId,
+) -> Result<crate::KtProof> {
+    fetch_proof_of(network, broker, kt_lookup_request(principal)?).await
+}
+
+/// The answer to the lookup `request` with the checkpoint it was answered at, neither verified yet.
+pub(crate) async fn fetch_proof_of(
+    network: &rtk_net::Network,
+    broker: &str,
+    request: Vec<u8>,
+) -> Result<crate::KtProof> {
+    look_up(network, broker, request)
+        .await?
+        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
+}
+
+/// The same, or `None` where the log says that it holds nothing under what was asked for.
+pub(crate) async fn look_up(
+    network: &rtk_net::Network,
+    broker: &str,
+    request: Vec<u8>,
+) -> Result<Option<crate::KtProof>> {
+    // The log can grow between the two reads; the pair is retried once before giving up.
+    for _ in 0..2 {
+        let url = format!("{broker}{KT_LOOKUP_PATH}");
+        let Some(lookup) = fetch_held(network, &url, request.clone()).await? else {
+            return Ok(None);
+        };
+        let checkpoint = fetch(
+            network,
+            &format!("{broker}{KT_CHECKPOINT_PATH}"),
+            Vec::new(),
+        )
+        .await?;
+        if let Some(proof) = kt_lookup_proof(&lookup, checkpoint)? {
+            return Ok(Some(proof));
+        }
+    }
+    Err(Outcome::PolicyInputStale.into())
+}
+
+/// Where a broker answers a KT lookup, a `POST` of [`kt_lookup_request`], and where its log's
+/// checkpoint is. Both are public reads, so they can go through an oblivious relay (§5).
+pub const KT_LOOKUP_PATH: &str = "/v1/kt/lookup";
+pub const KT_CHECKPOINT_PATH: &str = "/v1/kt/checkpoint";
+
+/// The body that asks for exactly `principal`'s entry.
+pub fn kt_lookup_request(principal: rtk_types::PrincipalId) -> Result<Vec<u8>> {
+    Ok(rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Principal(
+        principal,
+    ))?)
+}
+
+/// A lookup with the checkpoint it was answered at, neither verified yet; `None` when the log
+/// grew between the two reads.
+pub fn kt_lookup_proof(lookup: &[u8], checkpoint: Vec<u8>) -> Result<Option<crate::KtProof>> {
+    let lookup: rtk_kt::LookupResponse = decode_lookup(lookup)?;
+    let checkpoint = CheckpointNote::from_note(checkpoint)?;
+    Ok((checkpoint.head() == &lookup.head).then_some(crate::KtProof { checkpoint, lookup }))
+}
+
+fn decode_lookup(bytes: &[u8]) -> Result<rtk_kt::LookupResponse> {
+    Ok(rtk_codec::from_slice_with_limits(
+        bytes,
+        rtk_codec::Limits {
+            max_size: rtk_proto::MAX_FRAME_LEN,
+            max_depth: 32,
+            max_seq_len: 65536,
+        },
+    )?)
+}
+
+/// The proof that the log's present head extends `from`.
+async fn fetch_consistency(
+    network: &rtk_net::Network,
+    broker: &str,
+    from: &rtk_kt::LogHead,
+) -> Result<Vec<u8>> {
+    let root = data_encoding::HEXLOWER.encode(&from.root);
+    let url = format!("{broker}/v1/kt/consistency?size={}&root={root}", from.size);
+    fetch(network, &url, Vec::new()).await
+}
+
+async fn fetch_lookup(
+    network: &rtk_net::Network,
+    broker: &str,
+    principal: rtk_types::PrincipalId,
+) -> Result<rtk_kt::LookupResponse> {
+    let url = format!("{broker}{KT_LOOKUP_PATH}");
+    decode_lookup(&fetch(network, &url, kt_lookup_request(principal)?).await?)
+}
+
 async fn fetch(network: &rtk_net::Network, url: &str, body: Vec<u8>) -> Result<Vec<u8>> {
+    fetch_held(network, url, body)
+        .await?
+        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
+}
+
+/// What `url` answers, or `None` where it has nothing.
+async fn fetch_held(
+    network: &rtk_net::Network,
+    url: &str,
+    body: Vec<u8>,
+) -> Result<Option<Vec<u8>>> {
     let destination = rtk_net::Destination::parse(url)?;
     if destination.protocol() != rtk_net::Protocol::Https {
         return Err(Outcome::PolicyDenied.into());
@@ -559,8 +1103,9 @@ async fn fetch(network: &rtk_net::Network, url: &str, body: Vec<u8>) -> Result<V
             rtk_net::SendProgress::default(),
         )
         .await?;
-    if response.status != http::StatusCode::OK {
-        return Err(Outcome::PolicyInputStale.into());
+    match response.status {
+        http::StatusCode::OK => Ok(Some(response.body.to_vec())),
+        http::StatusCode::NOT_FOUND => Ok(None),
+        _ => Err(Outcome::PolicyInputStale.into()),
     }
-    Ok(response.body.to_vec())
 }

@@ -120,6 +120,7 @@ pub fn context<'a>(dest: &'a Destination, a: &'a AdapterAdmission<'a>) -> UseCon
         },
         enforcement: EnforcementClass::X1,
         custodian: CustodianId([1; 32]),
+        ledger_owner: CustodianId([1; 32]),
         destination: dest,
         network_policy_allowed: true,
         adapter: Some(a),
@@ -157,6 +158,7 @@ pub fn request(
             nonce: [nonce; 32],
             cell_key: key.verifying_key(),
             attestation: vec![1, 2, 3],
+            on_behalf_of: None,
         },
         key,
     )

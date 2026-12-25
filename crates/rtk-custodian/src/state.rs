@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The custodian's own facts.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct Meta {
     pub custodian: X25519Public,
     /// Set when this custodian detected its own restoration (§4.6): every slice it held was
@@ -29,10 +29,37 @@ pub(crate) struct Meta {
     /// The key store's counter when this custodian last detected its restoration, 0 if never.
     /// Every sequenced count command since is salted with it: a winner proved before the
     /// restoration may already have been used, and authorizes nothing more.
-    #[serde(default)]
     pub count_epoch: u64,
     /// Next use-ledger sequence number.
     pub ledger_seq: u64,
+    /// Size and root of the newest log head a named key was accepted at ([`crate::KeyEvidence`]).
+    /// Omitted until there is one, which keeps the encoding stores had before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_head: Option<(u64, [u8; 32])>,
+}
+impl<'de> Deserialize<'de> for Meta {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use rtk_proto::compat;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            custodian: X25519Public,
+            restored_at: Option<Timestamp>,
+            #[serde(default)]
+            count_epoch: u64,
+            ledger_seq: u64,
+            #[serde(default)]
+            log_head: compat::Newer<Option<(u64, [u8; 32])>>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(Self {
+            custodian: fields.custodian,
+            restored_at: fields.restored_at,
+            count_epoch: fields.count_epoch,
+            ledger_seq: fields.ledger_seq,
+            log_head: fields.log_head.0,
+        })
+    }
 }
 
 /// One secret this custodian can open.
@@ -42,8 +69,16 @@ pub(crate) struct HandleRecord {
     pub space: SpaceId,
     /// The creator's capability root, pinned when the secret was accepted.
     pub creator_root: CapabilityRoot,
+    /// For a secret received from its creator or a relayer: the root of the tokens this
+    /// recipient mints itself, pinned when it was accepted. `None` for the creator's own.
+    #[serde(default)]
+    pub recipient_root: Option<CapabilityRoot>,
     /// The policy in force and its token.
     pub bundle: PolicyBundle,
+    /// The creator's statement it came with: the device it names stops it when that device is
+    /// revoked (§4.7).
+    #[serde(default)]
+    pub authority: Option<rtk_proto::Signed<rtk_proto::SecretAuthority>>,
     /// The envelope sealed to this custodian; `None` once burned.
     pub envelope: Option<SecretEnvelope>,
     pub version: VersionId,
@@ -134,6 +169,9 @@ pub(crate) struct AttemptBinding {
     pub request: [u8; 32],
     pub stamp: SpendStamp,
     pub stage: AttemptStage,
+    /// Where the issuer of an `exchange` closes this key ([`crate::settle`]), if it does.
+    #[serde(default)]
+    pub settlement_url: Option<String>,
 }
 
 /// Where a bound effect stands on the custodian's side, in `rtk_delivery::AttemptState`'s
@@ -206,7 +244,7 @@ pub(crate) struct PendingImport {
 /// ordinal or register slot, time, outcome, and the `reveal-equivalent` mark. Signed by the
 /// custodian; the endpoint sends it as a sealed control message visible to the secret's
 /// creator and recipients. It never holds the value.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UseLedgerEntry {
     /// The custodian's ledger sequence.
     pub seq: u64,
@@ -232,6 +270,51 @@ pub struct UseLedgerEntry {
     pub echo_detected: bool,
     /// The journaled attempt an E2/E3 use was bound to.
     pub attempt: Option<AttemptId>,
+    /// The delegate the caller used the secret for (§12.5), as the caller's gate said. Omitted
+    /// where it named none, which keeps the encoding entries had before they could name one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<rtk_types::PrincipalId>,
+}
+
+impl<'de> Deserialize<'de> for UseLedgerEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            seq: u64,
+            handle: SecretHandleId,
+            use_class: Option<rtk_types::UseClass>,
+            event: LedgerEvent,
+            use_name: String,
+            destination: String,
+            stamp: Option<SpendStamp>,
+            at: Timestamp,
+            outcome: Option<Outcome>,
+            reveal_equivalent: bool,
+            echo_detected: bool,
+            attempt: Option<AttemptId>,
+            #[serde(default)]
+            on_behalf_of: rtk_proto::compat::Newer<Option<rtk_types::PrincipalId>>,
+        }
+        let fields: Fields = rtk_proto::compat::fields(deserializer)?;
+        Ok(Self {
+            seq: fields.seq,
+            handle: fields.handle,
+            use_class: fields.use_class,
+            event: fields.event,
+            use_name: fields.use_name,
+            destination: fields.destination,
+            stamp: fields.stamp,
+            at: fields.at,
+            outcome: fields.outcome,
+            reveal_equivalent: fields.reveal_equivalent,
+            echo_detected: fields.echo_detected,
+            attempt: fields.attempt,
+            on_behalf_of: fields.on_behalf_of.0,
+        })
+    }
 }
 
 impl rtk_proto::Statement for UseLedgerEntry {
@@ -270,6 +353,12 @@ pub enum LedgerEvent {
         /// Its confirming device.
         device: rtk_types::DeviceId,
     },
+    /// AF5 (§7.11): the issuer listed authority of an enumerable type that the gate did not
+    /// create. It is held possibly live until the issuer no longer lists it.
+    AuthorityDetected {
+        /// How many such items appeared since the last listing.
+        count: u64,
+    },
 }
 
 /// A charged release reserved but not yet emitted; settled after a restart.
@@ -296,6 +385,17 @@ pub(crate) struct IssuedSecret {
     pub creator_root: CapabilityRoot,
     pub space: SpaceId,
     pub aborted: bool,
+}
+
+/// AF5 (§7.11): each issuer-side authority target of a credential (an adapter that lists its
+/// issuer's enumerable authority, at an origin the policy pins), with what the gate created there
+/// and when it was last listed. The gate's record of a target is the inventory it listed at
+/// acceptance, before any use of the credential; a target without one records nothing. Detected
+/// authority lives in the issuance book, never here.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct AuthorityWatch {
+    /// The cadence and the authority known to the gate, by adapter and origin.
+    pub targets: BTreeMap<(String, String), rtk_secrets::issuance::AuthorityMonitor>,
 }
 
 /// Principal and scope returned by the authenticated issuer for this exact version.
@@ -325,6 +425,7 @@ pub(crate) struct State {
     pub pending: BTreeMap<SecretHandleId, PendingImport>,
     pub ledger: BTreeMap<u64, Signed<UseLedgerEntry>>,
     pub open_releases: BTreeMap<rtk_secrets::ReleaseId, OpenRelease>,
+    pub authority: BTreeMap<SecretHandleId, AuthorityWatch>,
 }
 
 impl State {
@@ -335,6 +436,7 @@ impl State {
                 restored_at: None,
                 count_epoch: 0,
                 ledger_seq: 0,
+                log_head: None,
             },
             registry: LineageRegistry::default(),
             passports: PassportBook::default(),
@@ -350,6 +452,7 @@ impl State {
             pending: BTreeMap::new(),
             ledger: BTreeMap::new(),
             open_releases: BTreeMap::new(),
+            authority: BTreeMap::new(),
         }
     }
 }

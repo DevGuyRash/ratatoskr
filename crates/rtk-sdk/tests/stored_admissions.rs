@@ -68,21 +68,14 @@ async fn pre_entitlement_signed_invitation_offer_and_rejoin_keep_their_bytes() {
     )));
     let alice = Member::enroll(&pki, 9501, PrincipalKind::Human).await;
     let bob = Member::enroll(&pki, 9502, PrincipalKind::Human).await;
-    introduce(&alice, &bob).await;
-    let space = alice
-        .endpoint
-        .create_space(
-            pki.template(rtk_policy::SpaceTemplate::Team),
-            rtk_sdk::SpaceKind::Group,
-        )
-        .await
-        .unwrap();
-    let current = alice
-        .endpoint
-        .invite(space, bob.principal)
-        .await
-        .unwrap()
-        .statement;
+    // What the invitation says is what an earlier version signed, whatever a new space says today.
+    let recorded = include_str!("golden/identity-admission.txt");
+    let (first, _) = recorded.split_once('\n').unwrap();
+    let first = first.strip_prefix("invitation ").unwrap();
+    let first = data_encoding::HEXLOWER.decode(first.as_bytes()).unwrap();
+    let current: Signed<Invitation> = rtk_codec::from_slice(&first).unwrap();
+    let current = current.statement;
+    let space = current.space;
     let earlier = Versioned(EarlierInvitationFields {
         label_snapshot: current.label_snapshot,
         space: current.space,
@@ -124,6 +117,7 @@ async fn pre_entitlement_signed_invitation_offer_and_rejoin_keep_their_bytes() {
             inviter_principal: alice.principal,
             key_package_ref: rtk_proto::KeyPackageRef([8; 32]),
             expiry: pki.now(),
+            redemption: None,
         },
         &bob.keystore
             .signing_key(rtk_sdk::DEVICE_KEY)
@@ -159,18 +153,7 @@ async fn pre_entitlement_signed_invitation_offer_and_rejoin_keep_their_bytes() {
     ]
     .map(|(name, bytes)| format!("{name} {}\n", data_encoding::HEXLOWER.encode(&bytes)))
     .concat();
-    if std::env::var_os("RTK_BLESS_GOLDEN").is_some() {
-        std::fs::write(
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/golden/identity-admission.txt"
-            ),
-            &vectors,
-        )
-        .unwrap();
-    } else {
-        assert_eq!(vectors, include_str!("golden/identity-admission.txt"));
-    }
+    assert_eq!(vectors, recorded);
 }
 
 /// PRD §4.3, §4.6: an updated invitation explicitly asks for a sequencer-bound permission.

@@ -62,7 +62,7 @@ fn owner(ctx: &Ctx<'_>, space: SpaceId, id: RequestId, principal: PrincipalId) -
     if owner != principal
         && !crate::space::load(ctx.tx, space)?
             .policy
-            .holds(principal, "space:admin")
+            .holds_at(principal, "space:admin", ctx.now)
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -85,7 +85,7 @@ fn claimed(
             request_id: id,
             holder: claim.device,
             claim_generation: claim.generation,
-            lease_expires_at: claim.at.saturating_add(crate::CLAIM_LEASE),
+            lease_expires_at: claim.expires(),
         }),
         BTreeSet::new(),
         BTreeSet::new(),
@@ -103,7 +103,7 @@ pub(crate) fn apply(
     at: Timestamp,
 ) -> Result<()> {
     let record = crate::space::load(ctx.tx, space)?;
-    if !record.policy.holds(sender, "send") {
+    if !record.policy.holds_at(sender, "send", ctx.now) {
         return Err(Outcome::PolicyDenied.into());
     }
     match command {
@@ -295,9 +295,8 @@ pub(crate) fn apply(
             ctx.tx.put(WORKFLOW, &key(space, id), &graph)?;
         }
         Command::RegisterHistory { register, history } => {
-            if !record.policy.holds(sender, "space:admin")
-                || register.is_empty()
-                || register.len() > 256
+            if !record.policy.holds_at(sender, "space:admin", ctx.now)
+                || !crate::ops::is_register_name(&register)
             {
                 return Err(Outcome::PolicyDenied.into());
             }
@@ -374,6 +373,13 @@ impl Endpoint {
     pub async fn coordinate(&self, space: SpaceId, command: Command) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             let thread = crate::space::load(ctx.tx, space)?.main_thread;
+            // `apply` judges a step as every member does. This device begins none of its own while
+            // it may have missed a stop.
+            if matches!(command, Command::BeginStep { .. })
+                && crate::newcomer::may_be_behind(ctx.tx, space)?
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
             // Validate in a savepoint, then discard the preview: only sequence order mutates machines.
             ctx.tx
                 .raw()
@@ -408,7 +414,7 @@ impl Endpoint {
     pub async fn coordination(&self, space: SpaceId, id: RequestId) -> Result<CoordinationView> {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
-            if !record.policy.holds(ctx.principal()?, "read") {
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());
             }
             if ctx.tx.exists(ROUND, &key(space, id))? {

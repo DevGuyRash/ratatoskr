@@ -132,15 +132,19 @@ impl Endpoint {
         .await
     }
     /// Configure the narrow input seam from a provider-verifying service. Registration needs
-    /// current authority and space administration; a host-confidential space refuses a
-    /// host-operated verifier. Production webhook registration is owned by rtk-webhooks.
+    /// current authority and `webhook:register:ingest` (PRD §17.3) or space administration; a
+    /// host-confidential space refuses a host-operated verifier.
     pub async fn register_ingest_route(&self, route: IngestRoute) -> Result<()> {
         self.run(move |ctx| {
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            crate::facts::require_fresh_in(ctx, route.space)?;
             crate::recovery_evidence::require_ready(ctx)?;
             let record = crate::space::load(ctx.tx, route.space)?;
             crate::space::require_sendable(&record)?;
-            if !record.policy.holds(ctx.principal()?, "space:admin")
+            let me = ctx.principal()?;
+            if !(record
+                .policy
+                .holds_at(me, "webhook:register:ingest", ctx.now)
+                || record.policy.holds_at(me, "space:admin", ctx.now))
                 || route.source.is_empty()
                 || route.source.len() > 256
             {
@@ -180,7 +184,7 @@ impl Endpoint {
     ) -> Result<VerifiedSecret> {
         let (secret, once) = self
             .run_changed(move |ctx| {
-                crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+                crate::facts::require_fresh_in(ctx, message.space)?;
                 crate::recovery_evidence::require_ready(ctx)?;
                 if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
                     return Ok(Err(outcome));
@@ -257,7 +261,7 @@ fn queue_ingest(
     Ok(id)
 }
 fn secret(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     message: MessageRef,
     custodian: X25519Public,
 ) -> Result<(VerifiedSecret, bool)> {
@@ -267,7 +271,7 @@ fn secret(
     let Payload::Secret(payload) = &validated.body().payload else {
         return Err(Outcome::PolicyDenied.into());
     };
-    check_secret_constraints(ctx, &record, payload)?;
+    check_secret_constraints(ctx, &record, &crate::secret_consent::uses(payload))?;
     let limits = constraints(ctx, &record)?;
     let mut payload = payload.clone();
     payload
@@ -301,7 +305,7 @@ impl Endpoint {
         space: rtk_types::SpaceId,
     ) -> Result<SecretDeliveryConstraints> {
         self.run(move |ctx| {
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            crate::facts::require_fresh_in(ctx, space)?;
             let record = crate::space::load(ctx.tx, space)?;
             constraints(ctx, &record)
         })
@@ -315,9 +319,8 @@ fn constraints(
     let me = ctx.principal()?;
     let named = record
         .policy
-        .authority
-        .get(&me)
-        .map(|s| s.statement.rules.contained_secret_uses.clone())
+        .rules(me)
+        .map(|rules| rules.contained_secret_uses.clone())
         .unwrap_or_default();
     Ok(SecretDeliveryConstraints {
         policy_generation: record.policy.generation,
@@ -332,7 +335,7 @@ fn constraints(
 pub(crate) fn check_secret_constraints(
     ctx: &Ctx<'_>,
     record: &crate::space::SpaceRecord,
-    payload: &rtk_proto::SecretPayload,
+    uses: &[(String, rtk_types::UseClass)],
 ) -> Result<()> {
     let limits = constraints(ctx, record)?;
     if let Some(minimum) = limits.minimum_enforcement {
@@ -345,14 +348,9 @@ pub(crate) fn check_secret_constraints(
         }
     }
     if let Some(named) = limits.contained_uses
-        && payload.handle.uses().iter().any(|u| {
-            matches!(
-                u.class,
-                rtk_types::UseClass::Mediated(
-                    rtk_types::MraClass::Mra4 | rtk_types::MraClass::Mra5
-                )
-            ) && !named.contains(&u.name)
-        })
+        && uses
+            .iter()
+            .any(|(name, class)| crate::secret_consent::contained(*class) && !named.contains(name))
     {
         return Err(Outcome::PolicyDenied.into());
     }

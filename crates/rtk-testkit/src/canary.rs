@@ -20,11 +20,18 @@ pub struct Canary(Zeroizing<Vec<u8>>);
 
 impl Canary {
     /// Generate 256 bits as 64 ASCII hex characters suitable for headers and secret inputs.
-    /// Seeded RNGs make rehearsals reproducible.
+    /// Seeded RNGs make rehearsals reproducible. A value that happens to hold six characters in
+    /// sequence, as `abcdef` or `543210`, is drawn again: a custodian takes it for one that a person
+    /// chose, so about one value in 24,000 would be refused where a policy asks for entropy.
     pub fn generate(rng: &mut impl CryptoRngCore) -> Self {
-        let mut value = Zeroizing::new(vec![0; 32]);
-        rng.fill_bytes(&mut value);
-        Self(Zeroizing::new(HEXLOWER.encode(&value).into_bytes()))
+        let mut bytes = Zeroizing::new(vec![0; 32]);
+        loop {
+            rng.fill_bytes(&mut bytes);
+            let value = Zeroizing::new(HEXLOWER.encode(&bytes).into_bytes());
+            if !counts(&value) {
+                return Self(value);
+            }
+        }
     }
 
     /// Track an existing planted value. Empty values would make every sink a match.
@@ -43,12 +50,21 @@ impl Canary {
     }
 }
 
+/// Whether six characters of `value` follow each other upwards or downwards.
+fn counts(value: &[u8]) -> bool {
+    value.windows(6).any(|run| {
+        let pairs = || run.windows(2);
+        pairs().all(|pair| pair[0].wrapping_add(1) == pair[1])
+            || pairs().all(|pair| pair[1].wrapping_add(1) == pair[0])
+    })
+}
+
 /// Index into the caller's ordered canary list; never the canary's value or digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CanaryId(pub usize);
 
 /// Representation found in a sink.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Encoding {
     Raw,
     Base64,
@@ -164,7 +180,8 @@ impl CanaryScanner {
     pub fn scan(&self, bytes: &[u8]) -> Vec<Leak> {
         let mut leaks = Vec::new();
         self.scan_window(bytes, 0, 0, &mut leaks);
-        leaks.sort_by_key(|leak| (leak.offset, leak.canary.0));
+        leaks.sort_by_key(|leak| (leak.offset, leak.canary.0, leak.encoding));
+        leaks.dedup();
         leaks
     }
 
@@ -190,7 +207,8 @@ impl CanaryScanner {
             let tail = Zeroizing::new(window[window.len() - keep..].to_vec());
             window = tail;
         }
-        leaks.sort_by_key(|leak| (leak.offset, leak.canary.0));
+        leaks.sort_by_key(|leak| (leak.offset, leak.canary.0, leak.encoding));
+        leaks.dedup();
         Ok(leaks)
     }
 
@@ -230,7 +248,10 @@ impl CanaryScanner {
                 }
             }
         }
-        leaks.sort_by(|(a, x), (b, y)| (a, x.offset, x.canary.0).cmp(&(b, y.offset, y.canary.0)));
+        leaks.sort_by(|(a, x), (b, y)| {
+            (a, x.offset, x.canary.0, x.encoding).cmp(&(b, y.offset, y.canary.0, y.encoding))
+        });
+        leaks.dedup();
         Ok(leaks)
     }
 

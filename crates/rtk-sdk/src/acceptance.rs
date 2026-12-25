@@ -204,7 +204,10 @@ pub(crate) fn record(
         &crate::request_lifecycle::Change::Accept(signed.clone()),
         at,
     )?;
-    let key = crate::facts::device_key(ctx.tx, at, &ctx.inner.trust, sender, device)?;
+    let key = crate::facts::device_keys_at(ctx.tx, at, &ctx.inner.trust, sender, device)?
+        .into_iter()
+        .find(|key| signed.verify(key).is_ok())
+        .ok_or(SdkError::Outcome(Outcome::SignatureInvalid))?;
     let inputs = lifecycle_inputs(ctx, space, request)?;
     check_evidence(ctx, &held, &signed.statement.evidence, at, false)?;
     let mut lifecycle = crate::request_lifecycle::load(ctx, &held)?;
@@ -227,6 +230,48 @@ pub(crate) fn record(
         )?;
     }
     crate::request_lifecycle::store(ctx, space, &lifecycle)
+}
+
+/// The requests `message` is evidence for, one line each: accepted results that cite it, and a
+/// request with an acceptance contract that it states or answers (§8.4).
+pub(crate) fn evidence_in(ctx: &Ctx<'_>, message: MessageRef) -> Result<Vec<String>> {
+    let mut lines = Vec::new();
+    for (_, accepted) in ctx
+        .tx
+        .scan::<Accepted>(ACCEPTED, message.space.as_bytes())?
+    {
+        let statement = &accepted.signed.statement;
+        if statement.evidence.iter().any(|item| {
+            matches!(item, AcceptanceEvidence::Message(cited) | AcceptanceEvidence::TestOutput(cited) if *cited == message)
+        }) {
+            lines.push(format!(
+                "evidence that {} accepted the result of request {}",
+                statement.authority, statement.request
+            ));
+        }
+    }
+    let held = crate::receive::held(ctx.tx, message)?;
+    let request = held.header.statement.request_id;
+    if let Some(record) = crate::request::load(ctx.tx, message.space, request)?
+        && ctx
+            .tx
+            .get::<bool>(
+                "request-evidence-contract",
+                &crate::request::key(message.space, request),
+            )?
+            .unwrap_or(false)
+    {
+        if record.message() == message {
+            lines.push(format!(
+                "the text of request {request}, which needs evidence"
+            ));
+        } else if record.result.is_some_and(|(_, result)| result == message) {
+            lines.push(format!(
+                "the result of request {request}, which needs evidence"
+            ));
+        }
+    }
+    Ok(lines)
 }
 
 impl Endpoint {

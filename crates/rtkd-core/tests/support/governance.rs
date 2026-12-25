@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+#[path = "static_kt.rs"]
+pub mod static_kt;
 use rtk_crypto::{
     FileKeyStore, KeyClass, KeyStore, MachineId, MachineKey, SeededRng, SigningKey, Unlock,
 };
@@ -12,7 +14,7 @@ use rtk_proto::{
     Signed,
 };
 use rtk_sdk::{AuthorityFeeds, ChainEntry, PrincipalFacts};
-use rtk_types::{DurationMs, Generation, SpaceId};
+use rtk_types::{DurationMs, Generation, HasOutcome, SpaceId};
 use rtkd_core::endpoint::{EndpointRuntime, RemoteBrokerProvision};
 use std::{path::Path, sync::Arc, time::Duration};
 
@@ -64,18 +66,16 @@ pub fn try_keys(path: &Path) -> Result<Arc<FileKeyStore>, rtk_crypto::KeyStoreEr
         )?
     }))
 }
-/// The runtime in `dir`, opened once whoever held its key store before has let go of it. An
-/// assembly that fails (the key store being what it fails on) is tried again; the lock is never
-/// bypassed, and any other failure fails the test.
+/// The runtime in `dir`, opened once whoever held its key store before has let go of it. The lock
+/// is never bypassed, and any other failure fails the test.
 pub async fn open_runtime(dir: &Path) -> EndpointRuntime {
     let mut held = Released::default();
     loop {
         match EndpointRuntime::open(dir).await {
             Ok(runtime) => break runtime,
-            Err(rtkd_core::Error::Refused {
-                outcome: rtk_types::Outcome::Failed,
-                context: "endpoint assembly",
-            }) => {
+            Err(rtkd_core::Error::Explained { reason, .. })
+                if reason.ends_with(&rtk_crypto::KeyStoreError::InUse.to_string()) =>
+            {
                 held.retry("the endpoint is still refused its key store")
                     .await
             }
@@ -92,6 +92,52 @@ pub async fn until(mut check: impl AsyncFnMut() -> bool) {
     .await
     .unwrap();
 }
+/// `owner` admits `joiner` to `space`, and `watching` has applied the change.
+pub async fn admit(
+    owner: &EndpointRuntime,
+    joiner: &EndpointRuntime,
+    watching: &EndpointRuntime,
+    space: SpaceId,
+) {
+    let invitation = owner
+        .endpoint()
+        .invite(space, joiner.principal())
+        .await
+        .unwrap();
+    let rtk_sdk::JoinDecision::Offer(offer) = joiner
+        .endpoint()
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    else {
+        panic!("the invitee's manifest allows the join")
+    };
+    let pending = owner.endpoint().admit(*offer).await.unwrap();
+    owner
+        .sequencer()
+        .await
+        .unwrap()
+        .wait_accepted(pending.commit, WAIT)
+        .await
+        .unwrap();
+    joiner
+        .endpoint()
+        .accept_welcome(owner.endpoint().welcome(pending).await.unwrap())
+        .await
+        .unwrap();
+    until(async || joiner.endpoint().create_space_locator(space).await.is_ok()).await;
+    until(async || {
+        watching
+            .endpoint()
+            .space_info(space)
+            .await
+            .unwrap()
+            .members
+            .contains(&joiner.principal())
+    })
+    .await;
+}
+
 pub struct Fixture {
     pub dirs: Vec<tempfile::TempDir>,
     pub members: Vec<Arc<EndpointRuntime>>,
@@ -105,6 +151,8 @@ pub struct Fixture {
     pub feeds: AuthorityFeeds,
     /// The org keys every member's daemon holds: its root, identity authority and release signer.
     pub shared_keys: Vec<(&'static str, SigningKey)>,
+    /// The log that every member pins.
+    pub log: std::sync::Mutex<TransparencyLog<MemoryStore>>,
 }
 /// The system clock, held at one instant while paused: a broker reading it sequences
 /// everything journaled meanwhile in that one millisecond.
@@ -131,6 +179,8 @@ impl Clock for PausableClock {
     }
 }
 
+const TEAM: rtk_policy::SpaceTemplate = rtk_policy::SpaceTemplate::Team;
+
 impl Fixture {
     pub async fn new() -> Self {
         Self::with_members(3).await
@@ -139,8 +189,42 @@ impl Fixture {
     pub async fn with_members(count: usize) -> Self {
         Self::with_broker_clock(count, Arc::new(SystemClock)).await
     }
+    /// [`Fixture::new`] with a community space, whose holders of `admit` answer join requests.
+    pub async fn community() -> Self {
+        let template = rtk_policy::SpaceTemplate::Community;
+        Self::build(3, &[], Arc::new(SystemClock), false, template).await
+    }
+    /// [`Self::community`], where the first member is a person.
+    pub async fn community_of_a_person() -> Self {
+        let template = rtk_policy::SpaceTemplate::Community;
+        Self::build(3, &[0], Arc::new(SystemClock), false, template).await
+    }
+    /// The fixture with `count` member daemons, those at `humans` enrolled as human principals.
+    /// Every other member is an agent.
+    pub async fn with_humans(count: usize, humans: &[usize]) -> Self {
+        Self::build(count, humans, Arc::new(SystemClock), false, TEAM).await
+    }
     /// The fixture with `count` member daemons whose broker reads `clock`.
     pub async fn with_broker_clock(count: usize, clock: Arc<dyn Clock>) -> Self {
+        Self::build(count, &[], clock, false, TEAM).await
+    }
+    /// The fixture whose last member the others never met: no identity facts of it are held
+    /// anywhere but at itself, and it holds none of theirs.
+    pub async fn with_stranger(count: usize) -> Self {
+        Self::build(count, &[], Arc::new(SystemClock), true, TEAM).await
+    }
+    async fn build(
+        count: usize,
+        humans: &[usize],
+        clock: Arc<dyn Clock>,
+        stranger: bool,
+        template: rtk_policy::SpaceTemplate,
+    ) -> Self {
+        // A failing test shows its members' log as `RUST_LOG` selects it.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_test_writer()
+            .try_init();
         let dirs: Vec<_> = (0..count).map(|_| tempfile::tempdir().unwrap()).collect();
         let a = Arc::new(EndpointRuntime::open(dirs[0].path()).await.unwrap());
         let anchor = a.broker_anchor().await.unwrap();
@@ -174,6 +258,12 @@ impl Fixture {
             anchor: anchor.clone(),
             addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
         };
+        std::fs::write(
+            dirs[0].path().join("remote-broker.rce"),
+            rtk_codec::to_vec(&provision).unwrap(),
+        )
+        .unwrap();
+        static_kt::pin(dirs[0].path());
         let mut members = vec![Arc::new(open_runtime(dirs[0].path()).await)];
         for dir in &dirs[1..] {
             let store = keys(dir.path()).await;
@@ -187,11 +277,25 @@ impl Fixture {
                 rtk_codec::to_vec(&provision).unwrap(),
             )
             .unwrap();
+            static_kt::pin(dir.path());
             drop(open_runtime(dir.path()).await);
             let store = keys(dir.path()).await;
             devices.push(store.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap());
             drop(store);
             members.push(Arc::new(open_runtime(dir.path()).await));
+        }
+        let authority = &shared_keys
+            .iter()
+            .find(|(name, _)| *name == "daemon-identity-authority")
+            .unwrap()
+            .1;
+        for human in humans {
+            let endpoint = members[*human].endpoint();
+            let mut identity = endpoint.identity().await.unwrap();
+            let mut credential = identity.credential.statement;
+            credential.kind = rtk_proto::PrincipalKind::Human;
+            identity.credential = Signed::sign(credential, authority).unwrap();
+            endpoint.install_identity(identity).await.unwrap();
         }
         let seed = zeroize::Zeroizing::new(std::fs::read(directory.join("broker.seed")).unwrap());
         let mut signing_seed = zeroize::Zeroizing::new([0; 32]);
@@ -212,48 +316,12 @@ impl Fixture {
             MemoryStore::new(),
         )
         .unwrap();
-        let log_key =
-            TransparencySigningKey::from_seed("daemon-kt-log", NoteRole::Log, &[0x31; 32]).unwrap();
         let mut facts = Vec::new();
         let mut postures = Vec::new();
         for member in &members {
             let identity = member.endpoint().identity().await.unwrap();
-            let cert = identity.certificate.statement.clone();
-            log.append(
-                LookupIdentifier::Principal(member.principal()),
-                KtEntry {
-                    principal: member.principal(),
-                    devices: vec![cert.clone()],
-                    custodian_keys: vec![],
-                    credentials: vec![],
-                    controller_set: None,
-                    attributes: vec![],
-                },
-                now,
-            )
-            .unwrap();
-            let mut checkpoint = CheckpointNote::sign(log.head(), &log_key).unwrap();
-            for seed in [1, 2] {
-                let signer = TransparencySigningKey::from_seed(
-                    format!("daemon-witness-{seed}"),
-                    NoteRole::Witness,
-                    &[seed; 32],
-                )
-                .unwrap();
-                checkpoint = checkpoint
-                    .with_signature(
-                        Cosignature::sign(&signer, &checkpoint, now)
-                            .unwrap()
-                            .to_note_signature(&signer.public_key()),
-                    )
-                    .unwrap();
-            }
-            let LookupResult::Found(lookup) = log
-                .lookup(LookupIdentifier::Principal(member.principal()))
-                .unwrap()
-            else {
-                panic!("recorded identity")
-            };
+            let devices = vec![identity.certificate.statement.clone()];
+            let proof = shown(&mut log, member.principal(), devices);
             facts.push(PrincipalFacts {
                 credential: identity.credential.clone(),
                 authority: identity.authority,
@@ -266,10 +334,7 @@ impl Fixture {
                 recovery_changes: vec![],
                 removals: vec![],
                 rotations: Vec::new(),
-                kt: vec![rtk_sdk::KtProof {
-                    checkpoint,
-                    lookup: *lookup,
-                }],
+                kt: vec![proof],
             });
             let set = identity
                 .credential
@@ -299,6 +364,7 @@ impl Fixture {
                                 on_agent_host: false,
                             })
                             .collect(),
+                        issued: None,
                     },
                     &root,
                 )
@@ -336,8 +402,11 @@ impl Fixture {
             )),
             ..Default::default()
         };
-        for member in &members {
-            for (facts, posture) in facts.iter().zip(&postures) {
+        for (index, member) in members.iter().enumerate() {
+            for (other, (facts, posture)) in facts.iter().zip(&postures).enumerate() {
+                if stranger && (index == count - 1) != (other == count - 1) {
+                    continue;
+                }
                 member
                     .endpoint()
                     .record_principal(facts.clone())
@@ -389,7 +458,10 @@ impl Fixture {
                         version: 1,
                         base_version: None,
                         rules,
-                        issued_at: now,
+                        // Standing for longer than the 30 days after which `consent.list` flags it.
+                        issued_at: rtk_types::Timestamp::from_millis(
+                            now.as_millis() - rtk_types::DurationMs::from_days(31).as_millis(),
+                        ),
                     }),
                     Some(rtk_policy::AgentConsentPolicy {
                         own_org: Some(anchor.org),
@@ -409,9 +481,7 @@ impl Fixture {
         let space = members[0]
             .endpoint()
             .create_space(
-                members[0]
-                    .release_template(rtk_policy::SpaceTemplate::Team)
-                    .unwrap(),
+                members[0].release_template(template).unwrap(),
                 rtk_sdk::SpaceKind::Group,
             )
             .await
@@ -445,6 +515,7 @@ impl Fixture {
                     },
                     SystemClock.now(),
                 )
+                .await
                 .unwrap();
         }
         let address = format!("wss://127.0.0.1:{}/v1/ws", broker.local_addr().port());
@@ -456,7 +527,7 @@ impl Fixture {
                 rtk_codec::to_vec(&provision).unwrap(),
             )
             .unwrap();
-            member.start_remote_broker(&address).await.unwrap();
+            connect(member, &address).await;
         }
         let invitation = members[0]
             .endpoint()
@@ -504,7 +575,23 @@ impl Fixture {
             broker_signer,
             feeds,
             shared_keys,
+            log: std::sync::Mutex::new(log),
         }
+    }
+    /// Show the devices that `runtime` knows of its own principal in the log every member pins, and
+    /// give it the proof: nobody is introduced to a stranger with a device the log does not show.
+    pub async fn list(&self, runtime: &EndpointRuntime) {
+        let principal = runtime.principal();
+        let mut facts = runtime.endpoint().identity_facts(principal).await.unwrap();
+        let devices = facts
+            .chain
+            .iter()
+            .map(|entry| entry.certificate.statement.clone())
+            .collect();
+        facts
+            .kt
+            .push(shown(&mut self.log.lock().unwrap(), principal, devices));
+        runtime.endpoint().record_principal(facts).await.unwrap();
     }
     pub async fn publish_card(&self) {
         let endpoint = self.members[0].endpoint();
@@ -516,13 +603,25 @@ impl Fixture {
         client.wait_accepted(id, WAIT).await.unwrap();
         let id = endpoint.rotate_admission_key(self.space).await.unwrap();
         client.wait_accepted(id, WAIT).await.unwrap();
-        endpoint
-            .publish_admission_card(
-                &client,
+        let base = endpoint
+            .space_info(self.space)
+            .await
+            .unwrap()
+            .policy_generation;
+        let (id, _) = endpoint
+            .change_space_policy(
                 self.space,
-                "governance join tests".into(),
-                "public HPKE key".into(),
+                base,
+                rtk_sdk::space_management::PolicyChange {
+                    discoverability: Some(rtk_types::Discoverability::Listed),
+                    ..Default::default()
+                },
             )
+            .await
+            .unwrap();
+        client.wait_accepted(id, WAIT).await.unwrap();
+        endpoint
+            .publish_managed_policy(&client, self.space)
             .await
             .unwrap();
     }
@@ -530,6 +629,61 @@ impl Fixture {
         drop(self.members);
         self.broker.shutdown().await;
     }
+}
+
+/// Enter `principal` with `devices` in `log`, and what proves it to whoever pins the log and its
+/// witnesses.
+fn shown(
+    log: &mut TransparencyLog<MemoryStore>,
+    principal: rtk_types::PrincipalId,
+    devices: Vec<rtk_proto::DeviceCertificate>,
+) -> rtk_sdk::KtProof {
+    let now = SystemClock.now();
+    log.append(
+        LookupIdentifier::Principal(principal),
+        KtEntry {
+            principal,
+            devices,
+            custodian_keys: vec![],
+            credentials: vec![],
+            controller_set: None,
+            attributes: vec![],
+        },
+        now,
+    )
+    .unwrap();
+    let log_key =
+        TransparencySigningKey::from_seed("daemon-kt-log", NoteRole::Log, &[0x31; 32]).unwrap();
+    let mut checkpoint = CheckpointNote::sign(log.head(), &log_key).unwrap();
+    for seed in [1, 2] {
+        let signer = TransparencySigningKey::from_seed(
+            format!("daemon-witness-{seed}"),
+            NoteRole::Witness,
+            &[seed; 32],
+        )
+        .unwrap();
+        let cosignature = Cosignature::sign(&signer, &checkpoint, now).unwrap();
+        checkpoint = checkpoint
+            .with_signature(cosignature.to_note_signature(&signer.public_key()))
+            .unwrap();
+    }
+    let LookupResult::Found(lookup) = log.lookup(LookupIdentifier::Principal(principal)).unwrap()
+    else {
+        panic!("recorded identity")
+    };
+    rtk_sdk::KtProof {
+        checkpoint,
+        lookup: *lookup,
+    }
+}
+
+/// Connect `runtime` to the fixture's broker at `address`. The witnesses that [`static_kt`] pins
+/// answer nobody, so each round in which the daemon asks them takes the freshness of the log away.
+/// It stops asking here, and reads what the broker says of the log once more.
+pub async fn connect(runtime: &EndpointRuntime, address: &str) {
+    runtime.start_remote_broker(address).await.unwrap();
+    runtime.stop_monitoring().await;
+    let _ = runtime.sequencer().await.unwrap().refresh_authority().await;
 }
 
 pub async fn synchronize(
@@ -583,10 +737,15 @@ pub async fn synchronize(
         *at = now;
     }
     feeds.kt_at = Some(now);
-    endpoint
+    match endpoint
         .apply_feeds(Signed::sign(feeds, broker).unwrap())
         .await
-        .unwrap();
+    {
+        Ok(()) => {}
+        // The device read later heads from the broker before, and keeps them.
+        Err(error) if error.outcome() == rtk_types::Outcome::PolicyInputStale => {}
+        Err(error) => panic!("the fixture's heads: {error}"),
+    }
     // Read the serving broker's actual journal, then pass its challenged, authenticated head
     // through the public replay API. These scenarios have no execution claims.
     use rtk_store::JournalStore;

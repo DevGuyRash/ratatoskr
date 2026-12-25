@@ -4,11 +4,9 @@ use crate::{
     Error, LinkVerb, Result,
     machine::{Declaration, DropReceiver},
 };
-use rtk_crypto::{FrankingKey, KeyClass, SigningKey, StatementClass};
+use rtk_crypto::{KeyClass, SigningKey, StatementClass};
 use rtk_proto::{DeviceCertificate, IngestOrigin, Signed, Statement};
-use rtk_types::{
-    DeviceId, HasOutcome, Kind, LinkId, LinkLevel, PrincipalId, SecretHandle, Timestamp, WakeLevel,
-};
+use rtk_types::{DeviceId, Kind, LinkId, LinkLevel, PrincipalId, WakeLevel};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 pub const MAX_DEPOSIT: usize = 1024 * 1024;
@@ -100,6 +98,19 @@ impl OpenedDropBox {
     }
 }
 impl OpenedDropBox {
+    /// Seal `content` to the box's receiver. This runs in the poster's own tool: what goes into a
+    /// secret box is for the receiver's custodian alone, and no endpoint on the way sees it (§7.11).
+    pub fn seal(&self, content: &[u8]) -> Result<Vec<u8>> {
+        if content.is_empty() || content.len() > MAX_DEPOSIT - 4096 {
+            return Err(Error::malformed());
+        }
+        let key: age::x25519::Recipient = self
+            .receiver
+            .age_recipient
+            .parse()
+            .map_err(|_| Error::malformed())?;
+        age::encrypt(&key, content).map_err(|_| Error::malformed())
+    }
     pub fn seal_external(&self, content: &[u8]) -> Result<Deposit> {
         if content.len() > MAX_DEPOSIT - 4096 {
             return Err(Error::malformed());
@@ -255,140 +266,10 @@ impl Statement for DepositorAuthorization {
     }
 }
 
-/// An actual screened payload waiting for MLS encryption, with no operation or wake field.
-pub struct PreparedDeposit {
-    link: LinkId,
-    digest: [u8; 32],
-    receiver: PrincipalId,
-    body: rtk_proto::SealedBody,
-    importer: Option<PrincipalId>,
-}
-impl PreparedDeposit {
-    pub fn external(
-        d: &Declaration,
-        deposit: &Deposit,
-        identity: &age::x25519::Identity,
-        franking_key: FrankingKey,
-        now: Timestamp,
-        screen: impl FnOnce(&[u8]) -> Result<()>,
-    ) -> Result<Self> {
-        let content = deposit.open_external(d, identity)?;
-        screen(&content)?;
-        let digest = deposit.digest()?;
-        let payload = rtk_proto::Payload::External(rtk_proto::ExternalPayload {
-            source: poster(d.link),
-            event_id: data_encoding::HEXLOWER.encode(&digest),
-            content: content.to_vec(),
-            received_at: now,
-        });
-        Ok(Self {
-            link: d.link,
-            digest,
-            receiver: deposit.receiver,
-            body: rtk_proto::SealedBody::new(payload, franking_key),
-            importer: None,
-        })
-    }
-    /// `payload` comes from the receiver's authenticated custodian ingest connection; it
-    /// contains sealed envelopes and a handle, never the imported value. The depositor's
-    /// current authenticated certificate verifies a signature over this exact ciphertext.
-    pub fn secret(
-        d: &Declaration,
-        deposit: &Deposit,
-        authorization: &Signed<DepositorAuthorization>,
-        certificate: &DeviceCertificate,
-        payload: rtk_proto::SecretPayload,
-        franking_key: FrankingKey,
-        screen: impl FnOnce(&SecretHandle) -> Result<()>,
-    ) -> Result<Self> {
-        deposit.check(d)?;
-        let a = authorization.verify(&certificate.device_key)?;
-        let digest = deposit.digest()?;
-        if !deposit.secret
-            || a.link != d.link
-            || Some(a.depositor) != deposit.depositor
-            || Some(certificate.principal) != deposit.depositor
-            || a.device != certificate.device
-            || a.digest != digest
-        {
-            return Err(Error::denied());
-        }
-        screen(&payload.handle)?;
-        Ok(Self {
-            link: d.link,
-            digest,
-            receiver: deposit.receiver,
-            body: rtk_proto::SealedBody::new(rtk_proto::Payload::Secret(payload), franking_key),
-            importer: deposit.depositor,
-        })
-    }
-    /// Run in the receiving endpoint's MLS transaction on its blocking/crypto worker.
-    /// This path constructs the actual body and header before encrypting; pre-sealed bytes
-    /// and an `accepted` assertion cannot bypass the landing rules.
-    pub fn seal<K: rtk_mls::MlsKv>(
-        self,
-        mut header: rtk_proto::PublicHeader,
-        certificate: &DeviceCertificate,
-        group: &rtk_mls::Group,
-        provider: &rtk_mls::Provider<'_, K>,
-        signer: &rtk_mls::DeviceSigner,
-        validation: &rtk_mls::Validation<'_>,
-    ) -> Result<ScreenedDeposit> {
-        if certificate.principal != self.receiver
-            || certificate.device != header.sender_device
-            || certificate.device_key != signer.verifying_key().map_err(mls_error)?
-            || header.space != group.space()
-        {
-            return Err(Error::denied());
-        }
-        header.kind = if self.importer.is_some() {
-            Kind::Secret
-        } else {
-            Kind::External
-        };
-        header.op_class = rtk_types::OpClass::Inform;
-        header.effect_class = None;
-        header.wake_requested = WakeLevel::None;
-        header.wake_targets.clear();
-        header.claimed_state_change = None;
-        header.budget_claim = None;
-        let (size, plaintext) = self.body.to_plaintext(&[])?;
-        header.size_bucket = size;
-        header.content_commitment = rtk_crypto::commit(
-            &self.body.franking_key,
-            &header.commitment_input()?,
-            &self.body.encode()?,
-        );
-        header.validate()?;
-        let header = signer.sign_statement(header).map_err(mls_error)?;
-        let ciphertext = group
-            .encrypt(provider, signer, &header, &plaintext, validation)
-            .map_err(mls_error)?;
-        let receipt = signer
-            .sign_statement(DepositScreen {
-                link: self.link,
-                deposit_digest: self.digest,
-                receiver: self.receiver,
-                device: certificate.device,
-                poster: poster(self.link),
-                importer: self.importer,
-                origin: self.importer.map(|_| IngestOrigin::Import),
-                trust_floor: "external".into(),
-                message_digest: rtk_proto::tagged_digest(
-                    "ratatoskr.dropbox.message/1",
-                    &(&header, &ciphertext),
-                )?,
-            })
-            .map_err(mls_error)?;
-        Ok(ScreenedDeposit {
-            receipt,
-            header,
-            ciphertext,
-        })
-    }
-}
+/// The receiving endpoint's word that it screened exactly this deposit and takes it into its space
+/// with the lowest trust. The broker redeems the link on it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DepositScreen {
+pub struct DepositAcceptance {
     pub link: LinkId,
     pub deposit_digest: [u8; 32],
     pub receiver: PrincipalId,
@@ -397,68 +278,65 @@ pub struct DepositScreen {
     pub importer: Option<PrincipalId>,
     pub origin: Option<IngestOrigin>,
     pub trust_floor: String,
-    pub message_digest: [u8; 32],
 }
-impl Statement for DepositScreen {
+impl Statement for DepositAcceptance {
     fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.dropbox.screen/1", KeyClass::Device)
+        StatementClass::new("ratatoskr.dropbox.acceptance/1", KeyClass::Device)
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScreenedDeposit {
-    pub receipt: Signed<DepositScreen>,
-    pub header: rtk_proto::SignedHeader,
-    pub ciphertext: Vec<u8>,
-}
-impl ScreenedDeposit {
-    pub fn verify(
-        &self,
-        d: &Declaration,
-        deposit: &Deposit,
-        receiver: &DeviceCertificate,
-    ) -> Result<()> {
-        deposit.check(d)?;
-        let s = self.receipt.verify(&receiver.device_key)?;
-        let h = self.header.verify(&receiver.device_key)?;
-        if receiver.principal != deposit.receiver
-            || receiver.device != s.device
-            || h.sender_device != s.device
-            || h.space != d.space
-            || s.receiver != deposit.receiver
-            || s.link != d.link
-            || s.deposit_digest != deposit.digest()?
-            || s.poster != poster(d.link)
-            || s.trust_floor != "external"
-            || s.importer != deposit.depositor
-            || s.origin != deposit.secret.then_some(IngestOrigin::Import)
-            || h.kind
-                != if deposit.secret {
-                    Kind::Secret
-                } else {
-                    Kind::External
-                }
-            || h.op_class != rtk_types::OpClass::Inform
-            || h.effect_class.is_some()
-            || h.wake_requested != WakeLevel::None
-            || !h.wake_targets.is_empty()
-            || self.ciphertext.len() > MAX_DEPOSIT + 8192
-            || s.message_digest
-                != rtk_proto::tagged_digest(
-                    "ratatoskr.dropbox.message/1",
-                    &(&self.header, &self.ciphertext),
-                )?
-        {
+impl DepositAcceptance {
+    /// The acceptance of `deposit` by the receiver's device `certificate`.
+    pub fn of(deposit: &Deposit, certificate: &DeviceCertificate) -> Result<Self> {
+        if certificate.principal != deposit.receiver {
             return Err(Error::denied());
         }
-        Ok(())
+        Ok(Self::expected(
+            deposit.link,
+            deposit.digest()?,
+            deposit.depositor,
+            certificate,
+        ))
+    }
+    /// The one acceptance the broker redeems on, for a deposit it holds.
+    pub(crate) fn expected(
+        link: LinkId,
+        deposit_digest: [u8; 32],
+        depositor: Option<PrincipalId>,
+        certificate: &DeviceCertificate,
+    ) -> Self {
+        Self {
+            link,
+            deposit_digest,
+            receiver: certificate.principal,
+            device: certificate.device,
+            poster: poster(link),
+            importer: depositor,
+            origin: depositor.map(|_| IngestOrigin::Import),
+            trust_floor: "external".into(),
+        }
     }
 }
-fn poster(link: LinkId) -> String {
+/// Whether a header is what a deposit may land as: a secret box's deposit as the custodian's
+/// sealed secret or, while its import waits for the receiver's activation, as a notice that it is
+/// held (§7.11); every other as `external`. Never an operation, an effect or a wake.
+pub(crate) fn lands_as(header: &rtk_proto::PublicHeader, secret: bool) -> bool {
+    (header.kind == Kind::External || (secret && header.kind == Kind::Secret))
+        && header.op_class == rtk_types::OpClass::Inform
+        && header.effect_class.is_none()
+        && header.wake_requested == WakeLevel::None
+        && header.wake_targets.is_empty()
+        && header.claimed_state_change.is_none()
+        && header.budget_claim.is_none()
+}
+/// Whether `source` names a drop box: what it carries is a deposit, and all of it is its
+/// depositor's word.
+pub fn deposited(source: &str) -> bool {
+    source.starts_with("link:")
+}
+/// The poster of every deposit in the box `link`: the link, and never a principal (§13.5).
+pub fn poster(link: LinkId) -> String {
     format!(
         "link:{}",
         data_encoding::BASE32_NOPAD.encode(link.as_bytes())
     )
-}
-fn mls_error(error: rtk_mls::Error) -> Error {
-    Error::new(error.outcome(), "deposit MLS sealing")
 }

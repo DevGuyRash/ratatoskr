@@ -272,19 +272,12 @@ impl HostContext {
             HostFunction::Log => {
                 // Check the requested range but copy at most one bounded log line.
                 let r = range(a, b, memory.len())?;
-                let len = r.len().min(1024);
+                let len = r.len().min(LOG_LINE_MAX);
                 self.meter.charge(MeterAxis::Output, len.max(1) as u64)?;
                 self.meter
                     .charge(MeterAxis::HostAllocation, len as u64 + 64)?;
-                let mut clean = String::with_capacity(len);
-                for &byte in &memory[r.start..r.start + len] {
-                    clean.push(if byte.is_ascii_graphic() || byte == b' ' {
-                        char::from(byte)
-                    } else {
-                        '?'
-                    });
-                }
-                self.logs.push(clean);
+                self.logs
+                    .push(sanitize_log(&memory[r.start..r.start + len]));
                 len as i64
             }
             HostFunction::BufferNew => {
@@ -448,12 +441,6 @@ impl HostContext {
         if destination.protocol() != rtk_net::Protocol::Https {
             return Err(Error::Refused(Outcome::PolicyDenied));
         }
-        let network = self
-            .inner
-            .services
-            .network
-            .clone()
-            .ok_or(Error::Refused(Outcome::CapabilityAbsent))?;
         let gateway = self
             .inner
             .services
@@ -465,7 +452,6 @@ impl HostContext {
         if response_limit == 0 {
             return Err(Error::Invalid(Invalid::Limits));
         }
-        let reserved_at = self.inner.services.clock.now();
         self.meter.external(
             destination.origin().as_str(),
             1,
@@ -480,86 +466,12 @@ impl HostContext {
         if context.class == rtk_types::EffectClass::E1 {
             return Err(Error::Refused(Outcome::PolicyDenied));
         }
-        let attempt = self.begin_effect(&gateway, &context, EffectRequest::Network(request))?;
-        self.capability(&cap)?;
-        let charged_origin = destination.origin().as_str().to_owned();
-        let progress = rtk_net::SendProgress::default();
-        let mut outgoing = rtk_net::HttpRequest::new(
-            http::Method::POST,
-            destination,
-            Zeroizing::new(request.body.clone()),
-        );
-        if context.class == rtk_types::EffectClass::E2 {
-            let key = attempt
-                .ext_key
-                .0
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
-            outgoing.headers.insert(
-                "idempotency-key",
-                http::HeaderValue::from_str(&key).map_err(|_| Error::Host)?,
-            );
-        }
-        let left = self
-            .meter
-            .deadline
-            .saturating_duration_since(std::time::Instant::now())
-            .as_millis()
-            .max(1) as u64;
-        let limits = rtk_net::Limits {
-            absolute: rtk_types::DurationMs::from_millis(
-                left.min(rtk_types::defaults::WEBHOOK_ATTEMPT_DEADLINE.as_millis()),
-            ),
-            connect_tls: rtk_types::DurationMs::from_millis(
-                left.min(rtk_types::defaults::WEBHOOK_CONNECT_DEADLINE.as_millis()),
-            ),
-            request_bytes: request.body.len().max(1),
-            response_bytes: response_limit as usize,
-            ..rtk_net::Limits::default()
-        };
-        let result = self.wait(async {
-            network
-                .send(outgoing, limits, progress.clone())
-                .await
-                .map_err(|e| Error::Refused(e.outcome()))
-        });
-        if let Ok(response) = &result {
-            self.meter.refund_external_bytes(
-                &charged_origin,
-                response_limit.saturating_sub(response.body.len() as u64),
-                reserved_at,
-            )?;
-        }
-        let (status, outcome) = match &result {
-            Ok(response) => {
-                let status = gateway.http_outcome(&context, request, response);
-                let outcome = match status {
-                    OutcomeStatus::Done => None,
-                    OutcomeStatus::FailedDefinite => Some(Outcome::Failed),
-                    OutcomeStatus::Unknown => Some(Outcome::OutcomeUnknown { reason: None }),
-                };
-                (status, outcome)
-            }
-            Err(e) if !progress.first_byte_written() => {
-                (OutcomeStatus::FailedDefinite, Some(e.outcome()))
-            }
-            Err(_) => (
-                OutcomeStatus::Unknown,
-                Some(Outcome::OutcomeUnknown { reason: None }),
-            ),
-        };
-        let recorded = self.finish_effect(&gateway, &attempt, status, outcome.clone());
-        if let Err(e) = result {
-            return Err(e);
-        }
-        recorded?;
-        let response = result.map_err(|_| Error::Host)?;
-        if status != OutcomeStatus::Done {
-            return Err(Error::Refused(outcome.unwrap_or(Outcome::Failed)));
-        }
-        self.capability(&cap)?;
-        self.resource(cap, Resource::Buffer(response.body))
+        // The effect is performed by the gateway, in the process that holds the request's
+        // authority; this process opens no connection (PRD §16.2, §16.6).
+        let execute = gateway
+            .execute(&context, EffectRequest::Network(request))
+            .ok_or(Error::Refused(Outcome::CapabilityAbsent))?;
+        self.routed_effect(&context, cap, response_limit, execute)
     }
     fn secret(&mut self, request: &SecretRequest) -> Result<i64> {
         let cap = Capability::SecretUse {
@@ -609,6 +521,54 @@ impl HostContext {
         }
         self.capability(&cap)?;
         self.resource(cap, Resource::Buffer(output))
+    }
+    /// The effect ran in the gateway's process. Keep its attempt for the swap report while its
+    /// outcome is unknown, and hand the guest only the bounded response of a completed effect.
+    fn routed_effect(
+        &mut self,
+        context: &EffectContext,
+        capability: Capability,
+        response_limit: u64,
+        execute: HostFuture<'_, GatewayExecution>,
+    ) -> Result<i64> {
+        let reservation = EffectReservation::new(self.inner.clone())?;
+        self.meter
+            .charge(MeterAxis::HostAllocation, EFFECT_REPORT_BYTES)?;
+        let execution = self.wait(execute)?;
+        if execution.attempt.request_id != context.scope.request
+            || execution.attempt.effect_class != context.class
+        {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
+        if execution.status == OutcomeStatus::Unknown {
+            reservation.retain(EffectReport {
+                generation: context.generation,
+                attempt: execution.attempt,
+                status: execution.status,
+                outcome: execution
+                    .outcome
+                    .clone()
+                    .or(Some(Outcome::OutcomeUnknown { reason: None })),
+            })?;
+            self.meter.retain_allocation(EFFECT_REPORT_BYTES)?;
+        } else {
+            self.meter
+                .refund(MeterAxis::HostAllocation, EFFECT_REPORT_BYTES);
+        }
+        if execution.status != OutcomeStatus::Done {
+            return Err(Error::Refused(execution.outcome.unwrap_or_else(|| {
+                if execution.status == OutcomeStatus::Unknown {
+                    Outcome::OutcomeUnknown { reason: None }
+                } else {
+                    Outcome::Failed
+                }
+            })));
+        }
+        if execution.output.len() as u64 > response_limit {
+            return Err(Error::budget(MeterAxis::Output));
+        }
+        self.capability(&capability)?;
+        self.resource(capability, Resource::Buffer(execution.output))
     }
     fn finish_effect(
         &mut self,
@@ -684,6 +644,25 @@ impl HostContext {
         )
     }
 }
+/// The longest log line a guest can leave (§16.2d).
+pub(crate) const LOG_LINE_MAX: usize = 1024;
+
+/// A log line as it may leave the sandbox (§16.2d): at most [`LOG_LINE_MAX`] bytes, each one
+/// printable ASCII or a space, anything else replaced by `?`.
+pub(crate) fn sanitize_log(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .take(LOG_LINE_MAX)
+        .map(|&byte| {
+            if byte.is_ascii_graphic() || byte == b' ' {
+                char::from(byte)
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
 fn range(ptr: i64, len: i64, total: usize) -> Result<std::ops::Range<usize>> {
     let start = usize::try_from(ptr).map_err(|_| Error::Invalid(Invalid::Abi))?;
     let len = usize::try_from(len).map_err(|_| Error::Invalid(Invalid::Abi))?;

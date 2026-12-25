@@ -121,6 +121,8 @@ impl Creator {
             relays: vec![],
             token: self.token(policy, &holder, now),
             grant: None,
+            activation: None,
+            grants: vec![],
         }
         .encode()
         .unwrap()
@@ -162,6 +164,8 @@ impl Creator {
             origin,
             relay_signers: vec![],
             activation: None,
+            recipient_root: None,
+            held_before: false,
         }
     }
 
@@ -531,11 +535,19 @@ pub struct Cell {
 
 impl Cell {
     pub async fn register(custodian: &Custodian, now: Timestamp) -> Self {
+        Self::register_for(custodian, principal(AGENT), now).await
+    }
+
+    pub async fn register_for(
+        custodian: &Custodian,
+        principal: PrincipalId,
+        now: Timestamp,
+    ) -> Self {
         let key = SigningKey::generate(&mut OsRng, KeyClass::Session);
         let (id, attestation) = custodian
             .register_cell(
                 CellKind::Execution,
-                principal(AGENT),
+                principal,
                 key.verifying_key(),
                 now.checked_add(DurationMs::from_mins(24 * 60)).unwrap(),
                 0,
@@ -569,6 +581,7 @@ impl Cell {
                 nonce: random32(),
                 cell_key: self.key.verifying_key(),
                 attestation: self.attestation.clone(),
+                on_behalf_of: None,
             },
             &self.key,
         )
@@ -770,6 +783,9 @@ async fn reply(
     }
 }
 
+/// The authority listing routes the built adapters declare (`[authority]` in `adapters/*.toml`).
+const AUTHORITY_LISTINGS: [&str; 3] = ["/v1/keys", "/api/v1/me/tokens", "/-/npm/v1/tokens"];
+
 impl Fake {
     pub async fn start(
         ca: &rtk_testkit::TestCa,
@@ -858,9 +874,28 @@ impl Fake {
         }
     }
 
-    /// Every request received so far.
+    /// Every request received so far, except the custodian's AF5 listings of the issuer
+    /// authority an adapter declares enumerable (§7.11): those are custodian cleanup, never uses.
     pub fn seen(&self) -> Vec<Seen> {
-        self.log.lock().unwrap().clone()
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|seen| {
+                !(seen.method == "GET" && AUTHORITY_LISTINGS.contains(&seen.path.as_str()))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// How many AF5 authority listings this destination answered.
+    pub fn listings(&self) -> usize {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|seen| seen.method == "GET" && AUTHORITY_LISTINGS.contains(&seen.path.as_str()))
+            .count()
     }
 
     /// The policy destination naming this fake and its pinned identity.
@@ -875,6 +910,12 @@ impl Fake {
 /// The §4.4 key file in `dir`, created on first use: a custodian's key store that survives the
 /// process, for crash tests. It is locked while open, so only one process holds it at a time.
 pub fn key_file(dir: &std::path::Path) -> Arc<dyn KeyStore> {
+    #[cfg(windows)]
+    let dir = {
+        let private = dir.join("keystore");
+        rtk_crypto::private_fs::directory(&private).unwrap();
+        private
+    };
     let path = dir.join("custodian.key");
     let passphrase = rtk_crypto::Passphrase::new("a long and private passphrase for tests".into());
     let machine = rtk_crypto::MachineId::from_bytes(b"custodian-tests".to_vec());
@@ -911,6 +952,8 @@ pub async fn run_child() {
     let mut config = child_config(&dir, clock.clone());
     config.network = Some(network_with_root(root, &[origin.as_str()], clock));
     let custodian = Custodian::open(config).await.unwrap();
+    #[cfg(feature = "test-support")]
+    custodian.vouch_for_recipients();
     let call: ChildCall = rtk_codec::from_slice(&std::fs::read(dir.join("call")).unwrap()).unwrap();
     let answer = match call {
         ChildCall::Generate(args) => {
@@ -921,6 +964,7 @@ pub async fn run_child() {
             let (creator, request, spec) = *call;
             rtk_codec::to_vec(&custodian.exchange(&creator, request, spec).await)
         }
+        ChildCall::Relay(call) => rtk_codec::to_vec(&custodian.relay(*call).await.is_ok()),
     };
     std::fs::write(dir.join("answer"), answer.unwrap()).unwrap();
 }
@@ -943,6 +987,7 @@ pub enum ChildCall {
             rtk_custodian::protocol::ExchangeSpec,
         )>,
     ),
+    Relay(Box<rtk_custodian::protocol::RelayCall>),
 }
 
 /// A custodian configuration over the persistent state in `dir`, with acme-http reviewed.
@@ -1000,12 +1045,8 @@ pub async fn crash_in_child(
     std::fs::write(dir.join("call"), rtk_codec::to_vec(call).unwrap()).unwrap();
     let _ = std::fs::remove_file(dir.join("answer"));
     let exe = std::env::current_exe().unwrap();
-    // A zero core limit: the abort is deliberate.
-    let status = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg("ulimit -c 0; exec \"$0\" --exact \"$1\" --nocapture --test-threads=1")
-        .arg(exe)
-        .arg(test_name)
+    let status = tokio::process::Command::from(rtk_testkit::crash_command(exe))
+        .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
         .env("RTK_CUSTODIAN_CHILD_DIR", dir)
         .env("RTK_FAILPOINTS", format!("{failpoint}=crash"))
         .stdout(std::process::Stdio::null())

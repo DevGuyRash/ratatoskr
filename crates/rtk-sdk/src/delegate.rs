@@ -18,6 +18,10 @@ pub(crate) const CONTROL: &str = "rtk-sdk.on-behalf-of";
 const ATTRIBUTION: &str = "delegate-attribution";
 const RETRY: &str = "delegate-idempotency";
 const REVOKED: &str = "delegate-revoked";
+const CLAIMANT: &str = "delegate-claim";
+/// The operation a delegate reads a space's messages by, at a gateway and on its parent's own
+/// machine. Every build registers it.
+pub const GATEWAY_READ: &str = "rtk-sdk.gateway-read";
 
 /// The gateway authenticates possession (or the holder's HTTP signature) before constructing
 /// this context. The SDK independently verifies the capability against current space policy.
@@ -91,6 +95,8 @@ pub struct DelegateRequestInfo {
     pub thread: ThreadId,
     pub deadline: rtk_types::Timestamp,
     pub claim: Option<(Generation, rtk_types::Timestamp)>,
+    /// Current deadline after all observed renewals.
+    pub claim_expires_at: Option<rtk_types::Timestamp>,
     pub result: Option<(rtk_proto::ResultStatus, MessageRef)>,
 }
 impl Endpoint {
@@ -105,8 +111,9 @@ impl Endpoint {
         self.run(move |ctx| {
             if !revoked {
                 crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+                return ctx.tx.put(REVOKED, principal.as_bytes(), &false);
             }
-            ctx.tx.put(REVOKED, principal.as_bytes(), &revoked)
+            hold(ctx, principal)
         })
         .await
     }
@@ -131,12 +138,40 @@ impl Endpoint {
         .await
     }
 }
+/// Refuse everything this principal does from now on, its queued work included.
+pub(crate) fn hold(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
+    ctx.tx.put(REVOKED, principal.as_bytes(), &true)
+}
 impl DelegatedEndpoint {
     pub async fn request(
         &self,
         id: RequestId,
-        mut spec: crate::RequestSpec,
+        spec: crate::RequestSpec,
     ) -> Result<(OutboxId, RequestId)> {
+        let (endpoint, spec) = self.asking(id, spec)?;
+        endpoint.request(spec).await
+    }
+
+    /// The same, where a repeated call is known by `intent`: it returns what the first one queued,
+    /// and another call under the same ID is `cas-conflict`.
+    pub async fn request_idempotent(
+        &self,
+        id: RequestId,
+        spec: crate::RequestSpec,
+        intent: [u8; 32],
+    ) -> Result<(OutboxId, RequestId)> {
+        let (endpoint, spec) = self.asking(id, spec)?;
+        endpoint
+            .request_with_id_idempotent(spec, Some(id), id, intent)
+            .await
+    }
+
+    /// This endpoint and `spec` as the delegate asks it, under the delegate's own capability.
+    fn asking(
+        &self,
+        id: RequestId,
+        mut spec: crate::RequestSpec,
+    ) -> Result<(Endpoint, crate::RequestSpec)> {
         let mut context = (**self
             .endpoint
             .delegate
@@ -147,7 +182,7 @@ impl DelegatedEndpoint {
         spec.capability = context.capability();
         let mut endpoint = self.endpoint.clone();
         endpoint.delegate = Some(Arc::new(context));
-        endpoint.request(spec).await
+        Ok((endpoint, spec))
     }
 
     pub async fn request_info(
@@ -156,23 +191,7 @@ impl DelegatedEndpoint {
         request: RequestId,
     ) -> Result<DelegateRequestInfo> {
         self.endpoint
-            .run(move |ctx| {
-                let held = crate::request::require(ctx.tx, space, request)?;
-                require(
-                    ctx,
-                    &OperationRequest {
-                        space: Some(space),
-                        thread: Some(held.header.statement.thread),
-                        ..OperationRequest::new("progress.send", Vec::new())
-                    },
-                )?;
-                Ok(DelegateRequestInfo {
-                    thread: held.header.statement.thread,
-                    deadline: held.deadline,
-                    claim: held.claim.map(|c| (c.generation, c.at)),
-                    result: held.result,
-                })
-            })
+            .run(move |ctx| request_info(ctx, &crate::request::require(ctx.tx, space, request)?))
             .await
     }
     pub async fn send_text(
@@ -189,6 +208,7 @@ impl DelegatedEndpoint {
         thread: ThreadId,
         target: MessageRef,
         text: String,
+        automatic: Option<bool>,
     ) -> Result<OutboxId> {
         if target.space != space {
             return Err(Outcome::TargetMismatch.into());
@@ -199,7 +219,9 @@ impl DelegatedEndpoint {
             ..OperationRequest::new("send", Vec::new())
         })
         .await?;
-        self.endpoint.reply(target, thread, text, None).await
+        self.endpoint
+            .reply_stating(target, thread, text, None, automatic)
+            .await
     }
     pub async fn claim(
         &self,
@@ -207,6 +229,19 @@ impl DelegatedEndpoint {
         thread: ThreadId,
         request: RequestId,
         generation: Generation,
+    ) -> Result<OutboxId> {
+        self.claim_for(space, thread, request, generation, crate::CLAIM_LEASE)
+            .await
+    }
+
+    /// Delegate the same lease the gateway was asked to claim.
+    pub async fn claim_for(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        request: RequestId,
+        generation: Generation,
+        lease: rtk_types::DurationMs,
     ) -> Result<OutboxId> {
         self.authorize(OperationRequest {
             space: Some(space),
@@ -224,7 +259,7 @@ impl DelegatedEndpoint {
             })
             .await?;
         self.endpoint
-            .claim(space, thread, request, generation)
+            .claim_for(space, thread, request, generation, lease)
             .await
     }
     pub async fn result(
@@ -254,6 +289,32 @@ impl DelegatedEndpoint {
             .send_result(space, thread, request, status, output)
             .await
     }
+    /// Extend the delegate's own claim, with a note.
+    pub async fn renew_for(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        request: RequestId,
+        note: String,
+        generation: Generation,
+        lease: rtk_types::DurationMs,
+    ) -> Result<OutboxId> {
+        self.endpoint
+            .renew_for(space, thread, request, note, generation, lease)
+            .await
+    }
+    /// Give the delegate's own claim back.
+    pub async fn release_claim(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        request: RequestId,
+        generation: Generation,
+    ) -> Result<OutboxId> {
+        self.endpoint
+            .release_claim(space, thread, request, generation)
+            .await
+    }
     /// Check authority immediately before a separate public service boundary (for example
     /// custodian use). It never substitutes for that service's own action-time checks.
     pub async fn authorize(&self, operation: OperationRequest) -> Result<()> {
@@ -278,7 +339,8 @@ pub(crate) fn require(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()>
         return Err(Outcome::PolicyDenied.into());
     }
     crate::recovery_evidence::require_ready(ctx)?;
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    let space = operation.space.ok_or(Outcome::PolicyDenied)?;
+    crate::facts::require_fresh_in(ctx, space)?;
     if ctx
         .tx
         .get::<bool>(REVOKED, delegate.principal.as_bytes())?
@@ -289,11 +351,11 @@ pub(crate) fn require(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()>
     if operation.wake_requested != WakeLevel::None {
         return Err(Outcome::UnsupportedForReachClass.into());
     }
-    let record = crate::space::load(ctx.tx, operation.space.ok_or(Outcome::PolicyDenied)?)?;
+    let record = crate::space::load(ctx.tx, space)?;
     crate::space::require_sendable(&record)?;
     let registry = authority_registry(ctx, &operation.op)?;
     if delegate.bearer
-        && !rtk_policy::link_grants_allowed(
+        && !rtk_policy::gateway_bearer_allowed(
             &registry,
             &registry.resolve(&operation.op).required_rights,
         )
@@ -310,10 +372,32 @@ pub(crate) fn require(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()>
         Boundary::ToolCall,
         true,
     )?;
-    if delegate.bearer && !rtk_policy::link_grants_allowed(&registry, &rights) {
+    if delegate.bearer && !rtk_policy::gateway_bearer_allowed(&registry, &rights) {
         return Err(Outcome::PolicyDenied.into());
     }
     Ok(())
+}
+
+/// What a delegate that may work in the thread of `held` is told of it.
+pub(crate) fn request_info(
+    ctx: &Ctx<'_>,
+    held: &crate::request::RequestRecord,
+) -> Result<DelegateRequestInfo> {
+    require(
+        ctx,
+        &OperationRequest {
+            space: Some(held.space),
+            thread: Some(held.header.statement.thread),
+            ..OperationRequest::new("progress.send", Vec::new())
+        },
+    )?;
+    Ok(DelegateRequestInfo {
+        thread: held.header.statement.thread,
+        deadline: held.deadline,
+        claim: held.claim.map(|c| (c.generation, c.at)),
+        claim_expires_at: held.claim.map(|c| c.expires()),
+        result: held.result.clone(),
+    })
 }
 
 fn operation(compose: &Compose) -> Result<OperationRequest> {
@@ -324,7 +408,7 @@ fn operation(compose: &Compose) -> Result<OperationRequest> {
             if compose
                 .state_change
                 .as_ref()
-                .is_some_and(|(change, _)| *change == rtk_proto::StateChange::Claim) =>
+                .is_some_and(|(change, _)| change.is_claim()) =>
         {
             "claim"
         }
@@ -376,6 +460,32 @@ fn digest(compose: &Compose) -> Result<[u8; 32]> {
         ),
     )?)
 }
+/// The delegate that took the claim of `request` at `generation`, or none if this device took it
+/// for its own agent. Only a claim the broker sequenced counts.
+fn claimant(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    generation: Generation,
+) -> Result<Option<PrincipalId>> {
+    ctx.tx
+        .get(CLAIMANT, &claim_key(space, request, generation)?)
+}
+fn claim_key(space: SpaceId, request: RequestId, generation: Generation) -> Result<Vec<u8>> {
+    Ok(rtk_codec::to_vec(&(space, request, generation))?)
+}
+/// The broker sequenced a claim: keep who took it, as its author attributed it.
+pub(crate) fn claimed(tx: &crate::store::Tx<'_>, header: &rtk_proto::PublicHeader) -> Result<()> {
+    let key = claim_key(header.space, header.request_id, header.claim_generation)?;
+    let attribution: Option<Signed<DelegateAttribution>> = tx.get(
+        ATTRIBUTION,
+        &attribution_key(header.space, header.sender_device, header.idempotency_key)?,
+    )?;
+    match attribution {
+        Some(signed) => tx.put(CLAIMANT, &key, &signed.statement.principal),
+        None => tx.delete(CLAIMANT, &key),
+    }
+}
 /// Called before allocating an outbox ID. A retry is still authorized against current policy.
 pub(crate) fn before(ctx: &Ctx<'_>, compose: &Compose) -> Result<Option<OutboxId>> {
     let Some(delegate) = &ctx.delegate else {
@@ -397,35 +507,43 @@ pub(crate) fn before(ctx: &Ctx<'_>, compose: &Compose) -> Result<Option<OutboxId
     if compose
         .state_change
         .as_ref()
-        .is_some_and(|(change, _)| *change == rtk_proto::StateChange::Claim)
+        .is_some_and(|(change, _)| change.is_claim())
     {
         let request = compose
             .request
             .as_ref()
             .ok_or(Outcome::Malformed)?
             .request_id;
-        let owner: Option<PrincipalId> = ctx.tx.get(
-            "delegate-claim",
-            &rtk_codec::to_vec(&(
-                compose.space,
-                request,
-                compose.state_change.as_ref().ok_or(Outcome::Fenced)?.1,
-            ))?,
-        )?;
-        if owner.is_some_and(|p| p != delegate.principal) {
+        let generation = compose.state_change.as_ref().ok_or(Outcome::Fenced)?.1;
+        // This device holds the request already, for its own agent or for another delegate. The
+        // broker sees one device and cannot tell them apart.
+        if let Some(held) = crate::request::load(ctx.tx, compose.space, request)?
+            && let Some(claim) = held.claim
+            && claim.device == ctx.inner.device
+            && (claim.generation >= generation || claim.expires() > ctx.now)
+            && claimant(ctx, compose.space, request, claim.generation)? != Some(delegate.principal)
+        {
             return Err(Outcome::Fenced.into());
         }
     }
 
-    if let Payload::Result(result) = &compose.payload {
-        let owner: Option<PrincipalId> = ctx.tx.get(
-            "delegate-claim",
-            &rtk_codec::to_vec(&(
-                compose.space,
-                result.request,
-                compose.state_change.as_ref().ok_or(Outcome::Fenced)?.1,
-            ))?,
-        )?;
+    // The claim is this device's to everybody else. Among its delegates it is the one's that took
+    // it: nobody else extends it, gives it back or reports its result.
+    let own_claim = match (&compose.payload, &compose.state_change) {
+        (Payload::Result(result), change) => Some((result.request, change.as_ref())),
+        (_, Some(change)) if !change.0.is_claim() => Some((
+            compose
+                .request
+                .as_ref()
+                .ok_or(Outcome::Malformed)?
+                .request_id,
+            Some(change),
+        )),
+        _ => None,
+    };
+    if let Some((request, change)) = own_claim {
+        let generation = change.ok_or(Outcome::Fenced)?.1;
+        let owner = claimant(ctx, compose.space, request, generation)?;
         if owner != Some(delegate.principal) {
             return Err(Outcome::Fenced.into());
         }
@@ -466,48 +584,16 @@ pub(crate) fn record(
         // removes its private proof without changing authority. The sealed transport form
         // has a different registry hash, so recipients cannot use it as HTTPS identity.
         // Authority decisions here and at receipt remain owned by rtk-policy.
-        let bytes = zeroize::Zeroizing::new(delegate.token.to_bytes());
-        let root = crate::space::load(ctx.tx, compose.space)?
-            .policy
-            .capability_root;
-        let key = biscuit_auth::PublicKey::from_bytes(
-            root.as_bytes(),
-            biscuit_auth::builder::Algorithm::Ed25519,
-        )
-        .map_err(|_| SdkError::from(Outcome::PolicyDenied))?;
-        let biscuit = biscuit_auth::Biscuit::from(&bytes, key)
+        let record = crate::space::load(ctx.tx, compose.space)?;
+        let root = crate::capability::issuer(ctx, &record, &delegate.token)?.root;
+        let sealed = delegate
+            .token
+            .sealed_bytes(root)
             .map_err(|_| SdkError::from(Outcome::PolicyDenied))?;
-        let sealed = biscuit
-            .seal()
-            .and_then(|b| b.to_vec())
-            .map_err(|_| SdkError::from(Outcome::PolicyDenied))?;
-        if sealed.as_slice() == bytes.as_slice() {
-            return Err(Outcome::PolicyDenied.into());
-        }
         CapabilityRef(sealed)
     } else {
         delegate.capability()
     };
-    if compose
-        .state_change
-        .as_ref()
-        .is_some_and(|(change, _)| *change == rtk_proto::StateChange::Claim)
-    {
-        let request = compose
-            .request
-            .as_ref()
-            .ok_or(Outcome::Malformed)?
-            .request_id;
-        ctx.tx.put(
-            "delegate-claim",
-            &rtk_codec::to_vec(&(
-                compose.space,
-                request,
-                compose.state_change.as_ref().ok_or(Outcome::Fenced)?.1,
-            ))?,
-            &delegate.principal,
-        )?;
-    }
     let attribution = DelegateAttribution {
         principal: delegate.principal,
         gateway: ctx.principal()?,
@@ -588,8 +674,64 @@ pub(crate) fn recorded_attribution(
     }
     Ok(signed)
 }
-pub(crate) fn receive(
+/// What this endpoint holds about who wrote the message with `header`: its author's own statement
+/// that a delegate did, if it made one. None means that no such statement is held here.
+pub(crate) fn attribution_of(
     ctx: &Ctx<'_>,
+    header: &rtk_proto::PublicHeader,
+) -> Result<Option<Signed<DelegateAttribution>>> {
+    recorded_attribution(
+        ctx,
+        header.space,
+        header.sender_device,
+        header.idempotency_key,
+    )
+}
+/// The delegate that wrote the message with `header` for its author, where this endpoint knows.
+pub(crate) fn writer(
+    ctx: &Ctx<'_>,
+    header: &rtk_proto::PublicHeader,
+) -> Result<Option<PrincipalId>> {
+    Ok(attribution_of(ctx, header)?.map(|signed| signed.statement.principal))
+}
+/// Take over the attribution that came with a copy of an old message (an archive's page, a
+/// backup). The author's signature says who wrote it, and nothing of whoever kept the copy does.
+/// A name this endpoint knows as somebody's own is left out, and the copy shows its author alone.
+pub(crate) fn keep_attribution(
+    ctx: &Ctx<'_>,
+    header: &rtk_proto::PublicHeader,
+    signed: &Signed<DelegateAttribution>,
+) -> Result<()> {
+    let a = &signed.statement;
+    if a.space != header.space
+        || a.device != header.sender_device
+        || a.message != header.idempotency_key
+        || header
+            .capability_ref
+            .as_ref()
+            .is_none_or(|token| rtk_crypto::sha256(&token.0) != a.capability_digest)
+        || crate::facts::principal_of(ctx.tx, a.device)? != Some(a.gateway)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    signed.verify(&crate::evidence::historical_signer(ctx, a.device, signed)?)?;
+    match attribution_of(ctx, header)? {
+        Some(held) if held == *signed => Ok(()),
+        // A delegate is no member, and must not pass for one.
+        None if crate::facts::load(ctx.tx, a.principal)?.is_some() => {
+            tracing::warn!(target: "rtk_sdk", delegate = %a.principal, "a delegate under a known name is not shown");
+            Ok(())
+        }
+        Some(_) => Err(Outcome::PolicyDenied.into()),
+        None => ctx.tx.put(
+            ATTRIBUTION,
+            &attribution_key(a.space, a.device, a.message)?,
+            signed,
+        ),
+    }
+}
+pub(crate) fn receive(
+    ctx: &mut Ctx<'_>,
     space: SpaceId,
     sender: PrincipalId,
     bytes: &[u8],
@@ -599,13 +741,14 @@ pub(crate) fn receive(
     if a.space != space || a.gateway != sender || a.operation.len() > 128 {
         return Err(Outcome::PolicyDenied.into());
     }
-    signed.verify(&crate::facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        sender,
-        a.device,
-    )?)?;
+    // A delegate is no member: under a member's name its words would pass for that member's.
+    if crate::space::roster(ctx, space)?
+        .iter()
+        .any(|member| member.principal == a.principal)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    crate::facts::sent(ctx, sender, a.device, &signed)?;
     let key = attribution_key(space, a.device, a.message)?;
     if recorded_attribution(ctx, space, a.device, a.message)?.is_some_and(|old| old != signed) {
         return Err(Outcome::PolicyDenied.into());
@@ -640,7 +783,9 @@ pub(crate) fn check_received(
         Payload::Text(_) => "send",
         Payload::Request(request) => &request.op,
         Payload::Progress(_)
-            if header.claimed_state_change == Some(rtk_proto::StateChange::Claim) =>
+            if header
+                .claimed_state_change
+                .is_some_and(rtk_proto::StateChange::is_claim) =>
         {
             "claim"
         }
@@ -651,7 +796,7 @@ pub(crate) fn check_received(
         return Err(Outcome::PolicyDenied.into());
     }
     if a.bearer
-        && !rtk_policy::link_grants_allowed(
+        && !rtk_policy::gateway_bearer_allowed(
             &authority_registry(ctx, op)?,
             &ctx.inner.registry.resolve(op).required_rights,
         )

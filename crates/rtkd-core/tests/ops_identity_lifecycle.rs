@@ -218,25 +218,8 @@ async fn supervised_roles_stop_restart_and_report_observed_broker_liveness() {
             .await,
         Outcome::SignatureInvalid,
     );
-    signed_distribution(&daemon, false).await;
-    outcome(
-        daemon
-            .call::<ops::Install>(&InstallRequest { system: false })
-            .await,
-        Outcome::SignatureInvalid,
-    );
-    signed_distribution(&daemon, true).await;
-    completed(
-        daemon
-            .call::<ops::Install>(&InstallRequest { system: false })
-            .await,
-    );
-    assert!(daemon.state.path().join("bin/rtkd").is_file());
-    completed(
-        daemon
-            .call::<ops::Install>(&InstallRequest { system: false })
-            .await,
-    );
+    // This build came with no release channel, so nobody signed it and nothing is installed.
+    assert!(!daemon.state.path().join("bin/rtkd").exists());
     outcome(
         daemon
             .call::<ops::DaemonStart>(&DaemonRequest {
@@ -289,41 +272,20 @@ async fn native_startup_supplies_authority_for_holds_and_authorized_policy_chang
     );
 }
 
-async fn signed_distribution(daemon: &Daemon, correct_digest: bool) {
-    let key = rtk_crypto::SigningKey::generate(
-        &mut rtk_crypto::SeededRng::from_u64(8231),
-        rtk_crypto::KeyClass::ReleaseSigner,
+/// §7.11 T-CELL: without a cell init that the release channel accepted there is no T-CELL,
+/// and the daemon says so in its typed status, not only in a log.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unverified_cell_init_reports_veiled_use_unavailable() {
+    let daemon = Daemon::start().await;
+    let status = completed(daemon.call::<ops::DaemonStatus>(&Empty {}).await);
+    assert!(
+        status
+            .classes
+            .unavailable
+            .iter()
+            .any(|id| id.as_str() == "secret.veiled"),
+        "{:?}",
+        status.classes.unavailable
     );
-    let mut config: toml::Value =
-        toml::from_str(&completed(daemon.call::<ops::ConfigGet>(&Empty {}).await).toml).unwrap();
-    config["trust"]["release_signers"] = toml::Value::try_from(vec![key.verifying_key()]).unwrap();
-    completed(
-        daemon
-            .call::<ops::ConfigSet>(&ConfigDocument {
-                toml: toml::to_string(&config).unwrap(),
-            })
-            .await,
-    );
-    use rtk_env::Clock;
-    let now = rtk_env::SystemClock.now();
-    let digest = if correct_digest {
-        rtk_crypto::sha256(&std::fs::read(&daemon.binary).unwrap())
-    } else {
-        [17; 32]
-    };
-    let artifact = rtk_proto::Signed::sign(
-        rtk_sdk::installation::DistributionArtifact {
-            executable: "rtkd".into(),
-            sha256: digest,
-            not_before: now,
-            expires: now.saturating_add(DurationMs::from_days(1)),
-        },
-        &key,
-    )
-    .unwrap();
-    std::fs::write(
-        daemon.state.path().join("distribution.rce"),
-        rtk_codec::to_vec(&artifact).unwrap(),
-    )
-    .unwrap();
 }

@@ -4,24 +4,20 @@
 //! supplies the daemon's durable inputs, performs the local first-device enrollment ceremony for
 //! `rtk up`, and translates the small set of reference surface operations into SDK calls.
 //! Interrupted first attachment resumes under PRD §4.2 and preserves §4.6 startup comparisons.
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use crate::{Error, Result};
 use rtk_crypto::{
-    ComputePool, FileKeyStore, KeyClass, KeyStore, MachineId, MachineKey, OsRng, SeededRng,
-    SigningKey, Unlock,
+    ComputePool, FileKeyStore, KeyClass, KeyStore, MachineId, MachineKey, OsRng, SigningKey, Unlock,
 };
 use rtk_env::Clock;
 use rtk_identity::{
     EnrollmentMode, EnrollmentTicket, IdentityAuthorityKeyCertificate, OrgRoot, TicketIssuer,
 };
-use rtk_kt::{
-    IndependenceStatement, NoteRole, TransparencySigningKey, VrfKey, WitnessPolicy, WitnessRecord,
-};
 use rtk_mls::{ApprovedProfiles, ProfileRegistry, SuiteApproval};
 use rtk_policy::{OperationRegistry, SpaceTemplate, TemplateDocument};
 use rtk_proto::{PrincipalCredential, PrincipalKind, Signed};
-use rtk_sdk::{Endpoint, EndpointConfig, Identity, KtTrust, SpaceInfo, SpaceKind, TrustAnchors};
+use rtk_sdk::{Endpoint, EndpointConfig, Identity, SpaceInfo, SpaceKind, TrustAnchors};
 use rtk_store::EndpointStore;
 use rtk_types::{
     ClientClass, DeviceId, DurationMs, HasOutcome, KeyCustody, OrgId, Outcome, PrincipalId,
@@ -39,31 +35,60 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-const ROOT_KEY: &str = "daemon-org-root";
-const AUTHORITY_KEY: &str = "daemon-identity-authority";
+pub(crate) const ROOT_KEY: &str = "daemon-org-root";
+pub(crate) const AUTHORITY_KEY: &str = "daemon-identity-authority";
 const RELEASE_KEY: &str = "daemon-release-signer";
-const CONTROLLER_KEY: &str = "daemon-working-controller";
-const RECOVERY_CONTROLLER_KEY: &str = "daemon-recovery-controller";
 const ORG_FILE: &str = "daemon.org";
+
+/// The identity authority a runtime serves, once it has one, with the key that goes with it.
+type AuthorityInUse = Option<(
+    Arc<crate::identity_authority::LocalAuthority>,
+    Option<Arc<SigningKey>>,
+)>;
 
 /// One persistent SDK endpoint owned by the `run` process.
 #[derive(Clone)]
 pub struct EndpointRuntime {
     endpoint: Endpoint,
     principal: PrincipalId,
+    enrollment: Option<Arc<RemoteBrokerProvision>>,
+    /// What this device asks to be when it enrolls.
+    enrolls_as: EnrollAs,
     device: DeviceId,
     release: SigningKey,
     state_dir: PathBuf,
     root: rtk_crypto::VerifyingKey,
+    /// What this endpoint pins, which the agents of its installation pin too.
+    trust: Option<TrustAnchors>,
+    /// The partner orgs the administrator installed, which its agents trust too (§18.1).
+    partners: Option<Signed<rtk_sdk::PartnerList>>,
+    /// The org's root and authority key, where they replaced those it was founded with (§18.6).
+    replaced: Option<Arc<crate::org_root::Reissue>>,
     broker: Arc<Mutex<Option<BrokerSession>>>,
     monitor: Arc<Mutex<Option<crate::monitoring::Monitor>>>,
+    /// The source of [`kt_reader`](Self::kt_reader), and the route it was made for.
+    kt_reader: Arc<Mutex<Option<(RemoteRoute, rtk_sdk::KtSource)>>>,
     keystore: Option<Arc<FileKeyStore>>,
-    pub(crate) identity_authority: Arc<
-        tokio::sync::OnceCell<(
-            Arc<crate::identity_authority::LocalAuthority>,
-            Arc<SigningKey>,
-        )>,
-    >,
+    /// The operator-provisioned WASM extensions of this endpoint, if any (PRD §16).
+    extensions: Option<Arc<crate::extension::Extensions>>,
+    #[cfg(all(unix, feature = "calls"))]
+    calls: Arc<tokio::sync::OnceCell<crate::calls::CallDriver>>,
+    /// The operations of those extensions, which provisioning them allows.
+    provisioned_operations: BTreeSet<String>,
+    policy_keys: Arc<Mutex<Option<Arc<FileKeyStore>>>>,
+    /// Held while a bridge's own space is made or read ([`Self::own_space`]).
+    own_space: Arc<Mutex<()>>,
+    /// The custodian that stands apart from this endpoint, in a system install or on another
+    /// machine, whose key and conformance the
+    /// identity maintenance publishes (§4.1, §25 F2).
+    #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+    custodian: Arc<std::sync::OnceLock<crate::custody::Separated>>,
+    /// Whether this runtime belongs to an installed service (§17.5): its own, or that of an agent
+    /// the service made. Whoever calls it has a credential the operator's agents hold too.
+    installed: bool,
+    pub(crate) identity_authority: Arc<Mutex<AuthorityInUse>>,
+    /// Held while a device is removed from this principal.
+    pub(crate) removals: Arc<Mutex<()>>,
 }
 
 /// Public, non-secret identity material used to provision a pinned standalone broker.
@@ -75,19 +100,93 @@ pub struct PublicBootstrap {
     pub anchor: rtk_sdk::local_broker::TrustAnchor,
 }
 
-/// Operator-provisioned remote broker trust. It contains no private key or credential value.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoteBrokerProvision {
-    /// Exact WSS endpoint, including `/v1/ws`.
-    pub endpoint: String,
-    /// DER-encoded private-CA certificate for the broker listener.
-    pub ca: Vec<u8>,
-    /// Pinned broker signing key.
-    pub broker: rtk_crypto::VerifyingKey,
-    /// The org anchor that authenticates this endpoint.
-    pub anchor: rtk_sdk::local_broker::TrustAnchor,
-    /// Operator-approved addresses for the exact origin.
-    pub addresses: Vec<IpAddr>,
+pub use rtk_sdk::provision::RemoteBrokerProvision;
+
+/// How long after a failed read of the authority feeds the next one is tried.
+const AUTHORITY_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+/// How often an attached device asks its broker for changes of the org's root.
+const ORG_ROOT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long after asking the partner orgs' servers they are asked again at the earliest.
+const PARTNER_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+/// How often it reads the logs of the partner orgs it shares a space with.
+const PARTNER_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often it looks for messages that time alone made due.
+const REQUEST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The attached standalone broker, and how this session reaches it.
+#[derive(Clone)]
+struct RemoteRoute {
+    endpoint: String,
+    /// The authority of its certificate. Empty: the public web roots.
+    ca: Vec<u8>,
+    /// Where it answers: the operator's addresses, or the one found on the LAN (§5.1). Empty: the
+    /// public addresses its name resolves to.
+    addresses: Vec<IpAddr>,
+    identity: Option<Arc<rtk_net::tls::TlsIdentity>>,
+}
+impl RemoteRoute {
+    /// Whether a network made for this route serves `other`.
+    fn same(&self, other: &Self) -> bool {
+        let identity = |route: &Self| route.identity.as_ref().map(Arc::as_ptr);
+        self.endpoint == other.endpoint
+            && self.ca == other.ca
+            && self.addresses == other.addresses
+            && identity(self) == identity(other)
+    }
+
+    /// The broker's HTTPS origin.
+    fn origin(&self) -> Result<String> {
+        Ok(rtk_net::Destination::parse(&self.endpoint)
+            .map_err(domain)?
+            .origin()
+            .as_str()
+            .replacen("wss://", "https://", 1))
+    }
+
+    /// A network that reaches the broker at `origin` over its pinned trust, and no other.
+    fn network(self, origin: &rtk_net::Destination) -> Result<rtk_net::Network> {
+        pinned_network(origin, self.ca, self.addresses, self.identity.as_deref())
+    }
+}
+
+/// How the provisioned broker is reached now: at the operator's addresses, or where it is found on
+/// the LAN (§5.1).
+async fn provisioned_route(
+    provision: RemoteBrokerProvision,
+    lan: Option<&crate::lan::Lan>,
+) -> Result<RemoteRoute> {
+    let destination = rtk_net::Destination::parse(&provision.endpoint).map_err(domain)?;
+    let mut route = RemoteRoute {
+        endpoint: provision.endpoint,
+        ca: provision.ca,
+        addresses: provision.addresses,
+        identity: lan.and_then(crate::lan::Lan::identity),
+    };
+    // One found on the LAN is known by the operator's own authority alone.
+    if let Some(lan) = lan
+        && !route.ca.is_empty()
+    {
+        match lan.find(&destination, &route.ca).await {
+            Ok(Some(addresses)) => route.addresses = addresses,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(outcome = %error.outcome(), "LAN discovery failed; using the provisioned addresses");
+            }
+        }
+    }
+    Ok(route)
+}
+
+/// The broker of this installation: its directory and the loopback port it listens on.
+#[derive(Clone)]
+struct LocalBroker {
+    directory: PathBuf,
+    port: u16,
+}
+impl LocalBroker {
+    fn origin(&self) -> String {
+        format!("https://127.0.0.1:{}", self.port)
+    }
 }
 
 /// The session and child have the same owner. A failed startup, cancelled `up`, or the last
@@ -95,8 +194,139 @@ pub struct RemoteBrokerProvision {
 struct BrokerSession {
     client: Arc<rtk_sdk::BrokerClient>,
     child: Option<std::process::Child>,
-    port: Option<u16>,
-    remote: Option<String>,
+    local: Option<LocalBroker>,
+    remote: Option<RemoteRoute>,
+    /// The action-time checks of links and the screening of drop-box deposits (§13.8), which
+    /// run for as long as the session does.
+    _links: tokio_util::task::AbortOnDropHandle<()>,
+    /// Follows the servers and the logs of partner orgs (§18.1). One that is slow or away holds up
+    /// its own spaces and nothing else.
+    _partners: tokio_util::task::AbortOnDropHandle<()>,
+}
+impl BrokerSession {
+    fn new(
+        endpoint: &Endpoint,
+        client: Arc<rtk_sdk::BrokerClient>,
+        child: Option<std::process::Child>,
+        local: Option<LocalBroker>,
+        remote: Option<RemoteRoute>,
+    ) -> Self {
+        let mut changes = endpoint.changes();
+        let worker = Arc::downgrade(&client);
+        let follow = endpoint.clone();
+        let mut roots: Option<tokio::time::Instant> = None;
+        let mut requests: Option<tokio::time::Instant> = None;
+        let mut authority: Option<tokio::time::Instant> = None;
+        let links = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    result = changes.changed() => if result.is_err() { break; }
+                }
+                let Some(client) = worker.upgrade() else {
+                    break;
+                };
+                if let Err(error) = client.enforce_links().await {
+                    tracing::debug!(outcome = %error.outcome(), "link enforcement deferred");
+                }
+                if let Err(error) = client.drive_deposits().await {
+                    tracing::debug!(outcome = %error.outcome(), "drop box duties deferred");
+                }
+                if client.connected(std::time::Duration::ZERO).await.is_ok()
+                    && let Err(error) = client.burn_copies().await
+                {
+                    tracing::debug!(outcome = %error.outcome(), "copies of burned messages stay for now");
+                }
+                if client.connected(std::time::Duration::ZERO).await.is_ok()
+                    && let Err(error) = follow.flush_blob_deletions(client.as_ref(), 32).await
+                {
+                    tracing::debug!(outcome = %error.outcome(), "attachments of burned messages stay for now");
+                }
+                if requests.is_none_or(|settled| settled.elapsed() >= REQUEST_INTERVAL) {
+                    requests = Some(tokio::time::Instant::now());
+                    if let Err(error) = follow.settle_due_burns().await {
+                        tracing::debug!(outcome = %error.outcome(), "messages whose time came stay for now");
+                    }
+                }
+                // Whatever starts an effect or lets somebody in needs current authority (§5.1). One
+                // that was read at the start would be too old after five quiet minutes.
+                if authority.is_none_or(|read| read.elapsed() >= AUTHORITY_RETRY)
+                    && client.connected(std::time::Duration::ZERO).await.is_ok()
+                    && follow.authority_due().await.unwrap_or(false)
+                {
+                    authority = Some(tokio::time::Instant::now());
+                    if let Err(error) = client.refresh_authority().await {
+                        tracing::debug!(outcome = %error.outcome(), "current authority was not read");
+                    }
+                }
+                // A device that shares no space with whoever changed the org's root learns of it
+                // here (§18.6).
+                if roots.is_none_or(|read| read.elapsed() >= ORG_ROOT_INTERVAL)
+                    && client.connected(std::time::Duration::ZERO).await.is_ok()
+                {
+                    roots = Some(tokio::time::Instant::now());
+                    if let Err(error) = follow.sync_org_roots(&client).await {
+                        tracing::debug!(outcome = %error.outcome(), "the org's root was not read");
+                    }
+                }
+            }
+        });
+        let partners = tokio::spawn(with_partners(endpoint.clone(), Arc::downgrade(&client)));
+        Self {
+            _links: tokio_util::task::AbortOnDropHandle::new(links),
+            _partners: tokio_util::task::AbortOnDropHandle::new(partners),
+            client,
+            child,
+            local,
+            remote,
+        }
+    }
+}
+
+/// Follow the servers of the partner orgs whose spaces this endpoint is in, as soon as something of
+/// one is due, and read the logs of the orgs it shares spaces with, until `client` is gone.
+async fn with_partners(endpoint: Endpoint, client: std::sync::Weak<rtk_sdk::BrokerClient>) {
+    let servers = async {
+        let mut changes = endpoint.changes();
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut asked: Option<tokio::time::Instant> = None;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                result = changes.changed() => if result.is_err() { break; }
+            }
+            let Some(client) = client.upgrade() else {
+                break;
+            };
+            // The home server relays the questions.
+            if asked.is_none_or(|asked| asked.elapsed() >= PARTNER_RETRY)
+                && client.connected(std::time::Duration::ZERO).await.is_ok()
+                && endpoint.partners_due().await.unwrap_or(false)
+            {
+                if let Err(error) = client.follow_partners().await {
+                    tracing::debug!(outcome = %error.outcome(), "the partners' servers were not followed");
+                }
+                asked = Some(tokio::time::Instant::now());
+            }
+        }
+    };
+    let logs = async {
+        let mut tick = tokio::time::interval(PARTNER_LOG_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            if let Err(error) = endpoint.refresh_partner_logs().await {
+                tracing::debug!(outcome = %error.outcome(), "the partners' logs were not read");
+            }
+        }
+    };
+    tokio::select! {
+        () = servers => {}
+        () = logs => {}
+    }
 }
 impl Drop for BrokerSession {
     fn drop(&mut self) {
@@ -107,29 +337,109 @@ impl Drop for BrokerSession {
     }
 }
 
-impl EndpointRuntime {
-    /// Open or create the endpoint in `state_dir`, then ensure a local agent identity exists.
-    pub async fn open(state_dir: &Path) -> Result<Self> {
-        let monitoring = crate::monitoring::load(state_dir)?;
-        std::fs::create_dir_all(state_dir)?;
-        let key_dir = state_dir.join("endpoint");
-        rtk_ipc::ensure_secure_socket_dir(&key_dir)?;
-        let machine = MachineId::detect().map_err(domain)?;
-        let machine_key =
-            MachineKey::load_or_create(&key_dir.join("machine.key")).map_err(domain)?;
-        let key_file = key_dir.join("keys.rce");
-        let keystore = if key_file.exists() {
-            FileKeyStore::open(&key_file, Unlock::MachineKey(&machine_key), &machine)
-        } else {
-            FileKeyStore::create(
-                &key_file,
-                Unlock::MachineKey(&machine_key),
-                Default::default(),
-                &machine,
-            )
+/// Who the endpoint is when it first enrolls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnrollAs {
+    /// A local agent whose keys it holds itself.
+    Agent,
+    /// The person who founds the installation (PRD §4.2, "One command, locally"). They are the
+    /// org's identity authority here, so there is nobody else to authenticate to; a person who
+    /// joins somebody else's org enrolls with a ticket and a passkey instead.
+    Person,
+    /// A bridge: a service whose device keys a named operator holds (PRD §17.6, §4.1), so it can
+    /// never be a member of a direct or note-to-self space.
+    Bridge(rtk_types::OperatingParty),
+}
+impl EnrollAs {
+    fn kind(&self) -> PrincipalKind {
+        match self {
+            Self::Agent => PrincipalKind::Agent,
+            Self::Person => PrincipalKind::Human,
+            Self::Bridge(_) => PrincipalKind::Service,
         }
-        .map_err(domain)?;
-        let keystore = Arc::new(keystore);
+    }
+    fn key_custody(&self) -> KeyCustody {
+        match self {
+            Self::Agent | Self::Person => KeyCustody::PrincipalHeld,
+            Self::Bridge(operator) => KeyCustody::OperatedBy(operator.clone()),
+        }
+    }
+    /// Whether an identity another organization made for this device is the one it asked for: a
+    /// bridge takes only one that tells every member who operates it (§17.6).
+    pub(crate) fn accepts(&self, kind: PrincipalKind, custody: &KeyCustody) -> bool {
+        kind == self.kind() && (!matches!(self, Self::Bridge(_)) || *custody == self.key_custody())
+    }
+    /// Who a daemon is whose state already belongs to `identity`, when it is started as `asked`, or
+    /// only opened. What a daemon may do follows from this (a bridge's secrets have bound uses alone,
+    /// §17.5), so the command that starts it does not decide it.
+    fn standing(asked: Option<&Self>, identity: &Identity) -> Result<Self> {
+        let kind = identity.credential.statement.kind;
+        let custody = &identity.certificate.statement.key_custody;
+        // Every service is one an operator holds the keys of.
+        let bridge = kind == PrincipalKind::Service;
+        match asked {
+            Some(Self::Agent | Self::Person) if bridge => Err(Error::denied(
+                "this state directory belongs to a bridge: start its installed service, or `head -c 32 /dev/urandom | rtkd bridge PLATFORM --state-dir DIRECTORY --config FILE --token-stdin`",
+            )),
+            Some(Self::Bridge(_)) if !bridge => Err(Error::denied(
+                "this state directory belongs to an endpoint that is no bridge: start it with `rtk daemon run`, and give the bridge a new state directory",
+            )),
+            Some(Self::Person) if kind != PrincipalKind::Human => Err(Error::denied(
+                "this installation already belongs to an agent: a person starts with a new state directory",
+            )),
+            Some(asked) => match (asked, custody) {
+                // Everybody in its spaces is told the certified name (§17.6).
+                (Self::Bridge(named), KeyCustody::OperatedBy(certified)) if named != certified => {
+                    Err(Error::Explained {
+                        outcome: Outcome::PolicyDenied,
+                        reason: format!(
+                            "this bridge is certified as operated by `{certified}`, and its configuration names the operator `{named}`: name `{certified}` there, or give the bridge of `{named}` a new state directory"
+                        ),
+                    })
+                }
+                _ => Ok(asked.clone()),
+            },
+            None => Ok(match custody {
+                KeyCustody::OperatedBy(operator) if bridge => Self::Bridge(operator.clone()),
+                _ => Self::Agent,
+            }),
+        }
+    }
+}
+
+impl EndpointRuntime {
+    /// Open the endpoint in `state_dir` as whoever it belongs to, or create a local agent's.
+    pub async fn open(state_dir: &Path) -> Result<Self> {
+        Self::open_or_enroll(state_dir, None, Arc::new(rtk_env::SystemClock)).await
+    }
+
+    /// As [`Self::open_at`], by the clock of this machine.
+    pub async fn open_as(state_dir: &Path, who: &EnrollAs) -> Result<Self> {
+        Self::open_at(state_dir, who, Arc::new(rtk_env::SystemClock)).await
+    }
+
+    /// As [`Self::open`], enrolling as `who` on first use. An identity that already exists
+    /// is never changed by a later call, except that what certifies it is renewed when that is
+    /// due; one that `who` cannot be is refused. `clock` tells the time to everything this endpoint
+    /// decides.
+    pub async fn open_at(state_dir: &Path, who: &EnrollAs, clock: Arc<dyn Clock>) -> Result<Self> {
+        Self::open_or_enroll(state_dir, Some(who), clock).await
+    }
+
+    async fn open_or_enroll(
+        state_dir: &Path,
+        asked: Option<&EnrollAs>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self> {
+        #[cfg(any(unix, windows))]
+        crate::server::require_original(state_dir)?;
+        let monitoring = crate::monitoring::load(state_dir)?;
+        #[cfg(windows)]
+        rtk_ipc::ensure_secure_socket_dir(state_dir)?;
+        #[cfg(unix)]
+        std::fs::create_dir_all(state_dir)?;
+        let keystore = open_keystore(state_dir)?;
+        let replaced = crate::founded_root::FoundedRoot::settle(&keystore, state_dir)?.map(|r| r.0);
         let root = signing_key(keystore.as_ref(), ROOT_KEY, KeyClass::OrgRoot)?;
         let authority = signing_key(
             keystore.as_ref(),
@@ -137,23 +447,8 @@ impl EndpointRuntime {
             KeyClass::IdentityAuthority,
         )?;
         let release = signing_key(keystore.as_ref(), RELEASE_KEY, KeyClass::ReleaseSigner)?;
-        let working_controller =
-            signing_key(keystore.as_ref(), CONTROLLER_KEY, KeyClass::Controller)?;
-        let recovery_controller = signing_key(
-            keystore.as_ref(),
-            RECOVERY_CONTROLLER_KEY,
-            KeyClass::Controller,
-        )?;
         let org = load_org(&state_dir.join(ORG_FILE))?;
-        let now = rtk_env::SystemClock.now();
-        let clock: Arc<dyn rtk_env::Clock> = Arc::new(rtk_env::SystemClock);
-        let pool = Arc::new(
-            ComputePool::new(
-                NonZeroUsize::new(2).ok_or_else(|| Error::malformed("compute workers"))?,
-                NonZeroUsize::new(64).ok_or_else(|| Error::malformed("compute queue"))?,
-            )
-            .map_err(domain)?,
-        );
+        let now = clock.now();
         let authority_certificate = IdentityAuthorityKeyCertificate::sign(
             org,
             authority.verifying_key(),
@@ -161,43 +456,103 @@ impl EndpointRuntime {
                 now.as_millis()
                     .saturating_sub(DurationMs::from_hours(1).as_millis()),
             ),
-            now.saturating_add(DurationMs::from_days(30)),
+            now.saturating_add(rtk_identity::CREDENTIAL_LIFETIME),
             &root,
         )
         .map_err(domain)?;
+        let broker = state_dir.join("broker");
         let local_trust = TrustAnchors {
-            kt: monitoring
-                .as_ref()
-                .map_or_else(local_kt_trust, |config| config.kt.clone()),
-            org_roots: vec![OrgRoot::new(org, root.verifying_key())],
-            broker: rtk_sdk::local_broker::key(&state_dir.join("broker")).map_err(domain)?,
+            kt: match &monitoring {
+                Some(config) => config.kt.clone(),
+                None => rtk_sdk::local_broker::kt_trust(&broker)
+                    .map_err(|error| assembly(error, BROKER_KEYS))?,
+            },
+            org_roots: vec![match &replaced {
+                Some(replaced) => replaced.anchor.org_root().map_err(domain)?,
+                None => OrgRoot::new(org, root.verifying_key()),
+            }],
+            broker: rtk_sdk::local_broker::key(&broker)
+                .map_err(|error| assembly(error, BROKER_KEYS))?,
             release_signers: vec![release.verifying_key()],
         };
         let remote = load_remote_provision(state_dir)?;
+        let pins = state_dir.join("kt-trust.rce");
+        let log_pins = if remote.is_some() && pins.try_exists()? {
+            let kt = crate::read_trust_bundle(&pins)
+                .map_err(|o| Error::refused(o, "enrollment KT pins"))?;
+            if monitoring.as_ref().is_some_and(|config| config.kt != kt) {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "conflicting remote KT pins",
+                ));
+            }
+            Some(kt)
+        } else {
+            None
+        };
+        let provision_root = remote
+            .as_ref()
+            .map(|provision| provision.anchor.org_root())
+            .transpose()
+            .map_err(domain)?;
         let trust = remote.as_ref().map_or_else(
             || local_trust.clone(),
             |provision| TrustAnchors {
-                kt: local_trust.kt.clone(),
-                org_roots: vec![OrgRoot::new(provision.anchor.org, provision.anchor.root)],
+                kt: log_pins.as_ref().unwrap_or(&local_trust.kt).clone(),
+                org_roots: provision_root.clone().into_iter().collect(),
                 broker: provision.broker,
                 release_signers: local_trust.release_signers.clone(),
             },
         );
-        let endpoint = Endpoint::open_or_create(
-            EndpointStore::open(state_dir.join("endpoint.db")).map_err(domain)?,
-            EndpointConfig {
-                keystore: keystore.clone(),
-                clock,
-                rng: Box::new(OsRng),
-                pool,
-                profiles: approved_profiles(&release)?,
-                trust,
-                operations: OperationRegistry::core(),
-                wake: rtk_sdk::WakeLimits::default(),
-            },
+        // Extension operations are registered with the rights, effect class and approval
+        // requirement of their signed manifests before the registry is fixed (PRD §6.4, §16.4).
+        let catalog = crate::extension::Catalog::load(state_dir)?;
+        let mut operations = builtin_operations()?;
+        if let Some(catalog) = &catalog {
+            catalog.register_operations(&mut operations)?;
+        }
+        let endpoint = open_endpoint(
+            state_dir,
+            &keystore,
+            &release,
+            trust.clone(),
+            operations,
+            clock,
         )
-        .await
-        .map_err(domain)?;
+        .await?;
+        let who = match endpoint.identity().await {
+            Ok(identity) => EnrollAs::standing(asked, &identity)?,
+            // Nobody yet. Any other fault leaves open whose state this is.
+            Err(error) if error.outcome() == Outcome::NotAdmitted => {
+                asked.cloned().unwrap_or(EnrollAs::Agent)
+            }
+            Err(error) => return Err(Error::refused(error.outcome(), "endpoint identity")),
+        };
+        // A root somebody replaced: the credentials signed again come with it.
+        let reissued = match (&replaced, &remote) {
+            (Some(replaced), _) => Some(replaced.clone()),
+            (None, Some(provision)) => crate::org_root::pinned(state_dir, provision.anchor.root)?,
+            (None, None) => None,
+        };
+        if let Some(reissued) = &reissued
+            && endpoint.identity().await.is_ok()
+        {
+            match crate::founded_root::take_on(&endpoint, reissued).await {
+                Ok(()) => crate::org_root::taken_on(state_dir)?,
+                Err(error) => {
+                    tracing::warn!(target: "rtk_service", %error, "the org's replaced root names no credential for this device");
+                }
+            }
+        }
+        let partners = crate::partners::installed(state_dir);
+        crate::partners::trust(&endpoint, partners.clone()).await?;
+        // A device brings controller keys to its first enrollment. Afterwards it makes none: those
+        // its principal's set names may be on another device (§12.9).
+        if endpoint.identity().await.is_err() {
+            for name in crate::second_device::CONTROLLER_KEYS {
+                signing_key(keystore.as_ref(), name, KeyClass::Controller)?;
+            }
+        }
         // A device provisioned for a remote org holds that org's public trust, not its keys: it
         // waits to be enrolled there (a ticket, a link, a recovery) instead of enrolling itself.
         let own_org = remote
@@ -217,49 +572,51 @@ impl EndpointRuntime {
                 now,
                 &mut OsRng,
             )
-            .map_err(domain)?;
-            let proof = endpoint.enrollment_proof(&ticket, &token).map_err(domain)?;
-            let claim = ticket.redeem(&token, &proof, now).map_err(domain)?;
+            .map_err(first_identity)?;
+            let proof = endpoint
+                .enrollment_proof(&ticket, &token)
+                .map_err(first_identity)?;
+            let claim = ticket.redeem(&token, &proof, now).map_err(first_identity)?;
             let certificate = ticket
                 .certificate_template(
                     &claim,
                     principal,
                     ClientClass::Native,
-                    KeyCustody::PrincipalHeld,
+                    who.key_custody(),
                     now,
                     Some(endpoint.device()),
                 )
-                .map_err(domain)?;
-            let certificate = endpoint.certify_device(certificate).await.map_err(domain)?;
+                .map_err(first_identity)?;
+            let certificate = endpoint
+                .certify_device(certificate)
+                .await
+                .map_err(first_identity)?;
+            let controllers = crate::second_device::CONTROLLER_KEYS
+                .iter()
+                .map(|name| {
+                    signing_key(keystore.as_ref(), name, KeyClass::Controller)
+                        .map(|key| rtk_proto::KeyMaterial::Ed25519(key.verifying_key()))
+                })
+                .collect::<Result<Vec<_>>>()?;
             let credential = Signed::sign(
                 PrincipalCredential {
                     principal_id: principal,
-                    kind: PrincipalKind::Agent,
+                    kind: who.kind(),
                     org,
                     handle: None,
                     controller_set: Some(
-                        rtk_proto::ControllerSet::new(
-                            1,
-                            vec![
-                                rtk_proto::KeyMaterial::Ed25519(working_controller.verifying_key()),
-                                rtk_proto::KeyMaterial::Ed25519(
-                                    recovery_controller.verifying_key(),
-                                ),
-                            ],
-                            1,
-                            2,
-                        )
-                        .map_err(domain)?,
+                        rtk_proto::ControllerSet::new(1, controllers, 1, 2)
+                            .map_err(first_identity)?,
                     ),
                     issued_at: Timestamp::from_millis(
                         now.as_millis()
                             .saturating_sub(DurationMs::from_secs(1).as_millis()),
                     ),
-                    expiry: now.saturating_add(DurationMs::from_days(30)),
+                    expiry: now.saturating_add(rtk_identity::CREDENTIAL_LIFETIME),
                 },
                 &authority,
             )
-            .map_err(domain)?;
+            .map_err(first_identity)?;
             endpoint
                 .install_identity(Identity {
                     certificate: certificate.clone(),
@@ -268,28 +625,11 @@ impl EndpointRuntime {
                     authority: authority_certificate,
                 })
                 .await
-                .map_err(domain)?;
+                .map_err(first_identity)?;
         }
         let bootstrap_root = remote
             .as_ref()
             .map_or(root.verifying_key(), |provision| provision.anchor.root);
-        if let Ok(identity) = endpoint.identity().await {
-            let bootstrap = PublicBootstrap {
-                identity: identity.clone(),
-                anchor: rtk_sdk::local_broker::TrustAnchor {
-                    org: identity.credential.statement.org,
-                    root: bootstrap_root,
-                    authorities: vec![identity.authority.clone()],
-                    namespace: None,
-                    probationary: false,
-                },
-            };
-            std::fs::write(
-                state_dir.join("endpoint-bootstrap.rce"),
-                rtk_codec::to_vec(&bootstrap)
-                    .map_err(|_| Error::malformed("endpoint bootstrap"))?,
-            )?;
-        }
         let mut runtime = Self::from_endpoint(
             endpoint,
             release,
@@ -299,6 +639,36 @@ impl EndpointRuntime {
         )
         .await?;
         runtime.keystore = Some(keystore);
+        runtime.enrolls_as = who;
+        runtime.trust = Some(trust);
+        runtime.partners = partners;
+        runtime.replaced = replaced.map(Arc::new);
+        // What cannot be renewed leaves the daemon able to open and say so.
+        if let Err(error) = crate::renewal::renew_own(&runtime).await {
+            tracing::warn!(outcome = %error.outcome(), "this installation's own credential was not renewed");
+        }
+        if let Some(catalog) = catalog {
+            // Provisioning a module is the operator's decision that this endpoint executes
+            // its operations and accepts the grants of its capabilities.
+            runtime.provisioned_operations = catalog.dispatchable_operations();
+            runtime
+                .endpoint
+                .allow_operations(runtime.provisioned_operations.clone())
+                .await
+                .map_err(domain)?;
+            runtime.extensions = Some(Arc::new(crate::extension::Extensions::new(
+                catalog,
+                std::env::current_exe()?,
+                state_dir.to_owned(),
+            )?));
+        }
+        if let Ok(identity) = runtime.endpoint.identity().await {
+            runtime.save_bootstrap(identity)?;
+        }
+        // Only a daemon with another org's broker and log pinned enrolls there.
+        if log_pins.is_some() && !own_org {
+            runtime.enrollment = remote.map(Arc::new);
+        }
         if let Some(config) = monitoring {
             *runtime.monitor.lock().await = Some(crate::monitoring::Monitor::start(
                 runtime.endpoint.clone(),
@@ -317,7 +687,8 @@ impl EndpointRuntime {
         state_dir: PathBuf,
         client: Option<Arc<rtk_sdk::BrokerClient>>,
     ) -> Result<Self> {
-        // Before its enrollment a device stands for no principal; this placeholder names none.
+        // The provisional ID binds a headless request to this device across restarts.
+        // It represents no admitted principal until the SDK installs the certificate.
         let principal = match endpoint.identity().await {
             Ok(identity) => identity.certificate.statement.principal,
             Err(_) => PrincipalId::from_bytes(
@@ -328,29 +699,315 @@ impl EndpointRuntime {
                     .map_err(|_| Error::malformed("principal id"))?,
             ),
         };
+        // A client of a standalone broker reaches it as its provisioning says.
+        let remote = load_remote_provision(&state_dir)?.map(|provision| RemoteRoute {
+            endpoint: provision.endpoint,
+            ca: provision.ca,
+            addresses: provision.addresses,
+            identity: None,
+        });
+        let session =
+            client.map(|client| BrokerSession::new(&endpoint, client, None, None, remote));
         Ok(Self {
             principal,
+            enrollment: None,
+            enrolls_as: EnrollAs::Agent,
             device: endpoint.device(),
             endpoint,
             release,
             state_dir,
             root,
-            broker: Arc::new(Mutex::new(client.map(|client| BrokerSession {
-                client,
-                child: None,
-                port: None,
-                remote: None,
-            }))),
+            trust: None,
+            partners: None,
+            replaced: None,
+            broker: Arc::new(Mutex::new(session)),
             keystore: None,
+            extensions: None,
+            #[cfg(all(unix, feature = "calls"))]
+            calls: Default::default(),
+            provisioned_operations: BTreeSet::new(),
+            policy_keys: Default::default(),
+            own_space: Default::default(),
+            #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+            custodian: Default::default(),
+            installed: false,
             monitor: Default::default(),
+            kt_reader: Default::default(),
             identity_authority: Default::default(),
+            removals: Default::default(),
         })
+    }
+
+    /// What a device needs to belong to this principal beside its keys: the attached broker's
+    /// public address and trust, and the org's anchor. A second device that only confirms
+    /// decisions keeps it as its trust and connects to nothing.
+    pub(crate) async fn broker_provision(&self) -> Result<RemoteBrokerProvision> {
+        if let Some(provision) = load_remote_provision(&self.state_dir)? {
+            return Ok(provision);
+        }
+        let (origin, route) = self.broker_route().await?;
+        Ok(RemoteBrokerProvision {
+            endpoint: format!("{}/v1/ws", origin.replacen("https://", "wss://", 1)),
+            ca: route.ca,
+            broker: rtk_sdk::local_broker::key(&self.state_dir.join("broker")).map_err(domain)?,
+            anchor: self.broker_anchor().await?,
+            addresses: route.addresses,
+        })
+    }
+
+    /// Publish `custodian` as this device's from now on.
+    #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+    pub fn with_custodian(self, custodian: crate::custody::Separated) -> Self {
+        #[cfg(target_os = "linux")]
+        let installed = matches!(custodian, crate::custody::Separated::Service(_));
+        #[cfg(not(target_os = "linux"))]
+        let installed = false;
+        // A runtime has one custodian for its life.
+        let _ = self.custodian.set(custodian);
+        Self {
+            installed: self.installed || installed,
+            ..self
+        }
+    }
+    /// The custodian of the system install this daemon belongs to, if it does.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn installed_custodian(&self) -> Option<&Arc<crate::custody::ServicePeer>> {
+        match self.custodian.get() {
+            Some(crate::custody::Separated::Service(peer)) => Some(peer),
+            _ => None,
+        }
+    }
+    #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+    pub(crate) fn separated_custodian(&self) -> Option<&crate::custody::Separated> {
+        self.custodian.get()
+    }
+    /// Whether this is a runtime of an installed service, where nobody's own word is worth more than
+    /// their agents' and what a person decides needs root or their own device.
+    pub(crate) fn is_installed(&self) -> bool {
+        self.installed
+    }
+    /// The remote broker this daemon attaches to, if any: the one its configuration names, or
+    /// the one an installed service's administrator provisioned for it.
+    pub fn remote_broker(&self, config: &crate::config::DaemonConfig) -> Result<Option<String>> {
+        if let Some(configured) = config.broker_endpoint() {
+            return Ok(Some(configured.to_owned()));
+        }
+        #[cfg(target_os = "linux")]
+        if self.installed_custodian().is_some() {
+            return Ok(load_remote_provision(&self.state_dir)?.map(|provision| provision.endpoint));
+        }
+        Ok(None)
+    }
+
+    /// The remote broker of this installation for a further agent of it, whether `config` names it
+    /// or not: the one the present session goes to, or, before there is a session after a start,
+    /// the one this installation is provisioned for.
+    pub(crate) async fn installed_remote(
+        &self,
+        config: &crate::config::DaemonConfig,
+    ) -> Result<Option<String>> {
+        let session = self.broker.lock().await;
+        let attached = session.is_some();
+        let route = session.as_ref().and_then(|session| session.remote.as_ref());
+        if let Some(route) = route {
+            return Ok(Some(route.endpoint.clone()));
+        }
+        drop(session);
+        match self.remote_broker(config)? {
+            None if !attached => {
+                Ok(load_remote_provision(&self.state_dir)?.map(|provision| provision.endpoint))
+            }
+            configured => Ok(configured),
+        }
+    }
+
+    /// Attach an installed service to the remote broker its administrator provisioned, at every
+    /// start and without a session behind it, trying again until it can or `stop` is cancelled;
+    /// the broker client then keeps the session. The custodian's class waits for this
+    /// principal's KT entry, so the identity is maintained at once.
+    #[cfg(target_os = "linux")]
+    pub async fn attach_provisioned(&self, stop: tokio_util::sync::CancellationToken) {
+        let mut wait = std::time::Duration::from_secs(1);
+        loop {
+            let attached = match load_remote_provision(&self.state_dir) {
+                Ok(Some(remote)) => self.start_remote_broker(&remote.endpoint).await,
+                // An embedded broker was resumed, or waits for the operator's `rtk up`.
+                Ok(None) => {
+                    let _ = crate::identity::maintain(self).await;
+                    return;
+                }
+                Err(error) => Err(error),
+            };
+            match attached {
+                Ok(()) => match crate::identity::maintain(self).await {
+                    Ok(_) => return,
+                    Err(error) => {
+                        tracing::warn!(target: "rtk_service", %error, "identity publication; trying again");
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(target: "rtk_service", %error, "broker attachment; trying again");
+                }
+            }
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(wait) => {}
+            }
+            wait = (wait * 2).min(std::time::Duration::from_secs(60));
+        }
+    }
+
+    /// This runtime with the key store its bridge signer is kept in. A runtime assembled around
+    /// an existing endpoint has none until it is given one.
+    pub fn with_key_store(mut self, keystore: Arc<FileKeyStore>) -> Self {
+        self.keystore = Some(keystore);
+        self
+    }
+
+    /// The key a bridge signs its inbound handoffs with. It is made once and kept in the key
+    /// store, because the endpoint binds an attachment's route to it and cannot rebind it.
+    pub fn bridge_signer(&self) -> Result<Arc<SigningKey>> {
+        let store = self
+            .keystore
+            .as_ref()
+            .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "endpoint key store"))?;
+        Ok(Arc::new(signing_key(
+            store.as_ref(),
+            "bridge-ingest-signer",
+            KeyClass::Device,
+        )?))
+    }
+
+    /// PRD §§4.4 and 7.11. Like the endpoint keys, the separate policy store
+    /// is unlocked once per installation and shared only by that runtime.
+    pub(crate) async fn policy_keys(&self, create: bool) -> Result<Arc<FileKeyStore>> {
+        let mut keys = self.policy_keys.clone().lock_owned().await;
+        if let Some(store) = keys.as_ref() {
+            return Ok(store.clone());
+        }
+        let dir = self.state_dir.join("secret-authority");
+        // Keep the guard through publication even when the initiating API
+        // call times out. The blocking open holds an exclusive file lock.
+        tokio::task::spawn_blocking(move || {
+            let store = crate::secret_state::open_keys(&dir, create)?;
+            *keys = Some(store.clone());
+            Ok(store)
+        })
+        .await
+        .map_err(|_| Error::refused(Outcome::Failed, "policy key store task"))?
     }
 
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
     }
+    /// Where this daemon reads key-transparency lookups of other principals: the provisioned
+    /// monitoring network and broker, when monitoring is configured (§7.6).
+    pub async fn kt_source(&self) -> Option<rtk_sdk::KtSource> {
+        self.monitor
+            .lock()
+            .await
+            .as_ref()
+            .map(crate::monitoring::Monitor::kt_source)
+    }
+
+    /// Where this daemon reads the KT entries of principals it never met: the provisioned
+    /// monitoring source, or else the attached broker's public surface. What either answers is
+    /// verified against the pinned log and witnesses.
+    pub(crate) async fn kt_reader(&self) -> Result<rtk_sdk::KtSource> {
+        if let Some(source) = self.kt_source().await {
+            return Ok(source);
+        }
+        let (broker, route) = self.broker_route().await?;
+        // It is asked for every few seconds, and a network brings a resolver and a TLS client.
+        let mut held = self.kt_reader.lock().await;
+        if let Some((made_for, source)) = &*held
+            && made_for.same(&route)
+        {
+            return Ok(source.clone());
+        }
+        let source = rtk_sdk::KtSource {
+            network: self.link_network(&broker).await?,
+            broker,
+        };
+        *held = Some((route, source.clone()));
+        Ok(source)
+    }
+
+    /// The revoked identifiers among those a received secret descends from (§4.7).
+    pub(crate) async fn revoked_among(
+        &self,
+        sources: Vec<(PrincipalId, Option<DeviceId>)>,
+    ) -> Result<Vec<Vec<u8>>> {
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.endpoint
+            .revoked_among(sources, self.kt_reader().await.ok().as_ref())
+            .await
+            .map_err(|error| Error::refused(error.outcome(), "the secret's sources"))
+    }
+
+    pub(crate) fn provisioned_operations(&self) -> BTreeSet<String> {
+        self.provisioned_operations.clone()
+    }
+
+    /// The controller key this installation holds in `set`, when one key may use it.
+    pub(crate) fn controller_for(
+        &self,
+        set: &rtk_proto::ControllerSet,
+    ) -> Result<Option<SigningKey>> {
+        let Some(keys) = self.keystore.as_ref().filter(|_| set.use_threshold() == 1) else {
+            return Ok(None);
+        };
+        let key = keys
+            .signing_key(crate::second_device::CONTROLLER_KEYS[0])
+            .map_err(domain)?;
+        Ok(key.filter(|key| {
+            set.keys()
+                .contains(&rtk_proto::KeyMaterial::Ed25519(key.verifying_key()))
+        }))
+    }
+
+    /// The extension service, when the operator provisioned modules for this endpoint.
+    pub fn extensions(&self) -> Result<&Arc<crate::extension::Extensions>> {
+        self.extensions.as_ref().ok_or_else(|| {
+            Error::refused(
+                rtk_types::Outcome::TargetUnavailable,
+                "no extension modules are provisioned",
+            )
+        })
+    }
+    /// The call driver, started with the daemon ([`resume_calls`]) or by the first call operation,
+    /// with the deployment's call provisioning. It runs until
+    /// [`stop_monitoring`](Self::stop_monitoring), or until the last handle of this endpoint goes,
+    /// which stops its processes without a word to anybody.
+    ///
+    /// [`resume_calls`]: crate::ops::DispatchContext::resume_calls
+    #[cfg(all(unix, feature = "calls"))]
+    pub async fn calls(
+        &self,
+        config: crate::config::CallConfig,
+    ) -> Result<&crate::calls::CallDriver> {
+        self.calls
+            .get_or_try_init(|| async {
+                // The driver lives in this endpoint's cell: its own handle must not hold the cell.
+                let runtime = Self {
+                    calls: Default::default(),
+                    ..self.clone()
+                };
+                crate::calls::CallDriver::start(runtime, config)
+            })
+            .await
+    }
     pub async fn stop_monitoring(&self) {
+        if let Some(extensions) = &self.extensions {
+            let client = self.sequencer().await.ok();
+            extensions.shutdown(&self.endpoint, client.as_deref()).await;
+        }
+        #[cfg(all(unix, feature = "calls"))]
+        if let Some(calls) = self.calls.get() {
+            calls.shutdown().await;
+        }
         if let Some(monitor) = self.monitor.lock().await.take() {
             monitor.shutdown().await;
         }
@@ -370,8 +1027,22 @@ impl EndpointRuntime {
             )
         })
     }
+    pub(crate) fn enrolls_as(&self) -> &EnrollAs {
+        &self.enrolls_as
+    }
+    pub(crate) fn enrollment(&self) -> Result<&RemoteBrokerProvision> {
+        self.enrollment.as_deref().ok_or_else(|| {
+            Error::refused(
+                Outcome::PolicyInputStale,
+                "remote broker and KT pins required",
+            )
+        })
+    }
     pub fn principal(&self) -> PrincipalId {
         self.principal
+    }
+    pub(crate) fn state_directory(&self) -> &Path {
+        &self.state_dir
     }
     pub fn device(&self) -> DeviceId {
         self.device
@@ -395,72 +1066,179 @@ impl EndpointRuntime {
         Ok(())
     }
 
+    pub(crate) fn save_bootstrap(&self, identity: Identity) -> Result<()> {
+        let bootstrap = PublicBootstrap {
+            anchor: self.anchor(&identity),
+            identity,
+        };
+        self.save_public(
+            "endpoint-bootstrap.rce",
+            &rtk_codec::to_vec(&bootstrap).map_err(|_| Error::malformed("endpoint bootstrap"))?,
+        )
+    }
+
+    pub(crate) fn remember_ticket(&self, reference: &str) -> Result<()> {
+        self.save_public("device-code-ticket", reference.as_bytes())
+    }
+
+    pub(crate) fn save_public(&self, file: &str, contents: &[u8]) -> Result<()> {
+        use std::io::Write;
+        let mut pending = tempfile::NamedTempFile::new_in(&self.state_dir)?;
+        pending.write_all(contents)?;
+        pending.as_file().sync_all()?;
+        pending
+            .persist(self.state_dir.join(file))
+            .map_err(|e| e.error)?;
+        Ok(())
+    }
+
     /// Public local enrollment trust for a broker role; no endpoint key material is shared.
     pub async fn broker_anchor(&self) -> Result<rtk_sdk::local_broker::TrustAnchor> {
         let identity = self.endpoint.identity().await.map_err(domain)?;
-        Ok(rtk_sdk::local_broker::TrustAnchor {
+        Ok(self.anchor(&identity))
+    }
+
+    fn anchor(&self, identity: &Identity) -> rtk_sdk::local_broker::TrustAnchor {
+        if let Some(replaced) = &self.replaced {
+            return rtk_sdk::local_broker::TrustAnchor {
+                authorities: vec![identity.authority.clone()],
+                ..replaced.anchor.clone()
+            };
+        }
+        rtk_sdk::local_broker::TrustAnchor {
             org: identity.credential.statement.org,
             root: self.root,
-            authorities: vec![identity.authority],
+            authorities: vec![identity.authority.clone()],
             namespace: None,
             probationary: false,
-        })
+            generation: 0,
+            signers: None,
+        }
     }
 
     /// Public HTTPS origin of the attached sequencer, for its static locator pages.
     pub async fn embedded_broker_origin(&self) -> Result<Option<String>> {
         let mut broker = self.broker.lock().await;
         if let Some(session) = broker.as_mut()
-            && let Some(child) = session.child.as_mut()
-            && child.try_wait()?.is_none()
+            && let Some(local) = &session.local
+            && match session.child.as_mut() {
+                Some(child) => child.try_wait()?.is_none(),
+                None => true,
+            }
         {
-            return Ok(session.port.map(|port| format!("https://127.0.0.1:{port}")));
+            return Ok(Some(local.origin()));
         }
-        if broker
+        broker
             .as_ref()
-            .is_some_and(|session| session.child.is_none())
-            && let Some(provision) = load_remote_provision(&self.state_dir)?
-        {
-            let origin = rtk_net::Destination::parse(&provision.endpoint)
-                .map_err(domain)?
-                .origin()
-                .as_str()
-                .to_owned();
-            return Ok(Some(origin.replacen("wss://", "https://", 1)));
-        }
-        Ok(None)
+            .and_then(|session| session.remote.as_ref())
+            .map(RemoteRoute::origin)
+            .transpose()
     }
 
-    /// HTTP origin and pinned trust from the attached broker's actual deployment.
-    pub(crate) async fn broker_http_parameters(&self) -> Result<(String, Vec<u8>, Vec<IpAddr>)> {
+    /// The HTTPS origin of the attached broker, and how its session reaches it.
+    async fn broker_route(&self) -> Result<(String, RemoteRoute)> {
         let mut broker = self.broker.lock().await;
         let session = broker.as_mut().ok_or_else(|| {
             Error::refused(Outcome::TargetUnavailable, "sequencer is not running")
         })?;
-        if let Some(child) = session.child.as_mut() {
-            if child.try_wait()?.is_some() {
-                return Err(Error::refused(
-                    Outcome::TargetUnavailable,
-                    "sequencer exited",
-                ));
-            }
-            let port = session
-                .port
-                .ok_or_else(|| Error::malformed("embedded broker listener"))?;
-            return Ok((
-                format!("https://127.0.0.1:{port}"),
-                tokio::fs::read(self.state_dir.join("broker/tls.der")).await?,
-                vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        if let Some(child) = session.child.as_mut()
+            && child.try_wait()?.is_some()
+        {
+            return Err(Error::refused(
+                Outcome::TargetUnavailable,
+                "sequencer exited",
             ));
         }
-        let provision = load_remote_provision(&self.state_dir)?
+        if let Some(local) = &session.local {
+            return Ok((
+                local.origin(),
+                RemoteRoute {
+                    endpoint: local.origin(),
+                    ca: tokio::fs::read(local.directory.join("tls.der")).await?,
+                    addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                    identity: None,
+                },
+            ));
+        }
+        let route = session
+            .remote
+            .clone()
             .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "remote broker trust"))?;
-        let origin = rtk_net::Destination::parse(&provision.endpoint)
-            .map_err(domain)?
-            .origin()
-            .as_str()
-            .replacen("wss://", "https://", 1);
-        Ok((origin, provision.ca, provision.addresses))
+        Ok((route.origin()?, route))
+    }
+
+    /// Keep what this principal decided about derivatives of their messages in force: others count
+    /// it for an hour (§3.9, §12.9). One that could not be renewed is tried again at the next pass.
+    pub async fn renew_derivative_consent(&self) {
+        let Ok(client) = self.sequencer().await else {
+            return;
+        };
+        match self.endpoint.renew_derivative_consent(&client).await {
+            Ok(true) => client.flush(),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(outcome = %error.outcome(), "derivative consent not renewed");
+            }
+        }
+    }
+
+    /// The HTTPS origin of the attached broker.
+    pub(crate) async fn broker_origin(&self) -> Result<String> {
+        Ok(self.broker_route().await?.0)
+    }
+
+    /// A network that reaches the attached broker's origin, over its pinned trust, and no other.
+    pub(crate) async fn broker_network(&self) -> Result<rtk_net::Network> {
+        let (origin, route) = self.broker_route().await?;
+        route.network(&rtk_net::Destination::parse(&origin).map_err(domain)?)
+    }
+
+    /// A network that reaches a link's origin (§13.4): the origin of this device's own broker over
+    /// its pinned certificate, any other `https` origin over the public roots. It reaches that
+    /// origin and no other.
+    pub(crate) async fn link_network(&self, origin: &str) -> Result<rtk_net::Network> {
+        let destination = rtk_net::Destination::parse(origin).map_err(domain)?;
+        if destination.protocol() != rtk_net::Protocol::Https {
+            return Err(Error::malformed("link origin"));
+        }
+        let serves = |broker: &str| {
+            rtk_net::Destination::parse(broker)
+                .is_ok_and(|broker| broker.origin() == destination.origin())
+        };
+        let own = match self.broker_route().await {
+            Ok((origin, route)) => serves(&origin).then_some(route),
+            // A device that is still to be enrolled has no session. Its operator's files say how its
+            // broker is reached, and the link that enrolls it is there (§4.2, §13.5).
+            Err(_) => match load_remote_provision(&self.state_dir)? {
+                Some(provision)
+                    if serves(&provision.endpoint.replacen("wss://", "https://", 1)) =>
+                {
+                    let lan = crate::lan::Lan::load(&self.state_dir)?;
+                    Some(provisioned_route(provision, lan.as_ref()).await?)
+                }
+                _ => None,
+            },
+        };
+        if let Some(route) = own {
+            return route.network(&destination);
+        }
+        let mut policy = rtk_net::NetworkPolicy::default();
+        policy.allowed_origins.insert(destination.origin().clone());
+        policy
+            .allowed_ports
+            .insert((rtk_net::Protocol::Https, destination.port()));
+        let tls = rtk_net::tls::ClientTls::new(
+            rtk_net::tls::TrustRoots::Public,
+            None,
+            None,
+            self.endpoint.clock(),
+        )
+        .map_err(domain)?;
+        Ok(rtk_net::Network::new(
+            policy,
+            Arc::new(rtk_net::SystemDns::new().map_err(domain)?),
+            tls,
+        ))
     }
 
     /// The live authenticated sequencer for domain dispatch and the EffectRunner. Callers
@@ -514,6 +1292,34 @@ impl EndpointRuntime {
             .map_err(domain)
     }
 
+    /// Reconnect a CLI-owned session to the local installation selected by an earlier up.
+    pub async fn resume_embedded_broker(&self) -> Result<bool> {
+        if self.state_dir.join("remote-broker.rce").try_exists()?
+            || !self
+                .endpoint
+                .member_embedded_sequencer()
+                .await
+                .map_err(domain)?
+        {
+            return Ok(false);
+        }
+        let broker = self.state_dir.join("broker");
+        let journals: &[&str] = if rtk_sdk::local_broker::independent_journals(&broker) {
+            &[]
+        } else {
+            &["authority.db", "evidence.db"]
+        };
+        if !["primary.db", "enrollment.rce", "tls.der"]
+            .iter()
+            .chain(journals)
+            .all(|name| broker.join(name).is_file())
+        {
+            return Ok(false);
+        }
+        self.start_embedded_broker().await?;
+        Ok(true)
+    }
+
     /// Start the normal broker role as a separate child and establish its authenticated SDK
     /// session before reporting readiness. A requested remote broker needs provisioned trust;
     /// merely naming a URL cannot replace the endpoint's pinned authority.
@@ -538,26 +1344,35 @@ impl EndpointRuntime {
         let identity = self.endpoint.identity().await.map_err(domain)?;
         let directory = self.state_dir.join("broker");
         rtk_ipc::ensure_secure_socket_dir(&directory)?;
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        // Link and locator URLs carry the broker's origin, so it keeps its port across restarts.
+        let saved = directory.join("port");
+        let previous = std::fs::read_to_string(&saved)
+            .ok()
+            .and_then(|text| text.trim().parse::<u16>().ok())
+            .filter(|port| *port != 0);
+        let listener = match previous.and_then(|port| {
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).ok()
+        }) {
+            Some(listener) => listener,
+            None => {
+                if let Some(port) = previous {
+                    tracing::warn!(
+                        port,
+                        "the broker port is taken: URLs that name it stop resolving"
+                    );
+                }
+                std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?
+            }
+        };
         let port = listener.local_addr()?.port();
-        rtk_sdk::local_broker::prepare(
-            &directory,
-            rtk_sdk::local_broker::TrustAnchor {
-                org: identity.credential.statement.org,
-                root: self.root,
-                authorities: vec![identity.authority.clone()],
-                namespace: None,
-                probationary: false,
-            },
-            port,
-        )
-        .map_err(|error| assembly(error, "embedded broker provisioning"))?;
-        rtk_sdk::local_broker::provision_identity(&directory, &identity)
+        std::fs::write(&saved, port.to_string())?;
+        rtk_sdk::local_broker::prepare(&directory, self.anchor(&identity), port)
+            .map_err(|error| assembly(error, "embedded broker provisioning"))?;
+        rtk_sdk::local_broker::provision_endpoint(&directory, &self.endpoint)
             .await
             .map_err(|error| assembly(error, "embedded broker identity"))?;
-        let connector =
-            rtk_sdk::local_broker::connector(&directory, port, Arc::new(rtk_env::SystemClock))
-                .map_err(|error| assembly(error, "embedded broker connector"))?;
+        let connector = rtk_sdk::local_broker::connector(&directory, port, self.endpoint.clock())
+            .map_err(|error| assembly(error, "embedded broker connector"))?;
         drop(listener);
         let mut command = std::process::Command::new(std::env::current_exe()?);
         command.arg("broker");
@@ -565,28 +1380,63 @@ impl EndpointRuntime {
         command
             .arg("--parent-pid")
             .arg(std::process::id().to_string());
+        #[cfg(not(target_os = "linux"))]
+        command
+            .arg("--parent-stdin")
+            .stdin(std::process::Stdio::piped());
+        #[cfg(target_os = "linux")]
+        command.stdin(std::process::Stdio::null());
         let child = command
             .arg("--config")
             .arg(directory.join("broker.toml"))
             .env_clear()
-            .stdin(std::process::Stdio::null())
+            .envs(crate::process::child_environment())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit())
             .spawn()?;
-        let mut session = BrokerSession {
-            child: Some(child),
-            port: Some(port),
-            remote: None,
-            client: Arc::new(rtk_sdk::BrokerClient::start_bootstrap(
+        let mut session = BrokerSession::new(
+            &self.endpoint,
+            Arc::new(rtk_sdk::BrokerClient::start_bootstrap(
                 self.endpoint.clone(),
                 connector,
             )),
-        };
-        session
+            Some(child),
+            Some(LocalBroker { directory, port }),
+            None,
+        );
+        let started = std::time::Instant::now();
+        while let Err(error) = session
             .client
             .connected(std::time::Duration::from_secs(15))
             .await
-            .map_err(|error| assembly(error, "embedded broker session"))?;
+        {
+            // On a slow computer the process may still be on its way to its first answer.
+            let on_its_way = match &*session.client.status().borrow() {
+                rtk_sdk::ClientStatus::Connecting | rtk_sdk::ClientStatus::Disconnected(None) => {
+                    true
+                }
+                rtk_sdk::ClientStatus::Disconnected(Some(outcome)) => matches!(
+                    outcome,
+                    rtk_types::Outcome::TargetUnavailable | rtk_types::Outcome::TimedOut
+                ),
+                _ => false,
+            };
+            let alive = match session.child.as_mut() {
+                Some(child) => child.try_wait()?.is_none(),
+                None => false,
+            };
+            if !(on_its_way && alive) || started.elapsed() >= crate::supervisor::START_PATIENCE {
+                // Why it was refused is asked of the broker too, which takes this lock.
+                drop(session);
+                drop(slot);
+                return Err(crate::renewal::session_refusal(
+                    self,
+                    error,
+                    "embedded broker session",
+                )
+                .await);
+            }
+        }
         if session
             .child
             .as_mut()
@@ -603,9 +1453,269 @@ impl EndpointRuntime {
             .record_member_embedded_sequencer(true)
             .await
             .map_err(domain)?;
+        self.observe_local_log(session.local.as_ref()).await?;
         self.prepare_broker_spaces(&session.client).await?;
+        refresh_listing(&session.client).await;
         session.client.flush();
         *slot = Some(session);
+        drop(slot);
+        if let Err(error) = self.refresh_broker_operator_labels().await {
+            tracing::warn!(outcome = %error.outcome(), "initial operator statement read failed");
+        }
+        Ok(())
+    }
+
+    /// Keep reading the installation's own key transparency, which the freshness of authority,
+    /// admission and introductions rest on (§7.6). An operator's own monitoring stands.
+    async fn observe_local_log(&self, broker: Option<&LocalBroker>) -> Result<()> {
+        let Some(broker) = broker else { return Ok(()) };
+        if self.state_dir.join("monitoring.rce").try_exists()? {
+            return Ok(());
+        }
+        let mut monitor = self.monitor.lock().await;
+        if let Some(previous) = monitor.take() {
+            previous.shutdown().await;
+        }
+        let config = crate::monitoring::MonitoringConfiguration {
+            kt: rtk_sdk::local_broker::kt_trust(&broker.directory).map_err(domain)?,
+            broker: broker.origin(),
+            release: None,
+            ca: vec![tokio::fs::read(broker.directory.join("tls.der")).await?],
+            internal_destinations: vec![crate::monitoring::MonitoringDestination {
+                origin: broker.origin(),
+                addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+            }],
+        };
+        let started = crate::monitoring::Monitor::start(self.endpoint.clone(), config)?;
+        started.observed().await;
+        *monitor = Some(started);
+        Ok(())
+    }
+
+    /// Keep reading the log that `installation`, this machine's state directory, was given with its
+    /// remote broker, and its witnesses directly (§7.6): without that nothing the log says is ever
+    /// fresh here, and nobody would notice an entry about this principal that it did not make.
+    async fn observe_remote_log(&self, installation: &Path) -> Result<()> {
+        if self.state_dir.join("monitoring.rce").try_exists()? {
+            return Ok(());
+        }
+        let Some(connection) = crate::connection::pinned(installation)? else {
+            return Ok(());
+        };
+        let mut monitor = self.monitor.lock().await;
+        if monitor.is_some() {
+            return Ok(());
+        }
+        let destination = |origin: &str| rtk_net::Destination::parse(origin).map_err(domain);
+        let mut private: Vec<Vec<u8>> = Vec::new();
+        let mut public = connection.broker.ca.is_empty();
+        private.extend((!public).then(|| connection.broker.ca.clone()));
+        let mut destinations = vec![(
+            destination(&connection.broker.origin())?,
+            connection.broker.addresses.clone(),
+        )];
+        if !connection.kt.witnesses.is_member_operated() {
+            for witness in &connection.kt.witnesses.witnesses {
+                let origin = rtk_sdk::provision::witness_origin(witness).map_err(domain)?;
+                let route = connection.witness_routes.get(&origin).cloned();
+                let route = route.unwrap_or_default();
+                if route.ca.is_empty() {
+                    public = true;
+                } else if !private.contains(&route.ca) {
+                    private.push(route.ca);
+                }
+                destinations.push((destination(&origin)?, route.addresses));
+            }
+        }
+        let roots = private.into_iter().map(Into::into).collect::<Vec<_>>();
+        let roots = match (public, roots.is_empty()) {
+            (true, true) => rtk_net::tls::TrustRoots::Public,
+            (true, false) => rtk_net::tls::TrustRoots::PublicAnd(roots),
+            (false, _) => rtk_net::tls::TrustRoots::Private(roots),
+        };
+        let started = crate::monitoring::Monitor::start_with(
+            self.endpoint.clone(),
+            crate::monitoring::MonitoringConfiguration {
+                broker: connection.broker.origin(),
+                kt: connection.kt,
+                release: None,
+                ca: Vec::new(),
+                internal_destinations: Vec::new(),
+            },
+            provisioned_network(&destinations, roots, None)?,
+        );
+        // An unreachable witness must not keep the session from opening.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), started.observed()).await;
+        *monitor = Some(started);
+        Ok(())
+    }
+
+    /// Make another agent of `owner`'s installation in `state_dir` (§4.9), or go on where making it
+    /// stopped: its own device, controllers and spaces, enrolled in the org the installation
+    /// founded, or in the org whose authority gave the `ticket`.
+    pub async fn open_agent(
+        state_dir: &Path,
+        owner: &Self,
+        ticket: Option<rtk_sdk::TicketHandoff>,
+    ) -> Result<Self> {
+        #[cfg(windows)]
+        rtk_ipc::ensure_secure_socket_dir(state_dir)?;
+        #[cfg(unix)]
+        std::fs::create_dir_all(state_dir)?;
+        let keystore = open_keystore(state_dir)?;
+        for name in crate::second_device::CONTROLLER_KEYS {
+            signing_key(keystore.as_ref(), name, KeyClass::Controller)?;
+        }
+        let endpoint = owner.agent_endpoint(state_dir, &keystore).await?;
+        match endpoint.identity().await {
+            Ok(_) => owner.take_on_replaced(&endpoint).await?,
+            // Only an endpoint that says it has none gets one.
+            Err(error) if error.outcome() == Outcome::NotAdmitted => {
+                crate::identity::enroll_agent(owner, &endpoint, &keystore, ticket).await?;
+            }
+            Err(error) => return Err(domain(error)),
+        }
+        owner.agent_runtime(state_dir, keystore, endpoint).await
+    }
+
+    /// Open the agent that lives in `state_dir`. This makes nothing: where its keys, its state or
+    /// its identity are gone it is `not-found`, and never enrolled as somebody new.
+    pub async fn reopen_agent(state_dir: &Path, owner: &Self) -> Result<Self> {
+        let gone = || Error::refused(Outcome::NotFound, "agent identity is missing");
+        for file in ["endpoint/machine.key", "endpoint/keys.rce", "endpoint.db"] {
+            if !state_dir.join(file).try_exists()? {
+                return Err(gone());
+            }
+        }
+        let keystore = open_keystore(state_dir)?;
+        let endpoint = owner.agent_endpoint(state_dir, &keystore).await?;
+        if let Err(error) = endpoint.identity().await {
+            return Err(match error.outcome() {
+                Outcome::NotAdmitted | Outcome::NotFound => gone(),
+                _ => domain(error),
+            });
+        }
+        owner.take_on_replaced(&endpoint).await?;
+        owner.agent_runtime(state_dir, keystore, endpoint).await
+    }
+
+    /// Bring an agent over to the org root that replaced the one it was enrolled under.
+    async fn take_on_replaced(&self, agent: &Endpoint) -> Result<()> {
+        match &self.replaced {
+            Some(replaced) => crate::founded_root::take_on(agent, replaced).await,
+            None => Ok(()),
+        }
+    }
+
+    fn agent_trust(&self) -> Result<TrustAnchors> {
+        self.trust
+            .clone()
+            .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "installation trust anchors"))
+    }
+
+    async fn agent_endpoint(
+        &self,
+        state_dir: &Path,
+        keystore: &Arc<FileKeyStore>,
+    ) -> Result<Endpoint> {
+        let trust = self.agent_trust()?;
+        open_endpoint(
+            state_dir,
+            keystore,
+            &self.release,
+            trust,
+            builtin_operations()?,
+            self.endpoint.clock(),
+        )
+        .await
+    }
+
+    async fn agent_runtime(
+        &self,
+        state_dir: &Path,
+        keystore: Arc<FileKeyStore>,
+        endpoint: Endpoint,
+    ) -> Result<Self> {
+        let directory = state_dir.to_owned();
+        let release = self.release.clone();
+        crate::partners::trust(&endpoint, self.partners.clone()).await?;
+        let mut runtime =
+            Self::from_endpoint(endpoint, release, self.root, directory, None).await?;
+        runtime.keystore = Some(keystore);
+        runtime.installed = self.installed;
+        runtime.trust = Some(self.agent_trust()?);
+        runtime.partners = self.partners.clone();
+        runtime.save_bootstrap(runtime.endpoint.identity().await.map_err(domain)?)?;
+        Ok(runtime)
+    }
+
+    /// Attach this agent to the broker its installation's `owner` is attached to. Attaching
+    /// again to the same broker does nothing.
+    pub async fn attach_with(&self, owner: &Self) -> Result<()> {
+        let (local, remote) = {
+            let session = owner.broker.lock().await;
+            let session = session.as_ref().ok_or_else(|| {
+                Error::refused(Outcome::TargetUnavailable, "sequencer is not running")
+            })?;
+            (session.local.clone(), session.remote.clone())
+        };
+        let port = |local: &Option<LocalBroker>| local.as_ref().map(|local| local.port);
+        let place = |remote: &Option<RemoteRoute>| {
+            remote
+                .as_ref()
+                .map(|route| (route.endpoint.clone(), route.addresses.clone()))
+        };
+        let mut slot = self.broker.lock().await;
+        if let Some(session) = slot.as_ref()
+            && port(&session.local) == port(&local)
+            && place(&session.remote) == place(&remote)
+        {
+            return session
+                .client
+                .connected(std::time::Duration::from_secs(15))
+                .await
+                .map_err(domain);
+        }
+        if let Some(session) = slot.take() {
+            let _ = session.client.stop().await;
+        }
+        // The org's identity authority names this agent in KT before anyone looks it up.
+        crate::identity::publish_agent(owner, self.principal).await?;
+        let connector = if let Some(local) = &local {
+            rtk_sdk::local_broker::connector(&local.directory, local.port, self.endpoint.clock())
+                .map_err(domain)?
+        } else {
+            routed_connector(remote.as_ref().ok_or_else(|| {
+                Error::refused(Outcome::TargetUnavailable, "remote broker trust")
+            })?)?
+        };
+        let client = Arc::new(rtk_sdk::BrokerClient::start_bootstrap(
+            self.endpoint.clone(),
+            connector,
+        ));
+        if let Err(error) = client.connected(std::time::Duration::from_secs(15)).await {
+            // Why it was refused is asked of the broker too, which takes this lock.
+            drop(slot);
+            return Err(crate::renewal::session_refusal(self, error, "agent broker session").await);
+        }
+        crate::renewal::catch_up(self, &client).await?;
+        self.endpoint
+            .record_member_embedded_sequencer(local.is_some())
+            .await
+            .map_err(domain)?;
+        match &local {
+            Some(local) => self.observe_local_log(Some(local)).await?,
+            None => self.observe_remote_log(&owner.state_dir).await?,
+        }
+        self.prepare_broker_spaces(&client).await?;
+        client.flush();
+        *slot = Some(BrokerSession::new(
+            &self.endpoint,
+            client,
+            None,
+            local,
+            remote,
+        ));
         drop(slot);
         if let Err(error) = self.refresh_broker_operator_labels().await {
             tracing::warn!(outcome = %error.outcome(), "initial operator statement read failed");
@@ -624,52 +1734,65 @@ impl EndpointRuntime {
                 "remote broker endpoint is not provisioned",
             ));
         }
+        let lan = crate::lan::Lan::load(&self.state_dir)?;
         let mut slot = self.broker.lock().await;
         if let Some(session) = slot.as_mut() {
             let running = match session.child.as_mut() {
                 Some(child) => child.try_wait()?.is_none(),
                 None => true,
             };
-            if running && (session.remote.is_none() || session.remote.as_deref() == Some(endpoint))
+            if running
+                && session
+                    .remote
+                    .as_ref()
+                    .is_none_or(|route| route.endpoint == endpoint)
             {
-                return session
+                let connected = session
                     .client
                     .connected(std::time::Duration::from_secs(15))
-                    .await
-                    .map_err(domain);
+                    .await;
+                // A sequencer on the LAN may have moved since this session found it (§5.1).
+                if connected.is_ok() || session.remote.is_none() || lan.is_none() {
+                    let context = crate::renewal::unanswered(&session.client);
+                    return connected.map_err(|error| assembly(error, context));
+                }
             }
             if let Some(session) = slot.take() {
                 let _ = session.client.stop().await;
             }
         }
-        let connector =
-            remote_connector(endpoint, provision.ca.clone(), provision.addresses.clone())?;
+        let route = provisioned_route(provision, lan.as_ref()).await?;
+        // The broker refuses a lapsed credential, so a due one is asked for before.
+        if let Err(error) = crate::renewal::ask(self).await {
+            tracing::warn!(outcome = %error.outcome(), "the organization's authority gave no renewed credential");
+        }
+        let connector = routed_connector(&route)?;
         let client = Arc::new(rtk_sdk::BrokerClient::start_bootstrap(
             self.endpoint.clone(),
             connector,
         ));
-        client
-            .connected(std::time::Duration::from_secs(15))
-            .await
-            .map_err(|error| assembly(error, "remote broker session"))?;
+        if let Err(error) = client.connected(std::time::Duration::from_secs(15)).await {
+            let context = crate::renewal::unanswered(&client);
+            // Why it was refused is asked of the broker too, which takes this lock.
+            drop(slot);
+            return Err(crate::renewal::session_refusal(self, error, context).await);
+        }
+        crate::renewal::catch_up(self, &client).await?;
         self.endpoint
             .record_member_embedded_sequencer(false)
             .await
             .map_err(domain)?;
+        self.observe_remote_log(&self.state_dir).await?;
         self.prepare_broker_spaces(&client).await?;
-        if let Some(display_name) = load_display_name(&self.state_dir)? {
-            client
-                .publish_display_name(display_name)
-                .await
-                .map_err(|error| assembly(error, "remote broker display publication"))?;
-        }
+        refresh_listing(&client).await;
         client.flush();
-        *slot = Some(BrokerSession {
+        *slot = Some(BrokerSession::new(
+            &self.endpoint,
             client,
-            child: None,
-            port: None,
-            remote: Some(endpoint.to_owned()),
-        });
+            None,
+            None,
+            Some(route),
+        ));
         drop(slot);
         if let Err(error) = self.refresh_broker_operator_labels().await {
             tracing::warn!(outcome = %error.outcome(), "initial operator statement read failed");
@@ -694,18 +1817,25 @@ impl EndpointRuntime {
                 .synchronize_endpoint()
                 .await
                 .map_err(|error| assembly(error, "endpoint startup comparison"))?;
-            if state != rtk_sdk::StartupState::Normal {
+            // A restored endpoint stays attached: it has discarded its group state and keeps
+            // E2/E3 work held while the upkeep task drives its readmission and resync (§4.6).
+            if !matches!(
+                state,
+                rtk_sdk::StartupState::Normal | rtk_sdk::StartupState::Restored
+            ) {
                 return Err(Error::refused(
                     Outcome::PolicyInputStale,
                     if state == rtk_sdk::StartupState::Synchronizing {
                         "broker endpoint record regressed"
                     } else {
-                        "endpoint requires safe rejoin"
+                        "endpoint requires device readmission"
                     },
                 ));
             }
         }
-        self.ensure_solo().await?;
+        if !self.is_service().await? {
+            self.ensure_solo().await?;
+        }
         self.publish_broker_spaces(client).await?;
         rtk_env::failpoint!("daemon.after_space_publication").map_err(domain)?;
         // Try startup replay before accepting new effects (§4.6). A broker with stale feeds
@@ -720,7 +1850,12 @@ impl EndpointRuntime {
         let feeds_ready = if needs_feeds {
             match client.refresh_authority().await {
                 Ok(()) => true,
-                Err(rtk_sdk::SdkError::Outcome(Outcome::PolicyInputStale)) => {
+                // A space that removed this device while it was away answers `not-found` until the
+                // device has read its removal, which it can only once it is attached.
+                Err(
+                    rtk_sdk::SdkError::Outcome(Outcome::PolicyInputStale | Outcome::NotFound)
+                    | rtk_sdk::SdkError::ClocksApart,
+                ) => {
                     eprintln!(
                         "rtkd: startup authority feeds are stale; execution remains suspended"
                     );
@@ -751,15 +1886,20 @@ impl EndpointRuntime {
 
     async fn publish_broker_spaces(&self, client: &rtk_sdk::BrokerClient) -> Result<()> {
         for space in self.endpoint.spaces().await.map_err(domain)? {
-            self.endpoint
-                .publish_space(client, space)
-                .await
-                .map_err(domain)?;
+            match self.endpoint.publish_space(client, space).await {
+                // The space exists there, and this device is no member of it any more: it was
+                // removed while it was away. That holds up no other space.
+                Err(error) if error.outcome() == Outcome::PolicyDenied => {
+                    tracing::warn!(%space, "the broker knows a space this device is no member of");
+                }
+                published => published.map_err(domain)?,
+            }
         }
         Ok(())
     }
 
-    /// Persist a display name until the next authenticated broker attachment publishes it.
+    /// Keep the name this principal gives itself. It stays on this device: the directory shows it
+    /// only once the controller lists the principal (§13.9).
     pub fn set_display_name(&self, display_name: String) -> Result<()> {
         if display_name.trim().is_empty()
             || display_name.len() > 256
@@ -771,9 +1911,108 @@ impl EndpointRuntime {
         Ok(())
     }
 
+    /// Whether this principal is a service whose keys its operator holds. A solo space admits only
+    /// a principal-held key custody (PRD §4.3), so a bridge has none.
+    async fn is_service(&self) -> Result<bool> {
+        let identity = self.endpoint.identity().await.map_err(domain)?;
+        Ok(identity.credential.statement.kind == PrincipalKind::Service)
+    }
+
+    /// The space only this principal belongs to, which `rtk up` makes and returns: its solo space,
+    /// or a bridge's general space of its own. There a bridge journals its posts, and there its
+    /// operator, acting through its local API, creates its platform credential: as the space's
+    /// creator the bridge confers on itself, by an ordinary signed authority revision (§12.1), the
+    /// secret rights a solo space carries (§6.11). Needs the attached broker for a bridge.
+    pub async fn own_space(&self) -> Result<(rtk_types::SpaceId, SpaceInfo)> {
+        if !self.is_service().await? {
+            return self.ensure_solo().await;
+        }
+        let _guard = self.own_space.lock().await;
+        let client = self.sequencer().await?;
+        let directory = self.state_dir.join("bridge-role");
+        rtk_ipc::ensure_secure_socket_dir(&directory)?;
+        let path = directory.join("carrier");
+        let known = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| text.trim().parse::<rtk_types::SpaceId>().ok());
+        let space = match known {
+            Some(space) if self.endpoint.space_info(space).await.is_ok() => space,
+            _ => {
+                let space = self
+                    .endpoint
+                    .create_space(
+                        self.release_template(SpaceTemplate::Team)?,
+                        SpaceKind::Group,
+                    )
+                    .await
+                    .map_err(|error| assembly(error, "bridge space creation"))?;
+                self.publish_space(space).await?;
+                std::fs::write(&path, space.to_string())?;
+                space
+            }
+        };
+        let rights = async || {
+            self.endpoint
+                .authority_view(space, self.principal)
+                .await
+                .map(|view| view.rights)
+                .map_err(domain)
+        };
+        let secrets = ["secret:create", "secret:use"]
+            .into_iter()
+            .map(rtk_policy::Right::new)
+            .collect::<std::result::Result<BTreeSet<_>, _>>()
+            .map_err(domain)?;
+        let mut held = rights().await?;
+        if !secrets.is_subset(&held) {
+            held.extend(secrets.iter().cloned());
+            let change = self
+                .endpoint
+                .publish_authority(
+                    space,
+                    self.principal,
+                    rtk_sdk::AuthorityRules {
+                        rights: Some(held),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|error| assembly(error, "bridge space rights"))?;
+            let wait = std::time::Duration::from_secs(15);
+            client.wait_accepted(change, wait).await.map_err(domain)?;
+            self.endpoint
+                .publish_managed_policy(&client, space)
+                .await
+                .map_err(domain)?;
+            // The revision is in force once this endpoint reads it back in sequence.
+            let deadline = tokio::time::Instant::now() + wait;
+            while !secrets.is_subset(&rights().await?) {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(Error::refused(Outcome::TimedOut, "bridge space rights"));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        let info = self
+            .endpoint
+            .space_info(space)
+            .await
+            .map_err(|error| assembly(error, "bridge space read"))?;
+        Ok((space, info))
+    }
+
+    pub fn display_name(&self) -> Result<Option<String>> {
+        load_display_name(&self.state_dir)
+    }
+
     /// Create the local solo space used by `rtk up`. This operation is idempotent after the
     /// first successful bootstrap.
+    ///
+    /// Each computer of a person makes a solo space before it can be let into another one's, and a
+    /// paste is a solo space as well. The one that most of the person's devices share is their
+    /// note-to-self (§6.11), and every device that is in it comes to the same answer.
     pub async fn ensure_solo(&self) -> Result<(rtk_types::SpaceId, SpaceInfo)> {
+        let mut solo = Vec::new();
         for space in self
             .endpoint
             .spaces()
@@ -785,9 +2024,22 @@ impl EndpointRuntime {
                 .space_info(space)
                 .await
                 .map_err(|error| assembly(error, "solo space read"))?;
-            if info.kind == SpaceKind::Solo {
-                return Ok((space, info));
+            // One this restored device can no longer write to, or left, is replaced (§4.6).
+            if info.kind == SpaceKind::Solo
+                && !matches!(
+                    info.state,
+                    rtk_sdk::SpaceState::Rejoining | rtk_sdk::SpaceState::Removed
+                )
+            {
+                solo.push((space, info));
             }
+        }
+        let shared = solo.into_iter().min_by_key(|(space, info)| {
+            let named = info.name != info.template.id();
+            (std::cmp::Reverse(info.devices.len()), named, *space)
+        });
+        if let Some(shared) = shared {
+            return Ok(shared);
         }
         let space = self
             .endpoint
@@ -811,43 +2063,32 @@ pub fn remote_connector(
     ca: Vec<u8>,
     addresses: Vec<IpAddr>,
 ) -> Result<rtk_sdk::WssConnector> {
-    if ca.is_empty() || ca.len() > 64 * 1024 || addresses.is_empty() || addresses.len() > 16 {
-        return Err(Error::malformed("remote broker provisioning"));
-    }
-    let destination = rtk_net::Destination::parse(endpoint).map_err(domain)?;
-    let path = url::Url::parse(endpoint)
+    routed_connector(&RemoteRoute {
+        endpoint: endpoint.to_owned(),
+        ca,
+        addresses,
+        identity: None,
+    })
+}
+
+fn routed_connector(route: &RemoteRoute) -> Result<rtk_sdk::WssConnector> {
+    let destination = rtk_net::Destination::parse(&route.endpoint).map_err(domain)?;
+    let path = url::Url::parse(&route.endpoint)
         .map_err(|_| Error::malformed("remote broker endpoint"))?
         .path()
         .to_owned();
-    if destination.protocol() != rtk_net::Protocol::Wss || path != "/v1/ws" {
+    if destination.protocol() != rtk_net::Protocol::Wss
+        || path != "/v1/ws"
+        || route.ca.len() > 64 * 1024
+    {
         return Err(Error::malformed("remote broker endpoint"));
     }
-    let mut policy = rtk_net::NetworkPolicy::default();
-    policy.allowed_ports.clear();
-    policy
-        .allowed_ports
-        .insert((rtk_net::Protocol::Wss, destination.port()));
-    policy
-        .internal_destinations
-        .push(rtk_net::InternalDestination {
-            origin: destination.origin().clone(),
-            addresses: addresses.iter().copied().collect::<BTreeSet<_>>(),
-        });
-    let tls = rtk_net::tls::ClientTls::new(
-        rtk_net::tls::TrustRoots::Private(vec![ca.into()]),
-        None,
-        None,
-        Arc::new(rtk_env::SystemClock),
-    )
-    .map_err(domain)?;
-    let network = rtk_net::Network::new(
-        policy,
-        Arc::new(PinnedDns {
-            host: destination.host().to_owned(),
-            addresses,
-        }),
-        tls,
-    );
+    let network = pinned_network(
+        &destination,
+        route.ca.clone(),
+        route.addresses.clone(),
+        route.identity.as_deref(),
+    )?;
     Ok(rtk_sdk::WssConnector::new(
         network,
         destination,
@@ -859,6 +2100,71 @@ pub fn remote_connector(
     ))
 }
 
+/// The network for one operator-provisioned origin.
+pub(crate) fn pinned_network(
+    destination: &rtk_net::Destination,
+    ca: Vec<u8>,
+    addresses: Vec<IpAddr>,
+    identity: Option<&rtk_net::tls::TlsIdentity>,
+) -> Result<rtk_net::Network> {
+    let roots = if ca.is_empty() {
+        rtk_net::tls::TrustRoots::Public
+    } else {
+        rtk_net::tls::TrustRoots::Private(vec![ca.into()])
+    };
+    provisioned_network(&[(destination.clone(), addresses)], roots, identity)
+}
+
+/// A network that reaches exactly these destinations: one with addresses at those alone, wherever
+/// they are, and one without at the public addresses its name resolves to.
+pub(crate) fn provisioned_network(
+    destinations: &[(rtk_net::Destination, Vec<IpAddr>)],
+    roots: rtk_net::tls::TrustRoots,
+    identity: Option<&rtk_net::tls::TlsIdentity>,
+) -> Result<rtk_net::Network> {
+    let mut policy = rtk_net::NetworkPolicy::default();
+    policy.allowed_ports.clear();
+    let mut pinned = std::collections::BTreeMap::new();
+    for (destination, addresses) in destinations {
+        if addresses.len() > 16 {
+            return Err(Error::malformed("provisioned addresses"));
+        }
+        policy
+            .allowed_ports
+            .insert((destination.protocol(), destination.port()));
+        if addresses.is_empty() {
+            continue;
+        }
+        policy
+            .internal_destinations
+            .push(rtk_net::InternalDestination {
+                origin: destination.origin().clone(),
+                addresses: addresses.iter().copied().collect::<BTreeSet<_>>(),
+            });
+        pinned.insert(destination.host().to_owned(), addresses.clone());
+    }
+    let tls = rtk_net::tls::ClientTls::new(roots, None, identity, Arc::new(rtk_env::SystemClock))
+        .map_err(domain)?;
+    let system = rtk_net::SystemDns::new().map_err(domain)?;
+    Ok(rtk_net::Network::new(
+        policy,
+        Arc::new(PinnedDns { pinned, system }),
+        tls,
+    ))
+}
+
+/// The org the endpoint in `state` belongs to: the one whose broker it pins, or the one it founded.
+pub(crate) fn own_org(state: &Path) -> Result<Option<OrgId>> {
+    if let Some(provision) = load_remote_provision(state)? {
+        return Ok(Some(provision.anchor.org));
+    }
+    let founded = state.join(ORG_FILE);
+    if !founded.try_exists()? {
+        return Ok(None);
+    }
+    load_org(&founded).map(Some)
+}
+
 fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvision>> {
     let path = state_dir.join("remote-broker.rce");
     let bytes = match std::fs::read(path) {
@@ -866,22 +2172,24 @@ fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvisio
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let provision: RemoteBrokerProvision = rtk_codec::from_slice(&bytes)
-        .map_err(|_| Error::malformed("remote broker provisioning"))?;
-    if provision.endpoint.len() > 2048
-        || provision.ca.is_empty()
-        || provision.addresses.is_empty()
-        || provision.addresses.len() > 16
+    decode_remote_provision(&bytes).map(Some)
+}
+
+pub(crate) fn decode_remote_provision(bytes: &[u8]) -> Result<RemoteBrokerProvision> {
+    let provision: RemoteBrokerProvision =
+        rtk_codec::from_slice(bytes).map_err(|_| Error::malformed("remote broker provisioning"))?;
+    provision.validate().map_err(domain)?;
+    Ok(provision)
+}
+
+/// A listed card says what it must disclose now. An edit never lists (§13.9), so a principal
+/// nobody listed stays out of the directory.
+async fn refresh_listing(client: &rtk_sdk::BrokerClient) {
+    if let Err(error) = client.edit_listing(rtk_sdk::CardEdit::default()).await
+        && error.outcome() != Outcome::NotFound
     {
-        return Err(Error::malformed("remote broker provisioning"));
+        tracing::warn!(outcome = %error.outcome(), "listed card not refreshed");
     }
-    let destination = rtk_net::Destination::parse(&provision.endpoint).map_err(domain)?;
-    let path = url::Url::parse(&provision.endpoint)
-        .map_err(|_| Error::malformed("remote broker endpoint"))?;
-    if destination.protocol() != rtk_net::Protocol::Wss || path.path() != "/v1/ws" {
-        return Err(Error::malformed("remote broker endpoint"));
-    }
-    Ok(Some(provision))
 }
 
 fn load_display_name(state_dir: &Path) -> Result<Option<String>> {
@@ -901,17 +2209,37 @@ fn load_display_name(state_dir: &Path) -> Result<Option<String>> {
     Ok(Some(display_name))
 }
 
+/// Why `step` of opening an installation failed, for the person whose daemon does not start. Only
+/// for errors that repeat no input: the stores say what the file or the database refused.
+fn opening<E: rtk_types::HasOutcome + std::fmt::Display>(
+    step: &'static str,
+) -> impl Fn(E) -> Error {
+    move |error| Error::Explained {
+        outcome: error.outcome(),
+        reason: format!("{step}: {error}"),
+    }
+}
+
+fn first_identity(error: impl rtk_types::HasOutcome) -> Error {
+    assembly(error, "this installation's first identity")
+}
+
 fn domain(error: impl rtk_types::HasOutcome) -> Error {
     Error::refused(error.outcome(), "endpoint assembly")
 }
 
 pub(crate) fn assembly(error: impl rtk_types::HasOutcome, context: &'static str) -> Error {
-    Error::refused(error.outcome(), context)
+    match error.explanation() {
+        Some(_) => crate::ops::domain(error),
+        None => Error::refused(error.outcome(), context),
+    }
 }
 
+/// Provisioned names lead to their provisioned addresses, and every other name to what the
+/// system resolves.
 struct PinnedDns {
-    host: String,
-    addresses: Vec<IpAddr>,
+    pinned: std::collections::BTreeMap<String, Vec<IpAddr>>,
+    system: rtk_net::SystemDns,
 }
 
 impl rtk_net::Dns for PinnedDns {
@@ -920,22 +2248,95 @@ impl rtk_net::Dns for PinnedDns {
         host: &'a str,
     ) -> Pin<Box<dyn Future<Output = std::result::Result<Vec<IpAddr>, rtk_net::Error>> + Send + 'a>>
     {
-        let result = if host == self.host {
-            Ok(self.addresses.clone())
-        } else {
-            Err(rtk_net::Error::new(rtk_net::ErrorKind::Dns))
-        };
-        Box::pin(std::future::ready(result))
+        match self.pinned.get(host) {
+            Some(addresses) => Box::pin(std::future::ready(Ok(addresses.clone()))),
+            None => self.system.resolve(host),
+        }
     }
 }
 
+/// The operations every endpoint of this build can execute. Notify and bridge deliveries are
+/// typed requests like every other external effect; their operations, with each platform's
+/// declared E3 stance, must be registered before the endpoint opens (PRD §10.6).
+fn builtin_operations() -> Result<OperationRegistry> {
+    #[cfg_attr(not(feature = "notify"), expect(unused_mut))]
+    let mut operations = OperationRegistry::core();
+    #[cfg(feature = "notify")]
+    for platform in rtk_bridges::Platform::ORDER {
+        for descriptor in rtk_bridges::outbound::operation_descriptors(platform).map_err(domain)? {
+            operations.register(descriptor).map_err(domain)?;
+        }
+    }
+    #[cfg(all(any(unix, windows), feature = "notify"))]
+    for descriptor in crate::webhooks::operation_descriptors()? {
+        operations.register(descriptor).map_err(domain)?;
+    }
+    Ok(operations)
+}
+
+const KEY_STORE: &str = "this installation's key store";
+const BROKER_KEYS: &str = "the keys of this installation's own broker";
+const RECORDS: &str = "this installation's records";
+
+fn open_keystore(state_dir: &Path) -> Result<Arc<FileKeyStore>> {
+    let key_dir = state_dir.join("endpoint");
+    rtk_ipc::ensure_secure_socket_dir(&key_dir)?;
+    let machine = MachineId::detect().map_err(opening("this machine's identity"))?;
+    let machine_key = MachineKey::load_or_create(&key_dir.join("machine.key"))
+        .map_err(opening("this machine's key"))?;
+    let key_file = key_dir.join("keys.rce");
+    let unlock = Unlock::MachineKey(&machine_key);
+    let keystore = if key_file.exists() {
+        FileKeyStore::open(&key_file, unlock, &machine)
+    } else {
+        FileKeyStore::create(&key_file, unlock, Default::default(), &machine)
+    };
+    Ok(Arc::new(keystore.map_err(opening(KEY_STORE))?))
+}
+
+async fn open_endpoint(
+    state_dir: &Path,
+    keystore: &Arc<FileKeyStore>,
+    release: &SigningKey,
+    trust: TrustAnchors,
+    operations: OperationRegistry,
+    clock: Arc<dyn Clock>,
+) -> Result<Endpoint> {
+    let pool = ComputePool::new(
+        NonZeroUsize::new(2).ok_or_else(|| Error::malformed("compute workers"))?,
+        NonZeroUsize::new(64).ok_or_else(|| Error::malformed("compute queue"))?,
+    )
+    .map_err(domain)?;
+    Endpoint::open_or_create(
+        EndpointStore::open(state_dir.join("endpoint.db")).map_err(opening(RECORDS))?,
+        EndpointConfig {
+            keystore: keystore.clone(),
+            clock,
+            rng: Box::new(OsRng),
+            pool: Arc::new(pool),
+            profiles: approved_profiles(release)?,
+            trust,
+            operations,
+            wake: rtk_sdk::WakeLimits::default(),
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        rtk_sdk::SdkError::Store(error) => opening(RECORDS)(error),
+        rtk_sdk::SdkError::KeyStore(error) => opening(KEY_STORE)(error),
+        error => assembly(error, RECORDS),
+    })
+}
+
 fn signing_key(store: &dyn KeyStore, name: &str, class: KeyClass) -> Result<SigningKey> {
-    if let Some(key) = store.signing_key(name).map_err(domain)? {
+    if let Some(key) = store.signing_key(name).map_err(opening(KEY_STORE))? {
         return Ok(key);
     }
     let mut rng = OsRng;
     let key = SigningKey::generate(&mut rng, class);
-    store.put_signing_key(name, &key).map_err(domain)?;
+    store
+        .put_signing_key(name, &key)
+        .map_err(opening(KEY_STORE))?;
     Ok(key)
 }
 
@@ -953,17 +2354,12 @@ fn load_org(path: &Path) -> Result<OrgId> {
     }
     use rand_core::RngCore;
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let mut bytes = [0; 16];
     OsRng
         .try_fill_bytes(&mut bytes)
         .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "org identity entropy"))?;
     let org = OrgId::from_bytes(bytes);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
+    let mut file = rtk_crypto::private_fs::create(path)?;
     file.write_all(org.as_bytes())?;
     file.sync_all()?;
     Ok(org)
@@ -985,54 +2381,4 @@ pub fn approved_profiles(release: &SigningKey) -> Result<ApprovedProfiles> {
     )
     .map_err(domain)?;
     ApprovedProfiles::verify(&[record], &[release.verifying_key()], 1, None).map_err(domain)
-}
-
-/// Public KT trust for devices enrolled in the local bootstrap deployment.
-pub fn local_kt_trust() -> KtTrust {
-    let log = TransparencySigningKey::from_seed("daemon-kt-log", NoteRole::Log, &[0x31; 32])
-        .expect("static KT key name");
-    let vrf = VrfKey::from_secret(&[0x32; 32]);
-    let witnesses = (1..=2)
-        .map(|seed| {
-            let key =
-                SigningKey::generate(&mut SeededRng::from_seed([seed; 32]), KeyClass::Witness);
-            WitnessRecord {
-                name: format!("daemon-witness-{seed}"),
-                public_key: TransparencySigningKey::from_seed(
-                    format!("daemon-witness-{seed}"),
-                    NoteRole::Witness,
-                    &[seed; 32],
-                )
-                .expect("static witness key name")
-                .public_key(),
-                declared_operator: format!("daemon-op-{seed}"),
-                declared_infrastructure: format!("daemon-infra-{seed}"),
-                cosigning_endpoint: "https://127.0.0.1/unused".into(),
-                independence: IndependenceStatement {
-                    controlling_entity: format!("daemon-op-{seed}"),
-                    administrators: vec![format!("daemon-admin-{seed}")],
-                    hosting_account: format!("daemon-host-{seed}"),
-                    state_backend: format!("daemon-state-{seed}"),
-                    infrastructure: vec![format!("daemon-infra-{seed}")],
-                },
-                declaration_key: key.verifying_key(),
-                declaration_signature: None,
-            }
-            .sign_declaration(&key)
-            .expect("static witness declaration")
-        })
-        .collect();
-    let host = IndependenceStatement {
-        controlling_entity: "daemon-host".into(),
-        administrators: vec!["daemon-host-admin".into()],
-        hosting_account: "daemon-host-account".into(),
-        state_backend: "daemon-host-state".into(),
-        infrastructure: vec!["daemon-host-infra".into()],
-    };
-    KtTrust {
-        origin: "rtkd/kt".into(),
-        log_key: log.public_key(),
-        vrf: vrf.public_key(),
-        witnesses: WitnessPolicy::new(2, witnesses, host).expect("static witness policy"),
-    }
 }

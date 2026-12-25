@@ -1461,10 +1461,25 @@ async fn verified_burn_after_authority_change(retire_sender: bool, pre_upgrade: 
         .unwrap();
         broker.burn_sync_page(space, Ok(page));
         a.synchronize_burns().await.unwrap();
-        assert_eq!(
-            alice.endpoint.space_info(space).await.unwrap().state,
-            rtk_sdk::SpaceState::Contradicted
-        );
+        // The log may still bring what gave her the right, so the message is hidden for now.
+        assert!(alice.endpoint.body(targets[1]).await.is_err());
+        let info = alice.endpoint.space_info(space).await.unwrap();
+        assert_eq!(info.state, rtk_sdk::SpaceState::Active);
+        // Once the log is past the burn, nothing authorized it. (The other case has put a notice at
+        // a position of its own into the log, so the broker's next item cannot apply.)
+        if !pre_upgrade {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            alice
+                .endpoint
+                .send_text(space, info.main_thread, "after the burn".into())
+                .await
+                .unwrap();
+            common::eventually(&alice.endpoint, || async {
+                alice.endpoint.space_info(space).await.unwrap().state
+                    == rtk_sdk::SpaceState::Contradicted
+            })
+            .await;
+        }
         assert_eq!(
             alice.endpoint.erasure(targets[1]).await.unwrap(),
             Erasure::Held

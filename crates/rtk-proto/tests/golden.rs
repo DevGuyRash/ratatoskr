@@ -503,6 +503,26 @@ fn all_vectors() -> Vectors {
         },
     );
     v.add(
+        "custody-backup",
+        &rtk_proto::CustodyBackup {
+            custodian: rtk_crypto::X25519Public::from_bytes([68; 32]),
+            recovery_key: rtk_crypto::X25519Public::from_bytes([71; 32]),
+            backup_key: rtk_crypto::HpkeEnvelope {
+                enc: [76; 32],
+                ciphertext: vec![77; 48],
+            },
+            declaration: "opted in".to_owned(),
+            keys: rtk_crypto::HpkeEnvelope {
+                enc: [72; 32],
+                ciphertext: vec![73; 16],
+            },
+            secrets: rtk_crypto::HpkeEnvelope {
+                enc: [74; 32],
+                ciphertext: vec![75; 16],
+            },
+        },
+    );
+    v.add(
         "reserve-request",
         &ReserveRequest {
             space: space(),

@@ -341,6 +341,7 @@ async fn canonical(backend: super::common::Backend) {
             archive_custodians: Vec::new(),
             witnesses: None,
             kt_max_staleness: None,
+            verified_within: None,
         })
         .await,
     )
@@ -352,8 +353,10 @@ async fn canonical(backend: super::common::Backend) {
             text: "canonical remote message".into(),
             idempotency_key: rtk_types::RequestId::from_bytes([61; 16]),
             reply_to: None,
+            automatic: None,
             quote: None,
             mentions: Vec::new(),
+            role_mentions: Vec::new(),
             refs: Vec::new(),
             attachments: Vec::new(),
             wake: rtk_types::WakeLevel::None,
@@ -365,10 +368,11 @@ async fn canonical(backend: super::common::Backend) {
         .await;
     assert!(matches!(
         sent.reply,
-        Reply::Reported {
-            outcome: Outcome::DurablyQueued,
-            ..
-        }
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                ..
+            }
     ));
     let message = wait_message(&a, space, "canonical remote message").await;
     assert_eq!(message.text.as_deref(), Some("canonical remote message"));
@@ -396,8 +400,10 @@ async fn canonical(backend: super::common::Backend) {
         text: "canonical remote reply".into(),
         idempotency_key: rtk_types::RequestId::from_bytes([62; 16]),
         reply_to: Some(message.message),
+        automatic: None,
         quote: None,
         mentions: Vec::new(),
+        role_mentions: Vec::new(),
         refs: Vec::new(),
         attachments: Vec::new(),
         wake: rtk_types::WakeLevel::None,
@@ -408,10 +414,11 @@ async fn canonical(backend: super::common::Backend) {
     };
     assert!(matches!(
         a.call::<ops::MessageSend>(&reply).await.reply,
-        Reply::Reported {
-            outcome: Outcome::DurablyQueued,
-            ..
-        }
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                ..
+            }
     ));
     let replied = wait_message(&a, space, "canonical remote reply").await;
     assert_eq!(replied.reply_to, Some(message.message));
@@ -434,16 +441,15 @@ async fn canonical(backend: super::common::Backend) {
         link.starts_with(&format!("https://{address}/r#")),
         "a locator uses the broker origin, not its WSS path"
     );
-    assert_eq!(
-        completed(
-            a.call::<ops::LocatorResolve>(&LocatorResolveRequest {
-                locator: located.locator
-            })
-            .await
-        )
-        .message,
-        replied.message
-    );
+    let LocatorView::Message { message, .. } = completed(
+        a.call::<ops::LocatorResolve>(&LocatorResolveRequest {
+            locator: located.locator,
+        })
+        .await,
+    ) else {
+        panic!("a message locator opens the message");
+    };
+    assert_eq!(message.message, replied.message);
     let page = super::common::Https::new(address, &env.ca)
         .request("GET", "/r", Vec::new(), &[])
         .await;
@@ -458,6 +464,7 @@ async fn canonical(backend: super::common::Backend) {
     request_lifecycle(&a, space, message.thread).await;
     let burned = completed(
         a.call::<ops::Burn>(&BurnRequest {
+            preserve_for_report: None,
             message: message.message,
         })
         .await,
@@ -474,13 +481,22 @@ async fn canonical(backend: super::common::Backend) {
             ..
         }
     ));
-    let reply = super::common::Https::new(address, &env.ca)
-        .request("GET", "/v1/directory?q=agent%20A", Vec::new(), &[])
-        .await;
-    assert_eq!(reply.status, 200);
-    let cards: Vec<rtk_proto::Signed<rtk_proto::Card>> =
-        rtk_codec::from_slice(&reply.body).unwrap();
-    assert!(cards.iter().any(|card| card.statement.name == "agent A"));
+    // Enrolling lists nobody (§13.9): agent A is in the directory once its controller lists it.
+    let listed = async || {
+        let reply = super::common::Https::new(address, &env.ca)
+            .request("GET", "/v1/directory?q=agent%20A", Vec::new(), &[])
+            .await;
+        assert_eq!(reply.status, 200);
+        let cards: Vec<rtk_proto::Signed<rtk_proto::Card>> =
+            rtk_codec::from_slice(&reply.body).unwrap();
+        cards.iter().any(|card| card.statement.name == "agent A")
+    };
+    assert!(!listed().await);
+    completed(
+        a.call::<ops::DirectoryList>(&ListingEditRequest::default())
+            .await,
+    );
+    assert!(listed().await);
 }
 
 async fn request_lifecycle(
@@ -538,14 +554,12 @@ async fn request_lifecycle(
     assert_eq!(result.state, RequestStateView::OperationallyClosed);
     assert!(result.result.is_some());
     assert!(!result.accepted, "a completed result is not acceptance");
-    assert_eq!(
-        completed(
-            daemon
-                .call::<ops::RequestGet>(&RequestRef { space, request })
-                .await
-        ),
-        result
+    let read = completed(
+        daemon
+            .call::<ops::RequestGet>(&RequestRef { space, request })
+            .await,
     );
+    assert_eq!(read.status, result);
 }
 async fn wait_message(daemon: &Daemon, space: rtk_types::SpaceId, query: &str) -> MessageView {
     tokio::time::timeout(WAIT, async {

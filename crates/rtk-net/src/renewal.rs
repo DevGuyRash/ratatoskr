@@ -453,9 +453,7 @@ impl SealedState {
                 file.as_file().sync_all().map_err(io_error)?;
                 file.persist_noclobber(&key_path)
                     .map_err(|e| io_error(e.error))?;
-                std::fs::File::open(dir)
-                    .and_then(|f| f.sync_all())
-                    .map_err(io_error)?;
+                rtk_crypto::private_fs::sync_directory(dir).map_err(io_error)?;
             }
             Err(_) => return Err(Error::new(ErrorKind::AcmeStateKey)),
         }
@@ -505,9 +503,7 @@ impl SealedState {
         file.as_file().sync_all().map_err(io_error)?;
         file.persist(self.dir.join(name))
             .map_err(|e| io_error(e.error))?;
-        std::fs::File::open(&self.dir)
-            .and_then(|f| f.sync_all())
-            .map_err(io_error)
+        rtk_crypto::private_fs::sync_directory(&self.dir).map_err(io_error)
     }
 }
 fn pack(parts: &[&[u8]]) -> Result<Zeroizing<Vec<u8>>> {

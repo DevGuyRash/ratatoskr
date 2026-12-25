@@ -16,14 +16,15 @@ async fn up_starts_a_separate_broker_and_persists_a_real_recovery_proposal() {
     let proposal: rtk_proto::Proposal = completed(
         daemon
             .call::<ops::ProposalGet>(&ProposalRequest {
-                proposal: up.recovery_proposal,
+                proposal: up.recovery_proposal.unwrap(),
             })
             .await,
     )
     .proposal
     .decode()
     .unwrap();
-    assert_eq!(proposal.id, up.recovery_proposal);
+    assert_eq!(Some(proposal.id), up.recovery_proposal);
+    assert_eq!(up.recovery_note, None);
     assert_eq!(proposal.principal, up.principal);
     assert_eq!(
         proposal.class,
@@ -40,7 +41,7 @@ async fn up_starts_a_separate_broker_and_persists_a_real_recovery_proposal() {
     assert!(daemon.state.path().join("broker/evidence.db").is_file());
     assert!(daemon.state.path().join("broker/primary.db").is_file());
 
-    outcome(
+    assert!(matches!(
         daemon
             .call::<ops::MessageSend>(&MessageSendRequest {
                 space: up.solo.space,
@@ -48,8 +49,10 @@ async fn up_starts_a_separate_broker_and_persists_a_real_recovery_proposal() {
                 text: "bootstrap delivery proof".into(),
                 idempotency_key: RequestId::from_bytes([94; 16]),
                 reply_to: None,
+                automatic: None,
                 quote: None,
                 mentions: vec![],
+                role_mentions: Vec::new(),
                 refs: vec![],
                 attachments: vec![],
                 wake: rtk_types::WakeLevel::None,
@@ -58,9 +61,14 @@ async fn up_starts_a_separate_broker_and_persists_a_real_recovery_proposal() {
                 burn: None,
                 derivative_policy: None,
             })
-            .await,
-        Outcome::DurablyQueued,
-    );
+            .await
+            .reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     let search = SearchRequest {
         space: Some(up.solo.space),
         query: "bootstrap delivery proof".into(),
@@ -100,12 +108,82 @@ async fn up_starts_a_separate_broker_and_persists_a_real_recovery_proposal() {
     let resolved = completed(
         daemon
             .call::<ops::LocatorResolve>(&LocatorResolveRequest {
-                locator: located.locator,
+                locator: located.locator.clone(),
             })
             .await,
     );
+    let LocatorView::Message {
+        message: resolved,
+        edited: None,
+    } = resolved
+    else {
+        panic!("a message locator opens the message: {resolved:?}");
+    };
     assert_eq!(resolved.message, delivered.message);
     assert_eq!(resolved.text.as_deref(), Some("bootstrap delivery proof"));
+    // PRD §6.12: once the target is edited, its locator opens the latest version, marked edited.
+    outcome(
+        daemon
+            .call::<ops::MessageEdit>(&MessageEditRequest {
+                message: delivered.message,
+                text: "bootstrap delivery proof, edited".into(),
+                idempotency_key: RequestId::from_bytes([96; 16]),
+                automatic: None,
+            })
+            .await,
+        Outcome::DurablyQueued,
+    );
+    let (latest, edited) = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let LocatorView::Message {
+                message,
+                edited: Some(edited),
+            } = completed(
+                daemon
+                    .call::<ops::LocatorResolve>(&LocatorResolveRequest {
+                        locator: located.locator.clone(),
+                    })
+                    .await,
+            ) {
+                break (message, edited);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the edit is sequenced");
+    assert_eq!(edited, delivered.message);
+    assert_ne!(latest.message, delivered.message);
+    assert_eq!(
+        latest.text.as_deref(),
+        Some("bootstrap delivery proof, edited")
+    );
+    // A thread locator opens the thread it names.
+    let thread = completed(
+        daemon
+            .call::<ops::Locate>(&LocateRequest {
+                target: rtk_proto::LocatorTarget {
+                    space: up.solo.space,
+                    kind: rtk_proto::LocatorKind::Thread,
+                    seq: rtk_types::Seq(0),
+                    header_digest: rtk_types::HeaderDigest::from_bytes([0; 32]),
+                },
+                web: false,
+            })
+            .await,
+    );
+    let LocatorView::Thread { thread } = completed(
+        daemon
+            .call::<ops::LocatorResolve>(&LocatorResolveRequest {
+                locator: thread.locator,
+            })
+            .await,
+    ) else {
+        panic!("a thread locator opens the thread");
+    };
+    assert_eq!(thread.space, up.solo.space);
+    assert_eq!(thread.thread, resolved.thread);
+    assert_eq!(thread.title, "main");
 
     daemon.restart().await;
     let reopened = daemon.up().await;
@@ -119,8 +197,10 @@ async fn up_starts_a_separate_broker_and_persists_a_real_recovery_proposal() {
         text: "fresh broker comparison releases the reopened ratchet".into(),
         idempotency_key: RequestId::from_bytes([95; 16]),
         reply_to: Some(delivered.message),
+        automatic: None,
         quote: None,
         mentions: vec![],
+        role_mentions: Vec::new(),
         refs: vec![],
         attachments: vec![],
         wake: rtk_types::WakeLevel::None,
@@ -129,10 +209,14 @@ async fn up_starts_a_separate_broker_and_persists_a_real_recovery_proposal() {
         burn: None,
         derivative_policy: None,
     };
-    outcome(
-        daemon.call::<ops::MessageSend>(&after_restart).await,
-        Outcome::DurablyQueued,
-    );
+    assert!(matches!(
+        daemon.call::<ops::MessageSend>(&after_restart).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     let second = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let result = completed(
@@ -161,7 +245,7 @@ async fn up_starts_a_separate_broker_and_persists_a_real_recovery_proposal() {
     let persisted = completed(
         daemon
             .call::<ops::ProposalGet>(&ProposalRequest {
-                proposal: up.recovery_proposal,
+                proposal: up.recovery_proposal.unwrap(),
             })
             .await,
     )
@@ -302,5 +386,5 @@ async fn request_result_honors_the_supplied_fence_and_does_not_claim_acceptance(
             .call::<ops::RequestGet>(&RequestRef { space, request })
             .await,
     );
-    assert_eq!(reopened, closed);
+    assert_eq!(reopened.status, closed);
 }

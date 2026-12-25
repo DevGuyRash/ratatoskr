@@ -40,7 +40,15 @@ impl TestCa {
 
     /// Issues a server certificate valid for `localhost`, `127.0.0.1` and `::1`.
     pub fn issue_localhost(&self) -> ServerCert {
-        let names = ["localhost", "127.0.0.1", "::1"].map(String::from).to_vec();
+        self.issue_server(&["localhost", "127.0.0.1", "::1"])
+    }
+
+    /// A server certificate for `names`.
+    pub fn issue_server(&self, names: &[&str]) -> ServerCert {
+        let names = names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>();
         let mut params = CertificateParams::new(names).expect("server certificate parameters");
         params
             .distinguished_name
@@ -51,6 +59,25 @@ impl TestCa {
         let cert = params
             .signed_by(&key, &self.issuer)
             .expect("server certificate");
+        ServerCert {
+            cert: cert.der().clone(),
+            cert_pem: cert.pem(),
+            key: PrivatePkcs8KeyDer::from(key.serialize_der()),
+            key_pem: key.serialize_pem(),
+        }
+    }
+
+    /// Issues a client certificate for mutually authenticated TLS (`ClientAuth`).
+    pub fn issue_client(&self, name: &str) -> ServerCert {
+        let mut params =
+            CertificateParams::new(vec![name.to_owned()]).expect("client certificate parameters");
+        params.distinguished_name.push(DnType::CommonName, name);
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        params.use_authority_key_identifier_extension = true;
+        let key = KeyPair::generate().expect("client key");
+        let cert = params
+            .signed_by(&key, &self.issuer)
+            .expect("client certificate");
         ServerCert {
             cert: cert.der().clone(),
             cert_pem: cert.pem(),

@@ -11,14 +11,6 @@ struct ProjectionGate {
     signal: std::sync::Mutex<std::os::unix::net::UnixStream>,
 }
 impl HostGateway for ProjectionGate {
-    fn http_outcome(
-        &self,
-        _: &EffectContext,
-        _: &NetworkRequest,
-        _: &rtk_net::HttpResponse,
-    ) -> rtk_proto::OutcomeStatus {
-        rtk_proto::OutcomeStatus::Unknown
-    }
     fn begin<'a>(
         &'a self,
         c: &'a EffectContext,
@@ -70,6 +62,61 @@ impl HostGateway for ProjectionGate {
     }
 }
 
+/// Once confined, this process can make no network connection of any family: every external
+/// effect goes through its supervisor, which journals and pins it (PRD §16.2, §16.6). The
+/// refusal must be the filter's (`EPERM` from `socket(2)`), not a network that happens to be
+/// unreachable.
+fn no_socket_can_be_made() {
+    use std::io::ErrorKind::PermissionDenied;
+    let refused = |what: &str, error: std::io::Error| {
+        assert_eq!(error.kind(), PermissionDenied, "{what}: {error}");
+    };
+    refused(
+        "tcp connect",
+        std::net::TcpStream::connect(("127.0.0.1", 9)).unwrap_err(),
+    );
+    refused(
+        "tcp listen",
+        std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap_err(),
+    );
+    refused(
+        "udp bind",
+        std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap_err(),
+    );
+    refused(
+        "unix connect to an existing listener",
+        std::os::unix::net::UnixStream::connect("/ipc/signal").unwrap_err(),
+    );
+    refused(
+        "unix listen",
+        std::os::unix::net::UnixListener::bind("/ipc/new.sock").unwrap_err(),
+    );
+    refused(
+        "socketpair",
+        std::os::unix::net::UnixStream::pair().unwrap_err(),
+    );
+}
+
+/// `socket(2)` itself is refused, for every family a connection could be made with, before any
+/// `connect`, `bind` or `listen` could be what refuses the high-level attempts above.
+fn raw_sockets_are_refused() {
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, socket};
+    for family in [
+        AddressFamily::Inet,
+        AddressFamily::Inet6,
+        AddressFamily::Unix,
+    ] {
+        for kind in [SockType::Stream, SockType::Datagram] {
+            let made = socket(family, kind, SockFlag::empty(), None);
+            assert_eq!(
+                made.err(),
+                Some(nix::errno::Errno::EPERM),
+                "{family:?} {kind:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn isolated_child() {
     if std::env::var_os("RTK_WASM_TEST_CHILD").is_none() {
@@ -117,14 +164,41 @@ fn isolated_child() {
         );
         drop(inherited_key);
         let isolated = IsolatedProcess::from_authenticated_supervisor(&stream).unwrap();
-        tokio::spawn(async {
-            assert!(
-                std::fs::read("/ipc/device-key").is_err(),
-                "existing runtime threads must also be confined"
+        // Every thread that already exists is confined, and so is one started afterwards. The
+        // barrier holds both runtime workers at once, so each of them runs the checks.
+        let workers = Arc::new(std::sync::Barrier::new(2));
+        let tasks: Vec<_> = (0..2)
+            .map(|_| {
+                let workers = workers.clone();
+                tokio::spawn(async move {
+                    workers.wait();
+                    assert!(
+                        std::fs::read("/ipc/device-key").is_err(),
+                        "existing runtime threads must also be confined"
+                    );
+                    raw_sockets_are_refused();
+                    no_socket_can_be_made();
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap();
+        }
+        std::thread::spawn(raw_sockets_are_refused).join().unwrap();
+        raw_sockets_are_refused();
+        no_socket_can_be_made();
+        // A socket the process already holds is a connection it was handed. Writing to it is
+        // how it talks to its supervisor; naming another address to send to is not.
+        {
+            use std::os::fd::AsRawFd;
+            let addressed = nix::sys::socket::sendto(
+                signal.as_raw_fd(),
+                b"x",
+                &nix::sys::socket::UnixAddr::new("/ipc/signal").unwrap(),
+                nix::sys::socket::MsgFlags::empty(),
             );
-        })
-        .await
-        .unwrap();
+            assert_eq!(addressed, Err(nix::errno::Errno::EPERM));
+        }
         // These marker paths are deliberately bind-mounted into the child. The host's
         // own filter, not just bwrap hiding them, must refuse opening all of them.
         for path in ["/ipc/device-key", "/ipc/custodian-key", "/ipc/mls-state"] {
@@ -273,6 +347,7 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
         ];
         let mut m = manifest(caps.clone());
         m.log_destinations.insert("logs.example".into());
+        let declared = m.clone();
         let wasm = wat::parse_str(module(
         &["plaintext_len", "log"],
         "i64.const 0 i64.const 5 i64.const 0 call $log drop i64.const 0 i64.const 0 i64.const 0 call $plaintext_len i32.wrap_i64",
@@ -287,6 +362,7 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
                 package,
                 pin,
                 budgets: Budgets::default(),
+                generation: Generation(1),
             },
         )
         .await
@@ -350,10 +426,15 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
         match collect(&mut stream, scope().request).await {
             Response::Completed(reply) => {
                 assert_eq!(reply.value, 15);
-                assert_eq!(reply.logs_for_export("logs.example").unwrap(), &["hello"]);
                 assert_eq!(
                     reply
-                        .logs_for_export("other.example")
+                        .logs_for_export(&declared, "logs.example", u64::MAX)
+                        .unwrap(),
+                    ["hello"]
+                );
+                assert_eq!(
+                    reply
+                        .logs_for_export(&declared, "other.example", u64::MAX)
                         .unwrap_err()
                         .outcome(),
                     Outcome::PolicyDenied

@@ -14,6 +14,7 @@ core.security-bounds | mandatory-security | active | bounds: [kt-max-staleness <
 core.signature-binding | mandatory-security | active | bounds: [] | Every message's device signature and header-to-ciphertext binding are verified before any other step (§6.4 step 1).
 core.typed-outcomes | mandatory-security | active | bounds: [] | Every denial, downgrade, fallback, and unknown is reported as a typed outcome, never as success (§6.5, P8).
 core.verification-states | mandatory-security | active | bounds: [] | Endpoints keep the verified, unchecked, stale, and contradicted verification states and respond to forks as §7.7 states.
+identity.device-code | optional | active | bounds: [] | Headless device-code enrollment with separate human approval (§4.2). Codes have 40 bits and expire after 10 minutes. Each requester may start five per minute and hold five pending.
 journal.authority.first | mandatory-security | active | bounds: [] | An authority event commits exactly when durable in the independent authority journal; the primary store is derived from it (§19).
 journal.evidence | mandatory-security | active | bounds: [dedup-retention rule: at least 7 days, and at least the longest declared retry and redrive horizon plus the maximum tolerated clock skew] | Every E2 and E3 attempt is journaled in an independent execution-evidence journal before the external call (§10.3).
 link.l0 | optional | active | bounds: [] | L0 handle links: a non-secret identifier that returns instructions and metadata by GET and grants nothing (§13.5).
@@ -33,6 +34,7 @@ secret.s2.bound | optional | active | bounds: [revocation-feed-freshness <= 9000
 secret.s2.contained | optional | active | bounds: [revocation-feed-freshness <= 900000ms; secret-use-rate required] | S2 use by reference in a contained form at an allowed destination: containment enforced, reveal-equivalent against an agent that tries, a rate required (§7.11).
 space.bridged-pair | space-required | active | bounds: [] | A bridged pair space locked to a bridge, the platform user it represents, and one counterpart; never called direct (§6.11).
 space.direct | space-required | active | bounds: [] | A direct space whose membership is locked to exactly two principals, each device with key custody principal-held (§6.11).
+space.transparent | space-required | active | bounds: [] | A transparent space: every message but control, checkpoint and secret travels in the clear, signed by its device over its space, MLS epoch and header; fixed when the group is created and never added or removed (§6.2).
 store.postgres.fenced | optional | active | bounds: [] | PostgreSQL primary storage under the §19 fencing construction: the sequencer lease row locked first and every sequenced write checked against it (§19, §25 C3).
 template.team | optional | active | bounds: [] | The built-in team space template (§6.15).
 webhook.ping | optional | active | bounds: [dedup-retention rule: at least 7 days, and at least the longest declared retry and redrive horizon plus the maximum tolerated clock skew] | Ping webhooks: content-free event metadata in the §17.3 fields, E3 duplicate-tolerant, deduplicated by event ID (§17.3).

@@ -23,6 +23,7 @@ async fn gate_facts_are_reported_as_found() {
         .await
         .unwrap();
     alice.endpoint.apply_feeds(pki.feeds(1)).await.unwrap();
+    let before = alice.endpoint.space_info(space).await.unwrap();
 
     // The creator of a group space holds no secret right there.
     let state = alice
@@ -67,11 +68,14 @@ async fn gate_facts_are_reported_as_found() {
         )
         .await
         .unwrap();
-    client.wait_accepted(control, WAIT).await.unwrap();
+    let accepted = client.wait_accepted(control, WAIT).await.unwrap();
     common::eventually(&alice.endpoint, || async {
         !alice.endpoint.andons(space).await.unwrap().is_empty()
     })
     .await;
+    let position = alice.endpoint.space_position(space).await.unwrap();
+    assert_eq!(position.main_thread, before.main_thread);
+    assert!(position.cursor > before.cursor && position.cursor >= accepted);
     alice.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
     let state = alice
         .endpoint

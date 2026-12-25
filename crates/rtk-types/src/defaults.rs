@@ -290,6 +290,12 @@ const fn fixed(v: Value) -> DefaultValue {
     DefaultValue::Value(v)
 }
 
+/// How long before a mail arrives its member may have signed it (§17.6 "inside its replay window").
+/// The PRD states no value for mail. This one is a decision of 23 December 2026, which the owner
+/// has still to confirm (docs/FOLLOWUPS.md). It is no row of §3.9, so it is not in the registry
+/// below, and nothing configures it.
+pub const MAIL_SIGNATURE_WINDOW: DurationMs = DurationMs::from_days(7);
+
 // ---- §3.9 security bounds: defaults ----
 
 /// `kt-max-staleness` default (§3.9).
@@ -302,6 +308,13 @@ pub const KT_WITNESS_N: u64 = 3;
 pub const CAPABILITY_TOKEN_LIFETIME: DurationMs = DurationMs::from_hours(1);
 /// Revocation-feed freshness for a secret use (§3.9).
 pub const REVOCATION_FEED_FRESHNESS: DurationMs = DurationMs::from_mins(5);
+/// How far ahead of the clock of whoever acts on it something may be dated that another machine
+/// dates to say how fresh it is ([`Timestamp::is_fresh`](crate::Timestamp::is_fresh)). The clocks
+/// of two machines never agree exactly.
+pub const CLOCK_LEAD: DurationMs = DurationMs::from_mins(1);
+/// How far ahead of the sequencer's time a signer may date a statement for the members to take it
+/// (PRD §9.1, §12.9, §7.10, §12.3, §14.1).
+pub const SIGNER_LEAD: DurationMs = DurationMs::from_mins(5);
 /// `consent-freshness` (§3.9).
 pub const CONSENT_FRESHNESS: DurationMs = DurationMs::from_hours(1);
 /// `burn-sync-max-staleness` (§3.9).

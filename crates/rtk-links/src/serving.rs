@@ -12,7 +12,7 @@ use rtk_store::{
     StoreError, StoreResult,
 };
 use rtk_types::{HasOutcome, LinkId, LinkLevel, Outcome, PrincipalId, SpaceId, Timestamp};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 /// All non-link authority events must be routed by the assembler to their own handler. This
@@ -24,37 +24,46 @@ pub fn apply_authority<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) 
         let AuthorityEvent::LinkEnded { space, link, end } = event else {
             return Err(StoreError::Refused(Outcome::PolicyDenied));
         };
-        let state = match end {
-            LinkEnd::Revoked => State::Revoked,
-            LinkEnd::Expired => State::Expired,
-            LinkEnd::ServingRevoked => State::ServingRevoked,
-        };
         if entry.scope() != Scope::Space(space) {
             return Err(StoreError::Refused(Outcome::Malformed));
         }
-        // Keep a tombstone even when restoring a backup older than link creation.
-        tx.put(ended_key(link), vec![1]).await?;
-        tx.delete(box_key(link)).await?;
-        if let Some(bytes) = tx
-            .get_sequenced(StateTable::Registers, row_key(link))
-            .await?
-        {
-            let mut row: LinkRecord = decode(&bytes)?;
-            if row.state == State::Live {
-                row.end(state);
-            }
-            tx.put(gate_key(link), encode(&row.serving_gate())?).await?;
-            tx.put_sequenced(StateTable::Registers, row_key(link), encode(&row)?)
-                .await?;
-        }
-        Ok(())
+        apply_link_end(tx, link, end).await
     })
 }
 
-/// Request-owned deposit reservations shared by one broker sequencer's store handles.
-/// Dropping a request releases its reservation; durable quota stays in the primary store.
-#[derive(Default)]
-pub struct PendingDeposits(Mutex<Vec<(SpaceId, LinkId, Weak<()>)>>);
+/// The link domain's part of applying a `LinkEnded` authority event: a tombstone that outlives
+/// even a restore from a backup older than the link's creation, the row's ending state, and the
+/// deletion of the ciphertext and of every deposit still waiting on it. An assembler whose own authority applier handles every other category
+/// calls this from its `LinkEnded` arm so that revocation and replay agree.
+pub async fn apply_link_end<T: ApplyTxn>(
+    tx: &mut T,
+    link: LinkId,
+    end: LinkEnd,
+) -> StoreResult<()> {
+    let state = match end {
+        LinkEnd::Revoked => State::Revoked,
+        LinkEnd::Expired => State::Expired,
+        LinkEnd::ServingRevoked => State::ServingRevoked,
+    };
+    tx.put(ended_key(link), vec![1]).await?;
+    tx.delete(box_key(link)).await?;
+    if let Some(bytes) = tx
+        .get_sequenced(StateTable::Registers, row_key(link))
+        .await?
+    {
+        let mut row: LinkRecord = decode(&bytes)?;
+        // A used-up join link can still be revoked: it stops answering its redeemers.
+        let used = row.state == State::Consumed && row.declaration.verb == LinkVerb::JoinGuest;
+        if row.state == State::Live || used {
+            row.end(state);
+        }
+        tx.put(gate_key(link), encode(&row.serving_gate())?).await?;
+        tx.put_sequenced(StateTable::Registers, row_key(link), encode(&row)?)
+            .await?;
+        crate::queue::end_waiting(tx, row.declaration.space, link).await?;
+    }
+    Ok(())
+}
 
 /// Current restore health is a required assembly input. Following backup restore it must come
 /// from `rtk_store::decide_restore`, not a user/configuration assertion.
@@ -65,10 +74,6 @@ pub struct LinkStore<'a, P: JournalApplier, J> {
     pub lease: SequencerLease,
     pub restore: &'a rtk_store::RestoreDecision,
     pub clock: &'a dyn rtk_env::Clock,
-    /// Share one list across this broker sequencer's LinkStore handles. Weak tokens reserve
-    /// in-flight quota without storage locks; dropping the request releases its token.
-    /// Durable quota and replay checks still run under the fence on both sides of screening.
-    pub pending_deposits: &'a PendingDeposits,
     /// The broker's dispatcher for every authority category in this space, routing
     /// LinkEnded to apply_authority. A link-only deployment can pass apply_authority.
     pub apply:
@@ -128,6 +133,20 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .await??;
         self.create(row, sealed).await
     }
+    /// Create an L0 handle from the creating device's signed request (see
+    /// [`crate::wire::CreateHandle`]); the broker's own journaled commit is its only ledger.
+    pub async fn create_handle(
+        &self,
+        request: Signed<crate::wire::CreateHandle>,
+        certificate: rtk_proto::DeviceCertificate,
+        compute: &ComputePool,
+    ) -> Result<()> {
+        let now = self.clock.now();
+        let (row, sealed) = compute
+            .submit(move || crate::wire::CreateHandle::verify(request, &certificate, now))?
+            .await??;
+        self.create(row, sealed).await
+    }
     /// The endpoint provides an MLS-sealed declaration. It is committed with the row as a
     /// durable outbox item; the broker sequences/fans it out using its normal message path.
     pub async fn create(&self, row: NewLink, sealed_declaration: Vec<u8>) -> Result<()> {
@@ -171,6 +190,14 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         if let Some(ciphertext) = ciphertext {
             tx.put(box_key(id), ciphertext).await?;
         }
+        index_link(
+            &mut tx,
+            row.declaration.space,
+            id,
+            row.declaration.expiry,
+            self.clock.now(),
+        )
+        .await?;
         tx.put_sequenced(StateTable::Registers, ledger_key, encode(&id)?)
             .await?;
         tx.put_sequenced(StateTable::Registers, row_key(id), encode(&row)?)
@@ -185,18 +212,48 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         tx.commit().await?;
         Ok(())
     }
+    /// The space's links in ID order after `after`, at most `limit` (the space index is
+    /// bounded; see [`MAX_SPACE_LINKS`]). Each is read under the fence, so an entry whose row
+    /// is gone is skipped rather than reported.
+    pub async fn list(&self, after: Option<LinkId>, limit: usize) -> Result<Vec<LinkRecord>> {
+        let mut tx = self.current().await?;
+        let index: SpaceIndex = tx
+            .get_sequenced(StateTable::Registers, index_key(self.space))
+            .await?
+            .map(|bytes| decode(&bytes))
+            .transpose()?
+            .unwrap_or_default();
+        let ids: Vec<LinkId> = index
+            .0
+            .keys()
+            .filter(|id| after.is_none_or(|after| **id > after))
+            .take(limit.min(256))
+            .copied()
+            .collect();
+        let mut rows = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(bytes) = tx.get_sequenced(StateTable::Registers, row_key(id)).await? else {
+                continue;
+            };
+            let mut row: LinkRecord = decode(&bytes)?;
+            if let Some(bytes) = tx
+                .get_sequenced(StateTable::Receipts, fetch_key(id))
+                .await?
+            {
+                let observations: FetchObservations = decode(&bytes)?;
+                row.fetches = observations.count;
+                for (ip, count) in observations.ips {
+                    *row.ips.entry(ip).or_default() += count;
+                }
+            }
+            rows.push(row);
+        }
+        Ok(rows)
+    }
     pub async fn declaration_outbox(&self, id: LinkId) -> Result<Option<Vec<u8>>> {
         let mut tx = self.current().await?;
         Ok(tx
             .get_sequenced(StateTable::Registers, declaration_key(id))
-            .await?)
-    }
-    /// Read the durably queued MLS deposit after its acceptance ordinal. The SDK sends it
-    /// through its ordinary idempotent outbox path; the broker never opens these bytes.
-    pub async fn deposit_outbox(&self, id: LinkId, redemption: u32) -> Result<Option<Vec<u8>>> {
-        let mut tx = self.current().await?;
-        Ok(tx
-            .get_sequenced(StateTable::Registers, deposit_key(id, redemption)?)
             .await?)
     }
     pub async fn redemption_receipt(
@@ -211,11 +268,15 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .transpose()
     }
     pub async fn inspect(&self, id: LinkId) -> Result<LinkRecord> {
+        self.find(id).await?.ok_or_else(Error::hidden)
+    }
+    /// [`Self::inspect`] for a caller that must tell a link that is not there from one it could
+    /// not read.
+    pub async fn find(&self, id: LinkId) -> Result<Option<LinkRecord>> {
         let mut tx = self.current().await?;
-        let bytes = tx
-            .get_sequenced(StateTable::Registers, row_key(id))
-            .await?
-            .ok_or_else(Error::hidden)?;
+        let Some(bytes) = tx.get_sequenced(StateTable::Registers, row_key(id)).await? else {
+            return Ok(None);
+        };
         let mut row: LinkRecord = decode(&bytes)?;
         if let Some(bytes) = tx
             .get_sequenced(StateTable::Receipts, fetch_key(id))
@@ -227,7 +288,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                 *row.ips.entry(ip).or_default() += count;
             }
         }
-        Ok(row)
+        Ok(Some(row))
     }
     /// Returns a uniform response after the same fixed response-time floor for all hidden
     /// states. Server bindings must not log request bodies, Authorization or fragments.
@@ -278,7 +339,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         if (request.method == Method::Get && row.declaration.mode == RetrievalMode::Once)
             || row.declaration.level == LinkLevel::L0
         {
-            return Ok(instructions(&row));
+            return Ok(instructions(&row, facts));
         }
         let ticket_acquisition =
             matches!(row.declaration.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
@@ -287,7 +348,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             && matches!(row.declaration.level, LinkLevel::L1 | LinkLevel::L2);
         let descriptor_acquisition = ticket_acquisition || deposit_descriptor;
         if row.declaration.verb != LinkVerb::View && !descriptor_acquisition {
-            return Ok(instructions(&row));
+            return Ok(instructions(&row, facts));
         }
         let ciphertext = tx
             .get(box_key(request.link))
@@ -409,7 +470,12 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         Ok(permit)
     }
     /// Permission is the broker's current authenticated creator/right-holder/admin decision.
-    pub async fn revoke(&self, id: LinkId, allowed: bool, expired: bool) -> Result<()> {
+    pub async fn revoke(
+        &self,
+        id: LinkId,
+        allowed: bool,
+        expired: bool,
+    ) -> Result<rtk_store::AppendOutcome> {
         if !allowed {
             return Err(Error::denied());
         }
@@ -429,7 +495,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             },
         };
         let clock = self.clock;
-        rtk_store::commit_authority_event(
+        Ok(rtk_store::commit_authority_event(
             self.primary,
             self.authority,
             self.lease,
@@ -450,8 +516,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             },
             &self.apply,
         )
-        .await?;
-        Ok(())
+        .await?)
     }
     /// Receive a signed invalidation from the creator endpoint. Certificate provenance comes
     /// from the broker's admitted device history; current loss of authority may itself be the cause.
@@ -539,381 +604,6 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         } else {
             Ok(false)
         }
-    }
-
-    /// Reserve the ticket for a proved fresh device. Retrying that same request returns
-    /// the same pending notice; a second device cannot steal it. No Welcome is produced.
-    pub async fn begin_ticket(
-        &self,
-        signed: &Signed<crate::ticket::Redemption>,
-        credential: &crate::ticket::TicketCredential,
-        facts: impl std::future::Future<Output = Result<ActionFacts>>,
-        compute: &ComputePool,
-    ) -> Result<crate::ticket::PendingTicket> {
-        uniform(async {
-            let facts = facts.await?;
-            self.begin_ticket_inner(signed, credential, &facts, compute)
-                .await
-        })
-        .await
-    }
-    async fn begin_ticket_inner(
-        &self,
-        signed: &Signed<crate::ticket::Redemption>,
-        credential: &crate::ticket::TicketCredential,
-        facts: &ActionFacts,
-        compute: &ComputePool,
-    ) -> Result<crate::ticket::PendingTicket> {
-        if !facts.rate_allowed {
-            return Err(Error::new(Outcome::Overloaded, "link rate limit"));
-        }
-        let signed = signed.clone();
-        let request = compute
-            .submit(move || crate::ticket::Redemption::verify(&signed).cloned())?
-            .await??;
-        let mut tx = self.current().await?;
-        let now = self.clock.now();
-        let mut row: LinkRecord = decode(
-            &tx.get_sequenced(StateTable::Registers, row_key(request.link))
-                .await?
-                .ok_or_else(Error::hidden)?,
-        )?;
-        row.check(facts, now)?;
-        if !matches!(row.declaration.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
-            || row
-                .credential_hash
-                .is_none_or(|hash| !credential.matches(&hash))
-            || row.declaration.verb == LinkVerb::JoinGuest && request.key_package.is_none()
-        {
-            return Err(Error::hidden());
-        }
-        if let Some(pending) = &row.pending {
-            if pending == &request {
-                let ciphertext = tx
-                    .get(box_key(request.link))
-                    .await?
-                    .ok_or_else(Error::hidden)?;
-                return Ok(crate::ticket::PendingTicket {
-                    redemption: request,
-                    ciphertext,
-                });
-            }
-            return Err(Error::hidden());
-        }
-        let ciphertext = tx
-            .get(box_key(request.link))
-            .await?
-            .ok_or_else(Error::hidden)?;
-        row.pending = Some(request.clone());
-        tx.put_sequenced(StateTable::Registers, row_key(request.link), encode(&row)?)
-            .await?;
-        tx.commit().await?;
-        Ok(crate::ticket::PendingTicket {
-            redemption: request,
-            ciphertext,
-        })
-    }
-    /// Call only after the endpoint has obtained a TicketGrant from the identity validator
-    /// and ceremony. The committed receipt is the broker's observation, not MLS admission.
-    pub async fn finish_ticket(
-        &self,
-        signed: Signed<crate::wire::ConsumeTicket>,
-        certificate: rtk_proto::DeviceCertificate,
-        ip: IpClass,
-        facts: impl std::future::Future<Output = Result<ActionFacts>>,
-        broker: &BrokerSigner<'_>,
-    ) -> Result<()> {
-        uniform(async {
-            let facts = facts.await?;
-            self.finish_ticket_inner(signed, certificate, ip, &facts, broker)
-                .await
-        })
-        .await
-    }
-    async fn finish_ticket_inner(
-        &self,
-        signed: Signed<crate::wire::ConsumeTicket>,
-        certificate: rtk_proto::DeviceCertificate,
-        ip: IpClass,
-        facts: &ActionFacts,
-        broker: &BrokerSigner<'_>,
-    ) -> Result<()> {
-        if !facts.rate_allowed {
-            return Err(Error::new(Outcome::Overloaded, "link rate limit"));
-        }
-        let mut tx = self.current().await?;
-        let now = self.clock.now();
-        let (grant, certificate) = broker
-            .compute
-            .submit(move || {
-                signed.verify(&certificate.device_key)?;
-                Ok::<_, Error>((signed.statement, certificate))
-            })?
-            .await??;
-        let id = grant.redemption.link;
-        let mut row: LinkRecord = decode(
-            &tx.get_sequenced(StateTable::Registers, row_key(id))
-                .await?
-                .ok_or_else(Error::hidden)?,
-        )?;
-        row.check(facts, now)?;
-        let declaration = row.declaration.clone();
-        let digest = broker
-            .compute
-            .submit(move || rtk_proto::tagged_digest("ratatoskr.link.grant/1", &declaration))?
-            .await??;
-        if certificate.device != row.declaration.device
-            || certificate.principal != row.declaration.creator
-            || grant.device != certificate.device
-            || grant.space != self.space
-            || grant.expiry <= now
-            || row.pending.as_ref() != Some(&grant.redemption)
-            || grant.declaration_digest != digest
-        {
-            return Err(Error::hidden());
-        }
-        row.redeem(ip, facts, now)?;
-        row.pending = None;
-        tx.delete(box_key(id)).await?;
-        record_receipt(&mut tx, &row, ip, now, broker).await?;
-        tx.put_sequenced(StateTable::Registers, row_key(id), encode(&row)?)
-            .await?;
-        tx.put(gate_key(id), encode(&row.serving_gate())?).await?;
-        tx.commit().await?;
-        Ok(())
-    }
-    /// Admit and reserve quota under a short fence, then screen with no transaction open.
-    /// Reopen the fence and recheck liveness, credentials, replay and quota before accepting.
-    /// Refusal or cancellation releases the request's reservation, without an async cleanup
-    /// task or a durable quota debit. The entire operation, including screening, is uniform.
-    pub async fn deposit<F>(
-        &self,
-        request: ServeRequest<'_>,
-        deposit: &crate::dropbox::Deposit,
-        screen: impl FnOnce(Declaration, crate::dropbox::Deposit) -> F,
-        credential: Option<&crate::dropbox::DepositCredential>,
-        facts: impl std::future::Future<Output = Result<ActionFacts>>,
-        broker: &BrokerSigner<'_>,
-    ) -> Result<u32>
-    where
-        F: std::future::Future<
-                Output = Result<(
-                    crate::dropbox::ScreenedDeposit,
-                    rtk_proto::DeviceCertificate,
-                )>,
-            >,
-    {
-        uniform(async {
-            let facts = facts.await?;
-            self.deposit_inner(request, deposit, screen, credential, &facts, broker, None)
-                .await
-        })
-        .await
-    }
-    /// Gateway device-authenticated L3 posts carry no reader bearer. The broker checks the
-    /// named gateway, ciphertext digest, liveness and replay ID before contacting the receiver.
-    pub async fn deposit_gateway<F>(
-        &self,
-        signed: Signed<crate::gateway::PostRequest>,
-        certificate: rtk_proto::DeviceCertificate,
-        deposit: &crate::dropbox::Deposit,
-        screen: impl FnOnce(Declaration, crate::dropbox::Deposit) -> F,
-        facts: impl std::future::Future<Output = Result<ActionFacts>>,
-        broker: &BrokerSigner<'_>,
-    ) -> Result<Signed<crate::gateway::PostPermit>>
-    where
-        F: std::future::Future<
-                Output = Result<(
-                    crate::dropbox::ScreenedDeposit,
-                    rtk_proto::DeviceCertificate,
-                )>,
-            >,
-    {
-        uniform(async {
-            let facts = facts.await?;
-            let (claim, principal) = broker
-                .compute
-                .submit(move || {
-                    signed.verify(&certificate.device_key)?;
-                    Ok::<_, Error>((signed.statement, certificate.principal))
-                })?
-                .await??;
-            let request = ServeRequest {
-                link: claim.link,
-                method: Method::Post,
-                authorization: None,
-                gateway: None,
-                ip: claim.ip,
-            };
-            let redemption = self
-                .deposit_inner(
-                    request,
-                    deposit,
-                    screen,
-                    None,
-                    &facts,
-                    broker,
-                    Some((&claim, principal)),
-                )
-                .await?;
-            let at = self.clock.now();
-            let key = broker.key.clone();
-            Ok(broker
-                .compute
-                .submit(move || {
-                    Signed::sign(
-                        crate::gateway::PostPermit {
-                            request: claim,
-                            redemption,
-                            at,
-                        },
-                        &key,
-                    )
-                })?
-                .await??)
-        })
-        .await
-    }
-    #[allow(clippy::too_many_arguments)]
-    async fn deposit_inner<F>(
-        &self,
-        request: ServeRequest<'_>,
-        deposit: &crate::dropbox::Deposit,
-        screen: impl FnOnce(Declaration, crate::dropbox::Deposit) -> F,
-        credential: Option<&crate::dropbox::DepositCredential>,
-        facts: &ActionFacts,
-        broker: &BrokerSigner<'_>,
-        gateway: Option<(&crate::gateway::PostRequest, PrincipalId)>,
-    ) -> Result<u32>
-    where
-        F: std::future::Future<
-                Output = Result<(
-                    crate::dropbox::ScreenedDeposit,
-                    rtk_proto::DeviceCertificate,
-                )>,
-            >,
-    {
-        let (tx, row, _) = self
-            .admit_deposit(&request, deposit, credential, facts, broker, gateway)
-            .await?;
-        let reservation = Arc::new(());
-        {
-            let mut pending = self.pending_deposits.0.lock().map_err(|_| {
-                Error::new(Outcome::JournalUnavailable, "deposit admission unavailable")
-            })?;
-            pending.retain(|(_, _, entry)| entry.strong_count() != 0);
-            let active = pending
-                .iter()
-                .filter(|(space, link, _)| *space == self.space && *link == request.link)
-                .count();
-            if row
-                .declaration
-                .uses
-                .is_some_and(|uses| active >= uses.saturating_sub(row.redemptions) as usize)
-            {
-                return Err(Error::hidden());
-            }
-            pending.push((self.space, request.link, Arc::downgrade(&reservation)));
-        }
-        tx.commit().await?;
-        let declaration = row.declaration.clone();
-        let encrypted = deposit.clone();
-        let (screened, receiver) = screen(declaration.clone(), encrypted.clone()).await?;
-        let screened = broker
-            .compute
-            .submit(move || {
-                screened.verify(&declaration, &encrypted, &receiver)?;
-                Ok::<_, Error>(screened)
-            })?
-            .await??;
-        let (mut tx, mut row, replay_key) = self
-            .admit_deposit(&request, deposit, credential, facts, broker, gateway)
-            .await?;
-        let now = self.clock.now();
-        if let Some(key) = replay_key {
-            tx.put_sequenced(StateTable::Receipts, key, encode(&(request.link, now))?)
-                .await?;
-        }
-        row.redeem(request.ip, facts, now)?;
-        if !row.ciphertext_available {
-            tx.delete(box_key(request.link)).await?;
-        }
-        let key = deposit_key(request.link, row.redemptions)?;
-        tx.put_sequenced(StateTable::Registers, key, encode(&screened)?)
-            .await?;
-        record_receipt(&mut tx, &row, request.ip, now, broker).await?;
-        tx.put_sequenced(StateTable::Registers, row_key(request.link), encode(&row)?)
-            .await?;
-        tx.put(gate_key(request.link), encode(&row.serving_gate())?)
-            .await?;
-        tx.commit().await?;
-        Ok(row.redemptions)
-    }
-    #[allow(clippy::too_many_arguments)]
-    async fn admit_deposit(
-        &self,
-        request: &ServeRequest<'_>,
-        deposit: &crate::dropbox::Deposit,
-        credential: Option<&crate::dropbox::DepositCredential>,
-        facts: &ActionFacts,
-        broker: &BrokerSigner<'_>,
-        gateway: Option<(&crate::gateway::PostRequest, PrincipalId)>,
-    ) -> Result<(P::ApplyTxn, LinkRecord, Option<DedupKey>)> {
-        if request.method != Method::Post {
-            return Err(Error::denied());
-        }
-        if !facts.rate_allowed {
-            return Err(Error::new(Outcome::Overloaded, "link rate limit"));
-        }
-        let mut tx = self.current().await?;
-        let now = self.clock.now();
-        let row: LinkRecord = decode(
-            &tx.get_sequenced(StateTable::Registers, row_key(request.link))
-                .await?
-                .ok_or_else(Error::hidden)?,
-        )?;
-        row.check(facts, now)?;
-        if row.declaration.verb != LinkVerb::Post {
-            return Err(Error::hidden());
-        }
-        let mut replay_key = None;
-        if row.declaration.level == LinkLevel::L3 {
-            let (claim, principal) = gateway.ok_or_else(Error::hidden)?;
-            if claim.space != self.space
-                || claim.expiry <= now
-                || claim.expiry > row.declaration.expiry
-                || row
-                    .declaration
-                    .gateway
-                    .as_ref()
-                    .is_none_or(|g| g.principal != principal)
-            {
-                return Err(Error::hidden());
-            }
-            let encrypted = deposit.clone();
-            let digest = broker.compute.submit(move || encrypted.digest())?.await??;
-            if digest != claim.deposit_digest {
-                return Err(Error::hidden());
-            }
-            let key = DedupKey(rtk_proto::tagged_digest(
-                "ratatoskr.gateway.post/1",
-                &(principal, claim.request),
-            )?);
-            if tx.get_sequenced(StateTable::Receipts, key).await?.is_some() {
-                return Err(Error::hidden());
-            }
-            replay_key = Some(key);
-        } else if gateway.is_some() {
-            return Err(Error::hidden());
-        }
-        if matches!(row.declaration.level, LinkLevel::L1 | LinkLevel::L2)
-            && row
-                .credential_hash
-                .is_none_or(|hash| credential.is_none_or(|c| !c.matches(&hash)))
-        {
-            return Err(Error::hidden());
-        }
-        Ok((tx, row, replay_key))
     }
 }
 
@@ -1066,22 +756,25 @@ impl GatewayRead {
         )?)
     }
 }
-pub(crate) fn instructions(row: &LinkRecord) -> http::Response<Zeroizing<Vec<u8>>> {
+pub(crate) fn instructions(
+    row: &LinkRecord,
+    facts: &ActionFacts,
+) -> http::Response<Zeroizing<Vec<u8>>> {
     pages::Instructions {
         level: row.declaration.level,
         verb: row.declaration.verb,
         mode: row.declaration.mode,
-        admission_key: row.declaration.admission_key,
+        admission_key: facts.admission_key,
     }
     .render()
 }
-async fn record_receipt<T: ApplyTxn>(
+pub(crate) async fn record_receipt<T: ApplyTxn>(
     tx: &mut T,
     row: &LinkRecord,
     ip: IpClass,
     now: Timestamp,
     broker: &BrokerSigner<'_>,
-) -> Result<()> {
+) -> Result<Signed<Receipt>> {
     let receipt = Receipt::new(
         ReceiptKind::LinkRedeemed,
         ReceiptSubject::Link {
@@ -1099,17 +792,11 @@ async fn record_receipt<T: ApplyTxn>(
     let key = receipt_key(row.declaration.link, row.redemptions)?;
     tx.put_sequenced(StateTable::Receipts, key, encode(&signed)?)
         .await?;
-    Ok(())
+    Ok(signed)
 }
 fn receipt_key(id: LinkId, redemption: u32) -> Result<DedupKey> {
     Ok(DedupKey(rtk_proto::tagged_digest(
         "ratatoskr.link-redeemed",
-        &(id, redemption),
-    )?))
-}
-fn deposit_key(id: LinkId, redemption: u32) -> Result<DedupKey> {
-    Ok(DedupKey(rtk_proto::tagged_digest(
-        "ratatoskr.link.deposit.outbox/1",
         &(id, redemption),
     )?))
 }
@@ -1122,22 +809,64 @@ fn ended_key(id: LinkId) -> DedupKey {
 fn declaration_key(id: LinkId) -> DedupKey {
     key(b"ratatoskr.link.declaration/1", id)
 }
-fn key(domain: &[u8], id: LinkId) -> DedupKey {
+pub(crate) fn key(domain: &[u8], id: LinkId) -> DedupKey {
     let mut bytes = domain.to_vec();
     bytes.extend_from_slice(id.as_bytes());
     DedupKey(rtk_crypto::sha256(&bytes))
 }
-fn encode<T: serde::Serialize>(value: &T) -> StoreResult<Vec<u8>> {
+pub(crate) fn encode<T: serde::Serialize>(value: &T) -> StoreResult<Vec<u8>> {
     rtk_codec::to_vec(value).map_err(|_| StoreError::Refused(Outcome::Malformed))
 }
-fn decode<T: serde::de::DeserializeOwned + serde::Serialize>(bytes: &[u8]) -> StoreResult<T> {
+pub(crate) fn decode<T: serde::de::DeserializeOwned + serde::Serialize>(
+    bytes: &[u8],
+) -> StoreResult<T> {
     rtk_codec::from_slice(bytes).map_err(|_| StoreError::Refused(Outcome::Malformed))
 }
 
-fn box_key(id: LinkId) -> DedupKey {
+/// The most links one space's index keeps. Entries expired for longer than the ledger detail
+/// retention (C1) are dropped to make room; a space with this many unexpired links refuses
+/// another.
+pub const MAX_SPACE_LINKS: usize = 4096;
+/// The per-space link index: every link of a space with its serving expiry, in ID order.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct SpaceIndex(std::collections::BTreeMap<LinkId, Timestamp>);
+fn index_key(space: SpaceId) -> DedupKey {
+    DedupKey(rtk_crypto::sha256(
+        &[b"ratatoskr.link.space-index/1".as_slice(), space.as_bytes()].concat(),
+    ))
+}
+async fn index_link<T: ApplyTxn>(
+    tx: &mut T,
+    space: SpaceId,
+    id: LinkId,
+    expiry: Timestamp,
+    now: Timestamp,
+) -> Result<()> {
+    let mut index: SpaceIndex = tx
+        .get_sequenced(StateTable::Registers, index_key(space))
+        .await?
+        .map(|bytes| decode(&bytes))
+        .transpose()?
+        .unwrap_or_default();
+    if index.0.len() >= MAX_SPACE_LINKS {
+        let horizon = now
+            .checked_sub(rtk_types::defaults::LEDGER_DETAIL_RETENTION)
+            .unwrap_or(Timestamp::UNIX_EPOCH);
+        index.0.retain(|_, expiry| *expiry > horizon);
+        if index.0.len() >= MAX_SPACE_LINKS {
+            return Err(Error::new(Outcome::Overloaded, "space link limit"));
+        }
+    }
+    index.0.insert(id, expiry);
+    tx.put_sequenced(StateTable::Registers, index_key(space), encode(&index)?)
+        .await?;
+    Ok(())
+}
+
+pub(crate) fn box_key(id: LinkId) -> DedupKey {
     key(b"ratatoskr.link.ciphertext/1", id)
 }
-fn gate_key(id: LinkId) -> DedupKey {
+pub(crate) fn gate_key(id: LinkId) -> DedupKey {
     key(b"ratatoskr.link.serving-gate/1", id)
 }
 

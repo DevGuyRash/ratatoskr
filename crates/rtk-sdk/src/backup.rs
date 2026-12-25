@@ -1,59 +1,160 @@
 //! Opt-in endpoint backup (§7.9). The format explicitly enumerates metadata and selected
 //! history; it has no database/MLS-state copy path. Restored policy and verification facts are
 //! hints pending fresh authority synchronization, never live authority or executable requests.
+use crate::store::seq_key;
 use crate::{
-    CallResult, Disclosure, EffectPermit, Endpoint, ExternalDeclaration, ExternalResponse,
-    ExternalSystem, LookupAnswer, Result, SdkError,
+    CallResult, DelegateAttribution, Disclosure, EffectPermit, Endpoint, ExternalDeclaration,
+    ExternalResponse, ExternalSystem, LookupAnswer, Result, SdkError,
 };
 use rtk_crypto::{
     AeadKey, AeadNonce, HpkeEnvelope, Passphrase, PassphraseWrapped, X25519Public, X25519Secret,
 };
-use rtk_proto::{DisclosedObject, DisclosurePath, Payload, RecipientClass, SealedBody};
-use rtk_types::{DurationMs, MessageRef, Outcome, SpaceId, Timestamp};
+use rtk_proto::{
+    DisclosedObject, DisclosurePath, Payload, RecipientClass, SealedBody, Signed, SignedAnnotation,
+    SignedHeader,
+};
+use rtk_types::{DurationMs, Kind, MessageRef, Outcome, PrincipalId, SpaceId, ThreadId, Timestamp};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
 pub const BACKUP_OPERATION: &str = "rtk.sdk.backup";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupPlan {
+    /// Its ledger records the backup, as does that of every space history is taken from.
     pub space: SpaceId,
     /// Empty means metadata only. Only these explicitly opted-in messages are copied.
     pub history: Vec<MessageRef>,
-    pub recovery: X25519Public,
+    /// The key of the recovery code that opens it, where there is one; a passphrase opens it
+    /// otherwise.
+    pub recovery: Option<X25519Public>,
     pub expires: Timestamp,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupMetadata {
     pub identity: crate::Identity,
+    /// Every principal this endpoint authenticated, itself included: the device-set state.
     pub contacts: Vec<crate::PrincipalFacts>,
+    /// This principal's external-key bindings (§4.11), as this endpoint installed them.
+    pub bindings: Vec<crate::identity_bindings::StoredBinding>,
     pub consent: Option<rtk_proto::ConsentManifest>,
     pub consent_generation: u64,
     pub policy_generation: rtk_types::Generation,
+    /// The last checkpoint each peer device was compared at, in every space.
     pub verification: Vec<rtk_kt::ComparisonArtifacts>,
     pub at: Timestamp,
     /// The SDK has no secret-value or custody-key access. Custodian key backups use the
     /// custodian's own journaled adapter and must exclude partitioned slices.
     pub custody_included: bool,
+    /// What the backup holds of each space, and why it holds no more.
+    pub contents: Vec<SpaceContents>,
+}
+/// Why messages a device holds of a space are not in its backup (§7.9), or did not come back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum BackupOmission {
+    /// The space's history was not opted into.
+    NotRequested,
+    /// The message carries a burn class.
+    BurnClass,
+    Secret,
+    /// Burned, past its retention, or its content is not held here.
+    Gone,
+    /// This principal no longer reads in the space, so its ledger cannot record the backup.
+    NotMember,
+    /// Past what one backup takes.
+    SizeLimit,
+    /// In the backup and refused on restore: expired, burned since, or not as its author signed it.
+    NotRestored,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceContents {
+    pub space: SpaceId,
+    pub name: String,
+    pub messages: u64,
+    pub omitted: Vec<(BackupOmission, u64)>,
+}
+/// What [`Endpoint::create_backup`] made. The envelope leaves only once every disclosure is
+/// sequenced.
+pub struct CreatedBackup {
+    pub envelope: BackupEnvelope,
+    pub contents: Vec<SpaceContents>,
+    pub disclosed: Vec<(SpaceId, crate::OutboxId)>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupEnvelope {
     pub plan: BackupPlan,
     pub nonce: [u8; 12],
     pub ciphertext: Vec<u8>,
-    pub recovery_wrap: HpkeEnvelope,
+    pub recovery_wrap: Option<HpkeEnvelope>,
     pub passphrase_wrap: Option<PassphraseWrapped>,
     pub prf_wrap: Option<([u8; 12], Vec<u8>)>,
 }
 /// Plaintext exists only in zeroizing buffers and exposes no serde/debug implementation.
 pub struct RestoredBackup {
     pub metadata: BackupMetadata,
-    history: Vec<(MessageRef, Zeroizing<Vec<u8>>)>,
+    history: Vec<BackedUpMessage>,
     pub expires: Timestamp,
+}
+struct BackedUpMessage {
+    source: MessageRef,
+    header: SignedHeader,
+    annotation: SignedAnnotation,
+    /// When the ceiling it had in its space ends it (§8.3).
+    until: Option<Timestamp>,
+    /// Its author's statement that a delegate wrote it (§12.5).
+    attribution: Option<Signed<DelegateAttribution>>,
+    body: Zeroizing<Vec<u8>>,
+}
+
+/// What a backup says of a message beside its body. A message that a delegate wrote carries its
+/// author's statement of that as a fourth element; any other keeps the three it always had.
+type Described = (
+    SignedHeader,
+    SignedAnnotation,
+    Option<Timestamp>,
+    Signed<DelegateAttribution>,
+);
+
+/// What a backup may carry of one space's history: its plan travels in the request that journals
+/// the backup.
+pub const MAX_BACKUP_HISTORY: usize = 1024;
+/// What it may name over all spaces; its content is bounded to 16 MiB besides.
+const MAX_BACKUP_MESSAGES: usize = 1 << 16;
+
+/// What [`Endpoint::restore_backup`] took from a backup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackupRestored {
+    /// Contacts whose authenticated facts were new or newer here.
+    pub contacts: usize,
+    /// Whether the restrictions of the backed-up consent manifest are in force here now. What it
+    /// allowed is not: only the controller's signature loosens (§12.9).
+    pub consent: bool,
+    pub messages: usize,
+    /// What came back of each space the backup names, and what did not.
+    pub spaces: Vec<SpaceContents>,
+    pub expires: Timestamp,
+}
+
+/// A message this endpoint holds only from a restored backup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoredMessage {
+    pub message: MessageRef,
+    pub sender: PrincipalId,
+    /// The sender's delegate that wrote it, where this endpoint knows of one (§12.5).
+    pub on_behalf_of: Option<PrincipalId>,
+    pub thread: ThreadId,
+    pub kind: Kind,
+    pub at: Timestamp,
+    pub expires: Timestamp,
+    /// Whether the host could read it where it was sent (§6.2); unknown for a space this endpoint
+    /// has not joined again.
+    pub host_readable: Option<bool>,
+    pub body: crate::SealedBodyView,
 }
 impl RestoredBackup {
     pub fn messages(&self) -> Vec<MessageRef> {
-        self.history.iter().map(|(r, _)| *r).collect()
+        self.history.iter().map(|held| held.source).collect()
     }
     /// A restored copy is historical data. This never installs MLS state, inbox entries,
     /// effects, claims, budgets, feed freshness or a consent manifest in an endpoint.
@@ -61,12 +162,12 @@ impl RestoredBackup {
         if now >= self.expires {
             return Err(Outcome::TargetBurned.into());
         }
-        let (_, bytes) = self
+        let held = self
             .history
             .iter()
-            .find(|(r, _)| *r == source)
+            .find(|held| held.source == source)
             .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-        let body = SealedBody::from_plaintext(bytes)?;
+        let body = SealedBody::from_plaintext(&held.body)?;
         Ok(crate::SealedBodyView::of(&body, None, None))
     }
 }
@@ -98,14 +199,36 @@ fn decode(
     let metadata: BackupMetadata = rtk_codec::from_slice(rtk_codec::read_bytes(&mut rest)?)?;
     let mut history = Vec::new();
     for reference in &envelope.plan.history {
-        let body = Zeroizing::new(rtk_codec::read_bytes(&mut rest)?.to_vec());
-        if !body.is_empty() {
-            let decoded = SealedBody::from_plaintext(&body)?;
-            if matches!(decoded.payload, Payload::Secret(_)) {
-                return Err(Outcome::Malformed.into());
-            }
-            history.push((*reference, body));
+        let public = rtk_codec::read_bytes(&mut rest)?;
+        if public.is_empty() {
+            continue;
         }
+        let (header, annotation, until, attribution) =
+            match rtk_codec::from_slice::<Described>(public) {
+                Ok((header, annotation, until, signed)) => {
+                    (header, annotation, until, Some(signed))
+                }
+                Err(_) => {
+                    let (header, annotation, until) = rtk_codec::from_slice(public)?;
+                    (header, annotation, until, None)
+                }
+            };
+        let body = Zeroizing::new(rtk_codec::read_bytes(&mut rest)?.to_vec());
+        let decoded = SealedBody::from_plaintext(&body)?;
+        if matches!(decoded.payload, Payload::Secret(_))
+            || annotation.statement.message_ref() != *reference
+            || header.digest()? != reference.header_digest
+        {
+            return Err(Outcome::Malformed.into());
+        }
+        history.push(BackedUpMessage {
+            source: *reference,
+            header,
+            annotation,
+            until,
+            attribution,
+            body,
+        });
     }
     if !rest.is_empty() || metadata.custody_included {
         return Err(Outcome::Malformed.into());
@@ -117,8 +240,23 @@ fn decode(
     })
 }
 impl BackupEnvelope {
-    fn expires(&self) -> Timestamp {
+    pub fn expires(&self) -> Timestamp {
         self.plan.expires
+    }
+    /// This backup's own key, unwrapped with the key of the recovery code it was sealed to (§7.9).
+    /// It opens this backup and no other, so it is what goes to the machine that restores it.
+    /// Refused (`decrypt-failed`) with the key of any other code.
+    pub fn unwrap_key(&self, recovery: &X25519Secret) -> Result<Zeroizing<Vec<u8>>> {
+        let wrapped = self
+            .recovery_wrap
+            .as_ref()
+            .ok_or(SdkError::Outcome(Outcome::DecryptFailed))?;
+        Ok(rtk_crypto::hpke_open(
+            recovery,
+            b"ratatoskr.endpoint-backup",
+            &bound(self)?,
+            wrapped,
+        )?)
     }
 }
 pub struct BackupSystem {
@@ -141,19 +279,114 @@ impl BackupSystem {
         self
     }
 }
+fn check(plan: &BackupPlan, now: Timestamp) -> Result<()> {
+    let mut per_space = BTreeMap::<SpaceId, usize>::new();
+    for message in &plan.history {
+        *per_space.entry(message.space).or_default() += 1;
+    }
+    if plan.history.len() > MAX_BACKUP_MESSAGES
+        || per_space.values().any(|count| *count > MAX_BACKUP_HISTORY)
+        || plan.expires <= now
+    {
+        return Err(Outcome::Malformed.into());
+    }
+    Ok(())
+}
+/// Whether this user may still take a space's history: they read there, and the space's ledger can
+/// record the backup (§7.9, §7.10).
+fn may_back_up(record: &crate::space::SpaceRecord, me: PrincipalId, now: Timestamp) -> bool {
+    record.policy.holds_at(me, "read", now) && crate::space::require_sendable(record).is_ok()
+}
+/// The message at a position, when it is one a person would count rather than what carries the
+/// group along.
+fn counted(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    seq: rtk_types::Seq,
+) -> Result<Option<crate::receive::MessageRecord>> {
+    use crate::receive::MessageStatus;
+    Ok(crate::receive::message(tx, space, seq)?.filter(|held| {
+        !matches!(
+            held.status,
+            MessageStatus::Denied(_) | MessageStatus::Commit
+        ) && !matches!(held.header.statement.kind, Kind::Control | Kind::Receipt)
+    }))
+}
+/// Why no backup may carry this message, whatever was asked for (§7.9).
+fn never(held: &crate::receive::MessageRecord) -> Option<BackupOmission> {
+    if held.header.statement.kind == Kind::Secret {
+        Some(BackupOmission::Secret)
+    } else if !held.header.statement.burn_class.triggers.is_none() {
+        Some(BackupOmission::BurnClass)
+    } else if !held.has_content() {
+        Some(BackupOmission::Gone)
+    } else {
+        None
+    }
+}
 impl Endpoint {
+    /// Back up this endpoint for its own user (§7.9). The plan's space, and every space history
+    /// is taken from, records the disclosure in the transaction that reads what the backup holds.
+    /// The caller releases the envelope only once every returned disclosure is sequenced (§7.10).
+    pub async fn create_backup(
+        &self,
+        plan: BackupPlan,
+        passphrase: Option<Passphrase>,
+    ) -> Result<CreatedBackup> {
+        self.run_changed(move |ctx| {
+            check(&plan, ctx.now)?;
+            if plan.recovery.is_none() && passphrase.is_none() {
+                return Err(Outcome::Malformed.into());
+            }
+            let (envelope, contents) = build(ctx, plan.clone(), passphrase.as_ref(), None)?;
+            let mut spaces = vec![plan.space];
+            spaces.extend(
+                contents
+                    .iter()
+                    .filter(|held| held.messages > 0 && held.space != plan.space)
+                    .map(|held| held.space),
+            );
+            let mut disclosed = Vec::with_capacity(spaces.len());
+            for space in spaces {
+                let outbox = crate::derivation::disclose_locally(
+                    ctx,
+                    crate::derivation::LocalDisclosure {
+                        space,
+                        path: DisclosurePath::Backup,
+                        recipient_class: RecipientClass::NamedSink,
+                        host_operated: false,
+                        expiry: Some(plan.expires),
+                        operation: BACKUP_OPERATION,
+                    },
+                    &plan,
+                    &plan.recovery,
+                )?;
+                disclosed.push((space, outbox));
+            }
+            Ok(CreatedBackup {
+                envelope,
+                contents,
+                disclosed,
+            })
+        })
+        .await
+    }
+
+    /// The same backup as an external system, for a request another component journals.
     pub fn backup_system(&self, plan: BackupPlan) -> Result<BackupSystem> {
-        if plan.history.len() > 64
-            || plan.history.iter().any(|m| m.space != plan.space)
-            || plan.expires <= self.now()
-        {
+        check(&plan, self.now())?;
+        // Its one disclosure is in the request's space, and the request names the key.
+        let Some(recovery) = plan.recovery else {
+            return Err(Outcome::Malformed.into());
+        };
+        if plan.history.iter().any(|m| m.space != plan.space) {
             return Err(Outcome::Malformed.into());
         }
         Ok(BackupSystem {
             endpoint: self.clone(),
             target: format!(
                 "ratatoskr:backup/{}",
-                data_encoding::HEXLOWER.encode(&plan.recovery.to_bytes())
+                data_encoding::HEXLOWER.encode(&recovery.to_bytes())
             ),
             plan,
             passphrase: None,
@@ -165,17 +398,18 @@ impl Endpoint {
         envelope: BackupEnvelope,
         recovery: X25519Secret,
     ) -> Result<RestoredBackup> {
+        let key = envelope.unwrap_key(&recovery)?;
+        self.open_backup_with_key(envelope, key).await
+    }
+    /// Open a backup with its own key, as [`BackupEnvelope::unwrap_key`] gave it.
+    pub async fn open_backup_with_key(
+        &self,
+        envelope: BackupEnvelope,
+        key: Zeroizing<Vec<u8>>,
+    ) -> Result<RestoredBackup> {
         let now = self.now();
         self.pool
-            .submit(move || {
-                let key = rtk_crypto::hpke_open(
-                    &recovery,
-                    b"ratatoskr.endpoint-backup",
-                    &bound(&envelope)?,
-                    &envelope.recovery_wrap,
-                )?;
-                decode(envelope, key, now)
-            })?
+            .submit(move || decode(envelope, key, now))?
             .await?
     }
     pub async fn open_backup_with_passphrase(
@@ -198,6 +432,143 @@ impl Endpoint {
             })?
             .await?
     }
+    /// Take from an opened backup what this endpoint may still use (§4.6(c), §7.9): contacts and
+    /// their device sets, external-key bindings, the consent manifest and the opted-in history,
+    /// readable until the backup expires. Nothing in it is trusted for freshness, and it holds no
+    /// MLS state: every space is rejoined with a fresh leaf. Another principal's backup is
+    /// `policy-denied`.
+    pub async fn restore_backup(&self, backup: RestoredBackup) -> Result<BackupRestored> {
+        self.run_changed(move |ctx| {
+            let RestoredBackup {
+                metadata,
+                history,
+                expires,
+            } = backup;
+            if expires <= ctx.now {
+                return Err(Outcome::TargetBurned.into());
+            }
+            if metadata.identity.credential.statement.principal_id != ctx.principal()? {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let contacts = restore_contacts(ctx, metadata.contacts)?;
+            crate::identity_bindings::import(ctx, metadata.bindings)?;
+            for artifacts in metadata.verification {
+                // A comparison counts only for a peer of a space this device is in again; the
+                // others are made again when it rejoins. When it was made only the
+                // backup says, which proves nothing (§7.9): it can contradict, never verify.
+                if crate::space::find(ctx.tx, artifacts.checkpoint.statement.space)?
+                    .is_some_and(|record| record.is_operational())
+                {
+                    let observed = crate::receive::verdict(crate::verification::observe(
+                        ctx, artifacts, None,
+                    ))?;
+                    if let Err(outcome) = observed {
+                        tracing::debug!(%outcome, "backed-up comparison not restored");
+                    }
+                }
+            }
+            let consent = restore_consent(ctx, metadata.consent)?;
+            let came = restore_history(ctx, history, expires)?;
+            let messages = came.values().sum::<u64>() as usize;
+            let mut spaces = metadata.contents;
+            for space in &mut spaces {
+                let got = came.get(&space.space).copied().unwrap_or(0);
+                if got < space.messages {
+                    let lost = space.messages - got;
+                    space.omitted.push((BackupOmission::NotRestored, lost));
+                }
+                space.messages = got;
+            }
+            ctx.next_generation()?;
+            Ok(BackupRestored {
+                contacts,
+                consent,
+                messages,
+                spaces,
+                expires,
+            })
+        })
+        .await
+    }
+
+    /// The history restored from backups, in space and sequence order after a position.
+    pub async fn restored_messages(
+        &self,
+        after: Option<MessageRef>,
+        limit: usize,
+    ) -> Result<Vec<RestoredMessage>> {
+        self.run(move |ctx| {
+            let after = after.map(|message| seq_key(message.space, message.seq));
+            let rows: Vec<(Vec<u8>, (Timestamp, SignedHeader, SignedAnnotation))> =
+                ctx.tx.scan_after(HISTORY, &[], after.as_deref(), limit)?;
+            let mut messages = Vec::new();
+            for (key, (expires, header, annotation)) in rows {
+                if expires <= ctx.now {
+                    continue; // Its deletion is due.
+                }
+                let bytes = ctx
+                    .tx
+                    .get_secret(HISTORY, &key)?
+                    .ok_or_else(|| crate::store::missing("restored message"))?;
+                let statement = &header.statement;
+                messages.push(RestoredMessage {
+                    message: annotation.statement.message_ref(),
+                    sender: crate::facts::principal_of(ctx.tx, statement.sender_device)?
+                        .ok_or_else(|| crate::store::missing("restored author"))?,
+                    on_behalf_of: crate::delegate::writer(ctx, statement)?,
+                    thread: statement.thread,
+                    kind: statement.kind.clone(),
+                    at: annotation.statement.delivered_at,
+                    expires,
+                    host_readable: crate::space::find(ctx.tx, statement.space)?
+                        .map(|space| crate::transparent::travels(&space, &statement.kind))
+                        .transpose()?,
+                    body: crate::SealedBodyView::of(
+                        &crate::store::stored_body(&bytes)?,
+                        None,
+                        None,
+                    ),
+                });
+            }
+            Ok(messages)
+        })
+        .await
+    }
+
+    /// The messages a backup may carry of `only`, or of every space, newest first in each: held,
+    /// readable, without a burn class and not a secret (§7.9).
+    pub async fn backup_history(&self, only: Option<SpaceId>) -> Result<Vec<MessageRef>> {
+        self.run(move |ctx| {
+            let me = ctx.principal()?;
+            let records = match only {
+                Some(space) => vec![crate::space::load(ctx.tx, space)?],
+                None => crate::space::all(ctx.tx)?,
+            };
+            let mut history = Vec::new();
+            for record in records {
+                if !may_back_up(&record, me, ctx.now) {
+                    continue;
+                }
+                let mut taken = 0;
+                let mut before = record.cursor;
+                while taken < MAX_BACKUP_HISTORY
+                    && history.len() < MAX_BACKUP_MESSAGES
+                    && before.0 > 0
+                {
+                    if let Some(held) = counted(ctx.tx, record.space, before)?
+                        && never(&held).is_none()
+                    {
+                        history.push(held.reference());
+                        taken += 1;
+                    }
+                    before = rtk_types::Seq(before.0 - 1);
+                }
+            }
+            Ok(history)
+        })
+        .await
+    }
+
     pub async fn open_backup_with_prf(
         &self,
         envelope: BackupEnvelope,
@@ -218,6 +589,136 @@ impl Endpoint {
 }
 const DONE: &str = "backup-effect";
 const EXPIRY: &str = "backup-expiry";
+/// Messages held only from a restored backup, by position.
+const HISTORY: &str = "backup-history";
+
+/// A burn reaches a restored copy as it does any other this endpoint holds; the backup itself
+/// keeps its own until it expires (§8.10).
+pub(crate) fn burn(tx: &crate::store::Tx<'_>, message: MessageRef) -> Result<()> {
+    tx.delete(HISTORY, &seq_key(message.space, message.seq))
+}
+
+fn expiry_key(expires: Timestamp, key: &[u8]) -> Vec<u8> {
+    [&expires.as_millis().to_be_bytes()[..], key].concat()
+}
+
+fn restore_contacts(
+    ctx: &mut crate::endpoint::Ctx<'_>,
+    contacts: Vec<crate::PrincipalFacts>,
+) -> Result<usize> {
+    let mut restored = 0;
+    for facts in contacts {
+        let principal = facts.credential.statement.principal_id;
+        let before = crate::facts::load(ctx.tx, principal)?;
+        // The facts are verified as if just received: an older chain than the one held here, or
+        // one this endpoint's trust anchors do not certify, is refused.
+        let recorded = crate::receive::verdict(crate::facts::record(
+            ctx.tx,
+            &ctx.inner.trust,
+            ctx.now,
+            facts,
+        ))?;
+        match recorded {
+            Ok(()) if crate::facts::load(ctx.tx, principal)? != before => restored += 1,
+            Ok(()) => {}
+            Err(outcome) => tracing::debug!(%principal, %outcome, "backed-up contact not restored"),
+        }
+    }
+    crate::receive::retry_waiting(ctx)?;
+    Ok(restored)
+}
+
+/// Add what the backed-up consent manifest restricts to the one in force here, if any (§7.9,
+/// §12.9): somebody the controller had blocked stays blocked on a replacement device, whatever
+/// manifest that one started with. What the backup allowed is not restored. It is no evidence that
+/// an allowance still stands, or that the controller ever gave it: anyone who knows the public
+/// key of the recovery code can make a backup.
+fn restore_consent(
+    ctx: &mut crate::endpoint::Ctx<'_>,
+    manifest: Option<rtk_proto::ConsentManifest>,
+) -> Result<bool> {
+    let Some(manifest) = manifest else {
+        return Ok(false);
+    };
+    if manifest.principal != ctx.principal()? {
+        return Ok(false);
+    }
+    let (held, _) = crate::ops::consent_config(ctx.tx)?;
+    let seen = crate::governance::highest_narrowing(ctx, manifest.principal)?;
+    let kind = ctx.identity()?.credential.statement.kind;
+    let restored = rtk_policy::restrictions_of(held.as_ref(), &manifest, kind, seen, ctx.now)?;
+    if let Some(restored) = restored {
+        crate::governance::publish_narrowing(ctx, held.as_ref(), &restored)?;
+        crate::consent_review::denied_here(ctx, held.as_ref(), &restored)?;
+        ctx.tx.put(
+            crate::store::kind::SINGLETON,
+            b"consent-manifest",
+            &restored,
+        )?;
+    }
+    Ok(true)
+}
+
+fn restore_history(
+    ctx: &mut crate::endpoint::Ctx<'_>,
+    history: Vec<BackedUpMessage>,
+    expires: Timestamp,
+) -> Result<BTreeMap<SpaceId, u64>> {
+    let mut restored = BTreeMap::new();
+    for held in history {
+        let source = held.source;
+        let statement = &held.header.statement;
+        let sent = held.annotation.statement.delivered_at;
+        let ceiling = statement.retention_class.ceiling();
+        let until = [
+            Some(expires),
+            held.until,
+            ceiling.map(|c| sent.saturating_add(c)),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(expires);
+        if until <= ctx.now
+            || !statement.burn_class.triggers.is_none()
+            || crate::facts::withdrawn(ctx, source.space, source.seq)?
+        {
+            continue;
+        }
+        // The backup's own seal says nothing of who wrote what is in it: the author's signature
+        // and the broker's annotation over exactly this body do.
+        if let Err(outcome) = crate::receive::verdict(crate::archive::verify_copy(
+            ctx,
+            &held.header,
+            &held.annotation,
+            &held.body,
+        ))? {
+            tracing::warn!(target: "rtk_sdk", seq = source.seq.0, %outcome, "backed-up message refused");
+            continue;
+        }
+        if let Some(attribution) = &held.attribution
+            && let Err(outcome) = crate::receive::verdict(crate::delegate::keep_attribution(
+                ctx,
+                statement,
+                attribution,
+            ))?
+        {
+            tracing::warn!(target: "rtk_sdk", seq = source.seq.0, %outcome, "backed-up attribution refused");
+            continue;
+        }
+        let key = seq_key(source.space, source.seq);
+        ctx.tx.put_with_secret(
+            HISTORY,
+            &key,
+            &(until, held.header, held.annotation),
+            Some(&held.body),
+        )?;
+        ctx.tx
+            .put(EXPIRY, &expiry_key(until, &key), &(until, key))?;
+        *restored.entry(source.space).or_default() += 1;
+    }
+    Ok(restored)
+}
 
 pub(crate) fn purge_expired(ctx: &mut crate::endpoint::Ctx<'_>) -> Result<()> {
     let mut changed = false;
@@ -229,6 +730,12 @@ pub(crate) fn purge_expired(ctx: &mut crate::endpoint::Ctx<'_>) -> Result<()> {
             break;
         }
         ctx.tx.delete(DONE, &key)?;
+        // The same message may have been restored since from a backup that keeps it longer.
+        let held: Option<(Timestamp, SignedHeader, SignedAnnotation)> =
+            ctx.tx.get(HISTORY, &key)?;
+        if held.is_some_and(|(until, ..)| until <= ctx.now) {
+            ctx.tx.delete(HISTORY, &key)?;
+        }
         ctx.tx.delete(EXPIRY, &at)?;
         changed = true;
     }
@@ -249,6 +756,187 @@ fn cached(ctx: &crate::endpoint::Ctx<'_>, key: &[u8]) -> Result<Option<Vec<u8>>>
     }
     Ok(Some(bytes))
 }
+/// Seal what `plan` names: metadata, and only the opted-in history that may be backed up. Says
+/// what it holds of every space and why it holds no more.
+fn build(
+    ctx: &mut crate::endpoint::Ctx<'_>,
+    plan: BackupPlan,
+    passphrase: Option<&Passphrase>,
+    prf: Option<&AeadKey>,
+) -> Result<(BackupEnvelope, Vec<SpaceContents>)> {
+    let me = ctx.principal()?;
+    let record = crate::space::load(ctx.tx, plan.space)?;
+    if !record.policy.holds_at(me, "read", ctx.now) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let contacts =
+        ctx.tx
+            .scan_after::<crate::PrincipalFacts>(crate::store::kind::PEER, &[], None, 4097)?;
+    if contacts.len() > 4096 {
+        return Err(Outcome::Overloaded.into());
+    }
+    let (consent, _) = crate::ops::consent_config(ctx.tx)?;
+    let verification = ctx
+        .tx
+        .scan_after::<rtk_kt::ComparisonArtifacts>("peer-checkpoint", &[], None, 4096)?
+        .into_iter()
+        .map(|(_, v)| v)
+        .collect();
+    let records: BTreeMap<_, _> = crate::space::all(ctx.tx)?
+        .into_iter()
+        .map(|record| (record.space, record))
+        .collect();
+    let mut metadata = BackupMetadata {
+        identity: ctx.identity()?,
+        contacts: contacts.into_iter().map(|(_, v)| v).collect(),
+        bindings: crate::identity_bindings::export(ctx)?,
+        consent_generation: consent.as_ref().map_or(0, |m| m.version),
+        consent,
+        policy_generation: record.policy.generation,
+        verification,
+        at: ctx.now,
+        custody_included: false,
+        contents: Vec::new(),
+    };
+    // The metadata, which says what follows it, is written before the history: leave it room.
+    let room = (16 * 1024 * 1024usize)
+        .checked_sub(rtk_codec::to_vec(&metadata)?.len() + records.len() * 512)
+        .ok_or(SdkError::Outcome(Outcome::Overloaded))?;
+    let mut entries = Zeroizing::new(Vec::with_capacity(16 * 1024 * 1024));
+    let (mut carried, mut too_big) = (BTreeSet::new(), BTreeSet::new());
+    for reference in &plan.history {
+        let held = counted(ctx.tx, reference.space, reference.seq)?
+            .filter(|m| m.reference() == *reference && never(m).is_none());
+        let record = records
+            .get(&reference.space)
+            .filter(|record| may_back_up(record, me, ctx.now));
+        let kept = match (held, record) {
+            (Some(held), Some(record))
+                if crate::dispatch::retention_gate(ctx, *reference)?.is_ok() =>
+            {
+                // A body this endpoint kept and cannot return fails the backup; it is not left
+                // out of it, as if the message had been excluded.
+                let body = crate::receive::held_plaintext(ctx.tx, &held)?;
+                let sent = held.annotation.statement.delivered_at;
+                let until = crate::space_management::message_envelope(
+                    ctx.tx,
+                    record,
+                    &held.header.statement,
+                )?
+                .ceiling_at(sent)?;
+                let public = match crate::delegate::attribution_of(ctx, &held.header.statement)? {
+                    Some(signed) => {
+                        rtk_codec::to_vec(&(&held.header, &held.annotation, until, signed))?
+                    }
+                    None => rtk_codec::to_vec(&(&held.header, &held.annotation, until))?,
+                };
+                Some((public, body))
+            }
+            _ => None,
+        };
+        match kept {
+            Some((public, body)) if entries.len() + public.len() + body.len() + 20 <= room => {
+                rtk_codec::write_bytes(&mut entries, &public);
+                rtk_codec::write_bytes(&mut entries, &body);
+                carried.insert(*reference);
+            }
+            kept => {
+                if kept.is_some() {
+                    too_big.insert(*reference);
+                }
+                rtk_codec::write_bytes(&mut entries, &[]);
+            }
+        }
+    }
+    let chosen: BTreeSet<_> = plan.history.iter().copied().collect();
+    for record in records.values() {
+        let allowed = may_back_up(record, me, ctx.now);
+        let full = chosen.len() >= MAX_BACKUP_MESSAGES
+            || chosen.iter().filter(|m| m.space == record.space).count() >= MAX_BACKUP_HISTORY;
+        let mut messages = 0;
+        let mut omitted = BTreeMap::<BackupOmission, u64>::new();
+        for seq in 1..=record.cursor.0 {
+            let Some(held) = counted(ctx.tx, record.space, rtk_types::Seq(seq))? else {
+                continue;
+            };
+            let reference = held.reference();
+            if carried.contains(&reference) {
+                messages += 1;
+                continue;
+            }
+            let why = never(&held).unwrap_or(if !allowed {
+                BackupOmission::NotMember
+            } else if too_big.contains(&reference) {
+                BackupOmission::SizeLimit
+            } else if chosen.contains(&reference) {
+                BackupOmission::Gone
+            } else if full {
+                BackupOmission::SizeLimit
+            } else {
+                BackupOmission::NotRequested
+            });
+            *omitted.entry(why).or_default() += 1;
+        }
+        metadata.contents.push(SpaceContents {
+            space: record.space,
+            name: if record.policy.name.is_empty() {
+                record.policy.template.id().to_owned()
+            } else {
+                record.policy.name.clone()
+            },
+            messages,
+            omitted: omitted.into_iter().collect(),
+        });
+    }
+    let mut output = Zeroizing::new(Vec::with_capacity(16 * 1024 * 1024));
+    rtk_codec::write_bytes(&mut output, &rtk_codec::to_vec(&metadata)?);
+    output.extend_from_slice(&entries);
+    if output.len() > 16 * 1024 * 1024 {
+        return Err(Outcome::Overloaded.into());
+    }
+    let key = AeadKey::generate(ctx.rng);
+    let nonce = AeadNonce::random(ctx.rng);
+    let aad = rtk_codec::to_vec(&plan)?;
+    let recovery_wrap = plan
+        .recovery
+        .map(|recovery| {
+            rtk_crypto::hpke_seal(
+                &recovery,
+                b"ratatoskr.endpoint-backup",
+                &aad,
+                key.expose_secret(),
+            )
+        })
+        .transpose()?;
+    let passphrase_wrap = passphrase
+        .map(|p| {
+            rtk_crypto::wrap_with_passphrase(
+                ctx.rng,
+                p,
+                rtk_crypto::Argon2Params::DEFAULT,
+                &aad,
+                key.expose_secret(),
+            )
+        })
+        .transpose()?;
+    let prf_wrap = prf
+        .map(|p| {
+            let n = AeadNonce::random(ctx.rng);
+            p.seal(&n, &aad, key.expose_secret())
+                .map(|bytes| (n.0, bytes))
+        })
+        .transpose()?;
+    let envelope = BackupEnvelope {
+        plan,
+        nonce: nonce.0,
+        ciphertext: key.seal(&nonce, &aad, &output)?,
+        recovery_wrap,
+        passphrase_wrap,
+        prf_wrap,
+    };
+    Ok((envelope, metadata.contents))
+}
+
 impl ExternalSystem for BackupSystem {
     fn declaration(&self) -> ExternalDeclaration {
         ExternalDeclaration {
@@ -298,122 +986,12 @@ impl ExternalSystem for BackupSystem {
                 if let Some(value) = cached(ctx, &permit.ext_key.0)? {
                     return Ok(value);
                 }
-                let record = crate::space::load(ctx.tx, plan.space)?;
-                if !record.policy.holds(ctx.principal()?, "read") {
-                    return Err(Outcome::PolicyDenied.into());
-                }
-                let contacts = ctx.tx.scan_after::<crate::PrincipalFacts>(
-                    crate::store::kind::PEER,
-                    &[],
-                    None,
-                    4097,
-                )?;
-                if contacts.len() > 4096 {
-                    return Err(Outcome::Overloaded.into());
-                }
-                let (consent, _) = crate::ops::consent_config(ctx.tx)?;
-                let verification = ctx
-                    .tx
-                    .scan_after::<rtk_kt::ComparisonArtifacts>(
-                        "peer-checkpoint",
-                        plan.space.as_bytes(),
-                        None,
-                        4096,
-                    )?
-                    .into_iter()
-                    .map(|(_, v)| v)
-                    .collect();
-                let metadata = BackupMetadata {
-                    identity: ctx.identity()?,
-                    contacts: contacts.into_iter().map(|(_, v)| v).collect(),
-                    consent_generation: consent.as_ref().map_or(0, |m| m.version),
-                    consent,
-                    policy_generation: record.policy.generation,
-                    verification,
-                    at: ctx.now,
-                    custody_included: false,
-                };
-                let mut output = Zeroizing::new(Vec::with_capacity(16 * 1024 * 1024));
-                rtk_codec::write_bytes(&mut output, &rtk_codec::to_vec(&metadata)?);
-                for reference in &plan.history {
-                    let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
-                        .filter(|m| m.reference() == *reference && m.has_content());
-                    let body = if let Some(held) = held {
-                        if !held
-                            .header
-                            .statement
-                            .burn_class
-                            .triggers
-                            .triggers()
-                            .is_empty()
-                            || held.header.statement.kind == rtk_types::Kind::Secret
-                            || crate::dispatch::retention_gate(ctx, *reference)?.is_err()
-                        {
-                            None
-                        } else {
-                            // A body this endpoint kept and cannot return fails the backup; it
-                            // is not left out of it, as if the message had been excluded.
-                            Some(crate::receive::held_plaintext(ctx.tx, &held)?)
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(body) = body {
-                        if output.len() + body.len() + 10 > 16 * 1024 * 1024 {
-                            return Err(Outcome::Overloaded.into());
-                        }
-                        rtk_codec::write_bytes(&mut output, &body);
-                    } else {
-                        rtk_codec::write_bytes(&mut output, &[]);
-                    }
-                }
-                let key = AeadKey::generate(ctx.rng);
-                let nonce = AeadNonce::random(ctx.rng);
-                let aad = rtk_codec::to_vec(&plan)?;
-                let recovery_wrap = rtk_crypto::hpke_seal(
-                    &plan.recovery,
-                    b"ratatoskr.endpoint-backup",
-                    &aad,
-                    key.expose_secret(),
-                )?;
-                let passphrase_wrap = passphrase
-                    .as_ref()
-                    .map(|p| {
-                        rtk_crypto::wrap_with_passphrase(
-                            ctx.rng,
-                            p,
-                            rtk_crypto::Argon2Params::DEFAULT,
-                            &aad,
-                            key.expose_secret(),
-                        )
-                    })
-                    .transpose()?;
-                let prf_wrap = prf
-                    .as_ref()
-                    .map(|p| {
-                        let n = AeadNonce::random(ctx.rng);
-                        p.seal(&n, &aad, key.expose_secret())
-                            .map(|bytes| (n.0, bytes))
-                    })
-                    .transpose()?;
-                let envelope = BackupEnvelope {
-                    plan,
-                    nonce: nonce.0,
-                    ciphertext: key.seal(&nonce, &aad, &output)?,
-                    recovery_wrap,
-                    passphrase_wrap,
-                    prf_wrap,
-                };
+                let (envelope, _) = build(ctx, plan, passphrase.as_deref(), prf.as_deref())?;
                 let bytes = rtk_codec::to_vec(&envelope)?;
                 ctx.tx.put(DONE, &permit.ext_key.0, &bytes)?;
-                let expiry_key = [
-                    &envelope.plan.expires.as_millis().to_be_bytes()[..],
-                    &permit.ext_key.0,
-                ]
-                .concat();
                 ctx.tx.put(
                     EXPIRY,
-                    &expiry_key,
+                    &expiry_key(envelope.plan.expires, &permit.ext_key.0),
                     &(envelope.plan.expires, permit.ext_key.0.to_vec()),
                 )?;
                 Ok(bytes)

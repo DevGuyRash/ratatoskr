@@ -21,6 +21,37 @@ impl Account {
         check_id(&self.workspace)?;
         check_id(&self.user)
     }
+    /// §17.6. Use the enrolled bridge identity, never the platform user's
+    /// account identifier, for the MLS leaf and keep the conversation labeled.
+    pub fn pair_kind(
+        &self,
+        certificate: &rtk_proto::DeviceCertificate,
+        linked_principal: Option<PrincipalId>,
+        counterpart: PrincipalId,
+    ) -> Result<rtk_sdk::SpaceKind> {
+        self.validate()?;
+        if !matches!(
+            certificate.key_custody,
+            rtk_types::KeyCustody::OperatedBy(_)
+        ) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Ok(rtk_sdk::SpaceKind::BridgedPair {
+            bridge: certificate.principal,
+            platform: self.platform.name().into(),
+            platform_user: format!("{}/{}", self.workspace, self.user),
+            linked_principal,
+            counterpart,
+        })
+    }
+    /// How a delivery addresses this user alone. Discord and Teams have no address for a user,
+    /// only for a conversation with one, which the custodian opens for `@workspace/user`.
+    pub fn direct_target(&self) -> String {
+        match self.platform {
+            Platform::Discord | Platform::Teams => format!("@{}/{}", self.workspace, self.user),
+            _ => self.user.clone(),
+        }
+    }
     pub fn asserted_name(&self) -> String {
         format!(
             "bridge-asserted: {}:{}/{}",
@@ -71,7 +102,7 @@ impl Identities {
         account: Account,
         principal: PrincipalId,
         now: Timestamp,
-        rng: &mut dyn Rng,
+        rng: &mut (dyn Rng + Send),
     ) -> Result<(Proposal, LinkCode)> {
         account.validate()?;
         let mut bytes = [0; 16];
@@ -184,32 +215,52 @@ impl Identities {
         self.store.get(key("account", account)?).await
     }
 }
+/// `json` with every character that a terminal would obey instead of show, such as a change of the
+/// reading direction, written as its escape. Platform users choose these words; the names they
+/// choose are shown in quotes with the same escapes (`{:?}`).
+fn visible(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        match c {
+            '"' | '\'' | '\\' => out.push(c),
+            c => out.extend(c.escape_debug()),
+        }
+    }
+    out
+}
+/// What a person reads before they decide a bridge's proposal (PRD §17.6, §20.1): the platform and
+/// the account, the operation with its arguments, and who answers for it.
 pub fn render(proposal: &Proposal) -> Result<String> {
     match proposal.class {
         CeremonyClass::PlatformAccountLink => {
             let a: Account = rtk_codec::from_slice(&proposal.decision).map_err(malformed)?;
             a.validate()?;
             Ok(format!(
-                "Link {} account {}/{} to {}. Messages via this account remain only as authentic as the platform account. Typed operations still require confirmation on your enrolled device.",
-                a.platform.name(),
-                a.workspace,
+                "Link {} account {:?} in {:?} to you, {}. What it says is then shown as yours. Messages via this account remain only as authentic as the platform account. Typed operations still require confirmation on your enrolled device.",
+                a.platform.display_name(),
                 a.user,
+                a.workspace,
                 proposal.principal
             ))
         }
         CeremonyClass::BridgeProposedOperation => {
-            let p: Operation = serde_json::from_slice(&proposal.decision).map_err(malformed)?;
+            let Proposed {
+                operation,
+                typed_by,
+            } = serde_json::from_slice(&proposal.decision).map_err(malformed)?;
+            operation.validate()?;
             Ok(format!(
-                "Confirm bridge-proposed operation {} as {}. Arguments (canonical JSON): {}. Execute only under this principal's current effective authority.",
-                p.name,
+                "Run operation {} as you, {}. It runs once, with the rights you hold then, and you answer for it.\nTyped by {}.\nArguments (JSON): {}\n",
+                operation.name,
                 proposal.principal,
-                serde_json::to_string(&p.args).map_err(malformed)?
+                typed_by.shown()?,
+                visible(&serde_json::to_string(&operation.args).map_err(malformed)?)
             ))
         }
         _ => Err(Outcome::PolicyDenied.into()),
     }
 }
-fn confirm(
+pub(crate) fn confirm(
     proposal: &Proposal,
     confirmation: Option<&Signed<CeremonyConfirmation>>,
     device: &EnrolledDevice,
@@ -256,6 +307,77 @@ impl Operation {
         Ok(())
     }
 }
+/// Whose words a typed operation is, and so why the one who is asked is asked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TypedBy {
+    /// An account linked to the principal asked.
+    Linked(Account),
+    /// The principal asked, whose own key signed the mail. The signature does not vouch for the
+    /// address the mail names, so it is not shown.
+    Signed(Account),
+    /// An account of somebody who has no device to decide on. The space's policy names the one
+    /// asked as an approver.
+    Unlinked(Account),
+    /// A mail no member signed, which claims to be from this address. The space's policy names the
+    /// one asked as an approver.
+    Claimed(Account),
+}
+impl TypedBy {
+    fn shown(&self) -> Result<String> {
+        let (Self::Linked(account)
+        | Self::Signed(account)
+        | Self::Unlinked(account)
+        | Self::Claimed(account)) = self;
+        account.validate()?;
+        let named = format!(
+            "{} account {:?} in {:?}",
+            account.platform.display_name(),
+            account.user,
+            account.workspace
+        );
+        Ok(match self {
+            Self::Linked(_) => format!("{named}, which is linked to you"),
+            Self::Signed(_) => format!(
+                "you: a mail to {:?} carries your signature",
+                account.workspace
+            ),
+            Self::Unlinked(_) => format!(
+                "{named} ({}), who has no device of their own to confirm it on; the space's policy routes it to you",
+                account.asserted_name().escape_debug()
+            ),
+            Self::Claimed(_) => format!(
+                "somebody whose mail to {:?} claims to be from {:?}. Nothing proves who sent it; the space's policy routes it to you",
+                account.workspace, account.user
+            ),
+        })
+    }
+    /// Whether the space's policy, and not the one who typed it, names who decides.
+    pub(crate) fn routed(&self) -> bool {
+        matches!(self, Self::Unlinked(_) | Self::Claimed(_))
+    }
+    /// Whether both count against one limit. Whoever writes a mail chooses the address it claims,
+    /// so every mail nobody signed counts as one account's.
+    pub(crate) fn shares_limit(&self, other: &Self) -> bool {
+        self == other || matches!((self, other), (Self::Claimed(_), Self::Claimed(_)))
+    }
+}
+/// Whether `proposal` says that the space's policy names the one asked.
+pub(crate) fn routed(proposal: &Proposal) -> Result<bool> {
+    let proposed: Proposed = serde_json::from_slice(&proposal.decision).map_err(malformed)?;
+    Ok(proposed.typed_by.routed())
+}
+/// What a proposal of a typed operation decides.
+#[derive(Serialize, Deserialize)]
+struct Proposed {
+    #[serde(flatten)]
+    operation: Operation,
+    typed_by: TypedBy,
+}
+/// How long a linked principal has to confirm what their own account just typed.
+const OWN_LIFETIME: DurationMs = DurationMs::from_mins(5);
+/// How long an approver has, who was not the one typing.
+const ROUTED_LIFETIME: DurationMs = DurationMs::from_hours(1);
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Pending {
     proposal: Proposal,
@@ -266,6 +388,12 @@ pub struct ConfirmedOperation {
     operation: Operation,
 }
 impl ConfirmedOperation {
+    pub(crate) fn new(principal: PrincipalId, operation: Operation) -> Self {
+        Self {
+            principal,
+            operation,
+        }
+    }
     pub fn principal(&self) -> PrincipalId {
         self.principal
     }
@@ -291,19 +419,22 @@ impl ConfirmedOperation {
             return Err(Outcome::PolicyDenied.into());
         }
         request.op = self.operation.name;
-        request.args = serde_json::to_vec(&self.operation.args).map_err(malformed)?;
+        request.args = endpoint
+            .encode_arguments(&request.op, &self.operation.args)
+            .map_err(mapped)?;
         endpoint.request(request).await.map_err(mapped)
     }
 }
 impl Identities {
-    /// `principal` is the linked principal or a policy-routed approver. Platform data is
-    /// never itself authority. Without one, the surface returns ceremony-required and lapses.
+    /// `principal` is the one `typed_by` says it is asked of. Platform data is never itself authority. Without a principal,
+    /// the surface returns ceremony-required and the operation lapses.
     pub async fn propose_operation(
         &self,
         principal: Option<PrincipalId>,
         operation: Operation,
+        typed_by: TypedBy,
         now: Timestamp,
-        rng: &mut dyn Rng,
+        rng: &mut (dyn Rng + Send),
     ) -> Result<Proposal> {
         operation.validate()?;
         let principal = principal.ok_or(Error(Outcome::CeremonyRequired))?;
@@ -313,9 +444,17 @@ impl Identities {
             id: ProposalId::from_bytes(id),
             class: CeremonyClass::BridgeProposedOperation,
             principal,
-            decision: serde_json::to_vec(&operation).map_err(malformed)?,
+            expiry: now.saturating_add(if typed_by.routed() {
+                ROUTED_LIFETIME
+            } else {
+                OWN_LIFETIME
+            }),
+            decision: serde_json::to_vec(&Proposed {
+                operation,
+                typed_by,
+            })
+            .map_err(malformed)?,
             created_at: now,
-            expiry: now.saturating_add(DurationMs::from_mins(5)),
         };
         self.store
             .put(
@@ -360,6 +499,7 @@ impl Identities {
     }
 }
 pub const BRIDGED_OFFER: &str = "A bridged pair space will be created; the bridge operator and the platform read everything here.";
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StartOffer {
     BridgedOnly,
     NativeOrBridged { principal: PrincipalId },
@@ -381,29 +521,16 @@ pub async fn start_bridged(
     counterpart: PrincipalId,
     template: rtk_policy::TemplateDocument,
 ) -> Result<(rtk_types::SpaceId, Signed<rtk_sdk::Invitation>)> {
-    account.validate()?;
     let identity = endpoint.identity().await.map_err(mapped)?;
-    if !matches!(
-        identity.certificate.statement.key_custody,
-        rtk_types::KeyCustody::OperatedBy(_)
-    ) {
-        return Err(Outcome::PolicyDenied.into());
-    }
-    let bridge = identity.certificate.statement.principal;
+    let kind = account.pair_kind(&identity.certificate.statement, linked, counterpart)?;
     let space = endpoint
-        .create_space(
-            template,
-            rtk_sdk::SpaceKind::BridgedPair {
-                bridge,
-                platform: account.platform.name().into(),
-                platform_user: format!("{}/{}", account.workspace, account.user),
-                linked_principal: linked,
-                counterpart,
-            },
-        )
+        .create_space(template, kind)
         .await
         .map_err(mapped)?;
-    let invitation = endpoint.invite(space, counterpart).await.map_err(mapped)?;
+    let invitation = endpoint
+        .invite_before_publishing(space, counterpart)
+        .await
+        .map_err(mapped)?;
     Ok((space, invitation))
 }
 /// Approval buttons are navigation only; a platform account cannot answer a decision.

@@ -1,4 +1,13 @@
-#![cfg(all(unix, feature = "slack"))]
+#![cfg(all(
+    any(unix, windows),
+    feature = "slack",
+    any(
+        feature = "openpgp",
+        feature = "sms",
+        all(feature = "telegram", any(feature = "matrix", feature = "github"))
+    )
+))]
+#[cfg(feature = "openpgp")]
 use rtk_bridges::Platform;
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_custodian::protocol::{GateAnswer, GateCall, GateFacts, UseAnswer, UseCall};
@@ -35,6 +44,7 @@ impl rtk_bridges::transport::BoundUseAuthorizer for Gate {
                     nonce: [6; 32],
                     cell_key: self.key.verifying_key(),
                     attestation: vec![],
+                    on_behalf_of: None,
                 },
                 &self.key,
             )
@@ -59,17 +69,17 @@ impl rtk_bridges::transport::BoundUseAuthorizer for Gate {
 #[cfg(all(feature = "matrix", feature = "telegram"))]
 #[tokio::test]
 async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gate() {
-    use rtk_bridges::transport::CustodianPlatform;
+    use rtk_bridges::transport::{CustodianPlatform, Session};
     use rtk_custodian::adapter::platform::Profile;
     for platform in ["matrix", "matrix-encrypted", "telegram", "slack"] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = rtk_testkit::private_tempdir().unwrap();
         let socket = dir.path().join("custodian.sock");
         let mut rng = SeededRng::from_u64(301);
         let registry = rtk_ipc::TokenRegistry::new();
         let token = Arc::new(registry.mint(&mut rng).unwrap());
         let signer = SigningKey::generate(&mut rng, KeyClass::Session);
         let public = signer.verifying_key();
-        let listener = rtk_ipc::UnixIpcListener::bind(
+        let listener = rtk_ipc::IpcListener::bind(
             &socket,
             rtk_ipc::PeerAuthorization::for_current_user(registry),
         )
@@ -137,7 +147,7 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                         serde_json::json!({"next_batch":"cursor-1","rooms":{"join":{"room":{"timeline":{"events":[{"type":"m.room.encrypted"},{"type":"m.room.message","content":{"url":"https://evil.test/file"}},{"event_id":"event-1","type":"m.room.message","sender":"human","origin_server_ts":1000000,"content":{"msgtype":"m.file","body":"note.txt","url":"mxc://matrix.example/asset","info":{"mimetype":"text/plain"}}}]}}}}})
                     }
                     "telegram" => {
-                        serde_json::json!({"ok":true,"result":[{"update_id":6,"message":{"from":{"id":8},"document":{}}},{"update_id":7,"message":{"message_id":3,"date":1000,"from":{"id":8,"is_bot":false},"chat":{"id":-99},"document":{"file_id":"file-1","file_name":"note.txt","mime_type":"text/plain"}}}]})
+                        serde_json::json!({"ok":true,"result":[{"update_id":4,"message":{"chat":{"id":-7},"migrate_to_chat_id":-77}},{"update_id":5,"message":{"message_id":1,"date":1000,"from":{"id":8,"is_bot":false},"chat":{"id":-77},"text":"renumbered"}},{"update_id":6,"message":{"from":{"id":8},"document":{}}},{"update_id":7,"message":{"message_id":3,"date":1000,"from":{"id":8,"is_bot":false},"chat":{"id":-99},"document":{"file_id":"file-1","file_name":"note.txt","mime_type":"text/plain"}}}]})
                     }
                     _ if event_index == 0 => {
                         serde_json::json!({"event":null,"acknowledge":null,"cursor":null})
@@ -158,6 +168,7 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                     },
                     ledger: None,
                     reserve: None,
+                    before_call: false,
                 });
                 stream
                     .send(&rtk_codec::to_vec(&answer).unwrap())
@@ -169,32 +180,42 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
             let handle = SecretHandleId::from_bytes([3; 16]);
             if platform == "matrix-encrypted" {
                 let batch = transport
-                    .poll(handle, "platform/test", "workspace", None, now)
+                    .poll(
+                        handle,
+                        "platform/test",
+                        "workspace",
+                        &Default::default(),
+                        Some("7".into()),
+                        &mut Default::default(),
+                        now,
+                    )
                     .await
                     .unwrap();
                 assert!(batch.events.is_empty());
-                assert_eq!(batch.next_cursor, "cursor-2");
+                assert_eq!(batch.next_cursor.as_deref(), Some("cursor-2"));
                 assert_eq!(batch.skipped, vec![Outcome::CapabilityAbsent]);
                 return;
             }
             let event = if platform == "slack" {
-                assert!(
+                assert!(matches!(
                     transport
                         .receive(handle, "slack/team", None, None, now)
                         .await
-                        .unwrap()
-                        .is_none()
-                );
-                let skipped = transport
+                        .unwrap(),
+                    Session::Quiet
+                ));
+                let Session::Event(skipped) = transport
                     .receive(handle, "slack/team", None, None, now)
                     .await
                     .unwrap()
-                    .unwrap();
+                else {
+                    panic!("the bot's own event");
+                };
                 assert_eq!(
                     skipped.event.err().unwrap().outcome(),
                     Outcome::PolicyDenied
                 );
-                transport
+                let Session::Event(command) = transport
                     .receive(
                         handle,
                         "slack/team",
@@ -204,28 +225,42 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                     )
                     .await
                     .unwrap()
-                    .unwrap()
-                    .event
-                    .unwrap()
+                else {
+                    panic!("a slash command");
+                };
+                command.event.unwrap()
             } else {
                 let batch = transport
-                    .poll(handle, "platform/test", "workspace", None, now)
+                    .poll(
+                        handle,
+                        "platform/test",
+                        "workspace",
+                        // Attached again under the number the group has now.
+                        &["-77".to_owned()].into(),
+                        // After a quiet week Telegram may count on from below.
+                        Some("700".into()),
+                        &mut Default::default(),
+                        now,
+                    )
                     .await
                     .unwrap();
-                assert_eq!(batch.events.len(), 1);
+                assert_eq!(batch.events.len(), if platform == "matrix" { 1 } else { 2 });
+                if platform == "telegram" {
+                    assert_eq!(batch.events[0].message().unwrap().channel, "-77");
+                }
                 assert_eq!(
                     batch.skipped.len(),
                     if platform == "matrix" { 2 } else { 1 }
                 );
                 assert_eq!(
-                    batch.next_cursor,
-                    if platform == "matrix" {
+                    batch.next_cursor.as_deref(),
+                    Some(if platform == "matrix" {
                         "cursor-1"
                     } else {
                         "8"
-                    }
+                    })
                 );
-                batch.events.into_iter().next().unwrap()
+                batch.events.into_iter().next_back().unwrap()
             };
             let message = event.message().unwrap();
             assert_eq!(message.trust, rtk_bridges::ingest::Trust::BridgeAsserted);
@@ -244,6 +279,27 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
 
+/// The evidence an email bridge ships on: the whole first wave's notify stream first, then the
+/// email ingest/mirror record (PRD §25 E3).
+#[cfg(feature = "openpgp")]
+fn mail_milestones(at: Timestamp, record: &str) -> rtk_bridges::platform::Milestones {
+    let mut milestones = rtk_bridges::platform::Milestones::default();
+    let mut ship = |platform, stage| {
+        milestones
+            .record(rtk_bridges::platform::Milestone {
+                platform,
+                stage,
+                test_record: record.into(),
+                at,
+            })
+            .unwrap()
+    };
+    for platform in Platform::FIRST_WAVE {
+        ship(platform, rtk_bridges::platform::Stage::NotifyEgress);
+    }
+    ship(Platform::Email, rtk_bridges::platform::Stage::IngestMirror);
+    milestones
+}
 #[cfg(feature = "openpgp")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
@@ -267,7 +323,7 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
         )
         .await
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let store = BridgeStore::new(
         rtk_store::EndpointStore::open(dir.path().join("bridge.db")).unwrap(),
         pki.pool.clone(),
@@ -291,24 +347,7 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
         placement: rtk_labels::inventory::Placement::EndpointLocal,
         expires: pki.now().saturating_add(DurationMs::from_hours(1)),
     };
-    let mut milestones = rtk_bridges::platform::Milestones::default();
-    milestones
-        .record(rtk_bridges::platform::Milestone {
-            platform: Platform::Email,
-            stage: rtk_bridges::platform::Stage::NotifyEgress,
-            test_record: "mail notify prerequisite".into(),
-            at: pki.now(),
-        })
-        .unwrap();
-
-    milestones
-        .record(rtk_bridges::platform::Milestone {
-            platform: Platform::Email,
-            stage: rtk_bridges::platform::Stage::IngestMirror,
-            test_record: "mail pipeline".into(),
-            at: pki.now(),
-        })
-        .unwrap();
+    let milestones = mail_milestones(pki.now(), "mail pipeline");
     let checks = RegistrationChecks {
         caller: member.principal,
         authority: Ok(()),
@@ -374,7 +413,7 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
     let socket = dir.path().join("custodian.sock");
     let registry = rtk_ipc::TokenRegistry::new();
     let token = Arc::new(registry.mint(&mut rng).unwrap());
-    let listener = rtk_ipc::UnixIpcListener::bind(
+    let listener = rtk_ipc::IpcListener::bind(
         &socket,
         rtk_ipc::PeerAuthorization::for_current_user(registry),
     )
@@ -429,6 +468,7 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
                         },
                         ledger: None,
                         reserve: None,
+                        before_call: false,
                     }))
                     .unwrap(),
                 )
@@ -537,7 +577,7 @@ async fn mail_blob_failure_seals_the_text_and_an_attachment_refusal() {
         )
         .await
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let store = BridgeStore::new(
         rtk_store::EndpointStore::open(dir.path().join("bridge.db")).unwrap(),
         pki.pool.clone(),
@@ -559,20 +599,7 @@ async fn mail_blob_failure_seals_the_text_and_an_attachment_refusal() {
         placement: rtk_labels::inventory::Placement::EndpointLocal,
         expires: pki.now().saturating_add(DurationMs::from_hours(1)),
     };
-    let mut evidence = rtk_bridges::platform::Milestones::default();
-    for stage in [
-        rtk_bridges::platform::Stage::NotifyEgress,
-        rtk_bridges::platform::Stage::IngestMirror,
-    ] {
-        evidence
-            .record(rtk_bridges::platform::Milestone {
-                platform: Platform::Email,
-                stage,
-                test_record: "mail native attachment fixture".into(),
-                at: pki.now(),
-            })
-            .unwrap();
-    }
+    let evidence = mail_milestones(pki.now(), "mail native attachment fixture");
     let checks = RegistrationChecks {
         caller: member.principal,
         authority: Ok(()),
@@ -791,12 +818,12 @@ async fn bound_fixture(
     rtk_bridges::transport::CustodianPlatform<Gate>,
     tokio::task::JoinHandle<()>,
 ) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let socket = dir.path().join("custodian.sock");
     let mut rng = SeededRng::from_u64(401);
     let registry = rtk_ipc::TokenRegistry::new();
     let token = Arc::new(registry.mint(&mut rng).unwrap());
-    let listener = rtk_ipc::UnixIpcListener::bind(
+    let listener = rtk_ipc::IpcListener::bind(
         &socket,
         rtk_ipc::PeerAuthorization::for_current_user(registry),
     )
@@ -857,6 +884,7 @@ async fn bound_fixture(
                         },
                         ledger: None,
                         reserve: None,
+                        before_call: false,
                     }))
                     .unwrap(),
                 )
@@ -907,6 +935,7 @@ async fn twilio_bridge_cross_checks_created_time_sender_body_sid_and_direction()
     for (field, _) in cases {
         let event = transport
             .verify_twilio(
+                &transport,
                 SecretHandleId::from_bytes([1; 16]),
                 "twilio/account",
                 url.into(),

@@ -16,6 +16,19 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Whether `path`, a request's normalized path with its query, stays under `prefix`. Whole segments
+/// count: `/v1` covers `/v1/orders` and not `/v1-admin`. An encoded slash or backslash beyond the
+/// prefix is refused, because a server that decodes it first reads another path.
+pub fn path_within(prefix: &str, path: &str) -> bool {
+    path.strip_prefix(prefix).is_some_and(|rest| {
+        let segments = rest.split('?').next().unwrap_or_default();
+        let encoded = segments.to_ascii_lowercase();
+        (rest.is_empty() || prefix.ends_with('/') || rest.starts_with(['/', '?']))
+            && !encoded.contains("%2f")
+            && !encoded.contains("%5c")
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Parameter {
     Integer(i64),
@@ -47,6 +60,29 @@ impl ParameterRule {
             (Self::Enumeration(v), Parameter::Text(s)) => v.contains(s),
             (Self::Boolean, Parameter::Boolean(_)) => true,
             _ => false,
+        }
+    }
+    /// The values both rules allow, or nothing where they share none.
+    pub fn intersection(&self, other: &Self) -> Option<Self> {
+        if self.narrows(other) {
+            return Some(self.clone());
+        }
+        if other.narrows(self) {
+            return Some(other.clone());
+        }
+        match (self, other) {
+            (Self::Integer { min: a, max: b }, Self::Integer { min: c, max: d }) => {
+                let both = Self::Integer {
+                    min: *a.max(c),
+                    max: *b.min(d),
+                };
+                both.validate().then_some(both)
+            }
+            (Self::Enumeration(a), Self::Enumeration(b)) => {
+                let both = Self::Enumeration(a.intersection(b).cloned().collect());
+                both.validate().then_some(both)
+            }
+            _ => None,
         }
     }
     fn narrows(&self, parent: &Self) -> bool {
@@ -102,6 +138,19 @@ pub enum UseForm {
     Veiled {
         form: ContainedForm,
     },
+    /// A veiled use that names where the cell's program finds the value (§7.11 "veiled
+    /// uses"): the environment variable for `env`, the file path for `file`, and nothing for
+    /// `stdin`. `Veiled` policies signed before this variant keep their meaning.
+    VeiledAt {
+        form: ContainedForm,
+        position: String,
+    },
+}
+impl UseForm {
+    /// Whether the use runs veiled, in a no-egress, no-persistent-write cell.
+    pub fn is_veiled(&self) -> bool {
+        matches!(self, Self::Veiled { .. } | Self::VeiledAt { .. })
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UseClause {
@@ -311,6 +360,37 @@ impl UsePolicy {
                         return Err(Error::policy("invalid veiled capability or destination"));
                     }
                 }
+                (UseForm::VeiledAt { form, position }, UseClass::Veiled) => {
+                    let placed = match form {
+                        ContainedForm::Env => {
+                            !position.is_empty()
+                                && position.len() <= 128
+                                && !position.as_bytes()[0].is_ascii_digit()
+                                && position
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        }
+                        ContainedForm::File => {
+                            position.starts_with('/')
+                                && position.len() <= 255
+                                && !position.ends_with('/')
+                                && position.split('/').skip(1).all(|part| {
+                                    !part.is_empty()
+                                        && part != "."
+                                        && part != ".."
+                                        && !part.bytes().any(|b| b.is_ascii_control())
+                                })
+                        }
+                        ContainedForm::Stdin => position.is_empty(),
+                        _ => false,
+                    };
+                    if !placed
+                        || self.evidence.hard_floor()
+                        || !matches!(u.destination, Destination::Executable { .. })
+                    {
+                        return Err(Error::policy("invalid veiled capability or destination"));
+                    }
+                }
                 _ => return Err(Error::policy("use form and admission class disagree")),
             }
             if u.class == UseClass::Mediated(MraClass::Mra4) {
@@ -446,12 +526,41 @@ impl PolicyCredential {
         token_expires: Timestamp,
         rng: &mut dyn Rng,
     ) -> Result<Self> {
+        let creator = policy.creator;
+        Self::mint_as(creator, policy, issuer, holder, now, token_expires, rng)
+    }
+    /// The token a recipient mints for a policy its creator signed to it, under the recipient's
+    /// own issuer (§4.10, §7.11): the creator need not be reachable for a use. It names exactly
+    /// this policy, so it can add nothing to it, and never outlives it.
+    pub fn mint_received(
+        policy: UsePolicy,
+        recipient: PrincipalId,
+        issuer: &CapabilityIssuer,
+        holder: [u8; 32],
+        now: Timestamp,
+        token_expires: Timestamp,
+        rng: &mut dyn Rng,
+    ) -> Result<Self> {
+        if !policy.recipients.iter().any(|r| r.principal == recipient) {
+            return Err(Error::denied("the policy names another recipient"));
+        }
+        Self::mint_as(recipient, policy, issuer, holder, now, token_expires, rng)
+    }
+    fn mint_as(
+        minter: PrincipalId,
+        policy: UsePolicy,
+        issuer: &CapabilityIssuer,
+        holder: [u8; 32],
+        now: Timestamp,
+        token_expires: Timestamp,
+        rng: &mut dyn Rng,
+    ) -> Result<Self> {
         policy.validate(now)?;
         if token_expires > policy.expires || token_expires <= now {
             return Err(Error::policy("token lifetime exceeds policy"));
         }
         let claims = CapabilityClaims::new(
-            policy.creator.to_string(),
+            minter.to_string(),
             policy.audience()?,
             holder,
             policy.attenuation()?.rights.unwrap_or_default(),
@@ -509,17 +618,35 @@ impl PolicyCredential {
     pub fn token(&self) -> &CapabilityToken {
         &self.token
     }
-    pub fn verify(
+    /// Check that the creator signed the root policy, whatever the age of the token that says so,
+    /// and that every relay from it to this policy was a permitted transfer (§7.11 S1: "verify the
+    /// creator's policy signature"). A custodian does this once, before it holds a secret.
+    pub fn verify_signed(
         &self,
-        root: CapabilityRoot,
-        input: &PolicyVerification<'_>,
-    ) -> Result<VerifiedPolicy<'_>> {
-        self.policy.validate(input.now)?;
-        let root_policy = self.root_policy.as_ref().unwrap_or(&self.policy);
-        let mut parent = root_policy;
+        creator_root: CapabilityRoot,
+        relay_signers: &BTreeMap<CustodianId, VerifyingKey>,
+        now: Timestamp,
+    ) -> Result<()> {
+        let (issuer, audience) = self
+            .token
+            .signed_for(creator_root)
+            .map_err(|e| Error::from(e.outcome()))?;
+        if issuer != self.policy.creator.to_string() || audience != self.root_policy().audience()? {
+            return Err(Error::denied("the creator signed another policy"));
+        }
+        self.check_relays(relay_signers, now)
+    }
+    /// The transfers from the root policy to this one: each signed by a custodian its parent
+    /// names, to a target its parent allows, one deeper, and never wider.
+    fn check_relays(
+        &self,
+        relay_signers: &BTreeMap<CustodianId, VerifyingKey>,
+        now: Timestamp,
+    ) -> Result<()> {
+        let mut parent = self.root_policy();
         for signed in &self.relays {
             let cert = &signed.statement;
-            let key = input.relay_signers.get(&cert.source).ok_or_else(|| {
+            let key = relay_signers.get(&cert.source).ok_or_else(|| {
                 Error::denied("relay custodian signing key missing from KT evidence")
             })?;
             signed
@@ -527,7 +654,7 @@ impl PolicyCredential {
                 .map_err(|_| Error::from(Outcome::SignatureInvalid))?;
             if cert.parent_digest != parent.digest()?
                 || !parent.recipients.iter().any(|r| r.custodian == cert.source)
-                || cert.at > input.now
+                || cert.at > now
                 || cert.child.depth
                     != parent
                         .depth
@@ -550,12 +677,28 @@ impl PolicyCredential {
             {
                 return Err(Error::denied("relay recipient binding"));
             }
-            parent.intersect(&cert.child, input.now)?;
+            parent.intersect(&cert.child, now)?;
             parent = &cert.child;
         }
         if parent != &self.policy {
             return Err(Error::denied("relay chain tip differs from policy"));
         }
+        Ok(())
+    }
+    /// Verify the token this credential presents for one use or relay. `root` says who may have
+    /// minted it: a policy's creator, for the policy it signed, or the recipient whose custodian
+    /// holds the secret, for exactly the policy it received.
+    pub fn verify(
+        &self,
+        root: impl Into<TokenRoot>,
+        input: &PolicyVerification<'_>,
+    ) -> Result<VerifiedPolicy<'_>> {
+        self.policy.validate(input.now)?;
+        self.check_relays(input.relay_signers, input.now)?;
+        let (root, minter, audience) = match root.into() {
+            TokenRoot::Creator(root) => (root, self.policy.creator, self.root_policy().audience()?),
+            TokenRoot::Recipient(root) => (root, input.caller, self.policy.audience()?),
+        };
 
         crate::budget::check_freshness(
             input.revocation_as_of,
@@ -578,13 +721,14 @@ impl PolicyCredential {
             root,
             input.now,
             &operation,
-            &root_policy.audience()?,
+            &audience,
             input.holder,
             input.revoked,
             input.revocation_as_of,
         )
         .map_err(|e| Error::from(e.outcome()))?;
-        if verification.issuer != self.policy.creator.to_string()
+        if verification.issuer != minter.to_string()
+            || verification.expires > self.policy.expires
             || !self
                 .policy
                 .recipients
@@ -601,6 +745,20 @@ impl PolicyCredential {
             at: input.now,
             relay: input.relay,
         })
+    }
+}
+/// Whose issuer signs the tokens a custodian accepts for a secret it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenRoot {
+    /// The creator's, for a secret the creator's own endpoint uses.
+    Creator(CapabilityRoot),
+    /// The recipient's own, fixed when its custodian accepted the secret.
+    Recipient(CapabilityRoot),
+}
+impl From<CapabilityRoot> for TokenRoot {
+    /// A secret's policy issuer is its creator's.
+    fn from(root: CapabilityRoot) -> Self {
+        Self::Creator(root)
     }
 }
 /// Key bindings must come from authenticated KT, not from the relay certificate itself.
@@ -743,4 +901,29 @@ impl Statement for RelayCertificate {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.secret.relay-certificate", KeyClass::Device)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_path_limit_covers_whole_segments_only() {
+    for path in [
+        "/v1",
+        "/v1/",
+        "/v1/orders",
+        "/v1?page=a%2Fb",
+        "/v1/orders?x=/",
+    ] {
+        assert!(path_within("/v1", path), "{path}");
+    }
+    for path in [
+        "/v1-admin",
+        "/v10",
+        "/admin",
+        "/v1/..%2fadmin",
+        "/v1/..%5Cadmin",
+    ] {
+        assert!(!path_within("/v1", path), "{path}");
+    }
+    assert!(path_within("/v1/", "/v1/orders"));
+    assert!(path_within("/projects/a%2Fb", "/projects/a%2Fb/issues"));
 }

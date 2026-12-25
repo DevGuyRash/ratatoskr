@@ -7,7 +7,7 @@ use crate::{
     event::{EventId, FrozenEvent, PayloadKind},
     registration::{Kind, Registration, Stance},
     rotation::SigningKeys,
-    signing::{MacAdapter, SignedWebhookHeaders},
+    signing::MacAdapter,
     workers::Workers,
 };
 use rtk_crypto::{ComputePool, EffectKey, Rng, SigningKey};
@@ -17,7 +17,7 @@ use rtk_delivery::{
     SignerBinding, authorize_egress, classify_operation,
 };
 use rtk_env::Clock;
-use rtk_net::{HttpRequest, Limits, Network, SendProgress};
+use rtk_net::{Limits, Network, SendProgress};
 use rtk_proto::{
     ArgsCommitment, AttemptEvent, AttemptRecord, DisclosureIntent, EvidenceEvent, Signed,
 };
@@ -25,12 +25,7 @@ use rtk_types::{
     AttemptId, DeviceId, E3Stance, EffectClass, Generation, Outcome, RegistrationId, RequestId,
     Seq, Timestamp,
 };
-use std::{
-    collections::BTreeSet,
-    future::{Future, poll_fn},
-    sync::Arc,
-    task::Poll,
-};
+use std::{collections::BTreeSet, future::Future, sync::Arc};
 use zeroize::Zeroizing;
 
 pub const EGRESS_OP: &str = "webhook.egress";
@@ -451,7 +446,7 @@ impl Dispatcher {
         executor: &Executor,
         host: &impl Host,
         mac: &impl MacAdapter,
-        rng: &mut dyn Rng,
+        rng: &mut (impl Rng + ?Sized),
     ) -> Result<Dispatch> {
         let now = self.clock.now();
         self.bind(job, registration)?;
@@ -491,7 +486,7 @@ impl Dispatcher {
         let mut auth = host.current(registration, &job.event, now).await?;
         self.registration_checks(registration, job, &mut auth, now);
         let decision = self.authorize(&auth.egress, now)?;
-        let destination = crate::registration::https_with_defaults(
+        crate::registration::https_with_defaults(
             &registration.config().sink_url,
             registration.operational_defaults(),
         )?;
@@ -596,8 +591,8 @@ impl Dispatcher {
                 Err(Error::new(outcome, "authorization changed before send"))
             }
         };
-        let call_permit = match permit_to_call {
-            Ok(permit) => permit,
+        match permit_to_call {
+            Ok(_) => {}
             Err(error) => {
                 job.pending_outcome = Some(PendingOutcome {
                     observation: Observation {
@@ -618,24 +613,9 @@ impl Dispatcher {
         // The durable Calling checkpoint closes the crash window before any request byte.
         self.save_job(job, host).await?;
         let progress = SendProgress::default();
-        let limits = if job.event.kind() == PayloadKind::Ping {
-            Limits::ping_with_defaults(registration.operational_defaults())?
-        } else {
-            Limits::webhook_with_defaults(registration.operational_defaults())?
-        };
-        let network_attempt = async {
-            let connection = self
-                .network
-                .connect_https(destination.clone(), limits, progress.clone())
-                .await?;
-            if connection.internal_exception().map(|o| o.as_str())
-                != registration.internal_exception()
-            {
-                return Err(Error::policy(
-                    "internal destination exception changed; redeclare registration",
-                ));
-            }
-            // Re-read authority and burn after connect/TLS, immediately before sending bytes.
+        let signer_refs: Vec<_> = signers.iter().map(AsRef::as_ref).collect();
+        // Re-read authority and burn after connect/TLS, immediately before sending bytes.
+        let recheck = async {
             let mut fresh = host
                 .current(registration, &job.event, self.clock.now())
                 .await?;
@@ -652,61 +632,21 @@ impl Dispatcher {
                 current.checks.claim_generation,
                 self.clock.now(),
             )?;
-            let signer_refs: Vec<_> = signers.iter().map(AsRef::as_ref).collect();
-            let headers = SignedWebhookHeaders::sign(
-                &signer_refs,
-                job.event.id().as_str(),
-                self.clock.now(),
-                job.event.bytes(),
-                mac,
-                &self.compute,
-                Some(call_permit),
-            )
-            .await?;
-            let mut request = HttpRequest::new(
-                http::Method::POST,
-                destination,
-                Zeroizing::new(job.event.bytes().to_vec()),
-            );
-            headers.insert_into(&mut request.headers)?;
-            request.headers.insert(
-                "content-type",
-                http::HeaderValue::from_static(job.event.content_type()),
-            );
-            let send = connection.send_http(request, limits);
-            tokio::pin!(send);
-            // Status is sufficient evidence of acknowledgment. A slow or excessive response body
-            // must not turn an already observed 2xx into an ambiguous effect at the deadline.
-            poll_fn(|cx| {
-                let polled = send.as_mut().poll(cx);
-                if let Some(status) = progress.response_status() {
-                    return Poll::Ready(Ok(Some(status)));
-                }
-                match polled {
-                    Poll::Ready(Ok(response)) => Poll::Ready(Ok(Some(response.status.as_u16()))),
-                    Poll::Ready(Err(error)) => Poll::Ready(Err(Error::from(error))),
-                    Poll::Pending => Poll::Pending,
-                }
-            })
-            .await
+            Ok(())
         };
-        let result: Result<Option<u16>> = tokio::time::timeout(
-            std::time::Duration::from_millis(
-                registration
-                    .operational_defaults()
-                    .webhook_attempt_deadline
-                    .as_millis(),
-            ),
-            network_attempt,
-        )
-        .await
-        .unwrap_or_else(|_| Err(Error::unknown("attempt deadline")));
+        let result = crate::send::Sender {
+            network: &self.network,
+            compute: &self.compute,
+            clock: self.clock.as_ref(),
+            mac,
+        }
+        .post(registration, &job.event, &signer_refs, &progress, recheck)
+        .await;
         let observation = Observation {
             status: result
                 .as_ref()
                 .ok()
                 .copied()
-                .flatten()
                 .or_else(|| progress.response_status()),
             first_byte_written: progress.first_byte_written(),
             refusal: result.as_ref().err().map(Error::outcome),
@@ -742,7 +682,7 @@ impl Dispatcher {
         registration: &Registration,
         executor: &Executor,
         host: &impl Host,
-        rng: &mut dyn Rng,
+        mut rng: &mut (impl Rng + ?Sized),
     ) -> Result<Dispatch> {
         // Preserve the observed fact before any fallible sealing, signing or append. A retry
         // enters here, never the HTTP path, even if policy became unavailable after the send.
@@ -808,7 +748,7 @@ impl Dispatcher {
         job.pending_outcome = None;
         if job.machine.state() == OutboundState::Queued {
             job.machine
-                .schedule_retry(registration.retry_policy(), self.clock.now(), rng)?;
+                .schedule_retry(registration.retry_policy(), self.clock.now(), &mut rng)?;
         }
         job.expire(self.clock.now());
         self.save_job(job, host).await?;
@@ -1006,7 +946,7 @@ impl Dispatcher {
         job: &mut DeliveryJob,
         registration: &Registration,
         host: &impl Host,
-        rng: &mut dyn Rng,
+        mut rng: &mut (impl Rng + ?Sized),
     ) -> Result<OutboundState> {
         self.bind(job, registration)?;
         let event = job
@@ -1031,7 +971,7 @@ impl Dispatcher {
         }
         if job.machine.state() == OutboundState::Queued {
             job.machine
-                .schedule_retry(registration.retry_policy(), self.clock.now(), rng)?;
+                .schedule_retry(registration.retry_policy(), self.clock.now(), &mut rng)?;
         }
         self.save_job(job, host).await?;
         Ok(job.machine.state())
@@ -1088,53 +1028,16 @@ impl Dispatcher {
         let Stance::E2 { lookup_url, .. } = &registration.config().stance else {
             return Err(Error::policy("not an E2 registration"));
         };
-        let destination = crate::registration::https_with_defaults(
-            lookup_url,
-            registration.operational_defaults(),
-        )?;
         let permit = self.workers.acquire(
             registration.config().id,
             registration.config().registrant,
             self.clock.now(),
         )?;
-        let mut request =
-            HttpRequest::new(http::Method::GET, destination, Zeroizing::new(Vec::new()));
-        request.headers.insert(
-            "webhook-id",
-            job.event
-                .id()
-                .as_str()
-                .parse()
-                .map_err(|_| Error::malformed("event id header"))?,
-        );
-        let response = self
-            .network
-            .send(
-                request,
-                Limits::webhook_with_defaults(registration.operational_defaults())?,
-                SendProgress::default(),
-            )
-            .await;
+        let (result, response) =
+            crate::send::lookup(&self.network, registration, lookup_url, job.event.id()).await?;
         if let Some(healthy) = crate::workers::sink_health(&response) {
             permit.complete(healthy, self.clock.now());
         }
-        let result = match &response {
-            Ok(response) if response.status.is_success() => {
-                let body: serde_json::Value = serde_json::from_slice(&response.body)
-                    .map_err(|_| Error::malformed("lookup JSON"))?;
-                if body.get("webhook-id").and_then(|v| v.as_str()) != Some(job.event.id().as_str())
-                {
-                    rtk_delivery::LookupResult::Unknown
-                } else {
-                    match body.get("status").and_then(|v| v.as_str()) {
-                        Some("acknowledged") => rtk_delivery::LookupResult::Found,
-                        Some("not-found") => rtk_delivery::LookupResult::NotFound,
-                        _ => rtk_delivery::LookupResult::Unknown,
-                    }
-                }
-            }
-            _ => rtk_delivery::LookupResult::Unknown,
-        };
         let now = self.clock.now();
         let auth = host.current(registration, &job.event, now).await?;
         let details = host

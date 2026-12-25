@@ -7,6 +7,8 @@
 //!   client authentication is refused), and each side then signs a hello over both broker IDs
 //!   and the connection's TLS exporter with its broker key. The broker with the lower ID dials,
 //!   through `rtk-net`, over a WebSocket on that mutually authenticated TLS connection.
+//!   A peer carries nothing unless a witnessed head of each of its orgs' logs is less than an hour
+//!   old. The broker reads them from those logs itself ([`crate::LogSource`]).
 //! - **Spaces across brokers.** A space is sequenced by the broker its creator is homed at. A
 //!   home broker locates a space it does not sequence among its peers, and forwards each request
 //!   its device makes for it to the sequencer, with the device's certificate and principal
@@ -38,6 +40,9 @@
 //!   the broker holds for the orgs the peer does not speak for.
 //! - **Handles.** A handle of a domain a peer hosts resolves through that peer's KT, by exact
 //!   match, and an unknown name gets the same not-found as any other (§18.1, §13.9).
+//! - **Introductions.** A sender's requests about an introduction to a principal of a peer's org go
+//!   to that peer, pinned for the org, which keeps the introduction under its recipient like any
+//!   other. They reach only a direct peer: no broker passes them on (§12.9, §18.1).
 //! - **Identity journals.** A member reads the identity journal of a principal of its space at
 //!   the space's sequencer (§4.6). When a peer homes the principal, the sequencer asks that peer,
 //!   pinned for the principal's org, for the page over the link, with what admitted the
@@ -190,7 +195,7 @@ impl Route {
 }
 
 /// The device a forwarded request is made for, as its home broker authenticated it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Origin {
     /// Its device certificate.
     pub certificate: Signed<DeviceCertificate>,
@@ -198,6 +203,32 @@ pub struct Origin {
     pub credential: Signed<PrincipalCredential>,
     /// Enrollment restrictions authenticated by the home broker, preserved by relays.
     pub probationary: bool,
+    /// The org's identity-authority certificates as the home broker holds them, which may renew
+    /// those the peer pinned (§4.1). Omitted where there are none, as by peers from before it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub authorities: Vec<rtk_identity::IdentityAuthorityKeyCertificate>,
+}
+
+impl<'de> Deserialize<'de> for Origin {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            certificate: Signed<DeviceCertificate>,
+            credential: Signed<PrincipalCredential>,
+            probationary: bool,
+            #[serde(default)]
+            authorities:
+                rtk_proto::compat::Newer<Vec<rtk_identity::IdentityAuthorityKeyCertificate>>,
+        }
+        let fields: Fields = rtk_proto::compat::fields(deserializer)?;
+        Ok(Self {
+            certificate: fields.certificate,
+            credential: fields.credential,
+            probationary: fields.probationary,
+            authorities: fields.authorities.0,
+        })
+    }
 }
 
 /// What travels on a link.
@@ -466,6 +497,8 @@ pub(crate) struct Federation {
     id: BrokerId,
     clock: Arc<dyn rtk_env::Clock>,
     peer_heads: Mutex<BTreeMap<(BrokerId, OrgId), rtk_kt::FreshHead>>,
+    /// Where the log of each peer's org is read while this broker runs.
+    logs: Vec<(BrokerId, OrgId, crate::LogSource, rtk_net::Network)>,
     peers: BTreeMap<BrokerId, Peer>,
     server: Arc<rustls::ServerConfig>,
     network: rtk_net::Network,
@@ -569,6 +602,7 @@ impl Federation {
         let mut names = BTreeMap::new();
         let mut peers = BTreeMap::new();
         let mut peer_heads = BTreeMap::new();
+        let mut logs = Vec::new();
         for peer in settings.peers {
             if peer.id() == id {
                 return Err(config("a broker cannot peer with itself"));
@@ -578,7 +612,13 @@ impl Federation {
                     .kt
                     .get(org)
                     .ok_or_else(|| BrokerError::refused(Outcome::PolicyInputStale))?;
-                peer_heads.insert((peer.id(), *org), kt.verify(None, &[], clock.now())?);
+                if let Some(head) = kt.starting(clock.now())? {
+                    peer_heads.insert((peer.id(), *org), head);
+                }
+                if let Some(source) = &kt.source {
+                    let network = source.network(clock.clone())?;
+                    logs.push((peer.id(), *org, source.clone(), network));
+                }
             }
             roots.extend(peer.roots.iter().cloned());
             let destination = rtk_net::Destination::parse(&peer.url())
@@ -615,6 +655,7 @@ impl Federation {
             id,
             clock,
             peer_heads: Mutex::new(peer_heads),
+            logs,
             peers,
             server,
             network: rtk_net::Network::new(policy, Arc::new(PeerDns(names)), client),
@@ -711,8 +752,10 @@ impl Federation {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&(peer, org))
-            .map(|head| head.checkpoint().clone())
-            .ok_or_else(|| BrokerError::refused(Outcome::PolicyInputStale))?;
+            .map_or_else(
+                || pinned.checkpoint.clone(),
+                |head| head.checkpoint().clone(),
+            );
         Ok((pinned, old))
     }
 
@@ -726,9 +769,10 @@ impl Federation {
         head.require_current(self.clock.now())
             .map_err(|_| BrokerError::refused(Outcome::PolicyInputStale))?;
         let mut heads = self.peer_heads.lock().unwrap_or_else(|e| e.into_inner());
+        // None yet: the one this broker was configured with is what it was read against.
         if heads
             .get(&(peer, org))
-            .is_none_or(|head| head.checkpoint() != old)
+            .is_some_and(|head| head.checkpoint() != old)
         {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
@@ -887,8 +931,11 @@ impl Federation {
         session: &Session,
         frame: Frame,
         probationary: bool,
+        authorities: Vec<rtk_identity::IdentityAuthorityKeyCertificate>,
     ) -> BrokerResult<Vec<Frame>> {
-        self.require_trust(peer)?;
+        // This says nothing about an earlier try of the same request, which the peer may have taken.
+        self.require_trust(peer)
+            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
         let device = session.caller.device;
         let route = Route::new(
             self.id,
@@ -906,6 +953,7 @@ impl Federation {
             certificate: session.caller.certificate.clone(),
             credential: session.caller.credential.clone(),
             probationary,
+            authorities,
         });
         self.forwarded
             .lock()
@@ -1272,6 +1320,15 @@ where
         return;
     };
     shared.tracker.spawn(accept(shared.clone(), listener));
+    for (peer, org, source, network) in &federation.logs {
+        shared.tracker.spawn(crate::peer_trust::watch(
+            shared.clone(),
+            *peer,
+            *org,
+            source.clone(),
+            network.clone(),
+        ));
+    }
     for peer in federation.peers.keys() {
         if federation.id < *peer {
             shared.tracker.spawn(dial(shared.clone(), *peer));
@@ -1405,6 +1462,7 @@ where
     })
     .await??;
     let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .read_buffer_size(rtk_net::WEBSOCKET_READ_BUFFER_BYTES)
         .max_message_size(Some(MAX_MESSAGE))
         .max_frame_size(Some(MAX_MESSAGE));
     let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
@@ -1719,6 +1777,22 @@ where
                 }
                 None => break,
             };
+            let claimed = &credential.statement;
+            match crate::identity::of_another_org(&worker, claimed.principal_id, claimed.org).await
+            {
+                Ok(false) => {}
+                // Neither kept nor passed on. The link stands: the peer may only relay what another
+                // org made up.
+                Ok(true) => {
+                    tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, "a peer's revocation names somebody of another org; ignored");
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, ?peer, "a peer's revocation could not be judged; link reset");
+                    worker_reset.cancel();
+                    break;
+                }
+            }
             let relayed = (credential.clone(), event.clone());
             let applied =
                 crate::authority::apply_foreign(&worker, &sessions, &credential, event).await;
@@ -2034,7 +2108,7 @@ where
             }
             // Apply the same restore policy before both local and relayed dispatch, including
             // cached responses. A remote resume creates a live subscription, so recovery here
-            // permits explicit cursor/blob reads and session cleanup, not remote resumes.
+            // permits explicit cursor reads and session cleanup, not remote resumes.
             let recovery_read = crate::session::is_read(frame.cap.as_str(), &frame.op)
                 && frame.op != rtk_proto::ops::SESSION_RESUME;
             if !recovery_read && let Err(error) = shared.journals.require_not_fail_closed() {
@@ -2076,7 +2150,9 @@ where
                     Some(Some(frames)) => frames,
                     Some(None) => return,
                     None => {
-                        let frames = if crate::space::exists(&shared, space).await {
+                        let frames = if crate::introduction::crosses(&frame)
+                            || crate::space::exists(&shared, space).await
+                        {
                             serve_request(&shared, &federation, peer, session, &origin, frame).await
                         } else {
                             relay_request(
@@ -2292,8 +2368,11 @@ where
             let federation = federation.clone();
             shared.clone().tracker.spawn(async move {
                 let kt = shared.kt.clone();
-                let result =
-                    crate::space::run_compute(&shared, move || kt.lookup(identifier.clone())).await;
+                let result = crate::space::run_compute(&shared, move || {
+                    kt.require_complete()?;
+                    kt.lookup(identifier.clone())
+                })
+                .await;
                 let response = match result {
                     Ok(rtk_kt::LookupResult::Found(found)) => rtk_codec::to_vec(&*found).ok(),
                     _ => None,
@@ -2456,6 +2535,9 @@ where
     if !federation.speaks_for(peer, origin.credential.statement.org) {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
     }
+    for authority in &origin.authorities {
+        shared.renew_authority(authority.clone()).await?;
+    }
     let session = federation
         .sessions
         .proxy(
@@ -2538,9 +2620,9 @@ async fn pump<P, J>(
         if !frames.is_empty() {
             continue;
         }
-        let catching_up = session.catching_up().await;
+        let pending = session.delivery_pending().await;
         tokio::select! {
-            () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if catching_up => {}
+            () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}
             _ = delivery_changed.changed() => {}
             live = session.next_live() => match live {
                 Some(live) => session.absorb(live).await,

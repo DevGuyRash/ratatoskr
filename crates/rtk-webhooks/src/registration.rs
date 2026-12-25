@@ -5,8 +5,8 @@ use rtk_crypto::{KeyClass, Rng, SigningKey, StatementClass};
 use rtk_net::{Destination, HttpRequest, Limits, Network, Protocol, SendProgress};
 use rtk_proto::{AuthorityEvent, Signed, Statement};
 use rtk_types::{
-    DeviceId, DurationMs, Generation, Outcome, PrincipalId, RegistrationId, SpaceId, Timestamp,
-    defaults,
+    DeviceId, DurationMs, Generation, OperatingParty, Outcome, PrincipalId, RegistrationId,
+    SpaceId, Timestamp, defaults,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, future::Future};
@@ -62,7 +62,7 @@ pub enum Stance {
         idempotency_window: DurationMs,
     },
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     pub id: RegistrationId,
     pub kind: Kind,
@@ -79,6 +79,68 @@ pub struct Config {
     pub selector: String,
     pub expires: Timestamp,
     pub signing_mode: SigningMode,
+    /// Who runs an egress sink, and on whose infrastructure, as its registrant declares. A sink
+    /// that declares neither counts as the host's (§3.4).
+    pub operator: Option<OperatingParty>,
+    pub infrastructure: Option<OperatingParty>,
+}
+impl Config {
+    /// Where an egress sink stands to the host. It is outside the member's own trust domain
+    /// whoever runs it.
+    pub fn placement(&self) -> rtk_labels::inventory::Placement {
+        rtk_labels::inventory::Placement::Service {
+            operator: self.operator.clone(),
+            infrastructure: self.infrastructure.clone(),
+        }
+    }
+    /// Who receives what the sink is sent, in the words every member is shown.
+    fn recipient(&self) -> String {
+        match (&self.operator, &self.infrastructure) {
+            (None, None) => "an undeclared operator, counted as the host".into(),
+            (operator, infrastructure) => {
+                let party = |party: &Option<OperatingParty>| {
+                    party.as_ref().map_or_else(
+                        || "undeclared".to_owned(),
+                        |party| format!("{:?}", party.as_str()),
+                    )
+                };
+                format!(
+                    "operator {}, infrastructure {}, as its registrant declares",
+                    party(operator),
+                    party(infrastructure)
+                )
+            }
+        }
+    }
+    /// What the space is asked to approve of an egress webhook, and later told of it: fixed
+    /// wording around this configuration's own typed facts (§6.9, §17.3 "Who can register").
+    pub fn approval_text(&self) -> Result<String> {
+        let selector: crate::selector::Selector = self.selector.parse()?;
+        let mut text = format!(
+            "approves future deliveries matching {selector} until {}. Sink: {}. Run by: {}. Declared external effect scope: {:?}. Signing: {}. {LOSS_OF_CONTROL} {RETENTION_NOTICE}",
+            crate::cloudevents::format_timestamp(self.expires)?,
+            https(&self.sink_url)?.url(),
+            self.recipient(),
+            self.scope,
+            self.signing_mode.label(),
+        );
+        if self.scope == EffectScope::Unknown {
+            text.push_str(" this sink may treat deliveries as authority");
+        }
+        match &self.stance {
+            Stance::AtMostOnce => {}
+            Stance::DuplicateTolerant => text.push_str(" duplicates possible"),
+            Stance::E2 {
+                lookup_url,
+                idempotency_window,
+            } => text.push_str(&format!(
+                " An unclear delivery is looked up at {} and sent again under the same event ID, which the sink is declared to honor for {} days.",
+                https(lookup_url)?.url(),
+                idempotency_window.as_millis() / DurationMs::from_days(1).as_millis(),
+            )),
+        }
+        Ok(text)
+    }
 }
 /// All decisions include the kind-specific right and the bearer/link ceiling check.
 pub struct RegistrationChecks {
@@ -98,7 +160,7 @@ pub trait RegistrationJournal: Send + Sync {
     ) -> impl Future<Output = Result<()>> + Send;
     fn remove(&self, event: &AuthorityEvent) -> impl Future<Output = Result<()>> + Send;
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum State {
     Proposed,
     PendingChallenge,
@@ -117,6 +179,9 @@ pub struct Registration {
     rotation_due: bool,
     internal_exception: Option<String>,
 }
+/// The layout of a stored registration, one past the shared record version since a sink names who
+/// runs it. An earlier one is refused as such, and registered again.
+const LAYOUT: u32 = rtk_codec::RECORD_VERSION + 1;
 // PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
 // migrate a signed field layout; legacy records are refused before decoding the payload.
 #[derive(Serialize, Deserialize)]
@@ -142,7 +207,7 @@ impl Serialize for Registration {
     ) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeTuple;
         let mut tuple = serializer.serialize_tuple(2)?;
-        tuple.serialize_element(&rtk_codec::RECORD_VERSION)?;
+        tuple.serialize_element(&LAYOUT)?;
         tuple.serialize_element(&RegistrationRef(self))?;
         tuple.end()
     }
@@ -164,7 +229,7 @@ impl<'de> Deserialize<'de> for Registration {
                 let version: u32 = sequence
                     .next_element()?
                     .ok_or_else(|| serde::de::Error::custom("missing record version"))?;
-                if version != rtk_codec::RECORD_VERSION {
+                if version != LAYOUT {
                     return Err(serde::de::Error::custom(
                         rtk_codec::UNSUPPORTED_RECORD_VERSION,
                     ));
@@ -287,7 +352,7 @@ impl Registration {
     pub fn operational_defaults(&self) -> &rtk_types::OperationalDefaults {
         &self.operational
     }
-    pub(crate) fn retry_policy(&self) -> rtk_delivery::RetryPolicy {
+    pub fn retry_policy(&self) -> rtk_delivery::RetryPolicy {
         rtk_delivery::RetryPolicy {
             base: self.operational.retry_backoff_base,
             cap: self.operational.retry_backoff_cap,
@@ -329,13 +394,10 @@ impl Registration {
             _ => Err(Error::policy("registration not live")),
         }
     }
-    /// Insert this destination into the member's signed `EgressDeclaration`. Scope and the
-    /// registration identity remain visible in the plaintext inventory; the full URL stays in
-    /// the sealed declaration/local registration, not a broker-visible effect record.
-    pub fn inventory_destination(
-        &self,
-        placement: rtk_labels::inventory::Placement,
-    ) -> Result<rtk_labels::inventory::Destination> {
+    /// Insert this destination into the member's signed `EgressDeclaration`. Who runs the sink, its
+    /// scope and the registration's identity are visible in the plaintext inventory; the full URL
+    /// stays in the sealed declaration/local registration, not a broker-visible effect record.
+    pub fn inventory_destination(&self) -> Result<rtk_labels::inventory::Destination> {
         use rtk_labels::inventory::{Destination, DestinationId, DestinationKind};
         if self.config.kind != Kind::Egress {
             return Err(Error::policy("only egress is a plaintext recipient"));
@@ -343,11 +405,13 @@ impl Registration {
         let mut destination = Destination {
             id: DestinationId([0; 16]),
             name: format!(
-                "webhook {} effect scope {:?}",
-                self.config.id, self.config.scope
+                "webhook {} ({}), effect scope {:?}",
+                self.config.id,
+                self.config.recipient(),
+                self.config.scope
             ),
             kind: DestinationKind::EgressWebhook,
-            placement,
+            placement: self.config.placement(),
         };
         destination.id = destination
             .expected_id()
@@ -355,27 +419,35 @@ impl Registration {
         Ok(destination)
     }
     pub fn approval_text(&self) -> Result<String> {
-        Ok(format!(
-            "approves future deliveries matching {} until {}. Sink: {}. Declared external effect scope: {:?}. Signing: {}. {} {}{}{}",
-            self.config.selector,
-            crate::cloudevents::format_timestamp(self.config.expires)?,
-            self.config.sink_url,
-            self.config.scope,
-            self.config.signing_mode.label(),
-            LOSS_OF_CONTROL,
-            RETENTION_NOTICE,
-            if self.config.scope == EffectScope::Unknown {
-                " this sink may treat deliveries as authority"
-            } else {
-                ""
-            },
-            if self.config.stance == Stance::DuplicateTolerant {
-                " duplicates possible"
-            } else {
-                ""
-            }
-        ))
+        self.config.approval_text()
     }
+    /// §17.3 member transport is authorized by the device's existing read
+    /// access. It has no space-wide declaration. Only the broker handling
+    /// that device's authenticated session may journal the binding.
+    pub fn bind_member(&mut self, device: DeviceId, now: Timestamp) -> Result<()> {
+        if self.config.kind != Kind::MemberDelivery
+            || self.config.device != device
+            || self.state(now) != State::Proposed
+        {
+            return Err(Error::policy("member delivery binding"));
+        }
+        self.declared = true;
+        Ok(())
+    }
+
+    /// A ping goes out from the broker, which journals the registration itself; the registrant's
+    /// endpoint publishes its sealed declaration.
+    pub fn bind_ping(&mut self, device: DeviceId, now: Timestamp) -> Result<()> {
+        if self.config.kind != Kind::Ping
+            || self.config.device != device
+            || self.state(now) != State::Proposed
+        {
+            return Err(Error::policy("ping binding"));
+        }
+        self.declared = true;
+        Ok(())
+    }
+
     pub async fn publish(
         &mut self,
         journal: &impl RegistrationJournal,
@@ -396,6 +468,16 @@ impl Registration {
         self.declared = true;
         Ok(declaration)
     }
+    /// The owner publishes this nonce at the origin. A stale token can
+    /// never satisfy verification, even while its registration remains live.
+    pub fn pending_challenge(&self, now: Timestamp) -> Option<&Challenge> {
+        self.pending.as_ref().filter(|challenge| {
+            let issued = challenge.signed.statement.issued;
+            now >= issued
+                && now.saturating_since(issued) < self.operational.challenge_reverify_lead
+                && self.state(now) != State::Removed
+        })
+    }
     pub fn challenge_due(&self, now: Timestamp) -> bool {
         self.state(now) != State::Removed
             && self.declared
@@ -407,6 +489,10 @@ impl Registration {
                             .saturating_sub(self.operational.challenge_reverify_lead),
                     )
                 }))
+    }
+    /// A new key is waiting for the origin to prove itself again.
+    pub fn rotation_pending(&self) -> bool {
+        self.rotation_due
     }
     pub fn signing_key_rotated(&mut self) {
         self.rotation_due = true;

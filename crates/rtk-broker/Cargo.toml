@@ -11,6 +11,8 @@ publish.workspace = true
 [[bin]]
 name = "rtk-broker"
 path = "src/bin/rtk-broker.rs"
+# Only the production binary may write the MSVC linker map used by requests.rs.
+test = false
 
 [features]
 default = ["postgres", "raft", "gateway-links", "acme", "ohttp"]
@@ -36,8 +38,8 @@ rtk-policy.workspace = true
 rtk-retention.workspace = true
 rtk-wake.workspace = true
 rtk-delivery.workspace = true
-rtk-net.workspace = true
-rtk-store.workspace = true
+rtk-net = { workspace = true, features = ["sigv4"] }
+rtk-store = { workspace = true, features = ["object-journal"] }
 rtk-store-pg = { workspace = true, optional = true }
 rtk-kt.workspace = true
 rtk-webhooks.workspace = true
@@ -66,6 +68,9 @@ sha2.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 rusqlite.workspace = true
+
+[target.'cfg(target_env = "msvc")'.dev-dependencies]
+rustc-demangle.workspace = true
 
 [dev-dependencies]
 bhttp.workspace = true

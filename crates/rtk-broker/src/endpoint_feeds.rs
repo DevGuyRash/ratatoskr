@@ -8,8 +8,8 @@ use rtk_crypto::{KeyClass, StatementClass};
 use rtk_proto::{
     AuthorityEvent, BurnNotice, EntryHash, FeedHead, Frame, KtTreeHead, Scope, Signed, Statement,
 };
-use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, StateTable};
-use rtk_types::{DeviceId, Outcome, SecretHandleId, SpaceId, Timestamp};
+use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
+use rtk_types::{DeviceId, Generation, Outcome, SecretHandleId, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -59,6 +59,18 @@ impl Statement for AuthorityFeeds {
         StatementClass::new("ratatoskr.sdk.authority-feeds/2", KeyClass::Broker)
     }
 }
+/// A revocation of a secret as the authority journal holds it. The broker does not know whose
+/// secret it is, so it says who asked: a holder counts it only from the creator its policy
+/// names, in the space the secret was created in (§7.11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RevokedSecret {
+    pub space: SpaceId,
+    pub handle: SecretHandleId,
+    /// The principal whose verified credential the request carried.
+    pub issuer: rtk_types::PrincipalId,
+    /// Only the generations up to this one ended; none means the secret, for good.
+    pub through: Option<Generation>,
+}
 #[derive(Serialize, Deserialize)]
 pub struct FeedSnapshot {
     pub nonce: [u8; 32],
@@ -72,14 +84,43 @@ pub struct FeedSnapshot {
     /// snapshot claims no freshness: the endpoint persists its cursors and asks again.
     pub feeds: Option<Signed<AuthorityFeeds>>,
     /// Secret revocations journaled after the cursors.
-    pub revoked_secrets: Vec<SecretHandleId>,
+    pub revoked_secrets: Vec<RevokedSecret>,
     /// Burn-feed notices journaled in the queried spaces after the cursors (§8.5).
     pub burns: Vec<BurnNotice>,
+    /// The last sequenced position of each queried space's log, read after the time the signed
+    /// heads carry: who has applied the log up to there has missed no removal and no rotation
+    /// sequenced by that time (§3.9, §4.7).
+    pub logs: Vec<(SpaceId, Seq)>,
 }
 impl Statement for FeedSnapshot {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.sdk.authority-feed-snapshot", KeyClass::Broker)
     }
+}
+
+/// After settlement, cap both feeds before observing the roster. A removal
+/// racing this read must never expose entries committed after the device left.
+pub(crate) async fn member_head<P, J>(
+    shared: &Shared<P, J>,
+    space: SpaceId,
+    device: DeviceId,
+) -> BrokerResult<rtk_store::JournalHead>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let head = shared.journals.authority.head(Scope::Space(space)).await?;
+    let bytes = shared
+        .journals
+        .primary
+        .read_register(space, crate::space::roster_key())
+        .await?
+        .ok_or_else(BrokerError::not_found)?;
+    let roster: crate::wire::Roster = crate::wire::decode(&bytes)?;
+    if !roster.members.contains_key(&device) {
+        return Err(BrokerError::not_found());
+    }
+    Ok(head)
 }
 
 pub(crate) async fn handle<P, J>(
@@ -106,32 +147,31 @@ where
     // The timestamp precedes all observations: later concurrent commits remain within the
     // PRD freshness bound, and cannot be mislabeled as having preceded this snapshot.
     let at = shared.now();
-    let mut scopes = BTreeSet::from([
-        Scope::Principal(caller.principal),
-        Scope::Org(caller.org),
-        Scope::Deployment,
+    let mut logs = Vec::with_capacity(query.spaces.len());
+    let mut scopes = BTreeMap::from([
+        (Scope::Principal(caller.principal), None),
+        (Scope::Org(caller.org), None),
+        (Scope::Deployment, None),
     ]);
     for space in &query.spaces {
-        shared.journals.settle(Scope::Space(*space)).await?;
-        let mut tx = shared
-            .journals
-            .primary
-            .begin_apply(JournalKind::Authority, Scope::Space(*space), None)
-            .await?;
-        let bytes = tx
-            .get_sequenced(StateTable::Registers, crate::space::roster_key())
-            .await?
-            .ok_or_else(BrokerError::not_found)?;
-        let roster: crate::wire::Roster = crate::wire::decode(&bytes)?;
-        if !roster.members.contains_key(&caller.device) {
-            return Err(BrokerError::not_found());
-        }
-        scopes.insert(Scope::Space(*space));
+        let scope = Scope::Space(*space);
+        shared.journals.settle(scope).await?;
+        let head = member_head(shared, *space, caller.device).await?;
+        let state: crate::journal::SpaceState = crate::wire::decode(
+            &shared
+                .journals
+                .primary
+                .read_register(*space, crate::journal::space_state_key())
+                .await?
+                .ok_or_else(BrokerError::not_found)?,
+        )?;
+        logs.push((*space, Seq(state.next_seq.0.saturating_sub(1))));
+        scopes.insert(scope, Some(head));
     }
     let mut after = BTreeMap::new();
     for cursor in &query.cursors {
         if cursor.position == 0
-            || !scopes.contains(&cursor.scope)
+            || !scopes.contains_key(&cursor.scope)
             || after.insert(cursor.scope, *cursor).is_some()
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
@@ -144,8 +184,11 @@ where
     let mut cursors = Vec::new();
     let mut revoked_secrets = BTreeSet::new();
     let mut burns = Vec::new();
-    for scope in scopes {
-        let head = shared.journals.authority.head(scope).await?;
+    for (scope, observed) in scopes {
+        let head = match observed {
+            Some(head) => head,
+            None => shared.journals.authority.head(scope).await?,
+        };
         position = position
             .checked_add(head.position)
             .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;
@@ -215,12 +258,32 @@ where
                     position: entry.position(),
                     hash: shared.keys.member_journal_hash(scope, entry.hash())?,
                 };
-                match crate::journal::authority_record(entry.body())?.0 {
-                    AuthorityEvent::Revocation {
-                        target: rtk_proto::RevocationTarget::Secret { handle, .. },
-                        ..
-                    } => {
-                        revoked_secrets.insert(handle);
+                let Some((event, data)) = crate::journal::recorded_event(entry.body())? else {
+                    continue;
+                };
+                match event {
+                    AuthorityEvent::Revocation { target, .. } => {
+                        let (space, handle, through) = match target {
+                            rtk_proto::RevocationTarget::Secret { space, handle } => {
+                                (space, handle, None)
+                            }
+                            rtk_proto::RevocationTarget::SecretThrough {
+                                space,
+                                handle,
+                                through,
+                            } => (space, handle, Some(through)),
+                            _ => continue,
+                        };
+                        if scope == Scope::Space(space)
+                            && let Some(credential) = data.credential
+                        {
+                            revoked_secrets.insert(RevokedSecret {
+                                space,
+                                handle,
+                                issuer: credential.statement.principal_id,
+                                through,
+                            });
+                        }
                     }
                     AuthorityEvent::Burn(notice) if scope == Scope::Space(notice.space) => {
                         burns.push(notice);
@@ -239,7 +302,11 @@ where
             position,
             hash: rtk_proto::tagged_digest("ratatoskr.sdk.authority-head-set-private/2", &heads)?,
         };
-        let kt = shared.kt.head();
+        let kt = shared
+            .kt
+            .require_complete()
+            .is_ok()
+            .then(|| shared.kt.head());
         Some(Signed::sign(
             AuthorityFeeds {
                 revocation_head: Some((head, at)),
@@ -247,11 +314,11 @@ where
                 // Every burn journaled through this head is in `burns`, so the head is complete.
                 burn_head: Some((head, at)),
                 tombstones: Vec::new(),
-                kt_head: Some(KtTreeHead {
+                kt_at: kt.as_ref().map(|_| at),
+                kt_head: kt.map(|kt| KtTreeHead {
                     tree_size: kt.size,
                     root_hash: kt.root,
                 }),
-                kt_at: Some(at),
             },
             shared.keys.signing(),
         )?)
@@ -268,6 +335,7 @@ where
             feeds,
             revoked_secrets: revoked_secrets.into_iter().collect(),
             burns,
+            logs,
         },
         shared.keys.signing(),
     )?;

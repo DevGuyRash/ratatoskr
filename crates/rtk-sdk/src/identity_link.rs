@@ -11,7 +11,7 @@
 
 use rtk_identity::{LinkApproval, LinkInvitation, LinkOffer};
 use rtk_proto::{Admitter, CeremonyConfirmation, DeviceCertificate, Signed};
-use rtk_types::{ClientClass, DurationMs, KeyCustody, Outcome, PrincipalId, ProposalId};
+use rtk_types::{ClientClass, DurationMs, Outcome, PrincipalId, ProposalId};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::{Ctx, Identity};
@@ -81,7 +81,7 @@ pub(crate) fn complete_link(
     crate::identity_journal::require_not_ended(ctx, principal)?;
     let mut facts =
         crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let mut set = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+    let mut set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     let rendered = crate::ceremony::render(proposal)?;
     let approved = rtk_identity::validate_device_link(
         &rtk_identity::DeviceLinkRequest {
@@ -94,6 +94,7 @@ pub(crate) fn complete_link(
             proposal: proposal.clone(),
             confirmation: confirmation.clone(),
             rendered: rendered.text,
+            first_separate_device: !crate::declaration::has_separate_device(ctx, principal)?,
         },
         &set,
     )?;
@@ -103,7 +104,8 @@ pub(crate) fn complete_link(
             principal,
             device_key: offer.statement.device_key,
             client_class: ClientClass::Native,
-            key_custody: KeyCustody::PrincipalHeld,
+            // A service's operator holds the keys of every device it links (§4.1).
+            key_custody: identity.certificate.statement.key_custody.clone(),
             admitted_by: Admitter::Device(ctx.inner.device),
             issued_at: ctx.now,
         },
@@ -116,6 +118,7 @@ pub(crate) fn complete_link(
     };
     facts.chain.push(entry.clone());
     crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts.clone())?;
+    crate::transparency::expect_device(ctx, &certificate.statement)?;
     crate::identity_journal::journal_device_set(
         ctx,
         rtk_identity::DeviceSetChange::Admitted {
@@ -125,6 +128,12 @@ pub(crate) fn complete_link(
     )?;
     let body = rtk_codec::to_vec(&DeviceSetNotice { entry })?;
     crate::identity_journal::broadcast(ctx, DEVICE_SET_CONTROL, &body)?;
+    // The new device is not told of a code that nobody confirmed. It meets that in the journal, and
+    // says so there as this one does.
+    if crate::first_code::foreign(ctx)?.is_some() && facts.recovery_changes.is_empty() {
+        facts.recovery_key = None;
+        facts.recovery_binding = None;
+    }
     let approval = LinkApproval {
         certificate,
         certificate_signer: own_key,
@@ -141,7 +150,8 @@ pub(crate) fn complete_link(
 }
 
 /// A device-set notice delivered in a space by a device of `sender`: the principal's chain
-/// grows by the announced certificate, which must chain to a device already in it.
+/// grows by the announced certificate, which must chain to a device already in it. Whom the recovery
+/// code admitted is not taken from here, but from its announcement in the journal (§4.6).
 pub(crate) fn receive(ctx: &Ctx<'_>, sender: PrincipalId, bytes: &[u8]) -> Result<()> {
     let notice: DeviceSetNotice = rtk_codec::from_slice_with_limits(bytes, NOTICE_LIMITS)?;
     let principal = notice.entry.certificate.statement.principal;
@@ -149,14 +159,13 @@ pub(crate) fn receive(ctx: &Ctx<'_>, sender: PrincipalId, bytes: &[u8]) -> Resul
     if principal != sender {
         return Err(Outcome::PolicyDenied.into());
     }
-    let Some(mut facts) = crate::facts::load(ctx.tx, principal)? else {
-        return Ok(());
-    };
-    if facts.chain.contains(&notice.entry) {
-        return Ok(());
-    }
-    facts.chain.push(notice.entry);
-    crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)
+    crate::identity_journal::apply_device_set(
+        ctx,
+        &rtk_identity::DeviceSetChange::Admitted {
+            certificate: notice.entry.certificate,
+            signer: notice.entry.signer,
+        },
+    )
 }
 
 impl Endpoint {
@@ -256,10 +265,12 @@ impl Endpoint {
     /// signer recovered to it. The approval must answer an invitation this device answered or
     /// certify exactly the certificate it presented with a ticket or asked a recovery signer
     /// for, certify this device's own key and carry the principal's authenticated device set.
-    /// Only an endpoint that belongs to no space yet can take on another identity.
+    /// Only an endpoint that belongs to no space yet can take on another identity. A device whose
+    /// clock is a little behind the authority's waits until the credential has begun.
     pub async fn install_link(&self, approval: LinkApproval) -> Result<Identity> {
         let device = self.device();
         let key = self.device_key();
+        self.reach(approval.credential.statement.issued_at).await?;
         let identity = self
             .run_changed(move |ctx| {
                 let certificate = approval
@@ -300,17 +311,29 @@ impl Endpoint {
                 }
                 crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?;
                 ctx.tx.delete_prefix(kind::LINK_ANSWERED, &[])?;
+                for (_, presentation) in ctx
+                    .tx
+                    .scan::<rtk_identity::TicketPresentation>(kind::TICKET_PRESENTED, &[])?
+                {
+                    if presentation.certificate == approval.certificate {
+                        crate::recovery_handoff::enrolled(ctx, &presentation)?;
+                    }
+                }
                 ctx.tx.delete_prefix(kind::TICKET_PRESENTED, &[])?;
                 crate::identity_recovery::installed(ctx, &approval)?;
-                Ok(Identity {
+                let identity = Identity {
                     certificate: approval.certificate,
                     certificate_signer: approval.certificate_signer,
                     credential: approval.credential,
                     authority: approval.authority,
-                })
+                };
+                // With what it answers, which is used up: a device that stopped in between would take
+                // the same approval no more.
+                crate::endpoint::install(ctx, &identity, None)?;
+                Ok(identity)
             })
             .await?;
-        self.install_identity(identity.clone()).await?;
+        self.enrolled();
         Ok(identity)
     }
 }

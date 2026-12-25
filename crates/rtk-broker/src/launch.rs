@@ -11,25 +11,29 @@ use rtk_kt::OperatorStatement;
 use rtk_net::tls::TlsIdentity;
 use rtk_proto::BrokerId;
 use rtk_store::{
-    JournalApplier, JournalStore, PrimaryStore, SqliteJournalStore, SqlitePrimaryStore,
+    JournalApplier, JournalStore, PrimaryStore, SpacePlacement, SqliteJournalStore,
+    SqlitePrimaryStore, SqliteShardRouter,
 };
+use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use zeroize::Zeroizing;
 
 use crate::broker::BrokerBuilder;
-use crate::config::{BrokerConfig, JournalTarget, LeaseConfig, OperatorConfig, StoreConfig};
+use crate::config::{
+    BrokerConfig, JournalTarget, JournalTargets, LeaseConfig, OperatorConfig, StoreConfig,
+};
 use crate::error::{BrokerError, BrokerResult};
 use crate::journal::{RestoreReport, ServingMode};
 use crate::keys::BrokerKeys;
 use crate::lease::Leases;
+use crate::place;
 use crate::push::{FCM_ENDPOINT, Fcm, ProviderPush};
 use crate::wire::{TrustAnchor, decode};
 
 /// The KT checkpoint signer's key name.
-const KT_KEY_NAME: &str = "rtk.broker.kt";
-/// The KT log's origin.
-const KT_ORIGIN: &str = "rtk.broker/kt/1";
+pub const KT_KEY_NAME: &str = "rtk.broker.kt";
+/// The KT log's origin, which endpoints pin.
+pub const KT_ORIGIN: &str = "rtk.broker/kt/1";
 
 type Stop = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 
@@ -41,7 +45,11 @@ pub struct Launched {
     pub broker_id: BrokerId,
     /// What its startup repair and restore check found.
     pub report: RestoreReport,
+    /// What shows that its state was a copy when it started, if anything did (§19).
+    pub copied: Option<place::Copied>,
     stop: Stop,
+    /// Released once everything stopped.
+    held: Option<place::Held>,
 }
 
 impl Launched {
@@ -53,6 +61,7 @@ impl Launched {
     /// Stop it and wait for every task to end.
     pub async fn shutdown(self) {
         (self.stop)().await;
+        drop(self.held);
     }
 }
 
@@ -82,7 +91,7 @@ pub fn operator_statement(config: &OperatorConfig) -> OperatorStatement {
     }
 }
 
-fn read(path: &std::path::Path) -> BrokerResult<Vec<u8>> {
+pub(crate) fn read(path: &std::path::Path) -> BrokerResult<Vec<u8>> {
     std::fs::read(path)
         .map_err(|e| BrokerError::Config(format!("cannot read {}: {e}", path.display())))
 }
@@ -98,36 +107,29 @@ fn tls_identity(
     {
         None
     } else {
-        let cert_pem = read(&cert_path)?;
-        let mut chain = Vec::new();
-        for cert in CertificateDer::pem_slice_iter(&cert_pem) {
-            chain.push(cert.map_err(|_| BrokerError::Config("malformed TLS certificate".into()))?);
-        }
-        let key_pem = Zeroizing::new(read(&config.state_path(&config.server.tls_key))?);
-        let key = PrivatePkcs8KeyDer::from_pem_slice(&key_pem)
-            .map_err(|_| BrokerError::Config("the TLS key must be a PKCS#8 PEM key".into()))?;
         let identity =
-            TlsIdentity::from_pkcs8(chain, Zeroizing::new(key.secret_pkcs8_der().to_vec()))
-                .map_err(|_| BrokerError::Config("unusable TLS certificate or key".into()))?;
+            TlsIdentity::from_files(&cert_path, &config.state_path(&config.server.tls_key))
+                .map_err(|e| {
+                    BrokerError::Config(format!("unusable TLS certificate or key: {e}"))
+                })?;
         Some(identity)
     };
-    let proxy = match &config.server.proxy_ca {
+    let clients = config
+        .server
+        .proxy_ca
+        .as_ref()
+        .or(config.server.client_ca.as_ref());
+    let clients = match clients {
         None => None,
-        Some(path) => {
-            let pem = read(&config.state_path(path))?;
-            let mut roots = Vec::new();
-            for cert in CertificateDer::pem_slice_iter(&pem) {
-                roots.push(
-                    cert.map_err(|_| BrokerError::Config("malformed proxy CA certificate".into()))?,
-                );
-            }
-            Some(rtk_net::tls::TrustRoots::Private(roots))
-        }
+        Some(path) => Some(rtk_net::tls::TrustRoots::Private(certificates(
+            &read(&config.state_path(path))?,
+            "client CA certificate",
+        )?)),
     };
-    Ok((identity, proxy))
+    Ok((identity, clients))
 }
 
-fn certificates(pem: &[u8], what: &str) -> BrokerResult<Vec<CertificateDer<'static>>> {
+pub(crate) fn certificates(pem: &[u8], what: &str) -> BrokerResult<Vec<CertificateDer<'static>>> {
     let mut certificates = Vec::new();
     for cert in CertificateDer::pem_slice_iter(pem) {
         certificates.push(cert.map_err(|_| BrokerError::Config(format!("malformed {what}")))?);
@@ -142,15 +144,11 @@ fn federation(
     let Some(federation) = &config.federation else {
         return Ok(None);
     };
-    let chain = certificates(
-        &read(&config.state_path(&federation.tls_cert))?,
-        "federation certificate",
-    )?;
-    let key_pem = Zeroizing::new(read(&config.state_path(&federation.tls_key))?);
-    let key = PrivatePkcs8KeyDer::from_pem_slice(&key_pem)
-        .map_err(|_| BrokerError::Config("the federation key must be a PKCS#8 PEM key".into()))?;
-    let identity = TlsIdentity::from_pkcs8(chain, Zeroizing::new(key.secret_pkcs8_der().to_vec()))
-        .map_err(|_| BrokerError::Config("unusable federation certificate or key".into()))?;
+    let identity = TlsIdentity::from_files(
+        &config.state_path(&federation.tls_cert),
+        &config.state_path(&federation.tls_key),
+    )
+    .map_err(|e| BrokerError::Config(format!("unusable federation certificate or key: {e}")))?;
     let mut peers = Vec::new();
     for peer in &federation.peers {
         let key = data_encoding::HEXLOWER_PERMISSIVE
@@ -189,6 +187,20 @@ fn federation(
     }))
 }
 
+/// The witnessing configuration, as the JSON an operator writes or as RCE.
+fn witnessing(path: &std::path::Path) -> BrokerResult<crate::witnessing::JournalWitnessing> {
+    let bytes = read(path)?;
+    if path
+        .extension()
+        .is_some_and(|extension| extension == "json")
+    {
+        serde_json::from_slice(&bytes)
+            .map_err(|error| BrokerError::Config(format!("journal witnessing: {error}")))
+    } else {
+        decode(&bytes)
+    }
+}
+
 fn trust(config: &BrokerConfig) -> BrokerResult<Vec<TrustAnchor>> {
     config
         .trust
@@ -199,8 +211,141 @@ fn trust(config: &BrokerConfig) -> BrokerResult<Vec<TrustAnchor>> {
 }
 
 /// Start a broker from `config`. `restored` marks a start after loading the primary from a
-/// backup (§19).
+/// backup (§19). A state that is a copy for any other reason ([`crate::place`]) starts the same
+/// way, at every start until one finds the journals complete.
 pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launched> {
+    launch_with_enrollment(config, restored, None).await
+}
+
+/// Start the ordinary broker with an optional supervised device-code service (§4.2).
+pub async fn launch_with_enrollment(
+    config: &BrokerConfig,
+    restored: bool,
+    enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
+) -> BrokerResult<Launched> {
+    launch_with(config, restored, enrollment, None).await
+}
+
+/// [`launch`] with an operator-installed header policy (§16.1). The runtime that executes the
+/// policy belongs to a later tier, so the daemon assembler builds it and passes it in.
+pub async fn launch_with_metadata(
+    config: &BrokerConfig,
+    restored: bool,
+    metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
+) -> BrokerResult<Launched> {
+    launch_with(config, restored, None, metadata).await
+}
+
+async fn launch_with(
+    config: &BrokerConfig,
+    restored: bool,
+    enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
+    metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
+) -> BrokerResult<Launched> {
+    let directory = &config.state.dir;
+    #[cfg(windows)]
+    let created = rtk_crypto::private_fs::directory(directory);
+    #[cfg(not(windows))]
+    let created = std::fs::create_dir_all(directory);
+    created.map_err(|e| BrokerError::Config(format!("cannot create the state directory: {e}")))?;
+    let held = hold(directory).await?;
+    let copied = standing(config, restored)?;
+    let mut launched = launch_stores(config, copied.is_some(), enrollment, metadata).await?;
+    if copied.is_some() && launched.mode() == ServingMode::Serving {
+        // Nothing is missing from it, so it is the server.
+        if config.state.embedded {
+            place::withdraw(directory).map_err(unusable)?;
+        } else {
+            claim(directory)?;
+        }
+    }
+    launched.copied = copied;
+    launched.held = Some(held);
+    Ok(launched)
+}
+
+fn unusable(error: std::io::Error) -> BrokerError {
+    BrokerError::Config(format!("the state's claim to its place: {error}"))
+}
+
+/// Run alone on a state directory. A broker that was just told to stop gets the time for it.
+async fn hold(directory: &std::path::Path) -> BrokerResult<place::Held> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(held) = place::hold(directory).map_err(unusable)? {
+            return Ok(held);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(BrokerError::Config(format!(
+                "a broker already runs on {}",
+                directory.display()
+            )));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+fn claim(directory: &std::path::Path) -> BrokerResult<()> {
+    directory
+        .canonicalize()
+        .and_then(|path| place::claim(directory, &path))
+        .map_err(unusable)
+}
+
+/// What shows that the state of this broker is a copy, if anything does. A directory that never
+/// held a broker is claimed for the one that starts.
+fn standing(config: &BrokerConfig, restored: bool) -> BrokerResult<Option<place::Copied>> {
+    use place::{Copied, Standing};
+    let directory = config.state.dir.as_path();
+    match place::standing(directory).map_err(unusable)? {
+        Standing::Moved(moved) => Err(BrokerError::Config(format!(
+            "this server was moved into {} by a final backup; run it where that was restored",
+            moved.to.display()
+        ))),
+        _ if restored => {
+            place::declare_copy(directory).map_err(unusable)?;
+            Ok(Some(Copied::Declared))
+        }
+        Standing::Here => Ok(None),
+        Standing::Copy(why) => Ok(Some(why)),
+        // A person's own installation has no final backup to move it with, so it makes no claim,
+        // and only what somebody said of it counts (§5.1).
+        Standing::Unclaimed if config.state.embedded => Ok(None),
+        Standing::Unclaimed if holds_database(directory)? => Ok(Some(Copied::Unknown)),
+        Standing::Unclaimed => {
+            claim(directory)?;
+            Ok(None)
+        }
+    }
+}
+
+/// Any database shows that a broker ran here. The log's alone would not do: it is rebuilt from the
+/// authority journal when it is missing.
+fn holds_database(directory: &std::path::Path) -> BrokerResult<bool> {
+    for entry in std::fs::read_dir(directory).map_err(unusable)? {
+        if entry
+            .map_err(unusable)?
+            .path()
+            .extension()
+            .is_some_and(|end| end == "db")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn launch_stores(
+    config: &BrokerConfig,
+    restored: bool,
+    enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
+    metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
+) -> BrokerResult<Launched> {
+    if enrollment.is_some() && config.server.proxy_ca.is_some() {
+        return Err(BrokerError::Config(
+            "device codes require direct TLS".into(),
+        ));
+    }
     #[cfg(not(feature = "acme"))]
     if config.acme.is_some() {
         return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
@@ -210,58 +355,131 @@ pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launc
         return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
     }
 
-    std::fs::create_dir_all(&config.state.dir)
-        .map_err(|e| BrokerError::Config(format!("cannot create the state directory: {e}")))?;
-    match (
-        &config.store,
-        &config.journal.authority,
-        &config.journal.evidence,
-    ) {
-        (
-            StoreConfig::Sqlite { path },
-            JournalTarget::Sqlite { path: a },
-            JournalTarget::Sqlite { path: e },
-        ) => {
-            let primary = open_sqlite(config.state_path(path), |path| {
-                SqlitePrimaryStore::open(path)
-            })
-            .await?;
-            let authority =
-                open_sqlite(config.state_path(a), |path| SqliteJournalStore::open(path)).await?;
-            let evidence =
-                open_sqlite(config.state_path(e), |path| SqliteJournalStore::open(path)).await?;
-            start(config, primary, authority, evidence, false, restored).await
+    match (&config.store, config.journal.targets()?) {
+        (StoreConfig::Sqlite { path, spaces }, targets) => {
+            let primary = sqlite_primary(config, path, spaces).await?;
+            match targets {
+                JournalTargets::ObjectStore(store) => {
+                    let [authority, evidence] = crate::object_store::journals(
+                        config,
+                        store,
+                        restored,
+                        Arc::new(SystemClock),
+                    )
+                    .await?;
+                    start(
+                        config, primary, authority, evidence, false, restored, enrollment, metadata,
+                    )
+                    .await
+                }
+                JournalTargets::Separate {
+                    authority: JournalTarget::Sqlite { path: a },
+                    evidence: JournalTarget::Sqlite { path: e },
+                } => {
+                    let [authority, evidence] = sqlite_journals(config, a, e).await?;
+                    start(
+                        config, primary, authority, evidence, false, restored, enrollment, metadata,
+                    )
+                    .await
+                }
+                JournalTargets::Separate { .. } => Err(BrokerError::Config(
+                    "a SQLite primary keeps both journals in SQLite or in an object store: \
+                     PostgreSQL journals need a PostgreSQL primary, whose cluster their \
+                     independence is judged against"
+                        .into(),
+                )),
+            }
         }
         #[cfg(feature = "postgres")]
-        (StoreConfig::Postgres { conninfo, ca }, journals_a, journals_e) => {
+        (StoreConfig::Postgres { conninfo, ca }, targets) => {
             let pool = crate::pg::pool(conninfo, &config.state_path(ca), 16)?;
             let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool).await?;
-            match (journals_a, journals_e) {
-                (JournalTarget::Postgres { .. }, JournalTarget::Postgres { .. }) => {
-                    let (authority, evidence) = pg_journals(config, &primary).await?;
-                    start(config, primary, authority, evidence, true, restored).await
+            match targets {
+                JournalTargets::ObjectStore(store) => {
+                    let [authority, evidence] = crate::object_store::journals(
+                        config,
+                        store,
+                        restored,
+                        Arc::new(SystemClock),
+                    )
+                    .await?;
+                    start(
+                        config, primary, authority, evidence, true, restored, enrollment, metadata,
+                    )
+                    .await
                 }
-                (JournalTarget::Sqlite { path: a }, JournalTarget::Sqlite { path: e }) => {
-                    let authority =
-                        open_sqlite(config.state_path(a), |path| SqliteJournalStore::open(path))
-                            .await?;
-                    let evidence =
-                        open_sqlite(config.state_path(e), |path| SqliteJournalStore::open(path))
-                            .await?;
-                    start(config, primary, authority, evidence, true, restored).await
+                JournalTargets::Separate {
+                    authority: a @ JournalTarget::Postgres { .. },
+                    evidence: e @ JournalTarget::Postgres { .. },
+                } => {
+                    let (authority, evidence) = pg_journals(config, [a, e], &primary).await?;
+                    start(
+                        config, primary, authority, evidence, true, restored, enrollment, metadata,
+                    )
+                    .await
                 }
-                _ => Err(BrokerError::Config(
+                JournalTargets::Separate {
+                    authority: JournalTarget::Sqlite { path: a },
+                    evidence: JournalTarget::Sqlite { path: e },
+                } => {
+                    let [authority, evidence] = sqlite_journals(config, a, e).await?;
+                    start(
+                        config, primary, authority, evidence, true, restored, enrollment, metadata,
+                    )
+                    .await
+                }
+                JournalTargets::Separate { .. } => Err(BrokerError::Config(
                     "both journals must use the same backend".into(),
                 )),
             }
         }
-        _ => Err(BrokerError::Config(
-            "unsupported store combination: both journals use the same backend, PostgreSQL \
-             journals need a PostgreSQL primary (their independence is judged against its \
-             cluster), and PostgreSQL needs the `postgres` feature"
-                .into(),
+        #[cfg(not(feature = "postgres"))]
+        (StoreConfig::Postgres { .. }, _) => Err(BrokerError::Config(
+            "PostgreSQL needs the `postgres` feature".into(),
         )),
     }
+}
+
+/// The shared database, and the databases of the spaces the operator set apart (§15.2).
+async fn sqlite_primary(
+    config: &BrokerConfig,
+    path: &std::path::Path,
+    spaces: &[crate::config::SpaceStore],
+) -> BrokerResult<SqliteShardRouter> {
+    let open = |path: &std::path::Path| {
+        open_sqlite(config.state_path(path), |path| {
+            SqlitePrimaryStore::open(path)
+        })
+    };
+    let shared = open(path).await?;
+    let mut placements = std::collections::BTreeMap::new();
+    for entry in spaces {
+        let database = match &entry.database {
+            Some(path) => Some(open(path).await?),
+            None => None,
+        };
+        placements.insert(
+            entry.space,
+            SpacePlacement {
+                database,
+                weight: entry.weight,
+            },
+        );
+    }
+    Ok(SqliteShardRouter::new(vec![shared])?.with_placements(placements)?)
+}
+
+async fn sqlite_journals(
+    config: &BrokerConfig,
+    authority: &std::path::Path,
+    evidence: &std::path::Path,
+) -> BrokerResult<[SqliteJournalStore; 2]> {
+    let open = |path: &std::path::Path| {
+        open_sqlite(config.state_path(path), |path| {
+            SqliteJournalStore::open(path)
+        })
+    };
+    Ok([open(authority).await?, open(evidence).await?])
 }
 
 /// Serialize first-open WAL setup across broker processes sharing SQLite. SQLite's WAL-mode
@@ -278,8 +496,17 @@ async fn open_sqlite<T>(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    // LockFileEx excludes SQLite's own second handle on Windows.
+    #[cfg(windows)]
+    let lock_path = {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".init-lock");
+        std::path::PathBuf::from(name)
+    };
+    #[cfg(not(windows))]
+    let lock_path = &path;
     let lock = options
-        .open(&path)
+        .open(lock_path)
         .map_err(|_| BrokerError::Failed("open SQLite database"))?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
@@ -299,13 +526,14 @@ async fn open_sqlite<T>(
 #[cfg(feature = "postgres")]
 async fn pg_journals(
     config: &BrokerConfig,
+    targets: [&JournalTarget; 2],
     primary: &rtk_store_pg::PostgresPrimaryStore,
 ) -> BrokerResult<(
     rtk_store_pg::PostgresJournalStore,
     rtk_store_pg::PostgresJournalStore,
 )> {
     let mut stores = Vec::new();
-    for target in [&config.journal.authority, &config.journal.evidence] {
+    for target in targets {
         let JournalTarget::Postgres { conninfo, ca } = target else {
             return Err(BrokerError::Config(
                 "both journals must use the same backend".into(),
@@ -319,6 +547,8 @@ async fn pg_journals(
     Ok((authority, evidence))
 }
 
+// The two optional services each come from a different assembler (enrollment, the header policy).
+#[allow(clippy::too_many_arguments)]
 async fn start<P, J>(
     config: &BrokerConfig,
     primary: P,
@@ -326,6 +556,8 @@ async fn start<P, J>(
     evidence: J,
     postgres: bool,
     restored: bool,
+    enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
+    metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
 ) -> BrokerResult<Launched>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -389,7 +621,18 @@ where
     };
     let fcm = match &config.push.fcm_credentials {
         Some(path) => {
-            let account = Zeroizing::new(read(&config.state_path(path))?);
+            use std::io::Read;
+            let mut account = Zeroizing::new(Vec::new());
+            let invalid =
+                || BrokerError::Config("FCM: expected a private service account file".into());
+            rtk_crypto::private_fs::open(config.state_path(path))
+                .map_err(|_| invalid())?
+                .take(128 * 1024 + 1)
+                .read_to_end(&mut account)
+                .map_err(|_| invalid())?;
+            if account.len() > 128 * 1024 {
+                return Err(invalid());
+            }
             Some(Fcm::new(
                 &account,
                 Fcm::network(clock.clone())?,
@@ -413,7 +656,7 @@ where
         None => None,
     };
     let push = Arc::new(ProviderPush::new(apns, fcm));
-    let (identity, proxy) = tls_identity(config)?;
+    let (identity, clients) = tls_identity(config)?;
     #[cfg(feature = "acme")]
     let renewal = config
         .acme
@@ -424,7 +667,7 @@ where
             rtk_net::renewal::CertificateRenewal::new(
                 acme,
                 identity.as_ref(),
-                proxy.clone(),
+                clients.clone(),
                 clock.clone(),
             )
             .map_err(|error| BrokerError::Config(format!("ACME startup: {error}")))
@@ -438,7 +681,7 @@ where
             identity
                 .as_ref()
                 .ok_or_else(|| BrokerError::Config("TLS certificate absent".into()))?,
-            proxy,
+            clients,
             clock.clone(),
         )
         .map_err(|_| BrokerError::Config("unusable TLS configuration".into()))?
@@ -449,7 +692,7 @@ where
         identity
             .as_ref()
             .ok_or_else(|| BrokerError::Config("TLS certificate absent".into()))?,
-        proxy,
+        clients,
         clock.clone(),
     )
     .map_err(|_| BrokerError::Config("unusable TLS configuration".into()))?;
@@ -472,8 +715,16 @@ where
     .allowed_origins(config.server.allowed_origins.clone())
     .behind_proxy(config.server.proxy_ca.is_some())
     .kt_origin(KT_ORIGIN)
+    .member_operated_log(config.state.member_operated_log)
     .restored(restored)
-    .postgres(postgres);
+    .embedded(config.state.embedded)
+    .postgres(postgres)
+    .enrollment(enrollment)
+    .moderators(config.operator.moderators.iter().copied());
+    let broker = match metadata {
+        Some(extension) => broker.metadata_extension(extension),
+        None => broker,
+    };
     #[cfg(feature = "acme")]
     let broker = match renewal {
         Some(owner) => broker.certificate_renewal(owner),
@@ -490,20 +741,9 @@ where
             let mut gateways = Vec::new();
             for day in &gateway.seeds {
                 let seed_path = config.state_path(&day.seed_file);
-                let metadata = std::fs::symlink_metadata(&seed_path)
-                    .map_err(|_| BrokerError::Failed("gateway seed"))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if metadata.permissions().mode() & 0o077 != 0 {
-                        return Err(BrokerError::Config("gateway seed must be private".into()));
-                    }
-                }
-                if !metadata.is_file() || metadata.len() != 32 {
-                    return Err(BrokerError::Config("gateway seed length or type".into()));
-                }
-                let mut seed = Zeroizing::new([0u8; 32]);
-                seed.copy_from_slice(&Zeroizing::new(read(&seed_path)?));
+                let seed = crate::keys::read_seed(&seed_path).map_err(|_| {
+                    BrokerError::Config("expected a private 32-byte gateway seed".into())
+                })?;
                 let now = rtk_types::Timestamp::from_millis(
                     day.utc_day
                         .checked_mul(86_400_000)
@@ -564,14 +804,19 @@ where
         .map(|path| decode(&read(&config.state_path(path))?))
         .collect::<BrokerResult<_>>()?;
     let broker = match &config.journal.witnessing {
-        Some(path) => broker.journal_witnessing(decode(&read(&config.state_path(path))?)?),
+        Some(path) => broker.journal_witnessing(witnessing(&config.state_path(path))?),
         None => broker,
     };
     let broker = broker.start().await?;
-    let bootstrap = (|| -> BrokerResult<()> {
+    let bootstrap = async {
+        if !entries.is_empty() && !broker.restore_report().kt_complete {
+            // A fail-closed broker still serves cursor reads (§19 step 3).
+            tracing::warn!("the KT log is not complete: its bootstrap entries wait for a start");
+            return Ok(());
+        }
         for entry in entries {
             let principal = entry.principal;
-            match broker.kt_entry(principal) {
+            match broker.kt_entry(principal)? {
                 Some(existing) if existing != entry => {
                     return Err(BrokerError::Config(
                         "bootstrap KT entry conflicts with the hosted principal".into(),
@@ -579,16 +824,24 @@ where
                 }
                 Some(_) => {}
                 None => {
-                    broker.kt_append(
-                        rtk_kt::LookupIdentifier::Principal(principal),
-                        entry,
-                        clock.now(),
-                    )?;
+                    if entry.devices.iter().any(|device| {
+                        matches!(device.admitted_by, rtk_proto::Admitter::RecoverySigner(_))
+                    }) {
+                        tracing::warn!(%principal, "a bootstrap_kt file names a device that came with a recovery code: it is listed on the operator's word alone, and this broker tells nobody of that recovery");
+                    }
+                    broker
+                        .kt_append(
+                            rtk_kt::LookupIdentifier::Principal(principal),
+                            entry,
+                            clock.now(),
+                        )
+                        .await?;
                 }
             }
         }
         Ok(())
-    })();
+    }
+    .await;
     if let Err(error) = bootstrap {
         broker.shutdown().await;
         return Err(error);
@@ -600,6 +853,8 @@ where
         local_addr,
         broker_id,
         report,
+        copied: None,
+        held: None,
         stop: Box::new(move || Box::pin(async move { broker.shutdown().await })),
     })
 }

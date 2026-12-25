@@ -11,7 +11,7 @@ use rtk_env::Clock;
 use rtk_kt::{LogAppend, LookupIdentifier, OperatorStatement, SignedOperatorStatement};
 use rtk_proto::{BrokerId, Scope};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
-use rtk_types::{CapabilityId, Discoverability, DurationMs, Timestamp};
+use rtk_types::{CapabilityId, DurationMs, Timestamp};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -28,7 +28,7 @@ use crate::push::{PushDispatcher, Registrations};
 use crate::router::{FrameService, Router};
 use crate::server::{Server, serve};
 use crate::session::Sessions;
-use crate::space::{Command, handle};
+use crate::space::Command;
 use crate::wire::{TrustAnchor, decode};
 
 /// Everything a broker is built from.
@@ -51,18 +51,24 @@ pub struct BrokerBuilder<P, J> {
     listen: SocketAddr,
     allowed_origins: Vec<String>,
     push: Arc<dyn PushDispatcher>,
+    member_network: Option<rtk_net::Network>,
     router: Router,
     state_dir: PathBuf,
     kt_origin: String,
     restored: bool,
+    embedded: bool,
     postgres: bool,
     behind_proxy: bool,
+    member_operated_log: bool,
     federation: Option<crate::federation::FederationSettings>,
+    enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
     links: Option<Arc<dyn crate::router::LinkService>>,
     witnessed: Option<crate::journal::WitnessedHeads>,
     inclusion: Option<OperatorInclusion>,
     witnessing: Option<crate::witnessing::JournalWitnessing>,
     secret_revocations: Option<Arc<dyn crate::router::SecretRevocations>>,
+    metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
+    moderators: std::collections::BTreeSet<rtk_types::PrincipalId>,
 }
 
 /// The operator statement's inclusion in the release transparency log (§3.8), as that log's
@@ -122,19 +128,36 @@ where
             listen,
             allowed_origins: Vec::new(),
             push,
+            member_network: None,
             router: Router::default(),
             secret_revocations: None,
+            metadata: None,
+            moderators: Default::default(),
             state_dir,
             kt_origin: "rtk.broker/kt".to_owned(),
             restored: false,
+            embedded: false,
             postgres: false,
             behind_proxy: false,
+            member_operated_log: false,
             federation: None,
+            enrollment: None,
             links: None,
             witnessed: None,
             inclusion: None,
             witnessing: None,
         }
+    }
+
+    /// Supply operator-pinned roots and network policy for §17.3 member transport.
+    pub fn member_network(mut self, network: rtk_net::Network) -> Self {
+        self.member_network = Some(network);
+        self
+    }
+
+    pub(crate) fn enrollment(mut self, service: Option<Arc<dyn crate::DeviceCodeService>>) -> Self {
+        self.enrollment = service;
+        self
     }
 
     /// Serve anonymous fetches through the same handlers as direct reads (§5, A4).
@@ -189,6 +212,26 @@ where
         self
     }
 
+    /// Run an operator-installed policy over the public header of every message before the
+    /// broker sequences it (§16.1). The extension never receives message content.
+    pub fn metadata_extension(
+        mut self,
+        extension: Arc<dyn crate::metadata::MetadataExtension>,
+    ) -> Self {
+        self.metadata = Some(extension);
+        self
+    }
+
+    /// The principals that moderate, for the operator, what the broker shows of the transparent
+    /// spaces it hosts (§13.1).
+    pub fn moderators(
+        mut self,
+        moderators: impl IntoIterator<Item = rtk_types::PrincipalId>,
+    ) -> Self {
+        self.moderators = moderators.into_iter().collect();
+        self
+    }
+
     /// Peer with other brokers (§18).
     pub fn federation(mut self, settings: crate::federation::FederationSettings) -> Self {
         self.federation = Some(settings);
@@ -219,6 +262,14 @@ where
         self
     }
 
+    /// The space members operate this broker and its log has no independent witness: its own
+    /// co-signer dates each checkpoint (§5.1, §7.6), for endpoints that pinned
+    /// [`BrokerKeys::member_operated_witnesses`].
+    pub fn member_operated_log(mut self, member_operated: bool) -> Self {
+        self.member_operated_log = member_operated;
+        self
+    }
+
     /// The KT log's origin name.
     pub fn kt_origin(mut self, origin: impl Into<String>) -> Self {
         self.kt_origin = origin.into();
@@ -229,6 +280,13 @@ where
     /// (including any `LocalOnly` journal) makes the broker fail closed.
     pub fn restored(mut self, restored: bool) -> Self {
         self.restored = restored;
+        self
+    }
+
+    /// Run inside a member's own daemon (§5.1): restored over journals without an independent store,
+    /// it keeps messages flowing for its owner and refuses effects and authority changes.
+    pub fn embedded(mut self, embedded: bool) -> Self {
+        self.embedded = embedded;
         self
     }
 
@@ -288,14 +346,26 @@ where
         let queue = NonZeroUsize::new(self.limits.compute_queue).unwrap_or(NonZeroUsize::MIN);
         let compute = Arc::new(ComputePool::new(threads, queue)?);
         let journals = Journals::new(self.primary, self.authority, self.evidence, compute);
-        let report = journals
-            .restore(self.restored, self.witnessed.as_ref(), self.clock.now())
-            .await;
+        let mut report = journals
+            .restore(
+                self.restored,
+                self.embedded,
+                self.witnessed.as_ref(),
+                self.clock.now(),
+            )
+            .await?;
         for (kind, scope, failure) in &report.failures {
             tracing::warn!(?kind, ?scope, ?failure, "journal check failed");
         }
         for (space, gap) in &report.evidence_gaps {
             tracing::warn!(%space, request = %gap.request_id, outcome = %gap.outcome, "evidence gap");
+        }
+        for (kind, scope) in &report.unwitnessed {
+            tracing::warn!(
+                ?kind,
+                ?scope,
+                "restored a scope newer than the witnessed heads"
+            );
         }
         tracing::info!(mode = ?report.mode, "journals checked");
         std::fs::create_dir_all(&self.state_dir).map_err(|e| {
@@ -305,9 +375,13 @@ where
             &self.state_dir.join("kt.db"),
             &self.kt_origin,
             self.keys.kt_vrf(),
+            self.restored,
         )?;
         let blobs = crate::blob::BlobStore::new(self.state_dir.join("blobs"));
-        let audit = crate::audit::AuditStore::open(self.state_dir.join("audit.db"))?;
+        let audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
+            self.witnessing.as_ref(),
+            &self.state_dir,
+        )?)?;
         let audit_check = audit.clone();
         let audit_configuration = self.witnessing.clone();
         let audit_key = self.keys.verifying_key();
@@ -365,10 +439,12 @@ where
         let sessions = Arc::new(Sessions::new(self.limits.max_connections));
         let routes = self.router;
         #[cfg(feature = "gateway-links")]
-        let (routes, gateway) = {
+        let (routes, gateway, link_service) = {
             let mut routes = routes;
-            let gateway = crate::gateway::register::<P, J>(&mut routes)?;
-            (routes, gateway)
+            let posters = Arc::<crate::links::deposits::Posters>::default();
+            let gateway = crate::gateway::register::<P, J>(&mut routes, posters.clone())?;
+            let link_service = crate::links::register::<P, J>(&mut routes, posters)?;
+            (routes, gateway, link_service)
         };
         let router = Arc::new(routes);
         let federation = match self.federation {
@@ -397,7 +473,11 @@ where
             None => None,
         };
         let shared = Arc::new(Shared {
+            enrollment: self.enrollment,
+            enrollment_relay: Default::default(),
             secret_revocations: self.secret_revocations,
+            metadata: self.metadata,
+            moderators: self.moderators,
             journals,
             keys: Arc::new(self.keys),
             limits: self.limits,
@@ -408,10 +488,16 @@ where
             registry: crate::policy::registry(),
             directory: Directory::default(),
             push: self.push,
+            member_hooks: crate::member_hook::Service::new(
+                self.member_network,
+                self.limits,
+                &sessions,
+            )?,
             push_queue,
             push_registrations: Registrations::default(),
             limiter: RateLimiter::new(100_000),
             trust: self.trust,
+            renewed: Default::default(),
             tracker: TaskTracker::new(),
             cancel: CancellationToken::new(),
             revoked: Default::default(),
@@ -435,9 +521,12 @@ where
             ),
             offer: crate::session::broker_offer(self.postgres, router.capabilities()),
         });
+        crate::org_root::check(&shared).await?;
         #[cfg(feature = "gateway-links")]
-        gateway.attach(&shared)?;
-        crate::witnessing::start(&shared);
+        {
+            gateway.attach(&shared)?;
+            link_service.attach(&shared)?;
+        }
         #[cfg(feature = "raft")]
         if let Err(error) = shared
             .leases
@@ -454,13 +543,16 @@ where
             shared.tracker.wait().await;
             return Err(error);
         }
+        report.kt_complete = crate::kt::recover(&shared).await;
+        crate::witnessing::start(&shared);
         rebuild_directory(&shared).await;
         shared.tracker.spawn(crate::device_sessions::run(
             shared.clone(),
             sessions.clone(),
         ));
+        shared.tracker.spawn(crate::blob::run(shared.clone()));
         let push_rx = Arc::new(tokio::sync::Mutex::new(push_rx));
-        for _ in 0..PUSH_WORKERS {
+        for _ in 0..PUSH_WORKERS.get() {
             shared
                 .tracker
                 .spawn(push_worker(shared.clone(), push_rx.clone()));
@@ -476,9 +568,18 @@ where
                     }
                     for scope in renewer.leases.renew().await {
                         if let Scope::Space(space) = scope {
-                            handle(&renewer, space)
-                                .submit_wait(Command::LeaseLost)
-                                .await;
+                            let active = renewer
+                                .spaces
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&space)
+                                .cloned();
+                            if let Some(handle) = active {
+                                tokio::select! {
+                                    _ = handle.submit_wait(Command::LeaseLost) => {}
+                                    () = renewer.cancel.cancelled() => return,
+                                }
+                            }
                         }
                     }
                 }
@@ -505,10 +606,24 @@ where
             oblivious_gateways: self.oblivious_gateways,
             allowed_origins: self.allowed_origins,
             behind_proxy: self.behind_proxy,
+            member_operated_log: self.member_operated_log,
+            // A broker with the ordinary link service built in serves `/l/<id>` itself unless
+            // the assembler supplied another service.
+            #[cfg(feature = "gateway-links")]
+            links: self.links.or_else(|| {
+                let service: Arc<dyn crate::router::LinkService> = link_service.clone();
+                Some(service)
+            }),
+            #[cfg(not(feature = "gateway-links"))]
             links: self.links,
             statement,
             inclusion,
         });
+        if shared.enrollment.is_some() {
+            shared
+                .tracker
+                .spawn(sessions.clone().watch_authority(shared.clone()));
+        }
         shared.tracker.spawn(serve(server, listener));
         let federation_addr = match peer_listener {
             Some((peer_listener, addr)) => {
@@ -529,7 +644,7 @@ where
 }
 
 /// Push workers: provider calls never run on a space actor or a connection task (§15.1).
-const PUSH_WORKERS: usize = 4;
+pub(crate) const PUSH_WORKERS: std::num::NonZeroUsize = std::num::NonZeroUsize::new(4).unwrap();
 /// Pings waiting for a worker.
 const PUSH_QUEUE: usize = 1_024;
 
@@ -568,11 +683,12 @@ where
     };
     for scope in scopes {
         if let Scope::Principal(principal) = scope {
-            if let Ok((Discoverability::Listed, Some(stored))) =
+            if let Ok((visibility, Some(stored))) =
                 crate::authority::principal_listing(shared, principal).await
             {
-                shared.directory.set(
+                shared.directory.project(
                     rtk_proto::CardSubject::Principal(principal),
+                    visibility,
                     Some(stored.card),
                 );
             }
@@ -582,12 +698,12 @@ where
         let Ok(Some(bytes)) = shared.journals.authority_state(scope, policy_key()).await else {
             continue;
         };
-        if let Ok(policy) = decode::<crate::policy::SpacePolicy>(&bytes)
-            && policy.visibility == Discoverability::Listed
-        {
-            shared
-                .directory
-                .set(rtk_proto::CardSubject::Space(space), policy.card);
+        if let Ok(policy) = decode::<crate::policy::SpacePolicy>(&bytes) {
+            shared.directory.project(
+                rtk_proto::CardSubject::Space(space),
+                policy.visibility,
+                policy.card,
+            );
         }
     }
 }
@@ -616,6 +732,8 @@ where
     pub fn authority(&self) -> crate::router::Authority {
         crate::context::authority(&self.shared)
     }
+    /// Catch up the signed audit log before reading. A collector interrupted by
+    /// shutdown returns target-unavailable and resumes on the next start.
     pub async fn audit_records(
         &self,
         scope: Scope,
@@ -724,20 +842,7 @@ where
         checkpoint: rtk_kt::CheckpointNote,
         consistency: Vec<u8>,
     ) -> BrokerResult<()> {
-        let federation = self
-            .shared
-            .federation
-            .as_ref()
-            .ok_or_else(|| BrokerError::refused(rtk_types::Outcome::CapabilityAbsent))?;
-        let (mut input, old) = federation.checkpoint_input(peer, org)?;
-        input.checkpoint = checkpoint;
-        let previous = old.clone();
-        let now = self.shared.now();
-        let fresh = crate::space::run_compute(&self.shared, move || {
-            input.verify(Some(&previous), &consistency, now)
-        })
-        .await?;
-        federation.update_checkpoint(peer, org, &old, fresh)
+        crate::peer_trust::take(&self.shared, peer, org, checkpoint, consistency).await
     }
 
     /// Its broker ID.
@@ -776,17 +881,27 @@ where
     }
 
     /// Append a principal's state to the hosted KT log (the identity authority's path).
-    pub fn kt_append(
+    pub async fn kt_append(
         &self,
         identifier: LookupIdentifier,
         entry: rtk_kt::KtEntry,
         at: Timestamp,
     ) -> BrokerResult<LogAppend> {
-        self.shared.kt.append(identifier, entry, at)
+        crate::kt::publish(
+            &self.shared,
+            crate::kt::Replaces::Any,
+            identifier,
+            entry,
+            at,
+        )
+        .await
     }
 
     /// Read an operator-provisioned principal entry for idempotent startup bootstrap.
-    pub fn kt_entry(&self, principal: rtk_types::PrincipalId) -> Option<rtk_kt::KtEntry> {
+    pub fn kt_entry(
+        &self,
+        principal: rtk_types::PrincipalId,
+    ) -> BrokerResult<Option<rtk_kt::KtEntry>> {
         self.shared.kt.entry(principal)
     }
 

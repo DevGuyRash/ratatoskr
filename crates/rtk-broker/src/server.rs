@@ -8,6 +8,8 @@
 //!   the fallback for networks that block WebSockets. Every authenticated HTTPS request carries
 //!   an `rtk-proof` header: the session-key-signed proof over method, path, body hash, timestamp
 //!   and nonce;
+//! - `POST /v1/recovery`: what a device without a session may say about a recovery of its principal
+//!   ([`RecoveryAppeal`](crate::wire::RecoveryAppeal)), signed with its device key;
 //! - unauthenticated reads: `GET /v1/operator-statement` (and its release-log inclusion,
 //!   `GET /v1/operator-statement/inclusion`), `GET /v1/directory?q=`, and the KT reads
 //!   (`POST /v1/kt/lookup`, `GET /v1/kt/checkpoint`, `GET /v1/kt/consistency`).
@@ -52,6 +54,7 @@ use crate::context::Shared;
 use crate::error::{BrokerError, BrokerResult};
 use crate::hub::Liveness;
 use crate::limits::Subject;
+use crate::router::LinkAnswer;
 use crate::router::Router;
 use crate::session::{
     ChannelBinding, Session, Sessions, close_frame, decode_body, decode_frame, dispatch,
@@ -79,6 +82,8 @@ pub(crate) struct Server<P, J> {
     pub(crate) oblivious_gateways: Vec<Arc<rtk_net::oblivious::Gateway>>,
     pub(crate) allowed_origins: Vec<String>,
     pub(crate) behind_proxy: bool,
+    /// Whether this broker dates its KT checkpoints with its own co-signer (§5.1, §7.6).
+    pub(crate) member_operated_log: bool,
     pub(crate) links: Option<Arc<dyn crate::router::LinkService>>,
     pub(crate) statement: Bytes,
     /// The statement's inclusion in the release transparency log, when the operator gave it.
@@ -373,8 +378,8 @@ fn frame_response(frame: &Frame) -> Response<Body> {
     }
 }
 
-/// Why a request body was not read: too large, or it stalled (nothing arrived within the idle
-/// deadline) or the broker is shutting down.
+/// Why a request body was not read: it is too large, or it never arrived whole (nothing came within
+/// the idle deadline, the upload broke off or was no valid body, or the broker is shutting down).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BodyRefused {
     TooLarge,
@@ -409,9 +414,22 @@ async fn read_body<P, J>(
     body: Incoming,
     limit: usize,
 ) -> Result<Bytes, BodyRefused> {
+    let mut collected = bytes::BytesMut::new();
+    read_parts(shared, body, limit, |data| {
+        collected.extend_from_slice(&data)
+    })
+    .await?;
+    Ok(collected.freeze())
+}
+
+async fn read_parts<P, J>(
+    shared: &Shared<P, J>,
+    body: Incoming,
+    limit: usize,
+    mut append: impl FnMut(Bytes),
+) -> Result<(), BodyRefused> {
     let idle = Duration::from_millis(shared.limits.idle_timeout_ms);
     let mut body = Limited::new(body, limit);
-    let mut collected = bytes::BytesMut::new();
     loop {
         let frame = tokio::select! {
             frame = tokio::time::timeout(idle, body.frame()) => {
@@ -420,13 +438,16 @@ async fn read_body<P, J>(
             () = shared.cancel.cancelled() => return Err(BodyRefused::Stalled),
         };
         match frame {
-            None => return Ok(collected.freeze()),
+            None => return Ok(()),
             Some(Ok(frame)) => {
                 if let Ok(data) = frame.into_data() {
-                    collected.extend_from_slice(&data);
+                    append(data);
                 }
             }
-            Some(Err(_)) => return Err(BodyRefused::TooLarge),
+            Some(Err(error)) if error.is::<http_body_util::LengthLimitError>() => {
+                return Err(BodyRefused::TooLarge);
+            }
+            Some(Err(_)) => return Err(BodyRefused::Stalled),
         }
     }
 }
@@ -443,7 +464,7 @@ where
     let started = tokio::time::Instant::now();
     let response = route_inner(server, request, conn).await;
     if response.status() == StatusCode::NOT_FOUND {
-        tokio::time::sleep_until(started + crate::session::NOT_FOUND_FLOOR).await;
+        crate::session::hold_refusal(started + crate::session::NOT_FOUND_FLOOR).await;
     }
     response
 }
@@ -473,6 +494,20 @@ where
     if method == Method::POST && path == "/v1/ohttp" {
         return oblivious(server, request, conn).await;
     }
+    if path == "/v1/enrollment/device-code" {
+        return device_code(&server, request, ip).await;
+    }
+    if method == Method::POST && path == "/v1/recovery" {
+        return recovery_appeal(&server, request, ip).await;
+    }
+    if method == Method::POST && path == "/v1/enrollment/request" {
+        return enrollment_request(&server, request, ip).await;
+    }
+    if method == Method::POST
+        && let Some(registration) = path.strip_prefix("/ratatoskr-ingest/")
+    {
+        return ingest(&server, registration, request, ip).await;
+    }
     if !session_path {
         return public_read(server, request, ip, false).await;
     }
@@ -497,7 +532,7 @@ where
         (Method::POST, "/v1/session/hello") => session_hello(server, request).await,
         (Method::POST, "/v1/session/prove") => {
             let binding = server.binding(browser, exporter);
-            session_prove(server, request, binding).await
+            session_prove(server, request, ip, binding).await
         }
         (Method::POST, "/v1/frames") => frames(server, request).await,
         (Method::GET, "/v1/poll") => poll(server, request).await,
@@ -557,6 +592,7 @@ where
 async fn session_prove<P, J>(
     server: Arc<Server<P, J>>,
     request: Request<Incoming>,
+    ip: IpAddr,
     binding: ChannelBinding,
 ) -> Response<Body>
 where
@@ -576,7 +612,7 @@ where
     let idle = Duration::from_millis(server.shared.limits.long_poll_ms);
     match server
         .sessions
-        .prove(&server.shared, prove, binding, Liveness::https(idle))
+        .prove(&server.shared, prove, ip, binding, Liveness::https(idle))
         .await
         .and_then(|session| ready_frame(&session))
     {
@@ -755,9 +791,9 @@ where
         if let Some(reason) = session.closer.reason() {
             return frames_response(&close_frame(reason).into_iter().collect::<Vec<_>>());
         }
-        let catching_up = session.catching_up().await;
+        let pending = session.delivery_pending().await;
         tokio::select! {
-            () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if catching_up => {}
+            () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}
             _ = delivery_changed.changed() => {}
             live = session.next_live() => match live {
                 Some(live) => session.absorb(live).await,
@@ -829,9 +865,9 @@ where
                 return;
             }
             if !frames.is_empty() { continue; }
-            let catching_up = session.catching_up().await;
+            let pending = session.delivery_pending().await;
             tokio::select! {
-                () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if catching_up => {}
+                () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}
                 _ = delivery_changed.changed() => {}
                 live = session.next_live() => match live {
                     Some(live) => session.absorb(live).await,
@@ -866,7 +902,12 @@ where
 }
 
 /// A Listed transparent space's feed (§17.5): `/v1/feeds/<space>.atom` or `.json`.
-async fn feed<P, J>(server: Arc<Server<P, J>>, path: &str) -> Response<Body>
+async fn feed<P, J>(
+    server: Arc<Server<P, J>>,
+    path: &str,
+    ip: IpAddr,
+    relayed: bool,
+) -> Response<Body>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -884,20 +925,34 @@ where
         return not_found();
     };
     let shared = &server.shared;
-    let (reply, response) = tokio::sync::oneshot::channel();
-    let retry = rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms);
-    if crate::space::handle(shared, space)
-        .submit(crate::space::Command::Feed { reply }, retry)
-        .is_err()
-    {
+    let rate = shared.rates.feeds;
+    let rate = crate::config::Rate {
+        count: rate
+            .count
+            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
+        ..rate
+    };
+    if !shared.limiter.allow(
+        if relayed { "ohttp-feed" } else { "feed" },
+        &[(Subject::Address(ip), rate)],
+        shared.now(),
+    ) {
         return respond(
-            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::TOO_MANY_REQUESTS,
             "text/plain",
             Bytes::from_static(b"overloaded"),
         );
     }
-    let Ok(Ok(feed)) = response.await else {
-        return not_found();
+    let feed = match crate::posts::feed(shared, space).await {
+        Ok(feed) => feed,
+        Err(crate::BrokerError::Overloaded { .. }) => {
+            return respond(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "text/plain",
+                Bytes::from_static(b"overloaded"),
+            );
+        }
+        Err(_) => return not_found(),
     };
     if format == "atom" {
         respond(
@@ -1003,7 +1058,9 @@ where
         (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request, ip, relayed).await,
         (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
         (Method::GET, "/v1/kt/consistency") => kt_consistency(server, request).await,
-        (Method::GET, path) if path.starts_with("/v1/feeds/") => feed(server, path).await,
+        (Method::GET, path) if path.starts_with("/v1/feeds/") => {
+            feed(server, path, ip, relayed).await
+        }
         (Method::GET | Method::POST, path) if path.starts_with("/l/") => {
             link(server, request, ip, relayed).await
         }
@@ -1085,7 +1142,7 @@ where
             .collect()
             .await
     else {
-        return not_found();
+        return unanswered();
     };
     let body = body.to_bytes();
     let Ok(encoded) = shared
@@ -1093,16 +1150,23 @@ where
         .compute()
         .submit(move || response.encapsulate(status, &body))
     else {
-        return respond(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "text/plain",
-            Bytes::from_static(b"overloaded"),
-        );
+        return unanswered();
     };
     match encoded.await {
         Ok(Ok(body)) => respond(StatusCode::OK, "message/ohttp-res", body.into()),
-        _ => not_found(),
+        _ => unanswered(),
     }
+}
+
+/// The relayed request was carried out and its answer cannot be sealed: neither a refusal nor a
+/// reason to believe that nothing happened.
+#[cfg(feature = "ohttp")]
+fn unanswered() -> Response<Body> {
+    respond(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "text/plain",
+        Bytes::from_static(b"outcome-unknown"),
+    )
 }
 
 fn percent_decode(text: &str) -> String {
@@ -1132,6 +1196,267 @@ fn percent_decode(text: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// What a device without a session may say about a recovery of its principal (§4.6).
+async fn recovery_appeal<P, J>(
+    server: &Server<P, J>,
+    request: Request<Incoming>,
+    ip: IpAddr,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = &server.shared;
+    if !shared.limiter.allow(
+        "recovery-appeal",
+        &[(Subject::Address(ip), shared.rates.lookups)],
+        shared.now(),
+    ) {
+        return closing(overloaded(
+            StatusCode::TOO_MANY_REQUESTS,
+            rtk_types::DurationMs::from_millis(shared.rates.lookups.per_ms),
+        ));
+    }
+    let Ok(body) = read_body(shared, request.into_body(), 4_096).await else {
+        return closing(not_found());
+    };
+    let Ok(appeal) = decode_body::<crate::wire::RecoveryAppeal>(&body) else {
+        return not_found();
+    };
+    match crate::identity::appeal(shared, appeal).await {
+        Ok(entries) => match rtk_codec::to_vec(&entries) {
+            Ok(bytes) => respond(StatusCode::OK, "application/octet-stream", bytes.into()),
+            Err(_) => not_found(),
+        },
+        // Which principals are here, and which of them recover, is nobody else's business.
+        Err(BrokerError::Refused(Outcome::NotAdmitted)) => not_found(),
+        // Told only to a device that could have objected.
+        Err(BrokerError::Refused(Outcome::PolicyInputStale)) => respond(
+            StatusCode::GONE,
+            "text/plain",
+            Bytes::from_static(b"expired"),
+        ),
+        Err(error) => enrollment_failure(error),
+    }
+}
+
+fn enrollment_failure(error: BrokerError) -> Response<Body> {
+    match error {
+        BrokerError::Overloaded { retry_after } => {
+            overloaded(StatusCode::TOO_MANY_REQUESTS, retry_after)
+        }
+        BrokerError::Refused(Outcome::CasConflict) => respond(
+            StatusCode::CONFLICT,
+            "text/plain",
+            Bytes::from_static(b"cas-conflict"),
+        ),
+        _ => respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "text/plain",
+            Bytes::from_static(b"target-unavailable"),
+        ),
+    }
+}
+
+/// A provider's delivery to a host-terminated ingest registration (§17.3 I-2).
+async fn ingest<P, J>(
+    server: &Server<P, J>,
+    registration: &str,
+    request: Request<Incoming>,
+    ip: IpAddr,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = &server.shared;
+    let Ok(id) = registration.parse::<rtk_types::RegistrationId>() else {
+        return closing(not_found());
+    };
+    let later = rtk_types::DurationMs::from_secs(30);
+    if shared.journals.mode() != crate::ServingMode::Serving {
+        return closing(overloaded(StatusCode::SERVICE_UNAVAILABLE, later));
+    }
+    if !shared.limiter.allow(
+        "ingest",
+        &[(Subject::Address(ip), shared.rates.lookups)],
+        shared.now(),
+    ) {
+        return closing(overloaded(StatusCode::TOO_MANY_REQUESTS, later));
+    }
+    let (parts, body) = request.into_parts();
+    // What one sealed message still holds beside the event's own provenance.
+    let limit = shared
+        .limits
+        .max_body_bytes
+        .min(rtk_proto::MAX_FRAME_LEN / 2 - 1024);
+    let mut event = zeroize::Zeroizing::new(Vec::new());
+    if let Err(refused) =
+        read_parts(shared, body, limit, |data| event.extend_from_slice(&data)).await
+    {
+        return refused.response();
+    }
+    match crate::ingest_hook::receive(shared, id, &parts.headers, event).await {
+        Ok(()) => respond(
+            StatusCode::OK,
+            "text/plain",
+            Bytes::from_static(b"accepted"),
+        ),
+        Err(error) => {
+            let outcome = rtk_types::HasOutcome::outcome(&error);
+            tracing::info!(registration = %id, %outcome, "host-terminated ingest not accepted");
+            match outcome {
+                Outcome::NotFound => not_found(),
+                Outcome::SignatureInvalid => unauthorized(),
+                Outcome::Malformed => respond(
+                    StatusCode::BAD_REQUEST,
+                    "text/plain",
+                    Bytes::from_static(b"malformed"),
+                ),
+                Outcome::BoundViolated { .. } => BodyRefused::TooLarge.response(),
+                Outcome::PolicyInputStale => respond(
+                    StatusCode::FORBIDDEN,
+                    "text/plain",
+                    Bytes::from_static(b"policy-input-stale"),
+                ),
+                // Not stored: the sender should try again.
+                _ => overloaded(StatusCode::SERVICE_UNAVAILABLE, later),
+            }
+        }
+    }
+}
+
+/// Relay a request of a device without an identity to its org's authority and answer with what
+/// that says (§4.2, §4.6). An org this broker does not serve is not found.
+async fn enrollment_request<P, J>(
+    server: &Server<P, J>,
+    request: Request<Incoming>,
+    ip: IpAddr,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = &server.shared;
+    if request.uri().query().is_some()
+        || request.headers().contains_key(header::ORIGIN)
+        || shared.journals.mode() != crate::ServingMode::Serving
+    {
+        return closing(not_found());
+    }
+    if !shared.limiter.allow(
+        "enrollment",
+        &[(Subject::Address(ip), shared.rates.sessions)],
+        shared.now(),
+    ) {
+        return closing(overloaded(
+            StatusCode::TOO_MANY_REQUESTS,
+            rtk_types::DurationMs::from_millis(shared.rates.sessions.per_ms),
+        ));
+    }
+    let limit = crate::enrollment_relay::MAX_BODY + 1024;
+    let body = match read_body(shared, request.into_body(), limit).await {
+        Ok(body) => body,
+        Err(error) => return error.response(),
+    };
+    let Ok(post) = crate::wire::decode::<crate::wire::EnrollmentPost>(&body) else {
+        return closing(not_found());
+    };
+    if shared.anchor(post.org).is_none() || post.body.len() > crate::enrollment_relay::MAX_BODY {
+        return closing(not_found());
+    }
+    let mut held = match shared.enrollment_relay.hold(post.org, post.body) {
+        Ok(held) => held,
+        Err(error) => return enrollment_failure(error),
+    };
+    let waited = tokio::time::timeout(
+        Duration::from_millis(shared.limits.long_poll_ms),
+        &mut held.answer,
+    );
+    tokio::select! {
+        () = shared.cancel.cancelled() => closing(not_found()),
+        answer = waited => match answer {
+            Ok(Ok(answer)) => respond(
+                StatusCode::OK,
+                "application/octet-stream",
+                Bytes::from(answer),
+            ),
+            // The authority is not attached now. Nothing was decided; the device may ask again.
+            _ => enrollment_failure(BrokerError::refused(Outcome::TargetUnavailable)),
+        },
+    }
+}
+
+async fn device_code<P, J>(
+    server: &Server<P, J>,
+    request: Request<Incoming>,
+    ip: IpAddr,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = &server.shared;
+    let Some(service) = &shared.enrollment else {
+        return closing(not_found());
+    };
+    if server.behind_proxy
+        || request.method() != Method::POST
+        || request.uri().query().is_some()
+        || request.headers().contains_key(header::ORIGIN)
+        || request
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_none_or(|v| v != "application/octet-stream")
+        || shared.journals.mode() != crate::ServingMode::Serving
+    {
+        return closing(not_found());
+    }
+    if !shared.limiter.allow(
+        "device-code",
+        &[(Subject::Address(ip), shared.rates.lookups)],
+        shared.now(),
+    ) {
+        return closing(overloaded(
+            StatusCode::TOO_MANY_REQUESTS,
+            rtk_types::DurationMs::from_millis(shared.rates.lookups.per_ms),
+        ));
+    }
+    // The proof carries a one-use bearer. Allocate once and wipe on every exit.
+    let limit = shared.limits.max_body_bytes.min(8192);
+    let mut body = zeroize::Zeroizing::new(Vec::with_capacity(limit));
+    if let Err(error) = read_parts(shared, request.into_body(), limit, |data| {
+        use zeroize::Zeroize;
+        body.extend_from_slice(&data);
+        if let Ok(mut exclusive) = data.try_into_mut() {
+            exclusive.as_mut().zeroize();
+        }
+    })
+    .await
+    {
+        return error.response();
+    }
+    let reply = tokio::select! {
+        () = shared.cancel.cancelled() => return closing(not_found()),
+        reply = service.exchange(ip, Bytes::from_owner(body)) => match reply {
+            Ok(reply) => reply,
+            Err(error) => return enrollment_failure(error),
+        },
+    };
+    if let Some(listing) = reply.admission {
+        match crate::kt::list(shared, listing).await {
+            Ok(()) => {}
+            Err(BrokerError::Refused(Outcome::NotAdmitted)) => return not_found(),
+            Err(error) => return enrollment_failure(error),
+        }
+    }
+    respond(
+        StatusCode::OK,
+        "application/octet-stream",
+        Bytes::from_owner(reply.body),
+    )
 }
 
 async fn kt_lookup<P, J>(
@@ -1189,7 +1514,11 @@ where
         };
     }
     let kt = shared.kt.clone();
-    let result = crate::space::run_compute(&shared, move || kt.lookup(identifier.clone())).await;
+    let result = crate::space::run_compute(&shared, move || {
+        kt.require_complete()?;
+        kt.lookup(identifier.clone())
+    })
+    .await;
     match result {
         Ok(LookupResult::Found(found)) => match rtk_codec::to_vec(&*found) {
             Ok(bytes) => respond(
@@ -1240,6 +1569,19 @@ fn locator_page() -> Response<Body> {
 
 /// The longest link ID served.
 const MAX_LINK_ID: usize = 128;
+
+/// Whether `ip` is a loopback, private or link-local address (§13.8: the broker records only a
+/// coarse class of a fetcher's address).
+fn is_private_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || (ip.segments()[0] & 0xfe00) == 0xfc00
+                || (ip.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
 
 /// A link fetch, `GET` or `POST` on `/l/<id>` (§13.4), answered by the link service in the
 /// links worker pool. The broker owns the URL rules (a short URL-safe ID; no query, since a
@@ -1295,32 +1637,70 @@ where
         .get(header::ACCEPT)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    let authorization = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let client = if relayed {
+        crate::router::AddressClass::Oblivious
+    } else if is_private_address(ip) {
+        crate::router::AddressClass::Private
+    } else {
+        crate::router::AddressClass::Public
+    };
     let body = if post {
         match read_body(&shared, request.into_body(), shared.limits.max_body_bytes).await {
             Ok(body) => body,
-            Err(_) => return closing(not_found()),
+            Err(BodyRefused::TooLarge) => return closing(not_found()),
+            // Nobody looked at anything yet, so this is no word on the link, whatever its ID.
+            Err(BodyRefused::Stalled) => {
+                return closing(overloaded(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
+                ));
+            }
         }
     } else {
         Bytes::new()
     };
+    let posted = !body.is_empty();
     let fetch = crate::router::LinkRequest {
         post,
         id: id.clone(),
         accept,
         body,
+        authorization,
+        client,
         authority: crate::context::authority(&shared),
     };
-    let served = shared
-        .pools
-        .get(crate::pool::PoolClass::Links)
-        .run(id.as_bytes(), service.serve(fetch));
-    // A stalled link service never holds the request past shutdown.
-    let answer = tokio::select! {
-        answer = served => answer,
-        () = shared.cancel.cancelled() => return closing(not_found()),
+    // The share of the pool is each address's own for each link: nobody without the link's
+    // credential can use up what its holder needs, or tell from it that a link is in use.
+    let place = format!("{ip}/{id}");
+    // A stalled link service, or an answer that is long in coming, never holds the request past
+    // shutdown. What a `POST` brought may have been taken by then.
+    let mut answer = tokio::select! {
+        answer = shared
+            .pools
+            .get(crate::pool::PoolClass::Links)
+            .run(place.as_bytes(), service.serve(fetch)) => answer,
+        () = shared.cancel.cancelled() => Ok(match posted {
+            true => service.interrupted(),
+            false => LinkAnswer::NotFound,
+        }),
     };
+    while let Ok(LinkAnswer::Later {
+        answer: later,
+        meanwhile,
+    }) = answer
+    {
+        answer = Ok(tokio::select! {
+            answer = later => answer,
+            () = shared.cancel.cancelled() => LinkAnswer::Served(meanwhile),
+        });
+    }
     match answer {
-        Ok(Some(answer)) => {
+        Ok(LinkAnswer::Served(answer)) => {
             let Ok(content_type) = HeaderValue::from_str(&answer.content_type) else {
                 return not_found();
             };
@@ -1332,13 +1712,20 @@ where
                 HeaderValue::from_static("no-referrer"),
             );
             headers.insert("x-robots-tag", HeaderValue::from_static("noindex"));
+            headers.insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(
+                    "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+                ),
+            );
             response
         }
-        Ok(None) => not_found(),
-        Err(BrokerError::Overloaded { retry_after }) => {
-            overloaded(StatusCode::SERVICE_UNAVAILABLE, retry_after)
-        }
-        Err(_) => not_found(),
+        // An error is the pool's: the service was not asked.
+        Ok(LinkAnswer::Busy) | Err(_) => overloaded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
+        ),
+        Ok(LinkAnswer::NotFound | LinkAnswer::Later { .. }) => not_found(),
     }
 }
 
@@ -1350,7 +1737,19 @@ where
     let shared = server.shared.clone();
     let kt = shared.kt.clone();
     let keys = shared.keys.clone();
-    let note = crate::space::run_compute(&shared, move || kt.checkpoint(keys.kt_log())).await;
+    let member_operated = server.member_operated_log;
+    let now = shared.now();
+    let note = crate::space::run_compute(&shared, move || {
+        kt.require_complete()?;
+        let note = kt.checkpoint(keys.kt_log())?;
+        if !member_operated {
+            return Ok(note);
+        }
+        let host = keys.kt_host();
+        let dated = rtk_kt::Cosignature::sign(host, &note, now)?;
+        Ok(note.with_signature(dated.to_note_signature(&host.public_key()))?)
+    })
+    .await;
     match note {
         Ok(note) => respond(
             StatusCode::OK,
@@ -1382,7 +1781,11 @@ where
         size,
         root,
     };
-    match shared.kt.consistency(&old) {
+    match shared
+        .kt
+        .require_complete()
+        .and_then(|()| shared.kt.consistency(&old))
+    {
         Ok(proof) => respond(StatusCode::OK, "application/octet-stream", proof.into()),
         Err(_) => not_found(),
     }
@@ -1419,7 +1822,7 @@ where
         return not_found();
     };
     let upgraded = hyper::upgrade::on(&mut request);
-    let shared = server.shared.clone();
+    let (shared, ip) = (server.shared.clone(), conn.ip);
     shared.tracker.spawn(async move {
         let _permit = permit;
         let deadline = Duration::from_millis(server.shared.limits.handshake_timeout_ms);
@@ -1432,12 +1835,13 @@ where
         };
         let limits = server.shared.limits;
         let config = WebSocketConfig::default()
+            .read_buffer_size(rtk_net::WEBSOCKET_READ_BUFFER_BYTES)
             .max_message_size(Some(limits.max_frame_bytes))
             .max_frame_size(Some(limits.max_frame_bytes));
         let ws =
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
                 .await;
-        if let Err(error) = ws_session(server, ws, binding).await {
+        if let Err(error) = ws_session(server, ws, ip, binding).await {
             tracing::debug!(%error, "websocket session ended");
         }
     });
@@ -1473,6 +1877,7 @@ where
 async fn ws_session<P, J, S>(
     server: Arc<Server<P, J>>,
     mut ws: WebSocketStream<S>,
+    ip: IpAddr,
     binding: ChannelBinding,
 ) -> BrokerResult<()>
 where
@@ -1510,13 +1915,17 @@ where
                     ws_send(&mut ws, &reply, write_timeout).await?;
                 }
                 core_ops::SESSION_PROVE => {
-                    let prove = frame.open::<SessionProve>()?;
                     let liveness = Liveness::wss(probes.clone());
-                    match server
-                        .sessions
-                        .prove(&shared, prove, binding, liveness)
-                        .await
-                    {
+                    let proved = match frame.open::<SessionProve>() {
+                        Ok(prove) => {
+                            server
+                                .sessions
+                                .prove(&shared, prove, ip, binding, liveness)
+                                .await
+                        }
+                        Err(error) => Err(error.into()),
+                    };
+                    match proved {
                         Ok(session) => {
                             let mut ready = ready_frame(&session)?;
                             ready.corr = frame.corr;
@@ -1577,25 +1986,15 @@ where
         if session.ended(shared.now()).is_some() {
             return Ok(());
         }
-        // Deliver what is ready, including at most one catch-up page.
+        delivery_changed.borrow_and_update();
         let frames = session.ready_frames(&shared, limits.catch_up_page).await?;
-        for frame in &frames {
-            ws_send(ws, frame, write_timeout).await?;
+        let empty = frames.is_empty();
+        for frame in frames {
+            ws_send(ws, &frame, write_timeout).await?;
         }
-        if frames.is_empty() && session.catching_up().await {
-            tokio::time::sleep(crate::session::DELIVERY_RETRY).await;
-        }
-        if !frames.is_empty() || session.catching_up().await {
-            // Keep catching up, but stay responsive to the client and to probes.
-            if let Ok(probe) = probe_rx.try_recv() {
-                ping(ws, &mut probes, probe, write_timeout).await?;
-            }
-            if let Some(Some(message)) = futures::FutureExt::now_or_never(ws.next()) {
-                last_heard = tokio::time::Instant::now();
-                handle_message(server, ws, session, message, &mut probes).await?;
-            }
-            continue;
-        }
+        // Drain buffered pages before accepting more live items. When
+        // standing is unavailable the retry must still respect idle expiry.
+        let pending = session.delivery_pending().await;
         let expires_in =
             Duration::from_millis(session.expires.saturating_since(shared.now()).as_millis());
         tokio::select! {
@@ -1605,7 +2004,12 @@ where
                 handle_message(server, ws, session, message, &mut probes).await?;
             }
             _ = delivery_changed.changed() => {}
-            live = session.next_live() => {
+            () = async {
+                if empty {
+                    tokio::time::sleep(crate::session::DELIVERY_RETRY).await;
+                }
+            }, if pending => {}
+            live = session.next_live(), if !pending => {
                 match live {
                     Some(live) => session.absorb(live).await,
                     None => return Ok(()),

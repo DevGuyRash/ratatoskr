@@ -1,0 +1,301 @@
+//! Controls of the space's own state (PRD §4.10, §7.7, §11.3, §12.2): which they are, and the one
+//! rule by which every member decides whether one applies.
+//!
+//! Members compare digests of the state they derived ([`crate::newcomer`]), so a control that one
+//! honest member applies and another refuses halts the space on honest evidence. Whether a control
+//! applies therefore depends on the control, on its sequenced position and time, and on state
+//! derived from the same sequence, and on nothing else: not on what this endpoint holds of other
+//! messages, of the author's devices, or of its delegations and consents. This module enforces the
+//! part of that common to all of them (the message's form, its author, its size) and hands each
+//! handler an [`Author`] to check the documents in it against; a handler reads nothing beside it
+//! but the space's record, the roster and the tables [`crate::newcomer`] hands on.
+//!
+//! What only this endpoint knows is judged where an action is taken, never here
+//! (`docs/notes/newcomer-state.md`).
+
+use rtk_crypto::VerifyingKey;
+use rtk_proto::{
+    Audience, ControlPayload, DeviceCertificate, HeaderBurnClass, Payload, SealedBody, Signed,
+    SignedAnnotation, SignedHeader,
+};
+use rtk_types::{DeviceId, Outcome, PrincipalId};
+
+use crate::Result;
+use crate::endpoint::Ctx;
+use crate::space;
+
+/// The most a space's state may encode to once something is added to it. A Welcome carries the
+/// state twice beside the MLS Welcome and has to fit the broker's frame.
+const MAX_STATE: usize = 256 * 1024;
+
+/// Whether the state of `space` still has room for one more member. An Add is no control, so its
+/// committer asks before it commits.
+pub(crate) fn require_room(ctx: &Ctx<'_>, space: rtk_types::SpaceId) -> Result<()> {
+    if crate::newcomer::state_size(ctx, space)? >= MAX_STATE {
+        return Err(Outcome::Overloaded.into());
+    }
+    Ok(())
+}
+
+/// Whether `name` is a control whose effect is part of the state members agree on.
+fn is_named(name: &str) -> bool {
+    [
+        crate::newcomer::ANCHOR_CONTROL,
+        crate::newcomer::REQUEST_CONTROL,
+        crate::authority::CONTROL,
+        crate::governance::ROLE_CONTROL,
+        crate::governance::GRANT_CONTROL,
+        crate::governance::GRANT_REVOKE_CONTROL,
+        crate::space_management::CONTROL,
+        crate::space_management::LEAVE_CONTROL,
+        crate::andon::ANDON_CONTROL,
+        crate::andon::LEGACY_ANDON_CONTROL,
+        crate::capability::CONTROL,
+        crate::join_link::CREATED_CONTROL,
+        crate::join_link::ENDED_CONTROL,
+        crate::reporting::CONTROL,
+        crate::permission::ENDED_CONTROL,
+        crate::bridge_approval::ATTACHMENT,
+        crate::bridge_approval::DETACHED,
+    ]
+    .contains(&name)
+        || is_call_control(name)
+}
+/// Whether the control `name` may change what a member may do in the space or whom it may let in, and
+/// with it whether a commit counts.
+pub(crate) fn changes_authority(name: &str) -> bool {
+    [
+        crate::authority::CONTROL,
+        crate::governance::ROLE_CONTROL,
+        crate::governance::GRANT_CONTROL,
+        crate::governance::GRANT_REVOKE_CONTROL,
+        crate::space_management::CONTROL,
+        crate::permission::ENDED_CONTROL,
+    ]
+    .contains(&name)
+}
+#[cfg(feature = "calls")]
+fn is_call_control(name: &str) -> bool {
+    name == crate::calls::CONTROL
+}
+#[cfg(not(feature = "calls"))]
+fn is_call_control(_: &str) -> bool {
+    false
+}
+
+/// The name and body of the state control `payload` is, if it is one.
+pub(crate) fn of(payload: &Payload) -> Option<(&str, &[u8])> {
+    match payload {
+        Payload::Control(ControlPayload::Domain { name, body }) if is_named(name) => {
+            Some((name, body))
+        }
+        _ => None,
+    }
+}
+
+/// The member device that sent a control, as the group's roster names it at the control's position.
+pub(crate) struct Author {
+    pub principal: PrincipalId,
+    pub device: DeviceId,
+    key: VerifyingKey,
+}
+impl Author {
+    pub(crate) fn of(roster: &[DeviceCertificate], device: DeviceId) -> Result<Self> {
+        let member = roster
+            .iter()
+            .find(|member| member.device == device)
+            .ok_or(Outcome::NotAdmitted)?;
+        Ok(Self {
+            principal: member.principal,
+            device,
+            key: member.device_key,
+        })
+    }
+
+    /// The key the device's leaf holds at that position.
+    pub(crate) fn key(&self) -> &VerifyingKey {
+        &self.key
+    }
+
+    /// Whether the author itself made `signed`, which names `principal` and `device` as its
+    /// signer. Another device's document is refused even when it is genuine: who has which devices
+    /// is not something the members agree on, except for the ones in the group.
+    pub(crate) fn made<T: rtk_proto::Statement + serde::Serialize>(
+        &self,
+        signed: &Signed<T>,
+        principal: PrincipalId,
+        device: DeviceId,
+    ) -> Result<()> {
+        if (principal, device) != (self.principal, self.device) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        signed.verify(&self.key)?;
+        Ok(())
+    }
+}
+
+/// What a control did to the state, as far as the limit on its size is concerned.
+pub(crate) enum Effect {
+    /// It took something away, or is bounded by itself: no limit on the whole refuses it.
+    Bounded,
+    /// It added something.
+    Added,
+}
+
+/// Every member receives the control, and it says nothing beside itself that a member could judge
+/// by its own history.
+fn check_form(
+    header: &SignedHeader,
+    body: &SealedBody,
+    roster: &[DeviceCertificate],
+) -> Result<()> {
+    let header = &header.statement;
+    let everyone = match &header.audience {
+        Audience::ThreadSubscribers => true,
+        Audience::Principals(named) => roster.iter().all(|m| named.contains(&m.principal)),
+    };
+    if !everyone {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if header.burn_class != HeaderBurnClass::default()
+        || body.reply_to.is_some()
+        || body.quote.is_some()
+        || body.reply_depth != 0
+        || !body.mentions.is_empty()
+        || !body.refs.is_empty()
+        || !body.attachments.is_empty()
+        || !body.lineage.derived_from.is_empty()
+        || body.derivative_policy != Default::default()
+        || body.effect_key.is_some()
+    {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    Ok(())
+}
+
+/// Apply the state control in `body` at its sequenced time (`ctx.now`, set by the caller).
+pub(crate) fn apply(
+    ctx: &mut Ctx<'_>,
+    annotation: &SignedAnnotation,
+    header: &SignedHeader,
+    body: &SealedBody,
+) -> Result<()> {
+    let space = header.statement.space;
+    let (name, bytes) = of(&body.payload).ok_or(Outcome::Malformed)?;
+    let roster = space::roster(ctx, space)?;
+    check_form(header, body, &roster)?;
+    // The sequencer orders commits against these by their headers (`rtk_broker::wire::CommitBasis`).
+    if changes_authority(name) && header.statement.op_class != rtk_types::OpClass::Control {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    let author = Author::of(&roster, header.statement.sender_device)?;
+    // Of the space's own state a guest changes nothing but its own stay (§13.5). An anchor is
+    // among what it does not send: whoever found a link's URL would otherwise settle what a
+    // newcomer holds, or halt the space, with a digest nobody can check.
+    if space::load(ctx.tx, space)?
+        .policy
+        .is_guest(author.principal)
+    {
+        crate::join_link::guest_says(&body.payload)?;
+    }
+    let changes_rights = match name {
+        crate::newcomer::ANCHOR_CONTROL => {
+            return crate::newcomer::receive_anchor(ctx, space, &author, bytes);
+        }
+        crate::newcomer::REQUEST_CONTROL => {
+            return crate::newcomer::receive_request(ctx, space, author.device);
+        }
+        crate::permission::ENDED_CONTROL => {
+            return crate::permission::apply_ended(ctx, space, &author, bytes);
+        }
+        crate::space_management::LEAVE_CONTROL => {
+            return crate::space_management::apply_leave(ctx, space, &roster, &author, bytes);
+        }
+        #[cfg(feature = "calls")]
+        crate::calls::CONTROL => {
+            return crate::calls::receive(ctx, annotation, header, author.principal, bytes);
+        }
+        crate::andon::ANDON_CONTROL
+        | crate::andon::LEGACY_ANDON_CONTROL
+        | crate::capability::CONTROL
+        | crate::join_link::CREATED_CONTROL
+        | crate::join_link::ENDED_CONTROL
+        | crate::bridge_approval::ATTACHMENT
+        | crate::bridge_approval::DETACHED => false,
+        _ => true,
+    };
+    let seq = annotation.statement.seq;
+    if changes_rights {
+        // A right can have run out by itself since the last change, and come back with this one. What
+        // rested on it does not.
+        crate::join_link::close_fallen(ctx, space, annotation.statement.delivered_at)?;
+        crate::permission::follow(ctx, space)?;
+    }
+    let before = crate::newcomer::state_size(ctx, space)?;
+    let effect = match name {
+        crate::andon::ANDON_CONTROL | crate::andon::LEGACY_ANDON_CONTROL => {
+            let message = annotation.statement.message_ref();
+            crate::andon::apply(ctx, message, author.principal, name, bytes)?;
+            Effect::Bounded
+        }
+        crate::capability::CONTROL => {
+            crate::capability::receive(ctx, space, &author, bytes)?;
+            Effect::Added
+        }
+        crate::authority::CONTROL => crate::authority::apply(ctx, space, &author, bytes)?,
+        crate::governance::ROLE_CONTROL => {
+            crate::governance::apply_role_edit(ctx, space, &author, seq, bytes)?
+        }
+        crate::governance::GRANT_CONTROL => {
+            crate::governance::apply_grant_issuance(ctx, space, &author, bytes)?;
+            Effect::Added
+        }
+        crate::governance::GRANT_REVOKE_CONTROL => {
+            crate::governance::apply_grant_revocation(ctx, space, &author, bytes)?;
+            Effect::Bounded
+        }
+        crate::space_management::CONTROL => {
+            crate::space_management::apply(ctx, space, &author, bytes)?;
+            Effect::Bounded
+        }
+        crate::join_link::CREATED_CONTROL => {
+            crate::join_link::apply_created(ctx, space, &author, bytes)?
+        }
+        crate::join_link::ENDED_CONTROL => {
+            crate::join_link::apply_ended(ctx, space, &author, bytes)?;
+            Effect::Bounded
+        }
+        crate::reporting::CONTROL => {
+            crate::reporting::apply(ctx, space, &author, &roster, bytes)?;
+            Effect::Bounded
+        }
+        crate::bridge_approval::ATTACHMENT => {
+            crate::bridge_approval::apply_announced(ctx, space, &roster, &author, seq, bytes)?;
+            Effect::Added
+        }
+        crate::bridge_approval::DETACHED => {
+            crate::bridge_approval::apply_detached(ctx, space, &author, seq, bytes)?;
+            Effect::Bounded
+        }
+        _ => return Err(Outcome::Malformed.into()),
+    };
+    if changes_rights {
+        // A change that waited for its commit on an earlier generation waits in vain now.
+        crate::space_management::drop_abandoned(ctx, space, &roster)?;
+        crate::join_link::close_fallen(ctx, space, annotation.statement.delivered_at)?;
+        // A bridge stays attached only while its attacher may attach one.
+        let at = annotation.statement.delivered_at;
+        crate::bridge_approval::follow(ctx, space, &roster, (seq, at))?;
+        // What a member may do changed: a participant that lost `call:join` leaves the call here.
+        #[cfg(feature = "calls")]
+        crate::calls::authority_changed(ctx, space)?;
+    }
+    if matches!(effect, Effect::Added) {
+        let after = crate::newcomer::state_size(ctx, space)?;
+        if after > MAX_STATE && after > before {
+            return Err(Outcome::Overloaded.into());
+        }
+    }
+    // Whom this device said yes to under what the space was may not come in under what it is.
+    crate::permission::follow(ctx, space)
+}

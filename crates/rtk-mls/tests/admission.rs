@@ -62,6 +62,11 @@ fn consent_is_bound_and_rechecked_before_any_welcome_processing() {
             |_| Ok(()),
         )
         .unwrap();
+    assert_eq!(
+        Group::welcome_recipient(&messages.welcome).unwrap(),
+        kp.reference()
+    );
+    assert!(Group::welcome_recipient(&messages.commit).is_err());
     group
         .merge_pending(
             &p,
@@ -313,7 +318,7 @@ fn injected_time_rejects_expired_key_packages_and_consent() {
     let kp = bob.key_package(&w);
     let encoded = kp.encode().unwrap();
     let later = Validation {
-        now: w.now.saturating_add(DurationMs::from_days(2)),
+        now: w.now.saturating_add(DurationMs::from_days(85)),
         ..w.validation()
     };
     let p = Provider::new(&w.crypto, &mut bob.rng, &bob.store);
@@ -327,6 +332,7 @@ fn injected_time_rejects_expired_key_packages_and_consent() {
             key_package_ref: kp.reference(),
             inviter_principal: PrincipalId::from_bytes([1; 16]),
             expiry: w.now,
+            redemption: None,
         },
         signature: rtk_crypto::Signature::from_bytes(&[0; 64]),
     };
@@ -343,8 +349,10 @@ fn injected_time_rejects_expired_key_packages_and_consent() {
 }
 
 #[test]
-fn certificate_issued_within_clock_skew_is_accepted() {
-    for seconds in [30, 60, 61] {
+fn a_certificate_dated_by_a_clock_that_ran_ahead_is_accepted() {
+    // Its signer vouches for the device, whatever its clock said. A principal keeps the certificate
+    // of its first device for good, so a refusal would shut it out until that day.
+    for seconds in [30, 61, 40 * 24 * 3600] {
         let w = World::new();
         let mut device = w.device(1);
         let mut certificate = device.certificate.clone();
@@ -370,13 +378,8 @@ fn certificate_issued_within_clock_skew_is_accepted() {
             GroupPolicy::default(),
             &w.validation(),
         );
-        if seconds <= 60 {
-            assert!(package.is_ok());
-            assert!(group.is_ok());
-        } else {
-            assert!(matches!(package, Err(Error::Credential)));
-            assert!(matches!(group, Err(Error::Credential)));
-        }
+        assert!(package.is_ok());
+        assert!(group.is_ok());
     }
 }
 

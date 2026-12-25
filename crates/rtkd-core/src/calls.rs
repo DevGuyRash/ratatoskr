@@ -1,0 +1,1799 @@
+//! Call operations over the sequenced SDK and the separate media components (PRD §6.14,
+//! §25 B4, T40). The daemon keeps only the operations and the MLS-exporter key derivation: the
+//! endpoint media process and the reference forwarder are separate children, reached over
+//! authenticated local IPC, and the forwarder never receives a key.
+//!
+//! One actor owns every child, so a media process has exactly one controller, and it never waits
+//! for the sequencer: an operation that needs the sequencer's word leaves the actor with the
+//! control queued and comes back when it is accepted or refused. A broker that does not answer
+//! therefore holds up nobody's audio and no epoch's keys.
+//!
+//! What this device does to itself (leaving, muting, no longer serving) holds in its own processes
+//! first and is told to the others second, for as long as the call does not show it. The actor
+//! reconciles the sequenced call with the processes on every endpoint change: epoch keys follow
+//! each MLS commit, the voice goes quiet while a message of this member would be held, answers and
+//! moderation reach the media process, and participation without media is withdrawn. A fault in one
+//! call is held on that call and never stops another call's pass.
+use crate::{
+    Error, Result,
+    config::{CALL_STREAM_BPS, CallConfig},
+    endpoint::EndpointRuntime,
+};
+use rtk_api::{OperationId, Request, dto};
+use rtk_calls::{
+    driver::Component,
+    ipc::{Command, Control, Response},
+    machine::{Bandwidth, CallId, SpeakingMode, StreamInstance},
+    signaling::Sdp,
+};
+use rtk_sdk::{
+    OutboxId, OutboxStatus,
+    calls::{CallCommand, CallSession, CallStanding},
+};
+use rtk_types::{DeviceId, DurationMs, HasOutcome, MessageRef, Outcome, SpaceId, Timestamp};
+use serde_json::Value;
+use std::{collections::BTreeMap, net::IpAddr, path::PathBuf, time::Duration};
+use tokio::{
+    sync::{Mutex, mpsc, oneshot, watch},
+    task::JoinSet,
+};
+
+/// How long an operation waits for the sequencer before it reports that it has not answered yet.
+const SEQUENCING_DEADLINE: Duration = Duration::from_secs(10);
+/// The same for what this device has already done to itself: its caller is told so without delay,
+/// and the call shows later whether the others know.
+const LOCAL_DEADLINE: Duration = Duration::from_secs(2);
+/// How long a stopping daemon tries to tell the others that it leaves or no longer serves a call.
+const FAREWELL: Duration = Duration::from_secs(2);
+/// A crashed child, a right that ran out and a silent forwarder are noticed without waiting for
+/// the next endpoint change.
+const WATCHDOG: Duration = Duration::from_secs(2);
+/// A control this daemon sends on its own is sent again after this long if it was refused, or if
+/// the call still does not show it. The time is the endpoint's injected clock, like every other
+/// decision input; Tokio timers only wait.
+const RESEND: DurationMs = DurationMs::from_millis(5_000);
+/// How long this device's media goes without a connection before the starter is asked whether it
+/// still serves the call.
+const LOST: DurationMs = DurationMs::from_secs(10);
+/// A starter that answered is not asked again sooner: this device's own network is the likelier
+/// fault.
+const ASK_AGAIN: DurationMs = DurationMs::from_mins(1);
+
+fn domain(e: impl HasOutcome) -> Error {
+    Error::refused(e.outcome(), "call component")
+}
+/// Only a nonce: the call's identity also binds the sequenced announcement.
+fn nonce() -> CallId {
+    let mut bytes = [0; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
+    CallId(bytes)
+}
+fn mode(hidden: bool) -> SpeakingMode {
+    if hidden {
+        SpeakingMode::Hidden
+    } else {
+        SpeakingMode::Visible
+    }
+}
+
+/// One step of an operation inside the actor.
+enum Act {
+    Begin(Box<Request>),
+    /// The sequencer answered, or did not in time.
+    Settled {
+        then: Then,
+        id: OutboxId,
+        result: Result<MessageRef>,
+    },
+    /// One turn of the voice bridge's own exchange with the call.
+    #[cfg(all(unix, feature = "voice"))]
+    Voice(MessageRef, Vec<rtk_calls::audio::PcmFrame>, Recordings),
+}
+/// Who records a call, each with its disclosure-ledger entry.
+pub(crate) type Recordings = BTreeMap<DeviceId, rtk_proto::LedgerId>;
+/// What the actor made of a step.
+enum Turn {
+    Done(Value),
+    /// The control `id` is queued: come back with what the sequencer says of it.
+    Wait {
+        id: OutboxId,
+        then: Then,
+    },
+    #[cfg(all(unix, feature = "voice"))]
+    Voice(dto::CallVoice, Vec<rtk_calls::audio::ReceivedAudio>),
+}
+/// How an operation goes on once the sequencer has answered.
+enum Then {
+    Started(SpaceId),
+    Joined(MessageRef),
+    /// Negotiate again, now that the participation without media is withdrawn.
+    Rejoin(MessageRef),
+    /// Show the call; what the sequencer refused is the operation's failure.
+    Shown(MessageRef),
+    /// Show the call; this device already did its own part whatever the sequencer said.
+    Local(MessageRef),
+    SpeakingMode(SpaceId),
+    Recorded,
+}
+
+struct Envelope {
+    op: OperationId,
+    act: Act,
+    response: oneshot::Sender<Result<Turn>>,
+}
+
+/// The endpoint owns the actor, its bounded queue, and every component it starts.
+pub struct CallDriver {
+    runtime: EndpointRuntime,
+    sender: mpsc::Sender<Envelope>,
+    stop: watch::Sender<bool>,
+    tasks: Mutex<JoinSet<()>>,
+}
+impl CallDriver {
+    pub(crate) fn start(runtime: EndpointRuntime, config: CallConfig) -> Result<Self> {
+        let directory = match &config.component_directory {
+            Some(path) => path.clone(),
+            None => std::env::current_exe()?
+                .parent()
+                .ok_or_else(|| Error::malformed("component directory"))?
+                .to_path_buf(),
+        };
+        let (sender, mut requests) = mpsc::channel::<Envelope>(16);
+        let (stop, mut stopped) = watch::channel(false);
+        let mut changes = runtime.endpoint().changes();
+        let mut worker = Worker {
+            recording_root: runtime.state_directory().join("call-recordings"),
+            runtime: runtime.clone(),
+            config,
+            directory,
+            starting: BTreeMap::new(),
+            calls: BTreeMap::new(),
+        };
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            // What the daemon left behind when it last went away is settled first.
+            let mut watchdog = tokio::time::interval(WATCHDOG);
+            watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = stopped.changed() => break,
+                    request = requests.recv() => match request {
+                        Some(request) => {
+                            let turn = worker.turn(request.op, request.act).await;
+                            let _ = request.response.send(turn);
+                        }
+                        None => break,
+                    },
+                    changed = changes.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        worker.sync().await;
+                    }
+                    _ = watchdog.tick() => worker.sync().await,
+                }
+            }
+            worker.farewell().await;
+        });
+        Ok(Self {
+            runtime,
+            sender,
+            stop,
+            tasks: Mutex::new(tasks),
+        })
+    }
+    pub async fn dispatch(&self, op: OperationId, request: Request) -> Result<Value> {
+        let mut act = Act::Begin(Box::new(request));
+        loop {
+            let (response, turn) = oneshot::channel();
+            self.sender
+                .try_send(Envelope { op, act, response })
+                .map_err(|_| Error::refused(Outcome::Overloaded, "call queue"))?;
+            let turn = turn
+                .await
+                .map_err(|_| Error::refused(Outcome::TargetUnavailable, "call driver stopped"))??;
+            match turn {
+                Turn::Done(value) => return Ok(value),
+                Turn::Wait { id, then } => {
+                    let deadline = match then {
+                        Then::Local(_) => LOCAL_DEADLINE,
+                        _ => SEQUENCING_DEADLINE,
+                    };
+                    let result = self.settle(id, deadline).await;
+                    act = Act::Settled { then, id, result };
+                }
+                #[cfg(all(unix, feature = "voice"))]
+                Turn::Voice(..) => return Err(Error::malformed("call operation mismatch")),
+            }
+        }
+    }
+    /// Send `frames`, when this device is heard, and take what the others said since the last
+    /// time: `call.audio_write` and `call.audio_read` in one step. The person on the telephone was
+    /// `told` of these recordings: under any other nothing they say goes into the call.
+    #[cfg(all(unix, feature = "voice"))]
+    pub(crate) async fn voice(
+        &self,
+        announcement: MessageRef,
+        frames: Vec<rtk_calls::audio::PcmFrame>,
+        told: Recordings,
+    ) -> Result<(dto::CallVoice, Vec<rtk_calls::audio::ReceivedAudio>)> {
+        let (response, turn) = oneshot::channel();
+        self.sender
+            .send(Envelope {
+                op: OperationId::CallAudioRead,
+                act: Act::Voice(announcement, frames, told),
+                response,
+            })
+            .await
+            .map_err(|_| Error::refused(Outcome::TargetUnavailable, "call driver stopped"))?;
+        match turn
+            .await
+            .map_err(|_| Error::refused(Outcome::TargetUnavailable, "call driver stopped"))??
+        {
+            Turn::Voice(voice, frames) => Ok((voice, frames)),
+            _ => Err(Error::malformed("call operation mismatch")),
+        }
+    }
+    /// Wait for the sequencer to accept a queued control, so a denial is reported here.
+    async fn settle(&self, id: OutboxId, deadline: Duration) -> Result<MessageRef> {
+        let client = self.runtime.sequencer().await?;
+        match client.wait_accepted(id, deadline).await {
+            Ok(_) => self.runtime.endpoint().sent_ref(id).await.map_err(domain),
+            // Still in the durable outbox: the control may yet take effect.
+            Err(error) if error.outcome() == Outcome::DurablyQueued => Err(Error::refused(
+                Outcome::TimedOut,
+                "call control not yet sequenced",
+            )),
+            Err(error) => Err(domain(error)),
+        }
+    }
+    pub(crate) async fn shutdown(&self) {
+        self.stop.send_replace(true);
+        let mut tasks = self.tasks.lock().await;
+        while tasks.join_next().await.is_some() {}
+    }
+}
+
+/// This device's participation: its media process and what that process has been told.
+struct Media {
+    component: Component,
+    stream: StreamInstance,
+    epoch: u64,
+    /// The Join that is to make this process a participant, until the sequencer answers.
+    joining: Option<OutboxId>,
+    answered: bool,
+    silenced: bool,
+    recording: Option<rtk_proto::LedgerId>,
+    connected: bool,
+    /// Since when the process has had no connection to the forwarder.
+    lost: Option<Timestamp>,
+    /// The recordings that the person on this device's telephone was told of, where it carries one.
+    told: Option<Recordings>,
+}
+impl Media {
+    /// Whether the call is recorded and the person on this device's telephone was not told so.
+    fn withheld(&self, state: &CallSession) -> bool {
+        self.told.as_ref().is_some_and(|told| {
+            let mut recordings = state.recordings.iter();
+            recordings.any(|(device, ledger)| told.get(device) != Some(ledger))
+        })
+    }
+}
+
+/// Something this daemon keeps telling the others until the call shows it.
+struct Tell {
+    /// The queued control, while the sequencer has not answered.
+    id: Option<OutboxId>,
+    sent: Timestamp,
+    refused: Option<Outcome>,
+}
+impl Tell {
+    fn due(&self, now: Timestamp) -> bool {
+        now.saturating_since(self.sent) >= RESEND
+    }
+    /// Why the others do not know yet.
+    fn awaiting(&self) -> Outcome {
+        self.refused.clone().unwrap_or(Outcome::DurablyQueued)
+    }
+}
+
+/// What this daemon runs, and still has to tell, for the current call of one space.
+struct LiveCall {
+    call: CallId,
+    /// Only the daemon that started the call runs its forwarder.
+    forwarder: Option<Component>,
+    media: Option<Media>,
+    /// Devices whose offer the forwarder has answered.
+    negotiated: BTreeMap<DeviceId, Negotiated>,
+    /// This device muted itself. Nobody else opens its microphone again.
+    quiet: bool,
+    /// Whoever uses this device asked to end a call that only its silent starter's absence allows
+    /// it to end.
+    ending: bool,
+    /// When this device last asked the starter whether it still serves the call.
+    asked: Option<Timestamp>,
+    leave: Option<Tell>,
+    mute: Option<Tell>,
+    end: Option<Tell>,
+    check: Option<Tell>,
+    serving: Option<Tell>,
+    held: Option<Outcome>,
+}
+/// The forwarder's answer to one participant's offer.
+struct Negotiated {
+    stream: StreamInstance,
+    answer: Sdp,
+    tell: Option<Tell>,
+}
+impl LiveCall {
+    fn new(call: CallId) -> Self {
+        Self {
+            call,
+            forwarder: None,
+            media: None,
+            negotiated: BTreeMap::new(),
+            quiet: false,
+            ending: false,
+            asked: None,
+            leave: None,
+            mute: None,
+            end: None,
+            check: None,
+            serving: None,
+            held: None,
+        }
+    }
+    async fn stop_media(&mut self) {
+        if let Some(media) = self.media.take() {
+            let _ = media.component.stop().await;
+        }
+    }
+    async fn stop(&mut self) {
+        self.stop_media().await;
+        if let Some(forwarder) = self.forwarder.take() {
+            let _ = forwarder.stop().await;
+        }
+    }
+    /// Whether anything of the call is this daemon's to run, tell or report.
+    fn concerns(&self) -> bool {
+        self.media.is_some()
+            || self.forwarder.is_some()
+            || self.ending
+            || self.awaiting().is_some()
+            || self.held.is_some()
+    }
+    /// Why the others have not been told what this device did to itself.
+    fn awaiting(&self) -> Option<Outcome> {
+        [&self.leave, &self.mute, &self.end]
+            .into_iter()
+            .flatten()
+            .next()
+            .map(Tell::awaiting)
+    }
+}
+
+/// How many 20 ms frames one `call.audio_write` takes: enough for an answer that takes 200 ms.
+const AUDIO_FRAMES_PER_WRITE: usize = 10;
+
+/// A forwarder whose call the sequencer has not accepted yet.
+struct Starting {
+    forwarder: Component,
+    local: std::net::SocketAddr,
+    id: OutboxId,
+    /// Whoever asked for the call was told that it did not start.
+    given_up: bool,
+}
+
+struct Worker {
+    runtime: EndpointRuntime,
+    config: CallConfig,
+    directory: PathBuf,
+    recording_root: PathBuf,
+    starting: BTreeMap<SpaceId, Starting>,
+    calls: BTreeMap<SpaceId, LiveCall>,
+}
+impl Worker {
+    fn device(&self) -> DeviceId {
+        self.runtime.device()
+    }
+    fn endpoint(&self) -> &rtk_sdk::Endpoint {
+        self.runtime.endpoint()
+    }
+    async fn component(&self, name: &str) -> Result<Component> {
+        let binary = self.directory.join(name);
+        if !binary.is_file() {
+            return Err(Error::refused(
+                Outcome::TargetUnavailable,
+                "call component is not installed beside rtkd (calls.component_directory)",
+            ));
+        }
+        Component::spawn(&binary, &mut rand_core::OsRng)
+            .await
+            .map_err(domain)
+    }
+    /// The operator-measured usable downlink: B4 sets the participant cap from a measurement,
+    /// so there is no fabricated default.
+    fn bandwidth(&self) -> Result<Bandwidth> {
+        let downlink_bps = self.config.measured_downlink_bps.ok_or_else(|| {
+            Error::refused(
+                Outcome::TargetUnavailable,
+                "configure calls.measured_downlink_bps from a downlink measurement",
+            )
+        })?;
+        Ok(Bandwidth {
+            downlink_bps,
+            stream_bps: CALL_STREAM_BPS,
+        })
+    }
+    fn bind_ip(&self) -> Result<IpAddr> {
+        self.config.bind_ip.ok_or_else(|| {
+            Error::refused(
+                Outcome::TargetUnavailable,
+                "configure calls.bind_ip: an address of this host the other members reach, or loopback for calls on this host alone",
+            )
+        })
+    }
+    async fn session(&self, announcement: MessageRef) -> Result<CallSession> {
+        self.endpoint()
+            .call_session(announcement)
+            .await
+            .map_err(domain)
+    }
+    /// Queue a call control and hand it to the session that sends it.
+    async fn queue(&self, state: &CallSession, command: CallCommand) -> Result<OutboxId> {
+        let id = self
+            .endpoint()
+            .call_command(state.call.space(), state.thread, command)
+            .await
+            .map_err(domain)?;
+        self.flush().await;
+        Ok(id)
+    }
+    /// Without a session the outbox waits for the next one.
+    async fn flush(&self) {
+        if let Ok(client) = self.runtime.sequencer().await {
+            client.flush();
+        }
+    }
+    /// Keep telling the others `command`, which the call does not show yet. One copy at a time is
+    /// on its way; a refusal is the call's fault until the next copy goes out.
+    async fn tell(
+        &self,
+        slot: &mut Option<Tell>,
+        state: &CallSession,
+        command: CallCommand,
+    ) -> Result<()> {
+        let now = self.endpoint().now();
+        if let Some(tell) = slot {
+            if let Some(id) = tell.id {
+                match self.endpoint().outbox_status(id).await {
+                    Ok(OutboxStatus::Queued | OutboxStatus::Held(_)) => return Ok(()),
+                    Ok(OutboxStatus::Accepted { .. }) => tell.refused = None,
+                    Ok(OutboxStatus::Failed(outcome)) => tell.refused = Some(outcome),
+                    Err(error) => tell.refused = Some(error.outcome()),
+                }
+                tell.id = None;
+            }
+            if !tell.due(now) {
+                return match &tell.refused {
+                    Some(outcome) => Err(Error::refused(outcome.clone(), "call control")),
+                    None => Ok(()),
+                };
+            }
+        }
+        let queued = self.queue(state, command).await;
+        *slot = Some(Tell {
+            id: queued.as_ref().ok().copied(),
+            sent: now,
+            refused: queued.as_ref().err().map(HasOutcome::outcome),
+        });
+        queued.map(|_| ())
+    }
+
+    async fn turn(&mut self, op: OperationId, act: Act) -> Result<Turn> {
+        match act {
+            Act::Begin(request) if op != request.operation() => {
+                Err(Error::malformed("call operation mismatch"))
+            }
+            Act::Begin(request) => self.begin(op, *request).await,
+            Act::Settled { then, id, result } => self.settled(op, then, id, result).await,
+            #[cfg(all(unix, feature = "voice"))]
+            Act::Voice(announcement, frames, told) => {
+                rtk_env::failpoint!("calls.voice").map_err(domain)?;
+                let state = self.session(announcement).await?;
+                let (media, voice) = self.media(announcement).await?;
+                // Without a connection nothing is heard, and what waits for one is stale by then.
+                if !media.connected {
+                    return Err(unreachable());
+                }
+                media.told = Some(told);
+                let quiet = voice != dto::CallVoice::Sending || media.withheld(&state);
+                silence(media, quiet).await?;
+                if !quiet {
+                    for frame in frames {
+                        match media.component.request(Command::Audio(frame)).await {
+                            // A full queue takes none of the rest either.
+                            Err(error) if error.outcome() == Outcome::Overloaded => break,
+                            Err(error) => return Err(domain(error)),
+                            Ok(_) => {}
+                        }
+                    }
+                }
+                let Response::Audio(frames) = media
+                    .component
+                    .control(Control::ReadAudio)
+                    .await
+                    .map_err(domain)?
+                else {
+                    return Err(Error::malformed("media playback"));
+                };
+                Ok(Turn::Voice(voice, frames))
+            }
+        }
+    }
+
+    async fn begin(&mut self, op: OperationId, request: Request) -> Result<Turn> {
+        match request {
+            Request::CallList(input) => self.list(op, &input).await,
+            Request::CallStart(input) => match self.held(op, input.space).await? {
+                Some(refusal) => Ok(refusal),
+                None => self.start(input).await,
+            },
+            Request::CallJoin(input) => match self.held(op, input.announcement.space).await? {
+                Some(refusal) => Ok(refusal),
+                None => self.join(op, input.announcement).await,
+            },
+            Request::CallLeave(input) => self.leave(op, input.announcement).await,
+            Request::CallEnd(input) => self.end(op, input.announcement).await,
+            Request::CallMute(input) => self.mute(op, input).await,
+            Request::CallRecord(input) => {
+                if input.transcribe {
+                    return Err(Error::absent(
+                        "no speech-to-text provider is built in; a hosted provider would have to be declared as a plaintext recipient",
+                    ));
+                }
+                if input.approval.is_some() {
+                    return Err(Error::denied(
+                        "complete the returned recording proposal through confirm",
+                    ));
+                }
+                let proposal = self
+                    .endpoint()
+                    .propose_call_recording(input.announcement, input.recorder)
+                    .await
+                    .map_err(domain)?;
+                let rendered = self.endpoint().proposal(proposal).await.map_err(domain)?;
+                done(
+                    op,
+                    dto::ProposalView {
+                        proposal: dto::Rce::new(&rendered.proposal).map_err(domain)?,
+                    },
+                )
+            }
+            Request::CallSetSpeakingMode(input) => {
+                let thread = self
+                    .endpoint()
+                    .space_info(input.space)
+                    .await
+                    .map_err(domain)?
+                    .main_thread;
+                let command = CallCommand::SpeakingMode {
+                    generation: input.if_generation,
+                    mode: mode(input.hidden_speaking),
+                };
+                let id = self
+                    .endpoint()
+                    .call_command(input.space, thread, command)
+                    .await
+                    .map_err(domain)?;
+                Ok(Turn::Wait {
+                    id,
+                    then: Then::SpeakingMode(input.space),
+                })
+            }
+            // The recording ceremony: the separated confirmation declares the destination,
+            // ledgers the attempt and announces it to every participant in one sequenced
+            // control. The media process opens its sink only when this device sees it.
+            Request::Confirm(input) => {
+                let confirmation = input
+                    .confirmation
+                    .ok_or_else(|| Error::malformed("ceremony confirmation"))?
+                    .decode()
+                    .map_err(|_| Error::malformed("ceremony confirmation"))?;
+                let id = self
+                    .endpoint()
+                    .approve_with_ceremony(input.proposal, confirmation)
+                    .await
+                    .map_err(domain)?;
+                Ok(Turn::Wait {
+                    id,
+                    then: Then::Recorded,
+                })
+            }
+            Request::CallMediaStatus(input) => self.status(op, input.announcement).await,
+            Request::CallAudioWrite(input) => {
+                use rtk_calls::audio::{PcmFrame, SAMPLES_PER_FRAME};
+                let frames = input.samples.chunks(SAMPLES_PER_FRAME);
+                if !(1..=AUDIO_FRAMES_PER_WRITE).contains(&frames.len()) {
+                    return Err(Error::malformed("capture frames"));
+                }
+                let frames: Vec<_> = frames
+                    .map(|samples| PcmFrame::new(samples.to_vec()).map_err(domain))
+                    .collect::<Result<_>>()?;
+                let (media, voice) = self.media(input.announcement).await?;
+                if voice == dto::CallVoice::Sending {
+                    for frame in frames {
+                        let audio = Command::Audio(frame);
+                        media.component.request(audio).await.map_err(domain)?;
+                    }
+                }
+                done(op, dto::CallAudioQueued { voice })
+            }
+            Request::CallAudioRead(input) => {
+                let (media, _) = self.media(input.announcement).await?;
+                let Response::Audio(frames) = media
+                    .component
+                    .control(Control::ReadAudio)
+                    .await
+                    .map_err(domain)?
+                else {
+                    return Err(Error::malformed("media playback"));
+                };
+                done(
+                    op,
+                    dto::CallAudioBatch {
+                        frames: frames
+                            .into_iter()
+                            .map(|f| dto::CallAudioFrame {
+                                sender: f.sender,
+                                timestamp: f.timestamp,
+                                samples: f.pcm.samples().to_vec(),
+                            })
+                            .collect(),
+                    },
+                )
+            }
+            _ => Err(Error::malformed("call operation mismatch")),
+        }
+    }
+
+    async fn settled(
+        &mut self,
+        op: OperationId,
+        then: Then,
+        id: OutboxId,
+        result: Result<MessageRef>,
+    ) -> Result<Turn> {
+        self.sync().await;
+        match then {
+            Then::Started(space) => {
+                let announcement = match result {
+                    Ok(announcement) => announcement,
+                    Err(error) => {
+                        if error.outcome() == Outcome::TimedOut {
+                            self.give_up_start(space, id).await;
+                        }
+                        return Err(error);
+                    }
+                };
+                if let Some(live) = self.calls.get(&space)
+                    && live.forwarder.is_none()
+                    && let Some(outcome) = &live.held
+                {
+                    return Err(Error::refused(outcome.clone(), "call forwarder"));
+                }
+                let call = self.view(&self.session(announcement).await?);
+                let wake_outcome = self.endpoint().wake_outcome(id).await.map_err(domain)?;
+                done(op, dto::CallStarted { call, wake_outcome })
+            }
+            Then::Joined(announcement) => {
+                result?;
+                let state = self.session(announcement).await?;
+                if !state.call.participants().contains_key(&self.device()) {
+                    return Err(Error::refused(
+                        Outcome::TargetUnavailable,
+                        "the call moved on while this device joined",
+                    ));
+                }
+                done(op, self.view(&state))
+            }
+            Then::Rejoin(announcement) => {
+                result?;
+                self.join(op, announcement).await
+            }
+            Then::Shown(announcement) => {
+                result?;
+                done(op, self.view(&self.session(announcement).await?))
+            }
+            Then::Local(announcement) => done(op, self.view(&self.session(announcement).await?)),
+            Then::SpeakingMode(space) => {
+                let accepted = result?;
+                let policy = self
+                    .endpoint()
+                    .call_speaking_policy(space)
+                    .await
+                    .map_err(domain)?;
+                done(
+                    op,
+                    dto::Committed {
+                        generation: policy.generation,
+                        seq: accepted.seq,
+                    },
+                )
+            }
+            Then::Recorded => {
+                let accepted = result?;
+                let info = self
+                    .endpoint()
+                    .space_info(accepted.space)
+                    .await
+                    .map_err(domain)?;
+                done(
+                    op,
+                    dto::Committed {
+                        generation: info.policy_generation,
+                        seq: accepted.seq,
+                    },
+                )
+            }
+        }
+    }
+
+    /// Starting and joining say something of this device's to the whole space, so they wait for the
+    /// confirmation a message would, and name it as a message's refusal does.
+    async fn held(&self, op: OperationId, space: SpaceId) -> Result<Option<Turn>> {
+        match self.endpoint().call_hold(space).await.map_err(domain)? {
+            Some((outcome, Some(proposal))) => {
+                crate::api::reported(op, outcome, Some(proposal), None)
+                    .map(|refusal| Some(Turn::Done(refusal)))
+            }
+            Some((Outcome::VerificationStale, None)) => Err(Error::refused(
+                Outcome::VerificationStale,
+                "the space requires a more recent comparison with another member",
+            )),
+            Some((outcome, None)) => Err(Error::refused(
+                outcome,
+                "this agent's policy does not accept the space's new members",
+            )),
+            None => Ok(None),
+        }
+    }
+
+    async fn list(&mut self, op: OperationId, input: &dto::PageRequest) -> Result<Turn> {
+        let calls = self
+            .endpoint()
+            .call_sessions()
+            .await
+            .map_err(domain)?
+            .into_iter()
+            .filter(|(space, _)| input.space.is_none_or(|wanted| wanted == *space))
+            .filter_map(|(_, state)| state.ok())
+            .filter(|state| state.call.is_active())
+            .map(|state| self.view(&state))
+            .collect();
+        done(op, crate::ops::thread::page(calls, input)?)
+    }
+
+    /// Bind the forwarder and announce the call with its address. The forwarder is handed the
+    /// call once the sequencer accepted it, however long that takes.
+    async fn start(&mut self, input: dto::CallStartRequest) -> Result<Turn> {
+        let bandwidth = self.bandwidth()?;
+        let bind_ip = self.bind_ip()?;
+        if self.starting.contains_key(&input.space) {
+            return Err(Error::refused(
+                Outcome::CasConflict,
+                "a call of this device is already waiting for the sequencer",
+            ));
+        }
+        self.sync().await;
+        let running = self.running(input.space).await?;
+        if let Some(state) = running {
+            return Err(self.occupied(&state).await);
+        }
+        let mut forwarder = self.component("rtk-forwarder").await?;
+        let bound = forwarder
+            .control(Control::BindForwarder {
+                bind: (bind_ip, 0).into(),
+            })
+            .await;
+        let queued = match bound {
+            Ok(Response::Ready { local, .. }) => self
+                .endpoint()
+                .call_start(
+                    input.space,
+                    input.thread,
+                    CallCommand::Start {
+                        id: nonce(),
+                        forwarder: local,
+                        bandwidth,
+                        mode: mode(input.hidden_speaking),
+                    },
+                    input.wake,
+                    input.wake_targets.into_iter().collect(),
+                )
+                .await
+                .map(|id| (id, local))
+                .map_err(domain),
+            Ok(_) => Err(Error::malformed("forwarder ready")),
+            Err(error) => Err(domain(error)),
+        };
+        match queued {
+            Ok((id, local)) => {
+                self.starting.insert(
+                    input.space,
+                    Starting {
+                        forwarder,
+                        local,
+                        id,
+                        given_up: false,
+                    },
+                );
+                self.flush().await;
+                Ok(Turn::Wait {
+                    id,
+                    then: Then::Started(input.space),
+                })
+            }
+            Err(error) => {
+                let _ = forwarder.stop().await;
+                Err(error)
+            }
+        }
+    }
+    /// The caller was told that the call did not start, so it must not ring when the sequencer is
+    /// reached again. A start the sequencer may have already is ended as soon as it says so.
+    async fn give_up_start(&mut self, space: SpaceId, id: OutboxId) {
+        let withdrawn = self.endpoint().withdraw_call_start(id).await;
+        let Some(starting) = self.starting.get_mut(&space).filter(|held| held.id == id) else {
+            return;
+        };
+        starting.given_up = true;
+        if withdrawn.is_ok_and(|withdrawn| withdrawn)
+            && let Some(starting) = self.starting.remove(&space)
+        {
+            let _ = starting.forwarder.stop().await;
+        }
+    }
+    /// The call running in `space`, if there is one.
+    async fn running(&self, space: SpaceId) -> Result<Option<CallSession>> {
+        Ok(self
+            .endpoint()
+            .call_sessions()
+            .await
+            .map_err(domain)?
+            .into_iter()
+            .find(|(at, _)| *at == space)
+            .and_then(|(_, state)| state.ok())
+            .filter(|state| state.call.is_active()))
+    }
+    /// Refuse a start while another call runs. One whose starter may be gone is asked about, and
+    /// ends by itself when nobody answers, so that a later start finds the space free.
+    async fn occupied(&mut self, state: &CallSession) -> Error {
+        if state.call.owner() != self.device() && self.give_up(state).await.is_ok() {
+            return Error::refused(
+                Outcome::CasConflict,
+                "a call is running here (call.list): join it, or start again in half a minute if its starter does not answer",
+            );
+        }
+        Error::refused(
+            Outcome::CasConflict,
+            "a call is already running in this space (call.list)",
+        )
+    }
+    /// Ask the starter whether it still serves the call, and end the call if it does not answer.
+    async fn give_up(&mut self, state: &CallSession) -> Result<()> {
+        let mut live = self.take(state).await;
+        let asked = if state.checked.is_some() {
+            Ok(())
+        } else {
+            let check = CallCommand::Check {
+                announcement: state.announcement,
+            };
+            self.tell(&mut live.check, state, check).await
+        };
+        if asked.is_ok() {
+            live.ending = true;
+            live.asked = Some(self.endpoint().now());
+        }
+        self.calls.insert(state.call.space(), live);
+        asked
+    }
+    /// What this daemon has of the call, out of the map while it is worked on.
+    async fn take(&mut self, state: &CallSession) -> LiveCall {
+        match self.calls.remove(&state.call.space()) {
+            Some(live) if live.call == state.call.id() => live,
+            Some(mut stale) => {
+                stale.stop().await;
+                LiveCall::new(state.call.id())
+            }
+            None => LiveCall::new(state.call.id()),
+        }
+    }
+
+    async fn join(&mut self, op: OperationId, announcement: MessageRef) -> Result<Turn> {
+        let state = self.session(announcement).await?;
+        if !state.call.is_active() {
+            return Err(Error::refused(Outcome::TargetUnavailable, "call has ended"));
+        }
+        // Joins above the participant cap are refused, never absorbed by changing the mode:
+        // the cap is announced with the call and each endpoint checks it against its own
+        // measured downlink.
+        if self.bandwidth()?.participant_cap().map_err(domain)? < state.call.cap() {
+            return Err(Error::refused(
+                Outcome::Overloaded,
+                "the call's participant cap exceeds this endpoint's measured downlink",
+            ));
+        }
+        let bind_ip = self.bind_ip()?;
+        let forwarder = state.forwarder.ip();
+        if forwarder.is_loopback() != bind_ip.is_loopback()
+            || forwarder.is_ipv4() != bind_ip.is_ipv4()
+        {
+            return Err(Error::refused(
+                Outcome::TargetUnavailable,
+                "calls.bind_ip cannot reach the call's forwarder: one of them is loopback, or their address families differ",
+            ));
+        }
+        let mine = state.call.participants().get(&self.device()).copied();
+        let mut live = self.take(&state).await;
+        // Media that is up, or still coming up, serves this participation; media that has lost
+        // the forwarder is negotiated afresh.
+        let now = self.endpoint().now();
+        let serving = live.media.as_mut().is_some_and(|media| {
+            !media.component.has_exited()
+                && Some(media.stream) == mine
+                && media
+                    .lost
+                    .is_none_or(|since| now.saturating_since(since) < LOST)
+        });
+        if serving {
+            self.calls.insert(announcement.space, live);
+            return done(op, self.view(&state));
+        }
+        live.stop_media().await;
+        live.ending = false;
+        if mine.is_some() {
+            let leave = CallCommand::Leave { announcement };
+            let told = self.tell(&mut live.leave, &state, leave).await;
+            let id = live.leave.as_ref().and_then(|tell| tell.id);
+            self.calls.insert(announcement.space, live);
+            told?;
+            return match id {
+                Some(id) => Ok(Turn::Wait {
+                    id,
+                    then: Then::Rejoin(announcement),
+                }),
+                None => Err(Error::refused(
+                    Outcome::TimedOut,
+                    "the earlier participation is still being withdrawn",
+                )),
+            };
+        }
+        let negotiated = self.negotiate(&state, bind_ip).await;
+        let joined = negotiated.map(|(media, id)| {
+            live.media = Some(media);
+            id
+        });
+        self.calls.insert(announcement.space, live);
+        Ok(Turn::Wait {
+            id: joined?,
+            then: Then::Joined(announcement),
+        })
+    }
+    /// Start a media process for the call and queue the Join that carries its offer.
+    async fn negotiate(&self, state: &CallSession, bind_ip: IpAddr) -> Result<(Media, OutboxId)> {
+        let keys = self
+            .endpoint()
+            .prepare_call_media(state.announcement)
+            .await
+            .map_err(domain)?;
+        let (stream, epoch) = (keys.context().stream, keys.context().epoch);
+        let mut component = self.component("rtk-calls-media").await?;
+        let queued = async {
+            component
+                .request(Command::InstallEpoch(keys))
+                .await
+                .map_err(domain)?;
+            let Response::Ready {
+                offer: Some(offer), ..
+            } = component
+                .control(Control::StartMedia {
+                    bind: (bind_ip, 0).into(),
+                    forwarder: state.forwarder,
+                    cap: state.call.cap(),
+                    mode: state.call.mode(),
+                })
+                .await
+                .map_err(domain)?
+            else {
+                return Err(Error::malformed("media ready"));
+            };
+            let join = CallCommand::Join {
+                announcement: state.announcement,
+                epoch,
+                stream,
+                offer: Sdp::new(offer).map_err(domain)?,
+            };
+            self.queue(state, join).await
+        }
+        .await;
+        match queued {
+            Ok(id) => Ok((
+                Media {
+                    component,
+                    stream,
+                    epoch,
+                    joining: Some(id),
+                    answered: false,
+                    silenced: false,
+                    recording: None,
+                    connected: false,
+                    lost: None,
+                    told: None,
+                },
+                id,
+            )),
+            Err(error) => {
+                let _ = component.stop().await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn leave(&mut self, op: OperationId, announcement: MessageRef) -> Result<Turn> {
+        let state = self.session(announcement).await?;
+        let mut live = self.take(&state).await;
+        let had_media = live.media.is_some();
+        live.stop_media().await;
+        live.quiet = false;
+        live.ending = false;
+        let participant = state.call.participants().contains_key(&self.device());
+        if participant {
+            let leave = CallCommand::Leave { announcement };
+            // Told now or later: this device has left either way.
+            let _ = self.tell(&mut live.leave, &state, leave).await;
+        }
+        let id = live.leave.as_ref().and_then(|tell| tell.id);
+        self.calls.insert(announcement.space, live);
+        match id {
+            Some(id) => Ok(Turn::Wait {
+                id,
+                then: Then::Local(announcement),
+            }),
+            None if participant || had_media => done(op, self.view(&state)),
+            None => Err(Error::denied("this device is not in the call")),
+        }
+    }
+
+    async fn end(&mut self, op: OperationId, announcement: MessageRef) -> Result<Turn> {
+        let state = self.session(announcement).await?;
+        if !state.call.is_active() {
+            return Err(Error::refused(Outcome::TargetUnavailable, "call has ended"));
+        }
+        let end = CallCommand::End { announcement };
+        if state.call.owner() == self.device() {
+            // Without its forwarder the call is over, whenever the others hear of it.
+            let mut live = self.take(&state).await;
+            live.stop().await;
+            let _ = self.tell(&mut live.end, &state, end).await;
+            let id = live.end.as_ref().and_then(|tell| tell.id);
+            self.calls.insert(announcement.space, live);
+            return match id {
+                Some(id) => Ok(Turn::Wait {
+                    id,
+                    then: Then::Local(announcement),
+                }),
+                None => done(op, self.view(&state)),
+            };
+        }
+        match self.queue(&state, end).await {
+            Ok(id) => {
+                let mut live = self.take(&state).await;
+                live.stop_media().await;
+                self.calls.insert(announcement.space, live);
+                Ok(Turn::Wait {
+                    id,
+                    then: Then::Shown(announcement),
+                })
+            }
+            Err(error)
+                if error.outcome() == Outcome::PolicyDenied
+                    && self.give_up(&state).await.is_ok() =>
+            {
+                Err(Error::denied(
+                    "only the starter or a space administrator ends a call that is served; the starter was asked, and the call ends in half a minute if it does not answer",
+                ))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn mute(&mut self, op: OperationId, input: dto::CallControlRequest) -> Result<Turn> {
+        let announcement = input.announcement;
+        let state = self.session(announcement).await?;
+        let command = CallCommand::Mute {
+            announcement,
+            device: input.device,
+            muted: input.muted,
+        };
+        if input.device != self.device() {
+            let id = self.queue(&state, command).await?;
+            return Ok(Turn::Wait {
+                id,
+                then: Then::Shown(announcement),
+            });
+        }
+        let mut live = self.take(&state).await;
+        let shown = state.muted.contains(&input.device);
+        let result = if live.media.is_none() {
+            Err(Error::denied("this device is not in the call"))
+        } else if input.muted {
+            live.quiet = true;
+            if let Some(media) = live.media.as_mut()
+                && silence(media, true).await.is_err()
+            {
+                // A process that cannot be told to be quiet does not get to keep talking.
+                live.stop_media().await;
+            }
+            if !shown {
+                let _ = self.tell(&mut live.mute, &state, command).await;
+            }
+            let told = live.mute.as_ref().and_then(|tell| tell.id);
+            Ok(told.map(|id| (id, Then::Local(announcement))))
+        } else {
+            let told = live.mute.take().is_some();
+            live.quiet = false;
+            if shown || told {
+                self.queue(&state, command)
+                    .await
+                    .map(|id| Some((id, Then::Shown(announcement))))
+            } else {
+                Ok(None)
+            }
+        };
+        self.calls.insert(announcement.space, live);
+        match result? {
+            Some((id, then)) => Ok(Turn::Wait { id, then }),
+            None => {
+                self.sync().await;
+                done(op, self.view(&self.session(announcement).await?))
+            }
+        }
+    }
+
+    /// The call with what this device has not been able to tell the others.
+    fn view(&self, state: &CallSession) -> dto::CallView {
+        dto::CallView {
+            announcement: state.announcement,
+            thread: state.thread,
+            starter: state.call.owner(),
+            participants: state.call.participants().keys().copied().collect(),
+            muted: state.muted.iter().copied().collect(),
+            recorders: state.recordings.keys().copied().collect(),
+            phones: state
+                .phones
+                .iter()
+                .map(|(device, phone)| dto::CallPhone {
+                    device: *device,
+                    caller: phone.caller.clone(),
+                    heard_by: phone.heard_by.clone(),
+                })
+                .collect(),
+            active: state.call.is_active(),
+            hidden_speaking: state.call.mode() == SpeakingMode::Hidden,
+            assurance: state.assurance(),
+            awaiting: self
+                .calls
+                .get(&state.call.space())
+                .filter(|live| live.call == state.call.id())
+                .and_then(LiveCall::awaiting),
+        }
+    }
+
+    /// The live media of a call this device is in, for audio, and whether it is heard now. Media
+    /// that may no longer be in the call stops here, not at the next pass.
+    async fn media(&mut self, announcement: MessageRef) -> Result<(&mut Media, dto::CallVoice)> {
+        let absent = || Error::refused(Outcome::TargetUnavailable, "media is not joined");
+        let standing = self
+            .endpoint()
+            .call_standing(announcement)
+            .await
+            .map_err(domain)?;
+        let live = self.calls.get_mut(&announcement.space).ok_or_else(absent)?;
+        match &standing {
+            CallStanding::Out(_) if live.media.as_ref().is_some_and(|m| m.joining.is_some()) => {
+                return Err(absent());
+            }
+            CallStanding::Stopped(outcome) => {
+                live.stop().await;
+                return Err(Error::refused(
+                    outcome.clone(),
+                    "the space accepts no sends",
+                ));
+            }
+            CallStanding::Out(outcome) => {
+                live.stop_media().await;
+                return Err(Error::refused(outcome.clone(), "media is not joined"));
+            }
+            _ => {}
+        }
+        let voice = voice(&standing, live.quiet);
+        let media = live.media.as_mut().ok_or_else(absent)?;
+        // Whether a telephone's voice may go on is decided with each turn of its own exchange.
+        if voice != dto::CallVoice::Sending || media.told.is_none() {
+            silence(media, voice != dto::CallVoice::Sending).await?;
+        }
+        Ok((media, voice))
+    }
+
+    async fn status(&mut self, op: OperationId, announcement: MessageRef) -> Result<Turn> {
+        self.sync().await;
+        let state = self.session(announcement).await?;
+        let standing = self
+            .endpoint()
+            .call_standing(announcement)
+            .await
+            .map_err(domain)?;
+        let call = self.view(&state);
+        let mut connected = false;
+        let mut held = match &standing {
+            CallStanding::Stopped(outcome) => Some(outcome.clone()),
+            CallStanding::Speaking | CallStanding::Muted | CallStanding::Listening { .. } => {
+                Some(Outcome::TargetUnavailable)
+            }
+            CallStanding::Out(_) => None,
+        };
+        let mut heard = dto::CallVoice::Absent;
+        let mut recording_frames = 0;
+        let mut recording_directory = None;
+        if let Some(live) = self
+            .calls
+            .get_mut(&announcement.space)
+            .filter(|live| live.call == state.call.id())
+        {
+            if live.media.is_some() || live.held.is_some() {
+                held = live.held.clone();
+            }
+            if let Some(media) = live.media.as_mut() {
+                connected = media.connected;
+                heard = voice(&standing, live.quiet);
+                // Keys behind the call's epoch are stale until the pass installs the next.
+                if media.epoch != state.call.epoch() {
+                    held = held.or(Some(Outcome::EpochStale));
+                }
+                if let Some(ledger) = media.recording {
+                    recording_directory =
+                        Some(recording_directory_of(&self.recording_root, ledger));
+                    match media.component.control(Control::RecordingStatus).await {
+                        Ok(Response::Recording { frames }) => recording_frames = frames,
+                        Ok(_) => held = Some(Outcome::Failed),
+                        Err(error) => held = Some(error.outcome()),
+                    }
+                }
+            }
+        }
+        let policy = self
+            .endpoint()
+            .call_speaking_policy(announcement.space)
+            .await
+            .map_err(domain)?;
+        done(
+            op,
+            dto::CallMediaView {
+                call,
+                connected,
+                held,
+                voice: heard,
+                participant_cap: u32::try_from(state.call.cap()).unwrap_or(u32::MAX),
+                speaking_policy_generation: policy.generation,
+                recording_directory,
+                recording_frames,
+            },
+        )
+    }
+
+    /// One reconcile pass over every call this device knows. A fault stays with its call.
+    async fn sync(&mut self) {
+        // What the sequencer has answered is read before the calls are, so that they show it.
+        self.serve_started().await;
+        for live in self.calls.values_mut() {
+            if let Some(media) = live.media.as_mut()
+                && let Some(id) = media.joining
+                && !matches!(
+                    self.runtime.endpoint().outbox_status(id).await,
+                    Ok(OutboxStatus::Queued | OutboxStatus::Held(_))
+                )
+            {
+                media.joining = None;
+            }
+        }
+        let sessions = match self.endpoint().call_sessions().await {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                tracing::warn!(outcome = %error.outcome(), "call state pass held");
+                return;
+            }
+        };
+        let mut seen = Vec::new();
+        for (space, state) in sessions {
+            seen.push(space);
+            let Ok(state) = state else {
+                if let Some(mut live) = self.calls.remove(&space) {
+                    live.stop().await;
+                }
+                continue;
+            };
+            let mut live = self.take(&state).await;
+            if !state.call.is_active() {
+                live.stop().await;
+                continue;
+            }
+            let own = self.device();
+            if !live.concerns()
+                && state.call.owner() != own
+                && !state.call.participants().contains_key(&own)
+            {
+                continue;
+            }
+            let result = self.reconcile(&state, &mut live).await;
+            let held = result.err().map(|error| error.outcome());
+            if held != live.held {
+                if let Some(outcome) = &held {
+                    tracing::warn!(%space, %outcome, "call media held");
+                }
+                live.held = held;
+            }
+            if live.concerns() {
+                self.calls.insert(space, live);
+            }
+        }
+        // A space whose call record is gone has nothing left to serve.
+        let gone: Vec<SpaceId> = self
+            .calls
+            .keys()
+            .filter(|space| !seen.contains(space))
+            .copied()
+            .collect();
+        for space in gone {
+            if let Some(mut live) = self.calls.remove(&space) {
+                live.stop().await;
+            }
+        }
+    }
+
+    /// Hand each waiting forwarder the call the sequencer accepted for it.
+    async fn serve_started(&mut self) {
+        for space in self.starting.keys().copied().collect::<Vec<_>>() {
+            let Some(id) = self.starting.get(&space).map(|starting| starting.id) else {
+                continue;
+            };
+            let status = self.endpoint().outbox_status(id).await;
+            if matches!(status, Ok(OutboxStatus::Queued | OutboxStatus::Held(_))) {
+                continue;
+            }
+            let Some(mut starting) = self.starting.remove(&space) else {
+                continue;
+            };
+            if starting.given_up {
+                // The pass ends a call of this device's that has no forwarder.
+                let _ = starting.forwarder.stop().await;
+                continue;
+            }
+            let served = async {
+                let announcement = self.endpoint().sent_ref(id).await.map_err(domain)?;
+                let state = self.session(announcement).await?;
+                starting
+                    .forwarder
+                    .control(Control::StartForwarder {
+                        bind: starting.local,
+                        call: state.call.clone(),
+                    })
+                    .await
+                    .map_err(domain)?;
+                Ok::<_, Error>(state)
+            }
+            .await;
+            match served {
+                Ok(state) => {
+                    let mut live = self.take(&state).await;
+                    live.forwarder = Some(starting.forwarder);
+                    self.calls.insert(space, live);
+                }
+                // Refused, or announced and not to be served: the pass ends a call of this
+                // device's that has no forwarder.
+                Err(error) => {
+                    tracing::warn!(%space, outcome = %error.outcome(), "call not served");
+                    let _ = starting.forwarder.stop().await;
+                }
+            }
+        }
+    }
+
+    /// One pass over one call. Each step is its own fault domain: a step that fails is held
+    /// and the others still run, so one participant's bad negotiation can never keep this
+    /// device's media from the current epoch.
+    async fn reconcile(&self, state: &CallSession, live: &mut LiveCall) -> Result<()> {
+        tracing::debug!(space = %state.call.space(), "call pass");
+        let own = self.device();
+        let mine = state.call.participants().get(&own).copied();
+        let mut held = None;
+        // A media process outlives neither its participation nor its mode, nor itself. One whose
+        // Join the sequencer has not answered yet is no participant and does not send.
+        if live.media.as_mut().is_some_and(|media| {
+            media.component.has_exited() || (media.joining.is_none() && Some(media.stream) != mine)
+        }) {
+            live.stop_media().await;
+        }
+        if live.forwarder.as_mut().is_some_and(Component::has_exited) {
+            live.stop().await;
+        }
+        // The current epoch's keys come before anything else and fail closed: a process on
+        // keys behind the group would keep sending under an epoch the group has left, so one
+        // that cannot take the current keys is stopped, not left running. What it may say is
+        // asked after the keys are derived and settled before it gets them: nothing this member
+        // may not send yet is ever said to an audience that grew.
+        let joined = live.media.as_ref().filter(|media| media.joining.is_none());
+        let keys = match joined {
+            Some(media) if media.epoch != state.call.epoch() => Some(
+                self.endpoint()
+                    .call_epoch_keys(state.announcement)
+                    .await
+                    .map_err(domain),
+            ),
+            _ => None,
+        };
+        let standing = self
+            .endpoint()
+            .call_standing(state.announcement)
+            .await
+            .map_err(domain)?;
+        match &standing {
+            CallStanding::Stopped(outcome) => {
+                live.stop().await;
+                return Err(Error::refused(
+                    outcome.clone(),
+                    "the space accepts no sends",
+                ));
+            }
+            CallStanding::Out(_) if joined_media(live).is_some() => live.stop_media().await,
+            _ => {}
+        }
+        let quiet = voice(&standing, live.quiet) != dto::CallVoice::Sending;
+        if let Some(media) = joined_media(live)
+            && let Err(error) = async {
+                let quiet = quiet || media.withheld(state);
+                silence(media, quiet).await?;
+                match keys {
+                    Some(keys) => install_epoch(state, media, keys?).await,
+                    None => Ok(()),
+                }
+            }
+            .await
+        {
+            live.stop_media().await;
+            hold(&mut held, error);
+        }
+        // Participation without media, or a call whose forwarder lived in a daemon that is
+        // gone, cannot be served: withdraw it, for as long as the call still shows it.
+        if mine.is_some() && live.media.is_none() {
+            let leave = CallCommand::Leave {
+                announcement: state.announcement,
+            };
+            keep(&mut held, self.tell(&mut live.leave, state, leave).await);
+        } else {
+            live.leave = None;
+        }
+        if live.quiet && live.media.is_some() && mine.is_some() && !state.muted.contains(&own) {
+            let mute = CallCommand::Mute {
+                announcement: state.announcement,
+                device: own,
+                muted: true,
+            };
+            keep(&mut held, self.tell(&mut live.mute, state, mute).await);
+        } else {
+            live.mute = None;
+        }
+        if state.call.owner() == own && live.forwarder.is_none() {
+            let end = CallCommand::End {
+                announcement: state.announcement,
+            };
+            keep(&mut held, self.tell(&mut live.end, state, end).await);
+            return held.map_or(Ok(()), Err);
+        }
+        if live.forwarder.is_some() {
+            keep(&mut held, self.reconcile_forwarder(state, live).await);
+        }
+        if let Some(media) = joined_media(live) {
+            keep(&mut held, self.reconcile_media(state, media).await);
+        }
+        if state.call.owner() != own {
+            keep(&mut held, self.reconcile_starter(state, live).await);
+        } else if joined_media(live).is_some_and(|media| self.is_lost(media)) {
+            hold(&mut held, unreachable());
+        }
+        held.map_or(Ok(()), Err)
+    }
+
+    fn is_lost(&self, media: &Media) -> bool {
+        media
+            .lost
+            .is_some_and(|since| self.endpoint().now().saturating_since(since) >= LOST)
+    }
+
+    /// A call whose starter is gone is given up: when this device's media stays unconnected, or
+    /// whoever uses it wants the call ended, the starter is asked, and a question it leaves
+    /// unanswered ends the call.
+    async fn reconcile_starter(&self, state: &CallSession, live: &mut LiveCall) -> Result<()> {
+        let lost = joined_media(live).is_some_and(|media| self.is_lost(media));
+        let now = self.endpoint().now();
+        let mut held = lost.then(unreachable);
+        match state.checked {
+            Some(_) => live.check = None,
+            // It answered: it serves the call, and only it or an administrator ends it.
+            None if live.asked.is_some() && live.check.is_none() => live.ending = false,
+            None => {}
+        }
+        if state.abandoned(now) && (lost || live.ending) {
+            let end = CallCommand::End {
+                announcement: state.announcement,
+            };
+            keep(&mut held, self.tell(&mut live.end, state, end).await);
+        } else {
+            live.end = None;
+        }
+        let asking = live.check.is_some()
+            || live
+                .asked
+                .is_none_or(|asked| now.saturating_since(asked) >= ASK_AGAIN);
+        if (lost || live.ending) && state.checked.is_none() && asking {
+            let check = CallCommand::Check {
+                announcement: state.announcement,
+            };
+            live.asked = Some(now);
+            keep(&mut held, self.tell(&mut live.check, state, check).await);
+        }
+        held.map_or(Ok(()), Err)
+    }
+
+    /// The forwarder follows the call snapshot and answers each new offer once. An offer it
+    /// refuses is that participant's failure alone: the others are still answered, and the
+    /// pass reports the refusal on the call.
+    async fn reconcile_forwarder(&self, state: &CallSession, live: &mut LiveCall) -> Result<()> {
+        tracing::debug!(space = %state.call.space(), "call negotiation");
+        let forwarder = live
+            .forwarder
+            .as_mut()
+            .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "forwarder stopped"))?;
+        forwarder
+            .control(Control::SyncCall(state.call.clone()))
+            .await
+            .map_err(domain)?;
+        let mut held = None;
+        if self
+            .endpoint()
+            .call_needs_serving(state.announcement)
+            .await
+            .map_err(domain)?
+        {
+            let serving = CallCommand::Serving {
+                announcement: state.announcement,
+            };
+            keep(
+                &mut held,
+                self.tell(&mut live.serving, state, serving).await,
+            );
+        } else {
+            live.serving = None;
+        }
+        let participants = state.call.participants();
+        live.negotiated
+            .retain(|d, n| participants.get(d) == Some(&n.stream));
+        for (device, offer) in &state.offers {
+            let Some(stream) = participants.get(device).copied() else {
+                continue;
+            };
+            if live.negotiated.contains_key(device) {
+                continue;
+            }
+            let answered = forwarder
+                .control(Control::Join {
+                    call: state.call.clone(),
+                    device: *device,
+                    offer: offer.as_str().to_owned(),
+                })
+                .await;
+            let answer = match answered {
+                Ok(Response::Answer(sdp)) => Sdp::new(sdp).map_err(domain),
+                Ok(_) => Err(Error::malformed("forwarder answer")),
+                Err(error) => Err(domain(error)),
+            };
+            match answer {
+                Ok(answer) => {
+                    live.negotiated.insert(
+                        *device,
+                        Negotiated {
+                            stream,
+                            answer,
+                            tell: None,
+                        },
+                    );
+                }
+                Err(error) => hold(&mut held, error),
+            }
+        }
+        for (device, negotiated) in &mut live.negotiated {
+            if state.answers.get(device) == Some(&negotiated.answer) {
+                negotiated.tell = None;
+                continue;
+            }
+            let answer = CallCommand::Answer {
+                announcement: state.announcement,
+                device: *device,
+                stream: negotiated.stream,
+                sdp: negotiated.answer.clone(),
+            };
+            keep(
+                &mut held,
+                self.tell(&mut negotiated.tell, state, answer).await,
+            );
+        }
+        held.map_or(Ok(()), Err)
+    }
+
+    async fn reconcile_media(&self, state: &CallSession, media: &mut Media) -> Result<()> {
+        let own = self.device();
+        if !media.answered
+            && let Some(sdp) = state.answers.get(&own)
+        {
+            rtk_env::failpoint!("calls.answer").map_err(domain)?;
+            media
+                .component
+                .control(Control::AcceptAnswer {
+                    sdp: sdp.as_str().to_owned(),
+                })
+                .await
+                .map_err(domain)?;
+            media.answered = true;
+        }
+        // The sink opens only once the recording is sequenced: declared, ledgered, announced.
+        if let Some(ledger) = state.recordings.get(&own).copied()
+            && media.recording != Some(ledger)
+            && self
+                .endpoint()
+                .call_recording_ledgered(state.call.space(), ledger)
+                .await
+                .map_err(domain)?
+        {
+            media
+                .component
+                .control(Control::StartRecording {
+                    directory: PathBuf::from(recording_directory_of(&self.recording_root, ledger)),
+                })
+                .await
+                .map_err(domain)?;
+            media.recording = Some(ledger);
+        }
+        let Response::Stats(stats) = media
+            .component
+            .control(Control::Stats)
+            .await
+            .map_err(domain)?
+        else {
+            return Err(Error::malformed("media statistics"));
+        };
+        media.connected = stats.connected;
+        media.lost = if stats.connected {
+            None
+        } else {
+            media.lost.or_else(|| Some(self.endpoint().now()))
+        };
+        Ok(())
+    }
+
+    /// The daemon stops: every process stops first, and the others are told while that is still
+    /// possible. What the sequencer does not take now it gets from the outbox next time.
+    async fn farewell(&mut self) {
+        for (_, mut live) in std::mem::take(&mut self.calls) {
+            live.stop().await;
+        }
+        for (_, starting) in std::mem::take(&mut self.starting) {
+            let _ = starting.forwarder.stop().await;
+        }
+        let own = self.device();
+        let mut told = Vec::new();
+        for (_, state) in self.endpoint().call_sessions().await.unwrap_or_default() {
+            let Ok(state) = state else { continue };
+            if !state.call.is_active() {
+                continue;
+            }
+            let announcement = state.announcement;
+            let command = if state.call.owner() == own {
+                CallCommand::End { announcement }
+            } else if state.call.participants().contains_key(&own) {
+                CallCommand::Leave { announcement }
+            } else {
+                continue;
+            };
+            told.extend(self.queue(&state, command).await.ok());
+        }
+        if let Ok(client) = self.runtime.sequencer().await {
+            let _ = tokio::time::timeout(FAREWELL, async {
+                for id in told {
+                    let _ = client.wait_accepted(id, FAREWELL).await;
+                }
+            })
+            .await;
+        }
+    }
+}
+
+fn done<T: serde::Serialize>(op: OperationId, result: T) -> Result<Turn> {
+    crate::api::completed(op, result).map(Turn::Done)
+}
+fn unreachable() -> Error {
+    Error::refused(
+        Outcome::TargetUnavailable,
+        "the call's forwarder does not answer",
+    )
+}
+/// The media process of a participation the call shows.
+fn joined_media(live: &mut LiveCall) -> Option<&mut Media> {
+    live.media.as_mut().filter(|media| media.joining.is_none())
+}
+/// Whether a participant is heard, by where it stands and whether it muted itself.
+fn voice(standing: &CallStanding, quiet: bool) -> dto::CallVoice {
+    match standing {
+        CallStanding::Out(_) | CallStanding::Stopped(_) => dto::CallVoice::Absent,
+        CallStanding::Listening { outcome, proposal } => dto::CallVoice::Held {
+            outcome: outcome.clone(),
+            proposal: *proposal,
+        },
+        CallStanding::Muted => dto::CallVoice::Muted,
+        CallStanding::Speaking if quiet => dto::CallVoice::Muted,
+        CallStanding::Speaking => dto::CallVoice::Sending,
+    }
+}
+/// Hidden mode keeps sending encoded silence, so going quiet changes nothing the forwarder sees.
+async fn silence(media: &mut Media, quiet: bool) -> Result<()> {
+    if media.silenced != quiet {
+        media
+            .component
+            .control(Control::SetMuted(quiet))
+            .await
+            .map_err(domain)?;
+        media.silenced = quiet;
+    }
+    Ok(())
+}
+/// Hand the media process the exporter keys of the call's current epoch.
+async fn install_epoch(
+    state: &CallSession,
+    media: &mut Media,
+    keys: rtk_calls::keys::EpochKeys,
+) -> Result<()> {
+    let epoch = keys.context().epoch;
+    media
+        .component
+        .request(Command::InstallEpoch(keys))
+        .await
+        .map_err(domain)?;
+    media.epoch = epoch;
+    tracing::debug!(space = %state.call.space(), epoch, "call epoch keys installed");
+    Ok(())
+}
+
+/// Remember the first fault of a pass; later ones do not replace it.
+fn hold(held: &mut Option<Error>, error: Error) {
+    held.get_or_insert(error);
+}
+fn keep(held: &mut Option<Error>, result: Result<()>) {
+    if let Err(error) = result {
+        hold(held, error);
+    }
+}
+
+fn recording_directory_of(root: &std::path::Path, ledger: rtk_proto::LedgerId) -> String {
+    root.join(data_encoding::HEXLOWER.encode(ledger.as_bytes()))
+        .to_string_lossy()
+        .into_owned()
+}

@@ -41,6 +41,7 @@ fn messaging_references_attachments_and_domain_requests_round_trip() {
         text: "hello @member".into(),
         idempotency_key: RequestId::from_bytes([4; 16]),
         reply_to: Some(message),
+        automatic: None,
         quote: Some(QuoteInput {
             excerpt: rtk_proto::Excerpt::Text("hello".into()),
         }),
@@ -49,6 +50,7 @@ fn messaging_references_attachments_and_domain_requests_round_trip() {
             start: 6,
             end: 13,
         }],
+        role_mentions: vec![],
         refs: vec![],
         attachments: vec![],
         wake: WakeLevel::Normal,
@@ -134,7 +136,18 @@ fn secret_ingestion_transports_metadata_only_and_rejects_noncanonical_records() 
     };
     let record = metadata;
     assert_request(Request::SecretPut(SecretPutRequest {
+        source: Default::default(),
         metadata: record.clone(),
+        generate: None,
+        exchange: None,
+        rotates: None,
+    }));
+    assert_request(Request::SecretPut(SecretPutRequest {
+        source: Default::default(),
+        metadata: record.clone(),
+        generate: Some(SecretGenerateInput::Token { bytes: 32 }),
+        exchange: None,
+        rotates: None,
     }));
     let mut value = json!({"metadata":record});
     value["value"] = json!("must never reach this endpoint");
@@ -209,6 +222,7 @@ fn preflight_reports_unknown_consent_and_full_template_policy() {
         approval_required: true,
         ceremony_required: true,
         unavailable: vec![],
+        andons: vec![],
         template_policy: Some(rtk_policy::SpaceTemplate::Team.policy()),
     };
     let response = ops::Preflight::response(Reply::Completed { result }).unwrap();
@@ -302,4 +316,72 @@ proptest::proptest! {
     fn foreign_record_parser_is_total(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..4096)) {
         let _ = Rce::<rtk_proto::IngestRequest>::from_bytes(bytes);
     }
+}
+
+/// The request bodies of `link.create`, `link.open`, `link.post` and `paste` before the private
+/// handoffs and the drop box quota were added decode unchanged, and a reply without them
+/// decodes as one that carries no handoff.
+#[test]
+fn link_requests_and_views_of_the_earlier_layout_still_decode() {
+    let id =
+        |byte: u8| serde_json::to_value(LinkId::from_bytes([byte; 16])).expect("an ID serializes");
+    let space = serde_json::to_value(SpaceId::from_bytes([2; 16])).unwrap();
+    let message = serde_json::to_value(message_ref()).unwrap();
+    let create = json!({
+        "shortener": null, "space": space, "level": "L1", "verb": "view", "mode": "repeatable",
+        "messages": [message], "expiry": 1_791_000_000_000_u64, "rights": [],
+        "gateway": null, "approval": null,
+    });
+    let create: LinkCreateRequest = serde_json::from_value(create).unwrap();
+    assert!(create.passphrase_transfer.is_none() && create.uses.is_none());
+    let open: LinkOpenRequest =
+        serde_json::from_value(json!({"link": id(7), "capability_ref": null})).unwrap();
+    assert!(open.credential_transfer.is_none() && open.passphrase_transfer.is_none());
+    let post: LinkPostRequest = serde_json::from_value(json!({
+        "link": id(7), "ciphertext": "AQID", "idempotency_key": serde_json::to_value(RequestId::from_bytes([9; 16])).unwrap(),
+    }))
+    .unwrap();
+    assert!(post.credential_transfer.is_none() && post.passphrase_transfer.is_none());
+    let view: LinkView = serde_json::from_value(json!({
+        "link": id(7), "level": "L1", "verb": "view", "mode": "repeatable",
+        "public_url": "https://broker.example/l/AB", "expiry": 1_791_000_000_000_u64,
+        "credential_proposal": null, "revoked": false,
+    }))
+    .unwrap();
+    assert!(view.credential_transfer.is_none() && view.credential_size.is_none());
+    // A request that does not use the new fields serializes exactly as it did.
+    assert!(
+        !serde_json::to_string(&create)
+            .unwrap()
+            .contains("passphrase_transfer")
+    );
+}
+
+#[test]
+fn preflight_preserves_each_supported_operation_and_its_arguments() {
+    let requests: serde_json::Value =
+        serde_json::from_str(include_str!("golden/requests.json")).unwrap();
+    for operation in [
+        "message.send",
+        "link.create",
+        "webhook.register",
+        "bridge.attach",
+        "notify.add",
+        "secret.put",
+        "secret.use",
+        "space.create",
+        "template.apply",
+        "request.submit",
+    ] {
+        let mut expected = json!({"operation": operation, "arguments": requests[operation]});
+        let action: PreflightAction = serde_json::from_value(expected.clone()).unwrap();
+        if operation == "request.submit" {
+            // The legacy fixture omits the optional §8.4 evidence flag.
+            expected["arguments"]["independently_reproducible_evidence"] = json!(false);
+        }
+        assert_eq!(json!(action), expected, "{operation}");
+    }
+    let unsupported = json!({"operation": "daemon.status", "arguments": requests["daemon.status"]});
+    assert!(serde_json::from_value::<Request>(unsupported.clone()).is_ok());
+    assert!(serde_json::from_value::<PreflightAction>(unsupported).is_err());
 }

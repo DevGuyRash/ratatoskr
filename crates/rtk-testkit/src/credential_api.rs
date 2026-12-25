@@ -15,28 +15,67 @@ use zeroize::Zeroizing;
 
 struct ApiState {
     expected: Zeroizing<Vec<u8>>,
+    workload: Vec<(Zeroizing<Vec<u8>>, AtomicUsize)>,
     authorized: AtomicUsize,
     refused: AtomicUsize,
+    redeemed: AtomicUsize,
+    /// While set, the token endpoint answers 500, also where it issued the credential.
+    loses_tokens: std::sync::atomic::AtomicBool,
+    /// The idempotency key the credential was issued under.
+    issued_under: std::sync::Mutex<Option<String>>,
+    revoked: AtomicUsize,
+    /// The `max_tokens` of every chat completion asked for, in order.
+    completions: std::sync::Mutex<Vec<u64>>,
+    /// While set, an accepted chat completion's answer waits until the test releases it.
+    hold: std::sync::atomic::AtomicBool,
+    accepted: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
+
+/// The one authorization code the token endpoint redeems, once (RFC 6749 §4.1.3).
+pub const AUTHORIZATION_CODE: &str = "e2e-authorization-code";
+/// The client the code was issued to.
+pub const OAUTH_CLIENT: &str = "ratatoskr-e2e";
 pub struct CredentialApi {
     server: HttpsServer,
     state: Arc<ApiState>,
 }
 impl CredentialApi {
     pub async fn start(ca: &TestCa, expected: &[u8]) -> Self {
+        Self::with_bearers(ca, expected, &[]).await
+    }
+
+    /// The W8 handles carry independent values, one per policy and use form.
+    pub async fn with_bearers(ca: &TestCa, expected: &[u8], additional: &[&[u8]]) -> Self {
         let state = Arc::new(ApiState {
+            workload: additional
+                .iter()
+                .map(|value| (Zeroizing::new(value.to_vec()), AtomicUsize::new(0)))
+                .collect(),
             expected: Zeroizing::new(expected.to_vec()),
             authorized: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
+            redeemed: AtomicUsize::new(0),
+            loses_tokens: std::sync::atomic::AtomicBool::new(false),
+            issued_under: std::sync::Mutex::new(None),
+            revoked: AtomicUsize::new(0),
+            completions: std::sync::Mutex::new(Vec::new()),
+            hold: std::sync::atomic::AtomicBool::new(false),
+            accepted: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
         });
         let router = Router::new()
             .route("/resource", get(resource))
+            .route("/resource/workload/{sample}", get(measured_resource))
             .route("/resource/echo", get(echo))
             .route("/resource/named", get(named))
             .route("/resource/reflect", get(reflect))
             .route("/examplebucket/{key}", get(s3_object))
             .route("/v1/orders", post(create_order))
             .route("/v1/orders/{order}", get(get_order))
+            .route("/oauth/token", post(token))
+            .route("/oauth/settle", post(settle))
+            .route("/v1/chat/completions", post(chat_completion))
             .with_state(state.clone());
         Self {
             server: HttpsServer::start(ca, router).await,
@@ -49,26 +88,165 @@ impl CredentialApi {
     pub fn spki(&self) -> [u8; 32] {
         self.server.spki()
     }
+    pub fn additional_counts(&self) -> Vec<usize> {
+        self.state
+            .workload
+            .iter()
+            .map(|(_, n)| n.load(Ordering::SeqCst))
+            .collect()
+    }
     pub fn authorized(&self) -> usize {
         self.state.authorized.load(Ordering::SeqCst)
     }
     pub fn refused(&self) -> usize {
         self.state.refused.load(Ordering::SeqCst)
     }
+    /// The output limit (`max_tokens`) of every chat completion the provider was asked for.
+    pub fn completions(&self) -> Vec<u64> {
+        self.state
+            .completions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+    /// Hold the answer of the next accepted chat completion: the provider has done the work,
+    /// and the caller hears of it only after [`Self::release_completion`].
+    pub fn hold_completion(&self) {
+        self.state.hold.store(true, Ordering::SeqCst);
+    }
+    /// Wait until a held chat completion has been accepted.
+    pub async fn completion_accepted(&self) {
+        self.state.accepted.notified().await;
+    }
+    /// Let the held chat completion answer.
+    pub fn release_completion(&self) {
+        self.state.hold.store(false, Ordering::SeqCst);
+        self.state.release.notify_one();
+    }
+    /// From now on the token endpoint's answers are lost: it issues, and answers 500.
+    pub fn lose_tokens(&self) {
+        self.state.loses_tokens.store(true, Ordering::SeqCst);
+    }
+    /// How many issued credentials were revoked because their exchange was closed.
+    pub fn revoked(&self) -> usize {
+        self.state.revoked.load(Ordering::SeqCst)
+    }
+    /// How many authorization-code redemptions issued a credential.
+    pub fn redeemed(&self) -> usize {
+        self.state.redeemed.load(Ordering::SeqCst)
+    }
+}
+
+/// Prompt tokens every chat completion reports.
+pub const PROMPT_TOKENS: u64 = 12;
+/// Completion tokens a chat completion reports, at most its `max_tokens`.
+pub const COMPLETION_TOKENS: u64 = 5;
+
+/// An OpenAI-style chat completion for the expected bearer key, non-streaming, with usage.
+async fn chat_completion(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Json {
+    let answer = acme(&state, &headers, || {
+        let request: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        let Some(limit) = request["max_tokens"].as_u64() else {
+            return (StatusCode::BAD_REQUEST, "{}".into());
+        };
+        state
+            .completions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(limit);
+        let body = serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": "hello"}}],
+            "usage": {"prompt_tokens": PROMPT_TOKENS, "completion_tokens": COMPLETION_TOKENS.min(limit)}
+        });
+        (StatusCode::OK, body.to_string())
+    });
+    if answer.0 == StatusCode::OK && state.hold.load(Ordering::SeqCst) {
+        state.accepted.notify_one();
+        state.release.notified().await;
+    }
+    answer
+}
+
+/// An OAuth 2.0 token endpoint: [`AUTHORIZATION_CODE`] for [`OAUTH_CLIENT`] is redeemed once,
+/// for the expected value as a bearer access token; every other request is `invalid_grant`.
+async fn token(State(state): State<Arc<ApiState>>, headers: HeaderMap, body: String) -> Json {
+    let json = [(CONTENT_TYPE, "application/json")];
+    let fields: std::collections::BTreeMap<&str, &str> = body
+        .split('&')
+        .filter_map(|field| field.split_once('='))
+        .collect();
+    let valid = fields.get("grant_type") == Some(&"authorization_code")
+        && fields.get("code") == Some(&AUTHORIZATION_CODE)
+        && fields.get("client_id") == Some(&OAUTH_CLIENT);
+    let (Ok(value), true) = (std::str::from_utf8(&state.expected), valid) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            json,
+            "{\"error\":\"invalid_grant\"}".into(),
+        );
+    };
+    if state
+        .redeemed
+        .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            json,
+            "{\"error\":\"invalid_grant\"}".into(),
+        );
+    }
+    *state
+        .issued_under
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = headers
+        .get("idempotency-key")
+        .and_then(|key| key.to_str().ok())
+        .map(str::to_owned);
+    if state.loses_tokens.load(Ordering::SeqCst) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, json, "{}".into());
+    }
+    let body = serde_json::json!({
+        "access_token": value, "token_type": "Bearer", "expires_in": 3600
+    });
+    (StatusCode::OK, json, body.to_string())
+}
+/// The issuer's settlement endpoint (docs/operations.md, "When an exchange ends without an
+/// answer"): it revokes what was issued under the key and says so.
+async fn settle(State(state): State<Arc<ApiState>>, body: String) -> Json {
+    let key = body
+        .split('&')
+        .find_map(|field| field.strip_prefix("idempotency_key="))
+        .unwrap_or_default();
+    let mut issued = state
+        .issued_under
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let credential = if issued.as_deref() == Some(key) {
+        *issued = None;
+        state.revoked.fetch_add(1, Ordering::SeqCst);
+        "revoked"
+    } else {
+        "never-issued"
+    };
+    let body = serde_json::json!({"idempotency_key": key, "credential": credential});
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
 }
 async fn resource(
     State(state): State<Arc<ApiState>>,
     headers: HeaderMap,
 ) -> (StatusCode, &'static str) {
-    if headers
-        .get("authorization")
-        .and_then(|header| header.as_bytes().strip_prefix(b"Bearer "))
-        == Some(state.expected.as_slice())
-    {
-        state.authorized.fetch_add(1, Ordering::SeqCst);
+    if presented(&state, &headers) {
         (StatusCode::OK, "{\"authorized\":true}")
     } else {
-        state.refused.fetch_add(1, Ordering::SeqCst);
         (StatusCode::UNAUTHORIZED, "credential-refused")
     }
 }
@@ -86,16 +264,10 @@ fn acme(
     answer: impl FnOnce() -> (StatusCode, String),
 ) -> Json {
     let json = [(CONTENT_TYPE, "application/json")];
-    if headers
-        .get("authorization")
-        .and_then(|header| header.as_bytes().strip_prefix(b"Bearer "))
-        == Some(state.expected.as_slice())
-    {
-        state.authorized.fetch_add(1, Ordering::SeqCst);
+    if presented(state, headers) {
         let (status, body) = answer();
         (status, json, body)
     } else {
-        state.refused.fetch_add(1, Ordering::SeqCst);
         (
             StatusCode::UNAUTHORIZED,
             json,
@@ -108,12 +280,65 @@ async fn get_order(
     headers: HeaderMap,
     Path(order): Path<String>,
 ) -> Json {
-    acme(&state, &headers, || {
-        let body = serde_json::json!({
+    acme(&state, &headers, || (StatusCode::OK, order_body(&order)))
+}
+
+// PRD §15.3 W8. Pad valid JSON with insignificant whitespace so the adapter's
+// projected fields stay identical as the amount of input it must inspect grows.
+fn sized(mut body: String, sample: &str) -> String {
+    let bytes = match sample {
+        "w8-256" => 256,
+        "w8-4096" => 4096,
+        "w8-16384" => 16_384,
+        _ => return body,
+    };
+    body.extend(std::iter::repeat_n(' ', bytes - body.len()));
+    body
+}
+
+fn order_body(order: &str) -> String {
+    sized(
+        serde_json::json!({
             "id": order, "status": "paid", "total_cents": 4200, "request_id": "r1"
-        });
-        (StatusCode::OK, body.to_string())
-    })
+        })
+        .to_string(),
+        order,
+    )
+}
+
+async fn measured_resource(
+    state: State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Path(sample): Path<String>,
+) -> (StatusCode, String) {
+    let (status, body) = resource(state, headers).await;
+    (status, sized(body.to_owned(), &sample))
+}
+
+/// A separate HTTPS origin serving the same two public workload documents
+/// without any credential checks. It has no access to the protected service.
+pub struct PublicReference(HttpsServer);
+
+impl PublicReference {
+    pub async fn start(ca: &TestCa) -> Self {
+        let router = Router::new()
+            .route(
+                "/resource/workload/{sample}",
+                get(|Path(sample): Path<String>| async move {
+                    sized(r#"{"authorized":true}"#.to_owned(), &sample)
+                }),
+            )
+            .route(
+                "/v1/orders/{order}",
+                get(|Path(order): Path<String>| async move {
+                    ([(CONTENT_TYPE, "application/json")], order_body(&order))
+                }),
+            );
+        Self(HttpsServer::start(ca, router).await)
+    }
+    pub fn origin(&self) -> String {
+        self.0.base_url()
+    }
 }
 async fn create_order(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> Json {
     acme(&state, &headers, || {
@@ -148,7 +373,7 @@ async fn s3_object(
         (StatusCode::FORBIDDEN, b"signature-refused".to_vec())
     }
 }
-fn sigv4_valid(secret: &[u8], method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
+pub(crate) fn sigv4_valid(secret: &[u8], method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
     let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
     let Some(authorization) = header("authorization") else {
         return false;
@@ -223,10 +448,17 @@ async fn echo(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> (Status
 
 /// Whether the request presents the expected value as its bearer credential, counted.
 fn presented(state: &ApiState, headers: &HeaderMap) -> bool {
-    let presented = headers
+    let value = headers
         .get("authorization")
-        .and_then(|header| header.as_bytes().strip_prefix(b"Bearer "))
-        == Some(state.expected.as_slice());
+        .and_then(|header| header.as_bytes().strip_prefix(b"Bearer "));
+    let presented = value == Some(state.expected.as_slice())
+        || state.workload.iter().any(|(expected, n)| {
+            if value != Some(expected.as_slice()) {
+                return false;
+            }
+            n.fetch_add(1, Ordering::SeqCst);
+            true
+        });
     let counter = if presented {
         &state.authorized
     } else {

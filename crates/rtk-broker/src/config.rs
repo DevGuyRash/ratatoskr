@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use rtk_types::DurationMs;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{BrokerError, BrokerResult};
 
@@ -79,21 +79,58 @@ impl BrokerConfig {
                 "the OHTTP gateway role must be declared".into(),
             ));
         }
-        for target in [&self.journal.authority, &self.journal.evidence] {
-            if let JournalTarget::Postgres { conninfo, .. } = target {
-                refuse_password(conninfo)?;
+        match self.journal.targets()? {
+            JournalTargets::ObjectStore(store) => {
+                if store.key.is_none() && self.lease != LeaseConfig::Single {
+                    return Err(BrokerError::Config(format!(
+                        "the brokers of a cluster share their object-store journals, so \
+                         journal.object_store.key must name the same key on every node. {MAKE_KEY}"
+                    )));
+                }
+            }
+            JournalTargets::Separate {
+                authority,
+                evidence,
+            } => {
+                for target in [authority, evidence] {
+                    if let JournalTarget::Postgres { conninfo, .. } = target {
+                        refuse_password(conninfo)?;
+                    }
+                }
+                if authority == evidence {
+                    return Err(BrokerError::Config(
+                        "the authority and evidence journals must be separate stores".into(),
+                    ));
+                }
             }
         }
         if let StoreConfig::Postgres { conninfo, .. } = &self.store {
             refuse_password(conninfo)?;
         }
+        if self.server.proxy_ca.is_some() && self.server.client_ca.is_some() {
+            return Err(BrokerError::Config(
+                "client certificates end at the reverse proxy: set proxy_ca or client_ca".into(),
+            ));
+        }
+        if let StoreConfig::Sqlite { path, spaces } = &self.store {
+            let mut seen = std::collections::BTreeSet::new();
+            for entry in spaces {
+                if !seen.insert(entry.space) {
+                    return Err(BrokerError::Config(format!(
+                        "{} is stored in two ways",
+                        entry.space
+                    )));
+                }
+                if entry.database.as_ref() == Some(path) {
+                    return Err(BrokerError::Config(format!(
+                        "{} already uses the shared database; name a database of its own",
+                        entry.space
+                    )));
+                }
+            }
+        }
         if let LeaseConfig::Postgres { conninfo, .. } = &self.lease {
             refuse_password(conninfo)?;
-        }
-        if self.journal.authority == self.journal.evidence {
-            return Err(BrokerError::Config(
-                "the authority and evidence journals must be separate stores".into(),
-            ));
         }
         Ok(())
     }
@@ -151,6 +188,11 @@ pub struct ServerConfig {
     /// and session proofs carry no TLS exporter (it would bind only to the proxy): the
     /// session-key proof of possession carries the authentication (§4.9).
     pub proxy_ca: Option<PathBuf>,
+    /// The CA (PEM) whose client certificates every connection must present, for a sequencer
+    /// that serves its own local network over mutually authenticated TLS (§5.1). Sessions keep
+    /// their TLS exporter binding. Not together with `proxy_ca`.
+    #[serde(default)]
+    pub client_ca: Option<PathBuf>,
 }
 
 /// Broker state.
@@ -160,8 +202,38 @@ pub struct StateConfig {
     /// The directory holding `broker.seed` and relative database paths.
     pub dir: PathBuf,
     /// RCE-encoded principal KT entries installed by an operator before first service use.
+    /// It is the operator's own word: a device in it that came with a recovery code is listed although
+    /// this broker announced that recovery to nobody (§4.6).
     #[serde(default)]
     pub bootstrap_kt: Vec<PathBuf>,
+    /// The members of its spaces operate this broker, and its KT log has no independent
+    /// witness (§5.1, §7.6): the broker dates its own checkpoints.
+    #[serde(default)]
+    pub member_operated_log: bool,
+    /// This broker runs inside a member's own daemon (§5.1). Restored without independent journals,
+    /// it still lets messages flow; a server for others leaves this out and does not.
+    #[serde(default)]
+    pub embedded: bool,
+}
+
+/// How one hot space is stored apart from the others (§15.2).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceStore {
+    /// The space.
+    pub space: rtk_types::SpaceId,
+    /// Its own database file, with its own writer. The space moves there when this broker next
+    /// acquires its lease and stays there from then on, with or without this entry; it is never
+    /// moved back into a database it left. Every database belongs in the same backup.
+    #[serde(default)]
+    pub database: Option<PathBuf>,
+    /// Its share of its database's writer, relative to 1 for every other space.
+    #[serde(default = "default_weight")]
+    pub weight: std::num::NonZeroU16,
+}
+
+fn default_weight() -> std::num::NonZeroU16 {
+    std::num::NonZeroU16::MIN
 }
 
 /// The primary store.
@@ -172,6 +244,9 @@ pub enum StoreConfig {
     Sqlite {
         /// The database file (relative paths resolve against the state directory).
         path: PathBuf,
+        /// Spaces with a database or a writer share of their own (§15.2).
+        #[serde(default)]
+        spaces: Vec<SpaceStore>,
     },
     /// PostgreSQL under the §19 fencing construction, over TLS 1.3.
     Postgres {
@@ -182,21 +257,90 @@ pub enum StoreConfig {
     },
 }
 
-/// The two journals; they must be separate stores.
+/// The two journals: either both in one object store, or each in the store named for it.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JournalConfig {
-    /// The authority journal (§19).
-    pub authority: JournalTarget,
-    /// The execution-evidence journal (§10.3).
-    pub evidence: JournalTarget,
+    /// The authority journal (§19), unless an object store holds both.
+    #[serde(default)]
+    pub authority: Option<JournalTarget>,
+    /// The execution-evidence journal (§10.3), unless an object store holds both.
+    #[serde(default)]
+    pub evidence: Option<JournalTarget>,
+    /// The object store that holds both journals (§25 C3).
+    #[serde(default)]
+    pub object_store: Option<ObjectStoreConfig>,
     /// The journals' last witnessed heads (an RCE-encoded [`crate::WitnessedHeads`]), kept apart
     /// from the broker, to check the journals against at start (§19).
     #[serde(default)]
     pub witnessed_heads: Option<PathBuf>,
-    /// RCE public witness policy/network and external retention path for the periodic driver.
+    /// The public witness policy and network, and the external retention path, for the periodic
+    /// driver: a `.json` file, or RCE.
     #[serde(default)]
     pub witnessing: Option<PathBuf>,
+}
+
+/// Where a valid configuration keeps the journals.
+pub(crate) enum JournalTargets<'a> {
+    ObjectStore(&'a ObjectStoreConfig),
+    Separate {
+        authority: &'a JournalTarget,
+        evidence: &'a JournalTarget,
+    },
+}
+
+impl JournalConfig {
+    pub(crate) fn targets(&self) -> BrokerResult<JournalTargets<'_>> {
+        match (&self.authority, &self.evidence, &self.object_store) {
+            (None, None, Some(store)) => Ok(JournalTargets::ObjectStore(store)),
+            (Some(authority), Some(evidence), None) => Ok(JournalTargets::Separate {
+                authority,
+                evidence,
+            }),
+            _ => Err(BrokerError::Config(
+                "name either [journal.object_store], which holds both journals, or both \
+                 [journal.authority] and [journal.evidence]"
+                    .into(),
+            )),
+        }
+    }
+}
+
+/// An S3-compatible object store holding both journals, under `<endpoint>/authority` and
+/// `<endpoint>/evidence` (§25 C3). The store must offer conditional writes, versioning and
+/// compliance-mode object locks: the broker probes for them at every start. It cannot probe who
+/// else holds the primary's storage, credentials or backups, or where a write is durable, so
+/// the operator states those facts here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectStoreConfig {
+    /// The bucket and any prefix, as a path-style `https` URL.
+    pub endpoint: String,
+    /// The region requests are signed for.
+    pub region: String,
+    /// The owner-only file holding the access-key ID, the secret access key and an optional
+    /// session token, one per line. It is read for each request, so it can be rotated in place.
+    pub credentials: PathBuf,
+    /// The owner-only file with the key the journals' objects are authenticated with, as 64 hex
+    /// digits. The brokers of a cluster share their journals and so this key; a single broker
+    /// needs none, because it derives one from its seed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<PathBuf>,
+    /// The CA (PEM) the store's certificate chains to; the public roots when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca: Option<PathBuf>,
+    /// The addresses of a store on a private network, which are otherwise refused (§17.3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<std::net::IpAddr>,
+    /// How long each written version stays locked, in days: at least the operator's
+    /// `backup_retention_days` + 7.
+    pub retention_days: u64,
+    /// The distinct failure domains that durably hold a write before the store acknowledges it.
+    pub synchronous_ack_domains: std::collections::BTreeSet<String>,
+    /// What the primary store uses.
+    pub primary: rtk_store::StoreResources,
+    /// What this object store uses. It may share nothing with the primary.
+    pub journal: rtk_store::StoreResources,
 }
 
 /// One journal store.
@@ -216,6 +360,12 @@ pub enum JournalTarget {
         ca: PathBuf,
     },
 }
+
+/// Where the key file of a cluster's object-store journals comes from.
+pub(crate) const MAKE_KEY: &str = "If a single broker already wrote these journals, export the key \
+     they carry with `rtk-broker --export-journal-key STATE_DIR journal.key`. For new journals make \
+     one with `(umask 077; openssl rand -hex 32 > journal.key)`. Copy the file to each node, but \
+     never into the bucket";
 
 /// The sequencer lease coordinator (§18.3).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -287,7 +437,7 @@ pub struct Limits {
     pub retry_after_ms: u64,
     /// The largest request hop count accepted (§6.4).
     pub max_hops: u32,
-    /// Claim lease length (§14.2).
+    /// Maximum claim lease length (§14.2). Longer requests are refused, never silently shortened.
     pub claim_lease_ms: u64,
     /// A long-poll waits at most this long.
     pub long_poll_ms: u64,
@@ -332,7 +482,7 @@ impl Default for Limits {
             catch_up_page: 128,
             retry_after_ms: 1_000,
             max_hops: 8,
-            claim_lease_ms: 300_000,
+            claim_lease_ms: rtk_proto::CLAIM_LEASE.as_millis(),
             long_poll_ms: 25_000,
             compute_threads: 0,
             compute_queue: 1_024,
@@ -402,7 +552,7 @@ pub struct Rate {
 }
 
 impl Rate {
-    const fn new(count: u32, per_ms: u64) -> Self {
+    pub(crate) const fn new(count: u32, per_ms: u64) -> Self {
         Self { count, per_ms }
     }
 }
@@ -418,16 +568,34 @@ pub struct RateLimits {
     pub card_creation: Rate,
     /// Join requests, per identity and per org.
     pub join_requests: Rate,
+    /// Joins, per joining identity and per org; those no device signed for, per committer.
+    pub joins: Rate,
+    /// Introductions to a principal, per identity and per org.
+    pub introductions: Rate,
+    /// As [`introductions`](Self::introductions), to principals of the sender's own org: one
+    /// member fills a space with the org's agents (§25 F3), which is no contact with strangers.
+    pub introductions_in_org: Rate,
+    /// A member's requests to be readmitted after a restore (§4.6): one for each of its spaces, so
+    /// they do not count as a stranger's join requests.
+    pub readmissions: Rate,
+    /// Revocations of secrets a member asks for in its spaces (§7.11), per identity.
+    pub secret_revocations: Rate,
     /// Handle and KT lookups, per caller.
     pub lookups: Rate,
     /// Directory searches, per caller.
     pub directory_searches: Rate,
+    /// Searches of transparent spaces, per member and per org.
+    pub space_searches: Rate,
+    /// Feed reads, per address.
+    pub feeds: Rate,
     /// Session establishments, per device.
     pub sessions: Rate,
     /// Push pings, per device.
     pub pings: Rate,
     /// Link fetches, per address.
     pub link_fetches: Rate,
+    /// Link and paste creations, per identity and per org (§13.3).
+    pub link_creations: Rate,
     /// OHTTP envelopes per address before decapsulation, scaled for aggregated relay traffic.
     pub oblivious_requests: Rate,
     /// Each limit is divided by this for probationary identities.
@@ -442,11 +610,19 @@ impl Default for RateLimits {
             space_creation: Rate::new(30, 60_000),
             card_creation: Rate::new(5, 3_600_000),
             join_requests: Rate::new(10, 3_600_000),
+            joins: Rate::new(120, 3_600_000),
+            introductions: Rate::new(20, 3_600_000),
+            introductions_in_org: Rate::new(600, 3_600_000),
+            readmissions: Rate::new(600, 3_600_000),
+            secret_revocations: Rate::new(600, 3_600_000),
             lookups: Rate::new(60, 60_000),
             directory_searches: Rate::new(60, 60_000),
+            space_searches: Rate::new(600, 60_000),
+            feeds: Rate::new(600, 60_000),
             sessions: Rate::new(30, 60_000),
             pings: Rate::new(30, 60_000),
             link_fetches: Rate::new(120, 60_000),
+            link_creations: Rate::new(60, 3_600_000),
             oblivious_requests: Rate::new(120, 60_000),
             probationary_divisor: 4,
             org_multiplier: 50,
@@ -503,6 +679,10 @@ pub struct OperatorConfig {
     /// Roles the operator plays (`release-signer`, `kt-witness`, `proxy`, …).
     #[serde(default)]
     pub roles: Vec<rtk_kt::OperatorRole>,
+    /// The principals that moderate, for the operator, what the broker shows of the transparent
+    /// spaces it hosts (§13.1).
+    #[serde(default)]
+    pub moderators: Vec<rtk_types::PrincipalId>,
     /// The statement's inclusion in the release transparency log (an RCE-encoded
     /// [`crate::OperatorInclusion`]), once the log's operator logged it.
     #[serde(default)]
@@ -612,6 +792,21 @@ transparency_report_cadence = "yearly"
     }
 
     #[test]
+    fn parses_the_operators_moderators() {
+        let principal = rtk_types::PrincipalId::from_bytes([7; 16]);
+        let named = format!("[operator]\nmoderators = [\"{principal}\"]");
+        let config = BrokerConfig::parse(&BASE.replace("[operator]", &named)).unwrap();
+        assert_eq!(config.operator.moderators, vec![principal]);
+        assert!(
+            BrokerConfig::parse(BASE)
+                .unwrap()
+                .operator
+                .moderators
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn refuses_a_password_in_a_connection_string_and_one_shared_journal() {
         let with_password = BASE.replace(
             "[store]\nbackend = \"sqlite\"\npath = \"primary.db\"",
@@ -626,6 +821,44 @@ transparency_report_cadence = "yearly"
             BrokerConfig::parse(&shared),
             Err(BrokerError::Config(_))
         ));
+    }
+
+    #[test]
+    fn an_object_store_replaces_both_journal_stores_or_neither() {
+        let store = r#"
+[journal.object_store]
+endpoint = "https://objects.example/journals"
+region = "eu-central-1"
+credentials = "object-store.credentials"
+retention_days = 37
+synchronous_ack_domains = ["zone-a", "zone-b"]
+[journal.object_store.primary]
+storage = ["broker-disk"]
+credentials = ["broker-user"]
+backup_repositories = ["backup-bucket"]
+[journal.object_store.journal]
+storage = ["journal-bucket"]
+credentials = ["journal-role"]
+"#;
+        let evidence = "[journal.evidence]\nbackend = \"sqlite\"\npath = \"evidence.db\"\n";
+        let authority = "[journal.authority]\nbackend = \"sqlite\"\npath = \"authority.db\"\n";
+        let without = BASE.replace(evidence, "").replace(authority, "");
+        let config = BrokerConfig::parse(&format!("{without}{store}")).unwrap();
+        assert!(matches!(
+            config.journal.targets().unwrap(),
+            JournalTargets::ObjectStore(store) if store.retention_days == 37
+        ));
+        for refused in [
+            format!("{BASE}{store}"),
+            format!("{}{store}", BASE.replace(evidence, "")),
+            BASE.replace(evidence, ""),
+            without,
+        ] {
+            assert!(matches!(
+                BrokerConfig::parse(&refused),
+                Err(BrokerError::Config(_))
+            ));
+        }
     }
 
     #[test]

@@ -6,6 +6,21 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, PoisonError};
 
+/// Launch a process that may deliberately abort at a failpoint (§15.4).
+/// Disable Unix core dumps before exec so they cannot retain fixture secrets.
+pub fn crash_command(executable: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[cfg(unix)]
+    {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", r#"ulimit -c 0 && exec "$0" "$@""#])
+            .arg(executable);
+        command
+    }
+    #[cfg(not(unix))]
+    Command::new(executable)
+}
+
 /// Builds binary `bin` of workspace package `package` and returns its path.
 ///
 /// The build uses `Cargo.lock` as it is (`--locked`) and the same Cargo profile, target
@@ -34,10 +49,18 @@ pub fn bin_path_with_features(package: &str, bin: &str, features: &[&str]) -> Pa
     features.dedup();
     let features = features.join(",");
 
-    let mut built = BUILT.lock().unwrap_or_else(PoisonError::into_inner);
     let key = (package.to_owned(), bin.to_owned(), features.clone());
-    if let Some(path) = built.get(&key) {
-        return path.clone();
+    // Running fixtures must be able to launch cached clients during a long build of
+    // a different feature set. Only cache misses wait on the target lock.
+    let cached = || {
+        BUILT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+    };
+    if let Some(path) = cached() {
+        return path;
     }
 
     let layout = Layout::of_current_exe();
@@ -47,6 +70,9 @@ pub fn bin_path_with_features(package: &str, bin: &str, features: &[&str]) -> Pa
     lock.lock()
         .unwrap_or_else(|e| panic!("cannot lock {}: {e}", lock_path.display()));
 
+    if let Some(path) = cached() {
+        return path;
+    }
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut cmd = Command::new(cargo);
     cmd.current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -98,8 +124,10 @@ pub fn bin_path_with_features(package: &str, bin: &str, features: &[&str]) -> Pa
         save_executable(&path, &saved);
         saved
     };
-    drop(lock);
-    built.insert(key, path.clone());
+    BUILT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key, path.clone());
     path
 }
 

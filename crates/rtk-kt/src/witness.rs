@@ -174,7 +174,7 @@ const WITNESS_DECLARATION: rtk_crypto::StatementClass = rtk_crypto::StatementCla
 /// The configured witness policy for one log or space.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WitnessPolicy {
-    /// Required independent signatures.
+    /// Required independent signatures; 0 only in a [`WitnessPolicy::member_operated`] one.
     pub k: u8,
     /// Pinned witness records.
     pub witnesses: Vec<WitnessRecord>,
@@ -208,6 +208,45 @@ impl WitnessPolicy {
         Ok(policy)
     }
 
+    /// The policy of a log its own members operate and no independent witness observes (§5.1,
+    /// §7.6): an embedded broker's. `host` is that operator's own co-signer. It dates the heads,
+    /// so a replayed one still goes stale, and it never counts: such a log has zero witnesses
+    /// and no space on it earns `host-confidential`.
+    pub fn member_operated(host: WitnessRecord) -> Result<Self, KtError> {
+        let policy = Self {
+            k: 0,
+            host_operator: host.independence.clone(),
+            witnesses: vec![host],
+            identity_authority_operator: None,
+            host_release_signer: None,
+            custodian_operator: None,
+        };
+        policy.validate_log()?;
+        Ok(policy)
+    }
+
+    /// Whether this is the policy of a log without independent witnesses.
+    pub fn is_member_operated(&self) -> bool {
+        self.k == 0
+    }
+
+    /// Whether these observations meet the policy at `now`: `k` independent timely
+    /// cosignatures, or the operator's own timely one where nobody else observes the log.
+    pub(crate) fn satisfied(
+        &self,
+        observations: &[(&CheckpointNote, Option<&str>)],
+        now: Timestamp,
+        max_staleness: DurationMs,
+    ) -> bool {
+        if self.is_member_operated() {
+            return self.witnesses.iter().any(|record| {
+                record.verify_declaration().is_ok()
+                    && cosigned(record, observations, now, max_staleness)
+            });
+        }
+        self.count_observations(observations, now, max_staleness) >= usize::from(self.k)
+    }
+
     /// Count actual, valid, timely cosignatures from independent witnesses. Listed witnesses
     /// with no matching signature do not count, and a malformed known signature makes only that
     /// witness fail rather than discarding valid independent signatures.
@@ -226,6 +265,28 @@ impl WitnessPolicy {
         now: Timestamp,
         max_staleness: DurationMs,
     ) -> usize {
+        self.count_matching(|record| cosigned(record, observations, now, max_staleness))
+    }
+
+    /// §7.6 installation check. A list that cannot form an independent quorum must
+    /// never become a local pin. Actual checkpoints still need fresh cosignatures.
+    pub fn validate_pins(&self) -> Result<(), KtError> {
+        self.validate()?;
+        let mut names = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        for record in &self.witnesses {
+            record.verify_declaration()?;
+            if !names.insert(&record.name) || !keys.insert(record.public_key.to_bytes()) {
+                return Err(KtError::WitnessListInvalid);
+            }
+        }
+        if self.count_matching(|_| true) < usize::from(self.k) {
+            return Err(KtError::WitnessListInvalid);
+        }
+        Ok(())
+    }
+
+    fn count_matching(&self, matches: impl Fn(&WitnessRecord) -> bool) -> usize {
         let mut parties = Vec::new();
         let mut counted_keys = BTreeSet::new();
         for record in &self.witnesses {
@@ -241,22 +302,7 @@ impl WitnessPolicy {
             }
             facts.insert(format!("entity:{}", record.declared_operator));
             facts.insert(format!("infrastructure:{}", record.declared_infrastructure));
-            let valid = observations.iter().any(|(note, name)| {
-                name.is_none_or(|name| name == record.name)
-                    && note
-                        .signatures
-                        .iter()
-                        .filter(|signature| {
-                            signature.name == record.name
-                                && signature.key_id == record.public_key.key_id_with_type(4)
-                        })
-                        .filter_map(|signature| Cosignature::from_note_signature(signature).ok())
-                        .any(|cosig| {
-                            cosig.verify(note.text(), &record.public_key)
-                                && cosig.is_timely(now, max_staleness)
-                        })
-            });
-            if valid && counted_keys.insert(record.public_key.to_bytes()) {
+            if matches(record) && counted_keys.insert(record.public_key.to_bytes()) {
                 parties.push(facts);
             }
         }
@@ -273,6 +319,24 @@ impl WitnessPolicy {
         count_components(parties, &excluded)
     }
 
+    /// Check a policy for reading key transparency, where a log may have no witnesses. Release
+    /// trust, journal mirrors and relay keys always need a quorum: they use [`Self::validate`].
+    pub fn validate_log(&self) -> Result<(), KtError> {
+        if !self.is_member_operated() {
+            return self.validate();
+        }
+        let [host] = self.witnesses.as_slice() else {
+            return Err(KtError::Bound(rtk_types::Param::KtWitnessK));
+        };
+        host.verify_declaration()?;
+        // A witness that could count belongs in a policy that requires a quorum.
+        if self.count_matching(|_| true) != 0 {
+            return Err(KtError::Bound(rtk_types::Param::KtWitnessK));
+        }
+        Ok(())
+    }
+
+    /// Check a policy that requires a quorum of independent witnesses.
     pub fn validate(&self) -> Result<(), KtError> {
         if self.host_operator.facts().is_empty() {
             return Err(KtError::Malformed("host independence statement"));
@@ -285,6 +349,30 @@ impl WitnessPolicy {
         }
         Ok(())
     }
+}
+
+/// Whether an observation carries a valid, timely cosignature of `record`'s pinned key.
+fn cosigned(
+    record: &WitnessRecord,
+    observations: &[(&CheckpointNote, Option<&str>)],
+    now: Timestamp,
+    max_staleness: DurationMs,
+) -> bool {
+    observations.iter().any(|(note, name)| {
+        name.is_none_or(|name| name == record.name)
+            && note
+                .signatures
+                .iter()
+                .filter(|signature| {
+                    signature.name == record.name
+                        && signature.key_id == record.public_key.key_id_with_type(4)
+                })
+                .filter_map(|signature| Cosignature::from_note_signature(signature).ok())
+                .any(|cosig| {
+                    cosig.verify(note.text(), &record.public_key)
+                        && cosig.is_timely(now, max_staleness)
+                })
+    })
 }
 
 pub fn validate_staleness_bound(max_staleness: DurationMs) -> Result<(), KtError> {
@@ -366,10 +454,9 @@ impl Cosignature {
             )
     }
 
-    /// A timestamp is timely when it is not in the future and is within the injected bound.
+    /// Whether the witness signed recently enough to count at `now` ([`Timestamp::is_fresh`]).
     pub fn is_timely(&self, now: Timestamp, max_staleness: DurationMs) -> bool {
-        let timestamp = Timestamp::from_millis(self.timestamp.saturating_mul(1_000));
-        timestamp <= now && now.saturating_since(timestamp) <= max_staleness
+        Timestamp::from_millis(self.timestamp.saturating_mul(1_000)).is_fresh(now, max_staleness)
     }
 }
 

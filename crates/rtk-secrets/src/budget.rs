@@ -10,6 +10,13 @@ pub enum BudgetMode {
     Partitioned,
     Sequenced,
 }
+impl BudgetMode {
+    /// Whether a secret under this budget may be backed up (§7.11 "Backups"): a partitioned
+    /// slice never is, so a restore cannot re-spend its uses.
+    pub fn backed_up(self) -> bool {
+        self != BudgetMode::Partitioned
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SliceGrant {
@@ -330,7 +337,7 @@ impl CountBudget {
         }
     }
     pub fn backup_allowed(&self) -> bool {
-        self.mode != BudgetMode::Partitioned
+        self.mode.backed_up()
     }
 }
 
@@ -571,9 +578,9 @@ pub struct RateWindow {
 impl RateWindow {
     pub fn admit(&mut self, rate: Rate, now: Timestamp) -> Result<()> {
         rate.validate()?;
-        if self.last.is_some_and(|t| now < t) {
-            return Err(Outcome::PolicyInputStale.into());
-        }
+        // Two uses at the same time may come here in the other order. An earlier one counts as the
+        // latest known: it leaves the window later for that, so nothing is allowed more often.
+        let now = self.last.map_or(now, |last| now.max(last));
         while self
             .uses
             .front()
@@ -592,7 +599,7 @@ impl RateWindow {
 
 pub fn check_freshness(as_of: Timestamp, now: Timestamp, freshness: DurationMs) -> Result<()> {
     Param::RevocationFeedFreshness.check(defaults::Value::Duration(freshness))?;
-    if now.checked_since(as_of).is_none_or(|age| age > freshness) {
+    if !as_of.is_fresh(now, freshness) {
         return Err(Outcome::PolicyInputStale.into());
     }
     Ok(())

@@ -257,7 +257,10 @@ async fn paging_limits_refuse_zero_and_register_reads_follow_the_current_write()
     let current = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if let Reply::Completed { result } = daemon.call::<ops::StateRead>(&read).await.reply
-                && rtk_codec::from_slice::<String>(&result.value).unwrap() == "second"
+                && result.value
+                    == (ValueView::Unvalidated {
+                        value: serde_json::json!("second"),
+                    })
             {
                 break result;
             }
@@ -296,7 +299,7 @@ async fn paging_limits_refuse_zero_and_register_reads_follow_the_current_write()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_search_reads_the_brokers_deliberately_listed_cards() {
-    let mut daemon = Daemon::start().await;
+    let daemon = Daemon::start().await;
     let up = completed(
         daemon
             .call::<ops::Up>(&UpRequest {
@@ -305,41 +308,11 @@ async fn directory_search_reads_the_brokers_deliberately_listed_cards() {
             })
             .await,
     );
-    // Listing is explicit. Embedded up currently persists a display name without
-    // publishing a card; use the SDK's public, authenticated publication in this fixture.
-    daemon.stop();
-    let runtime = rtkd_core::endpoint::EndpointRuntime::open(daemon.state.path())
-        .await
-        .unwrap();
-    let directory = daemon.state.path().join("broker");
-    let tls = rtk_net::tls::TlsIdentity::from_pkcs8(
-        vec![std::fs::read(directory.join("tls.der")).unwrap().into()],
-        zeroize::Zeroizing::new(std::fs::read(directory.join("tls-key.der")).unwrap()),
-    )
-    .unwrap();
-    let clock = std::sync::Arc::new(rtk_env::SystemClock);
-    let broker = rtk_sdk::local_broker::listen(
-        &directory,
-        &tls,
-        None,
-        clock.clone(),
-        std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
-    )
-    .await
-    .unwrap();
-    let connector =
-        rtk_sdk::local_broker::connector(&directory, broker.local_addr().port(), clock).unwrap();
-    let publisher = rtk_sdk::BrokerClient::start_bootstrap(runtime.endpoint().clone(), connector);
-    publisher.connected(Duration::from_secs(15)).await.unwrap();
-    publisher
-        .publish_display_name("public directory canary".into())
-        .await
-        .unwrap();
-    publisher.close().await;
-    broker.shutdown().await;
-    drop(runtime);
-    daemon.restart().await;
-    daemon.up().await;
+    completed(
+        daemon
+            .call::<ops::DirectoryList>(&ListingEditRequest::default())
+            .await,
+    );
     let result = completed(
         daemon
             .call::<ops::DirectorySearch>(&DirectorySearchRequest {
@@ -390,40 +363,54 @@ async fn bridge_operations_follow_the_e3_gate_and_notify_uses_real_registration_
     let daemon = Daemon::start().await;
     let up = daemon.up().await;
     let registration = RegistrationId::from_bytes([102; 16]);
-    outcome(
-        daemon
-            .call::<ops::BridgeAttach>(&BridgeAttachRequest {
-                space: up.solo.space,
-                principal: up.principal,
-                platform: Platform::Email,
-                mode: rtk_proto::BridgeMode::Mirror,
-                operator: "operator".into(),
-                infrastructure: "infrastructure".into(),
-                stance: rtk_types::E3Stance::AtMostOnce,
-                approval: None,
-            })
-            .await,
-        Outcome::CapabilityAbsent,
-    );
+    let attach = |platform| BridgeAttachRequest {
+        space: up.solo.space,
+        principal: up.principal,
+        platform,
+        mode: rtk_proto::BridgeMode::Mirror,
+        operator: "operator".into(),
+        infrastructure: "infrastructure".into(),
+        stance: rtk_types::E3Stance::AtMostOnce,
+        approval: None,
+        relay_certificate: None,
+    };
+    // Every platform's ingest/mirror evidence is recorded (PRD §25 E3), but a solo space cannot carry
+    // a bridge (`bridge:attach` does not exist there), so no ceremony is offered for one.
+    for platform in [
+        Platform::Email,
+        Platform::Matrix,
+        Platform::Telegram,
+        Platform::Voice,
+    ] {
+        outcome(
+            daemon.call::<ops::BridgeAttach>(&attach(platform)).await,
+            Outcome::PolicyDenied,
+        );
+    }
     outcome(
         daemon
             .call::<ops::BridgeDetach>(&RegistrationRequest { registration })
             .await,
-        Outcome::CapabilityAbsent,
+        Outcome::NotFound,
     );
-    outcome(
-        daemon.call::<ops::BridgeList>(&page(None, 10)).await,
-        Outcome::CapabilityAbsent,
+    assert!(
+        completed(daemon.call::<ops::BridgeList>(&page(None, 10)).await)
+            .items
+            .is_empty(),
+        "an unapproved attachment is not listed"
     );
     outcome(
         daemon
             .call::<ops::BridgeLink>(&BridgeLinkRequest {
                 registration,
                 principal: up.principal,
-                platform_account: "mail account".into(),
+                platform_account: "workspace/user".into(),
+                proposal: None,
+                code: None,
+                confirmation: None,
             })
             .await,
-        Outcome::CapabilityAbsent,
+        Outcome::NotFound,
     );
     outcome(
         daemon
@@ -433,7 +420,7 @@ async fn bridge_operations_follow_the_e3_gate_and_notify_uses_real_registration_
                 confirmation: None,
             })
             .await,
-        Outcome::CapabilityAbsent,
+        Outcome::NotFound,
     );
     outcome(
         daemon
@@ -449,6 +436,7 @@ async fn bridge_operations_follow_the_e3_gate_and_notify_uses_real_registration_
                 choice: DigestChoice::EveryMessage,
                 cadence: DigestCadence::Immediate,
                 credential: None,
+                target: "owner@example.test".into(),
             })
             .await,
         Outcome::PolicyDenied,

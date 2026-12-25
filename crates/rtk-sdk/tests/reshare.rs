@@ -1,0 +1,311 @@
+//! Re-sharing with a newcomer against a dishonest member (PRD §7.3, §9.4): the newcomer checks the
+//! author's commitment and signature itself, whatever the member who shares sends it.
+mod common;
+use common::{Member, introduce, join};
+use rtk_crypto::FrankingKey;
+use rtk_policy::SpaceTemplate;
+use rtk_proto::{
+    Audience, ExternalPayload, Payload, PrincipalKind, SealedBody, SignedAnnotation, SignedHeader,
+    TextPayload,
+};
+use rtk_sdk::{BrokerClient, Compose, SpaceKind};
+use rtk_types::{MessageRef, PrincipalId, RequestId, SpaceId};
+use std::time::Duration;
+
+const WAIT: Duration = Duration::from_secs(20);
+
+/// A shared message as it travels.
+#[derive(serde::Serialize)]
+struct Original {
+    author: PrincipalId,
+    header: SignedHeader,
+    annotation: SignedAnnotation,
+    #[serde(with = "serde_bytes")]
+    body: Vec<u8>,
+}
+
+fn text(text: &str) -> Payload {
+    Payload::Text(TextPayload {
+        text: text.into(),
+        supersedes: None,
+    })
+}
+
+async fn send(member: &Member, client: &BrokerClient, compose: Compose) -> MessageRef {
+    let id = member.endpoint.send(compose).await.unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    member.endpoint.sent_ref(id).await.unwrap()
+}
+
+async fn received(member: &Member, space: SpaceId, message: MessageRef) {
+    common::eventually(&member.endpoint, || async {
+        member.endpoint.space_info(space).await.unwrap().cursor >= message.seq
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_refuses_words_the_author_did_not_send() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let author = Member::enroll(&pki, 16001, PrincipalKind::Human).await;
+    let sharer = Member::enroll(&pki, 16002, PrincipalKind::Human).await;
+    let newcomer = Member::enroll(&pki, 16003, PrincipalKind::Human).await;
+    introduce(&author, &sharer).await;
+    introduce(&author, &newcomer).await;
+    introduce(&sharer, &newcomer).await;
+    let a = BrokerClient::start(author.endpoint.clone(), broker.connector());
+    let s = BrokerClient::start(sharer.endpoint.clone(), broker.connector());
+    let n = BrokerClient::start(newcomer.endpoint.clone(), broker.connector());
+    for client in [&a, &s, &n] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = shared_space(&pki, &author).await;
+    join(&pki, &author, &a, &sharer, space).await;
+    common::confirm_growth(&author, space).await;
+    let thread = author.endpoint.space_info(space).await.unwrap().main_thread;
+    let said = send(&author, &a, Compose::new(space, thread, text("said"))).await;
+    received(&sharer, space, said).await;
+    join(&pki, &author, &a, &newcomer, space).await;
+    // The sharer sees who joined before it may send to them.
+    common::eventually(&sharer.endpoint, || async {
+        let info = sharer.endpoint.space_info(space).await.unwrap();
+        info.members.contains(&newcomer.principal)
+    })
+    .await;
+    common::confirm_growth(&sharer, space).await;
+
+    let to = std::collections::BTreeSet::from([newcomer.principal]);
+    let honest = sharer
+        .endpoint
+        .reshare(
+            vec![said],
+            to.clone(),
+            RequestId::from_bytes([1; 16]),
+            [1; 32],
+        )
+        .await
+        .unwrap()[0];
+    s.wait_accepted(honest, WAIT).await.unwrap();
+    let honest = sharer.endpoint.sent_ref(honest).await.unwrap();
+    received(&newcomer, space, honest).await;
+    let body = newcomer.endpoint.body(honest).await.unwrap();
+    assert_eq!(body.payload, text("said"));
+    let shared = body.shared.unwrap();
+    assert_eq!((shared.original, shared.author), (said, author.principal));
+    assert!(shared.author_verified);
+
+    let item = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|item| item.annotation.statement.seq == said.seq)
+        .unwrap();
+    let forge = |author: PrincipalId, words: &str| {
+        let body = SealedBody::new(text(words), FrankingKey::from_bytes([7; 32]));
+        let mut compose = Compose::new(
+            space,
+            thread,
+            Payload::External(ExternalPayload {
+                source: "ratatoskr:re-share".into(),
+                event_id: said.seq.0.to_string(),
+                content: rtk_codec::to_vec(&Original {
+                    author,
+                    header: item.header.clone(),
+                    annotation: item.annotation.clone(),
+                    body: body.encode().unwrap().to_vec(),
+                })
+                .unwrap(),
+                received_at: sharer.endpoint.now(),
+            }),
+        );
+        compose.audience = Audience::Principals(to.clone());
+        compose
+    };
+    // The author's genuine header under other words. The sharer's own endpoint refuses its local
+    // copy too, so the entry fails there, and the message is in the log all the same.
+    let before = broker.log(space).await.len();
+    let forged = sharer
+        .endpoint
+        .send(forge(author.principal, "never said"))
+        .await
+        .unwrap();
+    let _ = s.wait_accepted(forged, WAIT).await;
+    common::eventually(&sharer.endpoint, || async {
+        broker.log(space).await.len() > before
+    })
+    .await;
+    let forged = broker
+        .log(space)
+        .await
+        .last()
+        .unwrap()
+        .annotation
+        .statement
+        .message_ref();
+    received(&newcomer, space, forged).await;
+    assert!(newcomer.endpoint.body(forged).await.is_err());
+    let entry = newcomer
+        .endpoint
+        .history_entry(forged)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(entry.status, rtk_sdk::HistoryStatus::Denied(_)),
+        "{:?}",
+        entry.status
+    );
+    // The space goes on.
+    let after = send(&sharer, &s, Compose::new(space, thread, text("after"))).await;
+    received(&newcomer, space, after).await;
+    assert_eq!(
+        newcomer.endpoint.body(after).await.unwrap().payload,
+        text("after")
+    );
+}
+
+/// PRD §7.3, §8.8, §12.9: whoever shares a message writes the copy's header. A newcomer takes the
+/// copy only if it keeps the limits the author signed, and only under the name of its author.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_refuses_a_copy_that_drops_what_the_author_asked() {
+    use rtk_crypto::KeyStore;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let author = Member::enroll(&pki, 16011, PrincipalKind::Human).await;
+    let sharer = Member::enroll(&pki, 16012, PrincipalKind::Human).await;
+    let newcomer = Member::enroll(&pki, 16013, PrincipalKind::Human).await;
+    let stranger = Member::enroll(&pki, 16014, PrincipalKind::Human).await;
+    introduce(&author, &sharer).await;
+    introduce(&author, &newcomer).await;
+    introduce(&sharer, &newcomer).await;
+    let a = BrokerClient::start(author.endpoint.clone(), broker.connector());
+    let s = BrokerClient::start(sharer.endpoint.clone(), broker.connector());
+    let n = BrokerClient::start(newcomer.endpoint.clone(), broker.connector());
+    for client in [&a, &s, &n] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = shared_space(&pki, &author).await;
+    join(&pki, &author, &a, &sharer, space).await;
+    common::confirm_growth(&author, space).await;
+    let thread = author.endpoint.space_info(space).await.unwrap().main_thread;
+    let said = send(&author, &a, Compose::new(space, thread, text("a model"))).await;
+    received(&sharer, space, said).await;
+    join(&pki, &author, &a, &newcomer, space).await;
+    // The sharer sees who joined before it may send to them.
+    common::eventually(&sharer.endpoint, || async {
+        let info = sharer.endpoint.space_info(space).await.unwrap();
+        info.members.contains(&newcomer.principal)
+    })
+    .await;
+    common::confirm_growth(&sharer, space).await;
+    let item = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|item| item.annotation.statement.seq == said.seq)
+        .unwrap();
+
+    // What the author signed: it expires within the hour and may not be passed on elsewhere.
+    let expires = pki
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_hours(1));
+    let expiry = rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::AtTime { at: expires }]),
+        hide_until_floor: false,
+    };
+    let policy = rtk_proto::DerivativePolicy {
+        snapshot: rtk_proto::DerivativeValue::Deny,
+        ..Default::default()
+    };
+    let original = |signer: &Member| {
+        let mut body = SealedBody::new(text("for a while"), FrankingKey::from_bytes([7; 32]));
+        body.derivative_policy = policy.clone();
+        let bytes = body.encode().unwrap().to_vec();
+        let mut header = item.header.statement.clone();
+        header.sender_device = signer.device;
+        header.burn_class = expiry.clone();
+        header.content_commitment = rtk_crypto::commit(
+            &body.franking_key,
+            &header.commitment_input().unwrap(),
+            &bytes,
+        );
+        let key = signer.keystore.signing_key(rtk_sdk::DEVICE_KEY);
+        let header = rtk_proto::Signed::sign(header, &key.unwrap().unwrap()).unwrap();
+        let mut annotation = item.annotation.statement.clone();
+        annotation.header_digest = header.digest().unwrap();
+        Original {
+            author: author.principal,
+            header,
+            annotation: rtk_proto::Signed::sign(annotation, &pki.broker).unwrap(),
+            body: bytes,
+        }
+    };
+    let copy = |original: &Original| {
+        let mut compose = Compose::new(
+            space,
+            thread,
+            Payload::External(ExternalPayload {
+                source: "ratatoskr:re-share".into(),
+                event_id: said.seq.0.to_string(),
+                content: rtk_codec::to_vec(original).unwrap(),
+                received_at: sharer.endpoint.now(),
+            }),
+        );
+        compose.audience = Audience::Principals([newcomer.principal].into());
+        compose.burn = Some(expiry.clone());
+        compose.derivative_policy = policy.clone();
+        compose
+    };
+    let taken = async |compose: Compose| {
+        let before = broker.log(space).await.len();
+        let id = sharer.endpoint.send(compose).await.unwrap();
+        let _ = s.wait_accepted(id, WAIT).await;
+        common::eventually(&sharer.endpoint, || async {
+            broker.log(space).await.len() > before
+        })
+        .await;
+        let log = broker.log(space).await;
+        let message = log.last().unwrap().annotation.statement.message_ref();
+        received(&newcomer, space, message).await;
+        newcomer.endpoint.body(message).await.is_ok()
+    };
+    let genuine = original(&author);
+    assert!(taken(copy(&genuine)).await, "a faithful copy");
+    let mut lasting = copy(&genuine);
+    lasting.burn = None;
+    assert!(!taken(lasting).await, "without the expiry");
+    let mut free = copy(&genuine);
+    free.derivative_policy = Default::default();
+    assert!(!taken(free).await, "without the author's policy");
+    // The newcomer knows the author's devices, and this one is not among them.
+    assert!(!taken(copy(&original(&stranger))).await, "in another name");
+    for client in [a, s, n] {
+        client.close().await;
+    }
+}
+
+async fn shared_space(pki: &common::Pki, creator: &Member) -> SpaceId {
+    creator
+        .endpoint
+        .create_named_space(
+            pki.template(SpaceTemplate::Team),
+            SpaceKind::Group,
+            rtk_sdk::space_management::CreationOptions {
+                name: "shared history".into(),
+                policy: None,
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                discoverability: rtk_types::Discoverability::Private,
+                retention: None,
+                group: rtk_mls::GroupPolicy {
+                    history: rtk_mls::HistoryPolicy::ReShare,
+                    ..Default::default()
+                },
+                witness_k: None,
+                kt_max_staleness: None,
+                verified_within: None,
+            },
+        )
+        .await
+        .unwrap()
+}

@@ -67,10 +67,10 @@ impl Statement for ArchivePackage {
         StatementClass::new("ratatoskr.sdk.archive", KeyClass::Device)
     }
 }
-const EPOCH: &str = "archive-epoch";
-const ENTRY: &str = "archive-entry";
+pub(crate) const EPOCH: &str = "archive-epoch";
+pub(crate) const ENTRY: &str = "archive-entry";
 const SOURCE: &str = "archive-source";
-const ERASED: &str = "archive-erased";
+pub(crate) const ERASED: &str = "archive-erased";
 const DONE: &str = "archive-effect";
 
 // Completion stores an archive ID, never a second recoverable copy of its message keys.
@@ -115,17 +115,17 @@ fn key_name(id: ArchiveId, epoch: u64) -> String {
         data_encoding::HEXLOWER.encode(&id.0)
     )
 }
-fn entry_key(id: ArchiveId, source: MessageRef) -> Vec<u8> {
+pub(crate) fn entry_key(id: ArchiveId, source: MessageRef) -> Vec<u8> {
     [id.0.to_vec(), seq_key(source.space, source.seq)].concat()
 }
-fn aad(id: ArchiveId, entry: &ArchivedCiphertext) -> Result<Vec<u8>> {
+pub(crate) fn aad(id: ArchiveId, entry: &ArchivedCiphertext) -> Result<Vec<u8>> {
     Ok(rtk_codec::to_vec(&(
         id,
         entry.annotation.statement.message_ref(),
         entry.expires,
     ))?)
 }
-fn epoch_key(tx: &Tx<'_>, id: ArchiveId) -> Result<AeadKey> {
+pub(crate) fn epoch_key(tx: &Tx<'_>, id: ArchiveId) -> Result<AeadKey> {
     let bytes = tx
         .get_secret(EPOCH, &id.0)?
         .ok_or_else(|| crate::store::missing("archive epoch key"))?;
@@ -142,11 +142,14 @@ fn validate(ctx: &mut Ctx<'_>, plan: &ArchivePlan) -> Result<()> {
     {
         return Err(Outcome::Malformed.into());
     }
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, plan.space)?;
     crate::recovery_evidence::require_ready(ctx)?;
     let space = crate::space::load(ctx.tx, plan.space)?;
     crate::space::require_sendable(&space)?;
-    if !space.policy.holds(ctx.principal()?, "declassify") {
+    if !space
+        .policy
+        .holds_at(ctx.principal()?, "declassify", ctx.now)
+    {
         return Err(Outcome::PolicyDenied.into());
     }
     crate::identity_journal::require_high_risk(ctx)?;
@@ -187,27 +190,52 @@ fn source_bytes(
     let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
         .filter(|m| m.reference() == reference && m.has_content())
         .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-    let h = &held.header.statement;
-    // These are the authenticated send-time classes, never a later looser policy.
-    if !h.burn_class.triggers.triggers().is_empty()
-        || h.kind == rtk_types::Kind::Secret
-        || h.retention_class
-            .ceiling()
-            .is_some_and(|c| c < plan.retention)
-    {
-        return Err(Outcome::PolicyDenied.into());
-    }
     // The source is this endpoint's own record of a message it validated: its body is read, and
     // opened against the commitment it was validated under, as the storage returns it.
     let (bytes, body) = crate::receive::held_opened(ctx.tx, &held)?;
-    crate::derivation::author_consent(
-        ctx,
-        reference,
-        held.sender,
-        &body,
-        rtk_policy::DerivativeKind::Snapshot,
-    )?;
+    if !eligible(&held.header.statement, &body, plan.retention) {
+        return Err(Outcome::PolicyDenied.into());
+    }
     Ok((held, bytes))
+}
+
+/// Whether a message may be archived for `retention` (§7.3, §7.9, §12.9). The message itself
+/// decides, by what its author sealed and signed into it when sending: its kind, its burn and
+/// retention classes, and whether its author denied copies of it outside the log. Nothing said
+/// later admits or withdraws it here; a burn or a shorter ceiling erases it.
+pub(crate) fn eligible(
+    header: &rtk_proto::PublicHeader,
+    body: &rtk_proto::SealedBody,
+    retention: DurationMs,
+) -> bool {
+    let history = rtk_mls::HistoryPolicy::Archive {
+        custodians: Default::default(),
+        retention,
+    };
+    history.archive_allowed(header)
+        && body.derivative_policy.snapshot != rtk_proto::DerivativeValue::Deny
+}
+
+/// Check a copy of a message that came another way than the log: its author's signature, the
+/// broker's annotation, and that exactly this body was committed to. The author may have left or
+/// rotated its key since.
+pub(crate) fn verify_copy(
+    ctx: &Ctx<'_>,
+    header: &SignedHeader,
+    annotation: &SignedAnnotation,
+    body: &[u8],
+) -> Result<()> {
+    let device = header.statement.sender_device;
+    let signer = crate::evidence::historical_signer(ctx, device, header)?;
+    rtk_proto::UnvalidatedMessage::new(annotation.clone(), header.clone(), Vec::new())
+        .open(
+            &crate::sequencer::key(ctx, header.statement.space)?,
+            &signer,
+            &header.aad()?,
+            body,
+        )
+        .map(|_| ())
+        .map_err(Into::into)
 }
 impl Endpoint {
     /// Declare this endpoint as an archive custodian and bind its HPKE receiving key to the
@@ -285,7 +313,7 @@ impl Endpoint {
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             if !crate::space::load(ctx.tx, package.plan.space)?
                 .policy
-                .holds(issuer, "declassify")
+                .holds_at(issuer, "declassify", ctx.now)
             {
                 return Err(Outcome::PolicyDenied.into());
             }
@@ -355,20 +383,6 @@ impl Endpoint {
                         .statement
                         .delivered_at
                         .saturating_add(package.plan.retention)
-                    || entry
-                        .header
-                        .statement
-                        .retention_class
-                        .ceiling()
-                        .is_some_and(|c| c < package.plan.retention)
-                    || entry.header.statement.kind == rtk_types::Kind::Secret
-                    || !entry
-                        .header
-                        .statement
-                        .burn_class
-                        .triggers
-                        .triggers()
-                        .is_empty()
                 {
                     return Err(Outcome::PolicyDenied.into());
                 }
@@ -378,7 +392,7 @@ impl Endpoint {
                     return Err(Outcome::TargetMismatch.into());
                 }
                 if ctx.tx.exists(ERASED, &at)?
-                    || crate::facts::burn_notice(ctx.tx, source.space, source.seq)?.is_some()
+                    || crate::facts::withdrawn(ctx, source.space, source.seq)?
                 {
                     continue;
                 }
@@ -398,36 +412,9 @@ impl Endpoint {
                     &aad(package.plan.archive, entry)?,
                     &entry.ciphertext,
                 )?;
-                let sender =
-                    crate::facts::principal_of(ctx.tx, entry.header.statement.sender_device)?
-                        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-                let sender_key = crate::facts::device_key(
-                    ctx.tx,
-                    ctx.now,
-                    &ctx.inner.trust,
-                    sender,
-                    entry.header.statement.sender_device,
-                )?;
-                rtk_proto::UnvalidatedMessage::new(
-                    entry.annotation.clone(),
-                    entry.header.clone(),
-                    Vec::new(),
-                )
-                .open(
-                    &ctx.inner.trust.broker,
-                    &sender_key,
-                    &entry.header.aad()?,
-                    &bytes,
-                )?;
-                if entry.header.statement.kind == rtk_types::Kind::Secret
-                    || !entry
-                        .header
-                        .statement
-                        .burn_class
-                        .triggers
-                        .triggers()
-                        .is_empty()
-                {
+                verify_copy(ctx, &entry.header, &entry.annotation, &bytes)?;
+                let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
+                if !eligible(&entry.header.statement, &body, package.plan.retention) {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 ctx.tx.put(ENTRY, &at, entry)?;
@@ -480,23 +467,7 @@ impl Endpoint {
                 erase_mark(ctx.tx, archive, &at)?;
                 return Ok(Err(Outcome::TargetBurned));
             }
-            // The entry opened when it was imported or made: what no longer opens was damaged
-            // in this endpoint's storage.
-            let damaged = |_| crate::store::corrupt("archive entry");
-            let wrapped = epoch_key(ctx.tx, archive)?
-                .open(
-                    &AeadNonce(entry.wrapping_nonce),
-                    &aad(archive, &entry)?,
-                    &entry.wrapped_key,
-                )
-                .map_err(damaged)?;
-            let key = AeadKey::from_bytes(Zeroizing::new(crate::store::exact(
-                &wrapped,
-                "archive entry key",
-            )?));
-            let bytes = key
-                .open(&AeadNonce::ZERO, &aad(archive, &entry)?, &entry.ciphertext)
-                .map_err(damaged)?;
+            let bytes = entry_bytes(archive, &epoch_key(ctx.tx, archive)?, &entry)?;
             let body = crate::store::stored_body(&bytes)?;
             Ok(Ok(crate::SealedBodyView::of(&body, None, None)))
         })
@@ -547,15 +518,7 @@ impl Endpoint {
                     erase_mark(ctx.tx, archive, &at)?;
                     continue;
                 }
-                let secret = old.open(
-                    &AeadNonce(entry.wrapping_nonce),
-                    &aad(archive, &entry)?,
-                    &entry.wrapped_key,
-                )?;
-                let nonce = AeadNonce::random(ctx.rng);
-                entry.wrapped_key = new.seal(&nonce, &aad(archive, &entry)?, &secret)?;
-                entry.wrapping_nonce = nonce.0;
-                ctx.tx.put(ENTRY, &at, &entry)?;
+                rewrap(ctx, archive, &old, &new, &at, &mut entry)?;
                 entries.push(entry);
             }
             plan.sources = entries
@@ -570,6 +533,76 @@ impl Endpoint {
         .await
     }
 }
+/// Archive one message: encrypt it under a key of its own and wrap that key under the epoch key.
+pub(crate) fn keep(
+    ctx: &mut Ctx<'_>,
+    archive: ArchiveId,
+    epoch: &AeadKey,
+    header: SignedHeader,
+    annotation: SignedAnnotation,
+    expires: Timestamp,
+    bytes: &[u8],
+) -> Result<ArchivedCiphertext> {
+    let source = annotation.statement.message_ref();
+    let key = AeadKey::generate(ctx.rng);
+    let nonce = AeadNonce::random(ctx.rng);
+    let mut entry = ArchivedCiphertext {
+        header,
+        annotation,
+        expires,
+        ciphertext: Vec::new(),
+        wrapping_nonce: nonce.0,
+        wrapped_key: Vec::new(),
+    };
+    let bound = aad(archive, &entry)?;
+    entry.ciphertext = key.seal(&AeadNonce::ZERO, &bound, bytes)?;
+    entry.wrapped_key = epoch.seal(&nonce, &bound, key.expose_secret())?;
+    ctx.tx.put(ENTRY, &entry_key(archive, source), &entry)?;
+    ctx.tx.put(
+        SOURCE,
+        &[seq_key(source.space, source.seq), archive.0.to_vec()].concat(),
+        &(archive, source),
+    )?;
+    Ok(entry)
+}
+
+/// The archived plaintext. The entry opened when it was imported or made: what no longer opens
+/// was damaged in this endpoint's storage.
+pub(crate) fn entry_bytes(
+    archive: ArchiveId,
+    epoch: &AeadKey,
+    entry: &ArchivedCiphertext,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let damaged = |_| crate::store::corrupt("archive entry");
+    let bound = aad(archive, entry)?;
+    let wrapped = epoch
+        .open(&AeadNonce(entry.wrapping_nonce), &bound, &entry.wrapped_key)
+        .map_err(damaged)?;
+    let key = AeadKey::from_bytes(Zeroizing::new(crate::store::exact(
+        &wrapped,
+        "archive entry key",
+    )?));
+    key.open(&AeadNonce::ZERO, &bound, &entry.ciphertext)
+        .map_err(damaged)
+}
+
+/// Wrap a surviving message key under the next epoch key (§7.9).
+pub(crate) fn rewrap(
+    ctx: &mut Ctx<'_>,
+    archive: ArchiveId,
+    old: &AeadKey,
+    new: &AeadKey,
+    at: &[u8],
+    entry: &mut ArchivedCiphertext,
+) -> Result<()> {
+    let bound = aad(archive, entry)?;
+    let secret = old.open(&AeadNonce(entry.wrapping_nonce), &bound, &entry.wrapped_key)?;
+    let nonce = AeadNonce::random(ctx.rng);
+    entry.wrapped_key = new.seal(&nonce, &bound, &secret)?;
+    entry.wrapping_nonce = nonce.0;
+    ctx.tx.put(ENTRY, at, entry)
+}
+
 fn package(
     ctx: &Ctx<'_>,
     plan: ArchivePlan,
@@ -675,27 +708,15 @@ impl ExternalSystem for ArchiveSystem {
                     if expires <= ctx.now {
                         return Err(Outcome::TargetBurned.into());
                     }
-                    let key = AeadKey::generate(ctx.rng);
-                    let nonce = AeadNonce::random(ctx.rng);
-                    let mut entry = ArchivedCiphertext {
-                        header: held.header,
-                        annotation: held.annotation,
+                    entries.push(keep(
+                        ctx,
+                        plan.archive,
+                        &epoch,
+                        held.header,
+                        held.annotation,
                         expires,
-                        ciphertext: Vec::new(),
-                        wrapping_nonce: nonce.0,
-                        wrapped_key: Vec::new(),
-                    };
-                    let bound = aad(plan.archive, &entry)?;
-                    entry.ciphertext = key.seal(&AeadNonce::ZERO, &bound, &bytes)?;
-                    entry.wrapped_key = epoch.seal(&nonce, &bound, key.expose_secret())?;
-                    ctx.tx
-                        .put(ENTRY, &entry_key(plan.archive, *source), &entry)?;
-                    ctx.tx.put(
-                        SOURCE,
-                        &[seq_key(source.space, source.seq), plan.archive.0.to_vec()].concat(),
-                        &(plan.archive, *source),
-                    )?;
-                    entries.push(entry);
+                        &bytes,
+                    )?);
                 }
                 let sealed = package(ctx, plan, 1, &epoch, entries)?;
                 let bytes = rtk_codec::to_vec(&sealed)?;
@@ -756,7 +777,7 @@ pub(crate) fn burn(tx: &Tx<'_>, source: MessageRef) -> Result<()> {
     Ok(())
 }
 
-fn erase_mark(tx: &Tx<'_>, archive: ArchiveId, at: &[u8]) -> Result<()> {
+pub(crate) fn erase_mark(tx: &Tx<'_>, archive: ArchiveId, at: &[u8]) -> Result<()> {
     let (epoch, _): (u64, ArchivePlan) = tx.require(EPOCH, &archive.0, "archive epoch")?;
     if !tx.exists(ERASED, at)? {
         tx.put(ERASED, at, &epoch)?;

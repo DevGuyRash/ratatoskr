@@ -878,12 +878,7 @@ async fn registration_rights_effect_scope_and_quotas_are_enforced() {
             .unwrap()
             .contains(registration::LOSS_OF_CONTROL)
     );
-    let destination = reg
-        .inventory_destination(rtk_labels::inventory::Placement::Service {
-            operator: None,
-            infrastructure: None,
-        })
-        .unwrap();
+    let destination = reg.inventory_destination().unwrap();
     assert!(destination.name.contains("Notify"));
     assert_eq!(destination.id, destination.expected_id().unwrap());
     let original = event(&reg, 1);
@@ -898,6 +893,7 @@ async fn registration_rights_effect_scope_and_quotas_are_enforced() {
             },
             ledger: original.ledger().unwrap(),
             provenance: "member",
+            kind: &rtk_types::Kind::Text,
             content: event::Content::Text("outside scope"),
             attachment_handles: &[],
             burn: &BurnClass::none(),
@@ -1985,6 +1981,7 @@ async fn configured_egress_size_allows_a_larger_complete_event_and_preserves_its
             },
             ledger: rtk_proto::LedgerId([1; 16]),
             provenance: "member",
+            kind: &rtk_types::Kind::Text,
             content: Content::Text(&text),
             attachment_handles: &[],
             burn: &BurnClass::none(),

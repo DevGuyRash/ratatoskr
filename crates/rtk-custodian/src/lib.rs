@@ -27,8 +27,16 @@
 //! - Adapters: the [`adapter::BoundAdapter`] trait with [`adapter::CredentialPlacement`],
 //!   schema-generated from `adapters/*.toml` (`build.rs`), feature-gated; the evidence registry
 //!   ([`Custodian::adapters`]) and the reflection-declaration harness ([`adapter::harness`]).
+//! - Custody backup (§7.9, §7.11 "Backups"): [`Custodian::backup_custody`] seals the keys and
+//!   the held secrets, but never a partitioned slice, to the user's recovery key on opt-in;
+//!   [`backup::RestoredCustody`] opens one and [`Custodian::open_restored`] adopts it in a
+//!   custodian that holds nothing yet.
 //! - Keys and evidence: [`keys::CustodianKeys`] (backup only on opt-in), the conformance
 //!   statement ([`conformance`]), and veiled-use availability ([`CellBackend`]).
+//! - AF5 (§7.11): accepting a credential lists the issuer authority its destinations' adapters
+//!   declare enumerable, before any use; [`Custodian::run_authority_monitor`] lists every such
+//!   destination again at least every `orp-monitor-cadence` ([`Custodian::monitor_authority`]
+//!   is one pass) and quarantines authority the gate did not create in the issuance book.
 //! - Routing: [`Custodian::route_tool`] selects the installed adapter or an explicitly granted
 //!   contained use; [`Custodian::record_controller_grant`] records D3/D4 grants before use.
 //! - Provider budgets: [`ModelReservation`] is the stable protocol projection of a durable
@@ -59,6 +67,11 @@
 
 mod accept;
 pub mod adapter;
+mod authority;
+mod authorize;
+pub mod backup;
+#[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+pub mod cell_guest;
 pub mod cells;
 mod commit;
 pub mod conformance;
@@ -67,11 +80,14 @@ mod entropy;
 mod envelope;
 mod error;
 mod grant;
+#[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+mod hypervisor;
 pub mod ingest;
 mod issuer;
 pub mod keys;
 pub mod lifecycle;
 pub mod model;
+mod named;
 mod net;
 pub use model::ModelReservation;
 pub mod protocol;
@@ -79,9 +95,11 @@ mod relay;
 #[cfg(feature = "remote-custodian")]
 pub mod remote;
 pub mod reveal;
+mod rotation;
 pub mod routing;
 pub mod scrub;
 pub mod serve;
+pub mod settle;
 #[cfg(feature = "egress-proxy")]
 pub mod sidecar;
 mod state;
@@ -99,6 +117,14 @@ pub use custodian::{Custodian, CustodianConfig};
 pub use envelope::{LeakGrant, PolicyBundle};
 pub use error::{Error, Result};
 pub use lifecycle::Explanation;
+pub use named::{KeyEvidence, KeyPins};
 pub use net::NetworkConfig;
+pub use rotation::KeyRotation;
 pub use state::{CellAttestationRecord, CellKind, LedgerEvent, UseLedgerEntry};
 pub use store::StoreConfig;
+/// Replacing a PostgreSQL store with a restored custody backup (§7.9). A SQLite store is files,
+/// which whoever owns their directory moves.
+#[cfg(feature = "postgres")]
+pub mod replaced_store {
+    pub use crate::store_pg::{discard_aside, put_back, set_aside};
+}

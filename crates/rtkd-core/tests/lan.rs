@@ -4,8 +4,8 @@ use rtkd_core::lan::*;
 use std::time::{Duration, Instant};
 #[test]
 fn real_mdns_announces_only_an_opaque_sequencer_and_resolves_it() {
-    let mut advertiser =
-        LanDiscovery::new().expect("local multicast capability required for LAN feature test");
+    let mut advertiser = LanDiscovery::announcer()
+        .expect("local multicast capability required for LAN feature test");
     let browser = LanDiscovery::new().unwrap();
     let announcement = LanAnnouncement::new(44999, &mut rand_core::OsRng).unwrap();
     let info = announcement.service_info().unwrap();
@@ -29,7 +29,39 @@ fn real_mdns_announces_only_an_opaque_sequencer_and_resolves_it() {
     let service = found.expect("real multicast discovery must resolve the registered service");
     assert_eq!(service.port, 44999);
     assert!(!service.addresses.is_empty());
-    assert!(!service.authenticated(), "mDNS does not replace mutual TLS");
+}
+
+/// Whatever else is announced on the network, a sequencer stays findable for as long as it runs:
+/// its announcer takes in no results that nobody reads.
+#[test]
+fn an_announcer_still_answers_after_many_other_announcements() {
+    let mut advertiser = LanDiscovery::announcer().unwrap();
+    let announcement = LanAnnouncement::new(44997, &mut rand_core::OsRng).unwrap();
+    advertiser.announce(&announcement).unwrap();
+    let crowd = mdns_sd::ServiceDaemon::new().unwrap();
+    for _ in 0..24 {
+        let other = LanAnnouncement::new(44996, &mut rand_core::OsRng).unwrap();
+        crowd.register(other.service_info().unwrap()).unwrap();
+    }
+    std::thread::sleep(Duration::from_secs(5));
+    // A peer that starts now has heard no earlier announcement, so only an answer reaches it.
+    let browser = LanDiscovery::new().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut found = false;
+    while !found && Instant::now() < deadline {
+        found = browser
+            .next(Duration::from_millis(500))
+            .unwrap()
+            .is_some_and(|service| service.fullname == announcement.fullname());
+    }
+    let _ = browser.shutdown();
+    let _ = advertiser.shutdown();
+    crowd
+        .shutdown()
+        .unwrap()
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap();
+    assert!(found, "the sequencer answers a peer that starts later");
 }
 
 #[test]
@@ -37,7 +69,7 @@ fn shutdown_withdraws_the_announcement_from_a_real_peer() {
     use mdns_sd::ServiceEvent;
     let peer = mdns_sd::ServiceDaemon::new().unwrap();
     let observations = peer.browse("_ratatoskr._tcp.local.").unwrap();
-    let mut advertiser = LanDiscovery::new().unwrap();
+    let mut advertiser = LanDiscovery::announcer().unwrap();
     let announcement = LanAnnouncement::new(44998, &mut rand_core::OsRng).unwrap();
     advertiser.announce(&announcement).unwrap();
     assert!(

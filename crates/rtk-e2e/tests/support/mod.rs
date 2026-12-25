@@ -16,6 +16,27 @@ use std::{
 
 pub const WAIT: Duration = Duration::from_secs(60);
 
+/// W5 and W7 require durable acknowledgments. The default disposable cluster
+/// tests process crashes with disk flushes disabled.
+/// The node must be stopped and already configured for TLS.
+pub async fn start_durable_node(cluster: &mut rtk_testkit::PgCluster, name: &str) {
+    OpenOptions::new()
+        .append(true)
+        .open(cluster.node(name).data_dir().join("postgresql.conf"))
+        .unwrap()
+        .write_all(b"\nfsync=on\nfull_page_writes=on\nsynchronous_commit=on\n")
+        .unwrap();
+    cluster.restart(name).await;
+    let connection = cluster.node(name).connect("postgres").await;
+    for setting in ["fsync", "full_page_writes", "synchronous_commit", "ssl"] {
+        let row = connection
+            .query_one(&format!("SHOW {setting}"), &[])
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, String>(0), "on", "{name}: {setting}");
+    }
+}
+
 pub async fn binary(package: &'static str, name: &'static str) -> PathBuf {
     tokio::task::spawn_blocking(move || rtk_testkit::bin_path(package, name))
         .await
@@ -80,11 +101,7 @@ impl Process {
         restore: bool,
     ) -> (Self, std::net::SocketAddr, String) {
         let executable = binary("rtk-broker", "rtk-broker").await;
-        // A real failpoint abort must not leave a core dump containing test credentials.
-        let mut command = Command::new("/bin/sh");
-        command
-            .args(["-c", "ulimit -c 0; exec \"$0\" \"$@\""])
-            .arg(executable);
+        let mut command = rtk_testkit::crash_command(executable);
         if restore {
             command.arg("--restore");
         }
@@ -140,6 +157,25 @@ impl Daemon {
     pub async fn start() -> Self {
         Self::resume(tempfile::tempdir().unwrap()).await
     }
+    /// The daemon of a person, who decides in a shell what an agent's controller decides elsewhere.
+    pub async fn start_person() -> Self {
+        let state = tempfile::tempdir().unwrap();
+        let executable = binary("rtkd", "rtkd").await;
+        let (process, client, authorization) =
+            Self::launch(state.path(), &executable, None, true).await;
+        Self {
+            state,
+            process: Some(process),
+            client,
+            authorization,
+            executable,
+            failpoints: None,
+        }
+    }
+    /// The `rtkd` executable this daemon runs.
+    pub fn executable(&self) -> &std::path::Path {
+        &self.executable
+    }
     /// PRD §15.4: inject failures into the real daemon, including before readiness.
     pub async fn start_with_failpoints(spec: &str) -> Self {
         let executable = binary("rtkd", "rtkd").await;
@@ -170,7 +206,7 @@ impl Daemon {
         failpoints: Option<String>,
     ) -> Self {
         let (process, client, authorization) =
-            Self::launch(state.path(), &executable, failpoints.as_deref()).await;
+            Self::launch(state.path(), &executable, failpoints.as_deref(), false).await;
         Self {
             state,
             process: Some(process),
@@ -184,6 +220,7 @@ impl Daemon {
         state: &Path,
         executable: &Path,
         failpoints: Option<&str>,
+        person: bool,
     ) -> (Process, rtk_api::LocalClient, zeroize::Zeroizing<String>) {
         let mut seed = zeroize::Zeroizing::new([0; 32]);
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut *seed);
@@ -195,9 +232,14 @@ impl Daemon {
             .args(["run", "--state-dir"])
             .arg(state)
             .arg("--token-stdin")
+            .args(person.then_some("--person"))
             .env_clear();
         if let Some(spec) = failpoints {
             command.env("RTK_FAILPOINTS", spec);
+        }
+        // What the daemon logs, for whoever looks for the cause of a failure.
+        if let Some(filter) = std::env::var_os("RTK_E2E_LOG") {
+            command.env("RUST_LOG", filter);
         }
         let mut process = Process::spawn(command, &state.join("captures"), "daemon");
         process
@@ -231,10 +273,14 @@ impl Daemon {
                     .await
                 {
                     let status = completed(response);
-                    assert!(
+                    // One whose custodian is on another machine runs none (§17.5).
+                    let remote = std::fs::read_to_string(state.join("daemon.toml"))
+                        .is_ok_and(|text| text.contains("[custodian]"));
+                    assert_eq!(
                         status
                             .running
-                            .contains(&rtk_api::dto::DaemonRole::Custodian)
+                            .contains(&rtk_api::dto::DaemonRole::Custodian),
+                        !remote
                     );
                     assert!(status.running.contains(&rtk_api::dto::DaemonRole::Endpoint));
                     break;
@@ -257,7 +303,7 @@ impl Daemon {
     async fn relaunch(&mut self, failpoints: Option<&str>) {
         drop(self.process.take());
         let (process, client, authorization) =
-            Self::launch(self.state.path(), &self.executable, failpoints).await;
+            Self::launch(self.state.path(), &self.executable, failpoints, false).await;
         self.process = Some(process);
         self.client = client;
         self.authorization = authorization;
@@ -279,10 +325,50 @@ impl Daemon {
         self.client.call::<O>(input, WAIT).await.unwrap()
     }
     pub async fn cli(&self, args: &[&str], input: Option<&[u8]>) -> (ExitStatus, Value) {
+        let (status, bytes) = self.run_cli(true, args, input).await;
+        let value = serde_json::from_slice(&bytes).expect("CLI returned its JSON envelope");
+        (status, value)
+    }
+    /// Expel `member` from the organization this daemon runs, as its operator, a person who confirms it here.
+    pub async fn expel(&self, member: &str) {
+        let [proposal, code] = self.asked_to_expel(member).await;
+        let confirm = ["confirm", &proposal, "--code", &code];
+        let (_, confirmed) = self.cli(&confirm, None).await;
+        assert_eq!(
+            confirmed["reply"]["outcome"], "durably-queued",
+            "{confirmed}"
+        );
+    }
+    /// Ask to expel `member`: the proposal, and the code with which the operator confirms it.
+    pub async fn asked_to_expel(&self, member: &str) -> [String; 2] {
+        let expel = ["enroll", "--expel", member];
+        let (_, asked) = self.cli(&expel, None).await;
+        assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
+        let proposal = asked["reply"]["proposal_id"].as_str().unwrap();
+        let (_, shown) = self.cli(&["confirm", proposal], None).await;
+        let decision = shown["reply"]["reason"].as_str().unwrap();
+        let (_, code) = decision.rsplit_once("Code: ").unwrap();
+        [proposal.to_owned(), code.to_owned()]
+    }
+    /// What a person reads: the CLI's output without `--json`.
+    pub async fn cli_human(&self, args: &[&str]) -> (ExitStatus, String) {
+        let (status, bytes) = self.run_cli(false, args, None).await;
+        (status, String::from_utf8(bytes).expect("CLI wrote text"))
+    }
+    pub async fn run_cli(
+        &self,
+        json: bool,
+        args: &[&str],
+        input: Option<&[u8]>,
+    ) -> (ExitStatus, Vec<u8>) {
         let mut command = Command::new(binary("rtk-cli", "rtk").await);
+        if json {
+            command.arg("--json");
+        }
+        // `up` binds the folder it runs in to its device (§4.4), so each daemon has its own.
         command
-            .arg("--json")
             .args(args)
+            .current_dir(self.state.path())
             .env_clear()
             .env("RTK_API_SOCKET", self.state.path().join("api/rtkd.sock"))
             .env("RTK_API_TOKEN", self.authorization.as_str());
@@ -312,8 +398,7 @@ impl Daemon {
                 .join(format!("cli-{}.err", process.child.id())),
         )
         .unwrap();
-        let value = serde_json::from_slice(&bytes).expect("CLI returned its JSON envelope");
-        (status, value)
+        (status, bytes)
     }
 }
 pub fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
@@ -446,4 +531,17 @@ impl Daemon {
             .expect("record incomplete process case");
         evidence
     }
+}
+
+/// Nearest-rank p50 and p99 for a non-empty workload sample.
+pub fn measure(name: &str, latencies: &mut [Duration]) -> Duration {
+    latencies.sort_unstable();
+    let n = latencies.len();
+    let p99 = latencies[(n * 99).div_ceil(100) - 1];
+    eprintln!(
+        "{name} n={n} p50={:?} p99={p99:?} max={:?}",
+        latencies[n.div_ceil(2) - 1],
+        latencies[n - 1]
+    );
+    p99
 }

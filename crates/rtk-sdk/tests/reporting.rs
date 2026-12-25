@@ -12,11 +12,8 @@ use rtk_sdk::{
 use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, WakeLevel};
 use std::collections::BTreeSet;
 
-async fn reporting<P, J>(
-    pki: &Pki,
-    broker: &common::TestBroker<P, J>,
-    audit: &common::TestBroker<P, J>,
-) where
+async fn reporting<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
+where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
@@ -48,8 +45,7 @@ async fn reporting<P, J>(
             .endpoint
             .declare_reporting(ReportingPolicy {
                 space,
-                recipient: host_recipient,
-                enabled: true
+                recipient: Some(host_recipient),
             })
             .await
             .unwrap_err()
@@ -98,8 +94,7 @@ async fn reporting<P, J>(
         .endpoint
         .declare_reporting(ReportingPolicy {
             space,
-            recipient,
-            enabled: true,
+            recipient: Some(recipient),
         })
         .await
         .unwrap();
@@ -137,21 +132,9 @@ async fn reporting<P, J>(
         alice.endpoint.space_info(space).await.unwrap().cursor >= seq
     })
     .await;
-    let audit = audit
-        .audit_record(
-            space,
-            rtk_retention::audit::AuditEvent {
-                kind: rtk_retention::audit::AuditKind::Declassified,
-                subject: rtk_retention::audit::AuditSubject::Message(source),
-                actor: Some(alice.device),
-                at: pki.now(),
-            },
-        )
-        .await;
     let plan = ReportPlan {
         source,
         preserve: true,
-        audit: Some(audit),
     };
     alice
         .endpoint
@@ -274,6 +257,19 @@ async fn reporting<P, J>(
             "{what}: {error:?}"
         );
     }
+    // Each attempt sent its records into the space, and Alice's own copies of them come back to her
+    // and are stored again. The last one has to be in before her records are damaged: a later one
+    // would meet the damage, or undo it.
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "after the attempts".into())
+        .await
+        .unwrap();
+    let last = a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(space).await.unwrap().cursor >= last
+    })
+    .await;
     // The same signed baseline is used on resume, before the adapter is called.
     let damage = damage_attempt();
     let error = runner.run(&a, space, request, &system).await.unwrap_err();
@@ -349,9 +345,8 @@ async fn reporting<P, J>(
         assert!(matches!(error, SdkError::Store(_)), "{what}: {error:?}");
         damage.lift();
     }
-    let EffectOutcome::Done { response, .. } =
-        runner.run(&a, space, request, &system).await.unwrap()
-    else {
+    let outcome = runner.run(&a, space, request, &system).await.unwrap();
+    let EffectOutcome::Done { response, .. } = outcome else {
         panic!("preservation should complete")
     };
     let packet: EncryptedReport = rtk_codec::from_slice(&response.body).unwrap();
@@ -369,6 +364,22 @@ async fn reporting<P, J>(
     assert_eq!(
         alice.endpoint.preserved_report(source).await.unwrap(),
         packet
+    );
+    // It is good only while Bob is the moderator: nobody else can open it.
+    let off = alice.endpoint.declare_moderator(space, None).await.unwrap();
+    let off = a.wait_accepted(off, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(space).await.unwrap().cursor >= off
+    })
+    .await;
+    assert_eq!(
+        alice
+            .endpoint
+            .preserved_report(source)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound
     );
     // Each attempt that was not sent left its intent on the ledger with no outcome; the attempt
     // that was made left its outcome.
@@ -424,7 +435,7 @@ async fn reporting<P, J>(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reporting_on_sqlite() {
     let pki = common::system_pki();
-    reporting(&pki, &pki.sqlite_broker(), &pki.sqlite_broker()).await;
+    reporting(&pki, &pki.sqlite_broker()).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reporting_on_postgresql() {
@@ -432,8 +443,5 @@ async fn reporting_on_postgresql() {
     let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
         return;
     };
-    let Some((audit, _audit_cluster)) = common::pg::broker(&pki).await else {
-        return;
-    };
-    reporting(&pki, &broker, &audit).await;
+    reporting(&pki, &broker).await;
 }

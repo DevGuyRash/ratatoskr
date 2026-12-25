@@ -38,7 +38,8 @@
 //! - External keys and OPAQUE (§4.11), each behind a feature: `sshsig` (`SshPublicKey`,
 //!   `verify_sshsig`, namespace `ratatoskr-controller`, FIDO presence and verification flags),
 //!   `openpgp` (`OpenPgpCert` with its signing-key expiry, `verify_openpgp_detached`, with
-//!   subkey binding and back-signature checks), and `opaque`
+//!   subkey binding and back-signature checks), `smime` (`verify_smime_detached` and
+//!   `verify_smime_statement`, naming the signing key and never a person), and `opaque`
 //!   (`OpaqueServerSetup`, `OpaqueRecord`, `OpaqueClientRegistration`, `OpaqueClientLogin`,
 //!   `OpaqueServerLogin`). External signers sign the same [`signed_bytes`] a native key signs.
 //! - Passkeys (§4.2, §4.11), behind the `webauthn` feature: `WebAuthnRelyingParty` verifies an
@@ -64,8 +65,11 @@ mod opaque;
 mod openpgp;
 mod passphrase;
 mod pool;
+pub mod private_fs;
 mod rng;
 mod sign;
+#[cfg(feature = "smime")]
+mod smime;
 #[cfg(feature = "sshsig")]
 mod sshsig;
 mod stream;
@@ -99,6 +103,8 @@ pub use pool::{ComputePool, Pending, PoolError};
 pub use rand_core;
 pub use rng::{OsRng, Rng, SeededRng};
 pub use sign::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey, signed_bytes};
+#[cfg(feature = "smime")]
+pub use smime::{SmimeSigner, verify_smime_detached, verify_smime_statement};
 #[cfg(feature = "sshsig")]
 pub use sshsig::{SSHSIG_CONTROLLER_NAMESPACE, SshPublicKey, verify_sshsig};
 pub use stream::{
@@ -106,5 +112,5 @@ pub use stream::{
     SealedAttachment, open_attachment, open_attachment_chunk, seal_attachment,
 };
 #[cfg(feature = "webauthn")]
-pub use webauthn::WebAuthnRelyingParty;
+pub use webauthn::{PasskeyOptions, PasskeyRegistration, WebAuthnRelyingParty};
 pub use x25519::{X25519Public, X25519Secret};

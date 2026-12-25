@@ -1,0 +1,516 @@
+//! What a member may say of an archive it did not make (PRD §7.3, §7.9): it holds everything only
+//! when each message the space sequenced without it is held or accounted for, and every custodian
+//! has answered. Over a real broker, one upkeep pass at a time.
+#[path = "../../rtk-bridges/tests/support/deployment.rs"]
+mod deployment;
+mod enrollment {
+    //! What the deployment enrolls its members with.
+    use super::sdk::{Member, Pki};
+    pub async fn enroll_custody(
+        pki: &Pki,
+        seed: u64,
+        kind: rtk_proto::PrincipalKind,
+        custody: rtk_types::KeyCustody,
+    ) -> Member {
+        Member::enroll_with_custody(pki, seed, kind, pki.feeds(1), custody).await
+    }
+}
+#[path = "common/mod.rs"]
+mod sdk;
+
+use deployment::Deployment;
+use rtk_env::{Clock, ManualClock, SystemClock};
+use rtk_mls::{GroupPolicy, HistoryPolicy};
+use rtk_policy::SpaceTemplate;
+use rtk_proto::{DerivativePolicy, DerivativeValue, Payload, PrincipalKind, TextPayload};
+use rtk_sdk::space_management::CreationOptions;
+use rtk_sdk::{BrokerClient, Compose, SpaceArchive, SpaceKind, SpaceState};
+use rtk_types::{DurationMs, RetentionClass, Seq, SpaceId, Timestamp};
+use sdk::{Member, WAIT, close_broker_client, eventually, introduce};
+use std::sync::Arc;
+
+const WEEK: DurationMs = DurationMs::from_days(7);
+
+struct World {
+    deployment: Deployment,
+    clock: Arc<ManualClock>,
+    /// Every enrolled member's endpoint.
+    endpoints: std::sync::Mutex<Vec<rtk_sdk::Endpoint>>,
+}
+type Seat<'a> = (&'a Member, &'a BrokerClient);
+
+impl World {
+    /// The clock starts `back` ago: MLS judges KeyPackages by the machine's.
+    async fn start(back: DurationMs) -> Self {
+        let start = SystemClock.now().as_millis() - back.as_millis();
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+        Self {
+            deployment: Deployment::start_on(clock.clone()).await,
+            clock,
+            endpoints: Default::default(),
+        }
+    }
+    async fn members<const N: usize>(&self, seed: u64) -> [Member; N] {
+        let mut members = Vec::new();
+        for n in 0..N as u64 {
+            let custody = rtk_types::KeyCustody::PrincipalHeld;
+            let member = self
+                .deployment
+                .member(seed + n, PrincipalKind::Agent, custody)
+                .await;
+            for other in &members {
+                introduce(other, &member).await;
+            }
+            self.endpoints.lock().unwrap().push(member.endpoint.clone());
+            members.push(member);
+        }
+        members.try_into().ok().unwrap()
+    }
+    /// Alice's space, archived for a week by `custodians`.
+    async fn space(&self, alice: Seat<'_>, custodians: &[&Member]) -> SpaceId {
+        let template = self.deployment.pki.template(SpaceTemplate::Team);
+        let options = CreationOptions {
+            name: "archived".into(),
+            policy: None,
+            confidentiality: rtk_types::Confidentiality::Sealed,
+            discoverability: rtk_types::Discoverability::Private,
+            verified_within: None,
+            retention: None,
+            group: GroupPolicy {
+                history: HistoryPolicy::Archive {
+                    custodians: custodians.iter().map(|c| c.principal).collect(),
+                    retention: WEEK,
+                },
+                ..Default::default()
+            },
+            witness_k: None,
+            kt_max_staleness: None,
+        };
+        let space = alice
+            .0
+            .endpoint
+            .create_named_space(template, SpaceKind::Group, options)
+            .await
+            .unwrap();
+        self.deployment.publish(alice.0, alice.1, space).await;
+        space
+    }
+    async fn join(&self, alice: Seat<'_>, member: Seat<'_>, space: SpaceId) {
+        member.1.flush();
+        // Time has passed: whoever judges the join needs a current view of the newcomer's device,
+        // and whoever admits it one of the authority feeds.
+        let mut facts = member.0.facts.clone();
+        let newest = facts.chain.last().unwrap().certificate.statement.clone();
+        facts.kt.push(self.deployment.pki.kt(newest));
+        let endpoints = self.endpoints.lock().unwrap().clone();
+        for endpoint in endpoints {
+            endpoint.record_principal(facts.clone()).await.unwrap();
+        }
+        for (seat, client) in [alice, member] {
+            refresh((seat, client)).await;
+        }
+        self.deployment
+            .join(alice.0, alice.1, member.0, space)
+            .await;
+    }
+    /// Take upkeep passes of `seats` alone, a quarter of an hour apart, until `member` no longer
+    /// waits for `custodian`.
+    async fn answered(
+        &self,
+        member: &Member,
+        custodian: &Member,
+        seats: &[Seat<'_>],
+        space: SpaceId,
+    ) -> SpaceArchive {
+        for _ in 0..12 {
+            for _ in 0..10 {
+                for (seat, client) in seats {
+                    let _ = seat.endpoint.maintain_archives().await;
+                    client.flush();
+                }
+                let archive = member.endpoint.space_archive(space).await.unwrap();
+                if !archive.unanswered.contains(&custodian.principal) {
+                    return archive;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            self.clock.advance(DurationMs::from_mins(15));
+            for seat in seats {
+                refresh(*seat).await;
+            }
+        }
+        panic!("the custodian was never asked, or never answered")
+    }
+}
+
+/// Read the authority feeds, once the session of a client that lapsed is a new one.
+async fn refresh((member, client): Seat<'_>) {
+    eventually(&member.endpoint, || async {
+        client.refresh_authority().await.is_ok()
+    })
+    .await;
+}
+
+/// Send `text` from one member; where it was sequenced.
+async fn say(from: Seat<'_>, space: SpaceId, text: &str, shape: impl FnOnce(&mut Compose)) -> Seq {
+    let (member, client) = from;
+    // An agent sends to a grown space once its policy took note of the growth.
+    member
+        .endpoint
+        .acknowledge_membership(space, None)
+        .await
+        .unwrap();
+    let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
+    let supersedes = None;
+    let text = text.into();
+    let payload = Payload::Text(TextPayload { text, supersedes });
+    let mut compose = Compose::new(space, thread, payload);
+    shape(&mut compose);
+    let id = member.endpoint.send(compose).await.unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap()
+}
+async fn texts(member: &Member, space: SpaceId) -> Vec<String> {
+    let held = member.endpoint.archived_messages(space, Seq(0), 64).await;
+    held.unwrap()
+        .into_iter()
+        .map(|message| match message.body.payload {
+            Payload::Text(text) => text.text,
+            other => panic!("a text: {other:?}"),
+        })
+        .collect()
+}
+/// Archive what `custodian` received so far.
+async fn archived(custodian: &Member, space: SpaceId, count: usize) {
+    eventually(&custodian.endpoint, || async {
+        custodian.endpoint.maintain_archives().await.unwrap();
+        texts(custodian, space).await.len() == count
+    })
+    .await;
+}
+async fn remove(alice: Seat<'_>, member: &Member, space: SpaceId) {
+    let endpoint = &alice.0.endpoint;
+    let out = endpoint.queue_native_removal(space, member.device).await;
+    endpoint
+        .commit_native_change(alice.1, out.unwrap())
+        .await
+        .unwrap();
+    eventually(&member.endpoint, || async {
+        member.endpoint.space_info(space).await.unwrap().state == SpaceState::Removed
+    })
+    .await;
+}
+fn entries(member: &Member) -> rusqlite::Connection {
+    rusqlite::Connection::open(&member.db).unwrap()
+}
+
+/// A custodian that joined late answers with what little it has, and one whose archive lost a
+/// message says that there is none. Neither answer passes for the whole archive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_archive_is_complete_only_when_everything_sent_is_accounted_for_by_every_custodian() {
+    let world = World::start(DurationMs::from_hours(12)).await;
+    let [alice, bob, dora, carol, erin] = world.members(7301).await;
+    let a = world.deployment.client(&alice).await;
+    let b = world.deployment.client(&bob).await;
+    let d = world.deployment.client(&dora).await;
+    let c = world.deployment.client(&carol).await;
+    let e = world.deployment.client(&erin).await;
+    let space = world.space((&alice, &a), &[&bob, &dora]).await;
+    world.join((&alice, &a), (&bob, &b), space).await;
+    say((&alice, &a), space, "first", |_| {}).await;
+    say((&alice, &a), space, "second", |_| {}).await;
+    archived(&bob, space, 2).await;
+    world.join((&alice, &a), (&dora, &d), space).await;
+    world.join((&alice, &a), (&carol, &c), space).await;
+
+    // Dora answers before she has fetched anything herself; Bob is away.
+    let seats: [Seat<'_>; 2] = [(&carol, &c), (&dora, &d)];
+    let archive = world.answered(&carol, &dora, &seats, space).await;
+    assert!(!archive.complete && archive.owed > 0);
+    assert_eq!(archive.unanswered, [bob.principal]);
+    assert!(texts(&carol, space).await.is_empty());
+    let seats: [Seat<'_>; 2] = [(&carol, &c), (&bob, &b)];
+    let archive = world.answered(&carol, &bob, &seats, space).await;
+    assert!(archive.complete, "{archive:?}");
+    assert_eq!(texts(&carol, space).await, ["first", "second"]);
+    let seats: [Seat<'_>; 2] = [(&dora, &d), (&bob, &b)];
+    world.answered(&dora, &bob, &seats, space).await;
+    assert_eq!(texts(&dora, space).await, ["first", "second"]);
+
+    // Bob withholds one from Erin. Dora's answer shows it.
+    let forget = "DELETE FROM sdk_records WHERE key = (SELECT key FROM sdk_records
+        WHERE kind = 'archive-entry' ORDER BY key LIMIT 1) AND kind = 'archive-entry'";
+    assert_eq!(entries(&bob).execute(forget, []).unwrap(), 1);
+    world.join((&alice, &a), (&erin, &e), space).await;
+    let seats: [Seat<'_>; 2] = [(&erin, &e), (&bob, &b)];
+    let archive = world.answered(&erin, &bob, &seats, space).await;
+    assert!(!archive.complete);
+    assert_eq!(archive.unanswered, [dora.principal]);
+    assert_eq!(texts(&erin, space).await, ["second"]);
+    let withheld = archive.omitted;
+    let seats: [Seat<'_>; 2] = [(&erin, &e), (&dora, &d)];
+    let archive = world.answered(&erin, &dora, &seats, space).await;
+    assert!(archive.complete);
+    assert_eq!(archive.omitted, withheld - 1);
+    assert_eq!(texts(&erin, space).await, ["first", "second"]);
+    for client in [a, b, c, d, e] {
+        close_broker_client(client).await;
+    }
+}
+
+/// The only custodian that holds the archive leaves before it answered Carol. Another that had not
+/// heard from it either when it answered her has since, so Carol asks that one again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_custodian_that_left_handed_on_still_reaches_a_later_member() {
+    let world = World::start(DurationMs::from_hours(12)).await;
+    let [alice, bob, dora, carol] = world.members(7311).await;
+    let a = world.deployment.client(&alice).await;
+    let b = world.deployment.client(&bob).await;
+    let d = world.deployment.client(&dora).await;
+    let c = world.deployment.client(&carol).await;
+    let space = world.space((&alice, &a), &[&bob, &dora]).await;
+    world.join((&alice, &a), (&bob, &b), space).await;
+    say((&alice, &a), space, "first", |_| {}).await;
+    archived(&bob, space, 1).await;
+    world.join((&alice, &a), (&dora, &d), space).await;
+    // What Carol asks of Bob is lost on his side.
+    let device: String = carol
+        .device
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let lose = format!(
+        "CREATE TRIGGER lose AFTER INSERT ON sdk_records
+         WHEN NEW.kind = 'space-archive-asked' AND substr(NEW.key, 17) = x'{device}'
+         BEGIN DELETE FROM sdk_records WHERE kind = NEW.kind AND key = NEW.key; END"
+    );
+    entries(&bob).execute_batch(&lose).unwrap();
+    world.join((&alice, &a), (&carol, &c), space).await;
+    let seats: [Seat<'_>; 2] = [(&carol, &c), (&dora, &d)];
+    let archive = world.answered(&carol, &dora, &seats, space).await;
+    assert_eq!(archive.unanswered, [bob.principal]);
+    let seats: [Seat<'_>; 2] = [(&dora, &d), (&bob, &b)];
+    world.answered(&dora, &bob, &seats, space).await;
+
+    remove((&alice, &a), &bob, space).await;
+    eventually(&carol.endpoint, || async {
+        let archive = carol.endpoint.space_archive(space).await.unwrap();
+        archive.unanswered == [dora.principal] && !archive.complete
+    })
+    .await;
+    let seats: [Seat<'_>; 2] = [(&carol, &c), (&dora, &d)];
+    let archive = world.answered(&carol, &dora, &seats, space).await;
+    assert!(archive.complete, "{archive:?}");
+    assert_eq!(texts(&carol, space).await, ["first"]);
+    for client in [a, b, c, d] {
+        close_broker_client(client).await;
+    }
+}
+
+/// Two devices of one custodian are two archives: the second fetches from the first what came
+/// before it, and says it is incomplete until it has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_custodians_second_device_fetches_what_the_first_archived() {
+    let world = World::start(DurationMs::from_hours(12)).await;
+    let [alice, mut bob] = world.members(7321).await;
+    let a = world.deployment.client(&alice).await;
+    let b = world.deployment.client(&bob).await;
+    let space = world.space((&alice, &a), &[&bob]).await;
+    world.join((&alice, &a), (&bob, &b), space).await;
+    say((&alice, &a), space, "first", |_| {}).await;
+    archived(&bob, space, 1).await;
+
+    let pki = &world.deployment.pki;
+    let second = bob.link_device(pki, 7329).await;
+    alice
+        .endpoint
+        .record_principal(bob.facts.clone())
+        .await
+        .unwrap();
+    introduce(&alice, &second).await;
+    let identity = bob.endpoint.identity().await.unwrap();
+    let chain = bob.facts.chain.iter();
+    world
+        .deployment
+        .broker
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(bob.principal),
+            rtk_kt::KtEntry {
+                principal: bob.principal,
+                devices: chain.map(|c| c.certificate.statement.clone()).collect(),
+                custodian_keys: Vec::new(),
+                credentials: vec![identity.credential.statement.clone()],
+                controller_set: identity.credential.statement.controller_set.clone(),
+                attributes: Vec::new(),
+            },
+            pki.now(),
+        )
+        .await
+        .unwrap();
+    let s = world.deployment.client(&second).await;
+    world.join((&alice, &a), (&second, &s), space).await;
+    let archive = second.endpoint.space_archive(space).await.unwrap();
+    assert!(archive.custodian && !archive.complete);
+    let seats: [Seat<'_>; 2] = [(&second, &s), (&bob, &b)];
+    let archive = world.answered(&second, &bob, &seats, space).await;
+    assert!(archive.complete);
+    assert_eq!(texts(&second, space).await, ["first"]);
+    for client in [a, b, s] {
+        close_broker_client(client).await;
+    }
+}
+
+/// A restored member is owed what was sent while its disk was behind, and gets it from the
+/// archive (§4.6(c)). Whoever left keeps its copies no longer than the space did. An author's
+/// deny, sealed in the message, keeps it out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_member_recovers_its_gap_and_a_member_that_left_erases_what_lapsed() {
+    let world = World::start(DurationMs::from_hours(12)).await;
+    let [alice, bob, mut carol] = world.members(7331).await;
+    let a = world.deployment.client(&alice).await;
+    let b = world.deployment.client(&bob).await;
+    let c = world.deployment.client(&carol).await;
+    let space = world.space((&alice, &a), &[&bob]).await;
+    world.join((&alice, &a), (&bob, &b), space).await;
+    world.join((&alice, &a), (&carol, &c), space).await;
+    // Her retrieval of what came before her join is over when her disk is copied.
+    let seats: [Seat<'_>; 2] = [(&carol, &c), (&bob, &b)];
+    let archive = world.answered(&carol, &bob, &seats, space).await;
+    assert!(archive.complete);
+    let before = say((&alice, &a), space, "before", |_| {}).await;
+    eventually(&carol.endpoint, || async {
+        carol.endpoint.space_info(space).await.unwrap().cursor >= before
+    })
+    .await;
+    let snapshot = carol.snapshot();
+    say((&carol, &c), space, "from the lost disk", |_| {}).await;
+    say((&alice, &a), space, "while it was away", |_| {}).await;
+    say((&alice, &a), space, "not for copies", |compose| {
+        compose.derivative_policy = DerivativePolicy {
+            snapshot: DerivativeValue::Deny,
+            ..Default::default()
+        };
+    })
+    .await;
+    say((&alice, &a), space, "last", |compose| {
+        compose.retention = RetentionClass::new(DurationMs::ZERO, Some(WEEK));
+    })
+    .await;
+    archived(&bob, space, 4).await;
+    close_broker_client(c).await;
+    carol.restore(&world.deployment.pki, &snapshot).await;
+    let c = world.deployment.client(&carol).await;
+    eventually(&carol.endpoint, || async {
+        let _ = carol.endpoint.drive_rejoin(&c).await;
+        let _ = alice.endpoint.drive_readmissions(&a).await;
+        carol.endpoint.space_info(space).await.unwrap().state == SpaceState::Active
+    })
+    .await;
+    let archive = carol.endpoint.space_archive(space).await.unwrap();
+    assert!(!archive.complete && archive.owed >= 4);
+    let seats: [Seat<'_>; 2] = [(&carol, &c), (&bob, &b)];
+    let archive = world.answered(&carol, &bob, &seats, space).await;
+    assert!(archive.complete, "{archive:?}");
+    let gap = ["from the lost disk", "while it was away", "last"];
+    assert_eq!(texts(&carol, space).await, gap);
+
+    remove((&alice, &a), &bob, space).await;
+    let kept = "SELECT count(*) FROM sdk_records WHERE kind = 'archive-entry'";
+    let count = || -> i64 { entries(&bob).query_row(kept, [], |row| row.get(0)).unwrap() };
+    assert_eq!(count(), 4);
+    world.clock.advance(DurationMs::from_days(8));
+    bob.endpoint.maintain_archives().await.unwrap();
+    assert_eq!(count(), 0);
+    for client in [a, b, c] {
+        close_broker_client(client).await;
+    }
+}
+
+/// A custodian's copy of a reply lost its excerpt when the quoted message burned, so no member
+/// could check it against its author's signature. It stays out of the archive, and what was said
+/// after it is archived all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_whose_quoted_message_burned_holds_up_no_archive() {
+    let world = World::start(DurationMs::from_hours(12)).await;
+    let [alice, bob] = world.members(7341).await;
+    let a = world.deployment.client(&alice).await;
+    let b = world.deployment.client(&bob).await;
+    let space = world.space((&alice, &a), &[&bob]).await;
+    world.join((&alice, &a), (&bob, &b), space).await;
+    let from: Seat<'_> = (&alice, &a);
+    let words = "the quick brown fox";
+    let seq = say(from, space, words, |_| {}).await;
+    let history = alice.endpoint.history(space).await.unwrap();
+    let said = history.iter().find(|entry| entry.message.seq == seq);
+    let target = said.unwrap().message;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let excerpt = Some("quick brown".into());
+    let reply = alice
+        .endpoint
+        .reply(target, thread, "indeed".into(), excerpt)
+        .await
+        .unwrap();
+    a.wait_accepted(reply, WAIT).await.unwrap();
+    let reply = alice.endpoint.sent_ref(reply).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.body(reply).await.is_ok()
+    })
+    .await;
+    let request = alice.endpoint.request_burn(target).await.unwrap();
+    a.burn(request).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.reply_state(reply).await.unwrap() == rtk_sdk::ReplyState::TargetBurned
+    })
+    .await;
+    say(from, space, "later", |_| {}).await;
+    archived(&bob, space, 1).await;
+    assert_eq!(texts(&bob, space).await, ["later"]);
+    for client in [a, b] {
+        close_broker_client(client).await;
+    }
+}
+
+/// §7.9, §12.5: whoever fetches a message from the archive learns that a delegate wrote it, though
+/// the statement that says so was sent before they joined.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_archived_message_names_the_delegate_that_wrote_it() {
+    let world = World::start(DurationMs::from_hours(12)).await;
+    let [alice, bob, carol] = world.members(7341).await;
+    let a = world.deployment.client(&alice).await;
+    let b = world.deployment.client(&bob).await;
+    let c = world.deployment.client(&carol).await;
+    let space = world.space((&alice, &a), &[&bob]).await;
+    world.join((&alice, &a), (&bob, &b), space).await;
+    say((&alice, &a), space, "mine", |_| {}).await;
+    refresh((&alice, &a)).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let delegate = sdk::local_delegate(&alice.endpoint, space, thread, world.clock.now()).await;
+    let id = alice
+        .endpoint
+        .as_local_delegate(delegate, rtk_types::RequestId::from_bytes([1; 16]))
+        .await
+        .unwrap()
+        .send_text(space, thread, "my helper's".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    archived(&bob, space, 2).await;
+    world.join((&alice, &a), (&carol, &c), space).await;
+    let seats: [Seat<'_>; 2] = [(&carol, &c), (&bob, &b)];
+    world.answered(&carol, &bob, &seats, space).await;
+    for member in [&bob, &carol] {
+        let held = member.endpoint.archived_messages(space, Seq(0), 64).await;
+        let writers: Vec<_> = held
+            .unwrap()
+            .iter()
+            .map(|held| (held.sender, held.on_behalf_of))
+            .collect();
+        assert_eq!(
+            writers,
+            [(alice.principal, None), (alice.principal, Some(delegate))]
+        );
+    }
+    for client in [a, b, c] {
+        close_broker_client(client).await;
+    }
+}

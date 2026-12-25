@@ -36,6 +36,11 @@ passkey-auth = { workspace = true, optional = true }
 data-encoding = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 ciborium = { workspace = true, optional = true }
+cms = { workspace = true, optional = true }
+der = { workspace = true, optional = true }
+x509-cert = { workspace = true, optional = true }
+rustls-webpki = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
 
 [features]
 # OPAQUE (draft-irtf-cfrg-opaque-16, as opaque-ke 3.0 implements it) for the two §4.11 uses:
@@ -45,14 +50,27 @@ opaque = ["dep:opaque-ke"]
 sshsig = ["dep:ssh-key"]
 # OpenPGP detached-signature verification with subkey binding and back-signature checks (§4.11).
 openpgp = ["dep:pgp", "dep:rsa"]
+# S/MIME detached-signature verification: the CMS message `cms` parses, verified by
+# `rustls-webpki` with the key in the signer's certificate (§4.11, §17.6).
+smime = ["dep:cms", "dep:der", "dep:x509-cert", "dep:rustls-webpki", "dep:rustls-pki-types"]
 # Passkey (WebAuthn) assertion verification for a relying party (§4.2, §4.11).
 webauthn = ["dep:passkey-auth", "dep:data-encoding", "dep:url", "dep:ciborium"]
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+windows-permissions.workspace = true
+windows-registry.workspace = true
 
 [dev-dependencies]
 # Build FIDO-backed and forged SSH signatures, and check stored seeds, in tests.
 ed25519-dalek.workspace = true
 # A software ES256 authenticator that signs passkey assertions in tests.
 rcgen.workspace = true
+rtk-env.workspace = true
+rtk-testkit.workspace = true
 ssh-key.workspace = true
 proptest.workspace = true
 tempfile.workspace = true

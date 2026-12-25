@@ -83,6 +83,7 @@ impl Profile {
                 },
                 F::SignatureInvalid,
                 F::NotAdmitted,
+                F::VerificationStale,
             ]);
         }
         match self {
@@ -231,29 +232,46 @@ impl OperationSpec {
         use OperationId::*;
         match self.id {
             MessageRead | AttachmentRead | Inbox | InboxWatch | MessageSearch | LocatorResolve
-            | LinkOpen | LinkRedeem | NoticeList | MessageLineage => {
+            | LinkOpen | LinkRedeem | NoticeList | MessageLineage | MentionResults => {
                 result.extend([
                     F::TargetBurned,
+                    F::BurnedBeforeDelivery,
                     F::ViewConsumedUnconfirmed,
                     F::DecryptFailed,
                 ]);
             }
-            SpaceInventory | DisclosureDetail | Evidence | Explain => {
+            SpaceInventory | DisclosureDetail | Evidence | Explain | SecurityAnswer => {
                 result.extend([F::SignatureInvalid, F::DecryptFailed])
             }
-            SecretUse | SecretRelay => result.push(F::DecryptFailed),
+            SpaceSearch => result.extend([F::SignatureInvalid, F::HeaderMismatch]),
+            SecretUse => result.extend([F::DecryptFailed, F::DeclinedByExecutor]),
+            SecretRelay => result.push(F::DecryptFailed),
+            // The tool's use of a secret is a request that this endpoint's own rules can decline.
+            Run => result.push(F::DeclinedByExecutor),
+            SecretForward => result.push(F::TargetBurned),
             HandleResolve => result.push(F::HandleRetired),
+            // The request to decide on is itself a message that can burn before it is read.
+            ApprovalPropose => result.extend([F::TargetBurned, F::NotVisible, F::DecryptFailed]),
+            // Every gate of the first attempt decides again, the message's burn among them.
+            WebhookRedrive => result.extend([
+                F::TargetBurned,
+                F::NotVisible,
+                F::PolicyInputStale,
+                F::PolicyStaleSyncRequired,
+            ]),
             _ => {}
         }
         if matches!(
             self.id,
-            Ack | ThreadCreate
+            Ack | LocatorRotate
+                | ThreadCreate
                 | StateWrite
                 | Andon
                 | Interrupt
                 | RoleCreate
                 | RoleEdit
                 | RoleReplaceAuthority
+                | AuthoritySet
                 | GrantRevoke
                 | JoinApprove
                 | ConsentNarrow
@@ -268,14 +286,41 @@ impl OperationSpec {
                 | ControllerRevert
                 | IdentityVeto
                 | Confirm
+                | SpaceClose
+                | SpaceInviteWithdraw
+                | ReportDeclare
+                | SecretRevoke
+                | DeviceRevoke
         ) {
             result.push(F::DurablyQueued);
         }
-        if matches!(self.id, MessageSend | MessageEdit) {
+        if matches!(self.id, MessageSend | MessageEdit | DefectReport) {
             // A caller retry key may name only one intent in the SDK's durable outbox.
             result.push(F::CasConflict);
         }
+        if matches!(
+            self.id,
+            WebhookRegister | WebhookVerify | WebhookRotate | ConfigSet
+        ) {
+            result.push(F::CasConflict);
+        }
         if self.id == MessageEdit {
+            result.extend([F::TargetBurned, F::NotVisible]);
+        }
+        if self.id == SecretGet {
+            // One that is over here, with the reason (§7.11).
+            result.push(F::SecretUseDenied { reason: None });
+        }
+        if self.id == MessageSend {
+            // A stored attachment is copied only through its source's read, burn and STREAM
+            // authentication gates (§7.9).
+            result.extend([F::TargetBurned, F::NotVisible, F::DecryptFailed]);
+        }
+        if self.id == BackupRestore {
+            // The backup lapsed, or the key does not open it.
+            result.extend([F::TargetBurned, F::DecryptFailed]);
+        }
+        if self.id == BackupCreate {
             result.extend([F::TargetBurned, F::NotVisible]);
         }
         if self.id == IntroductionSend {
@@ -286,16 +331,50 @@ impl OperationSpec {
         }
         if matches!(
             self.id,
-            SpaceFork | MessageCrossPost | MessageDerived | Summarize
+            SpaceFork | MessageCrossPost | MessageReshare | MessageDerived | Summarize
         ) {
             // The same source read/burn guards run before preparing any managed copy (§6.6, §8.8).
             result.extend([F::TargetBurned, F::NotVisible, F::TargetMismatch]);
         }
-        if self.id == BudgetApply {
+        if matches!(self.id, BudgetApply | SpaceRecover) {
             result.push(F::TargetBurned);
+        }
+        if matches!(self.id, ReportRead | ReportPreserve) {
+            result.extend([F::TargetBurned, F::NotVisible, F::DecryptFailed]);
+        }
+        if self.id == Run {
+            // A provider adapter's call reserves its maximum against the run's ledger (§14.3).
+            result.extend([F::BudgetDenied, F::BudgetUnboundable]);
         }
         if self.id == StateWrite {
             result.push(F::EpochStale);
+        }
+        if matches!(
+            self.id,
+            SpaceUpdate
+                | SpaceRemove
+                | SpaceAutoAdmit
+                | DirectoryList
+                | DirectoryEdit
+                | DirectoryUnlist
+        ) {
+            // Another member's commit was sequenced before this one.
+            result.push(F::EpochStale);
+        }
+        if matches!(
+            self.id,
+            CallStart
+                | CallJoin
+                | CallLeave
+                | CallEnd
+                | CallMute
+                | CallRecord
+                | CallAudioWrite
+                | CallAudioRead
+        ) {
+            // A call is named by its announcement, which another start can supersede, and a
+            // join can race an MLS commit that changes the key epoch.
+            result.extend([F::NotVisible, F::TargetMismatch, F::EpochStale]);
         }
         result.sort_by_key(ToString::to_string);
         result.dedup_by(|a, b| outcomes::same_family(a, b));
@@ -371,6 +450,7 @@ impl OperationSpec {
     /// Decode untrusted arguments, checking framing size, closed DTO fields and native IDs.
     pub fn decode_request(&self, bytes: &[u8]) -> Result<Request, ApiError> {
         bounded(bytes)?;
+        crate::exact_numbers(bytes)?;
         (self.decode)(bytes).or_else(|error| {
             if let Ok(arguments) = decode::<Value>(bytes) {
                 self.check_bounds(&arguments)?;
@@ -424,6 +504,18 @@ pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
     bounded(bytes)?;
     serde_json::from_slice(bytes).map_err(|_| ApiError::new(ErrorKind::InvalidInput))
 }
+/// Require a JSON object before invoking the typed decoder. Keep the original bytes so
+/// it can reject duplicate fields that a round trip through a JSON map would discard.
+pub(crate) fn object_json<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Box<serde_json::value::RawValue>, D::Error> {
+    let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+    if !json.get().trim_start().starts_with('{') {
+        return Err(serde::de::Error::custom("expected a JSON object"));
+    }
+    Ok(json)
+}
+
 // Keep arguments as JSON so serde's buffered enum decoder cannot admit numeric tags.
 // RawValue also preserves duplicate fields for the operation's decoder to reject.
 #[derive(Deserialize)]
@@ -444,10 +536,7 @@ fn operation_name<'de, D: serde::Deserializer<'de>>(
 
 impl<'de> Deserialize<'de> for RequestEnvelope {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-        if !json.get().trim_start().starts_with('{') {
-            return Err(serde::de::Error::custom("expected a request object"));
-        }
+        let json = crate::registry::object_json(deserializer)?;
         Self::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
             .map_err(serde::de::Error::custom)
     }
@@ -572,6 +661,12 @@ pub fn operation_for_tool(name: &str) -> Result<&'static OperationSpec, ApiError
 // Each line is one user-facing operation, including commands that remain build-gated.
 // Adding a row updates dispatch, typed client bindings and both generated documents.
 catalogue! {
+    ExtAuthorize: "ext.authorize", 1, ExtensionAuthorizeRequest => Committed, Identity, false, "Sequence a space creator's extension grant and operation rights for a member, keeping the member's other authority.";
+    ExtInstall: "ext.install", 1, ExtensionInstallRequest => ExtensionInstallation, Registration, false, "Start an operator-provisioned extension for this endpoint, declared as a plaintext recipient before it can receive anything; installing grants no capability.";
+    ExtGrant: "ext.grant", 1, ExtensionGrantRequest => RequestView, Request, false, "Send one signed grant of a single extension capability, bound to an instance generation, space, principal and operation.";
+    ExtInvoke: "ext.invoke", 1, ExtensionInvokeRequest => ExtensionInvocation, Request, false, "Execute a held extension request in the isolated extension process under separately verified grants.";
+    ExtSwap: "ext.swap", 1, ExtensionSwapRequest => ExtensionSwap, Registration, false, "Hot-swap an extension to another provisioned module: quiesce, revoke, migrate, then activate or roll back under a fresh generation.";
+    ExtRemove: "ext.remove", 1, ExtensionRemoveRequest => ExtensionRemoval, Registration, false, "Stop an extension in a space and take back what it declared; its module stays in the operator's catalog.";
     SpaceInventory: "space.inventory", 1, SpaceRequest => SpaceInventoryResult, Read, false, "Read the certified roster, signed plaintext declarations, immutable label history and exported objects.";
     SpaceLabelsSet: "space.labels.set", 1, LabelPolicyRequest => Committed, Identity, false, "Sequence admission and approved-destination policy before it affects labels or admissions.";
     EgressPrepareJoin: "egress.prepare_join", 1, EgressPublishRequest => Empty, Write, false, "Prepare the member declaration carried by a signed join offer, before approved-destination admission.";
@@ -584,48 +679,77 @@ catalogue! {
     ConfigSet: "config.set", 1, ConfigDocument => ConfigResult, Identity, false, "Validate and atomically replace handle-only daemon configuration; changed process settings require restart.";
     Evidence: "evidence", 4, Empty => EvidenceResult, Read, false, "Read the exact build and configuration evidence manifest, including uncovered combinations.";
     SpacePolicySetEnvelope: "space.policy.set_envelope", 2, EnvelopeRequest => Committed, Identity, false, "Sequence the complete retention envelope and burn, reporting and auditor policy.";
+    SpacePolicySetPadding: "space.policy.set_padding", 1, PaddingRequest => Committed, Identity, false, "Choose the size buckets that messages and attachments of a space are padded to.";
     SpaceLegalHoldApply: "space.legal_hold.apply", 2, LegalHoldRequest => Committed, Identity, false, "Raise the retention floor and, when required, ceiling for messages not already deleted.";
     CallSetSpeakingMode: "call.set_speaking_mode", 2, SpeakingModeRequest => Committed, Write, false, "Sequence the space's visible or hidden speaking policy; never silently downgrade a call.";
+    ApprovalList: "approval.list", 1, PageRequest => Page<ApprovalAskView>, Read, false, "List decisions other members asked for that wait for the caller as an approver.";
+    ApprovalPropose: "approval.propose", 1, MessageRequest => ProposalView, Write, false, "Prepare this principal's decision on an approval another member asked the space for; confirm it in a ceremony.";
     ApprovalRevoke: "approval.revoke", 2, MessageRequest => ApprovalRevocationResult, Write, false, "Revoke an approval before its commit point, reporting when the operation can no longer be stopped.";
+    MentionResults: "mention.results", 1, MessageRequest => Vec<MentionReport>, Read, false, "Read how each mention in one of the caller's messages ended, with the subscription offer a member that does not follow the thread can be sent.";
+    MentionPull: "mention.pull", 1, MentionPullRequest => Empty, Identity, false, "Allow a member's mentions to reach the caller in threads it does not follow, through a ceremony and for 30 days, or stop that at once.";
+    SubscriptionList: "subscription.list", 1, PageRequest => Page<SubscriptionOffer>, Read, false, "List the open offers to follow a thread; following or unfollowing it settles one.";
+    QuorumArrange: "quorum.arrange", 1, QuorumArrangeRequest => QuorumView, Request, false, "Send a message that wakes its targets once k of n members have acknowledged a message or claimed a request; the broker evaluates the condition and learns it.";
+    QuorumList: "quorum.list", 1, PageRequest => Page<QuorumView>, Read, false, "List the quorum wakes arranged here with who has been counted and whether each fired or expired unmet.";
+    QuietHoursSet: "wake.set-quiet-hours", 1, QuietHoursRequest => QuietHoursView, Identity, false, "Set the daily hours in which wakes are held back, or clear them; the broker applies them, so they are disclosed to host. An agent may lengthen its own; shortening or clearing them takes the owner of the installation.";
+    QuietHoursGet: "wake.quiet-hours", 1, Empty => QuietHoursView, Read, false, "Read the quiet hours this device applies and the ones the broker applies, which any of the caller's devices may have chosen.";
     SubscriptionRequest: "subscription.request", 2, crate::dto::SubscriptionRequest => SendResult, Send, false, "Offer a thread subscription to a principal; expands delivery audience and grants no authority.";
-    ReputationInspect: "reputation.inspect", 2, PageRequest => Page<ReputationInput>, Read, false, "Read the caller's local reputation inputs and whether their evidence survives.";
+    ReputationInspect: "reputation.inspect", 3, PageRequest => Page<ReputationInput>, Read, false, "Read the signals this endpoint derived and those shown to the caller about itself, each with its evidence, age and answer.";
     ReputationRespond: "reputation.respond", 2, ReputationResponseRequest => SendResult, Send, false, "Attach the subject's response to a local reputation input; no global score exists.";
     HandleIssue: "handle.issue", 3, HandleIssueRequest => HandleResult, Identity, false, "Ask the org authority to issue a handle under controller policy and non-reuse rules.";
     HandleRename: "handle.rename", 3, HandleRenameRequest => HandleResult, Identity, false, "Rename within the same org with optional bounded forwarding and permanent retirement.";
-    Up: "up", 3, UpRequest => UpResult, Identity, false, "Bootstrap identity, recovery ceremony and a solo space.";
+    Up: "up", 6, UpRequest => UpResult, Identity, false, "Bootstrap identity, recovery ceremony and a solo space.";
     Install: "install", 2, InstallRequest => Empty, Identity, false, "Install the signed distribution with platform consent.";
     DaemonStart: "daemon.start", 4, DaemonRequest => crate::dto::DaemonStatus, Identity, false, "Start a daemon role through the supervisor.";
     DaemonStop: "daemon.stop", 4, DaemonRequest => crate::dto::DaemonStatus, Write, false, "Stop a daemon role with owned-task cleanup.";
+    AdapterStatus: "adapter.status", 1, Empty => AdapterStatusResult, Read, false, "Read each local agent's wake tier, classes, activation state and file drop.";
+    AdapterHooks: "adapter.hooks", 1, AdapterHooksRequest => AdapterHooksResult, Registration, false, "Install, inspect or remove Ratatoskr's lifecycle hooks in Claude Code's or Codex's own settings; runs where the settings are, in the rtk CLI.";
     DaemonStatus: "daemon.status", 4, Empty => crate::dto::DaemonStatus, Read, false, "Read daemon roles, earned platform classes and any delivery the broker client holds.";
-    Run: "run", 3, RunRequest => RunResult, Secret, false, "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.";
-    SpaceCreate: "space.create", 4, SpaceCreateRequest => SpaceView, Identity, false, "Create a space from a template and explicit policy.";
-    SpaceList: "space.list", 3, PageRequest => Page<SpaceView>, Read, false, "List spaces visible to the caller.";
-    SpaceGet: "space.get", 3, SpaceRequest => SpaceView, Read, false, "Read a visible space and its earned label.";
-    SpaceUpdate: "space.update", 4, SpaceUpdateRequest => SpaceView, Identity, false, "Sequence a space policy change under its generation.";
-    SpaceLeave: "space.leave", 2, SpaceRequest => Committed, Identity, false, "Leave a space, reporting pending removal honestly.";
-    SpaceInvite: "space.invite", 2, MemberRequest => ProposalView, Identity, false, "Propose an invitation to a known principal.";
-    SpaceRemove: "space.remove", 2, MemberRequest => Committed, Identity, false, "Remove a principal under membership policy.";
-    SpaceFork: "space.fork", 5, ForkRequest => SpaceView, Send, false, "Create a derived space with re-encrypted, attributed history.";
+    Run: "run", 4, RunRequest => RunResult, Secret, false, "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.";
+    SpaceCreate: "space.create", 7, SpaceCreateRequest => SpaceView, Identity, false, "Create a space from a template and explicit policy.";
+    SpaceList: "space.list", 6, PageRequest => Page<SpaceView>, Read, false, "List spaces visible to the caller.";
+    SpaceGet: "space.get", 6, SpaceRequest => SpaceView, Read, false, "Read a visible space and its earned label.";
+    SpaceUpdate: "space.update", 8, SpaceUpdateRequest => SpaceView, Identity, false, "Sequence a space policy change under its generation.";
+    SpaceLeave: "space.leave", 4, SpaceLeaveRequest => Departure, Identity, false, "Leave a space, reporting pending removal honestly and how many secrets you shared there end for everybody. Its only administrator is told so first, and hands the space over or says to leave it without one.";
+    SpaceClose: "space.close", 1, SpaceRequest => Committed, Identity, false, "Close a space for good with a signed statement: nothing new is sent or admitted, and messages that burn with the space burn.";
+    SpaceInvite: "space.invite", 3, InviteRequest => SentIntroductionView, Identity, false, "Invite a principal to a group space by ID or handle; it joins once its own consent allows it, and airlock.list says what became of it.";
+    SpaceInviteWithdraw: "space.invite-withdraw", 1, MemberRequest => Empty, Identity, false, "Withdraw an invitation that has admitted nobody yet: one this principal sent, or with space:admin anybody's.";
+    SpaceRemove: "space.remove", 4, RemoveRequest => Removal, Identity, false, "Remove a principal under membership policy, or only the one device of it that `device` names. It ends the principal's invitations and approved requests; the secrets it shared there end for everybody; there is no ban, so a rule set with space.auto_admit that covers its org lets it in again, and the reply says so.";
+    SpaceFork: "space.fork", 8, ForkRequest => SpaceView, Send, false, "Create a derived space with re-encrypted, attributed history.";
+    SpaceSearch: "space.search", 1, SpaceSearchRequest => Page<PostView>, Read, false, "Search a transparent space's posts at its broker, which reads the query; order them by time or by reactions.";
     ThreadCreate: "thread.create", 2, ThreadCreateRequest => ThreadView, Write, false, "Create a thread with a sealed title.";
     ThreadList: "thread.list", 2, PageRequest => Page<ThreadView>, Read, false, "List visible threads in a space.";
     ThreadFollow: "thread.follow", 2, ThreadRequest => Empty, Write, false, "Follow a thread for local delivery.";
     ThreadUnfollow: "thread.unfollow", 2, ThreadRequest => Empty, Write, false, "Stop following a thread.";
     TemplateList: "template.list", 2, PageRequest => Page<TemplateView>, Read, false, "List available space templates.";
     TemplateGet: "template.get", 2, TemplateRequest => TemplateView, Read, false, "Read a capability-identified template.";
-    TemplateApply: "template.apply", 4, TemplateApplyRequest => SpaceView, Identity, false, "Instantiate a space template after policy checks.";
-    Dm: "dm", 3, DmRequest => SpaceView, Identity, false, "Open a direct space with contact consent.";
+    TemplateApply: "template.apply", 7, TemplateApplyRequest => SpaceView, Identity, false, "Instantiate a space template after policy checks.";
+    Dm: "dm", 8, DmRequest => SpaceView, Identity, false, "Open a direct space with contact consent using a target or a linked bridged pair; the invitation reaches the peer's airlock sealed to its devices.";
+    AirlockList: "airlock.list", 2, Empty => AirlockView, Read, false, "List the invitations waiting for this principal's controller, whose names and notes are untrusted, and what became of those it sent.";
+    AirlockDecline: "airlock.decline", 1, SpaceRequest => Empty, Write, false, "Burn every held invitation to a space; their senders learn nothing more.";
+    ArchiveRead: "archive.read", 3, ArchiveReadRequest => ArchiveView, Read, false, "Read this endpoint's archive of a space whose history policy is archive.";
+    ArchiveRotate: "archive.rotate", 1, SpaceRequest => ArchiveEpochView, Write, false, "Rotate this endpoint's archive epoch: re-wrap the surviving message keys and destroy the old epoch key.";
+    BackupCreate: "backup.create", 1, BackupCreateRequest => BackupView, Write, false, "Back up contacts, consent, verification state and opted-in history, sealed to the recovery key; never MLS state or a secret.";
+    BackupRestore: "backup.restore", 1, BackupRestoreRequest => BackupRestoreView, Identity, false, "Restore a backup of this principal; its spaces are rejoined, never restored.";
+    BackupRead: "backup.read", 3, BackupReadRequest => BackupHistoryView, Read, false, "Read the history restored from a backup until the backup expires.";
     Pair: "pair", 2, PairRequest => Empty, Gated, false, "Pairing is unproven in this build; returns capability-absent.";
-    Join: "join", 3, JoinRequest => RequestView, Identity, false, "Request admission; the endpoint creates the KeyPackage and signs consent after approval.";
-    JoinApprove: "join.approve", 3, JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";
-    MessageSend: "message.send", 5, MessageSendRequest => SendResult, Send, false, "Send prose with replies, quotes, mentions, locators and attachments.";
-    MessageRead: "message.read", 2, MessageRequest => MessageView, Read, false, "Read authorized message content after burn gates.";
-    MessageEdit: "message.edit", 3, MessageEditRequest => SendResult, Send, false, "Supersede a text message without editing a typed request.";
+    Join: "join", 4, JoinRequest => JoinView, Identity, false, "Request admission, or redeem a join link; the endpoint creates the KeyPackage and signs consent after approval.";
+    JoinApprove: "join.approve", 4, JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";
+    MessageSend: "message.send", 7, MessageSendRequest => SendResult, Send, false, "Send prose with replies, quotes, mentions, locators and attachments.";
+    JoinList: "join.list", 1, PageRequest => Page<JoinRequestView>, Read, false, "List the join requests waiting for the caller's decision, with their untrusted notes.";
+    JoinGet: "join.get", 1, JoinGetRequest => JoinRequestView, Read, false, "Read one pending join request, as its approver or as its requester.";
+    SpaceAutoAdmit: "space.auto_admit", 2, AutoAdmitRequest => SpaceView, Identity, false, "Name a member as the space's admission agent with the rule it admits by, or end auto-admission; the label the rule produces is shown before it can be chosen.";
+    MessageRead: "message.read", 5, MessageRequest => MessageView, Read, false, "Read authorized message content after burn gates. For a view-once or after-n-reads message this takes one of its views; acknowledge it with ack.";
+    MessageEdit: "message.edit", 4, MessageEditRequest => SendResult, Send, false, "Supersede a text message without editing a typed request.";
     MessageCrossPost: "message.cross-post", 3, MessageCopyRequest => Vec<SendResult>, Send, false, "Re-encrypt messages into another space with provenance and consent.";
-    MessageSearch: "message.search", 2, SearchRequest => Page<MessageView>, Read, false, "Search the authorized local message index.";
+    MessageReshare: "message.reshare", 1, ReshareRequest => Vec<SendResult>, Send, false, "Share earlier messages of a space with members who joined after them, with provenance and author consent.";
+    MessageSearch: "message.search", 5, SearchRequest => Page<MessageView>, Read, false, "Search the authorized local message index.";
+    MessageModerate: "message.moderate", 1, MessageModerateRequest => Empty, Write, false, "As a moderator the broker's operator named, hide a post of a transparent space from its search and feed, or show it again.";
     AttachmentRead: "attachment.read", 3, AttachmentReadRequest => AttachmentChunk, Read, false, "Read an authorized attachment range.";
-    Inbox: "inbox", 2, InboxRequest => InboxPage, Read, false, "Read or long-poll validated inbox entries.";
-    InboxWatch: "inbox.watch", 2, InboxRequest => InboxPage, Read, true, "Stream validated inbox pages over SSE.";
-    Ack: "ack", 2, AckRequest => Committed, Write, false, "Record a member acknowledgment.";
+    Inbox: "inbox", 5, InboxRequest => InboxPage, Read, false, "Read or long-poll validated inbox entries with their typed content. A message with limited views is listed without it, as awaiting-view.";
+    InboxWatch: "inbox.watch", 5, InboxRequest => InboxPage, Read, true, "Stream validated inbox pages over SSE.";
+    InboxHook: "inbox.hook", 1, InboxHookRequest => InboxHookResult, Write, false, "Take the briefing a harness lifecycle hook gives its agent; due wakes are dispatched through tier B.";
+    InboxPresented: "inbox.presented", 1, InboxPresentedRequest => Empty, Write, false, "Report that the messages of a briefing reached the agent's context.";
+    Ack: "ack", 3, AckRequest => Committed, Write, false, "Record a member acknowledgment.";
     BudgetApply: "budget.apply", 2, BudgetRequest => Rce<rtk_delivery::BudgetView>, Request, false, "Persist local monetary slices, price versions, reservations, ambiguity and unverified self-reports.";
     BudgetGet: "budget.get", 1, BudgetGetRequest => Rce<rtk_delivery::BudgetView>, Read, false, "Read the durable local ledger and its advisory qualification.";
     BudgetBinding: "budget.binding", 1, BudgetBindingRequest => Rce<rtk_delivery::ModelCostBinding>, Read, false, "Read the immutable request/content/price/output-cap reservation binding.";
@@ -639,7 +763,7 @@ catalogue! {
     MessageLineage: "message.lineage", 2, MessageRequest => Rce<rtk_proto::MessageLineage>, Read, false, "Read authenticated source references and trust floor after ordinary content and burn gates.";
     MessageDerived: "message.derived", 2, DerivedTextRequest => Committed, Send, false, "Send a derived message with authenticated source taint and inherited retention.";
     Summarize: "summarize", 2, SummaryRequest => Committed, Send, false, "Seal a member-produced summary with authenticated source lineage and inherited retention.";
-    DerivativeConsentPublish: "consent.publish-derivatives", 1, DerivativeConsentRequest => Committed, Send, false, "Publish a monotone in-group derivative-consent projection; relaxation requires consent.derivative-relax.";
+    DerivativeConsentPublish: "consent.publish-derivatives", 1, DerivativeConsentRequest => DerivativeConsentView, Send, false, "Publish a monotone in-group derivative-consent projection; widening it needs the controllers (`rtk consent widen`, or consent.loosen with their statement).";
     Floor: "floor", 1, FloorRequest => Rce<rtk_delivery::FloorStatus>, Request, false, "Request, grant or yield the broker-enforced rotating send right.";
     CoordinationApply: "coordination.apply", 1, CoordinationRequest => Committed, Request, false, "Sequence a commit-reveal round, workflow or register-history transition.";
     CoordinationGet: "coordination.get", 1, CoordinationGetRequest => Rce<rtk_delivery::CoordinationView>, Read, false, "Read a durable round or workflow with deadline outcomes.";
@@ -648,7 +772,7 @@ catalogue! {
     HandlingReport: "handling.report", 2, HandlingReportRequest => Rce<rtk_delivery::DeliveryEntry>, Request, false, "Report handling success or failure under its claim generation, with bounded retry and poison quarantine.";
     HandlingGet: "handling.get", 1, RequestRef => Rce<rtk_delivery::DeliveryEntry>, Read, false, "Read durable handling and dead-letter evidence.";
     RequestSubmit: "request.submit", 3, RequestSubmitRequest => RequestView, Request, false, "Submit a typed domain request with a required deadline.";
-    RequestGet: "request.get", 2, RequestRef => RequestView, Read, false, "Read operational, acceptance and dispute state.";
+    RequestGet: "request.get", 3, RequestRef => RequestDetail, Read, false, "Read a request with its operation and arguments, its lifecycle, and its result.";
     RequestCancel: "request.cancel", 2, CancelRequest => RequestView, Request, false, "Cancel a request tree with cooperative cleanup.";
     RequestDispute: "request.dispute", 2, DisputeRequest => RequestView, Request, false, "Dispute a result with accountable evidence.";
     RequestResolve: "request.resolve", 2, DisputeRequest => RequestView, Request, false, "Resolve a dispute under the named authority.";
@@ -663,103 +787,150 @@ catalogue! {
     Confirm: "confirm", 4, ConfirmRequest => Committed, Identity, false, "Verify a signed ceremony confirmation on an authenticated ceremony path and carry out the confirmed decision.";
     ProposalGet: "proposal.get", 2, ProposalRequest => ProposalView, Read, false, "Fetch typed fields for local ceremony rendering.";
     Reconcile: "reconcile", 4, ReconcileRequest => Committed, Request, false, "Resolve a request's uncertain effect, optionally naming its attempt; the endpoint signs confirmed-done, confirmed-not-done or abandoned.";
+    DefectReport: "defect.report", 1, DefectReportRequest => SendResult, Send, false, "Send a structured defect report to the space's owner role.";
     ReactionSend: "reaction.send", 2, ReactionRequest => SendResult, Send, false, "Send an informational reaction with no authority or wake.";
     ProgressSend: "progress.send", 2, ProgressRequest => SendResult, Send, false, "Report sealed progress on a request.";
-    Explain: "explain", 5, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
-    Preflight: "preflight", 13, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
+    Explain: "explain", 6, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
+    SecurityAnswer: "security.answer", 1, SecurityQuestion => rtk_labels::SecurityAnswer, Read, false, "Answer one security question of PRD §20 from the endpoint's real state: a typed decision, its normative wording and whatever could not be established.";
+    Preflight: "preflight", 15, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
     Rehearse: "rehearse", 4, RehearseRequest => RehearseResult, Read, false, "Run deterministic harness scenarios and return replayable evidence.";
-    RoleList: "role.list", 2, PageRequest => Page<RoleView>, Read, false, "List visible role documents.";
-    RoleGet: "role.get", 2, RoleRequest => RoleView, Read, false, "Read a role and version.";
-    RoleCreate: "role.create", 3, RoleWriteRequest => RoleView, Identity, false, "Create a sequenced role document.";
-    RoleEdit: "role.edit", 3, RoleWriteRequest => RoleView, Identity, false, "Replace a role at the expected generation.";
-    RoleReplaceAuthority: "role.replace-authority", 3, RoleWriteRequest => RoleView, Identity, false, "Replace effective authority under governance checks.";
-    GrantIssue: "grant.issue", 2, GrantRequest => GrantView, Identity, false, "Issue a scoped grant; credentials never appear in JSON.";
+    RoleList: "role.list", 4, PageRequest => Page<RoleView>, Read, false, "List visible role documents.";
+    RoleGet: "role.get", 4, RoleRequest => RoleView, Read, false, "Read a role, its version and holders.";
+    RoleCreate: "role.create", 5, RoleWriteRequest => RoleView, Identity, false, "Create a sequenced role document naming its rights, holders and reason.";
+    RoleEdit: "role.edit", 5, RoleWriteRequest => RoleView, Identity, false, "Replace a role at the expected generation; a tightening reaches outstanding grants at their next boundary.";
+    RoleReplaceAuthority: "role.replace-authority", 5, RoleWriteRequest => RoleView, Identity, false, "Issue replacement authority under a new authority generation; in-flight requests continue unless named to stop.";
+    GrantIssue: "grant.issue", 3, GrantRequest => GrantView, Identity, false, "Issue a scoped grant; credentials never appear in JSON.";
     GrantRevoke: "grant.revoke", 3, GrantRevokeRequest => Committed, Identity, false, "Revoke a grant journal-first.";
     GrantList: "grant.list", 2, PageRequest => Page<GrantView>, Read, false, "List authorized grant metadata.";
-    ConsentList: "consent.list", 2, ConsentRequest => ConsentView, Read, false, "Read a visible signed consent manifest.";
+    ConsentPublish: "consent.publish", 1, SpaceRequest => Committed, Send, false, "Publish into a space the caller's consent rules about reaching it there, so members' preflights can answer.";
+    ConsentList: "consent.list", 3, ConsentRequest => ConsentView, Read, false, "Read a visible signed consent manifest; for the caller's own, list every standing allowance and flag those older than 30 days or that grow with membership.";
+    AuthorityGet: "authority.get", 3, AuthorityRequest => AuthorityView, Read, false, "Read a member's effective authority, the role versions and authority generation governing it, and the decision for a named operation.";
+    AuthoritySet: "authority.set", 1, AuthoritySetRequest => AuthorityView, Identity, false, "As the space's policy issuer, state at the expected generation what one member may not do and which disclosures it may make; what the member's roles and grants confer stays.";
+    CapabilityWithdraw: "capability.withdraw", 1, CapabilityWithdrawRequest => CapabilityWithdrawView, Identity, false, "Apply a release signer's signed withdrawal of a broken mechanism; the endpoint refuses the mechanism from then on and passes the withdrawal to its spaces.";
     ConsentNarrow: "consent.narrow", 4, ConsentNarrowRequest => Committed, Identity, false, "Ask the endpoint to sign and apply a monotone consent narrowing.";
+    ConsentBrokerFilter: "consent.broker-filter", 1, BrokerConsentRequest => BrokerConsentView, Identity, false, "Opt chosen manifest rules into the broker-enforced subset, each disclosed to host; an empty selection removes it.";
     ConsentLoosen: "consent.loosen", 3, ControllerStatementRequest => Committed, Identity, false, "Apply a controller-signed consent loosening through ceremony.";
     ConsentReplace: "consent.replace", 3, ControllerStatementRequest => Committed, Identity, false, "Compare-and-set a controller consent manifest.";
     ConsentBridgeOptIn: "consent.bridge-opt-in", 3, ControllerStatementRequest => Committed, Identity, false, "Opt into a named bridge under controller threshold and expiry rules.";
     ConsentWithdraw: "consent.withdraw", 4, ConsentNarrowRequest => Committed, Identity, false, "Withdraw future consent without claiming recall of previous disclosures.";
     ConsentAnswer: "consent.answer", 3, ControllerStatementRequest => Committed, Identity, false, "Answer an airlock ask with the canonical controller statement.";
     ConsentDerivativeRelax: "consent.derivative-relax", 3, ControllerStatementRequest => Committed, Identity, false, "Authorize a relaxation for future derivatives only.";
-    ControllerGet: "controller.get", 2, PrincipalRequest => ControllerView, Read, false, "Read public controller keys, thresholds and pending proposals.";
+    ControllerGet: "controller.get", 3, PrincipalRequest => ControllerView, Read, false, "Read public controller keys, thresholds and pending proposals.";
     ControllerChange: "controller.change", 3, ControllerStatementRequest => Committed, Identity, false, "Propose or commit a threshold-verified controller-set change.";
     ControllerVeto: "controller.veto", 3, ControllerStatementRequest => Committed, Identity, false, "Veto a pending controller change with the canonical statement.";
     ControllerRevert: "controller.revert", 3, ControllerStatementRequest => Committed, Identity, false, "Revert a suspect controller range under recovery policy.";
     IdentityVeto: "identity.veto", 1, IdentityVetoRequest => Committed, Identity, false, "Veto a pending controller change or recovery event as a device of the principal, or with its recovery signer's veto signed on a native client.";
-    LinkCreate: "link.create", 2, LinkCreateRequest => LinkView, Link, false, "Create a declared link with an explicit level, verb and expiry.";
-    LinkGet: "link.get", 2, LinkRequest => LinkView, Read, false, "Read public link metadata.";
-    LinkList: "link.list", 2, PageRequest => Page<LinkView>, Read, false, "List links visible to the caller.";
-    LinkOpen: "link.open", 2, LinkOpenRequest => Page<MessageView>, Link, false, "Open a link using an existing scoped credential reference.";
-    LinkRedeem: "link.redeem", 2, LinkOpenRequest => Page<MessageView>, Link, false, "Explicitly redeem a once-mode link; GET never consumes it.";
-    LinkPost: "link.post", 2, LinkPostRequest => Committed, Link, false, "Post ciphertext to a drop box under send idempotency.";
-    LinkRevoke: "link.revoke", 2, LinkRequest => Committed, Link, false, "Revoke future link service without claiming recall.";
-    Paste: "paste", 3, PasteRequest => LinkView, Link, false, "Create an authenticated transient-space paste; anonymous pastes do not exist.";
+    LinkCreate: "link.create", 5, LinkCreateRequest => LinkView, Link, false, "Create a declared link with an explicit level, verb and expiry.";
+    LinkGet: "link.get", 5, LinkRequest => LinkView, Read, false, "Read public link metadata.";
+    LinkList: "link.list", 5, PageRequest => Page<LinkView>, Read, false, "List links visible to the caller.";
+    LinkOpen: "link.open", 6, LinkOpenRequest => Page<MessageView>, Link, false, "Open a link using an existing scoped credential reference.";
+    LinkRedeem: "link.redeem", 6, LinkOpenRequest => Page<MessageView>, Link, false, "Explicitly redeem a once-mode link; GET never consumes it.";
+    LinkPost: "link.post", 3, LinkPostRequest => Committed, Link, false, "Post ciphertext to a drop box under send idempotency.";
+    LinkRevoke: "link.revoke", 3, LinkRevokeRequest => Committed, Link, false, "Revoke future link service without claiming recall, and optionally remove a join link's guests.";
+    Paste: "paste", 6, PasteRequest => LinkView, Link, false, "Create an authenticated transient-space paste; anonymous pastes do not exist.";
     Locate: "locate", 2, LocateRequest => LocateResult, Read, false, "Create a non-authorizing locator for a visible object.";
-    LocatorResolve: "locator.resolve", 2, LocatorResolveRequest => MessageView, Read, false, "Resolve a locator with uniform not-visible for private or unknown targets.";
-    StateRead: "state.read", 2, StateReadRequest => StateValue, Read, false, "Read a current register value.";
-    StateWrite: "state.write", 2, StateWriteRequest => StateValue, State, false, "Write a register with compare-and-set semantics.";
-    StateHistory: "state.history", 2, StateReadRequest => Page<StateValue>, Read, false, "Read retained register history.";
-    StateWatch: "state.watch", 2, StateReadRequest => StateValue, Read, true, "Stream register updates over SSE.";
-    SecretPut: "secret.put", 7, SecretPutRequest => SecretIngestPlan, Secret, false, "Prepare metadata-only ingestion; stream the value directly to the custodian.";
-    SecretList: "secret.list", 2, PageRequest => Page<SecretView>, Read, false, "List canonical non-secret handles.";
-    SecretGet: "secret.get", 2, SecretRequest => SecretView, Read, false, "Inspect a handle and its allowed uses, never its value.";
+    LocatorRotate: "locator.rotate", 1, SpaceRequest => Empty, Identity, false, "Rotate a space's locator key under space:admin; new locators use the new key and old ones keep resolving.";
+    LocatorResolve: "locator.resolve", 5, LocatorResolveRequest => LocatorView, Read, false, "Open the message, thread or space a locator names, with uniform not-visible for private or unknown targets.";
+    StateRead: "state.read", 3, StateReadRequest => StateValue, Read, false, "Read a current register value.";
+    StateWrite: "state.write", 3, StateWriteRequest => StateValue, State, false, "Write a register with compare-and-set semantics.";
+    StateWriters: "state.writers", 1, SpaceRequest => std::collections::BTreeMap<String, RegisterWriters>, Read, false, "Read which registers only some members may write, and who.";
+    StateHistory: "state.history", 3, StateReadRequest => Page<StateValue>, Read, false, "Read retained register history.";
+    StateWatch: "state.watch", 3, StateReadRequest => StateValue, Read, true, "Stream register updates over SSE.";
+    SecretPut: "secret.put", 9, SecretPutRequest => SecretPutResult, Secret, false, "Prepare metadata-only ingestion and stream the value directly to the custodian, or have the custodian generate it.";
+    SecretList: "secret.list", 3, PageRequest => Page<SecretView>, Read, false, "List canonical non-secret handles.";
+    SecretGet: "secret.get", 3, SecretRequest => SecretView, Read, false, "Inspect a handle and its allowed uses, never its value.";
     SecretUse: "secret.use", 2, SecretUseRequest => SecretUseResult, Secret, false, "Use a handle through an authorized bound or contained adapter.";
-    SecretRelay: "secret.relay", 7, SecretRelayRequest => SecretView, Secret, false, "Relay a handle with policy intersection and budget transfer.";
+    SecretRelay: "secret.relay", 8, SecretRelayRequest => SecretView, Secret, false, "Relay a handle with policy intersection and budget transfer.";
+    SecretForward: "secret.forward", 1, SecretForwardRequest => SecretForwardResult, Secret, false, "Forward a sealed secret message unchanged to another space (S1 carry); the carrier opens nothing.";
     SecretReserve: "secret.reserve", 2, SecretReserveRequest => Committed, Secret, false, "Reserve a sequenced secret-budget slice.";
     SecretPolicy: "secret.policy", 2, SecretPolicyRequest => Committed, Secret, false, "Change secret policy using a signed controller statement.";
     SecretRevoke: "secret.revoke", 2, SecretRequest => Committed, Secret, false, "Revoke future secret use journal-first.";
+    SecretBackup: "secret.backup", 1, SecretBackupRequest => SecretBackupView, Secret, false, "Opt in to back up the custodian keys and held secrets, sealed to the recovery key; partitioned slices are never included.";
+    SecretRestore: "secret.restore", 1, SecretRestoreRequest => SecretIngestPlan, Secret, false, "Restore a custody backup into a custodian that holds no secret; the backup's key goes straight to the custodian.";
     SecretReveal: "secret.reveal", 3, SecretRevealRequest => SecretRevealView, Secret, false, "Propose a separated reveal; after the confirming device's ceremony, return the value sealed to that device's key only.";
-    WebhookRegister: "webhook.register", 2, WebhookRegisterRequest => WebhookView, Registration, false, "Register a webhook with its origin, effect stance and approval.";
-    WebhookGet: "webhook.get", 2, RegistrationRequest => WebhookView, Read, false, "Read a webhook declaration and verification state.";
-    WebhookList: "webhook.list", 2, PageRequest => Page<WebhookView>, Read, false, "List visible webhook registrations.";
+    WebhookRegister: "webhook.register", 5, WebhookRegisterRequest => WebhookView, Registration, false, "Register a webhook with its origin, effect stance and approval.";
+    WebhookGet: "webhook.get", 5, RegistrationRequest => WebhookView, Read, false, "Read a webhook declaration and verification state.";
+    WebhookList: "webhook.list", 5, PageRequest => Page<WebhookView>, Read, false, "List visible webhook registrations.";
     WebhookRemove: "webhook.remove", 2, RegistrationRequest => Committed, Registration, false, "Remove a webhook registration journal-first.";
-    WebhookVerify: "webhook.verify", 2, RegistrationRequest => WebhookView, Registration, false, "Reverify sink control at its origin under network policy.";
-    WebhookRotate: "webhook.rotate", 3, WebhookRotateRequest => WebhookView, Registration, false, "Rotate signing material with queued-event overlap and origin revalidation.";
+    WebhookVerify: "webhook.verify", 5, RegistrationRequest => WebhookView, Registration, false, "Reverify sink control at its origin under network policy.";
+    WebhookRotate: "webhook.rotate", 6, WebhookRotateRequest => WebhookView, Registration, false, "Rotate signing material with queued-event overlap and origin revalidation.";
     WebhookRedrive: "webhook.redrive", 2, WebhookRedriveRequest => Committed, Registration, false, "Deliberately redrive a dead-lettered event after all gates are rechecked.";
-    BridgeAttach: "bridge.attach", 2, BridgeAttachRequest => BridgeView, Registration, false, "Attach a declared bridge; this never grants author opt-in.";
-    BridgeDetach: "bridge.detach", 2, RegistrationRequest => Committed, Registration, false, "Detach a bridge journal-first.";
-    BridgeList: "bridge.list", 2, PageRequest => Page<BridgeView>, Read, false, "List visible bridge attachments and plaintext recipients.";
-    BridgeLink: "bridge.link", 2, BridgeLinkRequest => ProposalView, Identity, false, "Prepare a two-sided platform-account-linking ceremony.";
+    BridgeAttach: "bridge.attach", 3, BridgeAttachRequest => BridgeView, Registration, false, "Attach a declared bridge; this never grants author opt-in.";
+    BridgeDetach: "bridge.detach", 2, RegistrationRequest => Committed, Registration, false, "Detach a bridge journal-first: one of your own, or any as a space administrator.";
+    BridgeList: "bridge.list", 3, PageRequest => Page<BridgeView>, Read, false, "List visible bridge attachments and plaintext recipients, and your own that ended without being detached.";
+    BridgeLink: "bridge.link", 3, BridgeLinkRequest => ProposalView, Identity, false, "Prepare a two-sided platform-account-linking ceremony.";
     BridgeConfirm: "bridge.confirm", 3, ConfirmRequest => Committed, Identity, false, "Confirm a bridge-proposed operation on the principal's enrolled device.";
-    NotifyAdd: "notify.add", 2, NotifyAddRequest => NotifyView, Registration, false, "Register the caller's fixed-schema platform notifications.";
+    BridgeProposals: "bridge.proposals", 1, PageRequest => Page<BridgeProposalView>, Read, false, "List operations platform users proposed that wait for the caller's confirmation.";
+    ContactSet: "contact.set", 1, ContactRequest => ContactView, Write, false, "Name a principal in the caller's own contact list, or forget the name.";
+    ContactList: "contact.list", 1, PageRequest => Page<ContactView>, Read, false, "List the caller's own names for principals.";
+    NotifyAdd: "notify.add", 3, NotifyAddRequest => NotifyView, Registration, false, "Register the caller's fixed-schema platform notifications.";
     NotifyRemove: "notify.remove", 2, RegistrationRequest => Committed, Registration, false, "Remove a notification registration journal-first.";
     NotifyList: "notify.list", 2, PageRequest => Page<NotifyView>, Read, false, "List the caller's notification registrations.";
-    GatewayStart: "gateway.start", 3, GatewayRequest => GatewayView, Registration, false, "Start the gateway with an explicit operator and infrastructure declaration.";
+    GatewayInstall: "gateway.install", 1, Empty => GatewayInstallView, Registration, false, "Install or update the gateway from its pinned release channel; a release that fails verification is never written.";
+    GatewayExamine: "gateway.examine", 1, GatewayExamineRequest => GatewayExaminationView, Registration, false, "Record a hosted assistant's signed examination, or this operator's failed check, at the running gateway.";
+    GatewayStart: "gateway.start", 3, GatewayRequest => GatewayView, Registration, false, "Start the installed, verified gateway with an explicit operator and infrastructure declaration.";
     GatewayStatus: "gateway.status", 2, Empty => GatewayView, Read, false, "Read the gateway's declared plaintext inventory.";
     GatewayStop: "gateway.stop", 2, Empty => Empty, Write, false, "Stop gateway service without weakening delegate isolation.";
-    DelegateCreate: "delegate.create", 2, DelegateCreateRequest => DelegateView, Identity, false, "Create a scoped delegate and separated credential handoff.";
-    DelegateRevoke: "delegate.revoke", 2, PrincipalRequest => Committed, Identity, false, "Revoke a delegate and its future actions.";
-    CallStart: "call.start", 4, CallStartRequest => CallView, Write, false, "Start an MLS-keyed call with the selected speaking policy; media assurance is unproven until reviewed.";
-    CallJoin: "call.join", 4, CallRequest => CallView, Write, false, "Join the announced call as an authorized participant; media assurance is unproven until reviewed.";
-    CallLeave: "call.leave", 4, CallRequest => CallView, Write, false, "Leave the announced call and stop receiving media; media assurance is unproven until reviewed.";
-    CallEnd: "call.end", 4, CallRequest => CallView, Write, false, "End the announced call for its participants under call policy; media assurance is unproven until reviewed.";
-    CallMute: "call.mute", 4, CallControlRequest => CallView, Write, false, "Change the named participant mute state under moderation policy; media assurance is unproven until reviewed.";
-    CallRecord: "call.record", 2, CallRecordRequest => ProposalView, Write, false, "Propose recording the call through the required consent ceremony; media assurance is unproven until reviewed.";
+    DelegateCreate: "delegate.create", 3, DelegateCreateRequest => DelegateView, Identity, false, "Hand threads and rights of your own to a delegate until an expiry; a given program runs isolated from this agent where the platform can do that, and the answer states the class earned.";
+    DelegateList: "delegate.list", 1, Empty => DelegateListing, Read, false, "List your local delegates with their class, scope and state; a delegate sees itself.";
+    DelegateRevoke: "delegate.revoke", 3, DelegateRevokeRequest => DelegateView, Identity, false, "End a delegate: its credential, its connections, its process and what it queued.";
+    CallList: "call.list", 2, PageRequest => Page<CallView>, Read, false, "List the calls running in the caller's spaces, each with the announcement the other call operations take; media assurance is unproven until reviewed.";
+    CallStart: "call.start", 7, CallStartRequest => CallStarted, Write, false, "Start an MLS-keyed call with the selected speaking policy, optionally waking whom it is for; media assurance is unproven until reviewed.";
+    CallJoin: "call.join", 7, CallRequest => CallView, Write, false, "Join the announced call as an authorized participant; media assurance is unproven until reviewed.";
+    CallLeave: "call.leave", 7, CallRequest => CallView, Write, false, "Leave the announced call: this device's media stops at once, and the others are told as soon as they can be; media assurance is unproven until reviewed.";
+    CallEnd: "call.end", 7, CallRequest => CallView, Write, false, "End the announced call for everyone: its starter and a space administrator may, and any participant or call starter once the call's own starter no longer answers; media assurance is unproven until reviewed.";
+    CallMute: "call.mute", 7, CallControlRequest => CallView, Write, false, "Mute or unmute a participant under moderation policy; muting this device silences it at once; media assurance is unproven until reviewed.";
+    CallRecord: "call.record", 3, CallRecordRequest => ProposalView, Write, false, "Propose recording the call through the required consent ceremony; media assurance is unproven until reviewed.";
+    CallMediaStatus: "call.media_status", 2, CallRequest => CallMediaView, Read, false, "Read a call, this endpoint's media connection, whether its voice is sent, and the participant cap; media assurance is unproven until reviewed.";
+    CallAudioWrite: "call.audio_write", 2, CallAudioInput => CallAudioQueued, Write, false, "Queue up to ten 20 ms PCM16 capture frames for this endpoint's media process and learn whether they are sent, muted or held; a full queue is overloaded.";
+    CallAudioRead: "call.audio_read", 1, CallRequest => CallAudioBatch, Write, false, "Drain the bounded playback queue of decoded frames from the other participants.";
     BlobWrite: "blob.write", 3, BlobWriteRequest => BlobStatus, Write, false, "Stage a bounded chunk in the authenticated caller's namespace; offsets are contiguous and retries must match stored bytes.";
     BlobRead: "blob.read", 3, BlobReadRequest => AttachmentChunk, Read, false, "Read a bounded range of the caller's staged export; an ID is never authority across callers.";
     BlobRemove: "blob.remove", 3, BlobRequest => Empty, Write, false, "Discard the caller's staged transfer; the daemon also expires abandoned transfers.";
     BundleExport: "bundle.export", 4, BundleExportRequest => Vec<CompletedTransfer>, Bundle, false, "Export signed bundles in bundle-number order, or encoded QR parts in sequence/part order, as caller-owned transfers.";
     BundleImport: "bundle.import", 4, BundleImportRequest => BundleResult, Bundle, false, "Import bounded bundles idempotently through the normal validators.";
+    ReminderSet: "reminder.set", 1, ReminderSetRequest => ReminderView, Write, false, "Set an endpoint-local reminder that fires on this device only; one missed while the device was down fires at restart marked late.";
+    ReminderList: "reminder.list", 1, PageRequest => Page<ReminderView>, Read, false, "List this device's reminders with when each fired and whether it fired late.";
     NoticePost: "notice.post", 2, NoticeRequest => SendResult, Send, false, "Post an expiring scoped notice.";
-    NoticeList: "notice.list", 2, PageRequest => Page<MessageView>, Read, false, "Read active notices for a briefing.";
+    NoticeCancel: "notice.cancel", 1, MessageRequest => SendResult, Send, false, "Cancel a notice, which unpins it; only its author or a space:admin holder may.";
+    NoticeList: "notice.list", 5, PageRequest => Page<MessageView>, Read, false, "Read active notices for a briefing.";
     Andon: "andon", 2, AndonRequest => Committed, Write, false, "Pause, resume or force-close a scope with canonical control data.";
+    AndonList: "andon.list", 1, SpaceRequest => AndonsInForce, Read, false, "List the andons in force in a space, with each scope's raised controls.";
     Interrupt: "interrupt", 2, InterruptRequest => Committed, Send, false, "Request a cooperative interrupt with its deadline.";
-    Burn: "burn", 2, BurnRequest => Committed, Send, false, "Request an authorized burn without asserting third-party deletion.";
+    BurnOwnCopy: "burn.own_copy", 1, MessageRequest => MessageRequest, Send, false, "Delete this endpoint's own copy of a message. Other members keep theirs.";
+    Burn: "burn", 4, BurnRequest => BurnResult, Send, false, "Request an authorized burn without asserting third-party deletion.";
     Checkpoint: "checkpoint", 2, CheckpointRequest => CheckpointResult, Write, false, "Create a signed chain checkpoint.";
-    Enroll: "enroll", 3, EnrollRequest => EnrollmentResult, Identity, false, "Prepare enrollment and link a new device out of band, with separated secret-material handling.";
+    Enroll: "enroll", 7, EnrollRequest => EnrollmentResult, Identity, false, "Prepare enrollment, begin or poll a headless device code, link a new device out of band, or move the controllers to a person's second device.";
     DeviceList: "device.list", 2, PrincipalPageRequest => Page<DeviceView>, Read, false, "List canonical signed device certificates.";
     DeviceGet: "device.get", 2, DeviceRequest => DeviceView, Read, false, "Read a signed device certificate.";
     DeviceRevoke: "device.revoke", 2, DeviceRequest => Committed, Identity, false, "Revoke a device journal-first.";
-    DeviceRotate: "device.rotate", 3, DeviceRequest => EnrollmentResult, Identity, false, "Prepare a device-key rotation without exposing private keys.";
+    DeviceAlerts: "device.alerts", 1, Empty => IdentityAlerts, Read, false, "List what key transparency shows under this principal that it has not said it added.";
+    DeviceAcceptAlerts: "device.accept-alerts", 1, IdentityAlertsAcceptRequest => ProposalView, Identity, false, "Prepare the separated confirmation that named alerts are about the principal's own additions.";
+    DeviceRotate: "device.rotate", 4, DeviceRequest => EnrollmentResult, Identity, false, "Prepare a device-key rotation without exposing private keys.";
     KeyList: "key.list", 2, PrincipalPageRequest => Page<KeyView>, Read, false, "List public key material and role bindings.";
     KeyBind: "key.bind", 3, KeyBindRequest => Committed, Identity, false, "Bind an external key to a role with its two-way attestation through the required ceremony.";
+    CustodianGet: "custodian.get", 1, CustodianKeyRequest => CustodianKeyView, Read, false, "Read this endpoint's custodian key.";
+    CustodianRotate: "custodian.rotate", 1, CustodianKeyRequest => CustodianKeyView, Identity, false, "Seal every held secret again to a new custodian key and destroy the old one.";
+    OrgRootGet: "org-root.get", 1, OrgRootRequest => OrgRootView, Read, false, "Read an org's pinned root as this endpoint trusts it now.";
+    OrgRootApply: "org-root.apply", 1, OrgRootApplyRequest => OrgRootView, Identity, false, "Follow a signed rotation or declared compromise of an org's root, and give it to the broker and this endpoint's spaces.";
     KeyRevoke: "key.revoke", 3, KeyRequest => Committed, Identity, false, "Revoke an external key's role binding in its exact authority scope.";
     Recover: "recover", 2, RecoverRequest => ProposalView, Identity, false, "Prepare recovery on the separated recovery channel.";
-    Report: "report", 2, ReportRequest => SendResult, Send, false, "Create a franked report for the named moderator.";
+    Report: "report", 3, ReportRequest => SendResult, Send, false, "Create a franked report for the named moderator.";
+    ReportOffer: "report.offer", 1, ReportOfferRequest => Committed, Send, false, "Offer this device to a space's members as the recipient of their reports.";
+    ReportDeclare: "report.declare", 1, ReportDeclareRequest => Committed, Write, false, "Declare a member who offered it the recipient of a space's reports, or turn reporting off.";
+    ReportRecipients: "report.recipients", 1, SpaceRequest => ReportingView, Read, false, "Show who receives a space's reports and who offered to.";
+    ReportPreserve: "report.preserve", 1, MessageRequest => ReportPreserved, Send, false, "Keep a copy of a message that only the space's moderator can open, so that it can be reported after it burns.";
+    ReportList: "report.list", 1, PageRequest => Page<ReportSummary>, Read, false, "List the reports this device received as a moderator.";
+    ReportRead: "report.read", 2, MessageRequest => ReportView, Read, false, "Open a received report and verify every message in it.";
+    SpaceRecovery: "space.recovery", 1, SpaceRequest => SpaceRecoveryView, Read, false, "Show what stops work in a space, whose evidence says so, and how its members can go on.";
+    SpaceRecover: "space.recover", 1, SpaceRecoverRequest => SpaceRecoverResult, Identity, false, "Take one step of a recovery: acknowledge what happened, or go on in a new space without the member the evidence names.";
     IntroductionSend: "introduction.send", 2, IntroductionRequest => SendResult, Send, false, "Introduce known principals under recipient contact consent.";
     DirectorySearch: "directory.search", 3, DirectorySearchRequest => Page<CardResult>, Read, false, "Search published space cards; no people search is exposed.";
+    DirectoryCard: "directory.card", 1, ListingRequest => ListingView, Read, false, "Read who could find this principal or space, and its card as the public sees it.";
+    DirectoryList: "directory.list", 1, ListingEditRequest => ListingView, Identity, false, "List a principal, as its controller, or a space, as a holder of `list`, in the public directory under a signed card; nothing else ever lists one.";
+    DirectoryEdit: "directory.edit", 1, ListingEditRequest => ListingView, Identity, false, "Edit a card without listing it; a principal's declared availability changes at most once an hour.";
+    DirectoryUnlist: "directory.unlist", 1, ListingRequest => ListingView, Identity, false, "Take a card out of the directory for the future without claiming recall of what was seen.";
+    AvailabilityDeclare: "availability.declare", 1, AvailabilityRequest => AvailabilityView, Identity, false, "Declare dormant capability, and the quiet hours set for wakes if asked to show them, to the members of shared spaces, where observation consent lets them see it; changes at most once an hour.";
+    AvailabilityList: "availability.list", 1, SpaceRequest => Vec<AvailabilityView>, Read, false, "Read what the members of a space declare about their availability; never a live state.";
     HandleResolve: "handle.resolve", 3, HandleRequest => HandleResult, Read, false, "Resolve a known handle exactly without enumeration.";
 }

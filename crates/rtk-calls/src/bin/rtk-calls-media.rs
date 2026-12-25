@@ -4,15 +4,11 @@
 fn main() -> std::process::ExitCode {
     #[cfg(unix)]
     {
-        rtk_calls::process::main_for(rtk_calls::process::Role::Media)
+        rtk_env::on_main_stack(|| rtk_calls::process::main_for(rtk_calls::process::Role::Media))
     }
     #[cfg(not(unix))]
     {
-        use rtk_types::HasOutcome;
-        let error = rtk_calls::BuildGate::current()
-            .check()
-            .expect_err("no media review record ships");
-        eprintln!("{}: {error}", error.outcome());
+        eprintln!("capability-absent: media components are unix-only in this build");
         std::process::ExitCode::FAILURE
     }
 }

@@ -246,6 +246,15 @@ pub fn link_grants_allowed(registry: &OperationRegistry, rights: &BTreeSet<Right
     })
 }
 
+/// Whether a gateway's bearer credential may carry `rights`: the ceiling of a link (§17.4), except
+/// for `claim`. The R1 contract has a header-only agent claim a request and return its result, so
+/// that right is granted to it by name as `send` is, and stays closed to links.
+pub fn gateway_bearer_allowed(registry: &OperationRegistry, rights: &BTreeSet<Right>) -> bool {
+    let mut others = rights.clone();
+    others.retain(|right| right.as_str() != "claim");
+    link_grants_allowed(registry, &others)
+}
+
 /// Evaluate all cells of §13.6 in a fail-closed order.
 pub fn evaluate_link(
     registry: &OperationRegistry,
@@ -368,6 +377,16 @@ pub fn evaluate_link(
     {
         return Err(PolicyError::UnsupportedForReachClass);
     }
+    // A tool can be more restricted than its class. R0 itself never supports POST.
+    if request.retrieval == RetrievalMode::Once
+        && (request.reader == ReachClass::R0 || request.get_only_reader)
+    {
+        return Ok(LinkDecision {
+            verdict: LinkVerdict::NotAvailable,
+            label: None,
+        });
+    }
+
     if request.level == LinkLevel::L2 && request.passphrase_checked_by_server {
         return Ok(LinkDecision {
             verdict: LinkVerdict::LabeledDowngrade("access control only".to_owned()),
@@ -397,13 +416,6 @@ pub fn evaluate_link(
             label: Some("transparent".to_owned()),
         });
     }
-    if request.retrieval == RetrievalMode::Once && request.get_only_reader {
-        return Ok(LinkDecision {
-            verdict: LinkVerdict::NotAvailable,
-            label: None,
-        });
-    }
-
     match request.level {
         LinkLevel::L0 => Ok(LinkDecision {
             verdict: LinkVerdict::SafeOnOpeningPath,
@@ -476,6 +488,23 @@ pub fn evaluate_link(
 /// The guest role granted by a join link: named-thread send only, no wake or ceiling rights.
 pub fn guest_rights() -> BTreeSet<Right> {
     [Right::literal("send")].into_iter().collect()
+}
+
+/// Whether a guest whose join link names `threads` may send a message of `kind` in `thread`
+/// (§13.5): text in a named thread, and what a member's endpoint says for itself (its controls,
+/// receipts and checkpoints), each of which is judged where it applies. Every other kind needs a
+/// right no guest holds.
+pub fn guest_may_send(
+    threads: &BTreeSet<rtk_types::ThreadId>,
+    kind: &rtk_types::Kind,
+    thread: rtk_types::ThreadId,
+) -> bool {
+    use rtk_types::Kind;
+    match kind {
+        Kind::Text => threads.contains(&thread),
+        Kind::Control | Kind::Receipt | Kind::Checkpoint => true,
+        _ => false,
+    }
 }
 
 /// Join mode labels reuse the tier-0 confidentiality vocabulary.

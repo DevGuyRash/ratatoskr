@@ -7,33 +7,16 @@ use crate::cells::leak_slice;
 use crate::custodian::Custodian;
 use crate::envelope::PolicyBundle;
 use crate::error::{Error, Result};
-use crate::ingest::{activation_digest, version_id};
-use crate::protocol::{AcceptFacts, DeviceActivation};
+use crate::ingest::{activates, version_id};
+use crate::protocol::AcceptFacts;
 use crate::state::{HandleRecord, LedgerEvent, UseLedgerEntry};
 use rtk_proto::{IngestOrigin, SecretPayload};
 use rtk_secrets::ledger::LeakageLedger;
 use rtk_secrets::machine::UseState;
-use rtk_secrets::policy::{UseClause, UseForm, UsePolicy};
+use rtk_secrets::policy::{PolicyCredential, UseClause, UseForm, UsePolicy};
 use rtk_secrets::registry::{Fingerprint, Registration};
 use rtk_types::{MraClass, Outcome, SecretHandle, UseClass, defaults};
 use std::collections::BTreeSet;
-
-/// Whether `activation` is the creator's separate ceremony over this exact import: confirmed on
-/// a separated channel by the device whose key KT names, over the rendered activation digest.
-fn ceremony_completed(activation: Option<&DeviceActivation>, policy: &UsePolicy) -> bool {
-    let Some(activation) = activation else {
-        return false;
-    };
-    let version = version_id(policy.handle, policy.generation);
-    activation
-        .confirmation
-        .verify(&activation.device_key)
-        .is_ok_and(|c| {
-            c.decision == rtk_proto::CeremonyDecision::Confirm
-                && c.channel != rtk_proto::CeremonyChannel::SharedShell
-                && c.rendered == activation_digest(policy.handle, version, policy.creator)
-        })
-}
 
 fn mra2_clause(policy: &UsePolicy) -> Option<&UseClause> {
     policy.uses.iter().find(|u| {
@@ -66,6 +49,25 @@ impl Custodian {
             facts,
             self.custody(),
             rtk_secrets::custody::CarryMode::S2Bound,
+            false,
+        )
+        .await
+    }
+
+    /// Hold a backed-up secret again in a restored custodian (§7.11 "Backups"): this identity
+    /// held it before, so the custody floor applies at its uses, not here; its lineage gets no
+    /// charged-channel budget here, and AF5 has no record of what existed before its uses.
+    pub(crate) async fn accept_restored(
+        &self,
+        payload: SecretPayload,
+        facts: AcceptFacts,
+    ) -> Result<SecretHandle> {
+        self.accept_with_custody(
+            payload,
+            facts,
+            self.custody(),
+            rtk_secrets::custody::CarryMode::S2Bound,
+            true,
         )
         .await
     }
@@ -83,6 +85,7 @@ impl Custodian {
             facts,
             self.custody(),
             rtk_secrets::custody::CarryMode::S3,
+            false,
         )
         .await
     }
@@ -94,6 +97,9 @@ impl Custodian {
         facts: AcceptFacts,
         cell: rtk_secrets::CellId,
     ) -> Result<SecretHandle> {
+        if self.conformance_withheld() {
+            return Err(Outcome::UnsupportedForRecipient.into());
+        }
         let now = self.now();
         let custody = self
             .read(|state, _| {
@@ -109,11 +115,13 @@ impl Custodian {
                     return Err(Outcome::UnsupportedForRecipient.into());
                 }
                 let bundle = PolicyBundle::decode(&payload.policy)?;
+                // Its principal and this custodian's key, in one row.
+                let me = self.inner.keys.named_in(&bundle.policy);
                 if !bundle
                     .policy
                     .recipients
                     .iter()
-                    .any(|r| r.principal == record.principal)
+                    .any(|r| r.principal == record.principal && r.custodian == me)
                 {
                     return Err(Outcome::PolicyDenied.into());
                 }
@@ -128,6 +136,7 @@ impl Custodian {
             facts,
             custody,
             rtk_secrets::custody::CarryMode::S2Bound,
+            false,
         )
         .await
     }
@@ -138,28 +147,32 @@ impl Custodian {
         facts: AcceptFacts,
         custody: rtk_secrets::custody::Custody,
         mode: rtk_secrets::custody::CarryMode,
+        restored: bool,
     ) -> Result<SecretHandle> {
         let now = self.now();
         let bundle = PolicyBundle::decode(&payload.policy)?;
         let policy = bundle.policy.clone();
         policy.validate(now)?;
+        crate::adapter::slack_sockets::check(&policy.uses)?;
         if payload.handle.id() != policy.handle {
             return Err(Error::malformed("handle and policy disagree"));
         }
-        // The creator's signature over the policy token (§7.11 S1: verified before accepting).
-        rtk_policy::CapabilityToken::from_bytes(bundle.token.clone())?
-            .revocation_ids(facts.creator_root)?;
-        for certificate in &bundle.relays {
-            let key = facts
-                .relay_signers
-                .iter()
-                .find(|(c, _)| rtk_secrets::CustodianId::from(*c) == certificate.statement.source)
-                .map(|(_, k)| k)
-                .ok_or_else(|| Error::denied("relay custodian key missing from KT evidence"))?;
-            certificate
-                .verify(key)
-                .map_err(|_| Error::new(Outcome::SignatureInvalid, "relay certificate"))?;
+        // The creator's signature over exactly this policy, or over the root policy every relay
+        // narrowed (§7.11 S1: verified before accepting). Later uses rest on it.
+        let token = rtk_policy::CapabilityToken::from_bytes(bundle.token.clone())?;
+        let signers = facts
+            .relay_signers
+            .iter()
+            .map(|(key, signer)| (rtk_secrets::CustodianId::from(*key), *signer))
+            .collect();
+        let credential = match &bundle.root {
+            Some(root) => PolicyCredential::from_relay(root.clone(), bundle.relays.clone(), token)?,
+            None => PolicyCredential::from_parts(policy.clone(), token),
+        };
+        if credential.policy() != &policy || bundle.root.is_none() && !bundle.relays.is_empty() {
+            return Err(Error::denied("the relay chain ends at another policy"));
         }
+        credential.verify_signed(facts.creator_root, &signers, now)?;
         // A relayed child carries its relayer's signed grant of leakage bits.
         let granted = match (bundle.relays.last(), &bundle.grant) {
             (None, _) => None,
@@ -183,10 +196,17 @@ impl Custodian {
             }
         };
         let me = self.inner.keys.custodian_key();
+        let earlier = self.inner.keys.earlier_keys();
         let envelope = payload
             .envelopes
             .iter()
             .find(|e| e.custodian_key == me)
+            .or_else(|| {
+                payload
+                    .envelopes
+                    .iter()
+                    .find(|e| earlier.contains(&e.custodian_key))
+            })
             .cloned()
             .ok_or_else(|| {
                 Error::new(
@@ -194,25 +214,30 @@ impl Custodian {
                     "no envelope sealed to this custodian",
                 )
             })?;
+        // One delivered before this custodian rotated its key is held under the new one.
+        let envelope = self.current_envelope(envelope, &policy).await?;
+        let my_id = self.inner.keys.named_in(&policy);
         let recipient = policy
             .recipients
             .iter()
-            .find(|r| r.custodian == rtk_secrets::CustodianId::from(me))
+            .find(|r| r.custodian == my_id)
             .ok_or_else(|| Error::denied("this custodian is not a recipient of the policy"))?;
         // The receiver's custody floor applies before opening the envelope, not just at
         // its first use. The caller's actual execution class is checked again at use.
-        rtk_secrets::custody::check_recipient(
-            &self.observed_capabilities(&policy),
-            rtk_secrets::custody::RecipientPath {
-                mode,
-                agent: recipient.agent,
-                enforcement: rtk_types::EnforcementClass::X1,
-                custody,
-                veiled: false,
-                signed_same_host_ack: policy.acknowledgments.same_host_custody,
-                require_attested: policy.require_attested,
-            },
-        )?;
+        if !restored {
+            rtk_secrets::custody::check_recipient(
+                &self.observed_capabilities(&policy),
+                rtk_secrets::custody::RecipientPath {
+                    mode,
+                    agent: recipient.agent,
+                    enforcement: rtk_types::EnforcementClass::X1,
+                    custody,
+                    veiled: false,
+                    signed_same_host_ack: policy.acknowledgments.same_host_custody,
+                    require_attested: policy.require_attested,
+                },
+            )?;
+        }
         let value = self.open_envelope(envelope.clone(), policy.clone()).await?;
         if crate::entropy::recognize(value.expose())
             .is_some_and(|kinds| !kinds.contains(&policy.evidence.kind))
@@ -229,7 +254,58 @@ impl Custodian {
             ));
         }
         let entropy = crate::entropy::estimate_kind(value.expose(), policy.evidence.kind);
-        let my_id = self.inner.keys.custodian_id();
+        let lost = facts.held_before
+            && self
+                .read(|state, _| {
+                    Ok(state
+                        .handles
+                        .get(&policy.handle)
+                        .is_none_or(|held| policy.generation > held.bundle.policy.generation))
+                })
+                .await?;
+        if lost && !policy.budget.mode.backed_up() {
+            return Err(Error::new(
+                Outcome::SecretBudgetExhausted,
+                "this custodian held the secret before and lost what was spent of it",
+            ));
+        }
+        // AF5 (§7.11): before a new credential, or a newer generation of one, can be used here,
+        // the custodian lists the issuer authority each of its destinations can reach. That
+        // inventory is the gate's own record of what existed before its first use.
+        let targets = self.authority_targets(&policy);
+        let inventory = if targets.is_empty() || restored {
+            std::collections::BTreeMap::new()
+        } else {
+            let (fresh, watched) = self
+                .read(|state, _| {
+                    Ok((
+                        state
+                            .handles
+                            .get(&policy.handle)
+                            .is_none_or(|held| policy.generation > held.bundle.policy.generation),
+                        state
+                            .authority
+                            .get(&policy.handle)
+                            .map(|watch| watch.targets.keys().cloned().collect::<BTreeSet<_>>())
+                            .unwrap_or_default(),
+                    ))
+                })
+                .await?;
+            let unlisted: Vec<_> = targets
+                .iter()
+                .filter(|target| !watched.contains(&target.key()))
+                .cloned()
+                .collect();
+            if fresh && !unlisted.is_empty() {
+                let copy = crate::value::SecretValue::new(zeroize::Zeroizing::new(
+                    value.expose().to_vec(),
+                ));
+                self.accepted_inventory(policy.handle, unlisted, std::sync::Arc::new(copy))
+                    .await
+            } else {
+                std::collections::BTreeMap::new()
+            }
+        };
         let custodians: BTreeSet<_> = policy.recipients.iter().map(|r| r.custodian).collect();
         if !custodians.contains(&my_id) {
             return Err(Error::denied(
@@ -241,13 +317,37 @@ impl Custodian {
         // An import from another device: this custodian is the first in the deployment to hold
         // the value, so it registers the keyed fingerprint (CI-3′) and the import is usable only
         // after the creator's separate activation ceremony.
-        let device_import = (facts.origin == IngestOrigin::ImportFromDevice).then(|| {
-            (
-                keys.fingerprint(value.expose()),
-                ceremony_completed(facts.activation.as_ref(), &policy),
-            )
-        });
+        // A relayed child of one was registered and activated by the custodian that relayed it.
+        let device_import = (facts.origin == IngestOrigin::ImportFromDevice
+            && bundle.relays.is_empty()
+            && !restored)
+            .then(|| {
+                (
+                    keys.fingerprint(value.expose()),
+                    facts.activation.as_ref().is_some_and(|activation| {
+                        activation
+                            .confirmation
+                            .verify(&activation.device_key)
+                            .is_ok_and(|confirmed| activates(confirmed, &policy, &bundle.grants))
+                    }),
+                )
+            });
         let fingerprint = keys.fingerprint(value.expose());
+        // A rotation to a value its creator's custodian generated, or an issuer minted, starts a
+        // lineage of its own here as it did there (R-IND′).
+        let minted = matches!(
+            facts.origin,
+            IngestOrigin::Generate | IngestOrigin::Exchange
+        );
+        let independent = minted
+            && self
+                .read(|state, _| {
+                    Ok(state.handles.get(&policy.handle).is_some_and(|held| {
+                        policy.generation > held.bundle.policy.generation
+                            && policy.lineage != held.lineage
+                    }))
+                })
+                .await?;
         let registration = Registration {
             version: version_id(policy.handle, policy.generation),
             slot: policy.handle,
@@ -256,7 +356,7 @@ impl Custodian {
             origin: facts.origin,
             declared_entropy: value.entropy(),
             estimated_entropy: Some(entropy),
-            independent: false,
+            independent,
             replaces: None,
             issuer_expires: None,
             creator_authenticated: true,
@@ -303,8 +403,21 @@ impl Custodian {
                     if txn.registry().slot_terminated(policy.handle) {
                         return Err(Error::denied("expired, revoked or burned handle"));
                     }
+                    // AF5 admission comes first: a credential the custodian cannot watch within
+                    // the cadence changes nothing.
+                    let others = txn.watched_targets(&policy.handle, now);
+                    let watch = Self::accepted_watch(
+                        txn.authority_watch(&policy.handle),
+                        others,
+                        &targets,
+                        inventory.clone(),
+                        now,
+                    )?;
                     let new_lineage = !txn.registry().ledgers().contains_key(&policy.lineage);
                     let existing = txn.handle(&policy.handle).cloned();
+                    let held_generation = existing
+                        .as_ref()
+                        .is_some_and(|old| old.bundle.policy.generation == policy.generation);
                     let version = version_id(policy.handle, policy.generation);
                     if let (None, Some((fingerprint, ceremony))) = (&existing, &device_import) {
                         let mut verifier = txn
@@ -360,7 +473,7 @@ impl Custodian {
                         txn.verifier = Some(verifier);
                         registered?;
                     }
-                    let slice = leak_slice(policy.lineage, my_id);
+                    let slice = leak_slice(policy.lineage, keys.ledger_owner());
                     // The lineage's ledger: joined if this custodian already holds it.
                     let ledgers = txn.registry_mut().ledgers_mut();
                     if let std::collections::btree_map::Entry::Vacant(entry) =
@@ -376,7 +489,19 @@ impl Custodian {
                     let ledger = ledgers
                         .get_mut(&policy.lineage)
                         .ok_or_else(|| Error::failed("lineage ledger"))?;
-                    apply_policy_cap(ledger, &policy, new_lineage)?;
+                    // The generation already held here had its signed ceiling applied when it was
+                    // first accepted: delivering it again changes nothing.
+                    if !held_generation {
+                        apply_policy_cap(ledger, &policy, new_lineage)?;
+                    }
+                    if (restored || lost) && ledger.cap() > 0 {
+                        // A restore never re-mints leakage budget: the old custodian may
+                        // already have spent this lineage's bits.
+                        ledger.lower_cap(0)?;
+                        if ledger.status() == rtk_secrets::ledger::LedgerStatus::Paused {
+                            ledger.reconcile_slices(&std::collections::BTreeMap::new())?;
+                        }
+                    }
                     if ledger.slice_cap(slice).is_none() {
                         let bits = match granted {
                             // A relayed child holds exactly the bits its relayer transferred.
@@ -387,10 +512,25 @@ impl Custodian {
                                     / u32::try_from(custodians.len()).unwrap_or(u32::MAX).max(1)
                             }
                         };
-                        ledger.allocate(slice, my_id, bits.min(ledger.unallocated_bits()))?;
+                        ledger.allocate(
+                            slice,
+                            keys.ledger_owner(),
+                            bits.min(ledger.unallocated_bits()),
+                        )?;
                     }
                     let record = match existing {
                         Some(mut old) if policy.generation > old.bundle.policy.generation => {
+                            // A rotation is the creator's own (§7.11 "rotate"): the same creator,
+                            // signed under the root the held generation verified under. Anyone
+                            // else naming this handle replaces nothing.
+                            if policy.creator != old.bundle.policy.creator
+                                || facts.creator_root != old.creator_root
+                            {
+                                return Err(Error::new(
+                                    Outcome::PolicyDenied,
+                                    "a rotation must come from the handle's creator",
+                                ));
+                            }
                             let mut state = old.state.clone();
                             if let Err(e) = state.rotate_policy(&policy, now) {
                                 // A refused rotation still records the newer generation as held: the
@@ -415,11 +555,14 @@ impl Custodian {
                             }
                             old.state = state;
                             old.bundle = bundle.clone();
+                            old.authority = payload.authority.clone();
                             old.envelope = Some(envelope.clone());
                             old.version = version;
                             old.lineage = policy.lineage;
                             old.leak_slice = slice;
                             old.sequencer = facts.sequencer.or(old.sequencer);
+                            old.recipient_root = facts.recipient_root;
+                            old.relay_signers = facts.relay_signers.clone();
                             // The new generation's count is its own: its private replay
                             // starts again under the new policy digest.
                             old.spend = None;
@@ -438,17 +581,25 @@ impl Custodian {
                                     reveal_equivalent: false,
                                     echo_detected: false,
                                     attempt: None,
+                                    on_behalf_of: None,
                                 },
                             )?;
                             old
                         }
-                        Some(old) if policy.generation == old.bundle.policy.generation => old,
+                        Some(old) if policy == old.bundle.policy => old,
+                        // One custodian holds one share of a secret. Taking this for the one it
+                        // holds would lose the uses this one carries.
+                        Some(old) if policy.generation == old.bundle.policy.generation => {
+                            return Err(Error::policy("another share of this secret is held here"));
+                        }
                         Some(_) => return Err(Error::new(Outcome::EpochStale, "older generation")),
                         None => HandleRecord {
                             display_name: display_name.clone(),
                             space: facts.space,
                             creator_root: facts.creator_root,
+                            recipient_root: facts.recipient_root,
                             bundle: bundle.clone(),
+                            authority: payload.authority.clone(),
                             envelope: Some(envelope.clone()),
                             version,
                             lineage: policy.lineage,
@@ -465,6 +616,13 @@ impl Custodian {
                         },
                     };
                     txn.put_handle(policy.handle, record.clone());
+                    match watch {
+                        Some(watch) => txn.put_authority_watch(policy.handle, watch),
+                        None if txn.authority_watch(&policy.handle).is_some() => {
+                            txn.remove_authority_watch(policy.handle)
+                        }
+                        None => {}
+                    }
                     // Twin gating: arm the primary's MRA-2 read when both halves are held here.
                     let pair = match facts.twin_of {
                         Some(primary) => txn

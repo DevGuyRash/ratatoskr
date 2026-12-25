@@ -1,17 +1,17 @@
 //! Authenticated local IPC infrastructure for Ratatoskr.
 //!
 //! This crate implements the local part of PRD §4.9 and §17.5: bounded, byte-oriented
-//! length-prefixed framing; authenticated Unix-domain socket connections; OS peer credentials;
+//! length-prefixed framing; authenticated Unix-domain socket and Windows pipe connections; OS peer credentials;
 //! per-client revocable tokens; fail-closed required-peer state; secure socket paths; and the
 //! opt-in loopback HTTP authentication checks. The RCE payload itself belongs to `rtk-codec`;
 //! this crate deliberately transports opaque bytes so framing can be used before that codec is
 //! available.
 //!
-//! The normal Unix flow is [`UnixIpcListener::bind`] on the server and [`connect_unix`] on the
+//! The local flow is [`IpcListener::bind`] on the server and [`connect_local`] on the
 //! client. `accept` only accepts a socket and returns a pending connection; callers should move
-//! that value into the connection task and call [`UnauthenticatedUnixStream::authenticate`] so a
+//! that value into the connection task and call [`UnauthenticatedStream::authenticate`] so a
 //! slow handshake cannot block acceptance of other clients.
-//! HTTP servers use [`UnixPeerListener`] instead: it exposes the raw stream only after the
+//! HTTP servers use [`PeerListener`] instead: it exposes the raw stream only after the
 //! kernel peer check; the HTTP layer must call [`TokenRegistry::verify_authorization`] on each
 //! request before dispatching an operation and receives the authenticated [`TokenId`].
 #![forbid(unsafe_code)]
@@ -25,7 +25,7 @@ use rtk_types::{HasOutcome, Outcome};
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,6 +35,49 @@ use std::time::Duration;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(unix)]
+use tokio::net::UnixListener as Listener;
+#[cfg(unix)]
+pub use tokio::net::UnixStream as LocalStream;
+#[cfg(windows)]
+use windows::{Listener, accept as accept_transport, bind as bind_transport};
+#[cfg(windows)]
+pub use windows::{LocalStream, connect_stream, peer_credentials};
+#[cfg(unix)]
+pub use {
+    AuthenticatedStream as AuthenticatedUnixStream, IpcListener as UnixIpcListener,
+    PeerListener as UnixPeerListener, UnauthenticatedStream as UnauthenticatedUnixStream,
+    connect_local as connect_unix, connect_with_server_uid as connect_unix_with_server_uid,
+};
+#[cfg(windows)]
+pub use {IpcListener as NamedPipeListener, connect_local as connect_named_pipe};
+
+/// The Unix effective UID or the Windows same-account selector. Windows
+/// authorization compares the full token SID at the OS boundary.
+#[cfg(any(unix, windows))]
+pub fn current_user_id() -> u32 {
+    #[cfg(unix)]
+    {
+        nix::unistd::geteuid().as_raw()
+    }
+    #[cfg(windows)]
+    {
+        0
+    }
+}
+
+#[cfg(unix)]
+pub async fn connect_stream(path: impl AsRef<Path>) -> Result<LocalStream, IpcError> {
+    Ok(LocalStream::connect(path).await?)
+}
+
+#[cfg(unix)]
+async fn accept_transport(listener: &Listener) -> Result<LocalStream, IpcError> {
+    Ok(listener.accept().await?.0)
+}
 
 /// The maximum size of one IPC payload, in bytes.
 pub const MAX_FRAME_SIZE: usize = 1024 * 1024;
@@ -46,15 +89,15 @@ pub const CLIENT_TOKEN_BYTES: usize = 32;
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
 
 const FRAME_PREFIX_BYTES: usize = std::mem::size_of::<u32>();
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const AUTH_MAGIC: &[u8; 8] = b"RTKIPC\0\x01";
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const AUTH_OK: &[u8] = b"RTKIPC-OK";
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const AUTH_REJECT: &[u8] = b"RTKIPC-REJECT";
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const AUTH_FRAME_BYTES: usize = AUTH_MAGIC.len() + std::mem::size_of::<u64>() + CLIENT_TOKEN_BYTES;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const AUTH_RESPONSE_MAX_BYTES: usize = AUTH_REJECT.len();
 
 /// Errors returned by the IPC layer.
@@ -67,6 +110,10 @@ pub enum IpcError {
     #[cfg(unix)]
     #[error("peer credentials: {0}")]
     PeerCredentials(#[source] nix::Error),
+    /// The named pipe's Windows security descriptor did not authenticate this peer.
+    #[cfg(windows)]
+    #[error("peer credentials: {0}")]
+    PeerCredentials(#[source] std::io::Error),
     /// This platform has no implemented IPC credential or transport construction.
     #[error("capability-absent")]
     CapabilityAbsent,
@@ -128,7 +175,7 @@ impl HasOutcome for IpcError {
             | IpcError::UnexpectedEof
             | IpcError::InvalidLoopbackHost => Outcome::Malformed,
             IpcError::Io(_) | IpcError::Randomness => Outcome::Failed,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             IpcError::PeerCredentials(_) => Outcome::Failed,
         }
     }
@@ -475,7 +522,8 @@ fn hex_value(value: u8) -> Option<u8> {
     }
 }
 
-/// Credentials reported by the operating system for a connected Unix socket peer.
+/// Local peer identity. On Windows, uid and gid are opaque same-account
+/// selectors. Zero does not indicate an administrator or a Unix root user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeerCredentials {
     /// Effective user ID of the peer.
@@ -548,11 +596,10 @@ impl PeerAuthorization {
         }
     }
 
-    /// Creates a guard for the current effective user on Unix.
-    #[cfg(unix)]
+    /// Creates a guard for the current effective user on this host.
+    #[cfg(any(unix, windows))]
     pub fn for_current_user(tokens: TokenRegistry) -> Self {
-        use nix::unistd::geteuid;
-        Self::new(geteuid().as_raw(), tokens)
+        Self::new(current_user_id(), tokens)
     }
 
     /// Returns the fail-closed state shared by authenticated connections from this listener.
@@ -586,7 +633,7 @@ impl PeerAuthorization {
 
 /// A fail-closed state guard for a process dependency. It starts unavailable and becomes present
 /// only while one or more authenticated streams hold a lease. Accepted streams acquire a lease
-/// from their authorization guard; clients attach one with [`AuthenticatedUnixStream::hold`].
+/// from their authorization guard; clients attach one with [`AuthenticatedStream::hold`].
 /// The count prevents an older connection from clearing a newer reconnect.
 ///
 /// This guard does not monitor sockets: a lease is released when `recv` observes a framing or
@@ -618,39 +665,39 @@ impl PeerRequired {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn acquire(&self) -> PeerLease {
         self.connections.fetch_add(1, Ordering::SeqCst);
         PeerLease(self.clone())
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct PeerLease(PeerRequired);
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for PeerLease {
     fn drop(&mut self) {
         let _ = self.0.connections.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-/// An authenticated Unix socket connection with bounded byte framing and token identity.
+/// An authenticated local connection with bounded byte framing and token identity.
 ///
 /// Required-peer leases track failures observed by `recv`/`send`, not background liveness.
 /// Keep a `recv` pending while idle to observe peer loss, and discard the stream after a framing
 /// or transport error. [`TokenRegistry::revoke`] does not release the lease; the service must
 /// check [`TokenRegistry::is_active`] and drop revoked streams.
-#[cfg(unix)]
-pub struct AuthenticatedUnixStream {
-    stream: tokio::net::UnixStream,
+#[cfg(any(unix, windows))]
+pub struct AuthenticatedStream {
+    stream: LocalStream,
     peer: PeerCredentials,
     token_id: TokenId,
     lease: Option<PeerLease>,
 }
 
-#[cfg(unix)]
-impl AuthenticatedUnixStream {
+#[cfg(any(unix, windows))]
+impl AuthenticatedStream {
     /// Holds a lease for this peer dependency until the stream observes failure or is dropped.
     /// Replaces any lease already held by this stream.
     pub fn hold(mut self, required: &PeerRequired) -> Self {
@@ -700,23 +747,23 @@ impl AuthenticatedUnixStream {
     }
 }
 
-/// A just-accepted Unix connection whose authentication has not run yet.
-#[cfg(unix)]
-pub struct UnauthenticatedUnixStream {
-    stream: tokio::net::UnixStream,
+/// A just-accepted local connection whose authentication has not run yet.
+#[cfg(any(unix, windows))]
+pub struct UnauthenticatedStream {
+    stream: LocalStream,
     authorization: PeerAuthorization,
 }
 
-#[cfg(unix)]
-impl UnauthenticatedUnixStream {
+#[cfg(any(unix, windows))]
+impl UnauthenticatedStream {
     /// Completes peer and token authentication under [`HANDSHAKE_TIMEOUT`].
-    pub async fn authenticate(self) -> Result<AuthenticatedUnixStream, IpcError> {
+    pub async fn authenticate(self) -> Result<AuthenticatedStream, IpcError> {
         tokio::time::timeout(HANDSHAKE_TIMEOUT, self.authenticate_inner())
             .await
             .map_err(|_| IpcError::HandshakeTimedOut)?
     }
 
-    async fn authenticate_inner(mut self) -> Result<AuthenticatedUnixStream, IpcError> {
+    async fn authenticate_inner(mut self) -> Result<AuthenticatedStream, IpcError> {
         let peer = peer_credentials(&self.stream)?;
         if let Err(error) = self.authorization.authorize_peer(&peer) {
             let _ = write_frame(&mut self.stream, AUTH_REJECT, AUTH_RESPONSE_MAX_BYTES).await;
@@ -736,7 +783,7 @@ impl UnauthenticatedUnixStream {
         }
         let lease = self.authorization.required.acquire();
         write_frame(&mut self.stream, AUTH_OK, AUTH_RESPONSE_MAX_BYTES).await?;
-        Ok(AuthenticatedUnixStream {
+        Ok(AuthenticatedStream {
             stream: self.stream,
             peer,
             token_id: id,
@@ -745,32 +792,53 @@ impl UnauthenticatedUnixStream {
     }
 }
 
-/// A Unix listener that accepts connections and authenticates them in caller-owned tasks.
-#[cfg(unix)]
-pub struct UnixIpcListener {
-    listener: tokio::net::UnixListener,
+/// A local listener that accepts connections and authenticates them in caller-owned tasks.
+#[cfg(any(unix, windows))]
+pub struct IpcListener {
+    listener: Listener,
     authorization: PeerAuthorization,
 }
 
-/// A hardened Unix listener for HTTP/1.1 or another caller-owned protocol (§17.5).
+/// A hardened local listener for HTTP/1.1 or another caller-owned protocol (§17.5).
 /// Only OS identity is checked here. A returned stream is **not token authenticated**:
 /// the HTTP layer must verify each request's per-agent Authorization token before dispatch.
-#[cfg(unix)]
-pub struct UnixPeerListener {
-    listener: tokio::net::UnixListener,
-    expected_uid: u32,
+#[cfg(any(unix, windows))]
+pub struct PeerListener {
+    listener: Listener,
+    /// The one user a listener admits, or the several of a listener bound for a system
+    /// install's service identities.
+    expected_uids: Vec<u32>,
 }
 
-#[cfg(unix)]
-impl UnixPeerListener {
-    /// Binds with the same path, stale-socket and permission checks as [`UnixIpcListener::bind`].
-    /// Use the current effective UID for a same-user local API (0700 directory, 0600 socket).
-    /// A different expected UID uses a 0711 parent directory and 0666 socket; kernel peer
+#[cfg(any(unix, windows))]
+impl PeerListener {
+    /// Binds with the same path, stale-socket and permission checks as [`IpcListener::bind`].
+    /// On Windows the listener is restricted to the current SID.
+    /// On Unix use the current effective UID for a 0700 directory and 0600 socket.
+    /// A different Unix UID uses a 0711 parent directory and 0666 socket. Kernel peer
     /// credentials remain the authentication gate. A bare filename uses the current directory.
     pub async fn bind(path: impl AsRef<Path>, expected_uid: u32) -> Result<Self, IpcError> {
         Ok(Self {
-            listener: bind_secure_unix_socket(path, expected_uid).await?,
-            expected_uid,
+            listener: bind_transport(path, expected_uid).await?,
+            expected_uids: vec![expected_uid],
+        })
+    }
+
+    /// As [`Self::bind`], admitting any of `expected_uids`: a system install's custodian
+    /// listens for its gate, another service identity, and for the local creator who streams a
+    /// value to it (PRD §17.5). [`Self::accept`] names the peer, so the caller can still hold
+    /// each user to its own requests.
+    #[cfg(unix)]
+    pub async fn bind_for(path: impl AsRef<Path>, expected_uids: &[u32]) -> Result<Self, IpcError> {
+        let own = current_user_id();
+        let widest = expected_uids
+            .iter()
+            .copied()
+            .find(|uid| *uid != own)
+            .unwrap_or(own);
+        Ok(Self {
+            listener: bind_transport(path, widest).await?,
+            expected_uids: expected_uids.to_vec(),
         })
     }
 
@@ -779,12 +847,12 @@ impl UnixPeerListener {
     /// `PeerCredentials` are per-connection errors, so an accept loop should drop that peer and
     /// continue accepting. No bytes are read or written here, so a silent peer cannot delay
     /// acceptance. Callers own HTTP limits and deadlines.
-    pub async fn accept(&self) -> Result<(tokio::net::UnixStream, PeerCredentials), IpcError> {
-        let (stream, _) = self.listener.accept().await?;
+    pub async fn accept(&self) -> Result<(LocalStream, PeerCredentials), IpcError> {
+        let stream = accept_transport(&self.listener).await?;
         let peer = peer_credentials(&stream)?;
-        if peer.uid != self.expected_uid {
+        if !self.expected_uids.contains(&peer.uid) {
             return Err(IpcError::PeerUidMismatch {
-                expected: self.expected_uid,
+                expected: self.expected_uids.first().copied().unwrap_or(u32::MAX),
                 actual: peer.uid,
             });
         }
@@ -792,9 +860,10 @@ impl UnixPeerListener {
     }
 }
 
-#[cfg(unix)]
-impl UnixIpcListener {
-    /// Binds a secure listener. A same-user listener uses a 0700 directory and 0600 socket; a
+#[cfg(any(unix, windows))]
+impl IpcListener {
+    /// On Windows the kernel checks the connecting token against the user-only pipe ACL.
+    /// On Unix a same-user listener uses a 0700 directory and 0600 socket. A
     /// listener whose allowed peer UID differs from the server UID uses a 0711 directory and
     /// 0666 socket, with `SO_PEERCRED` and the per-client token remaining the authentication gate.
     /// The path's parent is the socket directory (the current directory for a bare name), and
@@ -803,7 +872,7 @@ impl UnixIpcListener {
         path: impl AsRef<Path>,
         authorization: PeerAuthorization,
     ) -> Result<Self, IpcError> {
-        let listener = bind_secure_unix_socket(path, authorization.expected_uid).await?;
+        let listener = bind_transport(path, authorization.expected_uid).await?;
         Ok(Self {
             listener,
             authorization,
@@ -812,36 +881,39 @@ impl UnixIpcListener {
 
     /// Accepts one connection without looking up peer credentials or waiting for authentication.
     /// The returned value should be moved into a per-connection task that calls
-    /// [`UnauthenticatedUnixStream::authenticate`], which also owns credential lookup failures.
-    pub async fn accept(&self) -> Result<UnauthenticatedUnixStream, IpcError> {
-        let (stream, _) = self.listener.accept().await?;
-        Ok(UnauthenticatedUnixStream {
+    /// [`UnauthenticatedStream::authenticate`], which also owns credential lookup failures.
+    pub async fn accept(&self) -> Result<UnauthenticatedStream, IpcError> {
+        let stream = accept_transport(&self.listener).await?;
+        Ok(UnauthenticatedStream {
             stream,
             authorization: self.authorization.clone(),
         })
     }
 }
 
-/// Connects and authenticates to a Unix IPC listener whose UID is the current effective UID.
-#[cfg(unix)]
-pub async fn connect_unix(
+/// Connects and authenticates to an IPC listener running as this user.
+#[cfg(any(unix, windows))]
+pub async fn connect_local(
     path: impl AsRef<Path>,
     token: &ClientToken,
-) -> Result<AuthenticatedUnixStream, IpcError> {
-    use nix::unistd::geteuid;
-    connect_unix_with_server_uid(path, token, geteuid().as_raw()).await
+) -> Result<AuthenticatedStream, IpcError> {
+    connect_with_server_uid(path, token, current_user_id()).await
 }
 
-/// Connects and authenticates to a Unix IPC listener after checking its expected server UID
+/// Connects and authenticates to a local IPC listener after checking its expected server UID
 /// before sending the client token. This is used by system installs where the custodian has a
 /// dedicated UID.
-#[cfg(unix)]
-pub async fn connect_unix_with_server_uid(
+#[cfg(any(unix, windows))]
+pub async fn connect_with_server_uid(
     path: impl AsRef<Path>,
     token: &ClientToken,
     expected_server_uid: u32,
-) -> Result<AuthenticatedUnixStream, IpcError> {
-    let stream = tokio::net::UnixStream::connect(path).await?;
+) -> Result<AuthenticatedStream, IpcError> {
+    #[cfg(windows)]
+    if expected_server_uid != current_user_id() {
+        return Err(IpcError::CapabilityAbsent);
+    }
+    let stream = connect_stream(path).await?;
     let peer = peer_credentials(&stream)?;
     if peer.uid != expected_server_uid {
         return Err(IpcError::PeerUidMismatch {
@@ -862,7 +934,7 @@ pub async fn connect_unix_with_server_uid(
     })
     .await
     .map_err(|_| IpcError::HandshakeTimedOut)??;
-    Ok(AuthenticatedUnixStream {
+    Ok(AuthenticatedStream {
         stream,
         peer,
         token_id,
@@ -870,7 +942,7 @@ pub async fn connect_unix_with_server_uid(
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn auth_frame(token: &ClientToken) -> Zeroizing<Vec<u8>> {
     let mut frame = Zeroizing::new(Vec::with_capacity(AUTH_FRAME_BYTES));
     frame.extend_from_slice(AUTH_MAGIC);
@@ -879,7 +951,7 @@ fn auth_frame(token: &ClientToken) -> Zeroizing<Vec<u8>> {
     frame
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn parse_auth_frame(
     frame: &[u8],
 ) -> Result<(TokenId, Zeroizing<[u8; CLIENT_TOKEN_BYTES]>), IpcError> {
@@ -926,6 +998,18 @@ mod parser_tests {
     }
 }
 
+/// Create or verify an owner-only Windows state directory with inheritable access.
+#[cfg(windows)]
+pub fn ensure_secure_socket_dir(path: impl AsRef<Path>) -> Result<(), IpcError> {
+    rtk_crypto::private_fs::directory(path).map_err(|e| {
+        if e.kind() == ErrorKind::PermissionDenied {
+            IpcError::InsecureSocketPath
+        } else {
+            IpcError::Io(e)
+        }
+    })
+}
+
 /// Ensures a directory exists, is owned by the current Unix user, and has mode 0700. Only the
 /// final directory is checked for symlinks; system directories such as `/var` and `/tmp` may be
 /// symlinked ancestors on supported Unix platforms.
@@ -958,7 +1042,7 @@ fn ensure_socket_dir(path: &Path, mode: u32) -> Result<(), IpcError> {
 }
 
 #[cfg(unix)]
-async fn bind_secure_unix_socket(
+async fn bind_transport(
     path: impl AsRef<Path>,
     expected_uid: u32,
 ) -> Result<tokio::net::UnixListener, IpcError> {
@@ -1129,29 +1213,4 @@ fn is_loopback_authority(authority: &str) -> bool {
     address.parse::<std::net::IpAddr>().is_ok_and(|address| {
         address.is_loopback() && !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
     })
-}
-
-/// On Windows, named-pipe IPC is cfg-gated but not implemented in this build.
-#[cfg(windows)]
-pub struct NamedPipeListener;
-
-/// On Windows, the named-pipe construction reports the required typed absence.
-#[cfg(windows)]
-impl NamedPipeListener {
-    /// Returns `capability-absent` until the ACL/client-token implementation is shipped.
-    pub fn bind(
-        _name: impl AsRef<std::ffi::OsStr>,
-        _authorization: PeerAuthorization,
-    ) -> Result<Self, IpcError> {
-        Err(IpcError::CapabilityAbsent)
-    }
-}
-
-#[cfg(windows)]
-/// Named-pipe connection is unavailable in this build.
-pub async fn connect_named_pipe(
-    _name: impl AsRef<std::ffi::OsStr>,
-    _token: &ClientToken,
-) -> Result<(), IpcError> {
-    Err(IpcError::CapabilityAbsent)
 }

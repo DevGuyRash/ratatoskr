@@ -1,5 +1,6 @@
 //! Direct creator-to-custodian HTTP ingestion (§17.5). This listener exists only in the
 //! custodian child. The endpoint and its HTTP server never proxy or buffer this request body.
+use crate::custody::{Restores, StagedCodes};
 use crate::{Error, Result};
 use axum::{
     Router,
@@ -16,7 +17,7 @@ use hyper_util::{
 };
 pub use rtk_custodian::protocol::IngestAnswer;
 use rtk_custodian::{Custodian, protocol::CreatorContext};
-use rtk_ipc::{TokenRegistry, UnixPeerListener};
+use rtk_ipc::{PeerListener, TokenRegistry};
 use rtk_types::{HasOutcome, Outcome, PrincipalId, RequestId};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path as FsPath, sync::Arc, time::Duration};
@@ -39,33 +40,52 @@ pub struct HttpImport {
 pub struct HttpImportPlan {
     pub request: RequestId,
 }
+/// Who the listener admits: the gate, which plans an import, and the local creator, who streams
+/// its value (§17.5). They are one user unless a system install separates them.
+#[derive(Clone, Copy)]
+pub(crate) struct Users {
+    pub gate: u32,
+    pub creator: u32,
+}
 struct Shared {
+    users: Users,
     custodian: Custodian,
     tokens: TokenRegistry,
     principal: PrincipalId,
     plans: Mutex<BTreeMap<RequestId, HttpImport>>,
+    codes: StagedCodes,
+    restores: Restores,
     stop: CancellationToken,
 }
 pub(crate) struct HttpIngest {
-    listener: UnixPeerListener,
+    listener: PeerListener,
     shared: Arc<Shared>,
 }
 impl HttpIngest {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn bind(
         socket: &FsPath,
-        uid: u32,
+        users: Users,
         tokens: TokenRegistry,
         principal: PrincipalId,
         custodian: Custodian,
+        codes: StagedCodes,
+        restores: Restores,
         stop: CancellationToken,
     ) -> Result<Self> {
         Ok(Self {
-            listener: UnixPeerListener::bind(socket, uid).await?,
+            #[cfg(unix)]
+            listener: PeerListener::bind_for(socket, &[users.gate, users.creator]).await?,
+            #[cfg(windows)]
+            listener: PeerListener::bind(socket, users.gate).await?,
             shared: Arc::new(Shared {
+                users,
                 custodian,
                 tokens,
                 principal,
                 plans: Mutex::new(BTreeMap::new()),
+                codes,
+                restores,
                 stop,
             }),
         })
@@ -75,6 +95,8 @@ impl HttpIngest {
         let router = Router::new()
             .route("/v1/imports", post(prepare))
             .route("/v1/imports/{request}", put(upload))
+            .route("/v1/restores", post(stage_restore))
+            .route("/v1/restores/{request}", put(restore))
             .with_state(self.shared.clone());
         let expires = tokio::time::sleep(lease);
         tokio::pin!(expires);
@@ -85,8 +107,9 @@ impl HttpIngest {
                 _ = &mut expires => break,
                 Some(result) = tasks.join_next(), if !tasks.is_empty() => { if result.is_err() { tasks.shutdown().await; return Err(Error::refused(Outcome::Failed, "custodian HTTP connection")); } },
                 accepted = self.listener.accept(), if tasks.len() < CONNECTIONS => {
-                    if let Ok((stream, _)) = accepted {
-                        let router = router.clone();
+                    if let Ok((stream, peer)) = accepted {
+                        // The kernel's word on who sent each request of this connection.
+                        let router = router.clone().layer(axum::Extension(Sender(peer.uid)));
                         let stop = self.shared.stop.clone();
                         tasks.spawn(async move {
                             let mut builder = hyper::server::conn::http1::Builder::new();
@@ -104,7 +127,15 @@ impl HttpIngest {
         Ok(())
     }
 }
-fn authorized(shared: &Shared, request: &Request) -> bool {
+/// The user a request came from.
+#[derive(Clone, Copy)]
+struct Sender(u32);
+/// Whether `request` carries the lease's credential and comes from `user`: a value is only the
+/// creator's to stream, and only the gate plans one.
+fn authorized(shared: &Shared, request: &Request, user: u32) -> bool {
+    if request.extensions().get::<Sender>().map(|sender| sender.0) != Some(user) {
+        return false;
+    }
     let headers = request.headers();
     headers.get_all(header::AUTHORIZATION).iter().count() == 1
         && !headers.contains_key(header::ORIGIN)
@@ -126,7 +157,7 @@ fn refused(outcome: Outcome) -> Response {
     answer(IngestAnswer::Refused(outcome))
 }
 async fn prepare(State(shared): State<Arc<Shared>>, request: Request) -> Response {
-    if !authorized(&shared, &request) {
+    if !authorized(&shared, &request, shared.users.gate) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let bytes =
@@ -143,10 +174,15 @@ async fn prepare(State(shared): State<Arc<Shared>>, request: Request) -> Respons
     if import.creator.principal != shared.principal {
         return refused(Outcome::PolicyDenied);
     }
-    if import.request.origin != rtk_proto::IngestOrigin::Import
-        || import.request.value_len == 0
-        || import.request.value_len > rtk_custodian::serve::MAX_VALUE_BYTES
-    {
+    // An import uploads its value; an exchange, its authorization code (§7.11 "exchange").
+    let limit = match import.request.origin {
+        rtk_proto::IngestOrigin::Import | rtk_proto::IngestOrigin::ImportFromDevice => {
+            rtk_custodian::serve::MAX_VALUE_BYTES
+        }
+        rtk_proto::IngestOrigin::Exchange => crate::custody::MAX_CODE_BYTES as u64,
+        _ => return refused(Outcome::Malformed),
+    };
+    if import.request.value_len == 0 || import.request.value_len > limit {
         return refused(Outcome::Malformed);
     }
     let mut plans = shared.plans.lock().await;
@@ -169,7 +205,7 @@ async fn upload(
     Path(id): Path<String>,
     request: Request,
 ) -> Response {
-    if !authorized(&shared, &request) {
+    if !authorized(&shared, &request, shared.users.creator) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Ok(id) = id.parse::<RequestId>() else {
@@ -183,6 +219,10 @@ async fn upload(
         Ok(value) => value,
         Err(error) => return refused(error.outcome()),
     };
+    if import.request.origin == rtk_proto::IngestOrigin::Exchange {
+        // The code waits in custody for the activation that journals and performs the exchange.
+        return answer(shared.codes.stage(&import.request, value).await);
+    }
     // Only this custodian task has value bytes. put applies the existing signed policy,
     // registration, custody floor and independent activation rules without a second evaluator.
     answer(
@@ -191,6 +231,44 @@ async fn upload(
             .put(&import.creator, import.request, value)
             .await,
     )
+}
+/// Stage a custody backup for a restore (§7.9, §7.11 "Backups"): only ciphertext arrives here,
+/// and only into a custodian that holds no secret.
+async fn stage_restore(State(shared): State<Arc<Shared>>, request: Request) -> Response {
+    if !authorized(&shared, &request, shared.users.gate) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(bytes) =
+        axum::body::to_bytes(request.into_body(), rtk_custodian::protocol::MAX_CALL_BYTES).await
+    else {
+        return refused(Outcome::Malformed);
+    };
+    let Ok(backup) = serde_json::from_slice::<rtk_proto::CustodyBackup>(&bytes) else {
+        return refused(Outcome::Malformed);
+    };
+    match shared.restores.stage(backup).await {
+        Ok(id) => json(HttpImportPlan { request: id }),
+        Err(outcome) => refused(outcome),
+    }
+}
+/// Open a staged custody backup with the recovery seed the CLI streams here, never through the
+/// endpoint; the custodian then restarts and adopts it.
+async fn restore(
+    State(shared): State<Arc<Shared>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    if !authorized(&shared, &request, shared.users.creator) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(id) = id.parse::<RequestId>() else {
+        return refused(Outcome::Malformed);
+    };
+    let seed = match value_body(request.into_body(), 32).await {
+        Ok(seed) => seed,
+        Err(error) => return refused(error.outcome()),
+    };
+    answer(shared.restores.open(&shared.custodian, id, seed).await)
 }
 async fn value_body(body: Body, expected: usize) -> Result<Zeroizing<Vec<u8>>> {
     let mut value = Zeroizing::new(Vec::with_capacity(expected));

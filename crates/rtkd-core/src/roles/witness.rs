@@ -21,14 +21,14 @@ use std::{
     net::SocketAddr,
     path::Path as FsPath,
     sync::{Arc, Mutex},
-    time::Duration,
 };
-use tokio::{net::TcpListener, task::JoinSet};
+use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 const MAX_REGISTRATIONS: usize = 65_536;
 const SEED_KEY: &str = "rtkd.witness.c2sp-seed";
+const DECLARATION_KEY: &str = "rtkd.witness.declaration";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,13 +46,21 @@ pub struct WitnessConfiguration {
     pub certificates: Vec<Vec<u8>>,
 }
 
-fn signer(directory: &FsPath, name: &str) -> Result<(Arc<FileKeyStore>, TransparencySigningKey)> {
+/// The C2SP key of a witness or a release log: derived for `name` from a secret in the role's own
+/// encrypted key store, which is made on first use.
+pub(crate) fn note_signer(
+    directory: &FsPath,
+    name: &str,
+    role: NoteRole,
+    stored: &str,
+    salt: &[u8],
+) -> Result<(Arc<FileKeyStore>, TransparencySigningKey)> {
     let keys = crate::custody::key_store(directory)?;
-    let agreement = match keys.agreement_key(SEED_KEY).map_err(domain)? {
+    let agreement = match keys.agreement_key(stored).map_err(domain)? {
         Some(key) => key,
         None => {
             let key = X25519Secret::generate(&mut OsRng);
-            keys.put_agreement_key(SEED_KEY, &key).map_err(domain)?;
+            keys.put_agreement_key(stored, &key).map_err(domain)?;
             key
         }
     };
@@ -60,21 +68,122 @@ fn signer(directory: &FsPath, name: &str) -> Result<(Arc<FileKeyStore>, Transpar
         .diffie_hellman(&agreement.public_key())
         .map_err(domain)?;
     let mut seed = Zeroizing::new([0; 32]);
-    rtk_crypto::hkdf_sha256(
-        b"ratatoskr.role.witness.c2sp-seed/1",
-        shared.as_ref(),
-        name.as_bytes(),
-        seed.as_mut(),
-    )
-    .map_err(domain)?;
-    let signer =
-        TransparencySigningKey::from_seed(name, NoteRole::Witness, &seed).map_err(domain)?;
+    rtk_crypto::hkdf_sha256(salt, shared.as_ref(), name.as_bytes(), seed.as_mut())
+        .map_err(domain)?;
+    let signer = TransparencySigningKey::from_seed(name, role, &seed).map_err(domain)?;
     Ok((keys, signer))
+}
+
+fn signer(directory: &FsPath, name: &str) -> Result<(Arc<FileKeyStore>, TransparencySigningKey)> {
+    note_signer(
+        directory,
+        name,
+        NoteRole::Witness,
+        SEED_KEY,
+        b"ratatoskr.role.witness.c2sp-seed/1",
+    )
+}
+
+/// The facts a witness operator declares and signs (§25 A2, A3).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WitnessDeclaration {
+    pub name: String,
+    pub operator: String,
+    pub infrastructure: String,
+    /// The public HTTPS address of this witness, with the port it listens on.
+    pub endpoint: String,
+    pub independence: rtk_kt::IndependenceStatement,
+}
+
+/// Sign `declaration` with a key of this witness, write the configuration `rtkd witness` runs
+/// with, and return the record that others pin. The operator puts the TLS key beside it as
+/// `witness/tls-key.der`.
+///
+/// `logs` are registered before anybody can reach the witness. Registration is open and the first
+/// key for an origin stays, so a log whose name is known could otherwise be taken by a stranger.
+pub fn configure_witness(
+    state: &FsPath,
+    declaration: WitnessDeclaration,
+    logs: Vec<WitnessLogRegistration>,
+    listen: SocketAddr,
+    certificates: Vec<Vec<u8>>,
+) -> Result<WitnessRecord> {
+    let initial_log = logs
+        .first()
+        .cloned()
+        .ok_or_else(|| Error::malformed("a witness needs a log"))?;
+    // A pin is for good, so a key given for the wrong log would end that log. An authority or a
+    // release log names its key after itself; a broker's key has one name for all of its logs.
+    if logs
+        .iter()
+        .any(|log| log.key.name() != log.origin && log.key.name() != rtk_broker::KT_KEY_NAME)
+    {
+        return Err(Error::denied("this key belongs to another log"));
+    }
+    let directory = state.join("witness");
+    let (keys, signer) = signer(&directory, &declaration.name)?;
+    let key = match keys.signing_key(DECLARATION_KEY).map_err(domain)? {
+        Some(key) => key,
+        None => {
+            let key = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Witness);
+            keys.put_signing_key(DECLARATION_KEY, &key)
+                .map_err(domain)?;
+            key
+        }
+    };
+    let record = WitnessRecord {
+        name: declaration.name,
+        public_key: signer.public_key(),
+        declared_operator: declaration.operator,
+        declared_infrastructure: declaration.infrastructure,
+        cosigning_endpoint: declaration.endpoint,
+        independence: declaration.independence,
+        declaration_key: key.verifying_key(),
+        declaration_signature: None,
+    }
+    .sign_declaration(&key)
+    .map_err(domain)?;
+    record.verify_declaration().map_err(domain)?;
+    let registry = EndpointStore::open(directory.join("registrations.db")).map_err(domain)?;
+    for log in &logs {
+        let key = rtk_codec::to_vec(&log.key).map_err(domain)?;
+        let origin = log.origin.as_bytes();
+        let pinned: Vec<u8> = registry
+            .with_txn(|tx| {
+                tx.execute(
+                    "INSERT INTO endpoint_kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO NOTHING",
+                    [origin, key.as_slice()],
+                )
+                .map_err(sql)?;
+                tx.query_row(
+                    "SELECT value FROM endpoint_kv WHERE key=?1",
+                    [origin],
+                    |row| row.get(0),
+                )
+                .map_err(sql)
+            })
+            .map_err(domain)?;
+        if pinned != key {
+            return Err(Error::denied("this log is registered with another key"));
+        }
+    }
+    let configuration = rtk_codec::to_vec(&WitnessConfiguration {
+        record: record.clone(),
+        initial_log,
+        listen,
+        certificates,
+    })
+    .map_err(domain)?;
+    std::fs::write(directory.join("configuration.rce"), configuration)?;
+    Ok(record)
 }
 
 /// Provision the encrypted witness key and return only its public C2SP key for the operator's
 /// signed WitnessRecord. The key namespace is disjoint from endpoint/custodian key namespaces.
 pub async fn witness_public_key(state: &FsPath, name: &str) -> Result<TransparencyPublicKey> {
+    #[cfg(windows)]
+    rtk_ipc::ensure_secure_socket_dir(state)?;
     let directory = state.join("witness");
     let name = name.to_owned();
     let pool = crate::custody::pool()?;
@@ -284,12 +393,21 @@ pub async fn witness(mut context: RoleContext) -> Result<()> {
             Ok(())
         }).map_err(domain)?;
             let key_path = setup_directory.join("tls-key.der");
-            use std::os::unix::fs::PermissionsExt;
-            let metadata = std::fs::symlink_metadata(&key_path)?;
-            if !metadata.is_file()
-                || metadata.len() > 64 * 1024
-                || metadata.permissions().mode() & 0o777 != 0o600
+            use std::io::Read;
+            let key_file = rtk_crypto::private_fs::open(key_path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::PermissionDenied { Error::denied("witness TLS key file") }
+                else { e.into() }
+            })?;
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::PermissionsExt;
+                if key_file.metadata()?.permissions().mode() & 0o777 != 0o600 {
+                    return Err(Error::denied("witness TLS key file"));
+                }
+            }
+            let mut key_bytes = Zeroizing::new(Vec::with_capacity(64 * 1024 + 1));
+            key_file.take(64 * 1024 + 1).read_to_end(&mut key_bytes)?;
+            if key_bytes.len() > 64 * 1024 {
                 return Err(Error::denied("witness TLS key file"));
             }
             let identity = rtk_net::tls::TlsIdentity::from_pkcs8(
@@ -299,7 +417,7 @@ pub async fn witness(mut context: RoleContext) -> Result<()> {
                     .cloned()
                     .map(Into::into)
                     .collect(),
-                Zeroizing::new(std::fs::read(key_path)?),
+                key_bytes,
             )
             .map_err(domain)?;
             Ok((
@@ -333,12 +451,8 @@ pub async fn witness(mut context: RoleContext) -> Result<()> {
         .layer(DefaultBodyLimit::max(20_000))
         .with_state(shared.clone());
     context.ready()?;
-    let http = serve(
-        listener,
-        tokio_rustls::TlsAcceptor::from(tls),
-        router,
-        shared.cancel.clone(),
-    );
+    let http =
+        crate::inbound_https::serve(listener, move || tls.clone(), router, shared.cancel.clone());
     tokio::pin!(http);
     let mut http_finished = false;
     let result = loop {
@@ -363,38 +477,6 @@ pub async fn witness(mut context: RoleContext) -> Result<()> {
     result.and(cleanup)
 }
 
-async fn serve(
-    listener: TcpListener,
-    tls: tokio_rustls::TlsAcceptor,
-    router: Router,
-    cancel: CancellationToken,
-) -> Result<()> {
-    let mut tasks = JoinSet::new();
-    let result = loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => break Ok(()),
-            Some(result) = tasks.join_next(), if !tasks.is_empty() => { if result.is_err() { break Err(Error::refused(Outcome::Failed, "witness TLS task")); } },
-            accepted = listener.accept(), if tasks.len() < 32 => {
-                let (stream, _) = match accepted { Ok(value) => value, Err(error) => break Err(error.into()) };
-                let tls = tls.clone(); let router = router.clone(); let cancel = cancel.clone();
-                tasks.spawn(async move {
-                    let connection = async {
-                        let stream = match tokio::time::timeout(Duration::from_secs(5), tls.accept(stream)).await { Ok(Ok(stream)) => stream, _ => return };
-                        let mut builder = hyper::server::conn::http1::Builder::new();
-                        builder.timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(Duration::from_secs(10)).max_buf_size(32 * 1024);
-                        let _ = builder.serve_connection(hyper_util::rt::TokioIo::new(stream), hyper_util::service::TowerToHyperService::new(router)).await;
-                    };
-                    // HTTP state is discarded on cancellation/deadline, never resumed in place.
-                    tokio::select! { _ = cancel.cancelled() => {}, _ = tokio::time::timeout(Duration::from_secs(30), connection) => {} }
-                });
-            },
-        }
-    };
-    cancel.cancel();
-    tasks.shutdown().await;
-    result
-}
 fn response(status: http::StatusCode, content_type: &'static str, bytes: Vec<u8>) -> Response {
     let mut response =
         (status, [(http::header::CONTENT_TYPE, content_type)], bytes).into_response();

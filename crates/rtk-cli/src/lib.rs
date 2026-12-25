@@ -13,21 +13,22 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use rtk_api::{Operation, OperationId, OperationSpec, SseDecoder};
 use rtk_types::{HasOutcome, Outcome, Param};
+use rtkd_core::delegates::{DelegateCredential, DelegateRoute, DelegateSigner};
+use rtkd_core::supervisor::START_PATIENCE;
 #[cfg(unix)]
 use std::os::fd::AsFd;
 use std::{
     io::{self, IsTerminal as _},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
-    io::AsyncWriteExt,
-    net::UnixStream,
+    io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
 };
 use zeroize::Zeroizing;
 
-const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_SECRET_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_STDIN_TOKEN_BYTES: usize = 4096;
 
@@ -80,8 +81,22 @@ pub(crate) struct NativeOpen {
     pub passphrase: Option<rtk_crypto::Passphrase>,
 }
 
+/// A deposit this process seals to a drop box before the daemon posts it.
+pub(crate) struct Deposit {
+    pub url: Zeroizing<String>,
+    pub passphrase: Option<Zeroizing<Vec<u8>>>,
+    pub content: Zeroizing<Vec<u8>>,
+}
+
+mod adapter;
 pub mod command;
+mod connect;
+mod delegate;
+mod invite_link;
+mod link;
+pub mod session;
 mod ticket;
+mod transfer;
 pub mod workspace;
 
 /// Errors at the surface transport boundary. A response received from the daemon is never
@@ -90,6 +105,10 @@ pub mod workspace;
 pub enum SurfaceError {
     #[error("malformed local API request")]
     Malformed,
+    #[error(
+        "say what opens the backup: --key-file FILE, which `rtkd recovery open-backup` writes with your recovery code, or --passphrase-file FILE"
+    )]
+    NoBackupKey,
     #[error("capability is unavailable in this build")]
     CapabilityAbsent,
     #[error("local API bound violated")]
@@ -102,21 +121,69 @@ pub enum SurfaceError {
     OutcomeUnknown,
     #[error("local API deadline elapsed")]
     TimedOut,
+    #[error("use a new private state directory owned only by your user in a non-elevated session")]
+    PrivateState,
     #[error("local API startup failed")]
     Startup,
+    #[error("the daemon ended while it started{}", .0.as_ref().map(|why| format!(": {why}")).unwrap_or_default())]
+    DaemonEnded(Option<String>),
+    #[error(
+        "the daemon this command started ended before it answered; what it wrote is above. Your request may have been carried out, so look before you repeat it. `rtk up` can always be repeated and goes on where it stopped. If it ends again, run `rtk daemon run` in a second terminal and repeat the command: what the daemon writes there is what a defect report needs"
+    )]
+    DaemonDied,
+    #[error(
+        "the daemon stopped before it answered. Your request may have been carried out, so look before you repeat it. What the daemon wrote last is in the terminal that runs `rtk daemon run`, or in the log of the service if you installed one (on Linux `journalctl --user`). Start it again with `rtk daemon run`"
+    )]
+    DaemonStopped,
+    #[error(
+        "no daemon answers at the socket this command uses (`--socket`, `RTK_API_SOCKET` or `--service`), so nothing was carried out. Start it with `rtk daemon run` in a second terminal, with the `--state-dir` of that installation if it has one of its own, or start its service if you installed one (`sudo systemctl start rtkd-run` for that of the whole machine). Then repeat the command"
+    )]
+    DaemonAway,
+    #[error("the configured credential already names the agent this command acts as")]
+    TwoAgents,
+    #[error(
+        "no daemon is running for this state directory: add --start-daemon, or keep one running with `rtk daemon run`"
+    )]
+    NoDaemon,
+    #[error("this installation has no agent of that name: add one with `rtk up --agent NAME`")]
+    NoAgent,
+    #[error(
+        "this installation belongs to an organization somebody else runs, so it cannot add agents by itself: ask its operator for an invitation (`rtk enroll --issue-ticket`), then run `rtk up --agent NAME --ticket @INVITATION`"
+    )]
+    NotFounder,
+    /// The daemon's words about directories that keep an agent from being reached or added.
+    #[error("{0}")]
+    AgentsOff(String),
+    #[error(
+        "the organization did not accept this invitation: it works once and lapses, so ask its operator for a new one"
+    )]
+    Invitation,
+    #[error(
+        "the organization did not answer: repeat the same command here with the same invitation, which stays good for this machine"
+    )]
+    Unanswered,
 }
 
 impl HasOutcome for SurfaceError {
     fn outcome(&self) -> Outcome {
         match self {
-            Self::Malformed => Outcome::Malformed,
+            Self::Malformed | Self::TwoAgents | Self::NoBackupKey => Outcome::Malformed,
             Self::CapabilityAbsent => Outcome::CapabilityAbsent,
             Self::BoundViolated(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,
             },
-            Self::TargetUnavailable | Self::Startup => Outcome::TargetUnavailable,
-            Self::Authentication => Outcome::PolicyDenied,
-            Self::OutcomeUnknown => Outcome::OutcomeUnknown { reason: None },
+            Self::TargetUnavailable
+            | Self::DaemonAway
+            | Self::Startup
+            | Self::DaemonEnded(_)
+            | Self::Unanswered
+            | Self::AgentsOff(_) => Outcome::TargetUnavailable,
+            Self::Authentication | Self::PrivateState | Self::NoDaemon => Outcome::PolicyDenied,
+            Self::NoAgent => Outcome::NotFound,
+            Self::NotFounder | Self::Invitation => Outcome::NotAdmitted,
+            Self::OutcomeUnknown | Self::DaemonDied | Self::DaemonStopped => {
+                Outcome::OutcomeUnknown { reason: None }
+            }
             Self::TimedOut => Outcome::TimedOut,
         }
     }
@@ -126,9 +193,20 @@ impl HasOutcome for SurfaceError {
 /// process boundary. The token remains zeroizing and is never formatted in diagnostics.
 #[derive(Clone)]
 pub struct SurfaceClient {
-    socket: PathBuf,
-    expected_uid: u32,
+    route: Route,
     authorization: Zeroizing<String>,
+    mcp_expiry: Option<rtk_types::Timestamp>,
+    /// A delegate signs every request with its own key (PRD §12.5).
+    signer: Option<Arc<DelegateSigner>>,
+}
+
+/// How a client reaches the daemon.
+#[derive(Clone)]
+enum Route {
+    /// Its socket or pipe, served by this user.
+    Socket { path: PathBuf, uid: u32 },
+    /// A loopback listener, for a confined program that cannot open a socket.
+    Loopback(std::net::SocketAddr),
 }
 
 impl SurfaceClient {
@@ -138,16 +216,132 @@ impl SurfaceClient {
         expected_uid: u32,
         authorization: impl Into<String>,
     ) -> Self {
+        Self::at(
+            Route::Socket {
+                path: socket.as_ref().to_owned(),
+                uid: expected_uid,
+            },
+            authorization,
+        )
+    }
+
+    fn at(route: Route, authorization: impl Into<String>) -> Self {
         Self {
-            socket: socket.as_ref().to_owned(),
-            expected_uid,
+            route,
             authorization: Zeroizing::new(authorization.into()),
+            mcp_expiry: None,
+            signer: None,
         }
     }
 
-    /// The configured socket path, used only for trusted local setup and never diagnostics.
-    pub fn socket(&self) -> &Path {
-        &self.socket
+    /// The daemon's socket and the user that serves it, for what only its own clients may ask.
+    pub(crate) fn socket(&self) -> Result<(&Path, u32), SurfaceError> {
+        match &self.route {
+            Route::Socket { path, uid } => Ok((path, *uid)),
+            Route::Loopback(_) => Err(SurfaceError::Authentication),
+        }
+    }
+
+    /// The client of the delegate whose credential is in the private file at `path`.
+    pub fn for_delegate(path: &Path) -> Result<Self, SurfaceError> {
+        let credential =
+            DelegateCredential::read(path).map_err(|_| SurfaceError::Authentication)?;
+        let signer = credential
+            .signer()
+            .map_err(|_| SurfaceError::Authentication)?;
+        let route = match &credential.route {
+            DelegateRoute::Socket(path) => Route::Socket {
+                path: path.clone(),
+                uid: rtk_ipc::current_user_id(),
+            },
+            DelegateRoute::Loopback(address) => Route::Loopback(*address),
+        };
+        let mut client = Self::at(route, credential.authorization());
+        client.signer = Some(Arc::new(signer));
+        Ok(client)
+    }
+
+    /// The client the environment describes, if it does: a delegate's credential file, or an API
+    /// token for the daemon at `socket` or at the loopback address `RTK_API_LOOPBACK` names. A
+    /// delegate never falls back to a token it may have inherited from its parent.
+    pub fn from_environment(socket: &Path) -> Result<Option<Self>, SurfaceError> {
+        if let Some(path) = std::env::var_os(rtkd_core::delegates::CREDENTIAL_ENV) {
+            return Self::for_delegate(Path::new(&path)).map(Some);
+        }
+        let Some(authorization) = authorization_from_environment() else {
+            return Ok(None);
+        };
+        let route = match std::env::var_os("RTK_API_LOOPBACK") {
+            Some(address) => Route::Loopback(
+                address
+                    .to_str()
+                    .and_then(|address| address.parse::<std::net::SocketAddr>().ok())
+                    .filter(|address| address.ip().is_loopback())
+                    .ok_or(SurfaceError::Malformed)?,
+            ),
+            None => Route::Socket {
+                path: socket.to_owned(),
+                uid: expected_uid_from_environment(),
+            },
+        };
+        Ok(Some(Self::at(route, authorization.as_str())))
+    }
+
+    /// Network MCP may exchange this client's identity for one scoped call.
+    /// A daemon that does not implement the exchange must never see a fallback call.
+    pub fn for_mcp(&self, expires: rtk_types::Timestamp) -> Self {
+        let mut scoped = self.clone();
+        scoped.mcp_expiry = Some(expires);
+        scoped
+    }
+
+    /// This client under the same call scope as `other`.
+    pub fn scoped_like(mut self, other: &Self) -> Self {
+        self.mcp_expiry = other.mcp_expiry;
+        self
+    }
+
+    async fn exchange(
+        sender: &mut http1::SendRequest<Full<Bytes>>,
+        authorization: HeaderValue,
+        spec: &'static OperationSpec,
+        arguments: &[u8],
+        expires: rtk_types::Timestamp,
+    ) -> Result<HeaderValue, SurfaceError> {
+        use rtkd_core::api::mcp::{Holder, MAX_HEADER, PREFIX};
+        let (holder, payload) = Holder::prepare(arguments, expires);
+        let request = HttpRequest::post(format!("{PREFIX}/{}", spec.id.as_str()))
+            .header(header::HOST, "localhost")
+            .header(header::AUTHORIZATION, authorization)
+            .body(Full::new(Bytes::from(payload)))
+            .map_err(|_| SurfaceError::Malformed)?;
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|_| SurfaceError::TargetUnavailable)?;
+        match response.status() {
+            http::StatusCode::OK => {}
+            http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN => {
+                return Err(SurfaceError::Authentication);
+            }
+            http::StatusCode::NOT_FOUND | http::StatusCode::METHOD_NOT_ALLOWED => {
+                return Err(SurfaceError::CapabilityAbsent);
+            }
+            _ => return Err(SurfaceError::TargetUnavailable),
+        }
+        let mut body = response.into_body();
+        let mut bytes = Zeroizing::new(Vec::new());
+        while let Some(frame) = body.frame().await {
+            let data = frame
+                .map_err(|_| SurfaceError::Authentication)?
+                .into_data()
+                .map_err(|_| SurfaceError::Authentication)?;
+            if bytes.len() + data.len() > MAX_HEADER {
+                return Err(SurfaceError::Authentication);
+            }
+            bytes.extend_from_slice(&data);
+        }
+        holder.present(bytes).ok_or(SurfaceError::Authentication)
     }
 
     async fn request_sender(
@@ -163,30 +357,54 @@ impl SurfaceClient {
         ),
         SurfaceError,
     > {
-        let socket = UnixStream::connect(&self.socket)
-            .await
-            .map_err(|_| SurfaceError::TargetUnavailable)?;
-        let peer = rtk_ipc::peer_credentials(&socket).map_err(|_| SurfaceError::Authentication)?;
-        if peer.uid != self.expected_uid {
-            return Err(SurfaceError::Authentication);
-        }
-        let (sender, driver) = http1::handshake(TokioIo::new(socket))
-            .await
-            .map_err(|_| SurfaceError::OutcomeUnknown)?;
-        let authorization =
+        let (mut sender, driver_task, host) = match &self.route {
+            Route::Socket { path, uid } => {
+                let socket = rtk_ipc::connect_stream(path)
+                    .await
+                    .map_err(|_| SurfaceError::TargetUnavailable)?;
+                let peer =
+                    rtk_ipc::peer_credentials(&socket).map_err(|_| SurfaceError::Authentication)?;
+                if peer.uid != *uid {
+                    return Err(SurfaceError::Authentication);
+                }
+                let (sender, driver) = handshake(socket).await?;
+                (sender, driver, HeaderValue::from_static("localhost"))
+            }
+            Route::Loopback(address) => {
+                let socket = tokio::net::TcpStream::connect(address)
+                    .await
+                    .map_err(|_| SurfaceError::TargetUnavailable)?;
+                let (sender, driver) = handshake(socket).await?;
+                let host = HeaderValue::from_str(&address.to_string())
+                    .map_err(|_| SurfaceError::Malformed)?;
+                (sender, driver, host)
+            }
+        };
+        let mut authorization =
             HeaderValue::from_str(&self.authorization).map_err(|_| SurfaceError::Authentication)?;
-        let request = HttpRequest::builder()
+        authorization.set_sensitive(true);
+        if let Some(expires) = self.mcp_expiry {
+            authorization =
+                Self::exchange(&mut sender, authorization, spec, arguments, expires).await?;
+            sender
+                .ready()
+                .await
+                .map_err(|_| SurfaceError::TargetUnavailable)?;
+        }
+        let mut request = HttpRequest::builder()
             .method("POST")
             .uri(spec.path())
-            .header(header::HOST, "localhost")
+            .header(header::HOST, host)
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, accept)
             .header(header::AUTHORIZATION, authorization)
             .body(Full::new(Bytes::copy_from_slice(arguments)))
             .map_err(|_| SurfaceError::Malformed)?;
-        let driver_task = DriverTask(Some(tokio::spawn(async move {
-            let _ = driver.await;
-        })));
+        if let Some(signer) = &self.signer {
+            signer
+                .sign(&spec.path(), request.headers_mut(), arguments)
+                .map_err(|_| SurfaceError::Authentication)?;
+        }
         Ok((sender, driver_task, request))
     }
 
@@ -284,6 +502,23 @@ impl SurfaceClient {
             let body = self.call(spec, arguments, deadline).await?;
             return on_response(&body).await;
         }
+        let mut stream = self.open_stream(spec, arguments, deadline).await?;
+        while let Some(body) = stream.next_response().await? {
+            on_response(&body).await?;
+        }
+        Ok(())
+    }
+
+    /// A pull-based view of the same validated stream for transports that apply backpressure.
+    pub async fn open_stream(
+        &self,
+        spec: &'static OperationSpec,
+        arguments: &[u8],
+        deadline: Duration,
+    ) -> Result<SurfaceStream, SurfaceError> {
+        if !spec.streaming || spec.build_refusal().is_some() {
+            return Err(SurfaceError::Malformed);
+        }
         spec.decode_request(arguments)
             .map_err(|error| match error.outcome() {
                 Outcome::BoundViolated { parameter } => SurfaceError::BoundViolated(parameter),
@@ -316,40 +551,76 @@ impl SurfaceClient {
         })
         .await
         .map_err(|_| SurfaceError::TimedOut)??;
-        let mut decoder = SseDecoder::new();
-        let mut incoming = response.into_body();
-        let driver_task = driver_task;
-        loop {
-            let frame = tokio::time::timeout(deadline, incoming.frame())
+        Ok(SurfaceStream {
+            _driver: driver_task,
+            body: response.into_body(),
+            decoder: SseDecoder::new(),
+            pending: Vec::new().into_iter(),
+            spec,
+            deadline,
+            done: false,
+        })
+    }
+}
+
+async fn handshake<S>(
+    socket: S,
+) -> Result<(http1::SendRequest<Full<Bytes>>, DriverTask), SurfaceError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (sender, driver) = http1::handshake(TokioIo::new(socket))
+        .await
+        .map_err(|_| SurfaceError::OutcomeUnknown)?;
+    let driver = tokio::spawn(async move {
+        let _ = driver.await;
+    });
+    Ok((sender, DriverTask(Some(driver))))
+}
+
+/// Owns the private connection until its end event or cancellation by the caller.
+pub struct SurfaceStream {
+    _driver: DriverTask,
+    body: hyper::body::Incoming,
+    decoder: SseDecoder,
+    pending: std::vec::IntoIter<rtk_api::SseEvent>,
+    spec: &'static OperationSpec,
+    deadline: Duration,
+    done: bool,
+}
+
+impl SurfaceStream {
+    pub async fn next_response(&mut self) -> Result<Option<Vec<u8>>, SurfaceError> {
+        while !self.done {
+            if let Some(event) = self.pending.next() {
+                match event.event.as_str() {
+                    "response" => {
+                        self.spec
+                            .validate_response(event.data.as_bytes())
+                            .map_err(|_| SurfaceError::OutcomeUnknown)?;
+                        return Ok(Some(event.data.into_bytes()));
+                    }
+                    "end" if event.data.trim() == "{}" && self.pending.len() == 0 => {
+                        self.done = true;
+                        return Ok(None);
+                    }
+                    _ => return Err(SurfaceError::OutcomeUnknown),
+                }
+            }
+            let frame = tokio::time::timeout(self.deadline, self.body.frame())
                 .await
                 .map_err(|_| SurfaceError::TimedOut)?
                 .ok_or(SurfaceError::OutcomeUnknown)?
                 .map_err(|_| SurfaceError::OutcomeUnknown)?;
             if let Ok(data) = frame.into_data() {
-                let mut saw_end = false;
-                for event in decoder
+                self.pending = self
+                    .decoder
                     .push(&data)
                     .map_err(|_| SurfaceError::OutcomeUnknown)?
-                {
-                    if saw_end {
-                        return Err(SurfaceError::OutcomeUnknown);
-                    }
-                    match event.event.as_str() {
-                        "response" => {
-                            spec.validate_response(event.data.as_bytes())
-                                .map_err(|_| SurfaceError::OutcomeUnknown)?;
-                            on_response(event.data.as_bytes()).await?;
-                        }
-                        "end" if event.data.trim() == "{}" => saw_end = true,
-                        _ => return Err(SurfaceError::OutcomeUnknown),
-                    }
-                }
-                if saw_end {
-                    drop(driver_task);
-                    return Ok(());
-                }
+                    .into_iter();
             }
         }
+        Ok(None)
     }
 }
 
@@ -395,6 +666,10 @@ pub fn expected_uid_from_environment() -> u32 {
 }
 
 pub(crate) fn default_state_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(root).join("Ratatoskr");
+    }
     if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
         return PathBuf::from(path).join("ratatoskr");
     }
@@ -447,7 +722,15 @@ impl DaemonLease {
     /// Start `rtkd run` with a fresh bootstrap token delivered over stdin. The child is killed
     /// automatically if the owning surface is dropped before `shutdown` is awaited.
     pub async fn start(state_dir: impl AsRef<Path>) -> Result<Self, SurfaceError> {
-        Self::start_with_binary(state_dir, daemon_binary()).await
+        Self::start_owned(state_dir, session::Start::default()).await
+    }
+
+    /// As [`Self::start`], started as `start` says.
+    pub async fn start_owned(
+        state_dir: impl AsRef<Path>,
+        start: session::Start,
+    ) -> Result<Self, SurfaceError> {
+        Self::spawn(state_dir.as_ref(), &daemon_binary(), start).await
     }
 
     /// Start an owned daemon using an explicit executable path.
@@ -455,13 +738,30 @@ impl DaemonLease {
         state_dir: impl AsRef<Path>,
         binary: impl AsRef<Path>,
     ) -> Result<Self, SurfaceError> {
-        let mut interrupt =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                .map_err(|_| SurfaceError::Startup)?;
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .map_err(|_| SurfaceError::Startup)?;
-        let state_dir = state_dir.as_ref().to_owned();
+        Self::spawn(
+            state_dir.as_ref(),
+            binary.as_ref(),
+            session::Start::default(),
+        )
+        .await
+    }
+
+    async fn spawn(
+        state_dir: &Path,
+        binary: &Path,
+        start: session::Start,
+    ) -> Result<Self, SurfaceError> {
+        let mut stop = Stop::listen().map_err(|_| SurfaceError::Startup)?;
+        let state_dir = state_dir.to_owned();
+        #[cfg(windows)]
+        rtk_crypto::private_fs::directory(&state_dir).map_err(|error| {
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                SurfaceError::PrivateState
+            } else {
+                SurfaceError::Startup
+            }
+        })?;
+        #[cfg(unix)]
         std::fs::create_dir_all(&state_dir).map_err(|_| SurfaceError::Startup)?;
         let mut seed = Zeroizing::new([0_u8; 32]);
         rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut *seed)
@@ -469,16 +769,22 @@ impl DaemonLease {
         let (_, token) =
             rtkd_core::api::bootstrap_token(seed.clone()).map_err(|_| SurfaceError::Startup)?;
         let authorization = token.authorization_header().as_str().to_owned();
-        let mut child = Command::new(binary.as_ref())
+        let mut child = Command::new(binary)
+            .env_remove("RTK_MCP_OAUTH_TOKEN")
+            .env_remove("RTK_MCP_INTROSPECTION_AUTHORIZATION")
             .args(["run", "--state-dir"])
             .arg(&state_dir)
-            .arg("--token-stdin")
+            .args(["--token-stdin", "--resume-embedded"])
+            .args(start.share.then_some("--share-token"))
+            .args(start.person.then_some("--person"))
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())
             .kill_on_drop(true)
             .spawn()
             .map_err(|_| SurfaceError::Startup)?;
+        // Nothing is written there but why it ended.
+        let why = child.stdout.take();
         if let Some(mut stdin) = child.stdin.take() {
             stdin
                 .write_all(&*seed)
@@ -488,8 +794,8 @@ impl DaemonLease {
             return Err(SurfaceError::Startup);
         }
         let socket = state_dir.join("api").join("rtkd.sock");
-        let client = SurfaceClient::new(&socket, nix::unistd::geteuid().as_raw(), authorization);
-        let deadline = tokio::time::Instant::now() + DAEMON_START_TIMEOUT;
+        let client = SurfaceClient::new(&socket, rtk_ipc::current_user_id(), authorization);
+        let deadline = tokio::time::Instant::now() + START_PATIENCE;
         let startup = async {
             loop {
                 if child
@@ -497,7 +803,7 @@ impl DaemonLease {
                     .map_err(|_| SurfaceError::Startup)?
                     .is_some()
                 {
-                    return Err(SurfaceError::Startup);
+                    return Err(SurfaceError::DaemonEnded(last_words(why).await));
                 }
                 if tokio::time::Instant::now() >= deadline {
                     return Err(SurfaceError::TimedOut);
@@ -516,9 +822,8 @@ impl DaemonLease {
             }
         };
         let ready = tokio::select! {
-            ready = startup => ready,
-            _ = interrupt.recv() => Err(SurfaceError::Startup),
-            _ = terminate.recv() => Err(SurfaceError::Startup),
+            ready = patiently("The daemon is starting", startup) => ready,
+            () = stop.asked() => Err(SurfaceError::Startup),
         };
         if let Err(error) = ready {
             let _ = child.kill().await;
@@ -532,13 +837,100 @@ impl DaemonLease {
         &self.client
     }
 
-    pub async fn shutdown(mut self) {
-        let _ = self.child.kill().await;
+    /// Wait until the daemon ends by itself.
+    async fn ended(&mut self) {
         let _ = self.child.wait().await;
+    }
+
+    pub async fn shutdown(mut self) {
+        let grace = Duration::from_secs(5);
+        let stopped = tokio::time::timeout(grace, async {
+            let _ = self
+                .client
+                .call(
+                    rtk_api::ops::DaemonStop::spec(),
+                    br#"{"role":"endpoint"}"#,
+                    grace,
+                )
+                .await;
+            self.child.wait().await
+        })
+        .await;
+        if !matches!(stopped, Ok(Ok(_))) {
+            let _ = self.child.kill().await;
+            let _ = self.child.wait().await;
+        }
     }
 }
 
-fn daemon_binary() -> PathBuf {
+/// Why a daemon that has ended did not start, by what it left in `output`. What it started may still
+/// hold that open, so this does not wait for its end.
+async fn last_words(output: Option<tokio::process::ChildStdout>) -> Option<String> {
+    let mut words = Vec::new();
+    let mut output = output?.take(4096);
+    let _ = tokio::time::timeout(Duration::from_secs(1), output.read_to_end(&mut words)).await;
+    let words = String::from_utf8_lossy(&words).trim().to_owned();
+    (!words.is_empty()).then_some(words)
+}
+
+/// Ctrl-C, and on Unix SIGTERM. From the first [`Stop::listen`] on, neither ends this process by
+/// itself any more: one that nobody listens to is lost. So whoever starts a daemon listens from
+/// before that until its end.
+pub(crate) struct Stop {
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    interrupt: tokio::signal::windows::CtrlC,
+}
+
+impl Stop {
+    pub(crate) fn listen() -> io::Result<Self> {
+        #[cfg(unix)]
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            #[cfg(unix)]
+            interrupt: signal(SignalKind::interrupt())?,
+            #[cfg(unix)]
+            terminate: signal(SignalKind::terminate())?,
+            #[cfg(windows)]
+            interrupt: tokio::signal::windows::ctrl_c()?,
+        })
+    }
+
+    /// Until this program is asked to end, since it began to listen.
+    pub(crate) async fn asked(&mut self) {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = self.interrupt.recv() => {}
+            _ = self.terminate.recv() => {}
+        }
+        #[cfg(windows)]
+        self.interrupt.recv().await;
+    }
+}
+
+/// Say on stderr what is waited for when it takes longer than anybody expects of a command, and
+/// again every minute.
+pub(crate) async fn patiently<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
+    tokio::pin!(wait);
+    let begun = tokio::time::Instant::now();
+    let mut next = begun + Duration::from_secs(10);
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut wait => return done,
+            () = tokio::time::sleep_until(next) => {
+                let seconds = begun.elapsed().as_secs();
+                eprintln!("{what}, for {seconds} s now. A slow or busy computer takes longer; it is still at work.");
+                next += Duration::from_secs(60);
+            }
+        }
+    }
+}
+
+pub(crate) fn daemon_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("RTKD_BIN") {
         return PathBuf::from(path);
     }
@@ -564,10 +956,22 @@ pub struct Invocation {
     pub operation: OperationId,
     pub arguments: Vec<u8>,
     pub secret_value: Option<Zeroizing<Vec<u8>>>,
+    /// A secret this process made, shown with the answer that says it is in custody.
+    pub(crate) shown_once: Option<Zeroizing<String>>,
     pub generated_idempotency_key: Option<rtk_types::RequestId>,
+    pub(crate) trust_bundle: Option<PathBuf>,
     pub(crate) native_open: Option<NativeOpen>,
     pub(crate) native_public_open: Option<rtk_net::Destination>,
+    pub(crate) deposit: Option<Deposit>,
     pub(crate) ticket: Option<ticket::Pending>,
+    pub(crate) decision: Option<session::Decision>,
+    pub(crate) uploads: Vec<transfer::Upload>,
+    pub(crate) passphrase: Option<rtk_crypto::Passphrase>,
+    /// The terms of `rtk invite SPACE --link`, told again with the link's URL.
+    pub(crate) invited: Option<invite_link::Told>,
+    pub(crate) bundle_output: Option<PathBuf>,
+    /// The program of a delegate this command stays with until it has ended.
+    pub(crate) delegate_program: Option<Vec<String>>,
 }
 
 impl Invocation {
@@ -576,10 +980,19 @@ impl Invocation {
             operation,
             arguments,
             secret_value: None,
+            shown_once: None,
             generated_idempotency_key: None,
+            trust_bundle: None,
             native_open: None,
             native_public_open: None,
+            deposit: None,
             ticket: None,
+            decision: None,
+            uploads: Vec::new(),
+            passphrase: None,
+            invited: None,
+            bundle_output: None,
+            delegate_program: None,
         }
     }
 }
@@ -626,6 +1039,44 @@ pub fn json_arguments(value: Option<&str>) -> Result<Vec<u8>, SurfaceError> {
     Ok(bytes)
 }
 
+/// What a backup holds of each space and why it holds no more, or what came back of it (§7.9).
+pub(crate) fn backup_contents(result: &serde_json::Value) -> Option<String> {
+    use rtk_api::dto::{BackupOmission, BackupSpaceView};
+    let spaces: Vec<BackupSpaceView> =
+        serde_json::from_value(result.get("spaces")?.clone()).ok()?;
+    let restored = result.get("contacts").is_some();
+    let mut text = String::from(if restored {
+        "Restored from the backup, by space (`rtk backup read` shows it):"
+    } else {
+        "In this backup, by space:"
+    });
+    for space in spaces {
+        // A name is another member's words: nothing in it may act on a terminal.
+        let name: String = space.name.chars().filter(|c| !c.is_control()).collect();
+        let id = serde_json::to_value(space.space).ok()?;
+        text.push_str(&format!(
+            "\n  {name} {}: {} message(s)",
+            id.as_str().unwrap_or_default(),
+            space.messages
+        ));
+        for omitted in space.omitted {
+            let why = match omitted.reason {
+                BackupOmission::NotRequested => "their history was not asked for (--with-history)",
+                BackupOmission::BurnClass => "they carry a burn class",
+                BackupOmission::Secret => "they are secrets",
+                BackupOmission::Gone => "burned, expired or not held here",
+                BackupOmission::NotMember => "you no longer read in this space",
+                BackupOmission::SizeLimit => "past what one backup takes",
+                BackupOmission::NotRestored => {
+                    "expired, burned since or not as their author signed"
+                }
+            };
+            text.push_str(&format!("; {} left out: {why}", omitted.messages));
+        }
+    }
+    Some(text)
+}
+
 /// Render a validated API value for a human caller. JSON callers receive the original envelope.
 pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
     if json_mode {
@@ -645,7 +1096,10 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
             None => outcome.to_owned(),
         };
         if let Some(proposal_id) = reply.get("proposal_id").filter(|value| !value.is_null()) {
-            rendered.push_str(&format!(" proposal_id={proposal_id}"));
+            // Below a text of several lines, whose last one may be a code to type.
+            let apart = if rendered.contains('\n') { '\n' } else { ' ' };
+            rendered.push(apart);
+            rendered.push_str(&format!("proposal_id={proposal_id}"));
         }
         if let Some(retry_after) = reply.get("retry_after").filter(|value| !value.is_null()) {
             rendered.push_str(&format!(" retry_after={retry_after}"));
@@ -654,8 +1108,68 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
     }
     reply.get("result").map_or_else(
         || "completed".to_owned(),
-        |result| serde_json::to_string_pretty(result).unwrap_or_else(|_| "completed".to_owned()),
+        |result| {
+            let text =
+                serde_json::to_string_pretty(result).unwrap_or_else(|_| "completed".to_owned());
+            let above = proposal_text(result)
+                .or_else(|| call_media_note(result).map(str::to_owned))
+                // A new backup's contents were read before its file was written.
+                .or_else(|| result.get("contacts").and_then(|_| backup_contents(result)));
+            // Under a long answer, where a terminal ends.
+            let below =
+                identity_note(result).or_else(|| invitation_note(result).map(str::to_owned));
+            [above, Some(text), below]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n")
+        },
     )
+}
+
+/// PRD §20.1: a proposal is shown in the fixed wording of its decision, which the confirming
+/// device renders again and signs. A secret's decision is rendered on that device only.
+fn proposal_text(result: &serde_json::Value) -> Option<String> {
+    let proposal = serde_json::from_value::<rtk_api::dto::Rce<rtk_proto::Proposal>>(
+        result.get("proposal")?.clone(),
+    )
+    .ok()?
+    .decode()
+    .ok()?;
+    Some(rtk_sdk::render_proposal(&proposal).ok()?.text)
+}
+
+/// What somebody needs of the answer to `rtk up`: the ID that others reach this identity by, and
+/// what is in force for it.
+fn identity_note(result: &serde_json::Value) -> Option<String> {
+    let principal = result.get("principal")?.as_str()?;
+    let consent = result.pointer("/consent/explanation")?.as_str()?;
+    Some(format!("{consent}\nYour ID: {principal}"))
+}
+
+/// An invitation that nobody has answered yet looks like one that failed.
+fn invitation_note(result: &serde_json::Value) -> Option<&'static str> {
+    let waits = result.get("recipient").is_some()
+        && result.get("accepted")? == &serde_json::json!(false)
+        && result.get("outcome")?.is_null();
+    waits.then_some(
+        "The invitation is on its way. Nothing tells whether they were asked or have not answered. `rtk airlock list` shows when they joined.",
+    )
+}
+
+/// PRD §6.14: until a call's media has a §22.4 review record, every human-facing view of the
+/// call says it is unproven. The call views carry the machine-readable status as `assurance`,
+/// directly or under `call`.
+fn call_media_note(result: &serde_json::Value) -> Option<&'static str> {
+    let status = result
+        .get("assurance")
+        .or_else(|| result.pointer("/call/assurance"))?
+        .as_str()?;
+    matches!(
+        status,
+        "unimplemented" | "implemented-unproven" | "unreviewed"
+    )
+    .then_some("call media is unproven in this build")
 }
 
 /// Find the exit code belonging to a response envelope. Unknown future outcomes remain code 6.
@@ -710,12 +1224,12 @@ pub(crate) fn read_secret_value_with_capacity(
         let mut input = std::fs::File::open(file).map_err(|_| SurfaceError::Malformed)?;
         read_bounded_value(&mut input, capacity)
     } else {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let mut input = stdin_file()?;
             read_bounded_value(&mut input, capacity)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             Err(SurfaceError::Malformed)
         }
@@ -731,16 +1245,31 @@ fn stdin_file() -> Result<std::fs::File, SurfaceError> {
         .map_err(|_| SurfaceError::Malformed)
 }
 
+#[cfg(windows)]
+fn stdin_file() -> Result<std::fs::File, SurfaceError> {
+    use std::os::windows::io::AsHandle;
+    let input = io::stdin();
+    if input.is_terminal() {
+        return Err(SurfaceError::Malformed);
+    }
+    input
+        .as_handle()
+        .try_clone_to_owned()
+        .map(std::fs::File::from)
+        .map_err(|_| SurfaceError::Malformed)
+}
+
 pub(crate) fn read_stdin_line(capacity: usize) -> Result<Zeroizing<Vec<u8>>, SurfaceError> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
+        #[cfg(unix)]
         let _echo = io::stdin()
             .is_terminal()
             .then(TerminalEchoGuard::disable)
             .transpose()?;
         read_terminal_value(&mut stdin_file()?, Some(capacity))
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = capacity;
         Err(SurfaceError::Malformed)
@@ -768,7 +1297,7 @@ fn read_bounded_value<R: io::Read>(
     Ok(value)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn read_terminal_value<R: io::Read>(
     reader: &mut R,
     capacity: Option<usize>,
@@ -814,6 +1343,37 @@ mod tests {
         assert!(text.contains("retry_after=30"));
     }
 
+    fn completed(result: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"reply": {"status": "completed", "result": result}})
+    }
+
+    #[test]
+    fn human_call_output_says_the_media_is_unproven() {
+        // A call view, and the media status that holds one.
+        let view = serde_json::json!({"active": true, "assurance": "unreviewed"});
+        let status = serde_json::json!({"connected": true, "call": view});
+        for result in [view, status] {
+            let text = render(&completed(result.clone()), false);
+            assert!(text.starts_with("call media is unproven in this build\n"));
+            // The state itself follows, unchanged.
+            assert!(text.ends_with(&serde_json::to_string_pretty(&result).unwrap()));
+        }
+        // The machine-readable envelope keeps the status and gains nothing.
+        let envelope = completed(serde_json::json!({"active": true, "assurance": "unreviewed"}));
+        assert_eq!(
+            render(&envelope, true),
+            serde_json::to_string(&envelope).unwrap()
+        );
+        // Other results, and a status that has a review record behind it, are left alone.
+        for result in [
+            serde_json::json!({"active": true}),
+            serde_json::json!({"assurance": "reviewed"}),
+        ] {
+            let text = render(&completed(result.clone()), false);
+            assert_eq!(text, serde_json::to_string_pretty(&result).unwrap());
+        }
+    }
+
     #[test]
     fn owned_daemon_rejects_arbitrary_socket_layout() {
         let error = daemon_state_for_socket(Path::new("/tmp/custom.sock"), None, true)
@@ -853,7 +1413,9 @@ mod tests {
                 register: "status".to_owned(),
                 seq: rtk_types::Seq(1),
                 author: rtk_types::PrincipalId::from_bytes([2; 16]),
-                value: b"ready".to_vec(),
+                value: rtk_api::dto::ValueView::Unvalidated {
+                    value: "ready".into(),
+                },
             },
         })
         .unwrap();
@@ -911,7 +1473,9 @@ mod tests {
                 register: "status".to_owned(),
                 seq: rtk_types::Seq(2),
                 author: rtk_types::PrincipalId::from_bytes([4; 16]),
-                value: b"live".to_vec(),
+                value: rtk_api::dto::ValueView::Unvalidated {
+                    value: "live".into(),
+                },
             },
         })
         .unwrap();

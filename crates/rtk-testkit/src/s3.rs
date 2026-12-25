@@ -1,6 +1,7 @@
 //! S3-compatible conditional-write fake migrated from rtk-store's journal tests.
-//! It models CAS, retention/version evidence, and lost acknowledgments, not AWS SigV4.
-//! Requests use the test-only HMAC signer below; unsigned requests receive HTTP 401.
+//! It models CAS, retention/version evidence, S3's checksum rule for locked uploads, and lost
+//! acknowledgments. Requests are authenticated with the test-only HMAC signer below or, for
+//! shipped programs, with AWS SigV4; anything else receives HTTP 401.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -19,7 +20,12 @@ pub struct FakeStore {
     pub ignore_cas: Arc<std::sync::atomic::AtomicBool>,
     pub ignore_absence: Arc<std::sync::atomic::AtomicBool>,
     pub ignore_retention: Arc<std::sync::atomic::AtomicBool>,
+    pub omit_head_put_tag: Arc<std::sync::atomic::AtomicBool>,
     pub lose_head_ack: Arc<std::sync::atomic::AtomicBool>,
+    /// The next head write's connection closes at once; the write is decided half a second later.
+    pub delay_head_write: Arc<std::sync::atomic::AtomicBool>,
+    /// Objects hidden behind a delete marker: their locked versions stay, a read finds nothing.
+    pub hidden: Arc<Mutex<std::collections::HashSet<String>>>,
     pub retention_override: Arc<Mutex<Option<String>>>,
     retention: Arc<Mutex<RetentionRecords>>,
     requested_retention: Arc<Mutex<HashMap<String, String>>>,
@@ -44,6 +50,48 @@ impl FakeStore {
     }
 }
 
+/// How the fake authenticates requests.
+#[derive(Clone)]
+pub enum Authentication {
+    /// [`sign_request`].
+    TestHmac,
+    /// AWS SigV4 under this secret access key, over the received body's digest.
+    SigV4(String),
+}
+impl Authentication {
+    fn accepts(
+        &self,
+        method: &str,
+        path: &str,
+        authorization: &str,
+        headers: &axum::http::HeaderMap,
+        body: &[u8],
+    ) -> bool {
+        match self {
+            Self::TestHmac => authorization == auth(method, path, body),
+            Self::SigV4(secret) => {
+                let digest: String = rtk_crypto::sha256(body)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                headers
+                    .get("x-amz-content-sha256")
+                    .is_some_and(|value| value.as_bytes() == digest.as_bytes())
+                    && method.parse().is_ok_and(|method| {
+                        path.parse().is_ok_and(|uri| {
+                            crate::credential_api::sigv4_valid(
+                                secret.as_bytes(),
+                                &method,
+                                &uri,
+                                headers,
+                            )
+                        })
+                    })
+            }
+        }
+    }
+}
+
 pub async fn fake_s3() -> (
     String,
     FakeStore,
@@ -51,13 +99,22 @@ pub async fn fake_s3() -> (
     reqwest::Client,
 ) {
     let ca = crate::TestCa::new();
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(ca.issue_localhost().server_config()));
+    let (endpoint, store, task) = serve_s3(&ca, Authentication::TestHmac).await;
     let client = reqwest::Client::builder()
         .use_preconfigured_tls(ca.client_config())
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
+    (endpoint, store, task, client)
+}
+
+/// The fake behind a certificate of `ca`, for programs that configure that CA themselves.
+pub async fn serve_s3(
+    ca: &crate::TestCa,
+    authentication: Authentication,
+) -> (String, FakeStore, tokio::task::JoinHandle<()>) {
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(ca.issue_localhost().server_config()));
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
     let store = FakeStore::default();
@@ -73,6 +130,7 @@ pub async fn fake_s3() -> (
                 break;
             };
             let state = state.clone();
+            let authentication = authentication.clone();
             let acceptor = acceptor.clone();
             connections.spawn(async move {
                 let Ok(Ok(mut socket)) = tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(socket)).await else {
@@ -110,8 +168,14 @@ pub async fn fake_s3() -> (
                 let mut lock_mode = None;
                 let mut lock_until = None;
                 let mut requested_until = None;
+                let mut checksum = false;
+                let mut headers = axum::http::HeaderMap::new();
                 for line in lines {
                     if let Some((name, value)) = line.split_once(':') {
+                        if let (Ok(name), Ok(value)) = (name.parse::<axum::http::HeaderName>(), value.trim().parse::<axum::http::HeaderValue>()) {
+                            checksum |= name == "x-amz-checksum-sha256";
+                            headers.insert(name, value);
+                        }
                         if name.eq_ignore_ascii_case("x-amz-object-lock-mode") {
                             lock_mode = Some(value.trim().to_owned());
                         } else if name.eq_ignore_ascii_case("x-amz-object-lock-retain-until-date") {
@@ -140,10 +204,19 @@ pub async fn fake_s3() -> (
                     body.extend_from_slice(&buffer[..count]);
                 }
                 body.truncate(content_length);
-                if authorization != auth(method, &path, &body) {
+                if !authentication.accepts(method, &path, &authorization, &headers, &body) {
                     let _ = socket.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                     return;
                 }
+                if lock_mode.is_some() && !checksum {
+                    let _ = socket.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    return;
+                }
+                if method == "PUT" && path.ends_with("/head") && state.delay_head_write.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    let _ = socket.shutdown().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+                let hidden = method == "GET" && state.hidden.lock().unwrap().contains(&path);
                 let (status, response_body, tag) = {
                     let mut objects = state.objects.lock().unwrap();
                     let mut response_body = Vec::new();
@@ -166,7 +239,7 @@ pub async fn fake_s3() -> (
                                     *version = "successor-version".into();
                                 }
                             }
-                            if let Some((value, current_tag)) = objects.get(&path) {
+                            if let Some((value, current_tag)) = objects.get(&path).filter(|_| !hidden) {
                                 response_body = value.clone();
                                 tag = Some(current_tag.clone());
                                 "200 OK"
@@ -230,7 +303,7 @@ pub async fn fake_s3() -> (
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
                     response_body.len()
                 );
-                if let Some(tag) = tag {
+                if let Some(tag) = tag.filter(|_| !(method == "PUT" && path.ends_with("/head") && state.omit_head_put_tag.load(std::sync::atomic::Ordering::SeqCst))) {
                     response.push_str(&format!("ETag: {tag}\r\n"));
                 }
                 if let Some((mode,until,version)) = state.retention.lock().unwrap().get(&path) {
@@ -244,13 +317,16 @@ pub async fn fake_s3() -> (
                 if let Some(until) = state.requested_retention.lock().unwrap().get(&path) {
                     response.push_str(&format!("x-amz-meta-rtk-retain-until: {until}\r\n"));
                 }
+                if hidden {
+                    response.push_str("x-amz-delete-marker: true\r\n");
+                }
                 response.push_str("\r\n");
                 let _ = socket.write_all(response.as_bytes()).await;
                 let _ = socket.write_all(&response_body).await;
             });
         }
     });
-    (format!("https://{}", address), store, task, client)
+    (format!("https://{address}"), store, task)
 }
 
 fn auth(method: &str, path: &str, body: &[u8]) -> String {

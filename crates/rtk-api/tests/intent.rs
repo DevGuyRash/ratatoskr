@@ -1,5 +1,7 @@
 use rtk_api::{OperationId, operation};
-use rtk_types::{HeaderDigest, MessageRef, PrincipalId, RequestId, Seq, SpaceId};
+use rtk_types::{
+    DeviceId, HeaderDigest, MessageRef, PrincipalId, RequestId, Seq, SpaceId, ThreadId,
+};
 use serde_json::{Value, json};
 
 fn check(id: &str, value: Value) {
@@ -57,7 +59,8 @@ fn authored_intent_uses_json_objects_instead_of_rce() {
         "message.send",
         json!({"space":space,"thread":null,"text":"hello @member", "idempotency_key":request,"reply_to":message,
         "quote":{"excerpt":{"text":"hello"}}, "mentions":[{"target":{"principal":PrincipalId::from_bytes([4;16])},"start":6,"end":13}],
-        "refs":[],"attachments":[],"wake":"none","wake_targets":[],"retention":{"floor":0,"ceiling":1000},"burn":["view-once"],"derivative_policy":null}),
+        "refs":[],"attachments":[],"wake":"none","wake_targets":[],"retention":{"floor":0,"ceiling":1000},"burn":{"triggers":["view-once"],"hide_until_floor":true},"derivative_policy":null,
+        "automatic":null,"role_mentions":[]}),
     );
     assert_eq!(
         operation("state.write").unwrap().id,
@@ -107,7 +110,7 @@ fn endpoint_signed_operations_accept_unsigned_intent() {
         );
     }
     let policy = json!({"bound_uses":[{"adapter":"http","operation":"get-record","parameters":{"id":{"kind":"enumeration","values":["123"]}},"charged":true,"twin":null}],
-        "contained_uses":[{"form":{"kind":"http-header","name":"Authorization"},"destination":{"kind":"origin","origin":"https://api.example","method":"GET","path_prefix":"/records/"},"rate":{"uses":1,"per":60000}}],"veiled_uses":[{"form":{"kind":"stdin"},"executable_digest":"01".repeat(32),"arguments":["inspect"]}],"relay_to":[],"max_relay_depth":0,"budget":{"mode":"partitioned","uses":5,"slices":[{"recipient":PrincipalId::from_bytes([6;16]),"size":5}]},"expiry":1000,"reveal":"never","acknowledgments":[],"adapter_domain":null,"require_charged":true,"high_value":false,"require_attested":false,"q_l":16});
+        "contained_uses":[{"form":{"kind":"http-header","name":"Authorization"},"destination":{"kind":"origin","origin":"https://api.example","method":"GET","path_prefix":"/records/"},"rate":{"uses":1,"per":60000}}],"veiled_uses":[{"form":{"kind":"stdin"},"executable_digest":"01".repeat(32),"arguments":["inspect"],"alphabet_bits":2}],"relay_to":[],"max_relay_depth":0,"budget":{"mode":"partitioned","uses":5,"slices":[{"recipient":PrincipalId::from_bytes([6;16]),"size":5}]},"expiry":1000,"reveal":"never","acknowledgments":[],"adapter_domain":null,"require_charged":true,"high_value":false,"require_attested":false,"q_l":16});
     check(
         "secret.put",
         json!({"metadata":{"space":space,"display_name":"service","kind":"token","origin":"import","declared_entropy_bits":128,"production":false,"creator_declares_minting":false,"policy":policy,"recipients":[PrincipalId::from_bytes([6;16])],"value_len":32}}),
@@ -122,7 +125,7 @@ fn endpoint_signed_operations_accept_unsigned_intent() {
 fn reconcile_accepts_the_visible_request_id_without_decoding_an_attempt_record() {
     use rtk_api::{Request, dto::ReconcileRequest};
     let corpus: Value = serde_json::from_str(include_str!("golden/responses.json")).unwrap();
-    let request = corpus["request.get"]["reply"]["result"]["request"].clone();
+    let request = corpus["request.get"]["reply"]["result"]["status"]["request"].clone();
     let spec = operation("reconcile").unwrap();
     let validator = jsonschema::validator_for(&spec.request_schema()).unwrap();
     for resolution in ["confirmed-done", "confirmed-not-done", "abandoned"] {
@@ -390,7 +393,7 @@ fn policy_and_discovery_inputs_preserve_the_spec_choices() {
     let principal = PrincipalId::from_bytes([2; 16]);
     check(
         "space.create",
-        json!({"name":"team","template":"template.team","confidentiality":"sealed","discoverability":"private","required_capabilities":[],"retention":null,"policy":null,"profile":"standard","history_policy":"archive","archive_custodians":[principal],"witnesses":{"witnesses":["01".repeat(32),"02".repeat(32)],"threshold":2},"kt_max_staleness":3600000}),
+        json!({"name":"team","template":"template.team","confidentiality":"sealed","discoverability":"private","required_capabilities":[],"retention":null,"policy":null,"profile":"standard","history_policy":"archive","archive_custodians":[principal],"witnesses":{"witnesses":["01".repeat(32),"02".repeat(32)],"threshold":2},"kt_max_staleness":3600000,"verified_within":{"within":600000}}),
     );
     check(
         "space.policy.set_envelope",
@@ -402,8 +405,23 @@ fn policy_and_discovery_inputs_preserve_the_spec_choices() {
     );
     check(
         "dm",
-        json!({"target":{"kind":"id","principal":principal},"from_bridged":null,"new":true}),
+        json!({"target":{"kind":"id","principal":principal},"new":true}),
     );
+    let source = SpaceId::from_bytes([7; 16]);
+    check("dm", json!({"from_bridged":source}));
+    let dm = operation("dm").unwrap();
+    let schema = jsonschema::validator_for(&dm.request_schema()).unwrap();
+    for invalid in [
+        json!({}),
+        json!({"from_bridged":source, "target":{"kind":"id","principal":principal}}),
+        json!({"from_bridged":source, "new":true}),
+    ] {
+        assert!(
+            dm.decode_request(&serde_json::to_vec(&invalid).unwrap())
+                .is_err()
+        );
+        assert!(!schema.is_valid(&invalid));
+    }
     check(
         "call.set_speaking_mode",
         json!({"space":space,"if_generation":1,"hidden_speaking":true}),
@@ -439,7 +457,7 @@ fn explain_carries_attempt_stance_and_each_delegations_generations() {
         disclosure_ref: None,
         args_commitment: rtk_proto::ArgsCommitment([6; 32]),
     };
-    let result = json!({"target":{"kind":"request","id":attempt.request_id},"lifecycle":[],"wake":null,"denials":[],"budgets":[],
+    let result = json!({"target":{"kind":"request","id":attempt.request_id},"lifecycle":[],"wake":null,"receipts":[],"denials":[],"budgets":[],
         "attempts":[{"record":rtk_api::dto::Rce::new(&attempt).unwrap(),"stance":"at-most-once"}],"outcomes":[],"authority":[],"burns":[],
         "delegations":[{"request":RequestId::from_bytes([7;16]),"principal":PrincipalId::from_bytes([7;16]),"role_version":8,"generation":9},{"request":RequestId::from_bytes([8;16]),"principal":PrincipalId::from_bytes([8;16]),"role_version":10,"generation":11}],
         "generation":12,"role_version":13,"registration":null,"secret":null,"controller":null,"revocation":null,"key":null,"bounds":[],"mermaid":null});
@@ -465,7 +483,7 @@ fn explain_carries_attempt_stance_and_each_delegations_generations() {
 fn finite_values_rights_and_recipient_aliases_are_checked() {
     let space = SpaceId::from_bytes([1; 16]);
     let principal = PrincipalId::from_bytes([2; 16]);
-    assert!(operation("grant.issue").unwrap().decode_request(&serde_json::to_vec(&json!({"space":space,"principal":principal,"rights":["bad right"],"expiry":1000,"delegable":false,"thread":null,"request":null})).unwrap()).is_err());
+    assert!(operation("grant.issue").unwrap().decode_request(&serde_json::to_vec(&json!({"space":space,"principal":principal,"rights":["bad right"],"expiry":1000,"delegable":false,"thread":null})).unwrap()).is_err());
     assert!(
         serde_json::from_value::<rtk_api::dto::NotifySpace>(
             json!({"space":space,"space_alias":"a".repeat(33)})
@@ -538,7 +556,8 @@ fn messaging_defaults_and_attachment_ranges_are_usable() {
 
 #[test]
 fn calls_carry_their_assurance_and_distinct_tool_descriptions() {
-    let view = json!({"announcement":{"space":SpaceId::from_bytes([1;16]),"seq":1,"header_digest":HeaderDigest::from_bytes([2;32])},"participants":[],"active":true,"hidden_speaking":false,"assurance":"unreviewed"});
+    let device = DeviceId::from_bytes([3; 16]);
+    let view = json!({"announcement":{"space":SpaceId::from_bytes([1;16]),"seq":1,"header_digest":HeaderDigest::from_bytes([2;32])},"thread":ThreadId::from_bytes([4;16]),"starter":device,"participants":[device],"muted":[device],"recorders":[],"phones":[],"active":true,"hidden_speaking":false,"assurance":"unreviewed","awaiting":"durably-queued"});
     let decoded: rtk_api::dto::CallView = serde_json::from_value(view.clone()).unwrap();
     assert_eq!(json!(decoded), view);
     let descriptions: std::collections::BTreeSet<_> = rtk_api::mcp_tools()
@@ -546,7 +565,7 @@ fn calls_carry_their_assurance_and_distinct_tool_descriptions() {
         .filter(|t| t.name.starts_with("call_"))
         .map(|t| t.description)
         .collect();
-    assert_eq!(descriptions.len(), 7);
+    assert_eq!(descriptions.len(), 11);
 }
 
 #[test]
@@ -573,7 +592,13 @@ fn calls_cannot_claim_reviewed_media_in_this_build() {
         ] {
             let mut response = corpus[id].clone();
             response["schema"] = json!(spec.schema_id());
-            response["reply"]["result"]["assurance"] = json!(assurance);
+            // A start reports the call beside its wake result.
+            let path = if id == "call.start" {
+                "/reply/result/call"
+            } else {
+                "/reply/result"
+            };
+            response.pointer_mut(path).unwrap()["assurance"] = json!(assurance);
             assert_eq!(
                 spec.validate_response(&serde_json::to_vec(&response).unwrap())
                     .is_ok(),
@@ -583,7 +608,7 @@ fn calls_cannot_claim_reviewed_media_in_this_build() {
             assert_eq!(validator.is_valid(&response), valid, "{id}: {assurance}");
             assert_eq!(
                 serde_json::from_value::<rtk_api::dto::CallView>(
-                    response["reply"]["result"].clone()
+                    response.pointer(path).unwrap().clone()
                 )
                 .is_ok(),
                 valid

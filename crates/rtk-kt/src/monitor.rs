@@ -18,6 +18,14 @@ pub enum MonitorAlert {
         controller_set: Option<rtk_proto::ControllerSet>,
     },
     UnexpectedAttribute(crate::KtAttribute),
+    /// A first recovery signer in the principal's identity journal that its endpoint did not make.
+    UnexpectedRecoveryKey {
+        key: rtk_crypto::VerifyingKey,
+        /// Whether readers go by it.
+        counts: bool,
+        /// When the sequencer recorded it.
+        recorded_at: Timestamp,
+    },
 }
 
 pub fn monitor_principal(
@@ -68,6 +76,22 @@ fn current_entry<'a>(
     }
     let entry = crate::verify_lookup(response, vrf)?;
     if response.identifier != crate::LookupIdentifier::Principal(entry.principal) {
+        return Err(KtError::SignatureInvalid);
+    }
+    Ok(entry)
+}
+
+/// `principal`'s entry as `response` shows it at the fresh head `freshness` accepted: what a
+/// reader of the entry's attributes relies on (an external-key role binding, §4.11).
+pub fn principal_entry_at_fresh_head<'a>(
+    freshness: &KtFreshness,
+    response: &'a crate::LookupResponse,
+    vrf: crate::VrfPublicKey,
+    principal: rtk_types::PrincipalId,
+    now: Timestamp,
+) -> Result<&'a KtEntry, KtError> {
+    let entry = current_entry(freshness, response, vrf, now)?;
+    if entry.principal != principal {
         return Err(KtError::SignatureInvalid);
     }
     Ok(entry)

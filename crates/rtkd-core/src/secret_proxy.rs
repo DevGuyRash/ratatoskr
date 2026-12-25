@@ -98,12 +98,13 @@ impl ProxyConnection {
     /// keeps neither, and reads the tool's output only from the session, scrubbed.
     pub async fn connect(
         socket: &Path,
+        custodian_uid: u32,
         token: ClientToken,
         listener: TcpListener,
         output: std::os::unix::net::UnixStream,
     ) -> Result<Self> {
         let mut stream = UnixStream::connect(socket).await?;
-        if rtk_ipc::peer_credentials(&stream)?.uid != nix::unistd::geteuid().as_raw() {
+        if rtk_ipc::peer_credentials(&stream)?.uid != custodian_uid {
             return Err(Error::denied("proxy peer"));
         }
         rtk_ipc::write_frame(
@@ -133,12 +134,32 @@ impl ProxyConnection {
         })
     }
     pub async fn next_event(&self) -> Result<ProxyEvent> {
-        read(&mut *self.stream.lock().await).await
+        // No use is in progress here, so an ended session leaves none in doubt.
+        read(&mut *self.stream.lock().await)
+            .await
+            .map_err(|error| match error {
+                Error::Ipc(rtk_ipc::IpcError::UnexpectedEof) => Error::refused(
+                    Outcome::TargetUnavailable,
+                    "the custodian ended the tool's session",
+                ),
+                error => error,
+            })
     }
     pub async fn authorize(&self, call: UseCall) -> Result<UseAnswer> {
         let mut stream = self.stream.lock().await;
         write(&mut stream, &Decision::Permit(Box::new(call))).await?;
-        read(&mut stream).await
+        // A lost or unreadable reply after sending the permit cannot prove
+        // whether the custodian performed the use.
+        read(&mut stream).await.map_err(|error| match error {
+            Error::Refused {
+                outcome: Outcome::TimedOut,
+                ..
+            } => error,
+            _ => Error::refused(
+                Outcome::OutcomeUnknown { reason: None },
+                "proxy use completion",
+            ),
+        })
     }
     /// A sequenced use's reserve preflight for the pending request, whose content only the
     /// custodian's session holds: `None` when this use's winner is already held in custody.
@@ -290,16 +311,26 @@ impl ProxyServer {
                             .send(Err(rtk_custodian::Error::from(outcome)));
                     }
                     Ok(call) => {
-                        let _ = pending.authorize.send(Ok(ProxyPermit::Credential(call)));
-                        let answer = tokio::time::timeout(WAIT, pending.completed)
-                            .await
-                            .map_err(|_| Error::refused(Outcome::TimedOut, "proxy use completion"))?
-                            .map_err(|_| {
-                                Error::refused(
-                                    Outcome::OutcomeUnknown { reason: None },
-                                    "proxy use completion",
-                                )
-                            })?;
+                        let refused = |outcome| UseAnswer {
+                            result: rtk_proto::UseResult::Refused(outcome),
+                            ledger: None,
+                            reserve: None,
+                            before_call: false,
+                        };
+                        let answer = if pending
+                            .authorize
+                            .send(Ok(ProxyPermit::Credential(call)))
+                            .is_err()
+                        {
+                            // The tool went away before the handler received permission.
+                            refused(Outcome::TargetUnavailable)
+                        } else {
+                            match tokio::time::timeout(WAIT, pending.completed).await {
+                                Ok(Ok(answer)) => answer,
+                                Ok(Err(_)) => refused(Outcome::OutcomeUnknown { reason: None }),
+                                Err(_) => refused(Outcome::TimedOut),
+                            }
+                        };
                         write(&mut stream, &answer).await?;
                     }
                 }
@@ -307,7 +338,12 @@ impl ProxyServer {
             Ok::<_, Error>(())
         };
         // A session disconnect or timeout closes only that session, never the custodian role.
-        tokio::select! { () = &mut shutdown => {}, _ = work => {} }
+        tokio::select! {
+            () = &mut shutdown => {},
+            ended = work => if let Err(error) = ended {
+                tracing::warn!(target: "rtk_service", %error, "a tool's session ended early");
+            },
+        }
         Ok(())
     }
 }

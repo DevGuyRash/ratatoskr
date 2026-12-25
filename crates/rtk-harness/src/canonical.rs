@@ -1,5 +1,7 @@
 //! One connected model execution. Journal contents, claims, messages, external effects and
 //! custodian slices survive (or are lost at) the same crash/restore boundary.
+mod custody;
+mod explain;
 use crate::{
     Error,
     network::{Network, NetworkEvent, NetworkFaults, Packet},
@@ -91,7 +93,7 @@ impl Fixtures {
                 key: EffectKey::generate(rng),
                 args: Arguments {
                     handle: (index == 0).then_some(handle),
-                    enabled: true,
+                    enabled: request.as_bytes()[0] & 1 == 1,
                 },
             }
         });
@@ -127,15 +129,15 @@ impl Fixtures {
     }
 }
 #[derive(Default)]
-struct External {
+pub(super) struct External {
     calls: Vec<ExtKey>,
-    effects: Vec<ExtKey>,
+    pub(super) effects: Vec<ExtKey>,
 }
 impl External {
-    fn lookup(&self, key: ExtKey, conforming: bool) -> bool {
+    pub(super) fn lookup(&self, key: ExtKey, conforming: bool) -> bool {
         conforming && self.effects.contains(&key)
     }
-    fn call(&mut self, key: ExtKey, conforming: bool) -> bool {
+    pub(super) fn call(&mut self, key: ExtKey, conforming: bool) -> bool {
         self.calls.push(key);
         if !conforming || !self.effects.contains(&key) {
             self.effects.push(key);
@@ -147,6 +149,7 @@ struct World {
     seed: u64,
     schedule: FaultSchedule,
     fixtures: Fixtures,
+    custody: custody::Custody,
     rng: SeededRng,
     clock: ManualClock,
     store: SqliteHarnessStore,
@@ -161,7 +164,7 @@ struct World {
     possible: [u64; 2],
     retry_faults_used: bool,
     evidence_fault_used: bool,
-    local_attempts: BTreeMap<AttemptId, Signed<AttemptRecord>>,
+    local_attempts: Vec<(Seq, Signed<AttemptRecord>)>,
     accepted: BTreeMap<rtk_delivery::SendKey, rtk_delivery::Acceptance>,
     lost_messages: BTreeMap<rtk_delivery::SendKey, Outcome>,
     broker_regressed: bool,
@@ -182,6 +185,7 @@ impl World {
         Ok(Self {
             seed,
             schedule,
+            custody: custody::Custody::new(&fixtures, &mut rng)?,
             fixtures,
             rng,
             clock: ManualClock::new(Timestamp::from_millis(1000)),
@@ -197,7 +201,7 @@ impl World {
             possible: [0; 2],
             retry_faults_used: false,
             evidence_fault_used: false,
-            local_attempts: BTreeMap::new(),
+            local_attempts: Vec::new(),
             accepted: BTreeMap::new(),
             lost_messages: BTreeMap::new(),
             broker_regressed: false,
@@ -208,11 +212,14 @@ impl World {
         *entry &= yes;
     }
     fn capture(&mut self, sink: &str, value: &impl Serialize) -> Result<(), Error> {
+        self.capture_bytes(sink, rtk_codec::to_vec(value)?);
+        Ok(())
+    }
+    fn capture_bytes(&mut self, sink: &str, bytes: Vec<u8>) {
         self.captures.push(Capture {
             sink: sink.into(),
-            bytes: rtk_codec::to_vec(value)?,
+            bytes,
         });
-        Ok(())
     }
     fn decision(&mut self, input: Input) -> Result<Decision, Error> {
         self.driver
@@ -726,22 +733,55 @@ impl World {
         checks: &Checks,
     ) -> Result<AttemptEvent, Error> {
         let e = &self.fixtures.effects[index];
+        let attempt_id = AttemptId::from_bytes(draw(&mut self.rng));
+        let disclosure = if e.class == EffectClass::E3 {
+            let accepted = self
+                .accepted
+                .get(&rtk_delivery::SendKey {
+                    sender_device: self.fixtures.actors[0].device,
+                    space: self.fixtures.space,
+                    request: e.request,
+                    idempotency_key: IdempotencyKey(*e.request.as_bytes()),
+                })
+                .ok_or(Error::Malformed)?;
+            Some(Signed::sign(
+                rtk_proto::DisclosureIntent {
+                    ledger_id: rtk_proto::LedgerId(draw(&mut self.rng)),
+                    attempt_id,
+                    space: self.fixtures.space,
+                    object: rtk_proto::DisclosedObject::Message(MessageRef {
+                        space: self.fixtures.space,
+                        seq: accepted.seq,
+                        header_digest: accepted.header_digest,
+                    }),
+                    path: rtk_proto::DisclosurePath::Webhook,
+                    recipient_class: rtk_proto::RecipientClass::NamedSink,
+                    host_operated: true,
+                    actor: self.fixtures.actors[actor].device,
+                    time: self.clock.now(),
+                    expiry: None,
+                },
+                &self.fixtures.actors[actor].key,
+            )?)
+        } else {
+            None
+        };
         let attempt = AttemptRecord {
-            attempt_id: AttemptId::from_bytes(draw(&mut self.rng)),
+            attempt_id,
             effect_id: e.id,
             request_id: e.request,
             claim_generation: checks.claim.claim_generation,
             effect_class: e.class,
             executor: self.fixtures.actors[actor].device,
             time: self.clock.now(),
-            disclosure_ref: None,
+            disclosure_ref: disclosure.as_ref().map(|d| d.statement.ledger_id),
             args_commitment: ArgsCommitment(rtk_crypto::args_commitment(
                 &e.key, OP, &e.args, &TARGET, &e.id,
             )?),
         };
         Ok(AttemptEvent::new(
             Signed::sign(attempt, &self.fixtures.actors[actor].key)?,
-            None,
+            disclosure,
             BTreeSet::new(),
         )?)
     }
@@ -889,7 +929,7 @@ impl World {
         if let EvidenceEvent::Attempt(attempt) = &event {
             let record = attempt.record().clone();
             self.local_attempts
-                .insert(record.statement.attempt_id, record.clone());
+                .push((Seq(head.position), record.clone()));
             self.capture("local-attempt-log", &record)?;
             let copy = self
                 .driver
@@ -935,8 +975,15 @@ impl World {
         self.same_key[index] &= key == expected;
         let journaled=self.store.applied(JournalKind::Evidence)?.iter().filter_map(|entry|EvidenceEvent::from_body(entry.body()).ok()).any(|event|matches!(event,EvidenceEvent::Attempt(a) if a.record().statement.attempt_id==attempt));
         self.check("external calls have an applied journal record", journaled);
-        let conforming = index == 0 && self.schedule.external == ExternalFake::Conforming;
-        if self.external[index].call(key, conforming) {
+        let duplicate = if index == 0 {
+            if !journaled {
+                return Err(Error::Refused(Outcome::JournalUnavailable));
+            }
+            self.bound_http(Some(key))?
+        } else {
+            self.external[index].call(key, false)
+        };
+        if duplicate {
             self.effect(index, EffectInput::Duplicate)?;
             self.observed[index] = self
                 .driver
@@ -1267,6 +1314,25 @@ impl World {
         }
         Ok(())
     }
+    fn replay_disclosures(
+        &self,
+    ) -> Result<BTreeMap<rtk_proto::LedgerId, rtk_proto::DisclosureState>, Error> {
+        let mut ledger = rtk_labels::ledger::DisclosureLedger::new(self.fixtures.space);
+        let mut history = rtk_labels::labels::LabelHistory::new();
+        for entry in self.store.applied(JournalKind::Evidence)? {
+            let event = EvidenceEvent::from_body(entry.body())?;
+            if matches!(&event, EvidenceEvent::Outcome(o) if o.statement.disclosure_state.is_none())
+            {
+                continue;
+            }
+            ledger.replay(event, Seq(entry.position()), &mut history)?;
+        }
+        Ok(ledger
+            .entries()
+            .map(|e| (e.intent().ledger_id, e.state()))
+            .collect())
+    }
+
     fn broker_restore(&mut self, backup: &Backup) -> Result<(), Error> {
         if self.schedule.restore == RestoreVariant::None {
             return Ok(());
@@ -1275,6 +1341,7 @@ impl World {
             "restore starts after an acknowledged E3 attempt and external effect",
             !self.external[1].effects.is_empty(),
         );
+        let disclosures = self.replay_disclosures()?;
         let before: [usize; 2] = std::array::from_fn(|i| self.external[i].calls.len());
         let input = self.restore_input()?;
         self.store.load_backup(backup)?;
@@ -1285,7 +1352,37 @@ impl World {
             self.store.set_journal(JournalKind::Evidence, image)?;
         }
         let complete = self.restart(input)?;
+        let preserved = self.custody.reload()?;
+        self.check(
+            "broker restore preserves committed custodian stamps",
+            preserved,
+        );
         let expected_complete = self.schedule.restore == RestoreVariant::JournalsIntact;
+        let restored = self.replay_disclosures()?;
+        self.check(
+            crate::coverage::DISCLOSURE_RESTORE,
+            self.store.revocations()?.len() == 1
+                && !disclosures.is_empty()
+                && disclosures.len()
+                    == self
+                        .local_attempts
+                        .iter()
+                        .filter(|(_, a)| a.statement.effect_class == EffectClass::E3)
+                        .count()
+                && if expected_complete {
+                    restored == disclosures
+                } else {
+                    restored.is_empty()
+                        && disclosures.keys().all(|id| {
+                            self.local_attempts.iter().any(|(_, a)| {
+                                a.statement.disclosure_ref == Some(*id)
+                                    && self.store.evidence_gap(a.statement.request_id).ok()
+                                        == Some(true)
+                            })
+                        })
+                },
+        );
+        self.capture("disclosure-ledger-replay", &(disclosures, restored))?;
         self.check(
             "restore decision matches scheduled journal loss",
             complete == expected_complete,
@@ -1383,7 +1480,7 @@ impl World {
             .map(|(k, _)| *k)
             .collect();
         let evidence = self.store.applied(JournalKind::Evidence)?;
-        let missing_attempt = self.local_attempts.values().any(|a| !evidence.iter().any(|e| matches!(EvidenceEvent::from_body(e.body()), Ok(EvidenceEvent::Attempt(v)) if v.record() == a)));
+        let missing_attempt = self.local_attempts.iter().any(|(_, a)| !evidence.iter().any(|e| matches!(EvidenceEvent::from_body(e.body()), Ok(EvidenceEvent::Attempt(v)) if v.record() == a)));
         self.broker_regressed = !missing.is_empty() || missing_attempt;
         if self.broker_regressed {
             for index in 0..2 {
@@ -1656,6 +1753,7 @@ impl World {
     fn execute(&mut self) -> Result<(), Error> {
         Self::unit(self.decision(Input::Reset)?)?;
         self.requests()?;
+        self.issue_handle(0)?;
         let c = self
             .store
             .current_claim(self.fixtures.e1_request)?
@@ -1722,6 +1820,9 @@ impl World {
         ] {
             self.acquire(request, 1)?;
         }
+        let preserved = self.custody.reload()?;
+        self.check("takeover reloads committed custodian stamps", preserved);
+        self.issue_handle(1)?;
         let stale = self.store.e1(e1_key, c, self.clock.now());
         self.check(
             "stale E1 writer fenced",
@@ -1833,6 +1934,7 @@ impl World {
             );
         }
         self.check("no message lost silently", self.messages_accounted()?);
+        self.explain_requests()?;
         self.opacity()?;
         self.capture(
             "endpoint-result-summary",
@@ -1843,7 +1945,7 @@ impl World {
                 self.store.revocations()?,
             ),
         )?;
-        Ok(())
+        self.verify_custody()
     }
     fn finish(mut self) -> Result<CaseReport, Error> {
         let replay = crate::check_trace(self.driver.records(), &self.fixtures.private);
@@ -1906,12 +2008,11 @@ pub(crate) fn check_case(case: &CaseReport) -> Result<crate::TraceCheck, Error> 
     crate::check_trace(&case.trace, &fixtures.private)
 }
 
-/// Whole-scenario prerequisites have no executable product owner in this checkout.
+/// Whole-scenario paths this model does not exercise.
 /// Passing the available machine checks must never erase these §21.3 obligations.
 pub(crate) fn canonical_gaps() -> Vec<String> {
     [
-        "AT-CAN-07/08: rtk-secrets and rtk-custodian are stubs; no real bound-use projection, secret relay or slice accounting can run",
-        "AT-CAN-11: rtk-explain is a stub; endpoint result captures are not explain output",
+        "AT-CAN-07/08: simulated custodian admission, destination origin and identity pin require separate process evidence",
         "INV-73: PostgreSQL and complete service/adversarial/federation fault combinations require their real drivers",
     ].map(str::to_owned).to_vec()
 }

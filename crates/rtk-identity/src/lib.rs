@@ -29,6 +29,7 @@
 
 mod admission;
 mod controller;
+mod controller_recovery;
 mod core;
 mod enrollment;
 mod error;
@@ -42,7 +43,10 @@ mod openpgp;
 mod org;
 mod pairing;
 mod recovery;
+mod renewal;
 mod rotation;
+mod separation;
+mod settlement;
 mod successor;
 mod workspace;
 
@@ -62,20 +66,21 @@ pub use controller::{
     objection_window_end, require_human_separation, revert_suspect_range, statement_risk,
     valid_controller_signature_count, valid_controller_signers,
 };
+pub use controller_recovery::{CONTROLLER_RECOVERY, ControllerRecovery, RecoveredControllers};
 pub use core::{
     DEVICE_SET_RECOVERY_KEY_ROTATION, DEVICE_SET_RECOVERY_REMOVAL, DEVICE_SET_REMOVAL, Device,
     DeviceSet, DeviceSetEntry, DeviceSetEntryKind, DeviceSetRecoveryRemoval, DeviceSetRemoval,
-    JournalPoint, Principal, RECOVERY_SIGNER_KEY_ROTATION, RecoveryKeyRotation,
+    JournalPoint, Principal, RECOVERY_SIGNER_KEY_ROTATION, RecoveryBinding, RecoveryKeyRotation,
     verify_custodian_key_certificate, verify_principal_credential,
 };
 pub use enrollment::{
     DEVICE_LINK_OFFER, DeviceLinkRequest, ENROLLMENT_PROOF, EnrollmentAuthentication,
     EnrollmentClaim, EnrollmentMode, EnrollmentProof, EnrollmentTicket, EnrollmentTicketId,
     EnrollmentToken, FIRST_DEVICE_AUTHENTICATION, FirstDeviceAuthentication, FirstDeviceCeremony,
-    HumanEnrollmentPlan, LinkApproval, LinkInvitation, LinkOffer, RecoveryAdmission,
-    RecoverySignerBinding, TICKET_CLAIM_CONTEXT, TICKET_GRANT_CONTEXT, TicketClaim, TicketGrant,
-    TicketIssuer, TicketPresentation, link_comparison, link_transcript, prepare_human_enrollment,
-    validate_device_link, verify_link_offer,
+    HumanEnrollmentPlan, LinkApproval, LinkInvitation, LinkOffer, RecoveryAdmission, RecoveryProof,
+    RecoveryRequest, RecoverySignerBinding, TICKET_CLAIM_CONTEXT, TICKET_GRANT_CONTEXT,
+    TicketClaim, TicketGrant, TicketIssuer, TicketPresentation, link_comparison, link_transcript,
+    prepare_human_enrollment, validate_device_link, verify_link_offer,
 };
 pub use error::{AdmissionCheck, IdentityError};
 pub use external::*;
@@ -87,30 +92,43 @@ pub use handles::{
 };
 pub use join::{JoinState, VerifiedJoinConsent, WelcomeAuthorization, sign_join_consent};
 pub use journal::{
-    AnnouncementSigner, BindingRevocationRecord, DeviceSetChange, IdentityContext, IdentityEvent,
-    IdentityRecord, IdentityState, JournaledIdentity, RECOVERY_ANNOUNCEMENT_AUTHORITY,
-    RECOVERY_ANNOUNCEMENT_DEVICE, RecoveryAnnouncement, RecoveryRecord, RecoveryState,
-    RevocationState, StatementRecord, StatementState, replay_identity, replay_recoveries,
+    AnnouncementSigner, BindingRevocationRecord, DeviceSetChange, EXPULSION, Expulsion,
+    IdentityContext, IdentityEvent, IdentityRecord, IdentityState, JournaledIdentity,
+    RECOVERY_ANNOUNCEMENT_AUTHORITY, RECOVERY_ANNOUNCEMENT_DEVICE, RecoveryAnnouncement,
+    RecoveryContest, RecoveryRecord, RecoveryState, RevocationState, SpentCode, StatementRecord,
+    StatementState, replay_custody, replay_identity, replay_recoveries, void_changes,
 };
 pub use markings::*;
 pub use openpgp::OpenPgpCert;
 pub use org::{
-    IdentityAuthorityKeyCertificate, ORG_NAMESPACE, OrgNamespace, OrgRoot, RootCompromiseStatement,
-    SignedOrgRootRotation, check_external_binding_lifetime,
+    IdentityAuthorityKeyCertificate, ORG_NAMESPACE, OrgNamespace, OrgRoot, OrgRootRotation,
+    OrgRootStatement, OrgSigners, RootCompromiseStatement, SignedOrgRootRotation,
+    check_external_binding_lifetime,
 };
 pub use pairing::pairing;
 pub use recovery::{
-    KeyAdmissionStatus, RecoveryAuthority, RecoveryCode, RecoveryCodeStore, RecoveryDecision,
-    RecoveryEvent, RecoveryEventKind, RecoveryLossCase, RecoverySigner, RecoverySignerId,
-    SafeRejoinDecision, SafeRejoinInput, authorize_recovery, evaluate_recovery,
-    member_visible_text_named, recovery_device_replacement_event, recovery_event,
-    safe_rejoin_decision,
+    BACKUP_KEY_BINDING, BackupKeyBinding, CodeChangeRequest, KeyAdmissionStatus, RecoveryAuthority,
+    RecoveryCode, RecoveryCodeStore, RecoveryDecision, RecoveryEvent, RecoveryEventKind,
+    RecoveryLossCase, RecoverySigner, RecoverySignerId, SafeRejoinDecision, SafeRejoinInput,
+    authorize_recovery, evaluate_recovery, member_visible_text_named,
+    recovery_device_replacement_event, recovery_event, safe_rejoin_decision,
+};
+pub use renewal::{
+    CREDENTIAL_LIFETIME, CredentialRenewal, RENEWAL_LEAD, overlong, renewal_due, renews, replaces,
+    to_renew,
 };
 pub use rotation::{
-    CustodianKeyRotation, DEVICE_KEY_ROTATION, DeviceKeyRotation, KeyRole, MaterialKind,
-    RevocationEffects, RevocationRecord, RevocationTarget, StatementStatus, classify_statement,
-    require_role, revocation_effects, role_allowed, rotation_text, verify_openpgp_binding_evidence,
+    DEVICE_KEY_ROTATION, DeviceKeyRotation, KeyRole, MaterialKind, RevocationEffects,
+    RevocationRecord, RevocationTarget, StatementStatus, classify_statement, require_role,
+    revocation_effects, role_allowed, rotation_text, verify_openpgp_binding_evidence,
 };
+pub use separation::{
+    CONTROLLER_HOLDING, ControllerHolding, CustodyBasis, CustodyRecords, DEVICE_CLASSES,
+    DEVICE_CUSTODIAN, DEVICE_STANDING, DeviceClasses, DeviceCustodian, DeviceStanding, HostMark,
+    KeyCustodyClass, NAMED_DEVICE, NamedDevice, ORG_CONTROLLER_CUSTODY, OrgControllerCustody,
+    OrgHolder, SignedOrgCustody, controller_custody, render_device_removal,
+};
+pub use settlement::{RecoverySettlement, SettlementProof, SettlementRequest};
 pub use successor::*;
 pub use workspace::{WorkspaceIdentity, WorkspaceLoad, resolve_identity_path};
 
@@ -139,6 +157,7 @@ mod invariants {
             crate::core::DEVICE_SET_RECOVERY_REMOVAL,
             crate::core::DEVICE_SET_RECOVERY_KEY_ROTATION,
             crate::core::RECOVERY_SIGNER_KEY_ROTATION,
+            crate::recovery::BACKUP_KEY_BINDING,
             crate::enrollment::ENROLLMENT_PROOF,
             crate::enrollment::DEVICE_LINK_OFFER,
             crate::external::BINDING_REVOCATION,
@@ -149,9 +168,11 @@ mod invariants {
             crate::handles::IDENTITY_ATTESTATION,
             crate::journal::RECOVERY_ANNOUNCEMENT_DEVICE,
             crate::journal::RECOVERY_ANNOUNCEMENT_AUTHORITY,
+            crate::journal::EXPULSION,
             crate::handles::DEVICE_ROLE_BINDING_AUTHORIZATION,
             crate::handles::RECOVERY_ROLE_BINDING_AUTHORIZATION,
             crate::org::ORG_ROOT_ROTATION,
+            crate::org::ORG_ROOT_ROTATION_NEW,
             crate::org::ORG_ROOT_ROTATION_SIGNER,
             crate::org::IDENTITY_AUTHORITY_KEY,
             crate::org::ORG_ROOT_COMPROMISE,

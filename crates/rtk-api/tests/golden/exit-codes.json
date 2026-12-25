@@ -20,6 +20,10 @@
     8
   ],
   [
+    "verification-stale",
+    8
+  ],
+  [
     "budget-denied",
     3
   ],
@@ -284,6 +288,10 @@
     9
   ],
   [
+    "wake-denied: not-in-space",
+    9
+  ],
+  [
     "wake-downgraded",
     9
   ],
@@ -297,6 +305,10 @@
   ],
   [
     "wake-downgraded: recipient-policy",
+    9
+  ],
+  [
+    "wake-downgraded: not-in-space",
     9
   ],
   [

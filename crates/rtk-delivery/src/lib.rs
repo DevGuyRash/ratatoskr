@@ -20,6 +20,7 @@ mod control;
 mod coordination;
 pub use coordination::{CoordinationCommand, CoordinationView};
 mod delegation;
+mod derived;
 pub mod effect;
 mod error;
 mod federation;
@@ -52,10 +53,14 @@ pub use control::{
 pub use delegation::{
     Constraint, DelegationChain, InheritedConstraints, Workflow, WorkflowStep, WorkflowStepState,
 };
+pub use derived::{
+    AttachmentInfo, DerivedContent, ExportSelection, ProjectionManifest, RESHARE_SOURCE, Reshared,
+    SUMMARY_CONTROL, SummaryContent, UNNAMED_SOURCE, copied_text, readable_text, words,
+};
 pub use effect::{
     AttemptState, CallPermit, EffectChecks, EffectClassification, EffectDeclaration, EffectMachine,
     EpochResolution, ExternalResult, JournalResult, LookupResult, ReconcilerDecision,
-    RecoveredOutcome, RecoveryAction, SignerBinding, classify_operation,
+    RecoveredOutcome, RecoveryAction, SignerBinding, classify_operation, definite_refusal,
 };
 pub use error::{DeliveryError, Result};
 pub use federation::{

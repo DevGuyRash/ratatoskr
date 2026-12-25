@@ -40,7 +40,7 @@ async fn an_own_request_capability_cannot_add_rights_the_requester_does_not_hold
     assert_eq!(
         member
             .endpoint
-            .request_capability(space, "declassify".into(), DurationMs::from_mins(5))
+            .request_capability(space, "role:edit".into(), DurationMs::from_mins(5))
             .await
             .unwrap_err()
             .outcome(),
@@ -59,7 +59,6 @@ async fn an_own_request_capability_cannot_add_rights_the_requester_does_not_hold
                     .now()
                     .saturating_add(DurationMs::from_mins(5)),
                 None,
-                None
             )
             .await
             .unwrap_err()
@@ -108,6 +107,7 @@ fn forged_result(
     };
     let body = SealedBody::new(
         Payload::Result(ResultPayload {
+            possible_duplicates: 0,
             request,
             status: ResultStatus::Completed,
             output: Vec::new(),
@@ -162,19 +162,15 @@ async fn a_result_closes_only_its_own_spaces_request_from_the_claim_holder_case<
     })
     .await;
     bob.endpoint.acknowledge_membership(one, None).await.ok();
+    // The space's capability root mints the requester's own token; a scoped grant would need
+    // its issuer to hold the right it grants (§12.3).
     let capability = alice
         .endpoint
-        .issue_grant(
+        .grant_capability(
             one,
-            alice.principal,
             alice.endpoint.device_key(),
             BTreeSet::from([Right::new(CHARGE_E2).unwrap()]),
-            alice
-                .endpoint
-                .now()
-                .saturating_add(DurationMs::from_mins(30)),
-            None,
-            None,
+            DurationMs::from_mins(30),
         )
         .await
         .unwrap();

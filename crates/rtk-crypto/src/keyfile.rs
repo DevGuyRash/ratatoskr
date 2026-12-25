@@ -29,7 +29,9 @@
 //! key file whose access it cannot restrict or check.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions, TryLockError};
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
+use std::fs::{self, File, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -66,8 +68,8 @@ impl MachineId {
         MachineId(bytes)
     }
 
-    /// Detect this machine's identity: the systemd/D-Bus machine ID on Linux. Other platforms
-    /// report [`KeyStoreError::MachineIdUnavailable`] (their keystores are used instead).
+    /// Detect the systemd/D-Bus machine ID on Linux, the hardware UUID on macOS or the Windows
+    /// installation GUID.
     pub fn detect() -> Result<Self, KeyStoreError> {
         if cfg!(target_os = "linux") {
             for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
@@ -78,6 +80,23 @@ impl MachineId {
                     }
                 }
             }
+        }
+        #[cfg(windows)]
+        if let Ok(id) = windows_registry::LOCAL_MACHINE
+            .open(r"SOFTWARE\Microsoft\Cryptography")
+            .and_then(|key| key.get_string("MachineGuid"))
+            && !id.trim().is_empty()
+        {
+            return Ok(MachineId(id.trim().as_bytes().to_vec()));
+        }
+        // The C interface to it is unsafe; Apple ships this tool with every system.
+        #[cfg(target_os = "macos")]
+        if let Ok(output) = std::process::Command::new("/usr/sbin/ioreg")
+            .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+            .output()
+            && let Some(id) = platform_uuid(&String::from_utf8_lossy(&output.stdout))
+        {
+            return Ok(MachineId(id.as_bytes().to_vec()));
         }
         Err(KeyStoreError::MachineIdUnavailable)
     }
@@ -92,6 +111,16 @@ impl MachineId {
     }
 }
 
+/// The hardware UUID in what `ioreg` prints: `"IOPlatformUUID" = "<uuid>"`.
+#[cfg(any(target_os = "macos", test))]
+fn platform_uuid(registry: &str) -> Option<&str> {
+    registry
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("\"IOPlatformUUID\" = \""))
+        .and_then(|value| value.strip_suffix('"'))
+        .filter(|id| !id.is_empty())
+}
+
 /// A random machine-bound key kept outside the workspace (mode `0600`), used to wrap a key file
 /// on a machine where nobody types a passphrase. Zeroized on drop; no `Debug`.
 pub struct MachineKey(Zeroizing<[u8; 32]>);
@@ -100,7 +129,7 @@ impl MachineKey {
     /// Load the machine key at `path`, creating it with fresh randomness if it does not exist.
     /// The file must hold exactly 32 bytes; they are read straight into zeroizing storage.
     pub fn load_or_create(path: &Path) -> Result<Self, KeyStoreError> {
-        private_files_supported()?;
+        private_files_supported(path)?;
         match open_private(path) {
             Ok(mut file) => {
                 let mut key = Zeroizing::new([0u8; 32]);
@@ -119,7 +148,7 @@ impl MachineKey {
             Err(KeyStoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 let mut key = Zeroizing::new([0u8; 32]);
                 OsRng.fill_bytes(key.as_mut());
-                match private_options().create_new(true).open(path) {
+                match crate::private_fs::create(path) {
                     Ok(mut file) => {
                         let written = file.write_all(key.as_ref()).and_then(|()| file.sync_all());
                         if let Err(error) = written {
@@ -182,8 +211,19 @@ pub struct FileKeyStore {
     machine_binding: [u8; 32],
     wrap_key: AeadKey,
     state: Mutex<State>,
-    /// The exclusive lock on `<path>.lock`, released when the store is dropped.
-    _lock: File,
+    _lock: StoreLock,
+}
+
+/// The exclusive lock on `<path>.lock`, released when the store is dropped. Closing the file alone
+/// would not do: a program that another thread starts meanwhile has every open file of this
+/// process until it execs, and would hold the lock for nobody.
+struct StoreLock(File);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // What fails here leaves the lock to the closing of the file.
+        let _ = self.0.unlock();
+    }
 }
 
 impl FileKeyStore {
@@ -196,7 +236,7 @@ impl FileKeyStore {
         params: Argon2Params,
         machine: &MachineId,
     ) -> Result<Self, KeyStoreError> {
-        private_files_supported()?;
+        private_files_supported(path)?;
         params.check()?;
         let lock = lock_file(path)?;
         if path.exists() {
@@ -235,7 +275,30 @@ impl FileKeyStore {
         unlock: Unlock<'_>,
         machine: &MachineId,
     ) -> Result<Self, KeyStoreError> {
-        private_files_supported()?;
+        Self::unlock(path, unlock, Some(machine))
+    }
+
+    /// Bind the key file at `path`, wrapped under `unlock`, to `machine` in place of the machine it
+    /// was made on. Only for moving a whole installation deliberately (§19): everywhere else a key
+    /// file from another machine is refused (§4.4).
+    pub fn rebind(
+        path: &Path,
+        unlock: Unlock<'_>,
+        machine: &MachineId,
+    ) -> Result<(), KeyStoreError> {
+        let mut store = Self::unlock(path, unlock, None)?;
+        store.machine_binding = machine.binding();
+        let state = lock(&store.state).clone();
+        store.persist(&state)
+    }
+
+    /// Open the key file at `path` as bound to `machine`, or as bound to whatever machine it names.
+    fn unlock(
+        path: &Path,
+        unlock: Unlock<'_>,
+        machine: Option<&MachineId>,
+    ) -> Result<Self, KeyStoreError> {
+        private_files_supported(path)?;
         let lock = lock_file(path)?;
         let params: ParamsFile = decode(&read_small(&params_path(path))?)?;
         params.argon2id.check()?;
@@ -243,8 +306,8 @@ impl FileKeyStore {
         if file.format != FORMAT {
             return Err(KeyStoreError::UnsupportedFormat(file.format));
         }
-        let machine_binding = machine.binding();
-        if file.machine_binding != machine_binding {
+        let machine_binding = file.machine_binding;
+        if machine.is_some_and(|machine| machine.binding() != machine_binding) {
             return Err(KeyStoreError::MachineBindingMismatch);
         }
         let wrap_key = params.argon2id.derive_key(unlock.secret(), &params.salt)?;
@@ -372,14 +435,19 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Take the exclusive lock on `<path>.lock` for one store's lifetime.
-fn lock_file(path: &Path) -> Result<File, KeyStoreError> {
+fn lock_file(path: &Path) -> Result<StoreLock, KeyStoreError> {
+    #[cfg(windows)]
+    let file = crate::private_fs::lock_file(sibling(path, LOCK_SUFFIX))?;
+    #[cfg(not(windows))]
     let file = private_options()
         .read(true)
         .create(true)
         .truncate(false)
         .open(sibling(path, LOCK_SUFFIX))?;
+    #[cfg(unix)]
+    crate::private_fs::check_key(&file)?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(StoreLock(file)),
         Err(TryLockError::WouldBlock) => Err(KeyStoreError::InUse),
         Err(TryLockError::Error(error)) => Err(error.into()),
     }
@@ -470,31 +538,44 @@ fn decode_entries(payload: &[u8]) -> Result<BTreeMap<String, Entry>, rtk_codec::
 }
 
 #[cfg(unix)]
-fn private_files_supported() -> Result<(), KeyStoreError> {
+fn private_files_supported(_path: &Path) -> Result<(), KeyStoreError> {
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn private_files_supported() -> Result<(), KeyStoreError> {
+#[cfg(windows)]
+fn private_files_supported(path: &Path) -> Result<(), KeyStoreError> {
+    crate::private_fs::check_parent(path).map_err(KeyStoreError::Io)
+}
+#[cfg(not(any(unix, windows)))]
+fn private_files_supported(_path: &Path) -> Result<(), KeyStoreError> {
     Err(KeyStoreError::PlatformUnsupported)
 }
 
 /// Options for writing a file only its owner can read: mode `0600` from creation.
+#[cfg(not(windows))]
 fn private_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
     }
     options
 }
 
 fn open_private(path: &Path) -> Result<File, KeyStoreError> {
-    let file = File::open(path)?;
-    check_private(&file)?;
-    Ok(file)
+    #[cfg(unix)]
+    return crate::private_fs::open_key(path);
+    #[cfg(windows)]
+    return Ok(crate::private_fs::open(path)?);
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(KeyStoreError::PlatformUnsupported)
+    }
 }
 
 /// Read a key file or parameters file, refusing one over the size limit without reading past it.
@@ -510,32 +591,9 @@ fn read_small(path: &Path) -> Result<Vec<u8>, KeyStoreError> {
     Ok(bytes)
 }
 
-/// A regular file that neither group nor others can access.
-#[cfg(unix)]
-fn check_private(file: &File) -> Result<(), KeyStoreError> {
-    use std::os::unix::fs::PermissionsExt;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(KeyStoreError::Malformed);
-    }
-    let mode = metadata.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
-        return Err(KeyStoreError::InsecurePermissions { mode });
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn check_private(_file: &File) -> Result<(), KeyStoreError> {
-    Err(KeyStoreError::PlatformUnsupported)
-}
-
-/// Replace `path` with `bytes`: a fresh temporary file beside it (created exclusively, mode
-/// 0600, so an existing file or link at that name is never followed or reused), `fsync`,
-/// rename, `fsync` the directory. The temporary file is removed if the replacement fails.
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), KeyStoreError> {
     let temporary = sibling(path, &format!(".{:016x}.tmp", OsRng.next_u64()));
-    let mut file = private_options().create_new(true).open(&temporary)?;
+    let mut file = crate::private_fs::create(&temporary)?;
     let replaced = file
         .write_all(bytes)
         .and_then(|()| file.sync_all())
@@ -571,4 +629,21 @@ fn sync_directory(path: &Path) -> std::io::Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::platform_uuid;
+
+    /// The shape `ioreg -rd1 -c IOPlatformExpertDevice` prints.
+    #[test]
+    fn the_hardware_uuid_is_read_from_the_registry_listing() {
+        let listing = "+-o MacBookPro18,3  <class IOPlatformExpertDevice>\n    {\n      \"IOPlatformSerialNumber\" = \"SERIAL\"\n      \"IOPlatformUUID\" = \"0A1B2C3D-0000-1111-2222-333344445555\"\n      \"compatible\" = <\"x\">\n    }\n";
+        assert_eq!(
+            platform_uuid(listing),
+            Some("0A1B2C3D-0000-1111-2222-333344445555")
+        );
+        assert_eq!(platform_uuid("\"IOPlatformUUID\" = \"\""), None);
+        assert_eq!(platform_uuid(""), None);
+    }
 }

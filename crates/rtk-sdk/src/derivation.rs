@@ -2,134 +2,403 @@
 //! The adapter runs through EffectRunner: approval consumption and a disclosure intent are
 //! durably journaled before an idempotent destination outbox write can expose any content.
 use crate::endpoint::Ctx;
-use crate::store::seq_key;
+use crate::store::{kind, seq_key};
 use crate::{
-    CallResult, Compose, Disclosure, EffectPermit, Endpoint, ExternalDeclaration, ExternalResponse,
-    ExternalSystem, LookupAnswer, OutboxId, Result, SdkError,
+    BrokerClient, CallResult, Compose, Disclosure, EffectPermit, Endpoint, ExternalDeclaration,
+    ExternalResponse, ExternalSystem, LookupAnswer, OutboxId, Result, SdkError,
 };
-use rtk_crypto::{KeyClass, StatementClass};
+pub use rtk_delivery::{DerivedContent, ExportSelection, ProjectionManifest};
 use rtk_proto::{
-    ControlPayload, DerivativeValue, DisclosedObject, DisclosurePath, ExternalPayload,
-    HeaderBurnClass, Payload, RecipientClass, SealedBody, Signed, Statement,
+    ControlPayload, ControllerStatementBody, DerivativePolicy, DerivativeValue, DisclosedObject,
+    DisclosurePath, ExternalPayload, HeaderBurnClass, Payload, RecipientClass, SealedBody, Signed,
+    SignedControllerStatement,
 };
 use rtk_types::{
-    DurationMs, Generation, MessageRef, Outcome, PrincipalId, RetentionClass, SpaceId, ThreadId,
-    Timestamp,
+    DurationMs, HasOutcome, MessageRef, Outcome, PrincipalId, SpaceId, ThreadId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub(crate) const CONSENT_CONTROL: &str = "rtk-sdk.derivative-consent";
-const CONSENT: &str = "derivative-consent";
+/// A projection that is wider than the one before it, with its author's signed decision.
+pub(crate) const WIDENING_CONTROL: &str = "rtk-sdk.derivative-widening";
+pub(crate) const CONSENT: &str = "derivative-consent";
+/// The generation of the widening this endpoint last queued for its own principal in a space.
+const WIDENING_QUEUED: &str = "derivative-widening-queued";
+/// The bridge attachments this endpoint last added to its own principal's projection in a space.
+const OPT_INS_QUEUED: &str = "derivative-opt-ins-queued";
+/// The projection this endpoint last queued for its own principal in a space, before it is
+/// sequenced and applied as `CONSENT`.
+const CONSENT_QUEUED: &str = "derivative-consent-queued";
 const EXPORTED: &str = "derived-effect";
 const SOURCE: &str = "derived-source";
 const COPIES: &str = "derived-copies";
+/// Copies this principal posted in another space whose source burned for everyone, until their
+/// own burn is sequenced there.
+const BURNS: &str = "derived-copy-burns";
 const MANIFEST: &str = "projection-manifest";
+/// The control that tells the members of a transparent space where a copy in it came from: the
+/// signed statement the copy itself only gives without its source. Controls stay sealed there.
+pub(crate) const PROVENANCE_CONTROL: &str = "rtk-sdk.copy-provenance";
+/// The full statement of a copy this device is about to send without its source, by the digest of
+/// what it sends. It ends with the draft.
+const PROVENANCE: &str = "copy-provenance";
 pub(crate) const FORK_ATTACHMENTS: &str = "fork-attachments-pending";
 
 pub(crate) fn fork_attachment_key(space: SpaceId, id: OutboxId) -> Vec<u8> {
     [space.as_bytes().as_slice(), id.0.as_slice()].concat()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExportSelection {
-    /// All sources belong to one source space; each is authenticated and currently readable.
-    pub sources: Vec<MessageRef>,
-    pub destination: SpaceId,
-    pub thread: ThreadId,
-    /// The explicit selection is authoritative. This explanatory rule executes no code.
-    pub selection_rule: String,
-    pub audience: BTreeSet<PrincipalId>,
-    pub projection: bool,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectionManifest {
-    pub selection: ExportSelection,
-    pub projector: rtk_types::DeviceId,
-    pub source_policy: Generation,
-    pub destination_policy: Generation,
-    pub retention: RetentionClass,
-    pub burn: HeaderBurnClass,
-    pub at: Timestamp,
-    pub content_digest: [u8; 32],
-    pub attachments: Vec<crate::AttachmentInfo>,
-    pub declassified: bool,
-    pub host_operated: bool,
-    /// A projector is a declassification authority; recipients cannot detect omitted leaks.
-    pub limitation: String,
-}
 /// Retained source and destination references. Content-derived provenance is deliberately
 /// absent; it is available through `projection_manifest` only while the copy is readable.
-/// References survive burn so
-/// the service driver can propagate a source's global burn through `request_burn` even after
-/// the projector has erased its local copy. A recipient-local burn is never forwarded.
+/// References survive the burn of the copy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionCopy {
     pub message: MessageRef,
     pub sources: Vec<MessageRef>,
 }
 
-impl Statement for ProjectionManifest {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.projection-manifest", KeyClass::Device)
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DerivedContent {
-    pub manifest: Signed<ProjectionManifest>,
-    pub payloads: Vec<Payload>,
+/// The latest projection of `me` in `space` this endpoint knows: the one it last queued when
+/// that is newer than the last one applied. Each publication takes the next generation after it,
+/// so a second publication before the first is sequenced does not repeat a generation, which
+/// every member, this one included, refuses as a regression (§12.9). One that waits and is wider
+/// than what was applied meanwhile, without being a signed widening of it, or names a bridge that is
+/// not in it any more, was withdrawn from another device and counts no more.
+pub(crate) fn latest_own_projection(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    me: PrincipalId,
+) -> Result<Option<rtk_policy::ConsentProjection>> {
+    let key = rtk_codec::to_vec(&(space, me))?;
+    let applied: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
+    let queued: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT_QUEUED, &key)?;
+    let widening: Option<u64> = ctx.tx.get(WIDENING_QUEUED, &key)?;
+    Ok(match (applied, queued) {
+        (Some(applied), Some(queued))
+            if queued.cg > applied.cg
+                && (!widens(&queued, &applied) || widening == Some(queued.cg))
+                && !restores(ctx, &queued, &applied)? =>
+        {
+            Some(queued)
+        }
+        (applied, queued) => applied.or(queued),
+    })
 }
 
-impl DerivedContent {
-    /// Render copied prose for message reads and indexing without treating copied requests
-    /// as executable operations (§6.6). Nested copies are traversed with explicit bounds.
-    pub fn text(&self) -> Result<Option<String>> {
-        let mut pending: Vec<_> = self
-            .payloads
-            .iter()
-            .rev()
-            .cloned()
-            .map(|p| (0, p))
-            .collect();
-        let mut text = Vec::new();
-        let mut bytes = 0usize;
-        let mut visited = 0usize;
-        while let Some((depth, payload)) = pending.pop() {
-            visited += 1;
-            if depth > 64 || visited > 4096 {
-                return Err(Outcome::Overloaded.into());
-            }
-            let value = match payload {
-                Payload::Text(value) => Some(value.text),
-                Payload::Notice(value) => Some(value.text),
-                Payload::Progress(value) => Some(value.note),
-                Payload::External(value) if value.source.starts_with("ratatoskr:space/") => {
-                    let derived: Self = rtk_codec::from_slice(&value.content)?;
-                    if derived.payloads.len().saturating_add(pending.len()) > 4096 {
-                        return Err(Outcome::Overloaded.into());
-                    }
-                    pending.extend(derived.payloads.into_iter().rev().map(|p| (depth + 1, p)));
-                    None
-                }
-                Payload::External(value) => String::from_utf8(value.content).ok(),
-                Payload::Control(ControlPayload::Domain { name, body })
-                    if name == crate::SUMMARY_CONTROL =>
-                {
-                    Some(rtk_codec::from_slice::<crate::SummaryContent>(&body)?.text)
-                }
-                _ => None,
-            };
-            if let Some(value) = value {
-                bytes = bytes
-                    .checked_add(value.len())
-                    .ok_or(SdkError::Outcome(Outcome::Overloaded))?;
-                if bytes > 4 * 1024 * 1024 {
-                    return Err(Outcome::Overloaded.into());
-                }
-                text.push(value);
-            }
+/// The projection of `me` that may be published again because it grows old: the applied one, and
+/// only while no other of this device waits. The renewal then has the generation right after what
+/// it renews, so it is refused wherever another device's decision was sequenced in between. A
+/// renewal of one that waits would skip that generation and undo the other's withdrawal.
+pub(crate) fn renewable_projection(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    me: PrincipalId,
+) -> Result<Option<rtk_policy::ConsentProjection>> {
+    let applied: Option<rtk_policy::ConsentProjection> =
+        ctx.tx.get(CONSENT, &rtk_codec::to_vec(&(space, me))?)?;
+    let latest = latest_own_projection(ctx, space, me)?;
+    Ok(applied.filter(|applied| latest.as_ref() == Some(applied)))
+}
+
+/// Whether `next` is wider than the decision `held` of the same author. No device can publish that
+/// by itself (§12.9): either their controllers signed it, or its device had not read `held`.
+fn widens(next: &rtk_policy::ConsentProjection, held: &rtk_policy::ConsentProjection) -> bool {
+    breadth(next.value) > breadth(held.value) && !undecided(held)
+}
+
+/// The bridge attachments added to a projection, and what it can follow: the projection applied then,
+/// and those of this device that waited before it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct OptIns {
+    attachments: BTreeSet<rtk_types::RegistrationId>,
+    after: Vec<rtk_policy::ConsentProjection>,
+}
+
+/// Whether `next`, a projection of this endpoint's principal, names a bridge attachment that `held`
+/// does not, without having been added to it. It was copied from a decision that another device
+/// withdrew, and only the author's manifest opts in again ([`Endpoint::sync_bridge_consent`]).
+fn restores(
+    ctx: &Ctx<'_>,
+    next: &rtk_policy::ConsentProjection,
+    held: &rtk_policy::ConsentProjection,
+) -> Result<bool> {
+    if next.bridge_attachments.is_subset(&held.bridge_attachments) {
+        return Ok(false);
+    }
+    let key = rtk_codec::to_vec(&(next.space, next.principal))?;
+    let added: Option<OptIns> = ctx.tx.get(OPT_INS_QUEUED, &key)?;
+    Ok(!added.is_some_and(|added| {
+        added.after.contains(held) && next.bridge_attachments.is_subset(&added.attachments)
+    }))
+}
+
+/// Remember which attachments `next`, about to be queued, adds, and to what.
+fn remember_opt_ins(ctx: &Ctx<'_>, next: &rtk_policy::ConsentProjection) -> Result<()> {
+    let key = rtk_codec::to_vec(&(next.space, next.principal))?;
+    let applied: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
+    let named = applied.as_ref().map(|applied| &applied.bridge_attachments);
+    if named.is_some_and(|named| next.bridge_attachments.is_subset(named)) {
+        return Ok(());
+    }
+    // Several may wait: whichever of them is applied by then, this one follows it.
+    let before: Option<OptIns> = ctx.tx.get(OPT_INS_QUEUED, &key)?;
+    let mut after = before
+        .filter(|before| {
+            applied
+                .as_ref()
+                .is_none_or(|applied| before.after.contains(applied))
+        })
+        .map_or_else(Vec::new, |before| before.after);
+    for follows in [
+        applied,
+        latest_own_projection(ctx, next.space, next.principal)?,
+    ] {
+        after.extend(follows.filter(|follows| !after.contains(follows)));
+    }
+    let attachments = next.bridge_attachments.clone();
+    ctx.tx
+        .put(OPT_INS_QUEUED, &key, &OptIns { attachments, after })
+}
+
+/// Whether the value of `projection` is nobody's decision: a device that held none of its author's
+/// published it for a bridge they opted in to ([`Endpoint::sync_bridge_consent`]). An author who
+/// decides first names no bridge in it.
+fn undecided(projection: &rtk_policy::ConsentProjection) -> bool {
+    projection.cg == 1 && !projection.bridge_attachments.is_empty()
+}
+
+/// What a message of this endpoint's principal to `space` says about derivatives where its author
+/// says nothing about that one message (§8.8): what they decided for the space. An author who
+/// published `allow` allows every kind but bridges, which each need an opt-in of their own
+/// (§12.9). Who published `deny` says so in each message, because the message keeps it when they
+/// widen their decision later. For everybody else it is the default, within the space.
+pub(crate) fn standing_policy(ctx: &Ctx<'_>, space: SpaceId) -> Result<DerivativePolicy> {
+    let decided = latest_own_projection(ctx, space, ctx.principal()?)?;
+    let value = decided.map_or_else(DerivativeValue::default, |decided| decided.value);
+    Ok(DerivativePolicy {
+        quote: value,
+        cross_post: value,
+        snapshot: value,
+        webhook: value,
+        project: value,
+        bridge_platforms: BTreeSet::new(),
+    })
+}
+
+/// Take from `policy`, of a message this endpoint's principal is about to send to `space`, whatever
+/// their published decision does not allow. The message keeps it when they widen that later (§8.8).
+/// It adds nothing, and leaves the platforms of the bridges the message names, which are decided apart.
+pub(crate) fn narrow_to_decision(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    policy: &mut DerivativePolicy,
+) -> Result<()> {
+    let Some(decided) = latest_own_projection(ctx, space, ctx.principal()?)? else {
+        return Ok(());
+    };
+    let bridged = !policy.bridge_platforms.is_empty() && policy.cross_post != DerivativeValue::Deny;
+    for value in [
+        &mut policy.quote,
+        &mut policy.cross_post,
+        &mut policy.snapshot,
+        &mut policy.webhook,
+        &mut policy.project,
+    ] {
+        *value = (*value).min(decided.value);
+    }
+    if bridged {
+        // One that forbids cross-posts outright crosses no bridge.
+        policy.cross_post = policy.cross_post.max(DerivativeValue::WithinSpace);
+    }
+    Ok(())
+}
+
+/// How much a derivative decision allows: a lower value is narrower (§12.9).
+fn breadth(value: DerivativeValue) -> u8 {
+    match value {
+        DerivativeValue::Deny => 0,
+        DerivativeValue::WithinSpace => 1,
+        DerivativeValue::Allow => 2,
+    }
+}
+
+/// Whether the projection in `bytes` only takes back something of what this principal has published in
+/// `space`: somebody who says no is heard at once, whoever joined meanwhile.
+pub(crate) fn withdraws(ctx: &Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<bool> {
+    let next: rtk_policy::ConsentProjection = rtk_codec::from_slice(bytes)?;
+    let key = rtk_codec::to_vec(&(space, ctx.principal()?))?;
+    let Some(held) = ctx.tx.get::<rtk_policy::ConsentProjection>(CONSENT, &key)? else {
+        return Ok(false);
+    };
+    let attached = next.bridge_attachments.is_subset(&held.bridge_attachments);
+    Ok(attached
+        && breadth(next.value) <= breadth(held.value)
+        && (next.bridge_attachments != held.bridge_attachments || next.value != held.value))
+}
+
+/// The projection `lost` of this principal, from this device or another of theirs, was sequenced
+/// after another took its generation, and was refused at every member that held that one (§12.9).
+/// A tightening must reach the export boundary within `consent-freshness` plus synchronization time,
+/// so what `lost` narrows is published again at the next generation: the narrower value of the two,
+/// and only the bridge attachments both name. A loosening is not carried forward; its author learns
+/// it lost (`cas-conflict`). Where several devices carry the same one, the first to be sequenced
+/// counts. Returns whether the tightening was published again.
+pub(crate) fn carry_lost_tightening(
+    ctx: &mut Ctx<'_>,
+    thread: ThreadId,
+    lost: &[u8],
+) -> Result<bool> {
+    let lost: rtk_policy::ConsentProjection = rtk_codec::from_slice(lost)?;
+    if undecided(&lost) {
+        return Ok(false);
+    }
+    let key = rtk_codec::to_vec(&(lost.space, lost.principal))?;
+    let Some(held) = ctx.tx.get::<rtk_policy::ConsentProjection>(CONSENT, &key)? else {
+        return Ok(false);
+    };
+    let value = if breadth(lost.value) < breadth(held.value) {
+        lost.value
+    } else {
+        held.value
+    };
+    let bridge_attachments: BTreeSet<_> = held
+        .bridge_attachments
+        .intersection(&lost.bridge_attachments)
+        .copied()
+        .collect();
+    if value == held.value && bridge_attachments == held.bridge_attachments {
+        return Ok(false);
+    }
+    let next = latest_own_projection(ctx, lost.space, lost.principal)?
+        .map_or(held.cg, |latest| latest.cg.max(held.cg))
+        .max(lost.cg)
+        .checked_add(1)
+        .ok_or(SdkError::Outcome(Outcome::Malformed))?;
+    queue_projection(
+        ctx,
+        thread,
+        &rtk_policy::ConsentProjection {
+            principal: lost.principal,
+            space: lost.space,
+            cg: next,
+            value,
+            bridge_attachments,
+            published_at: ctx.now,
+        },
+    )?;
+    Ok(true)
+}
+
+/// Queue this principal's projection for its space and remember it as the latest queued.
+pub(crate) fn queue_projection(
+    ctx: &mut Ctx<'_>,
+    thread: ThreadId,
+    projection: &rtk_policy::ConsentProjection,
+) -> Result<crate::OutboxId> {
+    let body = rtk_codec::to_vec(projection)?;
+    queue_publication(ctx, thread, projection, CONSENT_CONTROL, body)
+}
+
+fn queue_publication(
+    ctx: &mut Ctx<'_>,
+    thread: ThreadId,
+    projection: &rtk_policy::ConsentProjection,
+    name: &str,
+    body: Vec<u8>,
+) -> Result<crate::OutboxId> {
+    remember_opt_ins(ctx, projection)?;
+    ctx.tx.put(
+        CONSENT_QUEUED,
+        &rtk_codec::to_vec(&(projection.space, projection.principal))?,
+        projection,
+    )?;
+    crate::outbox::queue(
+        ctx,
+        Compose::new(
+            projection.space,
+            thread,
+            Payload::Control(ControlPayload::Domain {
+                name: name.into(),
+                body,
+            }),
+        ),
+    )
+}
+
+/// What a [`WIDENING_CONTROL`] carries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Widening {
+    projection: rtk_policy::ConsentProjection,
+    decision: SignedControllerStatement,
+}
+
+/// The projection a control of this module publishes, and the decision that lets it be wider.
+fn publication(
+    name: &str,
+    bytes: &[u8],
+) -> Result<(
+    rtk_policy::ConsentProjection,
+    Option<SignedControllerStatement>,
+)> {
+    if name == WIDENING_CONTROL {
+        let Widening {
+            projection,
+            decision,
+        } = rtk_codec::from_slice(bytes)?;
+        return Ok((projection, Some(decision)));
+    }
+    Ok((rtk_codec::from_slice(bytes)?, None))
+}
+
+/// Whether `decision` is the author's own to publish exactly `next` (§12.9 `consent:loosen`): their
+/// controllers signed this value for this space, in place of the generation right before it. So it
+/// counts once. Whatever was published after that generation, a withdrawal first of all, has taken
+/// its place, however late or often the same decision arrives.
+fn decided(
+    ctx: &Ctx<'_>,
+    next: &rtk_policy::ConsentProjection,
+    decision: &SignedControllerStatement,
+) -> Result<bool> {
+    let ControllerStatementBody::DerivativeLoosen { space, base, value } = decision.statement.body
+    else {
+        return Ok(false);
+    };
+    Ok(decision.statement.principal == next.principal
+        && space == next.space
+        && value == next.value
+        && base.checked_add(1) == Some(next.cg)
+        && crate::governance::counts_at_once(ctx, decision)?)
+}
+
+/// A projection of `sender` that was refused still took its generation (§12.9 "Rollback"): what this
+/// endpoint holds stays as it is and counts from there on. Otherwise a member that refused one, for
+/// want of a controller set it had not read yet, would take an older widening for the next decision.
+pub(crate) fn generation_seen(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    sender: PrincipalId,
+    body: &SealedBody,
+) -> Result<()> {
+    let Payload::Control(ControlPayload::Domain { name, body }) = &body.payload else {
+        return Ok(());
+    };
+    if name != CONSENT_CONTROL && name != WIDENING_CONTROL {
+        return Ok(());
+    }
+    let Ok((refused, _)) = publication(name, body) else {
+        return Ok(());
+    };
+    let key = rtk_codec::to_vec(&(space, sender))?;
+    let held: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
+    match held {
+        Some(held)
+            if (refused.principal, refused.space) == (sender, space) && refused.cg > held.cg =>
+        {
+            let cg = refused.cg;
+            let held = rtk_policy::ConsentProjection { cg, ..held };
+            ctx.tx.put(CONSENT, &key, &held)
         }
-        Ok((!text.is_empty()).then(|| text.join("\n")))
+        _ => Ok(()),
     }
 }
 
@@ -137,24 +406,196 @@ pub(crate) fn apply_consent(
     ctx: &Ctx<'_>,
     space: SpaceId,
     sender: PrincipalId,
+    name: &str,
     bytes: &[u8],
 ) -> Result<()> {
-    let value: rtk_policy::ConsentProjection = rtk_codec::from_slice(bytes)?;
-    if value.principal != sender || value.space != space || value.published_at > ctx.now {
+    let (value, decision) = publication(name, bytes)?;
+    if value.principal != sender
+        || value.space != space
+        || value.published_at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
+    {
         return Err(Outcome::PolicyDenied.into());
     }
     let key = rtk_codec::to_vec(&(space, sender))?;
     let mut store = rtk_policy::ProjectionStore::default();
-    if let Some(old) = ctx.tx.get(CONSENT, &key)? {
+    let old: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
+    let allowed = match (&decision, &old) {
+        // Also where nothing is held: a newcomer cannot tell what it would widen.
+        (Some(decision), _) => decided(ctx, &value, decision)?,
+        (None, Some(old)) => !widens(&value, old),
+        (None, None) => true,
+    };
+    if !allowed {
+        return Err(rtk_policy::PolicyError::ProjectionRegressed.into());
+    }
+    if let Some(old) = old {
         store.accept(old)?;
     }
     store.accept(value.clone())?;
     ctx.tx.put(CONSENT, &key, &value)
 }
 
+/// Refuse a decision that the author's own manifest does not cover (§12.9).
+fn covered(
+    ctx: &Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    me: PrincipalId,
+    value: DerivativeValue,
+) -> Result<()> {
+    let action = rtk_proto::ConsentAction::Derivatives;
+    if value != DerivativeValue::Deny
+        && !crate::consent::decide(ctx, action, record, me, None)?.is_allow()
+    {
+        return Err(Outcome::DeclinedByRecipientPolicy.into());
+    }
+    Ok(())
+}
+
+/// The decision of this principal in `space` that `value` would widen: the applied one, and only while
+/// no other of this device waits. One that waits has no place in the space yet. Another device's
+/// withdrawal can still take its generation, and a widening of that number would undo it.
+fn widenable(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    value: DerivativeValue,
+) -> Result<rtk_policy::ConsentProjection> {
+    let record = crate::space::load(ctx.tx, space)?;
+    let me = ctx.principal()?;
+    covered(ctx, &record, me, value)?;
+    match renewable_projection(ctx, space, me)? {
+        Some(held) if breadth(value) > breadth(held.value) => Ok(held),
+        None if latest_own_projection(ctx, space, me)?.is_some() => {
+            Err(Outcome::CasConflict.into())
+        }
+        _ => Err(Outcome::NotFound.into()),
+    }
+}
+
 impl Endpoint {
+    /// Publish again what this author decided about derivatives of their messages, before others
+    /// stop counting it (§3.9, §12.9): the decision stands until they change it. Only `allow`
+    /// needs that, because whoever holds no fresh decision assumes `within-space`. One that the
+    /// author's manifest no longer covers is left to lapse. A device that is not connected, or has
+    /// not read the space to its end, renews nothing: another may have withdrawn the decision.
+    /// Returns whether anything was queued.
+    pub async fn renew_derivative_consent(&self, client: &BrokerClient) -> Result<bool> {
+        fn due(
+            ctx: &mut Ctx<'_>,
+            space: SpaceId,
+        ) -> Result<Option<(ThreadId, rtk_policy::ConsentProjection)>> {
+            let record = crate::space::load(ctx.tx, space)?;
+            let me = ctx.principal()?;
+            let Some(held) = renewable_projection(ctx, space, me)? else {
+                return Ok(None);
+            };
+            let half = rtk_types::defaults::CONSENT_FRESHNESS.as_millis() / 2;
+            if held.value != DerivativeValue::Allow
+                || !record.is_operational()
+                || ctx.now.saturating_since(held.published_at).as_millis() < half
+            {
+                return Ok(None);
+            }
+            let action = rtk_proto::ConsentAction::Derivatives;
+            let covered = crate::consent::decide(ctx, action, &record, me, None)?.is_allow();
+            Ok(covered.then_some((record.main_thread, held)))
+        }
+        let mut renewed = false;
+        for space in self.spaces().await? {
+            let connected = matches!(
+                *client.status().borrow(),
+                crate::ClientStatus::Connected { .. }
+            );
+            if !connected || !self.read_to_end().contains(&space) {
+                continue;
+            }
+            if self.run(move |ctx| due(ctx, space)).await?.is_none() {
+                continue;
+            }
+            renewed |= self
+                .run_changed(move |ctx| {
+                    // Decided again inside the writing transaction.
+                    let Some((thread, held)) = due(ctx, space)? else {
+                        return Ok(false);
+                    };
+                    let next = rtk_policy::ConsentProjection {
+                        cg: held
+                            .cg
+                            .checked_add(1)
+                            .ok_or(SdkError::Outcome(Outcome::Malformed))?,
+                        published_at: ctx.now,
+                        ..held
+                    };
+                    queue_projection(ctx, thread, &next).map(|_| true)
+                })
+                .await?;
+        }
+        Ok(renewed)
+    }
+
+    /// What this author's controllers have to sign so that `value` replaces the narrower decision in
+    /// force in `space` (§12.9 `consent:loosen`). [`Self::widen_derivative_consent`] publishes it.
+    /// `not-found` where nothing narrower is published, so that nobody has to sign anything, and
+    /// `cas-conflict` while another decision of this device waits to be sent.
+    pub async fn derivative_widening(
+        &self,
+        space: SpaceId,
+        value: DerivativeValue,
+    ) -> Result<ControllerStatementBody> {
+        self.run(move |ctx| {
+            let held = widenable(ctx, space, value)?;
+            Ok(ControllerStatementBody::DerivativeLoosen {
+                space,
+                base: held.cg,
+                value,
+            })
+        })
+        .await
+    }
+
+    /// Publish the wider decision about derivatives that this author's controllers signed (§12.9).
+    /// It replaces only the decision it names: `cas-conflict` once another was published since. It
+    /// needs two of their keys, as every loosening that is to count at once (F1).
+    pub async fn widen_derivative_consent(
+        &self,
+        decision: SignedControllerStatement,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let ControllerStatementBody::DerivativeLoosen { space, base, value } =
+                decision.statement.body
+            else {
+                return Err(Outcome::Malformed.into());
+            };
+            // Whoever just recovered this principal waits until nobody objected (§4.6).
+            crate::identity_journal::require_high_risk(ctx)?;
+            let held = widenable(ctx, space, value)?;
+            if held.cg != base {
+                return Err(Outcome::CasConflict.into());
+            }
+            let projection = rtk_policy::ConsentProjection {
+                cg: base
+                    .checked_add(1)
+                    .ok_or(SdkError::Outcome(Outcome::Malformed))?,
+                value,
+                published_at: ctx.now,
+                ..held
+            };
+            if !decided(ctx, &projection, &decision)? {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let thread = crate::space::load(ctx.tx, space)?.main_thread;
+            let key = rtk_codec::to_vec(&(space, projection.principal))?;
+            ctx.tx.put(WIDENING_QUEUED, &key, &projection.cg)?;
+            let body = rtk_codec::to_vec(&Widening {
+                projection: projection.clone(),
+                decision,
+            })?;
+            queue_publication(ctx, thread, &projection, WIDENING_CONTROL, body)
+        })
+        .await
+    }
+
     /// Publish the author's current derivative decision in-group. A device can narrow an
-    /// existing projection. Loosening requires the controller-manifest path, never this call.
+    /// existing projection. Loosening requires [`Self::widen_derivative_consent`], never this call.
     pub async fn publish_derivative_consent(
         &self,
         space: SpaceId,
@@ -163,28 +604,11 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             let me = ctx.principal()?;
-            if !crate::consent::decide(
-                ctx,
-                rtk_proto::ConsentAction::Derivatives,
-                &record,
-                me,
-                None,
-            )?
-            .is_allow()
-                && value != DerivativeValue::Deny
-            {
-                return Err(Outcome::DeclinedByRecipientPolicy.into());
-            }
-            let old: Option<rtk_policy::ConsentProjection> =
-                ctx.tx.get(CONSENT, &rtk_codec::to_vec(&(space, me))?)?;
-            let rank = |value| match value {
-                DerivativeValue::Deny => 0,
-                DerivativeValue::WithinSpace => 1,
-                DerivativeValue::Allow => 2,
-            };
+            covered(ctx, &record, me, value)?;
+            let old = latest_own_projection(ctx, space, me)?;
             if old
                 .as_ref()
-                .is_some_and(|old| rank(value) > rank(old.value))
+                .is_some_and(|old| breadth(value) > breadth(old.value))
             {
                 return Err(Outcome::CeremonyRequired.into());
             }
@@ -192,24 +616,20 @@ impl Endpoint {
                 principal: me,
                 space,
                 cg: old
+                    .as_ref()
                     .map_or(0, |p| p.cg)
                     .checked_add(1)
                     .ok_or(SdkError::Outcome(Outcome::Malformed))?,
                 value,
-                bridge_attachments: BTreeSet::new(),
+                // The general decision is not a bridge decision: the attachments the author's
+                // manifest names stay named, and only their own sync changes them.
+                bridge_attachments: old
+                    .as_ref()
+                    .map(|p| p.bridge_attachments.clone())
+                    .unwrap_or_default(),
                 published_at: ctx.now,
             };
-            crate::outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: CONSENT_CONTROL.into(),
-                        body: rtk_codec::to_vec(&projection)?,
-                    }),
-                ),
-            )
+            queue_projection(ctx, record.main_thread, &projection)
         })
         .await
     }
@@ -245,29 +665,32 @@ impl Endpoint {
         &self,
         message: MessageRef,
     ) -> Result<Signed<ProjectionManifest>> {
-        self.run_changed(move |ctx| {
-            if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
-                return Ok(Err(outcome));
-            }
-            let manifest: Signed<ProjectionManifest> = ctx
-                .tx
-                .get(MANIFEST, &seq_key(message.space, message.seq))?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            manifest
-                .verify(
-                    &crate::receive::verdict(crate::evidence::historical_signer(
-                        ctx,
-                        manifest.statement.projector,
-                        &manifest,
-                    ))?
-                    .map_err(|_| crate::store::corrupt("projection manifest signer"))?,
-                )
-                .map_err(|_| crate::store::corrupt("projection manifest"))?;
-            Ok(Ok(manifest))
+        self.run_changed(move |ctx| match held_manifest(ctx, message) {
+            Err(SdkError::Outcome(outcome)) => Ok(Err(outcome)),
+            manifest => manifest.map(Ok),
         })
         .await?
         .map_err(SdkError::Outcome)
     }
+}
+
+/// The authenticated manifest of a managed derivative this endpoint holds and may still read.
+pub(crate) fn held_manifest(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+) -> Result<Signed<ProjectionManifest>> {
+    crate::dispatch::retention_gate(ctx, message)?.map_err(SdkError::Outcome)?;
+    let manifest: Signed<ProjectionManifest> = ctx
+        .tx
+        .get(MANIFEST, &seq_key(message.space, message.seq))?
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let signer = crate::evidence::historical_signer(ctx, manifest.statement.projector, &manifest);
+    let signer = crate::receive::verdict(signer)?
+        .map_err(|_| crate::store::corrupt("projection manifest signer"))?;
+    manifest
+        .verify(&signer)
+        .map_err(|_| crate::store::corrupt("projection manifest"))?;
+    Ok(manifest)
 }
 
 fn check_selection(plan: &ExportSelection) -> Result<()> {
@@ -336,6 +759,88 @@ pub(crate) fn requires_declassification(
     Ok(weaker)
 }
 
+/// What an endpoint discloses by an E1 step of its own, with no request behind it.
+pub(crate) struct LocalDisclosure {
+    pub space: SpaceId,
+    pub path: DisclosurePath,
+    pub recipient_class: RecipientClass,
+    pub host_operated: bool,
+    pub expiry: Option<rtk_types::Timestamp>,
+    pub operation: &'static str,
+}
+
+/// Record such a disclosure in the space's ledger, with its signed attempt, in the caller's
+/// transaction, and queue the control that shows it to the space (§7.10): the entry commits with
+/// the step it discloses, never after it.
+pub(crate) fn disclose_locally<A: serde::Serialize, T: serde::Serialize>(
+    ctx: &mut Ctx<'_>,
+    disclosure: LocalDisclosure,
+    args: &A,
+    target: &T,
+) -> Result<OutboxId> {
+    let space = disclosure.space;
+    let intent = Signed::sign(
+        rtk_proto::DisclosureIntent {
+            ledger_id: rtk_proto::LedgerId::from_bytes(ctx.random()),
+            attempt_id: rtk_types::AttemptId::from_bytes(ctx.random()),
+            space,
+            object: DisclosedObject::Space,
+            path: disclosure.path,
+            recipient_class: disclosure.recipient_class,
+            host_operated: disclosure.host_operated,
+            actor: ctx.inner.device,
+            time: ctx.now,
+            expiry: disclosure.expiry,
+        },
+        ctx.inner.keys().signing(),
+    )?;
+    crate::effect::record_disclosure(ctx, &intent)?;
+    let request = rtk_types::RequestId::from_bytes(ctx.random());
+    let effect = rtk_crypto::effect_id(&space, &request, &rtk_codec::to_vec(target)?);
+    let key = rtk_crypto::EffectKey::generate(ctx.rng);
+    let attempt = Signed::sign(
+        rtk_proto::AttemptRecord {
+            attempt_id: intent.statement.attempt_id,
+            effect_id: effect,
+            request_id: request,
+            claim_generation: rtk_types::Generation(0),
+            effect_class: rtk_types::EffectClass::E1,
+            executor: ctx.inner.device,
+            time: ctx.now,
+            disclosure_ref: Some(intent.statement.ledger_id),
+            args_commitment: rtk_proto::ArgsCommitment(rtk_crypto::args_commitment(
+                &key,
+                disclosure.operation,
+                args,
+                target,
+                &effect,
+            )?),
+        },
+        ctx.inner.keys().signing(),
+    )?;
+    crate::label_state::record_event(
+        ctx,
+        space,
+        &rtk_proto::EvidenceEvent::Attempt(Box::new(rtk_proto::AttemptEvent::new(
+            attempt,
+            Some(intent.clone()),
+            Default::default(),
+        )?)),
+    )?;
+    let thread = crate::space::load(ctx.tx, space)?.main_thread;
+    crate::outbox::queue(
+        ctx,
+        Compose::new(
+            space,
+            thread,
+            Payload::Control(ControlPayload::Domain {
+                name: crate::effect::DISCLOSURE_CONTROL.into(),
+                body: rtk_codec::to_vec(&intent)?,
+            }),
+        ),
+    )
+}
+
 pub(crate) fn seed_fork(
     ctx: &mut Ctx<'_>,
     sources: Vec<MessageRef>,
@@ -359,74 +864,28 @@ pub(crate) fn seed_fork(
         let (payloads, manifest) = prepare(ctx, &plan, true, true)?;
         let has_attachments = !manifest.attachments.is_empty();
         let carrier = if manifest.declassified {
-            let intent = Signed::sign(
-                rtk_proto::DisclosureIntent {
-                    ledger_id: rtk_proto::LedgerId::from_bytes(ctx.random()),
-                    attempt_id: rtk_types::AttemptId::from_bytes(ctx.random()),
+            // This E1 projection queues local state atomically. Its actual signed attempt
+            // and intent commit before any queued ciphertext can leave for the other group.
+            let expiry = if manifest.host_operated {
+                None
+            } else {
+                manifest
+                    .retention
+                    .ceiling()
+                    .map(|ceiling| ctx.now.saturating_add(ceiling))
+            };
+            Some(disclose_locally(
+                ctx,
+                LocalDisclosure {
                     space: source,
-                    object: DisclosedObject::Space,
                     path: DisclosurePath::Projection,
                     recipient_class: RecipientClass::NamedSink,
                     host_operated: manifest.host_operated,
-                    actor: ctx.inner.device,
-                    time: ctx.now,
-                    expiry: if manifest.host_operated {
-                        None
-                    } else {
-                        manifest
-                            .retention
-                            .ceiling()
-                            .map(|ceiling| ctx.now.saturating_add(ceiling))
-                    },
+                    expiry,
+                    operation: "projection",
                 },
-                ctx.inner.keys().signing(),
-            )?;
-            crate::effect::record_disclosure(ctx, &intent)?;
-            // This E1 projection queues local state atomically. Its actual signed attempt
-            // and intent commit before any queued ciphertext can leave for the other group.
-            let request = rtk_types::RequestId::from_bytes(ctx.random());
-            let effect = rtk_crypto::effect_id(&source, &request, destination.as_bytes());
-            let key = rtk_crypto::EffectKey::generate(ctx.rng);
-            let attempt = Signed::sign(
-                rtk_proto::AttemptRecord {
-                    attempt_id: intent.statement.attempt_id,
-                    effect_id: effect,
-                    request_id: request,
-                    claim_generation: rtk_types::Generation(0),
-                    effect_class: rtk_types::EffectClass::E1,
-                    executor: ctx.inner.device,
-                    time: ctx.now,
-                    disclosure_ref: Some(intent.statement.ledger_id),
-                    args_commitment: rtk_proto::ArgsCommitment(rtk_crypto::args_commitment(
-                        &key,
-                        "projection",
-                        &plan,
-                        &destination,
-                        &effect,
-                    )?),
-                },
-                ctx.inner.keys().signing(),
-            )?;
-            crate::label_state::record_event(
-                ctx,
-                source,
-                &rtk_proto::EvidenceEvent::Attempt(Box::new(rtk_proto::AttemptEvent::new(
-                    attempt,
-                    Some(intent.clone()),
-                    Default::default(),
-                )?)),
-            )?;
-            let main = crate::space::load(ctx.tx, source)?.main_thread;
-            Some(crate::outbox::queue(
-                ctx,
-                Compose::new(
-                    source,
-                    main,
-                    Payload::Control(ControlPayload::Domain {
-                        name: "rtk-sdk.disclosure".into(),
-                        body: rtk_codec::to_vec(&intent)?,
-                    }),
-                ),
+                &plan,
+                &destination,
             )?)
         } else {
             None
@@ -437,22 +896,10 @@ pub(crate) fn seed_fork(
             &plan,
         )?;
         let burn = manifest.burn.clone();
-        let content = DerivedContent {
-            manifest: Signed::sign(manifest, ctx.inner.keys().signing())?,
-            payloads,
-        };
-        let mut compose = Compose::new(
-            destination,
-            thread,
-            Payload::External(ExternalPayload {
-                source: format!("ratatoskr:space/{source}"),
-                event_id: destination.to_string(),
-                content: rtk_codec::to_vec(&content)?,
-                received_at: ctx.now,
-            }),
-        );
+        let copy = carry(ctx, manifest, payloads, source, destination.to_string())?;
+        let mut compose = Compose::new(destination, thread, Payload::External(copy));
         compose.derived_from.extend(plan.sources.iter().copied());
-        compose.burn = Some(burn);
+        compose.inherit(burn);
         let id = crate::outbox::queue(ctx, compose)?;
         if has_attachments {
             // The draft cannot be encrypted or sent until its independently keyed blobs
@@ -464,13 +911,200 @@ pub(crate) fn seed_fork(
             ctx.tx.put("fork-disclosure-carrier", &id.0, &carrier)?;
         }
         for source in &plan.sources {
-            let mut key = seq_key(source.space, source.seq);
-            key.extend_from_slice(&id.0);
-            ctx.tx.put(SOURCE, &key, &id)?;
+            track_draft(ctx, id, *source)?;
         }
         last = Some(id);
     }
     last.ok_or_else(|| Outcome::Malformed.into())
+}
+
+fn unnamed_key(space: SpaceId, statement: &ProjectionManifest) -> Result<Vec<u8>> {
+    let digest = rtk_proto::tagged_digest("ratatoskr.sdk.copy-provenance", statement)?;
+    Ok([space.as_bytes().as_slice(), &digest].concat())
+}
+
+/// The payload of a copy. Everyone may read one in a transparent space (§6.2), so there it says
+/// neither where it came from nor who is in the space; [`tell_members`] does.
+fn carry(
+    ctx: &Ctx<'_>,
+    manifest: ProjectionManifest,
+    payloads: Vec<Payload>,
+    source: SpaceId,
+    event_id: String,
+) -> Result<ExternalPayload> {
+    let destination = manifest.selection.destination;
+    let signer = ctx.inner.keys();
+    let open = crate::space::load(ctx.tx, destination)?
+        .group
+        .is_transparent();
+    let (source, manifest) = if open {
+        let shown = manifest.without_source();
+        let full = Signed::sign(manifest, signer.signing())?;
+        ctx.tx
+            .put(PROVENANCE, &unnamed_key(destination, &shown)?, &full)?;
+        (rtk_delivery::UNNAMED_SOURCE.to_owned(), shown)
+    } else {
+        (format!("ratatoskr:space/{source}"), manifest)
+    };
+    let content = DerivedContent {
+        manifest: Signed::sign(manifest, signer.signing())?,
+        payloads,
+    };
+    Ok(ExternalPayload {
+        source,
+        event_id,
+        content: rtk_codec::to_vec(&content)?,
+        received_at: ctx.now,
+    })
+}
+
+/// The statement of a copy this endpoint makes, with its source.
+fn full_statement(ctx: &Ctx<'_>, content: &DerivedContent) -> Result<Signed<ProjectionManifest>> {
+    let statement = &content.manifest.statement;
+    if !statement.is_without_source() {
+        return Ok(content.manifest.clone());
+    }
+    ctx.tx
+        .get(
+            PROVENANCE,
+            &unnamed_key(statement.selection.destination, statement)?,
+        )?
+        .ok_or(SdkError::Outcome(Outcome::DependencyMissing))
+}
+
+/// Forget the source of a copy this device will not send.
+pub(crate) fn forget_draft(tx: &crate::store::Tx<'_>, body: &SealedBody) -> Result<()> {
+    let Some(content) = unnamed(body)? else {
+        return Ok(());
+    };
+    let statement = &content.manifest.statement;
+    tx.delete(
+        PROVENANCE,
+        &unnamed_key(statement.selection.destination, statement)?,
+    )
+}
+
+/// The content of a copy that does not say where it came from.
+fn unnamed(body: &SealedBody) -> Result<Option<DerivedContent>> {
+    match &body.payload {
+        Payload::External(value) if value.source == rtk_delivery::UNNAMED_SOURCE => {
+            Ok(Some(DerivedContent::decode(&value.content)?))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// What the members are told about a copy that is not in it.
+#[derive(Serialize, Deserialize)]
+struct Provenance {
+    copy: MessageRef,
+    statement: Signed<ProjectionManifest>,
+}
+
+/// This device's copy was sequenced: tell the members what it does not say itself. The note is
+/// queued only now, so there is none about a copy that was never sent, and it ends with the copy
+/// at the latest: it carries the same limits, and burns with it at everyone who holds it
+/// ([`receive_provenance`]).
+pub(crate) fn tell_members(ctx: &mut Ctx<'_>, copy: MessageRef, body: &SealedBody) -> Result<()> {
+    let Some(content) = unnamed(body)? else {
+        return Ok(());
+    };
+    let key = unnamed_key(copy.space, &content.manifest.statement)?;
+    let Some(statement) = ctx.tx.get::<Signed<ProjectionManifest>>(PROVENANCE, &key)? else {
+        return Ok(());
+    };
+    ctx.tx.delete(PROVENANCE, &key)?;
+    attribute(ctx, copy, &statement)?;
+    let held = crate::receive::held(ctx.tx, copy)?;
+    let record = crate::space::load(ctx.tx, copy.space)?;
+    let (burn, retention) = crate::ops::limits_of(ctx, &record, &held)?;
+    let thread = statement.statement.selection.thread;
+    let mut compose = Compose::new(
+        copy.space,
+        thread,
+        Payload::Control(ControlPayload::Domain {
+            name: PROVENANCE_CONTROL.into(),
+            body: rtk_codec::to_vec(&Provenance { copy, statement })?,
+        }),
+    );
+    compose.inherit(burn);
+    compose.retention = Some(retention);
+    let id = crate::outbox::queue(ctx, compose)?;
+    let mut key = seq_key(copy.space, copy.seq);
+    key.extend_from_slice(&id.0);
+    ctx.tx.put(SOURCE, &key, &id)
+}
+
+/// Take what a member says, in `note`, about the source of its copy. A copy that burned has no
+/// source any more, and the note is refused with it.
+pub(crate) fn receive_provenance(
+    ctx: &Ctx<'_>,
+    note: MessageRef,
+    sender: PrincipalId,
+    bytes: &[u8],
+) -> Result<()> {
+    let Provenance { copy, statement } = rtk_codec::from_slice(bytes)?;
+    let full = &statement.statement;
+    check_selection(&full.selection)?;
+    statement.verify(&crate::facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        sender,
+        full.projector,
+    )?)?;
+    if copy.space != note.space || full.selection.destination != note.space {
+        return Err(Outcome::TargetMismatch.into());
+    }
+    let held = crate::receive::message(ctx.tx, copy.space, copy.seq)?
+        .filter(|held| held.reference() == copy)
+        .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+    if !held.has_content() || crate::facts::burn_notice(ctx.tx, copy.space, copy.seq)?.is_some() {
+        return Err(Outcome::TargetBurned.into());
+    }
+    let shown = unnamed(&crate::receive::held_body(ctx.tx, &held)?)?;
+    if shown.is_none_or(|shown| shown.manifest.statement != full.without_source()) {
+        return Err(Outcome::TargetMismatch.into());
+    }
+    attribute(ctx, copy, &statement)?;
+    record_copy(ctx, copy, note)
+}
+
+/// Record where the copy at `reference` came from.
+fn attribute(
+    ctx: &Ctx<'_>,
+    reference: MessageRef,
+    manifest: &Signed<ProjectionManifest>,
+) -> Result<()> {
+    let sources = &manifest.statement.selection.sources;
+    for source in sources {
+        record_copy(ctx, *source, reference)?;
+        // The source burned while this device's copy was on its way.
+        if manifest.statement.projector == ctx.inner.device
+            && ctx
+                .tx
+                .exists(kind::BURN, &seq_key(source.space, source.seq))?
+        {
+            ask_burn(ctx, reference)?;
+        }
+    }
+    if let Some(first) = sources.first() {
+        let key = [
+            first.space.as_bytes().to_vec(),
+            seq_key(reference.space, reference.seq),
+        ]
+        .concat();
+        ctx.tx.put(
+            "projection-inventory",
+            &key,
+            &ProjectionCopy {
+                message: reference,
+                sources: sources.clone(),
+            },
+        )?;
+    }
+    ctx.tx
+        .put(MANIFEST, &seq_key(reference.space, reference.seq), manifest)
 }
 
 fn prepare(
@@ -485,14 +1119,13 @@ fn prepare(
         return Err(Outcome::TargetMismatch.into());
     }
     crate::recovery_evidence::require_ready(ctx)?;
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, source)?;
     let record = crate::space::load(ctx.tx, source)?;
     let dest = crate::space::load(ctx.tx, plan.destination)?;
     crate::space::require_sendable(&record)?;
     crate::space::require_sendable(&dest)?;
     let me = ctx.principal()?;
-    if record.policy.authority.get(&me).is_some_and(|snapshot| {
-        let rules = &snapshot.statement.rules;
+    if record.policy.rules(me).is_some_and(|rules| {
         rules.revoked
             || rules.restrictions.pause_dispatch
             || rules.restrictions.stop_execution
@@ -529,8 +1162,8 @@ fn prepare(
     if audience != plan.audience {
         return Err(Outcome::PolicyInputStale.into());
     }
-    let host_operated = dest.policy.policy.confidentiality
-        == rtk_types::Confidentiality::Transparent
+    let open = dest.group.is_transparent();
+    let host_operated = open
         || members
             .iter()
             .any(|m| m.client_class == rtk_types::ClientClass::HostTrusting);
@@ -549,11 +1182,14 @@ fn prepare(
         let held = crate::receive::message(ctx.tx, source, reference.seq)?
             .filter(|m| m.reference() == *reference && m.has_content())
             .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+        // A copy would be this device's own message, readable without end: a message whose views
+        // are counted is copied only by the device that wrote it (§8.4).
+        if crate::dispatch::views_limited(&held) {
+            return Err(Outcome::PolicyDenied.into());
+        }
         let permits = |right: &str| {
-            if record.policy.authority.get(&me).is_some_and(|snapshot| {
-                snapshot
-                    .statement
-                    .rules
+            if record.policy.rules(me).is_some_and(|rules| {
+                rules
                     .restrictions
                     .denied_rights
                     .iter()
@@ -561,11 +1197,13 @@ fn prepare(
             }) {
                 return false;
             }
-            if new_fork && plan.audience == BTreeSet::from([me]) && record.policy.holds(me, right) {
+            if new_fork
+                && plan.audience == BTreeSet::from([me])
+                && record.policy.holds_at(me, right, ctx.now)
+            {
                 return true;
             }
-            record.policy.authority.get(&me).is_some_and(|snapshot| {
-                let rules = &snapshot.statement.rules;
+            record.policy.rules(me).is_some_and(|rules| {
                 !rules.revoked
                     && !rules.restrictions.pause_dispatch
                     && !rules.restrictions.stop_execution
@@ -607,7 +1245,11 @@ fn prepare(
             return Err(Outcome::Overloaded.into());
         }
         let body = crate::store::stored_body(&bytes)?;
-        if matches!(body.payload, Payload::Secret(_)) {
+        // Only what people say is copied, and a summary of it. The kinds that stay sealed in every
+        // space (§6.2) hold secrets, and the space's state and keys.
+        let summary = matches!(&body.payload, Payload::Control(ControlPayload::Domain { name, .. })
+            if name == rtk_delivery::SUMMARY_CONTROL);
+        if !summary && !rtk_proto::travels_clear(&held.header.statement.kind) {
             return Err(Outcome::PolicyDenied.into());
         }
         // Blob adapters re-key attachments before composition; never copy their space keys.
@@ -639,9 +1281,20 @@ fn prepare(
             burn: held.header.statement.burn_class,
             retention,
         });
-        payloads.push(body.payload);
+        // In the open a copy is its words. What else a payload holds names its space's messages and
+        // people.
+        payloads.push(if open {
+            let words = rtk_delivery::copied_text(&[body.payload])?;
+            Payload::Text(rtk_proto::TextPayload {
+                text: words.ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
+                supersedes: None,
+            })
+        } else {
+            body.payload
+        });
     }
-    let (triggers, retention) = rtk_retention::derivatives::inherit(&classes, ctx.now)?;
+    let at = rtk_retention::derivatives::made_at(&classes, ctx.now);
+    let (triggers, retention) = rtk_retention::derivatives::inherit(&classes, at)?;
     if retention
         .ceiling()
         .is_some_and(|c| dest.policy.retention_floor > c)
@@ -651,14 +1304,14 @@ fn prepare(
     let mut inherited = triggers.triggers().to_vec();
     if let Some(ceiling) = retention.ceiling() {
         inherited.push(rtk_types::BurnTrigger::AtTime {
-            at: ctx.now.saturating_add(ceiling),
+            at: at.saturating_add(ceiling),
         });
     }
     let burn = HeaderBurnClass {
         triggers: rtk_types::BurnClass::new(inherited),
         hide_until_floor: false,
     };
-    rtk_retention::policy::check_send(&dest.policy.envelope()?, &burn, ctx.now)?;
+    rtk_retention::policy::check_send(&dest.policy.envelope()?, &burn, at)?;
     let manifest = ProjectionManifest { selection: plan.clone(), projector: ctx.inner.device, source_policy: record.policy.generation, destination_policy: dest.policy.generation, retention, burn,
         at: ctx.now, content_digest: rtk_proto::tagged_digest("ratatoskr.sdk.derivative-content", &payloads)?, attachments, declassified: weaker, host_operated,
         limitation: "The projector is a declassification authority. Recipients cannot detect leaks of excluded source content.".into() };
@@ -741,43 +1394,27 @@ impl ExternalSystem for ExportSystem {
                 }
                 manifest.attachments = attachments.iter().map(|a| a.info()).collect();
                 let retained = manifest.retention;
-                let burn = manifest.burn.clone();
-                let content = DerivedContent {
-                    manifest: Signed::sign(manifest, ctx.inner.keys().signing())?,
-                    payloads,
-                };
-                let mut compose = Compose::new(
-                    plan.destination,
-                    plan.thread,
-                    Payload::External(ExternalPayload {
-                        source: format!("ratatoskr:space/{}", permit.space),
-                        event_id: permit.effect.to_string(),
-                        content: rtk_codec::to_vec(&content)?,
-                        received_at: ctx.now,
-                    }),
-                );
+                let mut burn = manifest.burn.clone();
+                let event = permit.effect.to_string();
+                let copy = carry(ctx, manifest, payloads, permit.space, event)?;
+                let mut compose =
+                    Compose::new(plan.destination, plan.thread, Payload::External(copy));
                 compose.derived_from.extend(plan.sources.iter().copied());
                 compose.attachments = attachments;
                 compose.retention = Some(retained);
-                compose.burn = Some(burn);
                 // Retention ceilings become absolute inherited triggers so waiting in the outbox
                 // cannot reset the source's lifetime.
                 if let Some(ceiling) = retained.ceiling() {
                     let at = ctx.now.saturating_add(ceiling);
-                    let burn = compose
-                        .burn
-                        .as_mut()
-                        .ok_or(SdkError::Outcome(Outcome::Malformed))?;
                     let mut triggers = burn.triggers.triggers().to_vec();
                     triggers.push(rtk_types::BurnTrigger::AtTime { at });
                     burn.triggers = rtk_types::BurnClass::new(triggers);
                 }
+                compose.inherit(burn);
                 let id = crate::outbox::queue(ctx, compose)?;
                 ctx.tx.put(EXPORTED, &permit.ext_key.0, &id)?;
                 for source in &plan.sources {
-                    let mut key = seq_key(source.space, source.seq);
-                    key.extend_from_slice(&id.0);
-                    ctx.tx.put(SOURCE, &key, &id)?;
+                    track_draft(ctx, id, *source)?;
                 }
                 Ok(id)
             })
@@ -828,7 +1465,13 @@ pub(crate) fn record(
     }
     let content: DerivedContent = rtk_codec::from_slice(&value.content)?;
     let manifest = &content.manifest.statement;
-    check_selection(&manifest.selection)?;
+    let unnamed = manifest.is_without_source()
+        && crate::space::load(ctx.tx, reference.space)?
+            .group
+            .is_transparent();
+    if !unnamed {
+        check_selection(&manifest.selection)?;
+    }
     if manifest.attachments.len() > 64 || content.payloads.len() > 64 {
         return Err(Outcome::Malformed.into());
     }
@@ -846,32 +1489,45 @@ pub(crate) fn record(
     {
         return Err(Outcome::TargetMismatch.into());
     }
-    for source in &manifest.selection.sources {
-        record_copy(ctx, *source, reference)?;
-    }
-    if let Some(first) = manifest.selection.sources.first() {
-        let key = [
-            first.space.as_bytes().to_vec(),
-            seq_key(reference.space, reference.seq),
-        ]
-        .concat();
-        ctx.tx.put(
-            "projection-inventory",
-            &key,
-            &ProjectionCopy {
-                message: reference,
-                sources: manifest.selection.sources.clone(),
-            },
-        )?;
-    }
-    ctx.tx.put(
-        MANIFEST,
-        &seq_key(reference.space, reference.seq),
-        &content.manifest,
-    )
+    attribute(ctx, reference, &content.manifest)
 }
 
-fn record_copy(ctx: &Ctx<'_>, source: MessageRef, copy: MessageRef) -> Result<()> {
+/// What `author` last published in `space` about derivatives of its messages.
+pub(crate) fn projection(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    author: PrincipalId,
+) -> Result<Option<rtk_policy::ConsentProjection>> {
+    tx.get(CONSENT, &rtk_codec::to_vec(&(space, author))?)
+}
+
+/// Hold a queued copy to the burns of its source until it leaves (§8.8).
+pub(crate) fn track_draft(ctx: &Ctx<'_>, id: OutboxId, source: MessageRef) -> Result<()> {
+    let mut key = seq_key(source.space, source.seq);
+    key.extend_from_slice(&id.0);
+    ctx.tx.put(SOURCE, &key, &id)
+}
+
+/// Whether a queued entry carries content that comes from one of `spaces`.
+pub(crate) fn copied_from(
+    tx: &crate::store::Tx<'_>,
+    entry: &crate::outbox::OutboxEntry,
+    spaces: &BTreeSet<SpaceId>,
+) -> Result<bool> {
+    if spaces.is_empty() {
+        return Ok(false);
+    }
+    let Some(bytes) = crate::outbox::body(tx, entry)? else {
+        return Ok(false);
+    };
+    Ok(crate::store::stored_body(&bytes)?
+        .lineage
+        .derived_from
+        .iter()
+        .any(|source| spaces.contains(&source.space)))
+}
+
+pub(crate) fn record_copy(ctx: &Ctx<'_>, source: MessageRef, copy: MessageRef) -> Result<()> {
     if source == copy {
         return Err(Outcome::TargetMismatch.into());
     }
@@ -885,9 +1541,7 @@ pub(crate) fn track_summary_draft(ctx: &Ctx<'_>, id: OutboxId, body: &SealedBody
     if matches!(&body.payload, Payload::Control(ControlPayload::Domain { name, .. }) if name == crate::SUMMARY_CONTROL)
     {
         for source in &body.lineage.derived_from {
-            let mut key = seq_key(source.space, source.seq);
-            key.extend_from_slice(&id.0);
-            ctx.tx.put(SOURCE, &key, &id)?;
+            track_draft(ctx, id, *source)?;
         }
     }
     Ok(())
@@ -1000,7 +1654,7 @@ impl Endpoint {
                     return Err(Outcome::Malformed.into());
                 };
                 let content: DerivedContent = crate::store::stored("fork draft", &value.content)?;
-                let plan = content.manifest.statement.selection;
+                let plan = full_statement(ctx, &content)?.statement.selection;
                 if plan.destination != destination || entry.space != destination {
                     return Err(Outcome::TargetMismatch.into());
                 }
@@ -1033,14 +1687,15 @@ impl Endpoint {
             let Payload::External(value) = &mut body.payload else {
                 return Err(Outcome::Malformed.into());
             };
-            let mut content: DerivedContent = crate::store::stored("fork draft", &value.content)?;
-            if content.manifest.statement.selection != plan {
+            let content: DerivedContent = crate::store::stored("fork draft", &value.content)?;
+            let mut manifest = full_statement(ctx, &content)?.statement;
+            if manifest.selection != plan {
                 return Err(Outcome::TargetMismatch.into());
             }
-            content.manifest.statement.attachments = attachments.iter().map(|a| a.info()).collect();
-            content.manifest =
-                Signed::sign(content.manifest.statement, ctx.inner.keys().signing())?;
-            value.content = rtk_codec::to_vec(&content)?;
+            manifest.attachments = attachments.iter().map(|a| a.info()).collect();
+            let source = plan.sources.first().ok_or(Outcome::Malformed)?.space;
+            let event = value.event_id.clone();
+            *value = carry(ctx, manifest, content.payloads, source, event)?;
             body.attachments = attachments.into_iter().map(|a| a.attachment).collect();
             let (_, bytes) = body.to_plaintext(&[])?;
             crate::outbox::replace_queued_body(ctx.tx, &entry, &bytes)?;
@@ -1131,6 +1786,78 @@ impl Endpoint {
     }
 }
 
+fn ask_burn(ctx: &Ctx<'_>, copy: MessageRef) -> Result<()> {
+    ctx.tx.put(BURNS, &seq_key(copy.space, copy.seq), &copy)
+}
+
+/// `source` burned for everyone (§8.5). What this principal copied from it into other spaces burns
+/// there too: the members of such a space who are not in the source's never hear of this burn, and
+/// the host of a transparent one goes on showing the copy. [`BrokerClient::burn_copies`] asks for
+/// it. A burn of one recipient's own copy is never forwarded.
+pub(crate) fn burn_elsewhere(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
+    let me = ctx.principal()?;
+    let prefix = seq_key(source.space, source.seq);
+    let mut after = None;
+    loop {
+        let rows =
+            ctx.tx
+                .scan_after::<(MessageRef, MessageRef)>(COPIES, &prefix, after.as_deref(), 64)?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        for (key, (from, copy)) in rows {
+            if from == source
+                && copy.space != source.space
+                && crate::receive::message(ctx.tx, copy.space, copy.seq)?
+                    .is_some_and(|held| held.reference() == copy && held.sender == me)
+            {
+                ask_burn(ctx, copy)?;
+            }
+            after = Some(key);
+        }
+    }
+}
+
+impl BrokerClient {
+    /// Burn the copies whose source burned, in the spaces they were posted to (§8.5, §8.8), and
+    /// say how many. A driver calls this for as long as it has a session. A copy that its space
+    /// has to keep for now is asked about again.
+    pub async fn burn_copies(&self) -> Result<usize> {
+        let waiting = self
+            .endpoint
+            .run(|ctx| ctx.tx.scan::<MessageRef>(BURNS, &[]))
+            .await?;
+        let mut burned = 0;
+        for (key, copy) in waiting {
+            let asked = match self.endpoint.request_burn(copy).await {
+                Ok(request) => self.burn(request).await.map(drop),
+                Err(error) => Err(error),
+            };
+            match asked.map_err(|error| (crate::receive::item_error(&error), error)) {
+                Ok(()) => burned += 1,
+                Err((true, error))
+                    if matches!(
+                        error.outcome(),
+                        Outcome::NotFound | Outcome::PolicyDenied | Outcome::TargetBurned
+                    ) =>
+                {
+                    tracing::debug!(outcome = %error.outcome(), "a copy is not this device's to burn");
+                }
+                // One space's refusal does not keep the copies in the others.
+                Err((true, error)) => {
+                    tracing::debug!(outcome = %error.outcome(), "a copy of a burned message stays for now");
+                    continue;
+                }
+                Err((false, error)) => return Err(error),
+            }
+            self.endpoint
+                .run(move |ctx| ctx.tx.delete(BURNS, &key))
+                .await?;
+        }
+        Ok(burned)
+    }
+}
+
 /// Traverse on disk so an adversarial derivative graph cannot exhaust the stack or memory.
 pub(crate) fn burn_sources(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
     const WORK: &str = "derivative-burn-work";
@@ -1182,6 +1909,47 @@ pub(crate) fn burn_sources(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
 
 /// A queued export is checked again immediately before it is encrypted or transmitted.
 pub(crate) fn send_check(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
+    if let Payload::Control(ControlPayload::Domain { name, body }) = payload
+        && name == CONSENT_CONTROL
+    {
+        // Written while this device was away, and withdrawn from another meanwhile. With the same
+        // generation it goes out and loses the race for it, which its author is told.
+        let next: rtk_policy::ConsentProjection = rtk_codec::from_slice(body)?;
+        let key = rtk_codec::to_vec(&(next.space, next.principal))?;
+        let held: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
+        let Some(held) = held.filter(|held| next.cg > held.cg) else {
+            return Ok(());
+        };
+        if widens(&next, &held) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if restores(ctx, &next, &held)? {
+            // What else it takes back still goes out, without the bridge.
+            let thread = crate::space::load(ctx.tx, next.space)?.main_thread;
+            carry_lost_tightening(ctx, thread, body)?;
+            return Err(Outcome::PolicyDenied.into());
+        }
+        return Ok(());
+    }
+    if let Payload::Control(ControlPayload::Domain { name, body }) = payload
+        && name == WIDENING_CONTROL
+    {
+        // Whoever joined after a withdrawal does not know of it, and could not refuse this one.
+        let Widening {
+            projection,
+            decision,
+        } = rtk_codec::from_slice(body)?;
+        let key = rtk_codec::to_vec(&(projection.space, projection.principal))?;
+        let held: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
+        return match decision.statement.body {
+            ControllerStatementBody::DerivativeLoosen { base, .. }
+                if held.as_ref().is_some_and(|held| held.cg == base) =>
+            {
+                Ok(())
+            }
+            _ => Err(Outcome::PolicyDenied.into()),
+        };
+    }
     let Payload::External(value) = payload else {
         return Ok(());
     };
@@ -1189,7 +1957,8 @@ pub(crate) fn send_check(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
         return Ok(());
     }
     let content: DerivedContent = rtk_codec::from_slice(&value.content)?;
-    let plan = &content.manifest.statement.selection;
+    let full = full_statement(ctx, &content)?.statement;
+    let plan = &full.selection;
     let source = plan.sources.first().ok_or(Outcome::Malformed)?.space;
     let new_fork = ctx
         .tx
@@ -1200,7 +1969,7 @@ pub(crate) fn send_check(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
         .as_ref()
         == Some(plan);
     let (payloads, current) = prepare(ctx, plan, true, new_fork)?;
-    let old = &content.manifest.statement;
+    let old = &full;
     if current.source_policy != old.source_policy
         || current.destination_policy != old.destination_policy
         || current.host_operated != old.host_operated
@@ -1280,6 +2049,7 @@ fn author_consent_at(
     kind: rtk_policy::DerivativeKind,
     within_space: bool,
 ) -> Result<()> {
+    let author = crate::reshare::decides(body, author)?;
     let record = crate::space::load(ctx.tx, reference.space)?;
     let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
@@ -1338,6 +2108,7 @@ pub(crate) fn quote_consent(
     if body.derivative_policy.quote == DerivativeValue::Deny {
         return Err(Outcome::QuoteDeniedByAuthor.into());
     }
+    let author = crate::reshare::decides(body, author)?;
     let record = crate::space::load(ctx.tx, reference.space)?;
     let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
         .ok_or(Outcome::NotFound)?;
@@ -1351,11 +2122,7 @@ pub(crate) fn quote_consent(
         CONSENT,
         &rtk_codec::to_vec(&(reference.space, author))?,
     )? {
-        if ctx
-            .now
-            .checked_since(projection.published_at)
-            .is_none_or(|age| age > rtk_types::defaults::CONSENT_FRESHNESS)
-        {
+        if !projection.is_fresh(ctx.now, rtk_types::defaults::CONSENT_FRESHNESS) {
             return Err(Outcome::PolicyStaleSyncRequired.into());
         }
         if projection.value == DerivativeValue::Deny {

@@ -1,32 +1,18 @@
 #![cfg(feature = "email")]
 #[cfg(feature = "openpgp")]
+#[path = "support/mail.rs"]
+mod mail;
+#[cfg(feature = "openpgp")]
 #[test]
 fn protected_email_hides_subject_filenames_and_mime_structure() {
     use pgp::{
-        composed::EncryptionCaps,
-        composed::{KeyType, Message, SecretKeyParamsBuilder, SubkeyParamsBuilder},
-        crypto::ecc_curve::ECCCurve,
+        composed::Message,
         types::{KeyDetails, Password},
     };
     let mut rng = rtk_crypto::SeededRng::from_u64(7);
-    let secret = SecretKeyParamsBuilder::default()
-        .key_type(KeyType::Ed25519Legacy)
-        .can_certify(true)
-        .can_sign(true)
-        .primary_user_id("Human <human@example.test>".into())
-        .subkey(
-            SubkeyParamsBuilder::default()
-                .key_type(KeyType::ECDH(ECCCurve::Curve25519Legacy))
-                .can_encrypt(EncryptionCaps::All)
-                .build()
-                .unwrap(),
-        )
-        .build()
-        .unwrap()
-        .generate(&mut rng)
-        .unwrap();
+    let secret = mail::recipient(&mut rng);
     let public = secret.to_public_key();
-    let now = rtk_types::Timestamp::from_millis(1000);
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
     let key = rtk_bridges::email::BoundEncryptionKey::parse(
         &public.to_armored_string(Default::default()).unwrap(),
         public.public_subkeys[0].key.fingerprint().as_bytes(),
@@ -65,7 +51,30 @@ fn protected_email_hides_subject_filenames_and_mime_structure() {
     let clear = String::from_utf8(decrypted.as_data_vec().unwrap()).unwrap();
     assert!(clear.contains("plan.pdf"));
     assert!(clear.contains(&data_encoding::BASE64.encode(b"Q3 plan")));
-    assert!(clear.contains("protected-headers=\"v1\""));
+    use mailparse::MailHeaderMap;
+    let payload = mailparse::parse_mail(clear.as_bytes()).unwrap();
+    assert_eq!(payload.ctype.params["hp"], "cipher");
+    assert_eq!(
+        payload.headers.get_first_value("Subject").unwrap(),
+        "Q3 plan"
+    );
+    assert_eq!(
+        payload.headers.get_all_values("HP-Outer"),
+        [
+            "From: bridge@example.test".to_owned(),
+            "To: human@example.test".into(),
+            "Date: Thu, 9 Oct 2026 00:00:00 +0000".into(),
+            "Subject: Encrypted message".into(),
+            format!("Message-ID: <{}@ratatoskr.invalid>", mail.thread().id())
+        ]
+    );
+    assert!(!wire.contains("HP-Outer:"));
+    assert_eq!(payload.subparts[0].get_body().unwrap(), "inner text");
+    assert_eq!(
+        payload.subparts[1].get_body_raw().unwrap(),
+        b"private attachment"
+    );
+
     let signer = rtk_bridges::email::BoundEmailSigner::parse(
         &public.to_armored_string(Default::default()).unwrap(),
         public.primary_key.fingerprint().as_bytes().to_vec(),
@@ -105,7 +114,7 @@ fn protected_email_hides_subject_filenames_and_mime_structure() {
     );
     let verified = rtk_bridges::email::ReceivedMail::parse(signed_mail.as_bytes())
         .unwrap()
-        .verify(signed_mail.as_bytes(), &signer, now)
+        .verify(signed_mail.as_bytes(), &signer, "bridge@example.test", now)
         .unwrap();
     assert_eq!(verified.text, "signed content");
     assert!(
@@ -120,8 +129,8 @@ fn protected_email_hides_subject_filenames_and_mime_structure() {
         "bridge@example.test",
         "human@example.test",
         "Thu, 9 Oct 2026 00:00:00 +0000",
-        "Reply",
-        "reply text",
+        &"Reply ü🎵 ".repeat(24),
+        &"reply text".repeat(200),
         &[],
         &key,
         now,
@@ -138,6 +147,35 @@ fn protected_email_hides_subject_filenames_and_mime_structure() {
         "References: <{}@ratatoskr.invalid>\r\n",
         mail.thread().id()
     )));
+    let armor = headers.split_once("-----BEGIN PGP MESSAGE-----").unwrap().1;
+    let armor = format!("-----BEGIN PGP MESSAGE-----{armor}");
+    let (message, _) = Message::from_armor(std::io::BufReader::new(armor.as_bytes())).unwrap();
+    let mut decrypted = message.decrypt(&Password::empty(), &secret).unwrap();
+    let clear = decrypted.as_data_vec().unwrap();
+    for line in std::str::from_utf8(&clear)
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains("=?UTF-8?B?"))
+    {
+        assert!(line.len() <= 76, "encoded Subject line {line}");
+    }
+    let payload = mailparse::parse_mail(&clear).unwrap();
+    assert_eq!(
+        payload.headers.get_first_value("Subject").unwrap(),
+        "Reply ü🎵 ".repeat(24)
+    );
+    assert_eq!(
+        payload.subparts[0].get_body().unwrap(),
+        "reply text".repeat(200)
+    );
+    let copies = payload.headers.get_all_values("HP-Outer");
+    assert_eq!(copies.len(), 7);
+    for name in ["In-Reply-To", "References"] {
+        assert!(copies.contains(&format!(
+            "{name}: <{}@ratatoskr.invalid>",
+            mail.thread().id()
+        )));
+    }
     assert_ne!(reply.thread().id(), mail.thread().id());
     assert_eq!(
         rtk_bridges::email::EVIDENCE,
@@ -187,5 +225,207 @@ proptest::proptest! {
     #[test]
     fn malformed_mail_never_panics(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(),0..8192)) {
         let _=rtk_bridges::email::ReceivedMail::parse(&bytes);
+    }
+}
+
+/// Relay-sealed mail goes only to the encryption subkey of the certificate a live mail-encryption
+/// binding names; a certificate the binding does not name is refused whoever supplies it.
+#[cfg(feature = "openpgp")]
+#[test]
+fn only_the_certificate_a_mail_encryption_binding_names_gives_its_encryption_key() {
+    use pgp::types::KeyDetails;
+    let mut rng = rtk_crypto::SeededRng::from_u64(11);
+    let bound = mail::recipient(&mut rng).to_public_key();
+    let other = mail::recipient(&mut rng).to_public_key();
+    let primary = bound.primary_key.fingerprint().as_bytes().to_vec();
+    let principal = rtk_types::PrincipalId::from_bytes([3; 16]);
+    let binding = rtk_sdk::MailEncryptionBinding {
+        principal,
+        fingerprint: rtk_proto::KeyMaterial::OpenPgp {
+            fingerprint: primary.clone(),
+            primary,
+        }
+        .id()
+        .unwrap()
+        .0
+        .to_vec(),
+        expires_at: Some(rtk_types::Timestamp::from_millis(10_000)),
+    };
+    let key = rtk_bridges::email::BoundEncryptionKey::from_binding(
+        &bound.to_armored_string(Default::default()).unwrap(),
+        &binding,
+        rtk_types::Timestamp::from_millis(5_000),
+    )
+    .unwrap();
+    assert_eq!(key.principal, principal);
+    assert_eq!(key.valid_until, rtk_types::Timestamp::from_millis(10_000));
+    for (certificate, binding) in [
+        (&other, binding.clone()),
+        (
+            &bound,
+            rtk_sdk::MailEncryptionBinding {
+                fingerprint: vec![9; 32],
+                ..binding.clone()
+            },
+        ),
+    ] {
+        assert_eq!(
+            rtk_bridges::email::BoundEncryptionKey::from_binding(
+                &certificate.to_armored_string(Default::default()).unwrap(),
+                &binding,
+                rtk_types::Timestamp::from_millis(5_000),
+            )
+            .err()
+            .map(|error| rtk_types::HasOutcome::outcome(&error)),
+            Some(rtk_types::Outcome::SignatureInvalid)
+        );
+    }
+}
+
+/// Review MINOR-2 (PRD §17.6): an encryption subkey its holder revoked, listed before the current
+/// one, never decides where relay-sealed mail goes: the current subkey does.
+#[cfg(feature = "openpgp")]
+#[test]
+fn a_revoked_encryption_subkey_listed_first_gives_way_to_the_current_one() {
+    use pgp::{
+        packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData},
+        types::{KeyDetails, Password, Timestamp},
+    };
+    let mut rng = rtk_crypto::SeededRng::from_u64(12);
+    let secret = mail::recipient_with_two_encryption_subkeys(&mut rng);
+    let mut public = secret.to_public_key();
+    let mut config = SignatureConfig::from_key(
+        &mut rng,
+        &secret.primary_key,
+        SignatureType::SubkeyRevocation,
+    )
+    .unwrap();
+    config.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            secret.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+    ];
+    let revocation = config
+        .sign_subkey_binding(
+            &secret.primary_key,
+            secret.primary_key.public_key(),
+            &Password::empty(),
+            &public.public_subkeys[0].key,
+        )
+        .unwrap();
+    public.public_subkeys[0].signatures.push(revocation);
+    let primary = public.primary_key.fingerprint().as_bytes().to_vec();
+    let binding = rtk_sdk::MailEncryptionBinding {
+        principal: rtk_types::PrincipalId::from_bytes([4; 16]),
+        fingerprint: rtk_proto::KeyMaterial::OpenPgp {
+            fingerprint: primary.clone(),
+            primary,
+        }
+        .id()
+        .unwrap()
+        .0
+        .to_vec(),
+        expires_at: Some(rtk_types::Timestamp::from_millis(10_000)),
+    };
+    let key = rtk_bridges::email::BoundEncryptionKey::from_binding(
+        &public.to_armored_string(Default::default()).unwrap(),
+        &binding,
+        rtk_types::Timestamp::from_millis(5_000),
+    );
+    assert!(
+        key.is_ok(),
+        "{:?}",
+        key.err()
+            .map(|error| rtk_types::HasOutcome::outcome(&error))
+    );
+}
+
+/// PRD §17.6, §4.11: mail is encrypted only to X25519 subkeys and RSA ones of at least 3072 bits,
+/// the floor signing keys have. An ECDH key on a NIST
+/// curve or an X448 key would put each message's secrets through
+/// `crypto-bigint` 0.5 (RUSTSEC-2026-0387), so a certificate that offers nothing else is refused,
+/// and one that also offers an accepted key is served with that one, whichever is newer.
+#[cfg(feature = "openpgp")]
+#[test]
+fn mail_is_encrypted_only_to_keys_on_the_encryption_list() {
+    use pgp::{composed::KeyType, crypto::ecc_curve::ECCCurve, types::KeyDetails};
+    let now = rtk_types::Timestamp::from_millis(5_000);
+    let expires_at = rtk_types::Timestamp::from_millis(10_000);
+    let principal = rtk_types::PrincipalId::from_bytes([5; 16]);
+    let mut rng = rtk_crypto::SeededRng::from_u64(13);
+    // What the binding of a certificate gives, and what naming its last subkey outright gives.
+    let mut keys = |subkeys: Vec<KeyType>| {
+        let certificate = mail::recipient_with(&mut rng, subkeys).to_public_key();
+        let armored = certificate.to_armored_string(Default::default()).unwrap();
+        let primary = certificate.primary_key.fingerprint().as_bytes().to_vec();
+        let binding = rtk_sdk::MailEncryptionBinding {
+            principal,
+            fingerprint: rtk_proto::KeyMaterial::OpenPgp {
+                fingerprint: primary.clone(),
+                primary,
+            }
+            .id()
+            .unwrap()
+            .0
+            .to_vec(),
+            expires_at: Some(expires_at),
+        };
+        let subkeys: Vec<Vec<u8>> = certificate
+            .public_subkeys
+            .iter()
+            .map(|subkey| subkey.key.fingerprint().as_bytes().to_vec())
+            .collect();
+        let outcome = |key: rtk_bridges::Result<rtk_bridges::email::BoundEncryptionKey>| {
+            key.map(|_| ())
+                .map_err(|error| rtk_types::HasOutcome::outcome(&error))
+        };
+        let bound = rtk_bridges::email::BoundEncryptionKey::from_binding(&armored, &binding, now);
+        let named = rtk_bridges::email::BoundEncryptionKey::parse(
+            &armored,
+            subkeys.last().unwrap(),
+            principal,
+            expires_at,
+        );
+        let chosen = rtk_crypto::OpenPgpCert::from_armored(&armored)
+            .unwrap()
+            .encryption_subkey(std::time::UNIX_EPOCH)
+            .map(|(fingerprint, _)| subkeys.iter().position(|key| *key == fingerprint));
+        (outcome(bound), outcome(named), chosen)
+    };
+    let refused = Err(rtk_types::Outcome::PolicyDenied);
+    for refused_key in [
+        KeyType::ECDH(ECCCurve::P256),
+        KeyType::ECDH(ECCCurve::P384),
+        KeyType::ECDH(ECCCurve::P521),
+        KeyType::X448,
+        KeyType::Rsa(2048),
+    ] {
+        assert_eq!(
+            keys(vec![refused_key.clone()]),
+            (
+                refused.clone(),
+                refused.clone(),
+                Err(rtk_crypto::CryptoError::UnsupportedAlgorithm)
+            ),
+            "{refused_key:?}"
+        );
+        assert_eq!(
+            keys(vec![KeyType::X25519, refused_key.clone()]),
+            (Ok(()), refused.clone(), Ok(Some(0))),
+            "{refused_key:?} beside X25519"
+        );
+    }
+    for accepted in [
+        KeyType::ECDH(ECCCurve::Curve25519Legacy),
+        KeyType::X25519,
+        KeyType::Rsa(3072),
+    ] {
+        assert_eq!(
+            keys(vec![accepted.clone()]),
+            (Ok(()), Ok(()), Ok(Some(0))),
+            "{accepted:?}"
+        );
     }
 }

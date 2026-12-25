@@ -42,6 +42,7 @@ pub(crate) struct Txn<'s> {
     preflights: BTreeMap<[u8; 32], Option<Preflight>>,
     pending: BTreeMap<SecretHandleId, Option<PendingImport>>,
     open_releases: BTreeMap<ReleaseId, Option<OpenRelease>>,
+    authority: BTreeMap<SecretHandleId, Option<AuthorityWatch>>,
     ledger: Vec<Signed<UseLedgerEntry>>,
     /// V authorizations the staged transitions need besides the anchored commit itself
     /// (registrations, activations, release commits), redeemed against the staged V state.
@@ -106,6 +107,7 @@ impl<'s> Txn<'s> {
             preflights: BTreeMap::new(),
             pending: BTreeMap::new(),
             open_releases: BTreeMap::new(),
+            authority: BTreeMap::new(),
             ledger: Vec::new(),
             verifier: None,
         }
@@ -136,6 +138,15 @@ impl<'s> Txn<'s> {
         cells,
         CellId,
         CellRecord
+    );
+    keyed!(
+        authority_watch,
+        authority_watch_mut,
+        put_authority_watch,
+        remove_authority_watch,
+        authority,
+        SecretHandleId,
+        AuthorityWatch
     );
     keyed!(
         attempt,
@@ -209,6 +220,28 @@ impl<'s> Txn<'s> {
         (releases, registry.ledgers_mut())
     }
 
+    /// How many AF5 targets the monitor lists at `now`, as staged, for handles other than
+    /// `except`: only a live credential's count, so a revoked, burned or expired one frees its
+    /// targets in the same transaction that ends it.
+    pub(crate) fn watched_targets(
+        &self,
+        except: &SecretHandleId,
+        now: rtk_types::Timestamp,
+    ) -> usize {
+        let mut watched: BTreeSet<&SecretHandleId> = self.base.authority.keys().collect();
+        watched.extend(self.authority.keys());
+        watched
+            .into_iter()
+            .filter(|id| *id != except)
+            .filter(|id| {
+                self.handle(id)
+                    .is_some_and(|record| crate::authority::monitored(record, now))
+            })
+            .filter_map(|id| self.authority_watch(id))
+            .map(|watch| watch.targets.len())
+            .sum()
+    }
+
     /// Every handle as staged.
     pub(crate) fn handle_ids(&self) -> BTreeSet<SecretHandleId> {
         let mut ids: BTreeSet<_> = self.base.handles.keys().copied().collect();
@@ -253,6 +286,7 @@ impl<'s> Txn<'s> {
             preflights: self.preflights,
             pending: self.pending,
             open_releases: self.open_releases,
+            authority: self.authority,
             ledger: self.ledger,
             verifier: self.verifier,
         }
@@ -275,6 +309,7 @@ pub(crate) struct Changes {
     preflights: BTreeMap<[u8; 32], Option<Preflight>>,
     pending: BTreeMap<SecretHandleId, Option<PendingImport>>,
     open_releases: BTreeMap<ReleaseId, Option<OpenRelease>>,
+    authority: BTreeMap<SecretHandleId, Option<AuthorityWatch>>,
     ledger: Vec<Signed<UseLedgerEntry>>,
     verifier: Option<VerifierState>,
 }
@@ -295,6 +330,7 @@ impl Changes {
             && self.preflights.is_empty()
             && self.pending.is_empty()
             && self.open_releases.is_empty()
+            && self.authority.is_empty()
             && self.ledger.is_empty()
             && self.verifier.is_none()
     }
@@ -321,6 +357,7 @@ mod key {
     pub(super) const PENDING: &str = "pending/";
     pub(super) const LEDGER: &str = "ledger/";
     pub(super) const OPEN_RELEASE: &str = "open-release/";
+    pub(super) const AUTHORITY: &str = "authority/";
 }
 
 /// A sealed, anchored commit ready to write.
@@ -594,6 +631,9 @@ impl Durable {
                     state
                         .open_releases
                         .insert(ReleaseId(parse_hex(id)?), unseal(keys, name, sealed)?);
+                } else if let Some(id) = local.strip_prefix(key::AUTHORITY) {
+                    let id = SecretHandleId::from_bytes(parse_hex(id)?);
+                    state.authority.insert(id, unseal(keys, name, sealed)?);
                 } else if let Some(seq) = local.strip_prefix(key::LEDGER) {
                     let seq =
                         u64::from_str_radix(seq, 16).map_err(|_| Error::malformed("record key"))?;
@@ -612,13 +652,16 @@ impl Durable {
         &self,
         keys: &CustodianKeys,
         changes: Changes,
+        seeds: Option<Vec<u8>>,
         counter: u64,
         rng: &mut dyn Rng,
     ) -> Result<Option<PendingCommit>> {
         if changes.is_empty() {
             return Ok(None);
         }
-        self.prepare(keys, changes, None, counter, rng).map(Some)
+        let mut pending = self.prepare(keys, changes, None, counter, rng)?;
+        pending.prepared.write.seeds = seeds;
+        Ok(Some(pending))
     }
 
     /// Fence off the previous holder: compare-and-set the head's fencing token from the value
@@ -710,6 +753,9 @@ impl Durable {
             key::OPEN_RELEASE,
             |id: &ReleaseId| hex(&id.0)
         );
+        keyed!(authority, key::AUTHORITY, |id: &SecretHandleId| hex(
+            id.as_bytes()
+        ));
         for entry in &changes.ledger {
             let name = keys.record_key(&format!("{}{:016x}", key::LEDGER, entry.statement.seq));
             let sealed = seal(keys, &name, entry, rng)?;
@@ -826,6 +872,7 @@ impl Durable {
         apply(&mut state.preflights, changes.preflights);
         apply(&mut state.pending, changes.pending);
         apply(&mut state.open_releases, changes.open_releases);
+        apply(&mut state.authority, changes.authority);
         for entry in changes.ledger {
             state.ledger.insert(entry.statement.seq, entry);
         }

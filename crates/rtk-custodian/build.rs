@@ -22,6 +22,20 @@ struct Schema {
     reflection: String,
     leaks: String,
     operations: Vec<Operation>,
+    #[serde(default)]
+    authority: Option<Authority>,
+}
+
+/// The issuer-side authority types the adapter declares enumerable, and how to list them
+/// (§7.11 AF5): a `GET` of `path` at the pinned origin with the credential, answering a JSON
+/// object whose `list` array holds objects identified by `id`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Authority {
+    types: Vec<String>,
+    path: String,
+    list: String,
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -146,6 +160,7 @@ fn main() {
         "../rtk-secrets/src",
         "../rtk-net/src",
         "../rtk-ipc/src",
+        "../rtk-webhooks/src",
     ] {
         files(Path::new(dir), &mut sources);
     }
@@ -234,6 +249,28 @@ fn validate(s: &Schema, path: &Path) {
     }
     if s.operations.is_empty() {
         fail(path, "an adapter declares at least one operation");
+    }
+    if let Some(a) = &s.authority {
+        if !matches!(s.kind.as_str(), "http" | "protocol")
+            || !matches!(s.placement.kind.as_str(), "header" | "basic")
+        {
+            fail(
+                path,
+                "only an HTTP credential placed in a header lists issuer authority",
+            );
+        }
+        if a.types.is_empty() || a.types.iter().any(|t| !ident_ok(t)) {
+            fail(path, "an authority listing names its enumerable types");
+        }
+        if !a.path.starts_with('/') || a.path.contains(['{', '?', '#', '\\']) {
+            fail(path, "an authority listing fixes an absolute path");
+        }
+        if a.list.is_empty() || a.id.is_empty() {
+            fail(
+                path,
+                "an authority listing names its array and identifier fields",
+            );
+        }
     }
     let mut names = std::collections::BTreeSet::new();
     for op in &s.operations {
@@ -575,6 +612,22 @@ fn generate(s: &Schema) -> String {
     );
     let _ = writeln!(o, "        reflection: {},", lit(&s.reflection));
     let _ = writeln!(o, "        leaks: {},", lit(&s.leaks));
+    match &s.authority {
+        Some(a) => {
+            let types: Vec<String> = a.types.iter().map(|t| lit(t)).collect();
+            let _ = writeln!(
+                o,
+                "        authority: Some(AuthorityListing {{ types: &[{}], path: {}, list: {}, id: {} }}),",
+                types.join(", "),
+                lit(&a.path),
+                lit(&a.list),
+                lit(&a.id)
+            );
+        }
+        None => {
+            let _ = writeln!(o, "        authority: None,");
+        }
+    }
     let _ = writeln!(o, "        operations: &[");
     for op in &s.operations {
         let _ = writeln!(o, "            OperationManifest {{");

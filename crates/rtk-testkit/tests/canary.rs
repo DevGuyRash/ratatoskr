@@ -1,7 +1,10 @@
 use std::io::{self, Read};
 
 use proptest::prelude::*;
-use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
+use rand_chacha::{
+    ChaCha20Rng,
+    rand_core::{CryptoRng, RngCore, SeedableRng},
+};
 use rtk_testkit::canary::{Canary, CanaryId, CanaryScanner, Encoding};
 use rtk_types::HasOutcome;
 
@@ -41,6 +44,47 @@ fn scans_stored_bytes_logs_and_outputs_without_disclosing_the_canary() {
             .to_string(),
         "target-unavailable"
     );
+}
+
+/// Draws the bytes it was given, one after another.
+struct Scripted(std::vec::IntoIter<u8>);
+
+impl RngCore for Scripted {
+    fn next_u32(&mut self) -> u32 {
+        rand_chacha::rand_core::impls::next_u32_via_fill(self)
+    }
+    fn next_u64(&mut self) -> u64 {
+        rand_chacha::rand_core::impls::next_u64_via_fill(self)
+    }
+    fn fill_bytes(&mut self, to: &mut [u8]) {
+        to.fill_with(|| self.0.next().unwrap());
+    }
+    fn try_fill_bytes(&mut self, to: &mut [u8]) -> Result<(), rand_chacha::rand_core::Error> {
+        self.fill_bytes(to);
+        Ok(())
+    }
+}
+
+impl CryptoRng for Scripted {}
+
+#[test]
+fn a_value_that_counts_up_or_down_is_drawn_again() {
+    let plain = [0x5a; 32];
+    let with = |run: [u8; 4]| {
+        let mut value = plain;
+        value[7..11].copy_from_slice(&run);
+        value
+    };
+    // `1abcdef1`, `54321` with a zero after it, and one that only comes close.
+    let refused = [
+        with([0x1a, 0xbc, 0xde, 0xf1]),
+        with([0x54, 0x32, 0x10, 0x5a]),
+    ];
+    let close = with([0x1a, 0xbc, 0xde, 0x01]);
+    let drawn = [refused[0], refused[1], close].concat();
+    let canary = Canary::generate(&mut Scripted(drawn.into_iter()));
+    let expected: String = close.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(canary.value(), expected.as_bytes());
 }
 
 #[test]
@@ -172,8 +216,17 @@ fn directory_scans_fail_closed_on_unreadable_entries_and_symlinks() {
     for path in [&file, dir.path()] {
         let permissions = std::fs::metadata(path).unwrap().permissions();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = if path == dir.path() {
+            std::fs::read_dir(path).is_ok() && std::fs::File::open(&file).is_ok()
+        } else {
+            std::fs::File::open(path).is_ok()
+        };
         let result = scanner.scan_dir(dir.path());
         std::fs::set_permissions(path, permissions).unwrap();
+        if readable {
+            assert_eq!(result.unwrap().len(), 1);
+            continue;
+        }
         assert_eq!(
             result.unwrap_err().outcome().to_string(),
             "target-unavailable"
@@ -263,4 +316,42 @@ proptest! {
         prop_assert!(leaks.iter().any(|leak| leak.offset == 0));
         prop_assert_eq!(scanner.scan_reader(Pieces {bytes: encoded.as_bytes(), size}).unwrap(), leaks);
     }
+}
+
+#[test]
+fn padded_and_interior_patterns_report_each_match_once_per_canary() {
+    let scanner = CanaryScanner::new([
+        Canary::new(b"abcdefg".to_vec()).unwrap(),
+        Canary::new(b"abcdefg".to_vec()).unwrap(),
+    ])
+    .unwrap();
+    let bytes = b"YWJjZGVmZw== YWJjZGVmZw==";
+    let found = scanner.scan(bytes);
+    assert_eq!(
+        found
+            .iter()
+            .map(|leak| (leak.offset, leak.canary.0, leak.encoding))
+            .collect::<Vec<_>>(),
+        [
+            (0, 0, Encoding::Base64),
+            (0, 1, Encoding::Base64),
+            (13, 0, Encoding::Base64),
+            (13, 1, Encoding::Base64)
+        ]
+    );
+    assert_eq!(
+        scanner.scan_reader(Pieces { bytes, size: 1 }).unwrap(),
+        found
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("capture"), bytes).unwrap();
+    assert_eq!(
+        scanner
+            .scan_dir(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|(_, leak)| leak)
+            .collect::<Vec<_>>(),
+        found
+    );
 }

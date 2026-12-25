@@ -276,7 +276,7 @@ fn decode<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> StoreResu
     rtk_codec::from_slice(bytes).map_err(|e| StoreError::Invalid(e.to_string()))
 }
 /// Domain application only. The protocol owns chain verification, progress and transactions.
-fn apply_entry<'a, T: ApplyTxn>(
+pub(crate) fn apply_entry<'a, T: ApplyTxn>(
     kind: JournalKind,
     tx: &'a mut T,
     entry: &'a JournalEntry,
@@ -374,7 +374,7 @@ impl SqliteHarnessStore {
         let file = tempfile::NamedTempFile::new().map_err(storage_io)?;
         rusqlite::Connection::open(self.directory.path().join("primary.db"))
             .map_err(storage_io)?
-            .backup("main", file.path(), None)
+            .backup("main", file.path(), None::<fn(rusqlite::backup::Progress)>)
             .map_err(storage_io)?;
         Ok(Backup { file })
     }
@@ -568,13 +568,14 @@ impl SqliteHarnessStore {
                 ))?;
             }
         }
-        self.runtime.block_on(rtk_store::mark_evidence_gaps(
-            &self.primary,
-            &MemoryJournal::new(self.evidence.clone()),
-            self.space()?,
-            input.witnessed_at,
-            input.evidence_witness,
-        ))?;
+        if matches!(&decision, RestoreDecision::FailClosed { evidence_gaps, .. } if !evidence_gaps.is_empty())
+        {
+            self.runtime.block_on(rtk_store::mark_evidence_gaps(
+                &self.primary,
+                self.space()?,
+                input.witnessed_at,
+            ))?;
+        }
         self.serving = decision == RestoreDecision::Serve;
         Ok(decision)
     }
@@ -727,10 +728,20 @@ impl SqliteHarnessStore {
                     encode(&(count + 1))?,
                 )
                 .await?;
-                tx.put_dedup(dedup, vec![1]).await?;
+                tx.put_dedup(dedup, encode(&now)?).await?;
             }
             tx.commit().await?;
             Ok(first)
+        })
+    }
+    pub(crate) fn e1_committed_at(&self, request: RequestId) -> Result<Timestamp, Error> {
+        self.runtime.block_on(async {
+            let mut tx = self.primary.sequenced(self.space()?, self.lease).await?;
+            let bytes = tx
+                .get_dedup(key(request.as_bytes()))
+                .await?
+                .ok_or(Error::Malformed)?;
+            Ok(decode(&bytes)?)
         })
     }
     pub fn e1_count(&self) -> Result<usize, Error> {

@@ -17,7 +17,7 @@ use crate::sign::{Statement, classes, tagged_digest};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Admitter {
-    /// A device already in the principal's set.
+    /// An existing device, including a first agent device's approving human (§4.2).
     Device(DeviceId),
     /// The principal's recovery signer.
     RecoverySigner(PrincipalId),
@@ -54,6 +54,46 @@ impl Statement for DeviceCertificate {
     }
 }
 
+/// Authority confirmation of the approving key for an agent's first certificate (§4.2).
+/// The digest covers the approving device's signed certificate, including both device IDs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SponsoredAdmission {
+    pub org: OrgId,
+    pub kind: PrincipalKind,
+    pub signer: VerifyingKey,
+    pub confirmed_at: Timestamp,
+    pub certificate_digest: [u8; 32],
+}
+
+impl SponsoredAdmission {
+    /// Bind the exact signature as well as the admitted device and key.
+    pub fn new(
+        org: OrgId,
+        kind: PrincipalKind,
+        signer: VerifyingKey,
+        confirmed_at: Timestamp,
+        certificate: &crate::Signed<DeviceCertificate>,
+    ) -> Result<Self, ProtoError> {
+        certificate.verify(&signer)?;
+        Ok(Self {
+            org,
+            kind,
+            signer,
+            confirmed_at,
+            certificate_digest: tagged_digest(
+                "ratatoskr.authority.device-certificate",
+                certificate,
+            )?,
+        })
+    }
+}
+
+impl Statement for SponsoredAdmission {
+    fn statement_class(&self) -> StatementClass {
+        classes::SPONSORED_ADMISSION
+    }
+}
+
 /// A custodian key certified by its device (§4.1, §7.11), published in KT with its class.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustodianKeyCertificate {
@@ -87,7 +127,7 @@ pub enum PrincipalKind {
     ExtensionHost,
 }
 
-/// Key material that can play the controller or recovery-signer role (§4.11).
+/// Key material an external-key role binding can name (§4.11).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum KeyMaterial {
@@ -115,6 +155,13 @@ pub enum KeyMaterial {
         /// The COSE public key.
         #[serde(with = "serde_bytes")]
         cose_key: Vec<u8>,
+    },
+    /// An S/MIME signing key, by its DER `SubjectPublicKeyInfo`: the key and not the certificate
+    /// around it, which its issuer renews. It can sign inbound mail (§17.6) and nothing else.
+    X509 {
+        /// The `SubjectPublicKeyInfo`.
+        #[serde(with = "serde_bytes")]
+        spki: Vec<u8>,
     },
 }
 
@@ -245,7 +292,7 @@ impl Statement for PrincipalCredential {
 pub struct KeyPackageRef(pub [u8; 32]);
 
 /// Join-consent (§4.3): signed by the invitee's endpoint before any commit or Welcome exists.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct JoinConsent {
     /// The space.
     pub space: SpaceId,
@@ -255,6 +302,35 @@ pub struct JoinConsent {
     pub inviter_principal: PrincipalId,
     /// When the consent lapses.
     pub expiry: Timestamp,
+    /// What the invitee answers, when it came by a join link: the digest of the link's
+    /// declaration and its own redemption (§13.8). It consents to that link's guest role, so an
+    /// Add that shows no redemption, or another one, is not what it consented to. A consent to an
+    /// ordinary invitation keeps the encoding consents had before links existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redemption: Option<[u8; 32]>,
+}
+
+impl<'de> Deserialize<'de> for JoinConsent {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            space: SpaceId,
+            key_package_ref: KeyPackageRef,
+            inviter_principal: PrincipalId,
+            expiry: Timestamp,
+            #[serde(default)]
+            redemption: crate::compat::Newer<Option<[u8; 32]>>,
+        }
+        let fields: Fields = crate::compat::fields(deserializer)?;
+        Ok(JoinConsent {
+            space: fields.space,
+            key_package_ref: fields.key_package_ref,
+            inviter_principal: fields.inviter_principal,
+            expiry: fields.expiry,
+            redemption: fields.redemption.0,
+        })
+    }
 }
 
 impl Statement for JoinConsent {

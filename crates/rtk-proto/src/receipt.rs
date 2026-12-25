@@ -3,7 +3,9 @@
 //! signed with a broker key when a broker issues it and a device key otherwise.
 
 use rtk_crypto::StatementClass;
-use rtk_types::{AttemptId, DeviceId, EffectId, LinkId, MessageRef, SecretHandleId, Timestamp};
+use rtk_types::{
+    AttemptId, DeviceId, EffectId, LinkId, MessageRef, SecretHandleId, Timestamp, WakeTier,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::ProtoError;
@@ -150,13 +152,16 @@ pub enum ReceiptSubject {
 }
 
 /// A receipt. Build it with [`Receipt::new`], which enforces the issuer role.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "RawReceipt")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Receipt {
     kind: ReceiptKind,
     subject: ReceiptSubject,
     issuer: Issuer,
     observed_at: Timestamp,
+    /// Omitted where no tier is named, which keeps the encoding receipts had before they could
+    /// name one: a signed or sealed receipt of that time is read and verified as it was written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tier: Option<WakeTier>,
 }
 
 impl Receipt {
@@ -186,7 +191,31 @@ impl Receipt {
             subject,
             issuer,
             observed_at,
+            tier: None,
         })
+    }
+
+    /// Name the wake tier that delivered the message (§17.1: "Receipts report which tier
+    /// delivered"). Only a receipt about a dispatch has one, and the tier C wrapper reports
+    /// `written-to-pty`, never `injected-into-context`: anything else is
+    /// [`ProtoError::WrongIssuer`].
+    pub fn delivered_by(mut self, tier: WakeTier) -> Result<Self, ProtoError> {
+        let allowed = match self.kind {
+            ReceiptKind::DispatchAttempted => true,
+            ReceiptKind::InjectedIntoContext => tier != WakeTier::C,
+            ReceiptKind::WrittenToPty => tier == WakeTier::C,
+            _ => false,
+        };
+        if !allowed {
+            return Err(ProtoError::WrongIssuer);
+        }
+        self.tier = Some(tier);
+        Ok(self)
+    }
+
+    /// The wake tier that delivered the message, where the issuer named one.
+    pub fn tier(&self) -> Option<WakeTier> {
+        self.tier
     }
 
     /// The kind.
@@ -219,18 +248,29 @@ impl Statement for Receipt {
     }
 }
 
-#[derive(Deserialize)]
-struct RawReceipt {
-    kind: ReceiptKind,
-    subject: ReceiptSubject,
-    issuer: Issuer,
-    observed_at: Timestamp,
-}
-
-impl TryFrom<RawReceipt> for Receipt {
-    type Error = ProtoError;
-
-    fn try_from(raw: RawReceipt) -> Result<Self, Self::Error> {
-        Receipt::new(raw.kind, raw.subject, raw.issuer, raw.observed_at)
+impl<'de> Deserialize<'de> for Receipt {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            kind: ReceiptKind,
+            subject: ReceiptSubject,
+            issuer: Issuer,
+            observed_at: Timestamp,
+            #[serde(default)]
+            tier: crate::compat::Newer<Option<WakeTier>>,
+        }
+        let fields: Fields = crate::compat::fields(deserializer)?;
+        Receipt::new(
+            fields.kind,
+            fields.subject,
+            fields.issuer,
+            fields.observed_at,
+        )
+        .and_then(|receipt| match fields.tier.0 {
+            Some(tier) => receipt.delivered_by(tier),
+            None => Ok(receipt),
+        })
+        .map_err(serde::de::Error::custom)
     }
 }

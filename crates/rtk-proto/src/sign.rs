@@ -64,6 +64,9 @@ pub mod classes {
 
     /// The sender-signed public header (§6.3).
     pub const HEADER: StatementClass = StatementClass::new("ratatoskr.header", KeyClass::Device);
+    /// What frames a message in a transparent space (§6.2).
+    pub const CLEAR_FRAME: StatementClass =
+        StatementClass::new("ratatoskr.clear-frame", KeyClass::Device);
     /// Broker delivery annotations (§6.3).
     pub const DELIVERY_ANNOTATION: StatementClass =
         StatementClass::new("ratatoskr.delivery-annotation", KeyClass::Broker);
@@ -108,6 +111,11 @@ pub mod classes {
         "ratatoskr.device-certificate.org",
         KeyClass::IdentityAuthority,
     );
+    /// Authority confirmation of a parent or device-code admission (§4.2).
+    pub const SPONSORED_ADMISSION: StatementClass = StatementClass::new(
+        "ratatoskr.identity.sponsored-admission",
+        KeyClass::IdentityAuthority,
+    );
     /// A custodian key certified by its device (§4.1, §7.11).
     pub const CUSTODIAN_KEY: StatementClass =
         StatementClass::new("ratatoskr.custodian-key", KeyClass::Device);
@@ -135,6 +143,9 @@ pub mod classes {
     /// cell's ephemeral key.
     pub const SECRET_USE: StatementClass =
         StatementClass::new("ratatoskr.secret-use", KeyClass::Session);
+    /// Whose the policy issuer of a secret is (§7.11), signed by its creator's device.
+    pub const SECRET_AUTHORITY: StatementClass =
+        StatementClass::new("ratatoskr.secret-authority", KeyClass::Device);
     /// `consent:narrow` signed by a device key (§12.9).
     pub const CONSENT_NARROW: StatementClass =
         StatementClass::new("ratatoskr.consent.narrow", KeyClass::Device);
@@ -158,6 +169,11 @@ pub mod classes {
         "ratatoskr.controller.derivative-relax",
         KeyClass::Controller,
     );
+    /// The `consent:loosen` of a published derivative decision.
+    pub const CONTROLLER_DERIVATIVE_LOOSEN: StatementClass = StatementClass::new(
+        "ratatoskr.controller.derivative-loosen",
+        KeyClass::Controller,
+    );
     /// An author's bridge opt-in.
     pub const CONTROLLER_BRIDGE_OPT_IN: StatementClass =
         StatementClass::new("ratatoskr.controller.bridge-opt-in", KeyClass::Controller);
@@ -176,12 +192,17 @@ pub mod classes {
     /// A bundle manifest with its freshness stamp (§5.1), signed by the exporting device.
     pub const BUNDLE_MANIFEST: StatementClass =
         StatementClass::new("ratatoskr.bundle", KeyClass::Device);
+    /// An outbound send a bundle carries to the sequencer (§5.1), signed whole by its sending
+    /// device: the stand-in for the frame batch signature that covers a send on the network.
+    pub const BUNDLE_OUTBOUND: StatementClass =
+        StatementClass::new("ratatoskr.bundle.outbound", KeyClass::Device);
     /// A directory card (§13.1).
     pub const CARD: StatementClass = StatementClass::new("ratatoskr.card", KeyClass::Device);
 
     /// Every class above.
     pub const ALL: &[StatementClass] = &[
         HEADER,
+        CLEAR_FRAME,
         DELIVERY_ANNOTATION,
         RECEIPT_BROKER,
         RECEIPT_DEVICE,
@@ -196,6 +217,7 @@ pub mod classes {
         DEVICE_CERTIFICATE,
         DEVICE_CERTIFICATE_RECOVERY,
         DEVICE_CERTIFICATE_ORG,
+        SPONSORED_ADMISSION,
         CUSTODIAN_KEY,
         PRINCIPAL_CREDENTIAL,
         JOIN_CONSENT,
@@ -204,6 +226,7 @@ pub mod classes {
         FRAME_BATCH,
         HTTP_REQUEST,
         SECRET_USE,
+        SECRET_AUTHORITY,
         CONSENT_NARROW,
         CONTROLLER_CONSENT_NARROW,
         CONTROLLER_CONSENT_LOOSEN,
@@ -211,12 +234,14 @@ pub mod classes {
         CONTROLLER_CHANGE,
         CONTROLLER_VETO,
         CONTROLLER_DERIVATIVE_RELAX,
+        CONTROLLER_DERIVATIVE_LOOSEN,
         CONTROLLER_BRIDGE_OPT_IN,
         CONTROLLER_ASK_ANSWER,
         CONTROLLER_REVEAL,
         CONTROLLER_ROLE_BINDING,
         CEREMONY_CONFIRMATION,
         BUNDLE_MANIFEST,
+        BUNDLE_OUTBOUND,
         CARD,
     ];
 }

@@ -290,26 +290,12 @@ fn report_preservation_is_before_burn_authorized_logged_and_disclosed() {
     let target = f.annotation.statement.message_ref();
     let mut r = Reportability::new(target, principal(2));
     let mut policy = report_policy();
-    let mut log = AuditLog::new(Scope::Space(space()));
-    let record = log
-        .prepare(
-            AuditEvent {
-                kind: AuditKind::Declassified,
-                subject: AuditSubject::Message(target),
-                actor: Some(device(2)),
-                at: time(0),
-            },
-            Generation(1),
-            &f.broker,
-        )
-        .unwrap();
-    log.apply(&record, &f.broker_public).unwrap();
+    let intent = report_intent(&f, target, false);
     assert_eq!(
         r.preserve(
             Err(Outcome::PolicyDenied),
             &policy,
-            Some(&record),
-            &f.broker_public,
+            Some(&intent),
             &f.devices
         )
         .unwrap_err()
@@ -317,31 +303,20 @@ fn report_preservation_is_before_burn_authorized_logged_and_disclosed() {
         Outcome::PolicyDenied
     );
     assert_eq!(
-        r.preserve(Ok(()), &policy, None, &f.broker_public, &f.devices)
+        r.preserve(Ok(()), &policy, None, &f.devices)
             .unwrap_err()
             .outcome(),
         Outcome::JournalUnavailable
     );
     policy.enabled = false;
     assert!(matches!(
-        r.preserve(Ok(()), &policy, Some(&record), &f.broker_public, &f.devices),
+        r.preserve(Ok(()), &policy, Some(&intent), &f.devices),
         Err(Error::ReportingDisabled)
     ));
     policy.enabled = true;
-    let wrong = log
-        .prepare(
-            AuditEvent {
-                kind: AuditKind::Declassified,
-                subject: AuditSubject::Message(reference(99)),
-                actor: Some(device(2)),
-                at: time(0),
-            },
-            Generation(1),
-            &f.broker,
-        )
-        .unwrap();
+    let wrong = report_intent(&f, reference(99), false);
     assert_eq!(
-        r.preserve(Ok(()), &policy, Some(&wrong), &f.broker_public, &f.devices)
+        r.preserve(Ok(()), &policy, Some(&wrong), &f.devices)
             .unwrap_err()
             .outcome(),
         Outcome::TargetMismatch
@@ -349,43 +324,21 @@ fn report_preservation_is_before_burn_authorized_logged_and_disclosed() {
     let mut missing_actor = f.devices.clone();
     missing_actor.remove(&device(2));
     assert_eq!(
-        r.preserve(
-            Ok(()),
-            &policy,
-            Some(&record),
-            &f.broker_public,
-            &missing_actor
-        )
-        .unwrap_err()
-        .outcome(),
+        r.preserve(Ok(()), &policy, Some(&intent), &missing_actor)
+            .unwrap_err()
+            .outcome(),
         Outcome::PolicyInputStale
     );
-    let other_actor = log
-        .prepare(
-            AuditEvent {
-                kind: AuditKind::Declassified,
-                subject: AuditSubject::Message(target),
-                actor: Some(device(1)),
-                at: time(0),
-            },
-            Generation(1),
-            &f.broker,
-        )
-        .unwrap();
     assert_eq!(
-        r.preserve(
-            Ok(()),
-            &policy,
-            Some(&other_actor),
-            &f.broker_public,
-            &f.devices
-        )
-        .unwrap_err()
-        .outcome(),
-        Outcome::PolicyDenied
+        Reportability::new(target, principal(1))
+            .preserve(Ok(()), &policy, Some(&intent), &f.devices)
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied,
+        "another principal's disclosure preserves nothing here"
     );
     assert!(
-        r.preserve(Ok(()), &policy, Some(&record), &f.broker_public, &f.devices)
+        r.preserve(Ok(()), &policy, Some(&intent), &f.devices)
             .unwrap()
             .declassification
     );
@@ -402,7 +355,6 @@ fn report_preservation_is_before_burn_authorized_logged_and_disclosed() {
     .unwrap();
     r.burn(&t).unwrap();
     let r: Reportability = rtk_codec::from_slice(&rtk_codec::to_vec(&r).unwrap()).unwrap();
-    let intent = report_intent(&f, target, false);
     r.authorize(&policy, Some(&intent), &f.devices).unwrap();
     let wrong_intent = report_intent(&f, reference(99), false);
     assert_eq!(
@@ -457,7 +409,7 @@ fn report_preservation_is_before_burn_authorized_logged_and_disclosed() {
     );
     assert_eq!(
         unpreserved
-            .preserve(Ok(()), &policy, Some(&record), &f.broker_public, &f.devices)
+            .preserve(Ok(()), &policy, Some(&intent), &f.devices)
             .unwrap_err()
             .outcome(),
         Outcome::TargetBurned
@@ -503,6 +455,7 @@ fn secret_report_contains_handle_policy_and_only_opaque_custodian_ciphertext() {
             handle,
             envelopes: vec![envelope],
             policy: b"signed use policy".to_vec(),
+            authority: None,
         }),
         FrankingKey::generate(&mut rng),
     );

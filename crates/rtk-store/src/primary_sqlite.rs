@@ -2,9 +2,9 @@
 
 use crate::sqlite::{Database, Session, error as sqlite_error};
 use crate::{
-    ApplyTxn, EntryHash, JournalApplier, JournalHead, JournalKind, PrimaryStore, QueuePointer,
-    SeqClaim, SequencedItem, SequencedTxn, SequencerLease, StateTable, StoreError, StoreResult,
-    encode_scope, i64_u64, u64_i64,
+    ApplyTxn, EntryHash, JournalApplier, JournalHead, JournalKind, PrimaryStore, SeqClaim,
+    SequencedItem, SequencedTxn, SequencerLease, StateTable, StoreError, StoreResult, encode_scope,
+    i64_u64, u64_i64,
 };
 use rtk_proto::{BrokerId, DedupKey, JournalEntry, Scope};
 use rtk_types::{DeviceId, Generation, RequestId, Seq, SpaceId};
@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 mod shards;
-pub use shards::SqliteShardRouter;
+pub use shards::{SpacePlacement, SqliteShardRouter};
 use std::sync::{Arc, Mutex};
 
 /// One shard. Clone shares its bounded writer and WAL reader pool.
@@ -55,6 +55,22 @@ impl SqlitePrimaryStore {
         Ok(())
     }
 }
+fn cursor(
+    db: &rusqlite::Connection,
+    space: SpaceId,
+    recipient: DeviceId,
+) -> StoreResult<Option<Seq>> {
+    let v: Option<i64> = db
+        .query_row(
+            "SELECT cursor FROM cursors WHERE space_id=?1 AND recipient=?2",
+            params![space.as_bytes(), recipient.as_bytes()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sqlite_error)?;
+    v.map(|v| i64_u64(v, "cursor").map(Seq)).transpose()
+}
+
 impl PrimaryStore for SqlitePrimaryStore {
     type Txn = SqliteSequencedTxn;
     async fn claims_since(
@@ -159,6 +175,14 @@ impl PrimaryStore for SqlitePrimaryStore {
             })
             .await
     }
+    async fn read_cursor(&self, space: SpaceId, recipient: DeviceId) -> StoreResult<Option<Seq>> {
+        self.database
+            .read(move |db| {
+                check_active_space(db, space)?;
+                cursor(db, space, recipient)
+            })
+            .await
+    }
     async fn sequenced(&self, space: SpaceId, lease: SequencerLease) -> StoreResult<Self::Txn> {
         let weight = *self
             .weights
@@ -222,32 +246,71 @@ impl SequencedTxn for SqliteSequencedTxn {
         self.items.push(item.clone());
         Ok(item)
     }
-    async fn queue_pointer(&mut self, pointer: QueuePointer) -> StoreResult<()> {
-        let s = self.space;
+    async fn ciphertext(&mut self, seq: Seq) -> StoreResult<Option<Vec<u8>>> {
+        let space = self.space;
         self.session
             .call(move |db| {
-                let exists: bool = db
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM space_log WHERE space_id=?1 AND seq=?2 AND burned=0)",
-                        params![s.as_bytes(), u64_i64(pointer.seq.0, "sequence")?],
-                        |r| r.get(0),
-                    )
+                let sql = "SELECT ciphertext FROM space_log
+                       WHERE space_id=?1 AND seq=?2 AND burned=0";
+                db.query_row(
+                    sql,
+                    params![space.as_bytes(), u64_i64(seq.0, "sequence")?],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_error)
+            })
+            .await
+    }
+    async fn queue_recipients(
+        &mut self,
+        seq: Seq,
+        recipients: Vec<DeviceId>,
+        limit: usize,
+    ) -> StoreResult<Vec<DeviceId>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let space = self.space;
+        self.session
+            .call(move |db| {
+                let seq = u64_i64(seq.0, "sequence")?;
+                let query = "SELECT (SELECT MAX(seq) FROM space_log WHERE space_id=?1)
+                             FROM space_log WHERE space_id=?1 AND seq=?2 AND burned=0";
+                let latest: Option<i64> = db
+                    .query_row(query, params![space.as_bytes(), seq], |r| r.get(0))
+                    .optional()
                     .map_err(sqlite_error)?;
-                if !exists {
+                let Some(latest) = latest else {
                     return Err(StoreError::Invalid(
                         "queue pointer has no ciphertext".into(),
                     ));
+                };
+                // One pointer per sequence. If the whole unacknowledged range fits,
+                // an insert cannot exceed the limit, even during out-of-order replay.
+                let sql = "INSERT INTO queue_pointers SELECT ?1,?2,?3
+                       FROM (SELECT COALESCE((SELECT cursor FROM cursors
+                             WHERE space_id=?1 AND recipient=?2), 0) AS acknowledged)
+                       WHERE ?3 > acknowledged AND (?5 - acknowledged <= ?4
+                             OR ?4 > (SELECT count(*) FROM queue_pointers
+                             WHERE space_id=?1 AND recipient=?2 AND seq>acknowledged))
+                       ON CONFLICT DO NOTHING";
+                let mut insert = db.prepare(sql).map_err(sqlite_error)?;
+                let mut queued = Vec::new();
+                for recipient in recipients {
+                    if insert
+                        .execute(params![
+                            space.as_bytes(),
+                            recipient.as_bytes(),
+                            seq,
+                            limit,
+                            latest
+                        ])
+                        .map_err(sqlite_error)?
+                        != 0
+                    {
+                        queued.push(recipient);
+                    }
                 }
-                db.execute(
-                    "INSERT INTO queue_pointers SELECT ?1,?2,?3 WHERE ?3 > COALESCE((SELECT cursor FROM cursors WHERE space_id=?1 AND recipient=?2),0) ON CONFLICT DO NOTHING",
-                    params![
-                        s.as_bytes(),
-                        pointer.recipient.as_bytes(),
-                        u64_i64(pointer.seq.0, "sequence")?
-                    ],
-                )
-                .map_err(sqlite_error)?;
-                Ok(())
+                Ok(queued)
             })
             .await
     }
@@ -257,19 +320,7 @@ impl SequencedTxn for SqliteSequencedTxn {
     }
     async fn get_cursor(&mut self, recipient: DeviceId) -> StoreResult<Option<Seq>> {
         let s = self.space;
-        self.session
-            .call(move |db| {
-                let v: Option<i64> = db
-                    .query_row(
-                        "SELECT cursor FROM cursors WHERE space_id=?1 AND recipient=?2",
-                        params![s.as_bytes(), recipient.as_bytes()],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(sqlite_error)?;
-                v.map(|v| i64_u64(v, "cursor").map(Seq)).transpose()
-            })
-            .await
+        self.session.call(move |db| cursor(db, s, recipient)).await
     }
     async fn queue(&mut self, recipient: DeviceId) -> StoreResult<Vec<Seq>> {
         let s = self.space;
@@ -448,6 +499,26 @@ pub struct SqliteApplyTxn {
     kind: JournalKind,
     head: JournalHead,
 }
+fn journal_values(
+    db: &Connection,
+    kind: JournalKind,
+    scope: Scope,
+    keys: &[DedupKey],
+) -> StoreResult<Vec<Option<Vec<u8>>>> {
+    let scope = encode_scope(scope)?;
+    let mut query = db
+        .prepare("SELECT value FROM journal_state WHERE kind=?1 AND scope=?2 AND key=?3")
+        .map_err(sqlite_error)?;
+    keys.iter()
+        .map(|key| {
+            query
+                .query_row(params![kind.name(), scope, key.0], |row| row.get(0))
+                .optional()
+                .map_err(sqlite_error)
+        })
+        .collect()
+}
+
 impl JournalApplier for SqlitePrimaryStore {
     type ApplyTxn = SqliteApplyTxn;
     async fn begin_apply(
@@ -518,6 +589,43 @@ impl JournalApplier for SqlitePrimaryStore {
             })
             .await
     }
+    async fn states(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        keys: &[DedupKey],
+    ) -> StoreResult<Vec<Option<Vec<u8>>>> {
+        let keys = keys.to_vec();
+        self.database
+            .read(move |db| {
+                if let Scope::Space(space) = scope {
+                    check_active_space(db, space)?;
+                }
+                journal_values(db, kind, scope, &keys)
+            })
+            .await
+    }
+    async fn contains_either(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        keys: [DedupKey; 2],
+    ) -> StoreResult<bool> {
+        self.database
+            .read(move |db| {
+                if let Scope::Space(space) = scope {
+                    check_active_space(db, space)?;
+                }
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM journal_state
+                        WHERE kind=?1 AND scope=?2 AND key IN (?3,?4))",
+                    params![kind.name(), encode_scope(scope)?, keys[0].0, keys[1].0],
+                    |row| row.get(0),
+                )
+                .map_err(sqlite_error)
+            })
+            .await
+    }
 }
 impl ApplyTxn for SqliteApplyTxn {
     async fn apply_sequenced(
@@ -552,7 +660,7 @@ impl ApplyTxn for SqliteApplyTxn {
             db.execute("INSERT INTO sequenced_dedup(space_id,dedup_key,value) VALUES (?1,?2,?3)",params![space.as_bytes(),item.dedup_key.0,acknowledgement]).map_err(sqlite_error)?;
             for recipient in recipients {
                 db.execute("INSERT INTO queue_pointers SELECT ?1,?2,?3 WHERE ?3 > COALESCE((SELECT cursor FROM cursors WHERE space_id=?1 AND recipient=?2),0) ON CONFLICT DO NOTHING",
-                    params![space.as_bytes(),recipient.as_bytes(),seq]).map_err(sqlite_error)?;
+                    params![space.as_bytes(), recipient.as_bytes(), seq]).map_err(sqlite_error)?;
             }
             Ok(())
         }).await
@@ -713,6 +821,14 @@ impl ApplyTxn for SqliteApplyTxn {
             })
             .await
     }
+    async fn get_many(&mut self, keys: &[DedupKey]) -> StoreResult<Vec<Option<Vec<u8>>>> {
+        let scope = self.head.scope;
+        let kind = self.kind;
+        let keys = keys.to_vec();
+        self.session
+            .call(move |db| journal_values(db, kind, scope, &keys))
+            .await
+    }
     async fn put(&mut self, key: DedupKey, value: Vec<u8>) -> StoreResult<()> {
         let scope = self.head.scope;
         let kind = self.kind;
@@ -780,7 +896,7 @@ fn migrate(connection: &Connection) -> StoreResult<()> {
          INSERT INTO restore_gate(id,refusal) VALUES(1,NULL) ON CONFLICT DO NOTHING;
          CREATE TABLE IF NOT EXISTS sequencer(space_id BLOB PRIMARY KEY, generation INTEGER NOT NULL, holder_id BLOB NOT NULL, next_seq INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS space_log(space_id BLOB NOT NULL, seq INTEGER NOT NULL, generation INTEGER NOT NULL, dedup_key BLOB NOT NULL, ciphertext BLOB NOT NULL, burned INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(space_id, seq), UNIQUE(space_id, dedup_key));
-         CREATE TABLE IF NOT EXISTS queue_pointers(space_id BLOB NOT NULL, recipient BLOB NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(space_id, recipient, seq));
+         CREATE TABLE IF NOT EXISTS queue_pointers(space_id BLOB NOT NULL, recipient BLOB NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(space_id, recipient, seq)) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS cursors(space_id BLOB NOT NULL, recipient BLOB NOT NULL, cursor INTEGER NOT NULL, PRIMARY KEY(space_id, recipient));
          CREATE TABLE IF NOT EXISTS receipts(space_id BLOB NOT NULL, key BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY(space_id,key));
          CREATE TABLE IF NOT EXISTS claims(space_id BLOB NOT NULL, key BLOB NOT NULL, generation INTEGER NOT NULL, value BLOB NOT NULL, PRIMARY KEY(space_id,key));
@@ -920,7 +1036,7 @@ fn check_restore(db: &Connection, effect_or_authority: bool) -> StoreResult<()> 
 impl crate::RestoreStore for SqlitePrimaryStore {
     async fn set_restore_decision(&self, decision: &crate::RestoreDecision) -> StoreResult<()> {
         let value = decision.refusal().map(|o| o.to_string());
-        let local_only = decision.local_only();
+        let local_only = decision.evidence_gap_only();
         self.database
             .write(Scope::Deployment, move |db| {
                 db.execute(

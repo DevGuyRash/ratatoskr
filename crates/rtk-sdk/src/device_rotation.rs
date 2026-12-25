@@ -75,6 +75,11 @@ fn load(tx: &Tx<'_>) -> Result<Option<Pending>> {
     tx.get(kind::SINGLETON, PENDING)
 }
 
+/// Whether a rotation of this device's key still has spaces to go through.
+pub(crate) fn under_way(tx: &Tx<'_>) -> Result<bool> {
+    tx.exists(kind::SINGLETON, PENDING)
+}
+
 fn store(tx: &Tx<'_>, pending: &Pending) -> Result<()> {
     tx.put(kind::SINGLETON, PENDING, pending)
 }
@@ -100,8 +105,14 @@ pub(crate) fn start(ctx: &mut Ctx<'_>, device: DeviceId) -> Result<()> {
     let principal = identity.certificate.statement.principal;
     let (next, seed) = DeviceKeys::generate(&mut *ctx.rng)?;
     let current = ctx.inner.keys();
-    let rotation =
-        DeviceKeyRotation::sign(device, current.signing(), next.verifying_key(), ctx.now)?;
+    let mut facts =
+        crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let rotation = DeviceKeyRotation::sign(
+        device,
+        current.signing(),
+        next.verifying_key(),
+        facts.next_change_at(ctx.now),
+    )?;
     // The device admits its new key itself: its previous key signed the rotation (§4.5).
     let certificate = Signed::sign(
         DeviceCertificate {
@@ -112,8 +123,6 @@ pub(crate) fn start(ctx: &mut Ctx<'_>, device: DeviceId) -> Result<()> {
         next.signing(),
     )?;
     let sealed = next.seal(ctx.inner.keystore.as_ref(), &mut *ctx.rng, &seed)?;
-    let mut facts =
-        crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     facts.rotations.push(crate::facts::KeyRotationRecord {
         after_certificates: facts.chain.len(),
         rotation: rotation.clone(),
@@ -194,7 +203,7 @@ pub(crate) fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 fn advance(ctx: &mut Ctx<'_>, mut pending: Pending, mut record: space::SpaceRecord) -> Result<()> {
     let space = record.space;
     // What this device already sealed in the space goes first.
-    if outbox::first_open(ctx.tx, space)?
+    if outbox::first_open(ctx, space)?
         .is_some_and(|entry| !matches!(entry.state, EntryState::Queued))
     {
         return Ok(());

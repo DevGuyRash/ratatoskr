@@ -64,16 +64,47 @@ pub struct KtEntry {
     pub attributes: Vec<KtAttribute>,
 }
 
+impl KtEntry {
+    /// An ambiguous or missing enrollment confirmation cannot establish first admission.
+    pub fn sponsored_admission(&self) -> Option<&rtk_proto::Signed<rtk_proto::SponsoredAdmission>> {
+        let mut proofs = self
+            .attributes
+            .iter()
+            .filter_map(|attribute| match attribute {
+                KtAttribute::SponsoredAdmission(proof) => Some(proof.as_ref()),
+                _ => None,
+            });
+        let proof = proofs.next()?;
+        proofs.next().is_none().then_some(proof)
+    }
+}
+
 /// Attributes carried by a KT principal entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum KtAttribute {
+    /// The authority authenticated the first certificate's external admitting device (§4.2).
+    SponsoredAdmission(Box<rtk_proto::Signed<rtk_proto::SponsoredAdmission>>),
     /// A handle binding, live or retired.
     Handle(HandleBinding),
     /// An external key's role binding.
     ExternalKeyRole(ExternalKeyRoleBinding),
     /// A two-way identity attestation digest.
     IdentityAttestation { peer: PrincipalId, digest: [u8; 32] },
+    /// The digest of the conformance statement a custodian key of this entry earns its class
+    /// with (§25 F2: "its digest is bound into the custodian key's KT entry").
+    CustodianConformance {
+        /// The published custodian key the statement names.
+        custodian_key: rtk_crypto::X25519Public,
+        /// The key that custodian signs its statements with: relay transfers, spend
+        /// reservations and use-ledger entries (§7.11).
+        statement_key: rtk_crypto::VerifyingKey,
+        /// Keys this custodian rotated away from, newest first. Policies and relay certificates
+        /// may still name them; nothing is sealed to one.
+        earlier: Vec<rtk_crypto::X25519Public>,
+        /// The statement's digest.
+        digest: [u8; 32],
+    },
 }
 
 /// RFC 6962 tree head used by the log and witness APIs.
@@ -378,6 +409,16 @@ pub enum LookupResult {
     NotFound,
 }
 
+/// One update as it was made. The log is a function of its updates in order and its VRF key:
+/// appending the same ones again yields the same leaves and the same heads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogUpdate {
+    pub identifier: LookupIdentifier,
+    pub entry: KtEntry,
+    pub recorded_at: Timestamp,
+}
+
 /// A persisted append-only log of sparse-map state roots.
 pub struct TransparencyLog<S: LogStore> {
     origin: String,
@@ -535,6 +576,34 @@ impl<S: LogStore> TransparencyLog<S> {
             size: root.num_leaves(),
             root: bytes,
         }
+    }
+
+    /// Every update from position `from` (counted from 1), in order, each with the log's root
+    /// before it.
+    pub fn updates(&self, from: u64) -> Result<Vec<([u8; 32], LogUpdate)>, KtError> {
+        let mut updates = Vec::new();
+        let mut tree = MemoryBackedTree::<Sha256, Vec<u8>>::new();
+        let mut position = 0u64;
+        self.storage.visit_leaves(&self.origin, &mut |bytes| {
+            position += 1;
+            let record: LogLeaf = from_slice(bytes)?;
+            let leaf = to_vec(&record.checkpoint)?;
+            if position >= from {
+                let mut root = [0; 32];
+                root.copy_from_slice(tree.root().as_bytes());
+                updates.push((
+                    root,
+                    LogUpdate {
+                        identifier: record.identifier,
+                        entry: record.entry,
+                        recorded_at: record.checkpoint.recorded_at,
+                    },
+                ));
+            }
+            tree.push(leaf);
+            Ok(())
+        })?;
+        Ok(updates)
     }
 
     /// Commit an update durably before returning its checkpoint proof.

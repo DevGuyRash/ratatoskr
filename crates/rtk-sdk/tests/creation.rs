@@ -112,7 +112,7 @@ async fn creation_restarts_after_each_durable_boundary_without_replacing_a_publi
         "endpoint.created_keys",
         "endpoint.initialized",
     ] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = rtk_testkit::private_tempdir().unwrap();
         let crashed = common::process::child("creation_process_child", dir.path(), point).await;
         assert!(!crashed.status.success());
         assert!(

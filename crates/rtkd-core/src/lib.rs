@@ -6,52 +6,167 @@
 //! that child. Endpoint enrollment and broker-control assembly remain separate integration seams.
 #![forbid(unsafe_code)]
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+pub mod agent;
+#[cfg(any(unix, windows))]
 pub mod api;
+#[cfg(any(unix, windows))]
+pub mod appeal;
+#[cfg(any(unix, windows))]
+pub(crate) mod bound_use;
+#[cfg(all(any(unix, windows), feature = "notify"))]
+mod bridge_callback;
+#[cfg(all(any(unix, windows), feature = "notify"))]
+pub mod bridge_role;
+#[cfg(all(any(unix, windows), feature = "notify"))]
+pub mod bridge_worker;
 pub mod ceremony;
 pub mod config;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+pub mod connection;
+#[cfg(any(unix, windows))]
+pub mod consent;
+#[cfg(any(unix, windows))]
 pub mod custody;
+#[cfg(any(unix, windows))]
+pub mod delegates;
 #[cfg(target_os = "linux")]
 pub(crate) mod descriptor;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod endpoint;
 mod error;
+#[cfg(any(unix, windows))]
+pub mod extension;
+#[cfg(any(unix, windows))]
+pub mod first_device;
 pub mod forms;
+#[cfg(any(unix, windows))]
+pub mod founded_root;
 pub mod frontend;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod identity;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod identity_authority;
-#[cfg(feature = "lan")]
+#[cfg(any(unix, windows))]
+pub mod inbound_https;
 pub mod lan;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+pub mod link_duties;
+#[cfg(any(unix, windows))]
 pub mod monitoring;
-#[cfg(unix)]
+#[cfg(all(any(unix, windows), feature = "notify"))]
+pub mod notify_worker;
+#[cfg(any(unix, windows))]
+pub mod operator_files;
+#[cfg(any(unix, windows))]
 pub mod ops;
+pub mod org_root;
+#[cfg(any(unix, windows))]
+pub mod partners;
+#[cfg(all(unix, feature = "voice"))]
+mod phone;
 pub mod platform;
 pub mod process;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+pub(crate) mod reconciler;
+#[cfg(any(unix, windows))]
+pub mod recovery;
+#[cfg(any(unix, windows))]
+pub mod recovery_key;
+#[cfg(any(unix, windows))]
 pub mod release;
-#[cfg(unix)]
+pub mod release_desk;
+#[cfg(any(unix, windows))]
+pub mod renewal;
+#[cfg(any(unix, windows))]
 pub mod roles;
 pub mod sandbox;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+pub mod second_device;
+#[cfg(any(unix, windows))]
 pub mod secret_confirmation;
+#[cfg(any(unix, windows))]
+pub(crate) mod secret_ends;
 #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
 pub(crate) mod secret_proxy;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+pub(crate) mod secret_reception;
+#[cfg(any(unix, windows))]
+pub(crate) mod secret_register;
+#[cfg(any(unix, windows))]
 pub(crate) mod secret_run;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+mod secret_sharing;
+#[cfg(any(unix, windows))]
 pub(crate) mod secret_state;
+#[cfg(all(any(unix, windows), feature = "notify"))]
+pub(crate) mod secret_use;
+#[cfg(any(unix, windows))]
+pub mod server;
 pub mod service;
 pub mod supervisor;
+#[cfg(any(unix, windows))]
+pub mod user_service;
+#[cfg(all(any(unix, windows), feature = "notify"))]
+pub mod webhooks;
 pub use error::{Error, Result};
+pub use rtk_sdk::provision::Connection;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod ingest_http;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod label_runtime;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use label_runtime::wait_for_label_maintenance_tick;
+
+#[cfg(all(unix, feature = "calls"))]
+pub mod calls;
+/// Read and validate independently installed KT pins (§7.6) for native clients and daemons.
+pub fn read_trust_bundle(
+    path: &std::path::Path,
+) -> std::result::Result<rtk_sdk::KtTrust, rtk_types::Outcome> {
+    use rtk_types::Outcome;
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|_| Outcome::PolicyInputStale)?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(Outcome::Malformed);
+    }
+    file.take(rtk_codec::Limits::DEFAULT.max_size as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Outcome::PolicyInputStale)?;
+    decode_trust_bundle(&bytes)
+}
+
+/// [`read_trust_bundle`] for a caller that already read the bytes.
+fn decode_trust_bundle(bytes: &[u8]) -> std::result::Result<rtk_sdk::KtTrust, rtk_types::Outcome> {
+    use rtk_types::Outcome;
+    let trust: rtk_sdk::KtTrust = rtk_codec::from_slice(bytes).map_err(|_| Outcome::Malformed)?;
+    rtk_kt::LogHead::empty(trust.origin.clone()).map_err(|_| Outcome::Malformed)?;
+    rtk_kt::VrfPublicKey::from_bytes(trust.vrf.to_bytes()).map_err(|_| Outcome::Malformed)?;
+    // An operator's log that nobody else watches is pinned on purpose: the person who connected
+    // was told that it has no independent witness (`rtk connect`, §7.6).
+    if trust.witnesses.is_member_operated() {
+        trust.witnesses.validate_log()
+    } else {
+        trust.witnesses.validate_pins()
+    }
+    .map_err(|_| Outcome::PolicyDenied)?;
+    if trust
+        .witnesses
+        .witnesses
+        .iter()
+        .any(|w| w.public_key.to_bytes() == trust.log_key.to_bytes())
+    {
+        return Err(Outcome::PolicyDenied);
+    }
+    Ok(trust)
+}

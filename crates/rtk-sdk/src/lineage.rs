@@ -11,6 +11,12 @@ pub(crate) fn compose(
     burn: &mut HeaderBurnClass,
 ) -> Result<MessageLineage> {
     let mut sources = compose.derived_from.clone();
+    sources.extend(
+        compose
+            .attachments
+            .iter()
+            .filter_map(|attachment| attachment.source),
+    );
     if let Some(source) = compose.reply_to
         && crate::receive::message(ctx.tx, source.space, source.seq)?
             .is_some_and(|m| m.reference() == source && m.has_content())
@@ -59,12 +65,13 @@ pub(crate) fn compose(
         });
     }
     if !classes.is_empty() {
-        let (inherited, retention) = rtk_retention::derivatives::inherit(&classes, ctx.now)?;
+        let at = rtk_retention::derivatives::made_at(&classes, ctx.now);
+        let (inherited, retention) = rtk_retention::derivatives::inherit(&classes, at)?;
         let mut triggers = burn.triggers.triggers().to_vec();
         triggers.extend_from_slice(inherited.triggers());
         if let Some(ceiling) = retention.ceiling() {
             triggers.push(rtk_types::BurnTrigger::AtTime {
-                at: ctx.now.saturating_add(ceiling),
+                at: at.saturating_add(ceiling),
             });
         }
         burn.triggers = rtk_types::BurnClass::new(triggers);
@@ -99,6 +106,9 @@ pub(crate) fn check(
         return Err(Outcome::HeaderMismatch.into());
     }
     let header = &opened.header().statement;
+    // One in the clear names no other space, so it cannot repeat what a source says of one.
+    let clear =
+        crate::transparent::travels(&crate::space::load(ctx.tx, header.space)?, &header.kind)?;
     for reference in &body.lineage.derived_from {
         if reference.space == header.space && reference.seq >= opened.annotation().statement.seq {
             return Err(Outcome::HeaderMismatch.into());
@@ -115,7 +125,9 @@ pub(crate) fn check(
                 || !source
                     .lineage
                     .derived_from
-                    .is_subset(&body.lineage.derived_from)
+                    .iter()
+                    .filter(|named| !clear || named.space == header.space)
+                    .all(|named| body.lineage.derived_from.contains(named))
             {
                 return Err(Outcome::HeaderMismatch.into());
             }
@@ -133,7 +145,10 @@ pub(crate) fn check(
             &rtk_retention::derivatives::SourceClass {
                 source: *reference,
                 sequenced_at: held.annotation.statement.delivered_at,
-                burn: source_header.burn_class.clone(),
+                burn: crate::request_close::applicable(
+                    &header.kind,
+                    source_header.burn_class.clone(),
+                ),
                 retention: source_header.retention_class,
             },
             &envelope,

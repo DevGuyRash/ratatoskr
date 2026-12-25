@@ -1,0 +1,751 @@
+//! The bridge endpoint (PRD §17.6: in mirror and relay-sealed modes a bridge is a member
+//! endpoint in its own process and a declared plaintext recipient; §25 E3 ingest/mirror).
+//!
+//! A bridge accepts only an attachment that stands in the space's own state, names this bridge
+//! endpoint, was confirmed on the approvers' own devices, and is live in the authority journal. It
+//! carries nothing once any of its standing is gone ([`stands`]). On adoption it declares itself in
+//! the plaintext inventory before any content crosses, binds its ingest signer to the attachment, and mirrors in both
+//! directions under its own authority, never the attacher's and never a platform user's.
+use crate::error::mapped;
+use crate::identity::Identities;
+use crate::platform::Milestones;
+use crate::registration::{ATTACHMENT, Attachment, Declaration, Local, Registration};
+use crate::store::{BridgeStore, get, key, put};
+use crate::{Error, Platform, Result};
+use rtk_crypto::SigningKey;
+use rtk_proto::{AuthorityEvent, RegistrationKind};
+use rtk_sdk::{BrokerClient, Endpoint, IngestRoute};
+use rtk_types::{Outcome, PrincipalId, RegistrationId, Seq, SpaceId};
+use rtk_webhooks::workers::Workers;
+use std::{sync::Arc, time::Duration};
+
+pub(crate) const WAIT: Duration = Duration::from_secs(30);
+
+/// Everything a bridge process holds besides its endpoint: where it mirrors and with what
+/// custody, never a credential value.
+pub struct Provision {
+    pub platform: Platform,
+    pub local: Local,
+    /// GitHub mirrors only into private repositories (PRD §17.6, E3): the operator attests
+    /// the repository's visibility in its provisioning, and the attachment is refused otherwise.
+    pub private_repository: bool,
+}
+
+pub struct Bridge<T> {
+    pub(crate) endpoint: Endpoint,
+    pub(crate) client: Arc<BrokerClient>,
+    pub(crate) store: BridgeStore,
+    pub(crate) carrier: SpaceId,
+    pub(crate) provision: Provision,
+    pub(crate) transport: T,
+    pub(crate) workers: Workers,
+    pub(crate) clock: Arc<dyn rtk_env::Clock>,
+    pub(crate) signer: Arc<SigningKey>,
+    pub(crate) milestones: Milestones,
+    /// Where a fresh key-transparency lookup of an attacher is read when the one held cannot
+    /// decide its relay-sealed key (§4.11, §17.6).
+    pub(crate) kt: Option<rtk_sdk::KtSource>,
+    /// Where a provider that takes no files fetches them from this bridge.
+    pub(crate) media: Option<String>,
+}
+
+/// What serving one space's admission handoffs did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Handoffs {
+    /// Registrations whose invitation this bridge answered with its consent.
+    pub answered: Vec<RegistrationId>,
+    /// This bridge joined the space.
+    pub joined: bool,
+}
+
+/// The reasons already said for each invitation or Welcome that waits, by registration and digest.
+type Refusals = std::collections::BTreeMap<RegistrationId, ([u8; 32], Vec<String>)>;
+
+/// What an attachment scan decided about one declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Adoption {
+    Adopted(RegistrationId),
+    /// Refused for good; the declaration will not be reconsidered.
+    Rejected(RegistrationId, Outcome),
+}
+
+impl<T> Bridge<T> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        endpoint: Endpoint,
+        client: Arc<BrokerClient>,
+        store: BridgeStore,
+        carrier: SpaceId,
+        provision: Provision,
+        transport: T,
+        workers: Workers,
+        clock: Arc<dyn rtk_env::Clock>,
+        signer: Arc<SigningKey>,
+        milestones: Milestones,
+    ) -> Self {
+        Self {
+            endpoint,
+            client,
+            store,
+            carrier,
+            provision,
+            transport,
+            workers,
+            clock,
+            signer,
+            milestones,
+            kt: None,
+            media: None,
+        }
+    }
+    /// Read attachers' key-transparency lookups from `kt` when the ones held are stale.
+    pub fn with_kt(mut self, kt: Option<rtk_sdk::KtSource>) -> Self {
+        self.kt = kt;
+        self
+    }
+    pub fn identities(&self) -> Identities {
+        Identities::new(self.store.clone())
+    }
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+    /// The ingest handoff for one adopted attachment.
+    pub fn ingest(&self, registration: RegistrationId) -> crate::ingest::Ingest {
+        crate::ingest::Ingest {
+            store: self.store.clone(),
+            identities: self.identities(),
+            registration,
+            signer: self.signer.clone(),
+        }
+    }
+    pub async fn registration(&self, id: RegistrationId) -> Result<Registration> {
+        Registration::open(self.store.clone(), id).await
+    }
+    pub(crate) async fn principal(&self) -> Result<PrincipalId> {
+        Ok(self
+            .endpoint
+            .identity()
+            .await
+            .map_err(mapped)?
+            .certificate
+            .statement
+            .principal)
+    }
+    /// Whether the principal an account is linked to has a device of their own to decide on.
+    pub(crate) async fn can_decide(&self, link: &crate::identity::LinkedAccount) -> Result<bool> {
+        self.endpoint
+            .has_confirming_device(link.principal)
+            .await
+            .map_err(mapped)
+    }
+
+    /// Attachments this bridge holds, adopted and not yet detached.
+    pub async fn attachments(&self) -> Result<Vec<RegistrationId>> {
+        self.store.attachments().await
+    }
+    pub(crate) async fn remember(&self, id: RegistrationId) -> Result<()> {
+        self.store
+            .transaction(move |tx| {
+                let k = key("bridge-attachments", &())?;
+                let mut all: Vec<RegistrationId> = get(tx, &k)?.unwrap_or_default();
+                if !all.contains(&id) {
+                    all.push(id);
+                }
+                put(tx, &k, &all)
+            })
+            .await
+    }
+
+    /// Scan every space this bridge belongs to for new attachment declarations. Transient
+    /// faults (the broker, a stale authority input) leave the declaration for the next scan;
+    /// definitive refusals are recorded and never retried.
+    pub async fn adopt(&self) -> Result<Vec<Adoption>> {
+        let me = self
+            .endpoint
+            .identity()
+            .await
+            .map_err(mapped)?
+            .certificate
+            .statement
+            .principal;
+        // An adoption that stopped short is finished before anything new is read: it must
+        // never be stranded between its registration and its inventory declaration.
+        let mut report = self.resume_pending().await;
+        for space in self.endpoint.spaces().await.map_err(mapped)? {
+            let cursor_key = key("bridge-scan", &space)?;
+            let mut cursor = self
+                .store
+                .get::<Seq>(cursor_key.clone())
+                .await?
+                .unwrap_or(Seq(0));
+            let records = self
+                .endpoint
+                .control_records(space, ATTACHMENT.into(), cursor, 32)
+                .await
+                .map_err(mapped)?;
+            for record in records {
+                match self.consider(me, space, &record).await {
+                    Ok(Some(verdict)) => report.push(verdict),
+                    Ok(None) => {}
+                    // Leave the cursor before this declaration: it is retried.
+                    Err(error) if transient(&error.0) => break,
+                    Err(error) => {
+                        tracing::debug!(outcome = %error.0, "attachment declaration refused");
+                    }
+                }
+                cursor = record.message.seq;
+                self.store.put(cursor_key.clone(), cursor).await?;
+            }
+        }
+        Ok(report)
+    }
+
+    async fn consider(
+        &self,
+        me: PrincipalId,
+        space: SpaceId,
+        record: &rtk_sdk::ControlRecord,
+    ) -> Result<Option<Adoption>> {
+        let Ok(Attachment {
+            declaration,
+            bridge: _,
+            approved,
+        }) = rtk_codec::from_slice::<Attachment>(&record.body)
+        else {
+            return Ok(None);
+        };
+        let id = declaration.registration;
+        // Whether this announcement attached anything, and whether that still stands, every member
+        // reads in the space's state. One that attached nothing, or another bridge, is passed over.
+        let held = self
+            .endpoint
+            .bridge_attachments(space)
+            .await
+            .map_err(mapped)?
+            .into_iter()
+            .find(|held| {
+                held.attachment.registration == id
+                    && held.begun == record.message.seq
+                    && held.attachment.bridge == me
+            });
+        let (Some(held), Some(approved)) = (held, approved) else {
+            return Ok(None);
+        };
+        let refuse = |outcome| Ok(Some(Adoption::Rejected(id, outcome)));
+        if self.provision.platform.name() != held.attachment.platform {
+            return refuse(Outcome::PolicyDenied);
+        }
+        // Adoption is a resumable transition: a registration this bridge already persisted is
+        // remembered if a crash lost that, and its readiness is finished by the pending pass.
+        if Registration::open(self.store.clone(), id).await.is_ok() {
+            retry(self.remember(id).await)?;
+            return Ok(None);
+        }
+        let now = self.clock.now();
+        let attacher = (held.attachment.attacher, held.device);
+        match journal_ended(&self.client, space, id, attacher).await {
+            Ok(false) => {}
+            Ok(true) | Err(Error(Outcome::NotFound)) => return refuse(Outcome::PolicyDenied),
+            Err(error) => return Err(error),
+        }
+        if matches!(self.provision.platform, Platform::Github) && !self.provision.private_repository
+        {
+            return refuse(Outcome::PolicyDenied);
+        }
+        // The members agree on who approved this and that it was enough. Whether a human of each
+        // approver confirmed it on a device of theirs is judged here, from the approvals: the
+        // attacher's word that they did is not enough (PRD §17.6, §6.9).
+        match self
+            .endpoint
+            .verify_bridge_approval(
+                space,
+                &held.attachment,
+                &approved.approval,
+                record.delivered_at,
+            )
+            .await
+        {
+            Ok(()) => {}
+            Err(error) => {
+                let outcome = rtk_types::HasOutcome::outcome(&error);
+                return if transient(&outcome) {
+                    Err(Error(outcome))
+                } else {
+                    refuse(outcome)
+                };
+            }
+        }
+        // One conversation is mirrored into one space at a time.
+        for existing in self.attachments().await? {
+            if let Ok(registration) = Registration::open(self.store.clone(), existing).await
+                && registration.is_live(now).await
+            {
+                return refuse(Outcome::Overloaded);
+            }
+        }
+        // Relay-sealed mail needs the attacher's certificate; it is checked against the
+        // attacher's live binding on every pass, not here.
+        if declaration_mode_relay(&declaration) {
+            let Some(certificate) = approved.relay_certificate.as_ref() else {
+                return refuse(Outcome::PolicyDenied);
+            };
+            self.store
+                .put(key("relay-certificate", &id)?, certificate.clone())
+                .await?;
+        }
+        // The grant is kept before the registration exists, so a registration is never without it.
+        self.store
+            .put(key("standing-grant", &id)?, approved.reach_bound)
+            .await?;
+        self.store.put(key("adopted-at", &id)?, now).await?;
+        let registration = match Registration::adopt(
+            &declaration,
+            self.provision.platform,
+            self.provision.local.clone(),
+            &self.milestones,
+            self.store.clone(),
+            now,
+        )
+        .await
+        {
+            Ok(registration) => registration,
+            Err(error) if transient(&error.0) => return Err(error),
+            Err(error) => return refuse(error.0),
+        };
+        // From here the registration is persisted, so nothing below may drop the declaration:
+        // a fault is retried by a later scan or finished by the pending pass.
+        retry(boundary("bridge.adopt.registered"))?;
+        retry(self.remember(id).await)?;
+        retry(boundary("bridge.adopt.remembered"))?;
+        match self
+            .make_ready(&registration, declaration.destination.clone())
+            .await
+        {
+            Ok(()) => Ok(Some(Adoption::Adopted(id))),
+            Err(error) => {
+                tracing::debug!(outcome = %error.0, "attachment not yet ready; retried next pass");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Finish the adoption of every attachment this bridge holds that is not yet ready: route
+    /// bound, plaintext destination declared and accepted. A fault in one is logged and never
+    /// stops another, the scan or the daemon.
+    async fn resume_pending(&self) -> Vec<Adoption> {
+        let mut finished = Vec::new();
+        let Ok(held) = self.attachments().await else {
+            return finished;
+        };
+        let now = self.clock.now();
+        for id in held {
+            let Ok(registration) = Registration::open(self.store.clone(), id).await else {
+                continue;
+            };
+            if !registration.is_live(now).await || self.ready(id).await.unwrap_or(true) {
+                continue;
+            }
+            let Ok(destination) = registration.destination() else {
+                continue;
+            };
+            match self.make_ready(&registration, destination).await {
+                Ok(()) => finished.push(Adoption::Adopted(id)),
+                Err(error) => {
+                    tracing::debug!(outcome = %error.0, "attachment not yet ready; retried next pass");
+                }
+            }
+        }
+        finished
+    }
+
+    /// Bind the ingest signer and declare this bridge as a plaintext recipient. Nothing is
+    /// mirrored until the declaration is sequenced (PRD §4.3 pre-send rule, §7.5).
+    pub(crate) async fn make_ready(
+        &self,
+        registration: &Registration,
+        destination: rtk_labels::inventory::Destination,
+    ) -> Result<()> {
+        let config = registration.config();
+        let info = self
+            .endpoint
+            .space_info(config.space)
+            .await
+            .map_err(mapped)?;
+        self.endpoint
+            .register_bridge_route(IngestRoute {
+                registration: config.id,
+                space: config.space,
+                thread: info.main_thread,
+                verifier: self.signer.verifying_key(),
+                source: format!("{}/{}", config.platform.name(), config.namespace),
+                host_operated: matches!(
+                    config.placement,
+                    rtk_labels::inventory::Placement::Service {
+                        operator: None,
+                        infrastructure: None
+                    }
+                ),
+            })
+            .await
+            .map_err(mapped)?;
+        boundary("bridge.ready.routed")?;
+        let outbox = self
+            .endpoint
+            .publish_bridge_destination(config.space, destination, false)
+            .await
+            .map_err(mapped)?;
+        boundary("bridge.ready.queued")?;
+        self.client
+            .wait_accepted(outbox, WAIT)
+            .await
+            .map_err(mapped)?;
+        boundary("bridge.ready.accepted")?;
+        self.store.put(key("bridge-ready", &config.id)?, true).await
+    }
+
+    /// Whether this bridge may act for `registration` now: it is live, declared to the space, and
+    /// whoever attached it still may attach one. An attachment ends with the right it came from
+    /// (PRD §4.7).
+    pub async fn serving(&self, registration: &Registration) -> bool {
+        let config = registration.config();
+        registration.is_live(self.clock.now()).await
+            && self.ready(config.id).await.unwrap_or(false)
+            && self
+                .endpoint
+                .authority_view(config.space, config.registrant)
+                .await
+                .is_ok_and(|view| {
+                    view.rights
+                        .iter()
+                        .any(|right| right.as_str() == "bridge:attach")
+                })
+    }
+    pub(crate) async fn ready(&self, id: RegistrationId) -> Result<bool> {
+        Ok(self
+            .store
+            .get::<bool>(key("bridge-ready", &id)?)
+            .await?
+            .unwrap_or(false))
+    }
+
+    /// Before anything is served: whether the attachment still stands. One that does not is removed
+    /// here before any queued post can proceed, and the plaintext inventory stops naming this
+    /// bridge. While that cannot be decided, the error keeps the pass from serving anything.
+    pub async fn sync(&self, registration: &Registration) -> Result<()> {
+        if stands(&self.endpoint, &self.client, registration).await? {
+            return Ok(());
+        }
+        let config = registration.config();
+        registration
+            .apply_authority(&AuthorityEvent::RegistrationRemoved {
+                space: config.space,
+                registration: config.id,
+                kind: RegistrationKind::Bridge,
+            })
+            .await?;
+        if !registration.is_pair().await?
+            && let Ok(outbox) = self
+                .endpoint
+                .publish_bridge_destination(config.space, registration.destination()?, true)
+                .await
+        {
+            let _ = self.client.wait_accepted(outbox, WAIT).await;
+        }
+        Ok(())
+    }
+
+    /// Serve the admission handoffs of `space`, a space this bridge's operator serves: answer
+    /// each waiting invitation with the bridge's own signed consent (PRD §4.1 join consent,
+    /// §4.3), and join the space once the attacher has admitted it. The bridge's manifest
+    /// decides; an invitation it declines is left unanswered. An invitation or a Welcome that
+    /// fails never holds up the others: a fault that may clear is returned after the pass.
+    pub async fn serve_handoffs(&self, space: SpaceId) -> Result<Handoffs> {
+        let handoffs: rtk_broker::wire::BridgeHandoffs = self
+            .client
+            .request(&rtk_broker::wire::BridgeHandoffRead { space }, WAIT)
+            .await
+            .map_err(mapped)?;
+        let mut report = Handoffs::default();
+        let mut waits = None;
+        let listed = handoffs.invitations.iter().chain(&handoffs.welcomes);
+        self.forget_refusals(space, listed.map(|(id, _)| *id).collect())
+            .await?;
+        for (registration, bytes) in handoffs.invitations {
+            match self.answer(space, registration, &bytes).await {
+                Ok(()) => report.answered.push(registration),
+                Err(error) => {
+                    self.tell_refusal(space, registration, &bytes, &error.0)
+                        .await?;
+                    if transient(&error.0) {
+                        waits.get_or_insert(error);
+                    }
+                }
+            }
+        }
+        for (registration, bytes) in handoffs.welcomes {
+            // A welcome is applied once: a bridge that is already in the space has it.
+            if self.endpoint.space_info(space).await.is_ok() {
+                break;
+            }
+            let joined = match rtk_codec::from_slice::<rtk_sdk::Welcome>(&bytes) {
+                Ok(welcome) => self.accept_welcome(space, welcome).await,
+                Err(_) => Err(crate::Error(Outcome::Malformed)),
+            };
+            match joined {
+                Ok(_) => report.joined = true,
+                Err(error) => {
+                    self.tell_refusal(space, registration, &bytes, &error.0)
+                        .await?;
+                    if transient(&error.0) {
+                        waits.get_or_insert(error);
+                    }
+                }
+            }
+        }
+        waits.map_or(Ok(report), Err)
+    }
+
+    /// Say why this bridge does not join a space it was invited to: to whoever attached it the
+    /// attachment looks made. Every round finds the invitation or the Welcome in `handed` again, so
+    /// each reason is said once.
+    async fn tell_refusal(
+        &self,
+        space: SpaceId,
+        registration: RegistrationId,
+        handed: &[u8],
+        outcome: &Outcome,
+    ) -> Result<()> {
+        let digest = rtk_crypto::sha256(handed);
+        let reason = outcome.to_string();
+        let said = reason.clone();
+        let anew = self
+            .store
+            .transaction(move |tx| {
+                let k = key("handoff-refusals", &space)?;
+                let mut told: Refusals = get(tx, &k)?.unwrap_or_default();
+                let held = told.entry(registration).or_default();
+                if held.0 != digest {
+                    *held = (digest, Vec::new());
+                }
+                if held.1.contains(&said) {
+                    return Ok(false);
+                }
+                held.1.push(said);
+                put(tx, &k, &told)?;
+                Ok(true)
+            })
+            .await?;
+        if anew {
+            tracing::warn!(target: "rtk_service", %space, %registration, outcome = %reason, "this bridge was attached to a space and has not joined it");
+        }
+        Ok(())
+    }
+
+    /// Forget what was said of attachments that no longer wait in `space`.
+    async fn forget_refusals(
+        &self,
+        space: SpaceId,
+        waiting: std::collections::BTreeSet<RegistrationId>,
+    ) -> Result<()> {
+        self.store
+            .transaction(move |tx| {
+                let k = key("handoff-refusals", &space)?;
+                let Some(mut told) = get::<Refusals>(tx, &k)? else {
+                    return Ok(());
+                };
+                let held = told.len();
+                told.retain(|registration, _| waiting.contains(registration));
+                if told.len() == held {
+                    return Ok(());
+                }
+                put(tx, &k, &told)
+            })
+            .await
+    }
+
+    /// Prepare what a space is told of this bridge before it is let in (PRD §3.4 path 4): who
+    /// operates it, as its own certificate says, and where it posts. A service that says neither
+    /// counts as the host's, and a host-confidential space refuses it. Once it is attached, what it
+    /// declares is the destination the space approved ([`Self::make_ready`]).
+    async fn declare_operator(&self, space: SpaceId) -> Result<()> {
+        use rtk_labels::inventory::{
+            Destination, DestinationId, DestinationKind, EgressDeclaration, Placement,
+        };
+        let certificate = self
+            .endpoint
+            .identity()
+            .await
+            .map_err(mapped)?
+            .certificate
+            .statement;
+        let rtk_types::KeyCustody::OperatedBy(operator) = certificate.key_custody else {
+            return Ok(());
+        };
+        let mut destination = Destination {
+            id: DestinationId([0; 16]),
+            name: self.provision.platform.display_name().into(),
+            kind: DestinationKind::Bridge {
+                platform: self.provision.platform.name().into(),
+                mode: rtk_proto::BridgeMode::Mirror,
+            },
+            placement: Placement::Service {
+                operator: Some(operator),
+                // Not in the bridge's own configuration, so it does not claim to know it.
+                infrastructure: None,
+            },
+        };
+        destination.id = destination.expected_id().map_err(mapped)?;
+        self.endpoint
+            .prepare_join_egress(EgressDeclaration {
+                space,
+                member: certificate.principal,
+                device: certificate.device,
+                // The endpoint signs it for the generation that the invitation names.
+                policy_generation: rtk_types::Generation(0),
+                issued_at: self.endpoint.now(),
+                refresh_interval: rtk_types::DurationMs::from_days(1),
+                destinations: vec![destination],
+                persists_plaintext_to_disk: true,
+                user_backup: false,
+                backup_includes_custodian_keys: false,
+                unmediated_paths: Vec::new(),
+                unknown_paths: Vec::new(),
+            })
+            .await
+            .map_err(mapped)
+    }
+
+    /// Answer the invitation to `space` in `bytes` with the signed consent the attacher admits under
+    /// (PRD §4.1 join consent), and leave the answer at the broker.
+    async fn answer(
+        &self,
+        space: SpaceId,
+        registration: RegistrationId,
+        bytes: &[u8],
+    ) -> Result<()> {
+        self.declare_operator(space).await?;
+        let handoff = rtk_codec::from_slice(bytes).map_err(crate::error::malformed)?;
+        let kt = self.kt.as_ref();
+        let card = self.endpoint.own_card(kt).await.map_err(mapped)?;
+        let considered = self.endpoint.consider_handoff(kt, space, handoff).await;
+        let offer = match considered.map_err(mapped)? {
+            rtk_sdk::JoinDecision::Offer(offer) => *offer,
+            rtk_sdk::JoinDecision::Held { .. } => return Err(Outcome::CeremonyRequired.into()),
+            rtk_sdk::JoinDecision::Declined => {
+                return Err(Outcome::DeclinedByRecipientPolicy.into());
+            }
+        };
+        let answer = crate::attach::Answer { offer, card };
+        let submit = rtk_broker::wire::BridgeHandoffSubmit {
+            space,
+            registration,
+            invitation: None,
+            offer: Some(rtk_codec::to_vec(&answer).map_err(crate::error::malformed)?),
+            welcome: None,
+            recipient: None,
+        };
+        let _: rtk_broker::wire::Accepted =
+            self.client.request(&submit, WAIT).await.map_err(mapped)?;
+        Ok(())
+    }
+
+    /// Join `space`, a space this bridge's operator serves, by the Welcome its attacher left.
+    async fn accept_welcome(&self, space: SpaceId, welcome: rtk_sdk::Welcome) -> Result<SpaceId> {
+        self.endpoint
+            .meet_members(&welcome, &*self.client, self.kt.as_ref())
+            .await
+            .map_err(mapped)?;
+        self.endpoint
+            .accept_handoff(space, welcome)
+            .await
+            .map_err(mapped)
+    }
+}
+
+/// Whether the declaration attaches relay-sealed mail.
+fn declaration_mode_relay(declaration: &Declaration) -> bool {
+    matches!(
+        &declaration.destination.kind,
+        rtk_labels::inventory::DestinationKind::Bridge { mode, .. }
+            if *mode == rtk_proto::BridgeMode::RelaySealed
+    )
+}
+
+/// Whether `registration` may still carry anything, asked on every pass and again right before each
+/// post. An attachment stands while the space's state says so, the device that made it is its
+/// attacher's, and neither the authority journal nor a revocation has ended it (PRD §4.7, §17.6,
+/// §19). `Ok(false)` is a definite no; an error is a check that could not be made.
+pub(crate) async fn stands(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    registration: &Registration,
+) -> Result<bool> {
+    let config = registration.config();
+    if registration.is_pair().await? {
+        // A bridged pair has no administrator to detach it: it ends when the bridge is no longer a
+        // live party of the locked space.
+        return Ok(endpoint
+            .space_info(config.space)
+            .await
+            .is_ok_and(|info| info.state == rtk_sdk::SpaceState::Active));
+    }
+    if !endpoint
+        .attachment_stands(config.space, config.id)
+        .await
+        .map_err(mapped)?
+    {
+        return Ok(false);
+    }
+    let attacher = (config.registrant, config.device);
+    journal_ended(client, config.space, config.id, attacher)
+        .await
+        .map(|ended| !ended)
+}
+
+/// Whether the authority journal ended the attachment that `attacher` made on `device`, by its
+/// removal or by the revocation of either, whatever the space has been told yet.
+pub async fn journal_ended(
+    client: &BrokerClient,
+    space: SpaceId,
+    registration: RegistrationId,
+    (attacher, device): (PrincipalId, rtk_types::DeviceId),
+) -> Result<bool> {
+    let status: rtk_broker::wire::BridgeStatus = client
+        .request(
+            &rtk_broker::wire::BridgeGet {
+                space,
+                registration,
+                device,
+            },
+            WAIT,
+        )
+        .await
+        .map_err(mapped)?;
+    Ok(status.removed || status.registrant != attacher)
+}
+
+/// Faults that say nothing about the declaration or message itself: a later pass retries.
+pub fn transient(outcome: &Outcome) -> bool {
+    matches!(
+        outcome,
+        Outcome::JournalUnavailable
+            | Outcome::TargetUnavailable
+            | Outcome::DurablyQueued
+            | Outcome::TimedOut
+            | Outcome::Overloaded
+            | Outcome::PolicyInputStale
+            | Outcome::PolicyStaleSyncRequired
+            | Outcome::OutcomeUnknown { .. }
+    )
+}
+
+/// A persistence boundary. A configured failpoint stands for the process stopping
+/// here; the step is finished by a later pass either way.
+pub(crate) fn boundary(name: &'static str) -> Result<()> {
+    rtk_env::failpoint!(name).map_err(|_| Error(Outcome::Failed))
+}
+
+/// A fault after the registration was persisted: whatever it was, a later pass retries.
+fn retry<T>(result: Result<T>) -> Result<T> {
+    result.map_err(|_| Error(Outcome::JournalUnavailable))
+}

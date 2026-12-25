@@ -80,25 +80,33 @@ async fn remote_enrollment_and_display_publication_use_the_pinned_broker() {
     );
     assert!(!up.embedded_broker);
     assert_eq!(up.principal, credential.statement.principal_id);
-    let listed = api::completed(
+    let search = async || {
+        let request = DirectorySearchRequest {
+            direct_fetch_disclosed: true,
+            query: "remote owner regression".into(),
+            page: PageRequest {
+                space: None,
+                cursor: None,
+                limit: 10,
+            },
+        };
+        let found = api::completed(server.call::<ops::DirectorySearch>(&request).await);
+        found.items.iter().any(|entry| {
+            let card = entry.card.decode().unwrap();
+            card.subject == rtk_proto::CardSubject::Principal(runtime.principal())
+                && card.owner == runtime.principal()
+                && card.name == "remote owner regression"
+        })
+    };
+    // A display name lists nobody (PRD §13.1): its principal does that, and then it is the name
+    // the directory shows.
+    assert!(!search().await);
+    api::completed(
         server
-            .call::<ops::DirectorySearch>(&DirectorySearchRequest {
-                direct_fetch_disclosed: true,
-                query: "remote owner regression".into(),
-                page: PageRequest {
-                    space: None,
-                    cursor: None,
-                    limit: 10,
-                },
-            })
+            .call::<ops::DirectoryList>(&ListingEditRequest::default())
             .await,
     );
-    assert!(listed.items.iter().any(|entry| {
-        let card = entry.card.decode().unwrap();
-        card.subject == rtk_proto::CardSubject::Principal(runtime.principal())
-            && card.owner == runtime.principal()
-            && card.name == "remote owner regression"
-    }));
+    assert!(search().await);
     let located = api::completed(
         server
             .call::<ops::Locate>(&LocateRequest {
@@ -204,4 +212,45 @@ async fn an_empty_database_cannot_replace_an_enrolled_device_key() {
     let reopened = EndpointRuntime::open(directory.path()).await.unwrap();
     assert_eq!(reopened.principal(), principal);
     assert_eq!(reopened.endpoint().device_key(), key);
+}
+
+/// No key an installation trusts comes from the source code: two fresh installations have none in
+/// common. A key built into the program, whose private half anybody can read, would be in both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_installations_pin_no_key_in_common() {
+    let mut pinned = Vec::new();
+    for _ in 0..2 {
+        let state = tempfile::tempdir().unwrap();
+        let runtime = EndpointRuntime::open(state.path()).await.unwrap();
+        let (kt, ..) = runtime.endpoint().monitoring_inputs().await.unwrap();
+        let anchor = runtime.broker_anchor().await.unwrap();
+        let mut keys = vec![
+            ("log", kt.log_key.to_bytes().to_vec()),
+            ("log VRF", kt.vrf.to_bytes().to_vec()),
+            ("org root", anchor.root.to_bytes().to_vec()),
+            ("authority", anchor.authorities[0].key.to_bytes().to_vec()),
+            (
+                "broker",
+                rtk_sdk::local_broker::key(&state.path().join("broker"))
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            ),
+        ];
+        for witness in &kt.witnesses.witnesses {
+            keys.push(("co-signer", witness.public_key.to_bytes().to_vec()));
+            keys.push(("declaration", witness.declaration_key.to_bytes().to_vec()));
+        }
+        assert_eq!(
+            kt.witnesses.k, 0,
+            "an embedded broker's log claims no independent witness (PRD §7.6)"
+        );
+        pinned.push(keys);
+    }
+    for (what, key) in &pinned[0] {
+        assert!(
+            pinned[1].iter().all(|(_, other)| other != key),
+            "both installations trust the same {what} key"
+        );
+    }
 }

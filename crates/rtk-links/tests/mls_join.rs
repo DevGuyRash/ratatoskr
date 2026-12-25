@@ -29,6 +29,29 @@ fn guest_link_and_projection_admission_drive_real_mls_and_isolate_groups() {
             source_group
         };
         let kp = bob.key_package(&w);
+        let mut spec = common::spec(32, LinkLevel::L1, LinkVerb::JoinGuest);
+        spec.space = source;
+        spec.creator = alice.certificate.principal;
+        spec.device = alice.certificate.device;
+        if projection {
+            spec.join_target = Some(JoinTarget::Projection {
+                space: projected,
+                thread: ThreadId::from_bytes([7; 16]),
+                manifest_digest: [9; 32],
+            });
+        }
+        let plan =
+            machine::prepare(spec, &common::authority(), w.now, &common::registry()).unwrap();
+        let redemption = bob
+            .signer
+            .sign_statement(ticket::Redemption {
+                link: plan.declaration().link,
+                principal: bob.certificate.principal,
+                device: bob.certificate.device,
+                public_key: bob.certificate.device_key,
+                key_package: Some(kp.reference()),
+            })
+            .unwrap();
         let signed = bob
             .signer
             .sign_statement(JoinConsent {
@@ -36,6 +59,9 @@ fn guest_link_and_projection_admission_drive_real_mls_and_isolate_groups() {
                 key_package_ref: kp.reference(),
                 inviter_principal: alice.certificate.principal,
                 expiry: w.now.saturating_add(DurationMs::from_hours(1)),
+                redemption: Some(
+                    ticket::consent_digest(plan.declaration(), &redemption.statement).unwrap(),
+                ),
             })
             .unwrap();
         let consent = VerifiedJoinConsent::verify(
@@ -101,6 +127,7 @@ fn guest_link_and_projection_admission_drive_real_mls_and_isolate_groups() {
             key_package_ref: kp.reference(),
             inviter_principal: alice.certificate.principal,
             join_consent: Some(identity_consent),
+            sequenced_at: w.now,
         };
         let policy = EndpointAdmissionPolicy {
             space: target,
@@ -111,33 +138,10 @@ fn guest_link_and_projection_admission_drive_real_mls_and_isolate_groups() {
             approved_joins: Default::default(),
             auto_admit: Default::default(),
         };
-        let mut spec = common::spec(32, LinkLevel::L1, LinkVerb::JoinGuest);
-        spec.space = source;
-        spec.creator = alice.certificate.principal;
-        spec.device = alice.certificate.device;
-        if projection {
-            spec.join_target = Some(JoinTarget::Projection {
-                space: projected,
-                thread: ThreadId::from_bytes([7; 16]),
-                manifest_digest: [9; 32],
-            });
-        }
-        let plan =
-            machine::prepare(spec, &common::authority(), w.now, &common::registry()).unwrap();
-        let redemption = bob
-            .signer
-            .sign_statement(ticket::Redemption {
-                link: plan.declaration().link,
-                principal: bob.certificate.principal,
-                device: bob.certificate.device,
-                public_key: bob.certificate.device_key,
-                key_package: Some(kp.reference()),
-            })
-            .unwrap();
         ticket::Redemption::verify(&redemption).unwrap();
         let grant = ticket::approve_join(
             plan.declaration(),
-            &redemption.statement,
+            &redemption,
             &request,
             &policy,
             None,

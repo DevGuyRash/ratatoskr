@@ -238,41 +238,28 @@ where
     Ok(())
 }
 
-async fn probe<'a, P, J>(
-    shared: &Shared<P, J>,
-    session: &'a Renewal,
-) -> BrokerResult<(&'a Renewal, Option<Ownership>, Option<bool>)>
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    let state = shared
-        .journals
-        .primary
-        .state(
-            JournalKind::Authority,
-            Scope::Deployment,
-            key(session.principal, session.device),
-        )
-        .await?
-        .map(|bytes| decode::<Ownership>(&bytes))
-        .transpose()?;
+async fn probe(
+    session: &Renewal,
+    state: Option<Ownership>,
+    local: BrokerId,
+    now: Timestamp,
+) -> (&Renewal, Option<Ownership>, Option<bool>) {
     let alive = match state {
         Some(Ownership::Active {
             broker,
             session: owner,
             until,
             probe: true,
-        }) if broker == shared.broker_id()
+        }) if broker == local
             && owner == session.id
-            && until > shared.now()
-            && session.ended(shared.now()).is_none() =>
+            && until > now
+            && session.ended(now).is_none() =>
         {
             Some(session.liveness.alive().await)
         }
         _ => None,
     };
-    Ok((session, state, alive))
+    (session, state, alive)
 }
 
 /// Probe outside the transaction, then renew every due owner in one primary commit.
@@ -284,18 +271,29 @@ where
     if sessions.is_empty() {
         return Ok(());
     }
+    // Keep database work bounded even when a broker hosts the entire fleet.
+    const PAGE: usize = 256;
     let mut probes = Vec::with_capacity(sessions.len());
-    let mut pending = futures::stream::FuturesUnordered::new();
-    for session in sessions {
-        pending.push(probe(shared, session));
-        if pending.len() == 16
-            && let Some(result) = pending.next().await
-        {
-            probes.push(result?);
+    for page in sessions.chunks(PAGE) {
+        let keys: Vec<_> = page.iter().map(|s| key(s.principal, s.device)).collect();
+        let rows = shared
+            .journals
+            .primary
+            .states(JournalKind::Authority, Scope::Deployment, &keys)
+            .await?;
+        let mut pending = futures::stream::FuturesUnordered::new();
+        for (session, row) in page.iter().zip(rows) {
+            let state = row.map(|bytes| decode::<Ownership>(&bytes)).transpose()?;
+            pending.push(probe(session, state, shared.broker_id(), shared.now()));
+            if pending.len() == 16
+                && let Some(result) = pending.next().await
+            {
+                probes.push(result);
+            }
         }
-    }
-    while let Some(result) = pending.next().await {
-        probes.push(result?);
+        while let Some(result) = pending.next().await {
+            probes.push(result);
+        }
     }
     let now = shared.now();
     let half = DurationMs::from_millis(lease(shared).as_millis() / 2);
@@ -320,64 +318,73 @@ where
     let mut renewed = Vec::new();
     let mut ended = Vec::new();
     let mut dirty = false;
-    for (session, _, alive) in probes {
-        let state = tx
-            .get(key(session.principal, session.device))
-            .await?
-            .map(|bytes| decode::<Ownership>(&bytes))
-            .transpose()?;
-        let Some(Ownership::Active {
-            broker,
-            session: owner,
-            until,
-            probe,
-        }) = state
-        else {
-            session
-                .closer
-                .close(if state == Some(Ownership::Duplicate) {
-                    Outcome::DeviceDuplicate
-                } else {
-                    Outcome::TimedOut
-                });
-            continue;
-        };
-        if broker != shared.broker_id() || owner != session.id || (until <= shared.now() && probe) {
-            session.closer.close(Outcome::TimedOut);
-            continue;
-        }
-        if session.ended(shared.now()).is_some() || (probe && alive == Some(false)) {
-            tx.delete(key(session.principal, session.device)).await?;
-            ended.push((session, Outcome::TimedOut));
-        } else if probe && alive == Some(true) {
-            tx.put(
-                key(session.principal, session.device),
-                encode(&Ownership::Duplicate)?,
-            )
-            .await?;
-            ended.push((session, Outcome::DeviceDuplicate));
-        } else {
-            let half = DurationMs::from_millis(lease(shared).as_millis() / 2);
-            if until > shared.now().saturating_add(half) || until == session.expires {
+    for page in probes.chunks(PAGE) {
+        let keys: Vec<_> = page
+            .iter()
+            .map(|(s, _, _)| key(s.principal, s.device))
+            .collect();
+        let rows = tx.get_many(&keys).await?;
+        let mut updates = std::collections::BTreeMap::new();
+        for ((session, _, alive), row) in page.iter().zip(rows) {
+            let (session, alive) = (*session, *alive);
+            let state = row.map(|bytes| decode::<Ownership>(&bytes)).transpose()?;
+            let Some(Ownership::Active {
+                broker,
+                session: owner,
+                until,
+                probe,
+            }) = state
+            else {
+                session
+                    .closer
+                    .close(if state == Some(Ownership::Duplicate) {
+                        Outcome::DeviceDuplicate
+                    } else {
+                        Outcome::TimedOut
+                    });
+                continue;
+            };
+            if broker != shared.broker_id()
+                || owner != session.id
+                || (until <= shared.now() && probe)
+            {
+                session.closer.close(Outcome::TimedOut);
                 continue;
             }
-            let until = shared
-                .now()
-                .saturating_add(lease(shared))
-                .min(session.expires);
-            tx.put(
-                key(session.principal, session.device),
-                encode(&Ownership::Active {
-                    broker,
-                    session: owner,
-                    until,
-                    probe,
-                })?,
-            )
-            .await?;
-            renewed.push((session, until));
+            if session.ended(shared.now()).is_some() || (probe && alive == Some(false)) {
+                tx.delete(key(session.principal, session.device)).await?;
+                ended.push((session, Outcome::TimedOut));
+            } else if probe && alive == Some(true) {
+                updates.insert(
+                    key(session.principal, session.device),
+                    encode(&Ownership::Duplicate)?,
+                );
+                ended.push((session, Outcome::DeviceDuplicate));
+            } else {
+                let half = DurationMs::from_millis(lease(shared).as_millis() / 2);
+                if until > shared.now().saturating_add(half) || until == session.expires {
+                    continue;
+                }
+                let until = shared
+                    .now()
+                    .saturating_add(lease(shared))
+                    .min(session.expires);
+                updates.insert(
+                    key(session.principal, session.device),
+                    encode(&Ownership::Active {
+                        broker,
+                        session: owner,
+                        until,
+                        probe,
+                    })?,
+                );
+                renewed.push((session, until));
+            }
+            dirty = true;
         }
-        dirty = true;
+        if !updates.is_empty() {
+            tx.put_many(updates).await?;
+        }
     }
     if dirty {
         tx.commit().await?;

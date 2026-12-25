@@ -10,7 +10,7 @@ use common::*;
 use rtk_crypto::{CryptoError, signed_bytes};
 use rtk_proto::sign::classes;
 use rtk_proto::*;
-use rtk_types::{Generation, HasOutcome, Outcome, Timestamp};
+use rtk_types::{Generation, HasOutcome, Outcome, Timestamp, WakeTier};
 
 #[test]
 fn every_receipt_kind_is_built_only_by_its_issuer_role() {
@@ -58,6 +58,102 @@ fn a_receipt_is_signed_with_its_issuers_key_class_and_decoding_checks_the_role()
         .unwrap();
     bytes.splice(at..at + broker_issuer.len(), device_issuer);
     assert!(rtk_codec::from_slice::<Receipt>(&bytes).is_err());
+}
+
+/// PRD §19, §17.1: receipts existed before they named a wake tier. Those bytes are still read, and
+/// written again as they were, so their signatures and commitments hold.
+#[test]
+fn a_receipt_names_its_tier_without_changing_the_receipts_that_name_none() {
+    #[derive(serde::Serialize)]
+    struct Original {
+        kind: ReceiptKind,
+        subject: ReceiptSubject,
+        issuer: Issuer,
+        observed_at: Timestamp,
+    }
+    let keys = keys();
+    let receipt = |kind| {
+        Receipt::new(
+            kind,
+            ReceiptSubject::Message(message_ref()),
+            Issuer::Device(device()),
+            T0,
+        )
+        .unwrap()
+    };
+    let original = rtk_codec::to_vec(&Original {
+        kind: ReceiptKind::DispatchAttempted,
+        subject: ReceiptSubject::Message(message_ref()),
+        issuer: Issuer::Device(device()),
+        observed_at: T0,
+    })
+    .unwrap();
+    let read: Receipt = rtk_codec::from_slice(&original).unwrap();
+    assert_eq!(read, receipt(ReceiptKind::DispatchAttempted));
+    assert_eq!(read.tier(), None);
+    assert_eq!(rtk_codec::to_vec(&read).unwrap(), original);
+
+    let named = receipt(ReceiptKind::DispatchAttempted)
+        .delivered_by(WakeTier::D)
+        .unwrap();
+    let signed = Signed::sign(named, &keys.device).unwrap();
+    let back: Signed<Receipt> =
+        rtk_codec::from_slice(&rtk_codec::to_vec(&signed).unwrap()).unwrap();
+    assert_eq!(back.statement.tier(), Some(WakeTier::D));
+    back.verify(&keys.device.verifying_key()).unwrap();
+
+    // One receipt has one encoding, and decoding holds a tier to the rule building does.
+    let mut json = serde_json::to_value(receipt(ReceiptKind::InjectedIntoContext)).unwrap();
+    assert!(json.get("tier").is_none());
+    json["tier"] = serde_json::json!("B");
+    assert!(serde_json::from_value::<Receipt>(json.clone()).is_ok());
+    for refused in [serde_json::Value::Null, serde_json::json!("C")] {
+        json["tier"] = refused;
+        assert!(serde_json::from_value::<Receipt>(json.clone()).is_err());
+    }
+}
+
+/// PRD §19, §7.11: secrets were sealed before their creator's statement travelled with them. The
+/// golden bodies hold such bytes; here the statement is carried, and a payload has one encoding.
+#[test]
+fn a_secret_carries_its_creators_statement_and_one_without_it_keeps_its_encoding() {
+    let mut payload = secret_payload();
+    payload.authority = None;
+    let without = rtk_codec::to_vec(&payload).unwrap();
+    assert_eq!(
+        rtk_codec::from_slice::<SecretPayload>(&without).unwrap(),
+        payload
+    );
+    let mut json = serde_json::to_value(&payload).unwrap();
+    assert!(json.get("authority").is_none());
+    json["authority"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<SecretPayload>(json).is_err());
+
+    let keys = keys();
+    payload.authority = Some(
+        Signed::sign(
+            SecretAuthority {
+                creator: principal(),
+                device: device(),
+                nonce: [31; 32],
+                generation: Generation(1),
+                after: rtk_types::Seq(4),
+                space: space(),
+                origin: IngestOrigin::Import,
+                root: [32; 32],
+            },
+            &keys.device,
+        )
+        .unwrap(),
+    );
+    let with = rtk_codec::to_vec(&payload).unwrap();
+    assert_ne!(with, without);
+    let back: SecretPayload = rtk_codec::from_slice(&with).unwrap();
+    assert_eq!(back, payload);
+    back.authority
+        .unwrap()
+        .verify(&keys.device.verifying_key())
+        .unwrap();
 }
 
 #[test]
@@ -264,6 +360,7 @@ fn the_authority_journal_covers_section_19_and_operator_force_close() {
             | "device-removal"
             | "custodian-key-revocation"
             | "consent-filter-change"
+            | "quiet-hours-change"
             | "revocation" => Scope::Principal(principal()),
             "kt-head" => Scope::Org(org()),
             _ => Scope::Space(space()),

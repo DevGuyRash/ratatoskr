@@ -8,18 +8,40 @@ use rtk_sdk::services::{
     Ed25519VerifyingKey, codec,
     crypto::{ComputePool, VerifyingKey},
     http_signatures,
-    policy::{CapabilityToken, OperationRequest},
+    policy::{CapabilityToken, OperationRequest, Right},
     store::{EndpointStore, StoreError},
-    types::{HasOutcome, Outcome, PrincipalId, RequestId, SpaceId, ThreadId, Timestamp},
+    types::{
+        HasOutcome, OperatingParty, Outcome, PrincipalId, RequestId, SpaceId, ThreadId, Timestamp,
+    },
 };
 use rtk_sdk::{DelegateContext, Endpoint};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, Weak},
 };
 use zeroize::Zeroizing;
+
+/// A service outside this gateway that a delegate hands content to (§7.5, §17.4). One whose
+/// operator nobody states counts as the host's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegateService {
+    pub name: String,
+    #[serde(default)]
+    pub operator: Option<OperatingParty>,
+    #[serde(default)]
+    pub infrastructure: Option<OperatingParty>,
+}
+impl From<&str> for DelegateService {
+    fn from(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            operator: None,
+            infrastructure: None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelegateRegistration {
@@ -28,9 +50,13 @@ pub struct DelegateRegistration {
     /// Required HTTP signature key; absent means bearer-class, with its complete rights ceiling.
     pub signature_key: Option<[u8; 32]>,
     pub space: SpaceId,
-    pub thread: ThreadId,
+    /// The threads its capability is scoped to; it sees and touches no other.
+    pub threads: BTreeSet<ThreadId>,
+    /// What its capability was made with, for the operator to read. The capability decides.
+    #[serde(default)]
+    pub rights: BTreeSet<Right>,
     pub assistant: Option<Assistant>,
-    pub services: Vec<String>,
+    pub services: Vec<DelegateService>,
     /// The credential expiry when the trusted provisioner knows it. File-configured
     /// delegates may omit it; action-time Biscuit verification still enforces their token.
     #[serde(default)]
@@ -165,6 +191,10 @@ fn credential_key(bytes: &[u8]) -> Vec<u8> {
 fn class_key(assistant: &Assistant) -> Vec<u8> {
     format!("assistant/{assistant:?}").into_bytes()
 }
+/// The signed record an assistant's classification was last taken from.
+fn accepted_key(assistant: &Assistant) -> Vec<u8> {
+    format!("examination/{assistant:?}").into_bytes()
+}
 fn classification(
     tx: &rusqlite::Transaction<'_>,
     assistant: &Assistant,
@@ -189,11 +219,13 @@ impl AuthStore {
         registration: DelegateRegistration,
         token: CapabilityToken,
     ) -> Result<()> {
-        if registration.services.len() > 32
+        if registration.threads.is_empty()
+            || registration.threads.len() > 64
+            || registration.services.len() > 32
             || registration
                 .services
                 .iter()
-                .any(|s| s.is_empty() || s.len() > 1024)
+                .any(|s| s.name.is_empty() || s.name.len() > 1024)
         {
             return Err(Outcome::Malformed.into());
         }
@@ -216,11 +248,15 @@ impl AuthStore {
         );
         let delegated = self.endpoint.delegate(context);
         let mut allowed = false;
-        for op in ["send", rtk_sdk::GATEWAY_READ, "claim", "secret.use"] {
+        // A capability that authorizes nothing in the named threads is not worth a credential.
+        for (op, thread) in ["send", rtk_sdk::GATEWAY_READ, "claim", "secret.use"]
+            .into_iter()
+            .flat_map(|op| registration.threads.iter().map(move |thread| (op, *thread)))
+        {
             let checked = delegated
                 .authorize(OperationRequest {
                     space: Some(registration.space),
-                    thread: Some(registration.thread),
+                    thread: Some(thread),
                     ..OperationRequest::new(op, Vec::new())
                 })
                 .await;
@@ -248,6 +284,17 @@ impl AuthStore {
                 Outcome::PolicyDenied,
                 "delegate provisioning authority refused",
             ));
+        }
+        let mut takes_requests = false;
+        for thread in &registration.threads {
+            takes_requests |= delegated
+                .authorize(OperationRequest {
+                    space: Some(registration.space),
+                    thread: Some(*thread),
+                    ..OperationRequest::new("claim", Vec::new())
+                })
+                .await
+                .is_ok();
         }
         let private = self.private.clone();
         let now = self.endpoint.now();
@@ -305,6 +352,14 @@ impl AuthStore {
                 })
             })?
             .await??;
+        // An endpoint declines what others ask of it until its operator lists the operation
+        // (§12.9). Giving a delegate `claim` is that decision for ordinary requests for work: the
+        // gateway itself executes none of them.
+        if takes_requests {
+            self.endpoint
+                .allow_operations(["send".to_owned()].into())
+                .await?;
+        }
         Ok(())
     }
     pub async fn classification(&self, assistant: Assistant) -> Result<Classification> {
@@ -316,12 +371,12 @@ impl AuthStore {
     }
     /// The trusted release/evidence importer records the examined result; this method is
     /// deliberately absent from REST/MCP. Failed checks preserve the construction floor.
+    /// Presenting the accepted record again changes nothing, a demotion since then included.
     pub async fn record_classification(
         &self,
         mut record: Classification,
-        trust: rtk_sdk::ReleaseTrust,
+        trust: rtk_sdk::services::kt::ReleaseTrust,
         release: rtk_sdk::services::kt::ReleaseUpdate,
-        installed: u64,
     ) -> Result<()> {
         let _transition = self.transitions.lock().await;
         let clock = self.endpoint.clock();
@@ -335,9 +390,24 @@ impl AuthStore {
                 if release.artifact.digest != digest {
                     return Err(Error::from(Outcome::SignatureInvalid));
                 }
+                let accepted_key = accepted_key(&record.assistant);
+                let accepted: Option<rtk_sdk::services::kt::ReleaseArtifact> =
+                    private.with_txn(|tx| get(tx, &accepted_key))?;
+                if accepted.as_ref() == Some(&release.artifact) {
+                    return Ok(Default::default());
+                }
+                if accepted
+                    .as_ref()
+                    .is_some_and(|old| old.version == release.artifact.version)
+                {
+                    return Err(Error::new(
+                        Outcome::PolicyDenied,
+                        "a different examination record already has this version",
+                    ));
+                }
                 rtk_sdk::services::kt::verify_release_update(
                     &release,
-                    installed,
+                    accepted.map_or(0, |old| old.version),
                     &trust.signers,
                     &trust.witnesses,
                     None,
@@ -376,6 +446,7 @@ impl AuthStore {
                             }
                         }
                         put(tx, &class_key(&record.assistant), &record)?;
+                        put(tx, &accepted_key, &release.artifact)?;
                         Ok(qualified)
                     })
                     .map_err(Error::from)
@@ -388,6 +459,27 @@ impl AuthStore {
         }
         Ok(())
     }
+    /// Whether a newer record than `release` was accepted for `assistant` already.
+    pub(crate) async fn superseded(
+        &self,
+        assistant: &Assistant,
+        release: &rtk_sdk::services::kt::ReleaseUpdate,
+    ) -> Result<bool> {
+        let key = accepted_key(assistant);
+        let version = release.artifact.version;
+        let private = self.private.clone();
+        Ok(self
+            .compute
+            .submit(move || {
+                private.with_txn(|tx| {
+                    let accepted: Option<rtk_sdk::services::kt::ReleaseArtifact> = get(tx, &key)?;
+                    Ok(accepted.is_some_and(|accepted| accepted.version > version))
+                })
+            })?
+            .await??)
+    }
+    /// An operator's own failed check (A1: "not shown (date)"). It needs no signature, because
+    /// it can only close what a signed record opened.
     pub async fn record_failed_examination(&self, assistant: Assistant) -> Result<()> {
         let _transition = self.transitions.lock().await;
         let at = self.endpoint.now();
@@ -609,12 +701,33 @@ pub fn parse_authorization(headers: &http::HeaderMap) -> Result<Zeroizing<Vec<u8
 
 impl AuthStore {
     /// Permanently revoke this principal's registrations and queued delegated operations.
-    pub async fn revoke(&self, principal: PrincipalId) -> Result<()> {
+    /// Returns the latest of them, if it had any.
+    pub async fn revoke(&self, principal: PrincipalId) -> Result<Option<DelegateRegistration>> {
         let _transition = self.transitions.lock().await;
         self.endpoint.set_delegate_revoked(principal, true).await?;
+        self.end(move |registration| registration.principal == principal)
+            .await
+    }
+
+    /// End every registration for `space`, which this gateway no longer serves. The same
+    /// principals go on in the other spaces they were given credentials for.
+    pub(crate) async fn end_space(&self, space: SpaceId) -> Result<()> {
+        let _transition = self.transitions.lock().await;
+        self.end(move |registration| registration.space == space)
+            .await
+            .map(drop)
+    }
+
+    /// Mark the registrations that `ended` names revoked for good; returns the one of them that
+    /// would have lasted longest.
+    async fn end(
+        &self,
+        ended: impl Fn(&DelegateRegistration) -> bool + Send + 'static,
+    ) -> Result<Option<DelegateRegistration>> {
         let private = self.private.clone();
         let now = self.endpoint.now();
-        self.compute
+        Ok(self
+            .compute
             .submit(move || {
                 private.with_txn(|tx| {
                     let records = {
@@ -630,20 +743,26 @@ impl AuthStore {
                         rows.collect::<std::result::Result<Vec<_>, _>>()
                             .map_err(store_error)?
                     };
+                    let mut latest: Option<DelegateRegistration> = None;
                     for (key, bytes) in records {
                         let mut record = decode_record(&bytes)?;
-                        if record.registration.principal == principal {
+                        if ended(&record.registration) {
                             record.revoked = true;
                             record.operator_revoked = true;
                             record.revoked_at = Some(now);
                             put(tx, &key, &record)?;
+                            if latest
+                                .as_ref()
+                                .is_none_or(|held| held.expires < record.registration.expires)
+                            {
+                                latest = Some(record.registration);
+                            }
                         }
                     }
-                    Ok(())
+                    Ok(latest)
                 })
             })?
-            .await??;
-        Ok(())
+            .await??)
     }
 
     pub async fn registrations(&self) -> Result<Vec<DelegateRegistration>> {

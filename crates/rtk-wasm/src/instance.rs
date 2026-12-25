@@ -20,18 +20,21 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-/// Proof that this distinct ext-host process installed its filesystem/key-access
-/// filter across ALL threads. Construct before receiving guest work. The launcher
-/// still owns namespaces, identity, and starting a fresh process without key material.
+/// Proof that this distinct ext-host process installed its filesystem, key-access and
+/// network filter across ALL threads: it can open no file and make no connection. Construct
+/// before receiving guest work. The launcher still owns namespaces, identity, and starting a
+/// fresh process without key material.
 #[derive(Clone, Copy, Debug)]
 pub struct IsolatedProcess {
     _private: (),
 }
 impl IsolatedProcess {
-    #[cfg(unix)]
-    pub fn from_authenticated_supervisor(
-        stream: &rtk_ipc::AuthenticatedUnixStream,
-    ) -> Result<Self> {
+    /// Confine this process to the streams it already holds: it can open no file and make no
+    /// network connection, so every external effect it asks for is performed, journaled and
+    /// pinned by its supervisor (PRD §16.2, §16.6). This is what the shipped `rtkd ext-host`
+    /// uses, and the only confinement there is.
+    #[cfg(any(unix, windows))]
+    pub fn from_authenticated_supervisor(stream: &rtk_ipc::AuthenticatedStream) -> Result<Self> {
         let absent = || Error::Refused(Outcome::CapabilityAbsent);
         let pid = stream.peer_credentials().pid.ok_or_else(absent)?;
         if pid == std::process::id() {
@@ -58,8 +61,18 @@ impl IsolatedProcess {
                 }
             }
             use nix::libc;
-            // rtk-ipc framing uses read/write, never recvmsg or descriptor passing.
+            // rtk-ipc framing uses read/write on the streams that already exist, never recvmsg,
+            // descriptor passing or a new socket.
             let denied = [
+                libc::SYS_socket,
+                libc::SYS_socketpair,
+                libc::SYS_connect,
+                libc::SYS_bind,
+                libc::SYS_listen,
+                libc::SYS_accept,
+                libc::SYS_accept4,
+                libc::SYS_sendmsg,
+                libc::SYS_sendmmsg,
                 libc::SYS_open,
                 libc::SYS_openat,
                 libc::SYS_openat2,
@@ -86,14 +99,31 @@ impl IsolatedProcess {
                 libc::SYS_add_key,
                 libc::SYS_request_key,
             ];
+            // `send(2)` is `sendto(2)` with no address, and it is how an existing stream is
+            // written; only a send that names an address could reach a peer we hold no
+            // connection to.
+            let addressed = seccompiler::SeccompRule::new(vec![
+                seccompiler::SeccompCondition::new(
+                    4,
+                    seccompiler::SeccompCmpArgLen::Qword,
+                    seccompiler::SeccompCmpOp::Ne,
+                    0,
+                )
+                .map_err(|_| absent())?,
+            ])
+            .map_err(|_| absent())?;
+            let mut rules: std::collections::BTreeMap<i64, Vec<seccompiler::SeccompRule>> = denied
+                .into_iter()
+                .flat_map(|call| [call, call | 0x4000_0000])
+                // x32 also has distinct compat entries (execve, ptrace, recvmsg).
+                .chain((512..=547).map(|call| call | 0x4000_0000))
+                .map(|call| (call, Vec::new()))
+                .collect();
+            for call in [libc::SYS_sendto, libc::SYS_sendto | 0x4000_0000] {
+                rules.insert(call, vec![addressed.clone()]);
+            }
             let filter = seccompiler::SeccompFilter::new(
-                denied
-                    .into_iter()
-                    .flat_map(|call| [call, call | 0x4000_0000])
-                    // x32 also has distinct compat entries (execve, ptrace, recvmsg).
-                    .chain((512..=547).map(|call| call | 0x4000_0000))
-                    .map(|call| (call, Vec::new()))
-                    .collect(),
+                rules,
                 seccompiler::SeccompAction::Allow,
                 seccompiler::SeccompAction::Errno(libc::EPERM as u32),
                 seccompiler::TargetArch::x86_64,
@@ -161,7 +191,6 @@ pub struct InvocationResult {
     pub value: i32,
     pub output: Vec<ExtensionOutput>,
     logs: Vec<String>,
-    log_destinations: std::collections::BTreeSet<String>,
     pub usage: Usage,
 }
 impl InvocationResult {
@@ -169,12 +198,30 @@ impl InvocationResult {
     pub fn logs(&self) -> &[String] {
         &self.logs
     }
-    /// The allowlist was captured from the acknowledged declaration at invocation.
-    pub fn logs_for_export(&self, destination: &str) -> Result<&[String]> {
-        if !self.log_destinations.contains(destination) {
+    /// The logs that may leave for `destination` (§16.2d). The decision is the exporter's own:
+    /// `declared` is the manifest it verified, never anything this result carries, because a
+    /// result decoded from an extension process says only what that process chose. For the same
+    /// reason each line is sanitized again here, and no more than `limit` bytes leave in all.
+    pub fn logs_for_export(
+        &self,
+        declared: &crate::Manifest,
+        destination: &str,
+        limit: u64,
+    ) -> Result<Vec<String>> {
+        if !declared.log_destinations.contains(destination) {
             return Err(Error::Refused(Outcome::PolicyDenied));
         }
-        Ok(&self.logs)
+        let mut left = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut lines = Vec::new();
+        for log in &self.logs {
+            let line = crate::host::sanitize_log(log.as_bytes());
+            if line.len() > left {
+                break;
+            }
+            left -= line.len();
+            lines.push(line);
+        }
+        Ok(lines)
     }
 }
 impl Drop for InvocationResult {
@@ -240,6 +287,21 @@ impl ExtensionInstance {
         budgets: Budgets,
         services: HostServices,
     ) -> Result<Self> {
+        Self::install_at_generation(id, module, placement, budgets, services, Generation(1))
+    }
+    /// Install under a generation the native owner has already made durable, so that grants
+    /// and handles of an earlier incarnation of this instance can never match (PRD §16.4–16.5).
+    pub fn install_at_generation(
+        id: RegistrationId,
+        module: CompiledExtension,
+        placement: Placement,
+        budgets: Budgets,
+        services: HostServices,
+        generation: Generation,
+    ) -> Result<Self> {
+        if generation == Generation::default() {
+            return Err(Error::StaleHandle);
+        }
         placement.check(module.manifest())?;
         budgets.validate()?;
         Ok(Self {
@@ -250,7 +312,7 @@ impl ExtensionInstance {
                 services,
                 control: Mutex::new(Control {
                     module,
-                    generation: Generation(1),
+                    generation,
                     grants: BTreeMap::new(),
                     declaration: None,
                     quiescing: false,
@@ -399,7 +461,6 @@ impl ExtensionInstance {
             value,
             output: std::mem::take(&mut host.output),
             logs: std::mem::take(&mut host.logs),
-            log_destinations: host.manifest.log_destinations.clone(),
             usage: host.meter.usage.clone(),
         })
     }
@@ -409,6 +470,21 @@ impl ExtensionInstance {
         input: InvocationInput,
     ) -> Result<(CompiledExtension, String, HostContext)> {
         let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;
+        // This invocation's own grants are consumed here, before anything can refuse it: one
+        // that is refused leaves nothing behind to count against later invocations (§16.4).
+        let mut invocation_grants = Vec::new();
+        c.grants.retain(|_, g| {
+            if g.invocation == Some(scope.request)
+                && g.space == scope.space
+                && g.principal == scope.principal
+                && g.operation == scope.operation
+            {
+                invocation_grants.push(g.clone());
+                false
+            } else {
+                true
+            }
+        });
         if c.quiescing {
             return Err(Error::Quiescing);
         }
@@ -454,19 +530,6 @@ impl ExtensionInstance {
         let generation = c.generation;
         let state = c.state.clone();
         let state_version = c.state_version;
-        let mut invocation_grants = Vec::new();
-        c.grants.retain(|_, g| {
-            if g.invocation == Some(scope.request)
-                && g.space == scope.space
-                && g.principal == scope.principal
-                && g.operation == scope.operation
-            {
-                invocation_grants.push(g.clone());
-                false
-            } else {
-                true
-            }
-        });
         drop(c);
         let lease = InvocationLease {
             inner: self.inner.clone(),
@@ -667,10 +730,12 @@ impl ExtensionInstance {
         }
         c.state_version = c.state_version.saturating_add(1);
         c.quiescing = false;
+        // An effect stays reported until it is acknowledged as reconciled, whichever generation
+        // started it: a restored one from several swaps ago is as unfinished as the last one's.
         let effects = c
             .effects
             .values()
-            .filter(|e| e.generation == old_generation)
+            .filter(|e| e.generation <= old_generation)
             .cloned()
             .collect();
         self.inner.finished.notify_all();
@@ -732,6 +797,15 @@ impl ExtensionInstance {
     }
     /// After durable reconciliation/recording, release bounded report storage. This
     /// never deletes an attempt from the independent journal.
+    /// Start a new budget window for the instance-wide cumulative axes (fuel, wall clock and
+    /// output, §16.3). The live gauges are left alone: they track what is held now.
+    pub(crate) fn renew_cumulative_usage(&self) -> Result<()> {
+        let mut account = self.inner.account.lock().map_err(|_| Error::Host)?;
+        account.usage.fuel = 0;
+        account.usage.wall_clock_ms = 0;
+        account.usage.output = 0;
+        Ok(())
+    }
     pub fn acknowledge_effect(&self, attempt: AttemptId) -> Result<()> {
         let removed = self
             .inner

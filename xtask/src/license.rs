@@ -132,8 +132,8 @@ pub fn stage(root: &Path, packages: &[Package], destination: &Path) -> Result<()
     Ok(())
 }
 
-/// Package a prepared artifact directory with both own-license texts. Temporary archive
-/// creation followed by rename avoids publishing a partial tar after a tool failure.
+/// Archive a staged directory with both own-license texts and the notice set in it. Temporary
+/// archive creation followed by rename avoids publishing a partial tar after a tool failure.
 pub fn archive(
     root: &Path,
     packages: &[Package],
@@ -141,30 +141,11 @@ pub fn archive(
     output: &Path,
 ) -> Result<(), String> {
     stage(root, packages, staging)?;
-    let vendor = staging.join("vendor");
-    if !std::fs::symlink_metadata(&vendor).is_ok_and(|m| m.is_dir()) {
-        return Err("release requires a regular vendor directory, not a symlink".into());
-    }
-    let mut missing = Vec::new();
-    for entry in std::fs::read_dir(&vendor)
-        .map_err(|e| format!("release requires a complete vendor notice set: {e}"))?
-    {
-        let entry = entry.map_err(|e| e.to_string())?;
-        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-            return Err(format!(
-                "vendor package must be a directory: {}",
-                entry.path().display()
-            ));
-        }
-        if !has_license_text(&entry.path())? {
-            missing.push(entry.file_name().to_string_lossy().into_owned());
-        }
-    }
-    if !missing.is_empty() {
-        missing.sort();
+    let notices = staging.join(crate::notices::FILE);
+    if !std::fs::symlink_metadata(&notices).is_ok_and(|m| m.is_file() && m.len() > 0) {
         return Err(format!(
-            "incomplete dependency license/notice set; missing license text: {}",
-            missing.join(", ")
+            "release requires the complete notice set in {}",
+            notices.display()
         ));
     }
     let staging = staging.canonicalize().map_err(|e| e.to_string())?;
@@ -178,67 +159,34 @@ pub fn archive(
         return Err("release archive must be outside its staging directory".into());
     }
     let archive = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-    crate::supply::run(
-        Command::new("tar")
-            .args([
-                "--create",
-                "--sort=name",
-                "--mtime=@0",
-                "--owner=0",
-                "--group=0",
-                "--numeric-owner",
-            ])
-            .arg("--file")
-            .arg(archive.path())
-            .arg("--directory")
-            .arg(&staging)
-            .arg("."),
-    )?;
-    let entries = crate::supply::run(
-        Command::new("tar")
-            .arg("--list")
-            .arg("--file")
-            .arg(archive.path()),
-    )?;
-    let entries = String::from_utf8_lossy(&entries.stdout);
-    for license in ["./LICENSE-APACHE", "./LICENSE-MIT"] {
-        if !entries.lines().any(|entry| entry == license) {
-            return Err(format!("release archive lacks {license}"));
-        }
-    }
+    tar(&staging, archive.reopen().map_err(|e| e.to_string())?)?;
     archive
         .persist(output)
         .map_err(|e| format!("cannot publish release archive: {e}"))?;
     Ok(())
 }
 
-// A vendor tree preserves upstream files but cannot supply texts omitted from published crates.
-// Refuse incomplete packages until the release pipeline supplies a complete notice generator.
-fn has_license_text(dir: &Path) -> Result<bool, String> {
-    let mut found = false;
-    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let kind = entry.file_type().map_err(|e| e.to_string())?;
-        if kind.is_symlink() {
-            return Err(format!(
-                "license scan refuses symlink {}",
-                entry.path().display()
-            ));
-        }
-        if kind.is_dir() {
-            found |= has_license_text(&entry.path())?;
-        } else if kind.is_file() {
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if ["license", "licence", "copying", "notice"]
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
-            {
-                found |= !std::fs::read_to_string(entry.path())
-                    .map_err(|e| e.to_string())?
-                    .trim()
-                    .is_empty();
-            }
-        }
-    }
-    Ok(found)
+/// Write `directory` as a tar that depends only on its names, contents and executable bits.
+pub fn tar(directory: &Path, output: std::fs::File) -> Result<(), String> {
+    // Windows also ships BSD tar, which lacks GNU tar's reproducibility flags.
+    let tar = std::env::var_os("TAR").unwrap_or_else(|| "tar".into());
+    crate::supply::run(
+        Command::new(tar)
+            .env_remove("TAR_OPTIONS")
+            .current_dir(directory)
+            .stdout(output)
+            .args([
+                "--create",
+                "--format=gnu",
+                "--mode=u+rwX,go=rX",
+                "--sort=name",
+                "--mtime=@0",
+                "--owner=0",
+                "--group=0",
+                "--numeric-owner",
+            ])
+            .arg("--file=-")
+            .arg("."),
+    )?;
+    Ok(())
 }

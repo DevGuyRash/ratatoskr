@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use rtk_delivery::{AcceptanceEvidence, AcceptanceStatement, LifecycleEvent, RequestLifecycle};
-use rtk_proto::{ControlPayload, Payload, Signed};
+use rtk_proto::{ControlPayload, Payload, Signed, StateChange};
 use rtk_types::{DeviceId, Generation, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -95,6 +95,7 @@ pub(crate) fn ensure(
 }
 
 pub(crate) fn store(ctx: &Ctx<'_>, space: SpaceId, lifecycle: &RequestLifecycle) -> Result<()> {
+    crate::request_close::changed(ctx.tx, space, lifecycle.id())?;
     ctx.tx.put(
         LIFECYCLE,
         &crate::request::key(space, lifecycle.id()),
@@ -136,7 +137,7 @@ pub(crate) fn authorize(
             claim.principal != sender
                 || claim.device != device
                 || claim.generation != *generation
-                || claim.at.saturating_add(crate::CLAIM_LEASE) <= at
+                || claim.expires() <= at
         }) {
             return Err(Outcome::Fenced.into());
         }
@@ -369,15 +370,38 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result
             )?;
         }
     }
-    outbox::queue(
-        ctx,
-        Compose::new(
-            space,
-            held.header.statement.thread,
-            Payload::Control(ControlPayload::Domain {
-                name: CONTROL.into(),
-                body: rtk_codec::to_vec(&change)?,
-            }),
-        ),
-    )
+    let mut compose = Compose::new(
+        space,
+        held.header.statement.thread,
+        Payload::Control(ControlPayload::Domain {
+            name: CONTROL.into(),
+            body: rtk_codec::to_vec(&change)?,
+        }),
+    );
+    compose.audience = held.audience();
+    // The header states the change, so that the sequencer burns what the request's closure
+    // burns (§8.4).
+    let stated = match &change {
+        Change::Accept(_) => Some((StateChange::Accept, Generation(0))),
+        Change::DisputeEvidence { resolve: false, .. } => {
+            Some((StateChange::Dispute, Generation(0)))
+        }
+        Change::DisputeEvidence { resolve: true, .. } => {
+            Some((StateChange::ResolveDispute, Generation(0)))
+        }
+        Change::DeadLetter { generation, .. } => Some((StateChange::DeadLetter, *generation)),
+        Change::Redrive { .. } => None,
+    };
+    if stated.is_some() {
+        compose.state_change = stated;
+        compose.request = Some(outbox::RequestHeader {
+            request_id: held.request_id(),
+            parent: None,
+            op_class: rtk_types::OpClass::Control,
+            effect_class: None,
+            capability: None,
+            effect_key: None,
+        });
+    }
+    outbox::queue(ctx, compose)
 }

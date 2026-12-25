@@ -5,41 +5,16 @@
 
 mod common;
 
-use std::sync::Arc;
-
 use common::*;
-use rtk_broker::endpoint_feeds::{FeedCursor, FeedQuery, FeedSnapshot};
-use rtk_broker::wire::{AuthorityAck, BurnSubmit, RevokeSubmit};
+use rtk_broker::endpoint_feeds::{FeedCursor, FeedQuery, FeedSnapshot, RevokedSecret};
+use rtk_broker::wire::{AuthorityAck, BurnSubmit, RevokeSubmit, SecretRevocationAck};
 use rtk_proto::{
     BurnRequest, EntryHash, Frame, RevocationId, RevocationTarget, Scope, SendAccepted, Signed,
 };
-use rtk_types::{MessageRef, Outcome, SecretHandleId, SpaceId};
+use rtk_types::{Generation, MessageRef, Outcome, SecretHandleId, SpaceId};
 
 on_both! {
     burns_and_secret_revocations_are_read_incrementally_from_cursors => incremental;
-}
-
-/// Authorizes revoking exactly one secret, as the assembler's owner service would.
-struct OneSecret {
-    principal: rtk_types::PrincipalId,
-    handle: SecretHandleId,
-}
-impl rtk_broker::SecretRevocations for OneSecret {
-    fn authorize(
-        &self,
-        principal: rtk_types::PrincipalId,
-        _space: SpaceId,
-        handle: SecretHandleId,
-    ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<()>> {
-        let allowed = (principal, handle) == (self.principal, self.handle);
-        Box::pin(async move {
-            if allowed {
-                Ok(())
-            } else {
-                Err(rtk_broker::BrokerError::refused(Outcome::PolicyDenied))
-            }
-        })
-    }
 }
 
 fn burn(by: &Identity, space: SpaceId, accepted: &SendAccepted) -> BurnSubmit {
@@ -106,26 +81,33 @@ fn space_cursor(snapshot: &FeedSnapshot, space: SpaceId) -> FeedCursor {
         .expect("the space was read")
 }
 
+async fn burn_page(client: &mut Client, space: SpaceId) -> Frame {
+    let query = rtk_broker::burn_feed::Query {
+        space,
+        after: 0,
+        nonce: [random16(), random16()].concat().try_into().unwrap(),
+    };
+    let frame = client.corr_frame(Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "burn.sync".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&Signed::sign(query, &client.id.key).unwrap()).unwrap(),
+    });
+    client.call_frame(frame).await
+}
+
 async fn incremental(env: Env) {
     let alice_id = env.org.identity();
     let bob_id = env.org.identity();
     let handle = SecretHandleId::from_bytes(random16());
-    let broker = env
-        .start(Start {
-            secret_revocations: Some(Arc::new(OneSecret {
-                principal: alice_id.principal,
-                handle,
-            })),
-            ..Start::default()
-        })
-        .await;
+    let broker = env.start(Start::default()).await;
     let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
     let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
     let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
     let first = send_text(&mut alice, space, 1, b"burned first").await;
     let second = send_text(&mut alice, space, 1, b"burned second").await;
     open_or_refusal::<AuthorityAck>(&alice.call(&burn(&alice_id, space, &first)).await).unwrap();
-    open_or_refusal::<AuthorityAck>(
+    open_or_refusal::<SecretRevocationAck>(
         &alice
             .call(&RevokeSubmit {
                 id: RevocationId::from_bytes(random16()),
@@ -136,6 +118,33 @@ async fn incremental(env: Env) {
             .await,
     )
     .unwrap();
+    // The end of a generation is told apart from the end of the secret.
+    open_or_refusal::<SecretRevocationAck>(
+        &alice
+            .call(&RevokeSubmit {
+                id: RevocationId::from_bytes(random16()),
+                target: RevocationTarget::SecretThrough {
+                    space,
+                    handle,
+                    through: Generation(1),
+                },
+                compromised_since: None,
+                requested_at: now(),
+            })
+            .await,
+    )
+    .unwrap();
+
+    // A certified enrollment status is in the reader's own scope and is no event of it: the burns
+    // and revocations beside it still arrive. Taking the status ends the session it is about.
+    open_or_refusal::<AuthorityAck>(
+        &alice
+            .call(&env.org.principal_status(bob_id.principal, 1, false))
+            .await,
+    )
+    .unwrap();
+    drop(bob);
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
 
     // A burn no longer fails the feed: its notice is the burn head's evidence.
     let full = feeds(&mut bob, &broker.key, &[space], &[]).await.unwrap();
@@ -145,7 +154,20 @@ async fn incremental(env: Env) {
         (full.burns[0].space, full.burns[0].seq),
         (space, first.annotation.statement.seq)
     );
-    assert_eq!(full.revoked_secrets, vec![handle]);
+    // Whose secret it is, only its holders can read: the feed says who asked.
+    assert_eq!(
+        full.revoked_secrets,
+        [None, Some(Generation(1))].map(|through| RevokedSecret {
+            space,
+            handle,
+            issuer: alice_id.principal,
+            through,
+        })
+    );
+    // How far the log goes, so that a reader knows whether it missed a removal.
+    let (named, head) = full.logs[0];
+    assert_eq!((full.logs.len(), named), (1, space));
+    assert!(head >= second.annotation.statement.seq);
     let cursor = space_cursor(&full, space);
     assert_eq!(full.after, Vec::new());
 
@@ -212,7 +234,114 @@ async fn incremental(env: Env) {
             .err(),
         Some(Outcome::PolicyDenied)
     );
+    let removal = commit(
+        &alice.id,
+        space,
+        1,
+        rtk_types::Generation(1),
+        &[],
+        &[bob.id.device],
+    );
+    open_or_refusal::<SendAccepted>(&alice.call(&removal).await).unwrap();
+    assert_eq!(
+        feeds(&mut bob, &broker.key, &[space], &next.cursors)
+            .await
+            .err(),
+        Some(Outcome::NotFound)
+    );
+    assert_eq!(
+        refused(&burn_page(&mut bob, space).await),
+        Outcome::NotFound
+    );
     alice.close().await;
     bob.close().await;
+    broker.stop().await;
+}
+
+#[tokio::test]
+async fn feed_refresh_requires_a_roster_read_without_a_writer_session() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut outsider = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut owner).await;
+    let initial = feeds(&mut owner, &broker.key, &[space], &[]).await.unwrap();
+    let calls = primary.apply_calls(Scope::Space(space));
+    assert_eq!(
+        feeds(&mut outsider, &broker.key, &[space], &[]).await.err(),
+        Some(Outcome::NotFound)
+    );
+    primary.fail_next_register_read(space);
+    assert_eq!(
+        feeds(&mut owner, &broker.key, &[space], &initial.cursors)
+            .await
+            .err(),
+        Some(Outcome::JournalUnavailable)
+    );
+    let fresh = feeds(&mut owner, &broker.key, &[space], &initial.cursors)
+        .await
+        .unwrap();
+    assert_eq!(fresh.cursors, initial.cursors);
+    let response = burn_page(&mut owner, space).await;
+    let page: Signed<rtk_broker::burn_feed::Page> = rtk_codec::from_slice(&response.body).unwrap();
+    assert_eq!(page.verify(&broker.key).unwrap().query.space, space);
+    assert_eq!(primary.apply_calls(Scope::Space(space)), calls);
+    owner.close().await;
+    outsider.close().await;
+    broker.stop().await;
+}
+
+#[tokio::test]
+async fn a_refresh_in_flight_at_removal_cannot_disclose_a_later_burn() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    let sent = send_text(&mut owner, space, 1, b"before departure").await;
+    let initial = feeds(&mut member, &broker.key, &[space], &[])
+        .await
+        .unwrap();
+    let removed = member.id.device;
+    let (seen, release) = primary.hold_next_register_read(space);
+    let change = async {
+        seen.await.unwrap();
+        let removal = commit(
+            &owner.id,
+            space,
+            1,
+            rtk_types::Generation(1),
+            &[],
+            &[removed],
+        );
+        open_or_refusal::<SendAccepted>(&owner.call(&removal).await).unwrap();
+        let request = burn(&owner.id, space, &sent);
+        open_or_refusal::<AuthorityAck>(&owner.call(&request).await).unwrap();
+        release.send(()).unwrap();
+    };
+    let spaces = [space];
+    let (pending, ()) = tokio::time::timeout(WAIT, async {
+        tokio::join!(
+            feeds(&mut member, &broker.key, &spaces, &initial.cursors),
+            change
+        )
+    })
+    .await
+    .unwrap();
+    let snapshot = pending.unwrap();
+    assert!(snapshot.burns.is_empty());
+    assert_eq!(
+        space_cursor(&snapshot, space),
+        space_cursor(&initial, space)
+    );
+    assert_eq!(
+        feeds(&mut member, &broker.key, &spaces, &[]).await.err(),
+        Some(Outcome::NotFound)
+    );
+    let current = feeds(&mut owner, &broker.key, &spaces, &[]).await.unwrap();
+    assert_eq!(current.burns.len(), 1);
+    assert_eq!(current.burns[0].seq, sent.annotation.statement.seq);
+    member.close().await;
+    owner.close().await;
     broker.stop().await;
 }

@@ -21,6 +21,18 @@ use core::str::FromStr;
 pub trait HasOutcome {
     /// The outcome a caller reports for this error.
     fn outcome(&self) -> Outcome;
+
+    /// The proposal a human completes in a ceremony, when this error is the `ceremony-required`
+    /// that names one (§20.1).
+    fn proposal(&self) -> Option<crate::ProposalId> {
+        None
+    }
+
+    /// Why, for the person who asked, where the outcome alone leaves them guessing. It names nothing
+    /// they gave as input.
+    fn explanation(&self) -> Option<String> {
+        None
+    }
 }
 
 impl HasOutcome for Outcome {
@@ -41,6 +53,8 @@ string_enum! {
         RateLimit => "rate-limit",
         /// The recipient's own policy reduced it; never says which rule (§12.9).
         RecipientPolicy => "recipient-policy",
+        /// The target is no member of the space, or no longer.
+        NotInSpace => "not-in-space",
     }
 }
 
@@ -327,6 +341,9 @@ outcome_enum! {
             SignatureInvalid => "signature-invalid",
             /// The body does not match its header (§6.3 header honesty).
             HeaderMismatch => "header-mismatch",
+            /// The space requires a recent comparison with another member before content leaves,
+            /// and the last one is missing or too old (§7.7). Never the same as being offline.
+            VerificationStale => "verification-stale",
         }
         params {
             /// A wake was denied, optionally with the reason (§11.2): `wake-denied: no-right`.

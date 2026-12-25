@@ -194,6 +194,30 @@ pub async fn protocol<P: JournalApplier, J: JournalStore>(
             .await
             .unwrap();
         assert_eq!(state.is_some(), point == "journal.after_apply");
+        let absent = DedupKey([253; 32]);
+        let marker = DedupKey([n; 32]);
+        let other = Scope::Principal(rtk_types::PrincipalId::from_bytes([217; 16]));
+        assert!(
+            !primary
+                .contains_either(JournalKind::Authority, other, [marker, absent])
+                .await
+                .unwrap()
+        );
+        for keys in [[absent, marker], [marker, absent], [marker, marker]] {
+            assert_eq!(
+                primary
+                    .contains_either(JournalKind::Authority, scope, keys)
+                    .await
+                    .unwrap(),
+                point == "journal.after_apply"
+            );
+        }
+        assert!(
+            !primary
+                .contains_either(JournalKind::Evidence, scope, [marker, absent])
+                .await
+                .unwrap()
+        );
         replay_journal(primary, authority, JournalKind::Authority, scope, &apply)
             .await
             .unwrap();
@@ -337,6 +361,31 @@ pub async fn protocol<P: JournalApplier, J: JournalStore>(
         .await,
         Err(StoreError::Fenced)
     ));
+    // A reconciler decides about a request nobody claimed as well, and only with its own key.
+    let mut unclaimed = fixtures::reconciliation_record();
+    unclaimed.request_id = rtk_types::RequestId::from_bytes([98; 16]);
+    for (key, accepted) in [(&keys.device, false), (&keys.other_device, true)] {
+        let decision = EvidenceEvent::Reconciliation(Signed::sign(unclaimed.clone(), key).unwrap());
+        let answer = commit_evidence_event(
+            primary,
+            evidence,
+            space,
+            lease,
+            &decision,
+            compute.clone(),
+            validate,
+            &apply,
+        )
+        .await;
+        if accepted {
+            assert!(
+                matches!(answer, Ok(AppendOutcome::Committed(_))),
+                "{answer:?}"
+            );
+        } else {
+            assert!(matches!(answer, Err(StoreError::Invalid(_))), "{answer:?}");
+        }
+    }
     let mut closed = claim.clone();
     closed.closed_at = Some(fixtures::at(99));
     let mut transaction = primary.sequenced(space, lease).await.unwrap();
@@ -357,7 +406,7 @@ pub async fn protocol<P: JournalApplier, J: JournalStore>(
         Ok(AppendOutcome::Deduplicated(_))
     ));
     // AT-RST-2/6: losing the entire journal marks a real primary claim and blocks another E3 call.
-    let gaps = mark_evidence_gaps(primary, evidence, space, Timestamp::from_millis(0), None)
+    let gaps = mark_evidence_gaps(primary, space, Timestamp::from_millis(0))
         .await
         .unwrap();
     assert_eq!(gaps.len(), 1);

@@ -1,7 +1,7 @@
 //! The one error type of the endpoint library. Every variant maps to exactly one typed outcome
 //! (§6.5, P8); diagnostics name the failing rule and never carry content, keys or tokens.
 
-use rtk_types::{HasOutcome, Outcome};
+use rtk_types::{HasOutcome, Outcome, Timestamp};
 
 /// Why an endpoint operation was refused or did not complete.
 #[derive(Debug, thiserror::Error)]
@@ -66,6 +66,76 @@ pub enum SdkError {
     /// client completes (§20.1). Fetch it with [`Endpoint::proposal`](crate::Endpoint::proposal).
     #[error("ceremony-required: {0}")]
     CeremonyRequired(rtk_types::ProposalId),
+    /// An agent's first message to a transparent space since that is public (§6.2): refused once,
+    /// `policy-denied`, so that the agent knows before it writes for everyone. The next one goes.
+    #[error("policy-denied: the space is public now")]
+    SpaceIsPublic,
+    /// The high-risk rights of this device are withheld (§4.6): `policy-denied`, and why.
+    #[error("policy-denied: {0}")]
+    Withheld(Withheld),
+    /// A server dated its own answer further from this device's clock than two clocks may differ:
+    /// `policy-input-stale`, and why.
+    #[error("policy-input-stale: {}", CLOCKS_APART)]
+    ClocksApart,
+    /// What a machine asks for counts but for its dates, which this device's clock reaches within a
+    /// minute: `policy-input-stale`, and why. Asked again then, it is granted.
+    #[error("policy-input-stale: {}", DATED_AHEAD)]
+    DatedAhead,
+    /// No notices of a space may go to a platform (§17.6): `policy-denied`, and which rule says so.
+    #[error("policy-denied: {0}")]
+    NotifyRefused(NotifyRefused),
+}
+
+/// Which rule keeps notices of a space from a platform (§12.9, §17.6), as the principal whose own
+/// notices they are reads it.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum NotifyRefused {
+    /// The space's policy.
+    #[error("This space allows no notices to other services. Whoever administers it decides that.")]
+    Space,
+    /// The principal lacks `read` there.
+    #[error("You have no right to read this space, so you can get no notices of it.")]
+    Unreadable,
+    /// The principal's own consent does not approve this platform.
+    #[error("Your own consent does not approve {0} as a destination for notices.")]
+    Destination(String),
+    /// The same for an agent, whose operator lists what it approves (§25 F3).
+    #[error(
+        "This agent's consent does not approve {0} as a destination for notices. Its operator adds \"{0}\" to `approved_destinations` under [consent] in the daemon.toml file of the daemon's state directory, and restarts the daemon."
+    )]
+    AgentDestination(String),
+    /// The principal's own consent does not accept the space, whatever the destination.
+    #[error(
+        "Your own consent does not accept this space as it is now, so no notices of it are sent. `rtk consent review` shows your rules."
+    )]
+    Posture,
+}
+
+/// What a person is told for [`SdkError::ClocksApart`].
+pub const CLOCKS_APART: &str =
+    "the clocks of this machine and of the server are more than a minute apart; set both right";
+/// What a person is told for [`SdkError::DatedAhead`].
+pub const DATED_AHEAD: &str = "the clock of the machine that asks is a little ahead of this one's; ask again in a minute at most";
+
+/// Why a device of a recovered principal has no high-risk right now (§4.6), as its person reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Withheld {
+    /// The recovery is not in the journal yet, so the time to object has not begun.
+    #[error(
+        "The recovery that brought this device is not announced yet. Until it is, and for 72 hours after that, no device of yours has a high-risk right: none can invite or admit anybody, declassify, share a secret or spend."
+    )]
+    Unannounced,
+    /// The time to object is over then.
+    #[error(
+        "This identity was recovered, and the time to object is over at {}. Until then no device of yours has a high-risk right: none can invite or admit anybody, declassify, share a secret or spend.",
+        .0.rfc3339()
+    )]
+    Until(Timestamp),
+    /// Somebody objected in time.
+    #[error(
+        "Somebody objected to the recovery that brought this device, so it has no high-risk right: it cannot invite or admit anybody, declassify, share a secret or spend."
+    )]
+    Objected,
 }
 
 impl SdkError {
@@ -123,6 +193,27 @@ impl HasOutcome for SdkError {
             SdkError::Failpoint(_) => Outcome::Failed,
             SdkError::Invalid(_) => Outcome::Malformed,
             SdkError::CeremonyRequired(_) => Outcome::CeremonyRequired,
+            SdkError::SpaceIsPublic => Outcome::PolicyDenied,
+            SdkError::Withheld(_) => Outcome::PolicyDenied,
+            SdkError::ClocksApart | SdkError::DatedAhead => Outcome::PolicyInputStale,
+            SdkError::NotifyRefused(_) => Outcome::PolicyDenied,
+        }
+    }
+
+    fn proposal(&self) -> Option<rtk_types::ProposalId> {
+        match self {
+            SdkError::CeremonyRequired(proposal) => Some(*proposal),
+            _ => None,
+        }
+    }
+
+    fn explanation(&self) -> Option<String> {
+        match self {
+            SdkError::Withheld(why) => Some(why.to_string()),
+            SdkError::ClocksApart => Some(CLOCKS_APART.to_owned()),
+            SdkError::DatedAhead => Some(DATED_AHEAD.to_owned()),
+            SdkError::NotifyRefused(why) => Some(why.to_string()),
+            _ => None,
         }
     }
 }

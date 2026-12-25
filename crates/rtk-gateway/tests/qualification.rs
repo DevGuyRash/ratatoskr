@@ -12,11 +12,7 @@ use rtk_policy::{CapabilityToken, Right, SpaceTemplate};
 use rtk_types::{DurationMs, HasOutcome, Outcome, PrincipalId, ReachClass, Timestamp};
 use std::sync::Arc;
 
-fn release(
-    record: &Classification,
-    at: Timestamp,
-    version: u64,
-) -> (rtk_sdk::ReleaseTrust, ReleaseUpdate) {
+fn release(record: &Classification, at: Timestamp, version: u64) -> (ReleaseTrust, ReleaseUpdate) {
     let mut rng = SeededRng::from_u64(950);
     let signers = [
         SigningKey::generate(&mut rng, KeyClass::ReleaseSigner),
@@ -92,7 +88,7 @@ fn release(
             .to_note_signature(&witness.public_key());
         checkpoint = checkpoint.with_signature(cosignature).unwrap();
     }
-    let trust = rtk_sdk::ReleaseTrust {
+    let trust = ReleaseTrust {
         signers: ReleaseSignerSet::new(signers.iter().map(|s| s.verifying_key()).collect(), 2)
             .unwrap(),
         origin: "gateway.test/releases".into(),
@@ -103,7 +99,7 @@ fn release(
     let update = ReleaseUpdate {
         signatures: signers
             .iter()
-            .map(|s| sign_release(s, &artifact).unwrap())
+            .map(|s| sign_release(s, "gateway.test/releases", 0, &artifact).unwrap())
             .collect(),
         artifact,
         log_leaf: leaf,
@@ -149,7 +145,7 @@ async fn demotion_requires_a_new_verified_pass_and_a_new_credential() {
     let mut bad = update.clone();
     bad.signatures.pop();
     assert!(
-        auth.record_classification(classification.clone(), trust.clone(), bad, 0)
+        auth.record_classification(classification.clone(), trust.clone(), bad)
             .await
             .is_err()
     );
@@ -160,7 +156,7 @@ async fn demotion_requires_a_new_verified_pass_and_a_new_credential() {
             .unwrap()
             .permits_delegate(clock.now())
     );
-    auth.record_classification(classification.clone(), trust.clone(), update.clone(), 0)
+    auth.record_classification(classification.clone(), trust.clone(), update.clone())
         .await
         .unwrap();
     let principal = PrincipalId::from_bytes([97; 16]);
@@ -169,7 +165,8 @@ async fn demotion_requires_a_new_verified_pass_and_a_new_credential() {
         holder: member.endpoint.device_key(),
         signature_key: None,
         space,
-        thread,
+        threads: [thread].into(),
+        rights: Default::default(),
         assistant: Some(Assistant::Muse),
         services: vec!["synthetic test client".into()],
         expires: None,
@@ -209,7 +206,7 @@ async fn demotion_requires_a_new_verified_pass_and_a_new_credential() {
             .unwrap()
             .permits_delegate(clock.now())
     );
-    auth.record_classification(classification.clone(), trust, update, 1)
+    auth.record_classification(classification.clone(), trust, update)
         .await
         .unwrap();
     assert!(
@@ -233,7 +230,7 @@ async fn demotion_requires_a_new_verified_pass_and_a_new_credential() {
         )
         .unwrap();
     let (trust, update) = release(&classification, clock.now(), 2);
-    auth.record_classification(classification.clone(), trust, update, 1)
+    auth.record_classification(classification.clone(), trust, update)
         .await
         .unwrap();
     let replacement = member
@@ -274,7 +271,8 @@ async fn demotion_requires_a_new_verified_pass_and_a_new_credential() {
         holder: member.endpoint.device_key(),
         signature_key: None,
         space,
-        thread,
+        threads: [thread].into(),
+        rights: Default::default(),
         assistant: Some(Assistant::Muse),
         services: vec!["operator revocation test client".into()],
         expires: None,
@@ -320,7 +318,7 @@ async fn demotion_requires_a_new_verified_pass_and_a_new_credential() {
         )
         .unwrap();
     let (trust, update) = release(&classification, clock.now(), 3);
-    auth.record_classification(classification, trust, update, 1)
+    auth.record_classification(classification, trust, update)
         .await
         .unwrap();
     assert_eq!(
@@ -357,7 +355,8 @@ async fn demotion_requires_a_new_verified_pass_and_a_new_credential() {
                 holder: member.endpoint.device_key(),
                 signature_key: None,
                 space,
-                thread,
+                threads: [thread].into(),
+                rights: Default::default(),
                 assistant: Some(Assistant::Muse),
                 services: vec!["replacement".into()],
                 expires: None,

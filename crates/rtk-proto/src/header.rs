@@ -10,8 +10,8 @@ use std::collections::BTreeSet;
 
 use rtk_crypto::ContentCommitment;
 use rtk_types::{
-    BurnClass, DeviceId, EffectClass, Generation, HeaderDigest, Kind, OpClass, PrincipalId,
-    RequestId, RetentionClass, SpaceId, ThreadId, WakeLevel,
+    BurnClass, DeviceId, DurationMs, EffectClass, Generation, HeaderDigest, Kind, OpClass,
+    PrincipalId, RequestId, RetentionClass, SpaceId, ThreadId, WakeLevel,
 };
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +75,15 @@ pub struct PublicHeader {
     /// The previous link in the sender's chain (§8.6).
     pub prev_link: ChainLink,
 }
+impl PublicHeader {
+    /// The moderators a report is made to (§9.4); nothing when this is no report made to anybody.
+    pub fn reports_to(&self) -> Option<&BTreeSet<PrincipalId>> {
+        match (&self.kind, &self.audience) {
+            (Kind::Report, Audience::Principals(moderators)) => Some(moderators),
+            _ => None,
+        }
+    }
+}
 
 impl PublicHeader {
     /// Check the header's own invariants (§6.3, §6.4): `wake_targets` is empty when
@@ -103,6 +112,16 @@ impl PublicHeader {
             ));
         }
         Ok(())
+    }
+
+    /// The request this message belongs to: a request itself, or the one that a result, a progress
+    /// report or a lifecycle statement is about. A result has a lineage of its own and names the
+    /// request it closes as its parent (§6.5).
+    pub fn subject_request(&self) -> RequestId {
+        match (&self.kind, self.parent_request) {
+            (Kind::Request, _) | (_, None) => self.request_id,
+            (_, Some(parent)) => parent,
+        }
     }
 
     /// The canonical header bytes the franking commitment covers: every field except
@@ -164,7 +183,6 @@ pub enum Audience {
     /// An explicit subset of principals.
     Principals(BTreeSet<PrincipalId>),
 }
-
 /// A claim or request-state transition a message claims (§6.5, §6.6, §14.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -187,6 +205,37 @@ pub enum StateChange {
     Dispute,
     /// Resolve a dispute.
     ResolveDispute,
+    /// Claim under a caller-selected lease, subject to the broker's ceiling (§14.2).
+    ClaimFor(DurationMs),
+    /// Renew for at least this long from sequencing time.
+    RenewFor(DurationMs),
+    /// Close the space (§8.4 `on-space-close`). The signed header that carries it is the signed
+    /// close statement: the sequencer acts on it without reading the sealed body.
+    CloseSpace,
+}
+
+/// The duration agreed by the broker and endpoints for an unqualified claim or renewal.
+pub const CLAIM_LEASE: DurationMs = DurationMs::from_mins(10);
+
+impl StateChange {
+    /// Requested lease on a claim or renewal, including the original unit variants.
+    pub fn lease(self) -> Option<DurationMs> {
+        match self {
+            Self::Claim | Self::Renew => Some(CLAIM_LEASE),
+            Self::ClaimFor(lease) | Self::RenewFor(lease) => Some(lease),
+            _ => None,
+        }
+    }
+
+    /// True only when acquiring a new generation.
+    pub fn is_claim(self) -> bool {
+        matches!(self, Self::Claim | Self::ClaimFor(_))
+    }
+
+    /// True only when extending a held generation.
+    pub fn is_renewal(self) -> bool {
+        matches!(self, Self::Renew | Self::RenewFor(_))
+    }
 }
 
 /// The `size_bucket` field: the padded length, in bytes, of the sealed body plaintext.
@@ -195,20 +244,35 @@ pub enum StateChange {
 )]
 pub struct SizeBucket(pub u32);
 
+/// The buckets of a space that chose none (§5).
+pub const DEFAULT_SIZE_BUCKETS: [u32; 5] = [256, 1024, 4096, 16_384, 65_536];
+
 impl SizeBucket {
-    /// The bucket a plaintext of `len` bytes is padded to: the smallest configured bucket at
-    /// least `len`, or exactly `len` when the space configures no buckets. `None` when `len`
-    /// exceeds every configured bucket (§5: spaces choose size-padding buckets).
+    /// Whether a space can pad to these buckets: ascending powers of two from 256 bytes to 64 KiB.
+    /// Nothing smaller hides anything, and an attachment padded to one of these stays within the
+    /// chunks it needs anyway.
+    pub fn valid(buckets: &[u32]) -> bool {
+        !buckets.is_empty()
+            && buckets
+                .iter()
+                .all(|bucket| bucket.is_power_of_two() && (256..=65_536).contains(bucket))
+            && buckets.windows(2).all(|pair| pair[0] < pair[1])
+    }
+
+    /// The size a plaintext of `len` bytes is padded to: the smallest bucket that holds it, or
+    /// the next multiple of the largest one. No buckets leaves the length as it is, for bytes
+    /// that stay on this endpoint. `None` when the size does not fit the field.
     pub fn choose(len: usize, buckets: &[u32]) -> Option<SizeBucket> {
         let len = u32::try_from(len).ok()?;
-        if buckets.is_empty() {
+        let Some(largest) = buckets.iter().copied().max() else {
             return Some(SizeBucket(len));
-        }
+        };
         buckets
             .iter()
             .copied()
             .filter(|bucket| *bucket >= len)
             .min()
+            .or_else(|| len.checked_next_multiple_of(largest))
             .map(SizeBucket)
     }
 }

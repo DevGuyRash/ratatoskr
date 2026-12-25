@@ -321,6 +321,36 @@ pub enum BindingRole {
     Controller,
     /// A recovery signer.
     RecoverySigner,
+    /// The OpenPGP key the email bridge encrypts relay-sealed mail to (§4.11, §17.6). It
+    /// authorizes nothing else: no statement, no recovery.
+    MailEncryption,
+    /// The OpenPGP or S/MIME key whose signature on inbound mail makes it the principal's own
+    /// (§4.11 "source authentication of signed inbound email", §17.6). It authorizes nothing else:
+    /// no statement, no recovery, and nothing is encrypted to it.
+    MailSigning,
+}
+
+impl BindingRole {
+    /// The role's name in a key-transparency attribute (§4.11, §7.6).
+    pub fn kt_name(self) -> &'static str {
+        match self {
+            Self::Controller => "controller",
+            Self::RecoverySigner => "recovery-signer",
+            Self::MailEncryption => "mail-encryption",
+            Self::MailSigning => "mail-signing",
+        }
+    }
+    /// The role a key-transparency attribute names, if it names one.
+    pub fn from_kt_name(name: &str) -> Option<Self> {
+        [
+            Self::Controller,
+            Self::RecoverySigner,
+            Self::MailEncryption,
+            Self::MailSigning,
+        ]
+        .into_iter()
+        .find(|role| role.kt_name() == name)
+    }
 }
 
 /// An external-key role binding (§4.11), signed in both directions.
@@ -379,6 +409,16 @@ pub enum ControllerStatementBody {
         /// The relaxed policy.
         policy: DerivativePolicy,
     },
+    /// The `consent:loosen` of the projection an author published in one space: what others may
+    /// derive there from now on. It names the decision it replaces and counts for no other.
+    DerivativeLoosen {
+        /// The space.
+        space: SpaceId,
+        /// The consent generation `cg` in force when it was decided. The new one is the next.
+        base: u64,
+        /// The wider decision.
+        value: DerivativeValue,
+    },
     /// An author's bridge opt-in.
     BridgeOptIn {
         /// The attachment or platform and operator.
@@ -424,6 +464,9 @@ impl Statement for ControllerStatement {
             ControllerStatementBody::ControllerChange { .. } => classes::CONTROLLER_CHANGE,
             ControllerStatementBody::Veto { .. } => classes::CONTROLLER_VETO,
             ControllerStatementBody::DerivativeRelax { .. } => classes::CONTROLLER_DERIVATIVE_RELAX,
+            ControllerStatementBody::DerivativeLoosen { .. } => {
+                classes::CONTROLLER_DERIVATIVE_LOOSEN
+            }
             ControllerStatementBody::BridgeOptIn { .. } => classes::CONTROLLER_BRIDGE_OPT_IN,
             ControllerStatementBody::AskAnswer { .. } => classes::CONTROLLER_ASK_ANSWER,
             ControllerStatementBody::Reveal { .. } => classes::CONTROLLER_REVEAL,

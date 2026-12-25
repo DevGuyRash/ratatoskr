@@ -1,0 +1,398 @@
+//! OPAQUE exchanges and purpose-scoped web sessions (PRD §4.11, §4.8; spec 02 §3.9).
+//!
+//! OPAQUE serves two uses only: backup retrieval and a bridge or gateway web session. A password
+//! never authenticates to the broker and never reads an L3 link, with or without this feature.
+//! Exchange state belongs to the live role process: it expires in five minutes, is consumed by
+//! its finish call even when that fails, and does not survive a restart.
+use super::protocol::{AuthorityResponse, Secret};
+use rtk_authority::{Authority, OpaquePurpose, OpaqueRegistration, OpaqueRegistrationUpload};
+use rtk_crypto::KeyStore;
+use rtk_proto::Signed;
+use rtk_store::{JournalApplier, JournalStore};
+#[cfg(feature = "opaque")]
+use rtk_types::Timestamp;
+use rtk_types::{Outcome, PrincipalId};
+use serde::{Deserialize, Serialize};
+
+/// Names a login exchange the role is holding.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct OpaqueLoginId([u8; 16]);
+
+/// Public protocol messages. Uploads, finalizations and session credentials travel as the
+/// frame's secret.
+#[derive(Serialize, Deserialize)]
+pub enum OpaqueOperation {
+    Register(Signed<OpaqueRegistration>),
+    /// The frame's secret is the OPAQUE record upload.
+    Upload {
+        authorization: Signed<OpaqueRegistrationUpload>,
+        #[serde(with = "serde_bytes")]
+        encrypted_backup: Option<Vec<u8>>,
+    },
+    Login {
+        principal: PrincipalId,
+        purpose: OpaquePurpose,
+        #[serde(with = "serde_bytes")]
+        request: Vec<u8>,
+    },
+    /// The frame's secret is the client's finalization.
+    Finish(OpaqueLoginId),
+    /// Only finish a bridge login, before any other purpose's private reply is created.
+    FinishBridge(OpaqueLoginId),
+    /// The frame's secret is the credential issued by a bridge or gateway `Finish`.
+    WebSession(OpaquePurpose),
+    EndBridgeSession,
+}
+
+/// The purpose gate, ahead of everything else. A password never authenticates to the broker and
+/// never reads a link, so those purposes are `policy-denied` in every build; only a purpose that
+/// is allowed can be merely `capability-absent`.
+fn check_purpose(operation: &OpaqueOperation) -> rtk_authority::Result<()> {
+    let purpose = match operation {
+        OpaqueOperation::Register(request) => request.statement.purpose,
+        OpaqueOperation::Upload { authorization, .. } => authorization.statement.purpose,
+        OpaqueOperation::Login { purpose, .. } | OpaqueOperation::WebSession(purpose) => *purpose,
+        OpaqueOperation::Finish(_) => return Ok(()),
+        OpaqueOperation::FinishBridge(_) | OpaqueOperation::EndBridgeSession => {
+            OpaquePurpose::BridgeSession
+        }
+    };
+    rtk_authority::require_opaque(purpose)?;
+    // Other workspace members can enable OPAQUE in the dependency alone.
+    if !cfg!(feature = "opaque") {
+        return Err(rtk_authority::Error::Refused(Outcome::CapabilityAbsent));
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(feature = "opaque"), allow(dead_code))]
+#[derive(Default)]
+pub(super) struct Sessions {
+    #[cfg(feature = "opaque")]
+    logins: std::collections::BTreeMap<OpaqueLoginId, Pending>,
+    #[cfg(feature = "opaque")]
+    web: std::collections::BTreeMap<[u8; 32], WebSession>,
+}
+
+#[cfg(feature = "opaque")]
+const MAX_LOGINS: usize = 32;
+#[cfg(feature = "opaque")]
+const MAX_WEB_SESSIONS: usize = 128;
+
+#[cfg(feature = "opaque")]
+struct Pending {
+    login: rtk_authority::OpaqueLogin,
+    purpose: OpaquePurpose,
+    expiry: Timestamp,
+}
+#[cfg(feature = "opaque")]
+struct WebSession {
+    label: &'static str,
+    principal: PrincipalId,
+    purpose: OpaquePurpose,
+    expiry: Timestamp,
+}
+
+#[cfg(feature = "opaque")]
+fn require_live_human(
+    kind: rtk_proto::PrincipalKind,
+    revoked: bool,
+    expiry: Timestamp,
+    now: Timestamp,
+) -> rtk_authority::Result<()> {
+    if kind != rtk_proto::PrincipalKind::Human || revoked || now >= expiry {
+        return Err(rtk_authority::Error::Refused(Outcome::NotAdmitted));
+    }
+    Ok(())
+}
+
+impl Sessions {
+    #[cfg(feature = "opaque")]
+    fn prune(&mut self, now: Timestamp) {
+        self.logins.retain(|_, login| now < login.expiry);
+        self.web.retain(|_, session| now < session.expiry);
+    }
+
+    pub(super) async fn call<P: JournalApplier, J: JournalStore, K: KeyStore + 'static>(
+        &mut self,
+        authority: &Authority<P, J, K>,
+        operation: OpaqueOperation,
+        secret: Option<Secret>,
+        requester: rtk_authority::RequesterKey,
+    ) -> rtk_authority::Result<(AuthorityResponse, Option<Secret>)> {
+        use rtk_authority::Error;
+        // A forbidden purpose is refused before any feature check or allocation.
+        check_purpose(&operation)?;
+        #[cfg(not(feature = "opaque"))]
+        {
+            let _ = (authority, secret, requester);
+            Err(Error::Refused(Outcome::CapabilityAbsent))
+        }
+        #[cfg(feature = "opaque")]
+        {
+            use rand_core::RngCore;
+            use rtk_crypto::OsRng;
+            use rtk_env::Clock;
+            use rtk_types::DurationMs;
+            use zeroize::Zeroizing;
+            let now = rtk_env::SystemClock.now();
+            self.prune(now);
+            let expiry = now.saturating_add(DurationMs::from_mins(5));
+            let mut outgoing = None;
+            let response = match operation {
+                OpaqueOperation::Register(request) => {
+                    if secret.is_some() {
+                        return Err(Error::Refused(Outcome::Malformed));
+                    }
+                    AuthorityResponse::OpaqueMessage {
+                        login: None,
+                        response: authority.opaque_registration(request, &mut OsRng).await?,
+                        label: rtk_authority::OPAQUE_HOST_PATH.into(),
+                    }
+                }
+                OpaqueOperation::Upload {
+                    authorization,
+                    encrypted_backup,
+                } => {
+                    let upload = secret.ok_or(Error::Refused(Outcome::Malformed))?;
+                    let (principal, purpose) = (
+                        authorization.statement.principal,
+                        authorization.statement.purpose,
+                    );
+                    authority
+                        .store_opaque_record(authorization, upload, encrypted_backup)
+                        .await?;
+                    // A replaced record ends the sessions the old passphrase opened.
+                    self.web.retain(|_, session| {
+                        session.principal != principal || session.purpose != purpose
+                    });
+                    AuthorityResponse::Done
+                }
+                OpaqueOperation::Login {
+                    principal,
+                    purpose,
+                    request,
+                } => {
+                    if secret.is_some() {
+                        return Err(Error::Refused(Outcome::Malformed));
+                    }
+                    if self.logins.len() >= MAX_LOGINS {
+                        return Err(Error::Overloaded {
+                            retry_after: DurationMs::from_mins(1),
+                        });
+                    }
+                    let mut id = [0; 16];
+                    OsRng.fill_bytes(&mut id);
+                    let id = OpaqueLoginId(id);
+                    let (login, response) = authority
+                        .opaque_login(requester, principal, purpose, request, &mut OsRng)
+                        .await?;
+                    self.logins.insert(
+                        id,
+                        Pending {
+                            login,
+                            purpose,
+                            expiry,
+                        },
+                    );
+                    AuthorityResponse::OpaqueMessage {
+                        login: Some(id),
+                        response,
+                        label: rtk_authority::OPAQUE_HOST_PATH.into(),
+                    }
+                }
+                OpaqueOperation::Finish(id) | OpaqueOperation::FinishBridge(id) => {
+                    let pending = self
+                        .logins
+                        .get(&id)
+                        .ok_or(Error::Refused(Outcome::NotAdmitted))?;
+                    if matches!(operation, OpaqueOperation::FinishBridge(_))
+                        && pending.purpose != OpaquePurpose::BridgeSession
+                    {
+                        return Err(Error::Refused(Outcome::NotAdmitted));
+                    }
+                    if pending.purpose != OpaquePurpose::BackupRetrieval
+                        && self.web.len() >= MAX_WEB_SESSIONS
+                    {
+                        return Err(Error::Overloaded {
+                            retry_after: DurationMs::from_mins(1),
+                        });
+                    }
+                    // Only a finalization attempt consumes the exchange.
+                    let pending = self
+                        .logins
+                        .remove(&id)
+                        .ok_or(Error::Refused(Outcome::NotAdmitted))?;
+                    let finalization = secret.ok_or(Error::Refused(Outcome::Malformed))?;
+                    let access = authority
+                        .finish_opaque_login(pending.login, finalization)
+                        .await?;
+                    if access.purpose != OpaquePurpose::BackupRetrieval {
+                        let record = authority.principal(access.principal).await?;
+                        let credential = &record.enrollment.credential.statement;
+                        require_live_human(
+                            credential.kind,
+                            record.revoked,
+                            credential.expiry,
+                            now,
+                        )?;
+                        // The credential is bound to this exchange through its session key.
+                        let mut credential = Zeroizing::new(vec![0; 32]);
+                        rtk_crypto::hkdf_sha256(
+                            b"ratatoskr.authority.opaque-web-session/1",
+                            access.session_key.as_ref(),
+                            &id.0,
+                            &mut credential,
+                        )?;
+                        self.web.insert(
+                            rtk_crypto::sha256(&credential),
+                            WebSession {
+                                label: access.label,
+                                principal: access.principal,
+                                purpose: access.purpose,
+                                expiry,
+                            },
+                        );
+                        outgoing = Some(credential);
+                    }
+                    AuthorityResponse::OpaqueAccess {
+                        principal: access.principal,
+                        purpose: access.purpose,
+                        encrypted_backup: access.encrypted_backup,
+                        expiry,
+                        label: access.label.into(),
+                    }
+                }
+                OpaqueOperation::EndBridgeSession | OpaqueOperation::WebSession(_) => {
+                    let credential = secret.ok_or(Error::Refused(Outcome::NotAdmitted))?;
+                    let digest = rtk_crypto::sha256(&credential);
+                    let purpose = if let OpaqueOperation::WebSession(purpose) = operation {
+                        purpose
+                    } else {
+                        OpaquePurpose::BridgeSession
+                    };
+                    let session = self
+                        .web
+                        .get(&digest)
+                        .filter(|session| session.purpose == purpose)
+                        .ok_or(Error::Refused(Outcome::NotAdmitted))?;
+                    // A session ends with its principal.
+                    let record = authority.principal(session.principal).await?;
+                    let credential = &record.enrollment.credential.statement;
+                    require_live_human(credential.kind, record.revoked, credential.expiry, now)?;
+                    if matches!(operation, OpaqueOperation::EndBridgeSession) {
+                        self.web.remove(&digest);
+                        return Ok((AuthorityResponse::Done, None));
+                    }
+                    AuthorityResponse::OpaqueAccess {
+                        principal: session.principal,
+                        purpose,
+                        encrypted_backup: None,
+                        expiry: session.expiry,
+                        label: session.label.into(),
+                    }
+                }
+            };
+            Ok((response, outgoing))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtk_crypto::{KeyClass, SigningKey};
+    use rtk_types::{DeviceId, DurationMs, HasOutcome};
+
+    #[cfg(feature = "opaque")]
+    #[test]
+    fn web_access_requires_an_unexpired_active_human() {
+        use rtk_proto::PrincipalKind::*;
+        let now = Timestamp::from_millis(42);
+        let future = Timestamp::from_millis(43);
+        assert!(require_live_human(Human, false, future, now).is_ok());
+        for (kind, revoked, expiry) in [
+            (Agent, false, future),
+            (ExtensionHost, false, future),
+            (Service, false, future),
+            (Human, true, future),
+            (Human, false, now),
+            (Human, false, Timestamp::UNIX_EPOCH),
+        ] {
+            assert_eq!(
+                require_live_human(kind, revoked, expiry, now)
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::NotAdmitted
+            );
+        }
+    }
+
+    fn every_operation(purpose: OpaquePurpose) -> Vec<OpaqueOperation> {
+        let key = SigningKey::generate(&mut rtk_crypto::SeededRng::from_u64(1), KeyClass::Device);
+        let principal = PrincipalId::from_bytes([1; 16]);
+        let device = DeviceId::from_bytes([1; 16]);
+        let expiry = rtk_types::Timestamp::from_millis(1).saturating_add(DurationMs::from_mins(1));
+        vec![
+            OpaqueOperation::Register(
+                Signed::sign(
+                    OpaqueRegistration {
+                        purpose,
+                        principal,
+                        device,
+                        request: vec![],
+                        expiry,
+                    },
+                    &key,
+                )
+                .unwrap(),
+            ),
+            OpaqueOperation::Upload {
+                authorization: Signed::sign(
+                    OpaqueRegistrationUpload {
+                        purpose,
+                        principal,
+                        device,
+                        record_digest: [0; 32],
+                        backup_digest: None,
+                        nonce: [0; 16],
+                        expiry,
+                    },
+                    &key,
+                )
+                .unwrap(),
+                encrypted_backup: None,
+            },
+            OpaqueOperation::Login {
+                principal,
+                purpose,
+                request: vec![],
+            },
+            OpaqueOperation::WebSession(purpose),
+        ]
+    }
+
+    #[test]
+    fn broker_and_link_purposes_are_denied_on_every_operation_in_every_build() {
+        for purpose in [OpaquePurpose::BrokerAuthentication, OpaquePurpose::LinkRead] {
+            for operation in every_operation(purpose) {
+                assert_eq!(
+                    check_purpose(&operation).unwrap_err().outcome(),
+                    Outcome::PolicyDenied
+                );
+            }
+        }
+        for purpose in [
+            OpaquePurpose::BackupRetrieval,
+            OpaquePurpose::BridgeSession,
+            OpaquePurpose::GatewaySession,
+        ] {
+            for operation in every_operation(purpose) {
+                let expected = cfg!(feature = "opaque")
+                    .then_some(())
+                    .ok_or(Outcome::CapabilityAbsent);
+                assert_eq!(check_purpose(&operation).map_err(|e| e.outcome()), expected);
+            }
+        }
+    }
+}

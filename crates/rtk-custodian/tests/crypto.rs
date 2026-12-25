@@ -20,8 +20,10 @@ use rtk_types::{
 };
 use serde_json::json;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
-const REVIEWED: [&str; 8] = [
+const REVIEWED: [&str; 9] = [
+    "acme-http",
     "jwt",
     "git-commit",
     "sshsig",
@@ -35,7 +37,9 @@ const REVIEWED: [&str; 8] = [
 async fn open(env: &Env) -> Custodian {
     let mut config = env.config();
     config.reviewed_adapters = REVIEWED.iter().map(|a| reviewed(a)).collect();
-    Custodian::open(config).await.unwrap()
+    let custodian = Custodian::open(config).await.unwrap();
+    custodian.vouch_for_recipients();
+    custodian
 }
 
 fn enumeration(value: &str) -> ParameterRule {
@@ -207,6 +211,46 @@ async fn a_jwt_use_returns_only_a_token_built_from_typed_claims() {
     let mut with_content = jwt_call(&cell, &creator, &policy, 60, &env);
     with_content.content = Some(serde_bytes::ByteBuf::from(b"raw bytes to sign".to_vec()));
     assert_eq!(refusal(&custodian.use_secret(with_content).await), outside);
+}
+
+/// A clock that moves on by a second whenever it is read, as a slow machine's does between two
+/// readings.
+struct Moving(Arc<rtk_env::ManualClock>);
+impl rtk_env::Clock for Moving {
+    fn now(&self) -> rtk_types::Timestamp {
+        self.0.advance(rtk_types::DurationMs::from_secs(1));
+        self.0.now()
+    }
+}
+
+/// SEC-7.11-ADAPTER-CRYPTO-SIGN: the token says the time that was signed, however long the use took
+/// between its plan and its signature.
+#[tokio::test]
+async fn a_token_of_a_slow_use_still_verifies() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.reviewed_adapters = REVIEWED.iter().map(|a| reviewed(a)).collect();
+    config.clock = Arc::new(Moving(env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let (policy, public) =
+        generated_key(&env, &custodian, &creator, vec![jwt_clause()], None).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let answer = custodian
+        .use_secret(jwt_call(&cell, &creator, &policy, 600, &env))
+        .await;
+    let output: serde_json::Value = serde_json::from_slice(&done(&answer)).unwrap();
+    let (signed, signature) = output["token"].as_str().unwrap().rsplit_once('.').unwrap();
+    let signature = data_encoding::BASE64URL_NOPAD
+        .decode(signature.as_bytes())
+        .unwrap();
+    ed25519_dalek::VerifyingKey::from_bytes(&public)
+        .unwrap()
+        .verify_strict(
+            signed.as_bytes(),
+            &ed25519_dalek::Signature::from_slice(&signature).unwrap(),
+        )
+        .expect("the claims are the ones that were signed");
 }
 
 /// APX-F-NO-RAW-CRYPTO: a policy naming a raw `sign`, `mac` or `decrypt` use is refused at
@@ -565,6 +609,167 @@ async fn webhook_deliveries_are_signed_for_the_pinned_sink_and_verify_mac_return
     }
 }
 
+/// §17.3 `compat-hmac`, §7.11 "The object" and "Where the output goes": the gate signs a whole egress
+/// event for the one sink its creator pinned, dates it itself, and gives back only the status. It
+/// signs nothing else, and repeats a lost call only for a registration that accepts a second one.
+#[tokio::test]
+async fn a_whole_egress_event_is_signed_and_sent_from_custody() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let sink = Fake::start(&ca, |seen| {
+        let lost = seen
+            .headers
+            .iter()
+            .any(|(name, value)| name == "webhook-id" && value.starts_with("lost"));
+        if lost {
+            Reply::Hangup
+        } else {
+            Reply::Raw(503, vec![], b"busy".to_vec())
+        }
+    })
+    .await;
+    let mut config = env.config();
+    config.reviewed_adapters = REVIEWED.iter().map(|a| reviewed(a)).collect();
+    config.network = Some(network(&ca, &[sink.origin.as_str()], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let raw = random32();
+    let value = [
+        ["whs", "ec_"].concat().into_bytes(),
+        data_encoding::BASE64.encode(&raw).into_bytes(),
+    ]
+    .concat();
+    let mut deliver = clause(
+        "webhook-v1",
+        "deliver_event",
+        "standard-webhooks-hmac",
+        MraClass::Mra3,
+        &[
+            ("path", enumeration("/hook")),
+            ("msg_id", ParameterRule::Text { max_bytes: 128 }),
+            ("repeat", ParameterRule::Boolean),
+            ("content_sha256", ParameterRule::Text { max_bytes: 64 }),
+        ],
+    );
+    deliver.destination = sink.destination();
+    deliver.effect = EffectClass::E3;
+    let policy = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::MacKey,
+        vec![deliver],
+        None,
+        env.now(),
+    );
+    import(&custodian, &creator, &policy, &value, env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let none = rtk_types::BurnClass::none();
+    let event = |id: &str| {
+        rtk_webhooks::event::FrozenEvent::egress(
+            rtk_webhooks::event::Egress {
+                id: rtk_webhooks::event::EventId::new(id).unwrap(),
+                source: "ratatoskr:principal/one",
+                created: env.now(),
+                message: rtk_types::MessageRef {
+                    space: rtk_types::SpaceId::from_bytes([1; 16]),
+                    seq: rtk_types::Seq(1),
+                    header_digest: rtk_types::HeaderDigest::from_bytes([1; 32]),
+                },
+                ledger: rtk_proto::LedgerId([1; 16]),
+                provenance: "member",
+                kind: &rtk_types::Kind::Text,
+                content: rtk_webhooks::event::Content::Text("deploy finished"),
+                attachment_handles: &[],
+                burn: &none,
+                burn_by: None,
+            },
+            None,
+        )
+        .unwrap()
+    };
+    let send = async |id: &str, path: &str, repeat: bool, ext_key: ExtKey, payload: &[u8]| {
+        custodian
+            .use_secret(cell.call(
+                &creator,
+                &policy,
+                "bound:webhook-v1:deliver_event",
+                &params(&[
+                    ("path", text(path)),
+                    ("msg_id", text(id)),
+                    ("repeat", Parameter::Boolean(repeat)),
+                    ("content_sha256", text(&sha256_hex(payload))),
+                ]),
+                UseEffect::Journaled {
+                    class: ExternalClass::E3,
+                    attempt_id: AttemptId::from_bytes(random16()),
+                    ext_key,
+                },
+                Some(payload),
+                env.now(),
+            ))
+            .await
+    };
+
+    // Not this event's envelope, or not this sink: nothing is signed and nothing leaves.
+    let good = event("event-1");
+    for (id, path, payload) in [
+        ("event-2", "/hook", good.bytes()),
+        ("event-1", "/admin", good.bytes()),
+        (
+            "event-1",
+            "/hook",
+            br#"{"transfer":"everything"}"#.as_slice(),
+        ),
+    ] {
+        assert_eq!(
+            refusal(&send(id, path, false, ExtKey(random32()), payload).await),
+            rtk_custodian::adapter::schema::outside().outcome
+        );
+    }
+    assert!(sink.seen().is_empty());
+
+    // The status is the sink's own, whatever it is, and all that comes back.
+    let output: serde_json::Value = serde_json::from_slice(&done(
+        &send("event-1", "/hook", false, ExtKey(random32()), good.bytes()).await,
+    ))
+    .unwrap();
+    assert_eq!(output, json!({"status": 503}));
+    let seen = sink.seen().pop().unwrap();
+    let header = |name: &str| {
+        seen.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+            .unwrap()
+    };
+    assert_eq!(seen.body, good.bytes());
+    assert_eq!(header("content-type"), good.content_type());
+    let stamped = (env.now().as_millis() / 1000).to_string();
+    assert_eq!(header("webhook-timestamp"), stamped, "the gate's own time");
+    let mut signed = format!("event-1.{stamped}.").into_bytes();
+    signed.extend_from_slice(good.bytes());
+    assert_eq!(
+        header("webhook-signature"),
+        format!(
+            "v1,{}",
+            data_encoding::BASE64.encode(&rtk_crypto::hmac_sha256(&raw, &signed))
+        )
+    );
+
+    // An answer that never came: a new attempt sends again only where a repeat is harmless.
+    for (id, repeat, sent) in [("lost-1", false, 1), ("lost-2", true, 2)] {
+        let before = sink.seen().len();
+        let (lost, key) = (event(id), ExtKey(random32()));
+        for _ in 0..2 {
+            assert!(matches!(
+                refusal(&send(id, "/hook", repeat, key, lost.bytes()).await),
+                Outcome::OutcomeUnknown { .. }
+            ));
+        }
+        assert_eq!(sink.seen().len() - before, sent, "{id}");
+    }
+}
+
 fn decrypt_clause(adapter: &str) -> UseClause {
     clause(
         adapter,
@@ -853,6 +1058,88 @@ async fn decryption_adapters_return_plaintext_and_collapse_every_failure() {
     assert_eq!(explanation.custody, CustodianClass::Sc1);
 }
 
+/// SEC-7.11-ADAPTER-DECRYPT: the custodian computes with an OpenPGP secret only on Curve25519.
+/// Whoever holds the use can submit ciphertexts of their choice and time the answers, and the
+/// implementations of RSA (RUSTSEC-2023-0071) and of the NIST and 448-bit curves
+/// (RUSTSEC-2026-0387) can leak the key that way, so a message properly encrypted to such a key,
+/// or to an X25519 subkey stored beside one, is the same `decrypt-failed` as any other failure.
+#[tokio::test]
+async fn openpgp_decryption_uses_only_curve25519_secrets() {
+    use pgp::composed::{
+        ArmorOptions, EncryptionCaps, KeyType, MessageBuilder, SecretKeyParamsBuilder,
+        SubkeyParamsBuilder,
+    };
+    use pgp::crypto::ecc_curve::ECCCurve;
+    use pgp::crypto::sym::SymmetricKeyAlgorithm;
+    let env = Env::new();
+    let custodian = open(&env).await;
+    let creator = Creator::new(1);
+    let custodian_key = custodian.identity().custodian_key;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let message = b"the deploy credentials rotate on Friday";
+    for (primary, encryption, accepted) in [
+        (KeyType::Ed25519, KeyType::X25519, true),
+        (KeyType::Ed25519Legacy, KeyType::X25519, true),
+        (KeyType::Ed25519, KeyType::ECDH(ECCCurve::P256), false),
+        (KeyType::Ed25519, KeyType::ECDH(ECCCurve::P384), false),
+        (KeyType::Ed25519, KeyType::ECDH(ECCCurve::P521), false),
+        (KeyType::Ed25519, KeyType::X448, false),
+        (KeyType::Ed25519, KeyType::Rsa(2048), false),
+        (KeyType::ECDSA(ECCCurve::P256), KeyType::X25519, false),
+        (KeyType::Ed448, KeyType::X25519, false),
+        (KeyType::Rsa(2048), KeyType::X25519, false),
+    ] {
+        let case = format!("{primary:?} with {encryption:?}");
+        let secret = SecretKeyParamsBuilder::default()
+            .key_type(primary)
+            .can_certify(true)
+            .can_sign(true)
+            .primary_user_id("Agent <agent@example.test>".into())
+            .subkeys(vec![
+                SubkeyParamsBuilder::default()
+                    .key_type(encryption)
+                    .can_encrypt(EncryptionCaps::All)
+                    .build()
+                    .unwrap(),
+            ])
+            .build()
+            .unwrap()
+            .generate(OsRng)
+            .unwrap();
+        let mut builder = MessageBuilder::from_bytes("", message.to_vec())
+            .seipd_v1(&mut OsRng, SymmetricKeyAlgorithm::AES128);
+        builder
+            .encrypt_to_key(&mut OsRng, &secret.to_public_key().public_subkeys[0])
+            .unwrap();
+        let ciphertext = builder.to_vec(OsRng).unwrap();
+        let policy = policy(
+            &creator,
+            custodian_key,
+            SecretKind::DecryptionKey,
+            vec![decrypt_clause("openpgp-decrypt")],
+            None,
+            env.now(),
+        );
+        let armored = secret.to_armored_string(ArmorOptions::default()).unwrap();
+        import(&custodian, &creator, &policy, armored.as_bytes(), env.now()).await;
+        let result = decrypt(
+            &custodian,
+            &cell,
+            &creator,
+            &policy,
+            "openpgp-decrypt",
+            &ciphertext,
+            &env,
+        )
+        .await;
+        if accepted {
+            assert_eq!(plaintext(&result), message, "{case}");
+        } else {
+            assert_eq!(result, UseResult::Refused(Outcome::DecryptFailed), "{case}");
+        }
+    }
+}
+
 /// SEC-7.11-PASSPORT: a use passport is single-use across a custodian restart.
 #[tokio::test]
 async fn a_passport_stays_single_use_across_a_restart() {
@@ -1105,7 +1392,6 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
             uses: Some(4),
             narrowing: rtk_codec::to_vec(&RelayNarrowing {
                 child: child.clone(),
-                token: creator.token(&parent, &b_cell_key.verifying_key(), env_a.now()),
             })
             .unwrap(),
             request_id: RequestId::from_bytes(random16()),
@@ -1120,7 +1406,6 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
         recipient_attested: false,
         recipient_enforcement: EnforcementClass::X1,
         recipient_is_agent: true,
-        register: None,
     };
 
     // A child that widens the parent is refused and moves nothing.
@@ -1508,4 +1793,344 @@ async fn cryptographic_domains_and_low_entropy_outputs_are_enforced_at_use() {
         .use_secret(jwt_call(&cell, &creator, &weak_policy, 60, &env))
         .await;
     assert!(matches!(refusal(&answer), Outcome::SecretUseDenied { .. }));
+}
+
+/// The custodian's device, and its word for replacing `old` with `new` (§4.5).
+fn rotation(
+    device: &rtk_crypto::SigningKey,
+    old: rtk_crypto::X25519Public,
+    new: rtk_crypto::X25519Public,
+    at: rtk_types::Timestamp,
+) -> rtk_custodian::KeyRotation {
+    let certify = |custodian_key| {
+        rtk_proto::Signed::sign(
+            rtk_proto::CustodianKeyCertificate {
+                device: DeviceId::from_bytes([AGENT; 16]),
+                custodian_key,
+                custodian_class: CustodianClass::Sc1,
+                issued_at: at,
+            },
+            device,
+        )
+        .unwrap()
+    };
+    rtk_custodian::KeyRotation {
+        old: certify(old),
+        new: certify(new),
+        device_key: device.verifying_key(),
+    }
+}
+
+async fn rotate(custodian: &Custodian, device: &rtk_crypto::SigningKey, env: &Env) {
+    let old = custodian.identity();
+    let next = custodian.next_key().await.unwrap();
+    let word = rotation(device, old.custodian_key, next, env.now());
+    let new = custodian.rotate_key(&word).await.unwrap();
+    assert_eq!(new, custodian.identity());
+    assert_eq!(new.custodian_key, next);
+    assert_eq!(new.statement_key, old.statement_key);
+    assert_eq!(new.earlier.first(), Some(&old.custodian_key));
+}
+
+/// A failpoint is the process's: the tests that rotate take turns.
+static ROTATING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn cut(point: &str) {
+    rtk_env::failpoints::set(point, rtk_env::failpoints::Action::Error);
+}
+
+fn remaining(explanation: &rtk_custodian::Explanation) -> (Option<u64>, f64) {
+    (
+        explanation.handle.budget_remaining(),
+        explanation.remaining_bits,
+    )
+}
+
+/// §4.5: a rotation seals what the custodian holds to its new key and destroys the old one. The
+/// slice moves with its spent counter, the lineage with its bits, the message delivered before
+/// the rotation still names the secret, a pending import still activates, and what others sealed
+/// to the old key afterwards is not opened. It holds over restarts and over a second rotation.
+#[tokio::test]
+async fn a_rotated_custodian_key_keeps_every_secret_and_every_spent_use() {
+    let _turn = ROTATING.lock().await;
+    let env = Env::new();
+    let custodian = open(&env).await;
+    let creator = Creator::new(1);
+    let device = device_key();
+    let first = custodian.identity().custodian_key;
+    let counted = policy(
+        &creator,
+        first,
+        SecretKind::SigningKey,
+        vec![jwt_clause()],
+        Some(4),
+        env.now(),
+    );
+    let request = creator.request(&counted, IngestOrigin::Generate, first, 0, env.now());
+    let IngestAnswer::Sealed { payload, .. } = custodian
+        .generate(&creator.context(), request, GenerateSpec::Ed25519SigningKey)
+        .await
+    else {
+        panic!("generated");
+    };
+    let facts = creator.facts(IngestOrigin::Generate);
+    custodian
+        .accept(payload.clone(), facts.clone())
+        .await
+        .unwrap();
+    let cell = Cell::register(&custodian, env.now()).await;
+    let used = jwt_call(&cell, &creator, &counted, 60, &env);
+    done(&custodian.use_secret(used.clone()).await);
+    let before = remaining(&custodian.explain(counted.handle).await.unwrap());
+    assert_eq!(before.0, Some(3));
+
+    // An import that waits for its activation, and one its creator prepares for the old key.
+    let order = bound(
+        "acme-http",
+        "create_order",
+        "acme",
+        rtk_secrets::policy::Destination::Origin {
+            origin: "https://api.acme.test".into(),
+            identity_pin: [3; 32],
+        },
+        MraClass::Mra3,
+        EffectClass::E3,
+    );
+    let token = || {
+        let uses = vec![order.clone()];
+        policy(&creator, first, SecretKind::Token, uses, None, env.now())
+    };
+    let waiting = token();
+    let value = format!("tok_{}", data_encoding::HEXLOWER.encode(&random32()));
+    let late = token();
+    let request = creator.request(
+        &waiting,
+        IngestOrigin::Import,
+        first,
+        value.len(),
+        env.now(),
+    );
+    assert!(matches!(
+        custodian
+            .put(
+                &creator.context(),
+                request,
+                value.clone().into_bytes().into()
+            )
+            .await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+
+    let drop_box = custodian.drop_box_recipient(&[5; 32]).unwrap();
+    rotate(&custodian, &device, &env).await;
+    let second = custodian.identity().custodian_key;
+    // An open secret drop box keeps the recipient depositors were given (§13.5).
+    assert_eq!(custodian.drop_box_recipient(&[5; 32]).unwrap(), drop_box);
+
+    // The use spent before the rotation stays spent, its passport stays used, and the same
+    // policy goes on where it was.
+    assert_eq!(
+        remaining(&custodian.explain(counted.handle).await.unwrap()),
+        before
+    );
+    refusal(&custodian.use_secret(used.clone()).await);
+    done(
+        &custodian
+            .use_secret(jwt_call(&cell, &creator, &counted, 60, &env))
+            .await,
+    );
+    // The endpoint delivers the message it stored before the rotation again: nothing changes.
+    let again = custodian
+        .accept(payload.clone(), facts.clone())
+        .await
+        .unwrap();
+    assert_eq!(again.budget_remaining(), Some(2));
+
+    // The waiting import activates for the policy its creator signed.
+    let approver = device_key();
+    let confirmation = creator.confirm(&approver, waiting.handle, waiting.generation, env.now());
+    let activated = sealed(
+        custodian
+            .activate(
+                &creator.context(),
+                waiting.handle,
+                &confirmation,
+                &approver.verifying_key(),
+                &[],
+            )
+            .await,
+    );
+    assert_eq!(activated.envelopes[0].custodian_key, second);
+    custodian
+        .accept(activated, creator.facts(IngestOrigin::Import))
+        .await
+        .unwrap();
+
+    // Another custodian seals to the key it read before the rotation: nobody opens that.
+    let elsewhere = Env::new();
+    let sender = open(&elsewhere).await;
+    let mut stale = creator.request(
+        &late,
+        IngestOrigin::ImportFromDevice,
+        first,
+        value.len(),
+        env.now(),
+    );
+    stale.recipients[0].custodian_key = first;
+    let waits = sender
+        .put(&creator.context(), stale, value.clone().into_bytes().into())
+        .await;
+    assert!(
+        matches!(waits, IngestAnswer::PendingActivation { .. }),
+        "{waits:?}"
+    );
+    let confirmation = creator.confirm(&approver, late.handle, late.generation, env.now());
+    let stale = sealed(
+        sender
+            .activate(
+                &creator.context(),
+                late.handle,
+                &confirmation,
+                &approver.verifying_key(),
+                &[],
+            )
+            .await,
+    );
+    let mut confirmed = creator.facts(IngestOrigin::ImportFromDevice);
+    confirmed.activation = Some(rtk_custodian::protocol::DeviceActivation {
+        confirmation,
+        device_key: approver.verifying_key(),
+    });
+    assert_eq!(
+        custodian
+            .accept(stale, confirmed)
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::DecryptFailed
+    );
+
+    // Over a restart and a second rotation the count still runs out where it was signed to.
+    drop(custodian);
+    env.closed().await;
+    let custodian = open(&env).await;
+    assert_eq!(custodian.identity().custodian_key, second);
+    rotate(&custodian, &device, &env).await;
+    assert_eq!(custodian.drop_box_recipient(&[5; 32]).unwrap(), drop_box);
+    assert_eq!(custodian.identity().earlier, vec![second, first]);
+    for _ in 0..2 {
+        done(
+            &custodian
+                .use_secret(jwt_call(&cell, &creator, &counted, 60, &env))
+                .await,
+        );
+    }
+    assert_eq!(
+        refusal(
+            &custodian
+                .use_secret(jwt_call(&cell, &creator, &counted, 60, &env))
+                .await
+        ),
+        Outcome::SecretBudgetExhausted
+    );
+    assert_eq!(
+        remaining(&custodian.explain(counted.handle).await.unwrap()).1,
+        before.1,
+        "no rotation mints leakage budget"
+    );
+
+    // A policy names the key it was signed for, and the custodian remembers 32 of those. The
+    // rotation that would forget this secret's is refused, and the secret stays what it was.
+    while custodian.identity().earlier.last() != Some(&first)
+        || custodian.identity().earlier.len() < 32
+    {
+        rotate(&custodian, &device, &env).await;
+    }
+    let present = custodian.identity().custodian_key;
+    let next = custodian.next_key().await.unwrap();
+    let refused = custodian
+        .rotate_key(&rotation(&device, present, next, env.now()))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome, Outcome::PolicyDenied);
+    assert_eq!(custodian.identity().custodian_key, present);
+    custodian.explain(counted.handle).await.unwrap();
+}
+
+/// §4.5: only the certifying device's word for exactly this custodian's keys rotates it, and a
+/// rotation cut off on either side of its commit leaves one whole custodian: the old one with the
+/// old key, or the new one with the new. The store from before the rotation is then no way back
+/// to the old key.
+#[tokio::test]
+async fn an_interrupted_key_rotation_leaves_one_whole_custodian() {
+    let _turn = ROTATING.lock().await;
+    let env = Env::new();
+    let custodian = open(&env).await;
+    let creator = Creator::new(1);
+    let device = device_key();
+    let (counted, _) = generated_key(&env, &custodian, &creator, vec![jwt_clause()], Some(9)).await;
+    let first = custodian.identity().custodian_key;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let usable = async |custodian: &Custodian| {
+        done(
+            &custodian
+                .use_secret(jwt_call(&cell, &creator, &counted, 60, &env))
+                .await,
+        );
+    };
+
+    // Nobody certified the next key; another key was certified; two devices signed.
+    assert_eq!(
+        custodian
+            .rotate_key(&rotation(&device, first, first, env.now()))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::NotFound
+    );
+    let next = custodian.next_key().await.unwrap();
+    let other = open(&Env::new()).await.identity().custodian_key;
+    let mut mixed = rotation(&device, first, next, env.now());
+    mixed.old = rotation(&device_key(), first, next, env.now()).old;
+    for word in [
+        rotation(&device, first, other, env.now()),
+        rotation(&device, other, next, env.now()),
+        mixed,
+    ] {
+        custodian.rotate_key(&word).await.unwrap_err();
+        assert_eq!(custodian.identity().custodian_key, first);
+    }
+
+    let word = rotation(&device, first, next, env.now());
+    cut("custodian.rotation.before_commit");
+    custodian.rotate_key(&word).await.unwrap_err();
+    rtk_env::failpoints::remove("custodian.rotation.before_commit");
+    drop(custodian);
+    env.closed().await;
+    let before = env.snapshot().await;
+    let custodian = open(&env).await;
+    assert_eq!(custodian.identity().custodian_key, first);
+    usable(&custodian).await;
+
+    let next = custodian.next_key().await.unwrap();
+    let word = rotation(&device, first, next, env.now());
+    cut("custodian.rotation.after_commit");
+    custodian.rotate_key(&word).await.unwrap_err();
+    rtk_env::failpoints::remove("custodian.rotation.after_commit");
+    drop(custodian);
+    env.closed().await;
+    let custodian = open(&env).await;
+    assert_eq!(custodian.identity().custodian_key, next);
+    usable(&custodian).await;
+    drop(custodian);
+
+    // A copy of the store from before the rotation, with the present key store.
+    env.restore(&before).await;
+    let mut config = env.config();
+    config.reviewed_adapters = REVIEWED.iter().map(|a| reviewed(a)).collect();
+    assert_eq!(
+        Custodian::open(config).await.err().unwrap().outcome,
+        Outcome::DecryptFailed,
+        "the old key is destroyed with its wrapping key"
+    );
 }

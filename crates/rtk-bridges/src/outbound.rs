@@ -17,7 +17,7 @@ use rtk_sdk::{
 };
 use rtk_types::{
     DurationMs, E3Stance, EffectClass, MessageRef, Outcome, PrincipalId, RequestId, SecretHandleId,
-    Timestamp,
+    SpaceId, Timestamp,
 };
 use rtk_webhooks::workers::Workers;
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,9 @@ use std::{future::Future, sync::Arc};
 
 pub const SECRET_PLACEHOLDER: &str = "A sealed secret was shared here. Open it in a native client,";
 pub const WITHHELD_PLACEHOLDER: &str = "a message you cannot see here; open it in a native client,";
+#[cfg(feature = "custodian-http")]
+use rtk_custodian::adapter::platform::MAX_FILE as MAX_PLATFORM_FILE;
+#[cfg(not(feature = "custodian-http"))]
 const MAX_PLATFORM_FILE: usize = 512 * 1024;
 const MAX_PLATFORM_FILES: usize = 16;
 /// Install before endpoint creation/opening so each platform has its declared E3 stance.
@@ -35,6 +38,7 @@ pub fn operation_descriptors(platform: Platform) -> Result<Vec<rtk_policy::Opera
         ("delete", OutboundKind::BurnDeletion),
     ]
     .into_iter()
+    .chain((platform == Platform::Voice).then_some(("end", OutboundKind::PhoneEnd)))
     .map(|(verb, kind)| {
         let op = format!("rtk.bridges.{}.{verb}", platform.name());
         rtk_policy::OperationDescriptor::new(
@@ -120,6 +124,23 @@ pub trait PlatformTransport: Send + Sync {
         permit: &EffectPermit,
     ) -> impl Future<Output = CallResult> + Send;
 }
+/// A transport shared by the outbound posts and the inbound reads of one platform account.
+impl<T: PlatformTransport + ?Sized> PlatformTransport for Arc<T> {
+    fn origin(&self) -> &str {
+        (**self).origin()
+    }
+    fn request(&self, delivery: &Delivery, registration: &Registration) -> Result<PlatformRequest> {
+        (**self).request(delivery, registration)
+    }
+    fn send(
+        &self,
+        credential: SecretHandleId,
+        request: PlatformRequest,
+        permit: &EffectPermit,
+    ) -> impl Future<Output = CallResult> + Send {
+        (**self).send(credential, request, permit)
+    }
+}
 /// Real-time domain decisions. Called again before each network call, including retries;
 /// implementations obtain policy, burn and authority from their owning crates.
 /// For content posts, re-evaluate G3 (consent using `evaluate_derivative_export_kind`
@@ -142,6 +163,10 @@ enum Body {
     Post {
         text: String,
         files: Vec<File>,
+        /// What the text says when a file had to be left out after all. Always encoded: the sealed
+        /// plan is positional (RCE), so a skipped field cannot be decoded back when a delivery is
+        /// restored.
+        file_fallback: Option<String>,
     },
     Delete {
         post: String,
@@ -152,6 +177,75 @@ enum Body {
     },
     #[cfg_attr(not(feature = "openpgp"), allow(dead_code))]
     Mail(Vec<u8>),
+    /// A statement from the bridge itself to one platform account: the link code, what a
+    /// conversation start creates. It carries no author's content.
+    Direct {
+        user: String,
+        text: String,
+    },
+    Phone(Phone),
+}
+/// What a voice bridge does to a telephone call (PRD §17.6 "Phone: voice").
+#[derive(Clone, Serialize, Deserialize)]
+pub enum Phone {
+    /// Ring the attachment's number and carry the call's audio over `stream_url`: from its answer
+    /// on, the carrier and the provider hear what is said in the call.
+    Ring {
+        stream_url: String,
+    },
+    /// The bridge's own words to the person on the telephone.
+    Say {
+        leg: String,
+        text: String,
+    },
+    /// Turn away a call that nobody answered.
+    Reject {
+        leg: String,
+    },
+    Hangup {
+        leg: String,
+    },
+}
+impl Phone {
+    fn ends(&self) -> bool {
+        matches!(self, Self::Reject { .. } | Self::Hangup { .. })
+    }
+}
+/// What became of a bridge's copy of a burned message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CopyState {
+    /// The platform took the request for every part of the post.
+    Requested,
+    /// A part may still be there. The bridge asks again.
+    Trying,
+    /// The platform refused for good.
+    Refused,
+    /// The platform takes nothing back.
+    Kept,
+}
+/// What became of the files of such a copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CopyFiles {
+    /// It had none.
+    None,
+    /// They go with the message.
+    Included,
+    /// They outlive the request, wholly or in the platform's history.
+    Stay,
+    /// Nobody can say: the post is older than the bridge's record of its files.
+    Unnamed,
+}
+impl CopyFiles {
+    /// The files of a post on `platform` that was made with `files` of them, where that is known.
+    pub fn of(platform: Platform, files: Option<u64>) -> Self {
+        match files {
+            Some(0) => Self::None,
+            // A Discord message holds its own files, whenever it was posted.
+            None if platform != Platform::Discord => Self::Unnamed,
+            _ if rtk_policy::files_after_burn(platform.name()).is_some() => Self::Stay,
+            _ => Self::Included,
+        }
+    }
 }
 #[derive(Clone, Serialize)]
 pub struct Delivery {
@@ -161,15 +255,26 @@ pub struct Delivery {
     queued_at: Timestamp,
     content_allowed: bool,
     body: Body,
+    /// The space whose request and attempt journal carry this delivery when it is not the
+    /// message's own. Never part of the sealed plan: the executor chooses where it records.
+    #[serde(skip)]
+    carrier: Option<SpaceId>,
 }
 impl Delivery {
-    /// Supply the URL results of separately journaled uploads to an operator-declared
-    /// media host for a URL-only MMS provider (Twilio). The files were already filtered
-    /// by `mirror`; withheld/secret/decision deliveries cannot acquire attachments here.
+    /// The files this delivery carries, already filtered by [`Self::mirror`].
+    pub fn files(&self) -> &[File] {
+        match &self.body {
+            Body::Post { files, .. } => files,
+            _ => &[],
+        }
+    }
+    /// Name an address for each file instead of carrying it, for a provider that fetches files
+    /// (Twilio). A file with no address is left out, and the text says so. Withheld, secret and
+    /// decision deliveries cannot acquire attachments here.
     pub fn with_mms_media(
         mut self,
         registration: &Registration,
-        urls: Vec<String>,
+        addresses: Vec<Option<String>>,
     ) -> Result<Self> {
         if registration.config.platform != Platform::Sms
             || self.registration != registration.config.id
@@ -177,12 +282,23 @@ impl Delivery {
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        let Body::Post { text, files } = &self.body else {
+        let Body::Post {
+            text,
+            files,
+            file_fallback,
+        } = &self.body
+        else {
             return Err(Outcome::PolicyDenied.into());
         };
-        if files.is_empty() || files.len() != urls.len() {
+        if files.is_empty() || files.len() != addresses.len() {
             return Err(Outcome::Malformed.into());
         }
+        let mut text = text.clone();
+        if addresses.contains(&None) {
+            let marker = file_fallback.as_deref().ok_or(Error(Outcome::Malformed))?;
+            mark_omission(&mut text, marker, Platform::Sms);
+        }
+        let urls: Vec<String> = addresses.into_iter().flatten().collect();
         for url in &urls {
             if url.len() > 4096
                 || rtk_net::Destination::parse(url).map_err(mapped)?.protocol()
@@ -191,9 +307,14 @@ impl Delivery {
                 return Err(Outcome::PolicyDenied.into());
             }
         }
-        self.body = Body::Mms {
-            text: text.clone(),
-            urls,
+        self.body = if urls.is_empty() {
+            Body::Post {
+                text,
+                files: vec![],
+                file_fallback: None,
+            }
+        } else {
+            Body::Mms { text, urls }
         };
         Ok(self)
     }
@@ -202,6 +323,15 @@ impl Delivery {
     pub async fn restore(
         registration: &Registration,
         runner: &EffectRunner,
+        request: RequestId,
+    ) -> Result<Self> {
+        Self::restore_in(registration, runner, registration.config.space, request).await
+    }
+    /// As [`Self::restore`], for a delivery whose request lives in `carrier`.
+    pub async fn restore_in(
+        registration: &Registration,
+        runner: &EffectRunner,
+        carrier: SpaceId,
         request: RequestId,
     ) -> Result<Self> {
         #[derive(Serialize, Deserialize)]
@@ -214,28 +344,118 @@ impl Delivery {
             body: Body,
         }
         let args = runner
-            .outbound_arguments(registration.config.space, request)
+            .outbound_arguments(carrier, request)
             .await
             .map_err(mapped)?;
         let (event, payload) = rtk_sdk::OutboundEvent::decode_arguments(&args).map_err(mapped)?;
         let stored: Stored = rtk_codec::from_slice(&payload).map_err(malformed)?;
-        if stored.registration != registration.config.id
-            || stored.generation != registration.config.generation
-            || event.registration != stored.registration
-            || event.generation != stored.generation
-            || event.message != stored.message
-            || event.message.space != registration.config.space
-        {
-            return Err(Outcome::TargetMismatch.into());
-        }
-        Ok(Self {
+
+        let delivery = Self {
             registration: stored.registration,
             generation: stored.generation,
             message: stored.message,
             queued_at: stored.queued_at,
             content_allowed: stored.content_allowed,
             body: stored.body,
-        })
+            carrier: None,
+        }
+        .carried_in(carrier);
+        if stored.registration != registration.config.id
+            || stored.generation != registration.config.generation
+            || event.registration != stored.registration
+            || event.generation != stored.generation
+            || event.message != delivery.identity()
+            || stored.message.space != registration.config.space
+        {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        delivery
+            .check_notice_origin(registration, runner, request)
+            .await?;
+        delivery.disclosure_path(&registration.config.mode)?;
+        Ok(delivery)
+    }
+
+    async fn check_notice_origin(
+        &self,
+        registration: &Registration,
+        runner: &EffectRunner,
+        request: RequestId,
+    ) -> Result<()> {
+        if matches!(self.body, Body::Notice(_)) {
+            let config = registration.config();
+            runner
+                .require_local_request(
+                    self.request_space(),
+                    request,
+                    config.registrant,
+                    config.device,
+                )
+                .await
+                .map_err(mapped)?;
+        }
+        Ok(())
+    }
+    /// Record this delivery's request and attempts in `carrier`, a space the executing
+    /// endpoint administers, instead of the message's space. Authority, consent and burn
+    /// checks still name the message's space; only the journal location moves.
+    pub fn carried_in(mut self, carrier: SpaceId) -> Self {
+        self.carrier = (carrier != self.message.space).then_some(carrier);
+        self
+    }
+    /// Author, accept and claim this delivery's request in `carrier`, a space this endpoint
+    /// created, under this endpoint's own authority (PRD §10.6). The operation's right is
+    /// added to the carrier's broker owner role first, so no other member's space carries a
+    /// request this executor could not authorize. The request is addressed to `executor`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit(
+        &self,
+        endpoint: &rtk_sdk::Endpoint,
+        client: &BrokerClient,
+        carrier: SpaceId,
+        executor: PrincipalId,
+        platform: Platform,
+        request: RequestId,
+        now: Timestamp,
+    ) -> Result<()> {
+        endpoint
+            .submit_outbound(
+                client,
+                carrier,
+                executor,
+                self.operation(platform),
+                self.arguments()?,
+                request,
+                now,
+            )
+            .await
+            .map_err(mapped)
+    }
+    /// Whether this is the bridge's own statement to a platform user, not a mirrored message.
+    pub fn is_statement(&self) -> bool {
+        matches!(self.body, Body::Direct { .. } | Body::Phone(_))
+    }
+    /// Whether the author's own content is in this delivery, rather than a placeholder.
+    pub fn carries_content(&self) -> bool {
+        self.content_allowed
+    }
+    /// Where the request, claim and attempt journal for this delivery live.
+    pub fn request_space(&self) -> SpaceId {
+        self.carrier.unwrap_or(self.message.space)
+    }
+    /// The message reference inside the SDK's outbound identity: the message itself, or a
+    /// digest-derived reference in the carrier space, which must contain the identity's space.
+    fn identity(&self) -> MessageRef {
+        match self.carrier {
+            None => self.message,
+            Some(carrier) => MessageRef {
+                space: carrier,
+                seq: rtk_types::Seq(0),
+                header_digest: rtk_types::HeaderDigest::from_bytes(rtk_crypto::sha256(
+                    &rtk_codec::to_vec(&("rtk-bridges.carried", self.message)).unwrap_or_default(),
+                )),
+            },
+        }
     }
     /// Native authenticated grammar, after the endpoint has filtered the disclosure.
     #[cfg(feature = "custodian-http")]
@@ -270,7 +490,38 @@ impl Delivery {
                 target,
                 notice: notice.clone(),
             },
-            Body::Post { text, files } => {
+            Body::Phone(phone) => {
+                use rtk_custodian::adapter::platform::PhoneCommand;
+                Request::Phone(match phone.clone() {
+                    Phone::Ring { stream_url } => PhoneCommand::Dial {
+                        to: target,
+                        stream_url,
+                    },
+                    Phone::Say { leg, text } => PhoneCommand::Speak { call: leg, text },
+                    Phone::Reject { leg } => PhoneCommand::Reject { call: leg },
+                    Phone::Hangup { leg } => PhoneCommand::Hangup { call: leg },
+                })
+            }
+            Body::Direct { user, text } => {
+                #[cfg(feature = "email")]
+                if registration.config.platform == Platform::Email {
+                    return native_request(Request::Mail {
+                        from: from.into(),
+                        to: user.clone(),
+                        mime: crate::email::mirror_mail(from, user, text, &[])?,
+                    });
+                }
+                Request::Post {
+                    target: user.clone(),
+                    text: text.clone(),
+                    files: Vec::new(),
+                }
+            }
+            Body::Post {
+                text,
+                files,
+                file_fallback: _fallback,
+            } => {
                 if matches!(registration.config.mode, Mode::RelaySealed) {
                     return Err(Outcome::CapabilityAbsent.into());
                 }
@@ -279,7 +530,11 @@ impl Delivery {
                     return native_request(Request::Mail {
                         from: from.into(),
                         to: target.clone(),
-                        mime: crate::email::mirror_mail(from, &target, text, files)?,
+                        mime: fit_mail(text, files, _fallback.as_deref(), |text, files| {
+                            crate::email::mirror_mail(from, &target, text, files)
+                                .map(|mail| (mail, ()))
+                        })?
+                        .0,
                     });
                 }
                 Request::Post {
@@ -310,8 +565,7 @@ impl Delivery {
             return Err(Outcome::PolicyDenied.into());
         };
         outbound::authorize_notify(authorization).map_err(mapped)?;
-        if !opt_ins.allows(notice.event())
-            || (notice.has_sender_alias() && !opt_ins.sender_alias)
+        if !opt_ins.permits(notice.event(), notice.has_sender_alias())
             || message.space != registration.config.space
         {
             return Err(Outcome::PolicyDenied.into());
@@ -320,7 +574,7 @@ impl Delivery {
             registration,
             message,
             now,
-            Body::Notice(notice.bytes()?),
+            Body::Notice(notice.bytes().map_err(mapped)?),
         ))
     }
     pub fn mirror(
@@ -376,6 +630,7 @@ impl Delivery {
                     input.locator.as_str()
                 ),
                 files: vec![],
+                file_fallback: None,
             },
             BridgeRoute::Content => match input.content {
                 Content::Text { text, files } => {
@@ -385,11 +640,21 @@ impl Delivery {
                         files,
                         &input.locator,
                     )?;
-                    Body::Post { text, files }
+                    let file_fallback = (matches!(
+                        registration.config.platform,
+                        Platform::Email | Platform::Sms
+                    ) && !files.is_empty())
+                    .then(|| locator_placeholder(&input.locator));
+                    Body::Post {
+                        text,
+                        files,
+                        file_fallback,
+                    }
                 }
                 Content::Decision | Content::LocatorOnly => Body::Post {
                     text: input.locator.as_str().into(),
                     files: vec![],
+                    file_fallback: None,
                 },
                 Content::Secret => return Err(Outcome::PolicyDenied.into()),
             },
@@ -419,26 +684,33 @@ impl Delivery {
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        let Body::Post { text, files } = &self.body else {
-            return Err(Outcome::PolicyDenied.into());
-        };
-        let protected = crate::email::protect(
-            from,
-            &registration.config.target,
-            date,
-            if self.content_allowed {
-                subject
-            } else {
-                crate::email::OUTER_SUBJECT
-            },
+        let Body::Post {
             text,
             files,
-            key,
-            now,
-            rng,
-            parent,
-        )?;
-        let (bytes, thread) = protected.into_parts();
+            file_fallback,
+        } = &self.body
+        else {
+            return Err(Outcome::PolicyDenied.into());
+        };
+        let (bytes, thread) = fit_mail(text, files, file_fallback.as_deref(), |text, files| {
+            crate::email::protect(
+                from,
+                &registration.config.target,
+                date,
+                if self.content_allowed {
+                    subject
+                } else {
+                    crate::email::OUTER_SUBJECT
+                },
+                text,
+                files,
+                key,
+                now,
+                rng,
+                parent,
+            )
+            .map(|mail| mail.into_parts())
+        })?;
         self.body = Body::Mail(bytes);
         Ok((self, thread))
     }
@@ -455,7 +727,63 @@ impl Delivery {
             queued_at,
             content_allowed: false,
             body,
+            carrier: None,
         }
+    }
+    /// A statement from the bridge to one platform account, about `about` in the registration's
+    /// space: it identifies the delivery in the ledger and discloses nothing of any author.
+    pub fn direct(
+        registration: &Registration,
+        about: MessageRef,
+        user: &str,
+        text: &str,
+        now: Timestamp,
+    ) -> Result<Self> {
+        crate::store::check_id(user)?;
+        if matches!(registration.config.mode, Mode::Notify { .. })
+            || about.space != registration.config.space
+            || text.is_empty()
+            || text.len() > platform_text_limit(registration.config.platform)
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if !registration.config.platform.reaches_accounts() {
+            return Err(Outcome::CapabilityAbsent.into());
+        }
+        // A pair is already addressed to its one user; anyone else is addressed by account.
+        let user = if user.starts_with('@') {
+            user.to_owned()
+        } else {
+            crate::identity::Account {
+                platform: registration.config.platform,
+                workspace: registration.config.namespace.clone(),
+                user: user.to_owned(),
+            }
+            .direct_target()
+        };
+        Ok(Self::new(
+            registration,
+            about,
+            now,
+            Body::Direct {
+                user,
+                text: text.into(),
+            },
+        ))
+    }
+    /// What the bridge does to a telephone call, about the space's call that `about` announced.
+    pub fn phone(
+        registration: &Registration,
+        about: MessageRef,
+        phone: Phone,
+        now: Timestamp,
+    ) -> Result<Self> {
+        if registration.config.platform != Platform::Voice
+            || about.space != registration.config.space
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Ok(Self::new(registration, about, now, Body::Phone(phone)))
     }
     pub async fn burn_delete(
         registration: &Registration,
@@ -469,26 +797,51 @@ impl Delivery {
             .ok_or(Error(Outcome::NotFound))?;
         Ok(Self::new(registration, message, now, Body::Delete { post }))
     }
-    pub fn deletion_notice(platform: Platform, at: Timestamp) -> String {
+    /// What a person who burned a message reads of the copy on `platform`, posted at `at`.
+    pub fn deletion_notice(
+        platform: Platform,
+        at: Timestamp,
+        state: CopyState,
+        files: CopyFiles,
+    ) -> String {
         let minutes = at.as_millis() / 60_000;
-        format!(
-            "copied to {} at {:02}:{:02}; deletion requested, not guaranteed. The request covers the message; attachments may remain.",
+        let state = match state {
+            CopyState::Requested => "deletion requested, not guaranteed.",
+            CopyState::Trying => "not deleted yet; the bridge keeps asking for it.",
+            CopyState::Refused => "the platform refused to delete it, or a file of it.",
+            CopyState::Kept => "it cannot be taken back from there.",
+        };
+        let mut notice = format!(
+            "copied to {} at {:02}:{:02}; {state}",
             platform.display_name(),
             (minutes / 60) % 24,
             minutes % 60
-        )
+        );
+        let files = match files {
+            CopyFiles::None => return notice,
+            CopyFiles::Included => "The request covers its files.",
+            CopyFiles::Stay => {
+                rtk_policy::files_after_burn(platform.name()).unwrap_or("Its files stay there.")
+            }
+            CopyFiles::Unnamed => {
+                "It was posted before the bridge kept the names of files: any file it had stays there."
+            }
+        };
+        notice.push(' ');
+        notice.push_str(files);
+        notice
     }
     pub fn arguments(&self) -> Result<Vec<u8>> {
         rtk_sdk::OutboundEvent {
             registration: self.registration,
-            message: self.message,
+            message: self.identity(),
             generation: self.generation,
         }
         .arguments(&rtk_codec::to_vec(self).map_err(malformed)?)
         .map_err(mapped)
     }
     pub fn event_id(&self, request: RequestId) -> Result<rtk_types::EffectId> {
-        outbound::outbound_event_id(self.registration, self.message, request, self.generation)
+        outbound::outbound_event_id(self.registration, self.identity(), request, self.generation)
             .map_err(mapped)
     }
     fn authorize_horizon(
@@ -532,6 +885,7 @@ impl Delivery {
         match self.body {
             Body::Notice(_) => OutboundKind::NotifyNotice,
             Body::Delete { .. } => OutboundKind::BurnDeletion,
+            Body::Phone(ref phone) if phone.ends() => OutboundKind::PhoneEnd,
             _ => platform.outbound_kind(),
         }
     }
@@ -542,6 +896,7 @@ impl Delivery {
             match self.body {
                 Body::Notice(_) => "notify",
                 Body::Delete { .. } => "delete",
+                Body::Phone(ref phone) if phone.ends() => "end",
                 _ => "post",
             }
         )
@@ -558,6 +913,23 @@ impl Delivery {
             false,
         )
         .map_err(mapped)
+    }
+    fn disclosure_path(&self, mode: &Mode) -> Result<Option<DisclosurePath>> {
+        let path = match (&self.body, mode) {
+            (Body::Delete { .. }, _) => return Ok(None),
+            (Body::Phone(phone), _) if phone.ends() => return Ok(None),
+            (Body::Notice(bytes), Mode::Notify { opt_ins, .. }) => {
+                let event = opt_ins.check_frozen(bytes).map_err(mapped)?;
+                DisclosurePath::Notify(event.as_str().into())
+            }
+            (Body::Notice(_), _) | (_, Mode::Notify { .. }) => {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            (_, Mode::Mirror) => DisclosurePath::Bridge("mirror".into()),
+            (_, Mode::RelaySealed) => DisclosurePath::Bridge("relay-sealed".into()),
+        };
+        rtk_labels::catalog::path_for(&path).map_err(mapped)?;
+        Ok(Some(path))
     }
     /// Run a sequenced, claimed SDK request whose arguments equal `arguments()`. The request
     /// and its claim are created by the endpoint surface, which also grants the named right.
@@ -582,10 +954,13 @@ impl Delivery {
             .config
             .platform
             .require(registration.config.credential)?;
+        self.check_notice_origin(registration, runner, request)
+            .await?;
         self.authorize_horizon(registration.config.platform, request, clock.now())?;
         let system = System {
             delivery: self,
             registration,
+            path: self.disclosure_path(&registration.config.mode)?,
             transport,
             checks,
             workers,
@@ -593,7 +968,7 @@ impl Delivery {
             target: format!("{}#{}", transport.origin(), registration.config.target),
         };
         runner
-            .run(client, self.message.space, request, &system)
+            .run(client, self.request_space(), request, &system)
             .await
             .map_err(mapped)
     }
@@ -642,19 +1017,45 @@ fn bounded_content(
     }
     let mut text = text.to_owned();
     if omitted_file {
-        let marker = locator_placeholder(locator);
-        if text.len().saturating_add(marker.len() + 1) <= platform_text_limit(platform) {
-            text.push('\n');
-            text.push_str(&marker);
-        } else {
-            text = marker;
-        }
+        mark_omission(&mut text, &locator_placeholder(locator), platform);
     }
     if text.len() > platform_text_limit(platform) {
         text = locator_placeholder(locator);
     }
     Ok((text, accepted))
 }
+fn mark_omission(text: &mut String, marker: &str, platform: Platform) {
+    if !text.ends_with(marker) {
+        if text.len().saturating_add(marker.len() + 1) <= platform_text_limit(platform) {
+            text.push('\n');
+        } else {
+            text.clear();
+        }
+        text.push_str(marker);
+    }
+}
+
+#[cfg(feature = "email")]
+fn fit_mail<T>(
+    text: &str,
+    files: &[File],
+    fallback: Option<&str>,
+    mut render: impl FnMut(&str, &[File]) -> Result<(Vec<u8>, T)>,
+) -> Result<(Vec<u8>, T)> {
+    let mut mail = render(text, files)?;
+    if mail.0.len() > MAX_PLATFORM_FILE
+        && let Some(marker) = fallback
+    {
+        let mut reduced = text.to_owned();
+        mark_omission(&mut reduced, marker, Platform::Email);
+        mail = render(&reduced, &[])?;
+    }
+    if mail.0.len() > MAX_PLATFORM_FILE {
+        return Err(Outcome::Malformed.into());
+    }
+    Ok(mail)
+}
+
 fn locator_placeholder(locator: &Locator) -> String {
     format!("{WITHHELD_PLACEHOLDER} {}", locator.as_str())
 }
@@ -662,12 +1063,16 @@ const fn platform_text_limit(platform: Platform) -> usize {
     match platform {
         Platform::Discord => 2_000,
         Platform::Telegram => 4_096,
+        // Ten parts of a text message, which is as many as a carrier joins up again. Twilio
+        // refuses a longer one.
+        Platform::Sms => 1_530,
         _ => 32 * 1024,
     }
 }
 struct System<'a, T, G> {
     delivery: &'a Delivery,
     registration: &'a Registration,
+    path: Option<DisclosurePath>,
     transport: &'a T,
     checks: &'a G,
     workers: &'a Workers,
@@ -691,24 +1096,17 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
         &self.target
     }
     fn disclosure(&self) -> Option<Disclosure> {
-        if !self
-            .delivery
-            .kind(self.registration.config.platform)
-            .disclosure()
-        {
-            return None;
-        }
         Some(Disclosure {
             object: DisclosedObject::Message(self.delivery.message),
-            path: match self.delivery.body {
-                Body::Notice(_) => DisclosurePath::Notify("notice".into()),
-                _ => DisclosurePath::Bridge(format!("{:?}", self.registration.config.mode.wire())),
-            },
+            path: self.path.clone()?,
             recipient_class: RecipientClass::NamedPlatform,
-            host_operated: matches!(
-                self.registration.config.placement,
-                rtk_labels::inventory::Placement::Service { .. }
-            ),
+            // A bridge that names no operator counts as host-operated (PRD §17.6); one that
+            // names its operator and infrastructure is a declared third party.
+            host_operated: self
+                .registration
+                .config
+                .placement
+                .host_operated(&Default::default()),
             expiry: None,
         })
     }
@@ -742,20 +1140,24 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
         {
             return failed(Outcome::PolicyDenied);
         }
-        let Ok(_admitted) = self.registration.admit(self.clock.now()).await else {
-            return failed(Outcome::PolicyDenied);
+        // A telephone call is ended whatever became of the attachment that placed it: a detached
+        // bridge or a space that no longer holds is a reason to hang up, not to stay on the line.
+        let kind = self.delivery.kind(self.registration.config.platform);
+        let _admitted = if kind == OutboundKind::PhoneEnd {
+            None
+        } else {
+            let Ok(admitted) = self.registration.admit(self.clock.now()).await else {
+                return failed(Outcome::PolicyDenied);
+            };
+            if let Err(e) = self
+                .checks
+                .check(self.registration, self.delivery.message, kind)
+                .await
+            {
+                return failed(e.0);
+            }
+            Some(admitted)
         };
-        if let Err(e) = self
-            .checks
-            .check(
-                self.registration,
-                self.delivery.message,
-                self.delivery.kind(self.registration.config.platform),
-            )
-            .await
-        {
-            return failed(e.0);
-        }
         let Ok(worker) = self.workers.acquire(
             self.registration.config.id,
             self.registration.config.registrant,
@@ -781,9 +1183,15 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
                 _ => CallResult::Refused(response.clone()),
             };
         }
-        worker.complete(matches!(result, CallResult::Done(_)), self.clock.now());
+        let healthy = match &result {
+            CallResult::Done(_) => true,
+            // Who ends a call that is already over learns nothing bad of the provider.
+            CallResult::Refused(response) => kind == OutboundKind::PhoneEnd && call_over(response),
+            _ => false,
+        };
+        worker.complete(healthy, self.clock.now());
         if let CallResult::Done(response) = &result
-            && !matches!(self.delivery.body, Body::Delete { .. })
+            && !matches!(self.delivery.body, Body::Delete { .. } | Body::Phone(_))
         {
             match post_id(self.registration.config.platform, &response.body) {
                 Ok(Some(id)) => {
@@ -794,6 +1202,7 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
                             self.registration.config.platform,
                             self.registration.config.namespace.clone(),
                             id,
+                            self.delivery.files().len(),
                             self.registration.config.id,
                             self.delivery.message,
                             self.clock.now(),
@@ -811,6 +1220,10 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
         result
     }
 }
+/// Whether the provider refused a command because it has no such telephone call any more.
+pub(crate) fn call_over(response: &ExternalResponse) -> bool {
+    matches!(response.status, Some(404 | 410 | 422))
+}
 pub fn post_id(platform: Platform, body: &[u8]) -> Result<Option<String>> {
     if body.len() > 64 * 1024 {
         return Err(Outcome::Malformed.into());
@@ -822,11 +1235,17 @@ pub fn post_id(platform: Platform, body: &[u8]) -> Result<Option<String>> {
     if platform == Platform::Slack {
         slack_response_outcome(body).map_err(Error::from)?;
     }
+    if let Some(parts) = json.get("bridge_parts") {
+        // The text and each of its files are apart there; the custodian names them all, so that a
+        // burn takes back every one.
+        let parts: Vec<String> = serde_json::from_value(parts.clone()).map_err(malformed)?;
+        let id = parts.join(" ");
+        crate::store::check_post(&id)?;
+        return Ok(Some(id));
+    }
     let value = match platform {
         Platform::Slack => json.get("ts"),
         Platform::Sms => json.pointer("/data/id").or_else(|| json.get("sid")),
-        Platform::Matrix => json.get("event_id"),
-        Platform::Telegram => json.pointer("/result/message_id"),
         _ => json.get("id"),
     }
     .ok_or(Error(Outcome::Malformed))?;

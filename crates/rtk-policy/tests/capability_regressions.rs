@@ -1,4 +1,4 @@
-use biscuit_auth::{KeyPair, PrivateKey, builder::Algorithm};
+use biscuit_auth::{PrivateKey, builder::Algorithm};
 use rtk_crypto::SeededRng;
 use rtk_policy::*;
 use rtk_types::{
@@ -10,7 +10,8 @@ fn right(name: &str) -> Right {
     Right::new(name).unwrap()
 }
 fn holder() -> [u8; 32] {
-    KeyPair::from(&PrivateKey::from_bytes(&[2; 32], Algorithm::Ed25519).unwrap())
+    PrivateKey::from_bytes(&[2; 32], Algorithm::Ed25519)
+        .unwrap()
         .public()
         .to_bytes()
         .try_into()
@@ -115,12 +116,12 @@ fn wildcard_attenuation_is_usable_and_never_widens() {
     let issuer = CapabilityIssuer::from_bytes(&[1; 32]);
     let root = issuer.root().unwrap();
     let delegator = PrivateKey::from_bytes(&[2; 32], Algorithm::Ed25519).unwrap();
-    let child_holder =
-        KeyPair::from(&PrivateKey::from_bytes(&[3; 32], Algorithm::Ed25519).unwrap())
-            .public()
-            .to_bytes()
-            .try_into()
-            .unwrap();
+    let child_holder = PrivateKey::from_bytes(&[3; 32], Algorithm::Ed25519)
+        .unwrap()
+        .public()
+        .to_bytes()
+        .try_into()
+        .unwrap();
     for (parent, child, permitted) in [
         ("wake:*", "wake:normal", true),
         ("wake:normal", "wake:*", false),
@@ -186,7 +187,7 @@ fn delegation_fact_fanout_is_bounded_by_signed_blocks() {
     use biscuit_auth::{Biscuit, BlockBuilder};
     let registry = OperationRegistry::core();
     let issuer = CapabilityIssuer::from_bytes(&[1; 32]);
-    let root_key = KeyPair::from(&PrivateKey::from_bytes(&[1; 32], Algorithm::Ed25519).unwrap());
+    let root_key = PrivateKey::from_bytes(&[1; 32], Algorithm::Ed25519).unwrap();
     let token = issuer
         .mint(
             &registry,
@@ -199,10 +200,10 @@ fn delegation_fact_fanout_is_bounded_by_signed_blocks() {
     let delegator = PrivateKey::from_bytes(&[2; 32], Algorithm::Ed25519).unwrap();
     let mut source = String::new();
     for seed in 10..50 {
-        let public =
-            KeyPair::from(&PrivateKey::from_bytes(&[seed; 32], Algorithm::Ed25519).unwrap())
-                .public()
-                .to_bytes();
+        let public = PrivateKey::from_bytes(&[seed; 32], Algorithm::Ed25519)
+            .unwrap()
+            .public()
+            .to_bytes();
         let hex: String = public.iter().map(|b| format!("{b:02x}")).collect();
         source.push_str(&format!("delegate_to(hex:{hex});\n"));
     }
@@ -212,10 +213,10 @@ fn delegation_fact_fanout_is_bounded_by_signed_blocks() {
         .create_block(&delegator, BlockBuilder::new().code(source).unwrap())
         .unwrap();
     let child = biscuit
-        .append_third_party_with_keypair(
-            KeyPair::from(&delegator).public(),
+        .append_third_party_with_key(
+            delegator.public(),
             block,
-            KeyPair::new_with_rng(Algorithm::Ed25519, &mut SeededRng::from_u64(2)),
+            PrivateKey::from_bytes(&[42; 32], Algorithm::Ed25519).unwrap(),
         )
         .unwrap();
     let child = CapabilityToken::from_bytes(child.to_vec().unwrap()).unwrap();
@@ -338,4 +339,144 @@ fn no_external_effects_uses_the_registry_class() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn public_transport_removes_the_bearer_proof_and_keeps_revocation_ids() {
+    let issuer = CapabilityIssuer::from_bytes(&[1; 32]);
+    let root = issuer.root().unwrap();
+    let mint = |seed| {
+        issuer
+            .mint(
+                &registry(),
+                Timestamp::UNIX_EPOCH,
+                &claims("send", 1).with_bearer_class(BearerClass::Gateway),
+                &mut SeededRng::from_u64(seed),
+            )
+            .unwrap()
+    };
+    let token = mint(17);
+    assert_eq!(token.to_bytes(), mint(17).to_bytes());
+    assert_ne!(token.to_bytes(), mint(18).to_bytes());
+    assert!(
+        token
+            .sealed_bytes(CapabilityIssuer::from_bytes(&[9; 32]).root().unwrap())
+            .is_err()
+    );
+    let sealed = CapabilityToken::from_bytes(token.sealed_bytes(root).unwrap()).unwrap();
+    assert_ne!(token.to_bytes(), sealed.to_bytes());
+    assert_eq!(
+        sealed.revocation_ids(root).unwrap(),
+        token.revocation_ids(root).unwrap()
+    );
+    assert!(sealed.sealed_bytes(root).is_err());
+    let key = PrivateKey::from_bytes(&[1; 32], Algorithm::Ed25519).unwrap();
+    let parsed = biscuit_auth::Biscuit::from(sealed.to_bytes(), key.public()).unwrap();
+    assert!(
+        parsed
+            .append_with_key(&key, biscuit_auth::BlockBuilder::new())
+            .is_err()
+    );
+}
+
+#[test]
+fn long_holder_discovery_does_not_exhaust_the_final_authorization_budget() {
+    let registry = registry();
+    let issuer = CapabilityIssuer::from_bytes(&[1; 32]);
+    let root = issuer.root().unwrap();
+    let now = Timestamp::UNIX_EPOCH;
+    let mut rng = SeededRng::from_u64(27);
+    let mut token = issuer
+        .mint(&registry, now, &claims("pay", 1), &mut rng)
+        .unwrap();
+    let mut previous = PrivateKey::from_bytes(&[2; 32], Algorithm::Ed25519).unwrap();
+    // Holder discovery visits at least 1 + ... + 45 facts across separate queries.
+    for index in 3..=47 {
+        let next = PrivateKey::from_bytes(&[index; 32], Algorithm::Ed25519).unwrap();
+        token = token
+            .attenuate_to(
+                root,
+                &previous,
+                next.public().to_bytes().try_into().unwrap(),
+                &Attenuation::default(),
+                &mut rng,
+            )
+            .unwrap();
+        previous = next;
+    }
+    let presented = previous.public().to_bytes().try_into().unwrap();
+    let request = OperationRequest::new("vendor.deploy", vec![]);
+    verify_capability(
+        &registry,
+        &token,
+        root,
+        now,
+        &request,
+        "endpoint",
+        presented,
+        &[],
+        now,
+    )
+    .unwrap();
+    assert!(
+        verify_capability(
+            &registry,
+            &token,
+            root,
+            now,
+            &request,
+            "endpoint",
+            [0; 32],
+            &[],
+            now
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn signed_token_at_byte_ceiling_authorizes_but_one_more_byte_is_rejected() {
+    let key = PrivateKey::from_bytes(&[1; 32], Algorithm::Ed25519).unwrap();
+    let next = PrivateKey::from_bytes(&[3; 32], Algorithm::Ed25519).unwrap();
+    let hex: String = holder().iter().map(|b| format!("{b:02x}")).collect();
+    let signed = |padding| {
+        let source = format!(
+            r#"issuer("issuer"); audience("endpoint"); holder(hex:{hex});
+            right("pay"); issued_at(1970-01-01T00:00:00Z); expires(1970-01-01T00:05:00Z);
+            check if time($now), expires($e), $now <= $e; padding("{}");"#,
+            "p".repeat(padding)
+        );
+        biscuit_auth::Biscuit::builder()
+            .code(source)
+            .unwrap()
+            .build_with_key_pair(&key, Default::default(), &next)
+            .unwrap()
+            .to_vec()
+            .unwrap()
+    };
+    // Both lengths stay in the same protobuf length-prefix range.
+    let overhead = signed(MAX_TOKEN_BYTES).len() - MAX_TOKEN_BYTES;
+    let at_limit = signed(MAX_TOKEN_BYTES - overhead);
+    assert_eq!(at_limit.len(), MAX_TOKEN_BYTES);
+    let token = CapabilityToken::from_bytes(at_limit).unwrap();
+    let now = Timestamp::UNIX_EPOCH;
+    let root = CapabilityIssuer::from_bytes(&[1; 32]).root().unwrap();
+    verify_capability(
+        &registry(),
+        &token,
+        root,
+        now,
+        &OperationRequest::new("vendor.deploy", vec![]),
+        "endpoint",
+        holder(),
+        &[],
+        now,
+    )
+    .unwrap();
+    let over = signed(MAX_TOKEN_BYTES - overhead + 1);
+    assert_eq!(over.len(), MAX_TOKEN_BYTES + 1);
+    assert!(matches!(
+        CapabilityToken::from_bytes(over),
+        Err(PolicyError::TokenTooLarge)
+    ));
 }

@@ -9,8 +9,8 @@ use crate::protocol::{
     CreatorContext, GateAnswer, GateCall, IngestAnswer, IngestCall, MAX_CALL_BYTES,
 };
 use rtk_ipc::{
-    AuthenticatedUnixStream, ClientToken, PeerAuthorization, TokenId, TokenRegistry,
-    UnauthenticatedUnixStream, UnixIpcListener,
+    AuthenticatedStream, ClientToken, IpcListener, PeerAuthorization, TokenId, TokenRegistry,
+    UnauthenticatedStream,
 };
 use rtk_proto::IngestRequest;
 use rtk_types::{Outcome, PrincipalId};
@@ -18,7 +18,10 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use tokio::task::JoinSet;
+use tokio::{
+    task::JoinSet,
+    time::{Duration, Instant, timeout, timeout_at},
+};
 use zeroize::Zeroizing;
 
 /// Largest secret value the ingest socket accepts.
@@ -28,6 +31,9 @@ pub const VALUE_CHUNK: usize = 64 * 1024;
 /// Connections served at once on both sockets together.
 pub const MAX_CONNECTIONS: usize = 256;
 
+// Bound idle reads, whole value uploads and slow writes independently of
+// the custodian's decision, durable journal and upstream call deadlines.
+const IO_DEADLINE: Duration = Duration::from_secs(30);
 const CALL_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
     max_size: MAX_CALL_BYTES,
     max_depth: 48,
@@ -88,12 +94,12 @@ pub async fn serve(
     config: ServeConfig,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
-    let ingest = UnixIpcListener::bind(
+    let ingest = IpcListener::bind(
         &config.ingest_socket,
         PeerAuthorization::new(config.ingest_uid, config.ingest_tokens.clone()),
     )
     .await?;
-    let gate = UnixIpcListener::bind(
+    let gate = IpcListener::bind(
         &config.use_socket,
         PeerAuthorization::new(config.gate_uid, config.gate_tokens.clone()),
     )
@@ -135,26 +141,26 @@ fn decode<T: serde::de::DeserializeOwned + serde::Serialize>(frame: &[u8]) -> Re
 
 async fn serve_ingest(
     custodian: Custodian,
-    connection: UnauthenticatedUnixStream,
+    connection: UnauthenticatedStream,
     tokens: TokenRegistry,
     creators: CreatorTokens,
 ) {
     let Ok(mut stream) = connection.authenticate().await else {
         return;
     };
-    while let Ok(frame) = stream.recv().await {
+    while let Ok(Ok(frame)) = timeout(IO_DEADLINE, stream.recv()).await {
         if !tokens.is_active(stream.token_id()) {
             break;
         }
         let frame = Zeroizing::new(frame);
         let (answer, keep) = match decode::<IngestCall>(&frame) {
-            Ok(call) => ingest_call(&custodian, &mut stream, &creators, call).await,
+            Ok(call) => ingest_call(&custodian, &mut stream, &creators, &tokens, call).await,
             Err(e) => (IngestAnswer::Refused(e.outcome), false),
         };
         let Ok(bytes) = rtk_codec::to_vec(&answer) else {
             break;
         };
-        if stream.send(&bytes).await.is_err() || !keep {
+        if !matches!(timeout(IO_DEADLINE, stream.send(&bytes)).await, Ok(Ok(()))) || !keep {
             break;
         }
     }
@@ -174,8 +180,9 @@ fn creator_of(call: &IngestCall) -> &CreatorContext {
 /// its value frames were not read.
 async fn ingest_call(
     custodian: &Custodian,
-    stream: &mut AuthenticatedUnixStream,
+    stream: &mut AuthenticatedStream,
     creators: &CreatorTokens,
+    tokens: &TokenRegistry,
     call: IngestCall,
 ) -> (IngestAnswer, bool) {
     if creators.principal(stream.token_id()) != Some(creator_of(&call).principal) {
@@ -188,14 +195,23 @@ async fn ingest_call(
             }
             let len = request.value_len as usize;
             let mut value = Zeroizing::new(Vec::with_capacity(len));
+            let deadline = Instant::now() + IO_DEADLINE;
             while value.len() < len {
-                let Ok(chunk) = stream.recv_secret(len - value.len()).await else {
-                    return (IngestAnswer::Refused(Outcome::Malformed), false);
+                let chunk = match timeout_at(deadline, stream.recv_secret(len - value.len())).await
+                {
+                    Ok(Ok(chunk)) => chunk,
+                    Ok(Err(_)) => return (IngestAnswer::Refused(Outcome::Malformed), false),
+                    Err(_) => return (IngestAnswer::Refused(Outcome::TimedOut), false),
                 };
                 if chunk.is_empty() {
                     return (IngestAnswer::Refused(Outcome::Malformed), false);
                 }
                 value.extend_from_slice(&chunk);
+            }
+            if !tokens.is_active(stream.token_id())
+                || creators.principal(stream.token_id()) != Some(creator.principal)
+            {
+                return (IngestAnswer::Refused(Outcome::PolicyDenied), false);
             }
             custodian.put(&creator, request, value).await
         }
@@ -231,30 +247,31 @@ async fn ingest_call(
 
 async fn serve_gate(
     custodian: Custodian,
-    connection: UnauthenticatedUnixStream,
+    connection: UnauthenticatedStream,
     tokens: TokenRegistry,
 ) {
     let Ok(mut stream) = connection.authenticate().await else {
         return;
     };
-    while let Ok(frame) = stream.recv().await {
+    while let Ok(Ok(frame)) = timeout(IO_DEADLINE, stream.recv()).await {
         if !tokens.is_active(stream.token_id()) {
             break;
         }
         let answer = match decode::<GateCall>(&frame) {
-            Ok(call) => gate_call_answer(&custodian, call).await,
+            Ok(call) => answer_gate(&custodian, call).await,
             Err(e) => GateAnswer::Refused(e.outcome),
         };
         let Ok(bytes) = rtk_codec::to_vec(&answer) else {
             break;
         };
-        if stream.send(&bytes).await.is_err() {
+        if !matches!(timeout(IO_DEADLINE, stream.send(&bytes)).await, Ok(Ok(()))) {
             break;
         }
     }
 }
 
-pub(crate) async fn gate_call_answer(custodian: &Custodian, call: GateCall) -> GateAnswer {
+/// One gate call, for a driver that authenticated its caller itself.
+pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
     let refused = |e: Error| GateAnswer::Refused(e.outcome);
     match call {
         GateCall::PreflightReserve(call) => custodian
@@ -309,6 +326,21 @@ pub(crate) async fn gate_call_answer(custodian: &Custodian, call: GateCall) -> G
             .record_controller_grant(*call)
             .await
             .map_or_else(refused, GateAnswer::Grant),
+        GateCall::ReserveRelay(call) => custodian
+            .reserve_relay(&call)
+            .await
+            .map_or_else(refused, |proposal| {
+                proposal.map_or(GateAnswer::Done, GateAnswer::ReserveProposal)
+            }),
+        GateCall::ReplayRelay {
+            handle,
+            child,
+            terminal,
+            items,
+        } => custodian
+            .replay_relay(handle, child, terminal, &items)
+            .await
+            .map_or_else(refused, GateAnswer::ReserveProgress),
         GateCall::Relay(call) => {
             custodian
                 .relay(*call)
@@ -336,6 +368,10 @@ pub(crate) async fn gate_call_answer(custodian: &Custodian, call: GateCall) -> G
             .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::Burn { handle } => custodian
             .burn(handle)
+            .await
+            .map_or_else(refused, |()| GateAnswer::Done),
+        GateCall::Retire { handle, generation } => custodian
+            .retire(handle, generation)
             .await
             .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::Explain { handle } => custodian
@@ -376,6 +412,10 @@ pub(crate) async fn gate_call_answer(custodian: &Custodian, call: GateCall) -> G
             .ledger(handle, after)
             .await
             .map_or_else(refused, GateAnswer::Ledger),
+        GateCall::Attempted { principal, ext_key } => custodian
+            .attempt_report(principal, ext_key)
+            .await
+            .map_or_else(refused, GateAnswer::Attempted),
         GateCall::Conformance => custodian
             .statement()
             .map_or_else(refused, GateAnswer::Conformance),
@@ -383,7 +423,7 @@ pub(crate) async fn gate_call_answer(custodian: &Custodian, call: GateCall) -> G
 }
 
 async fn call<T: serde::de::DeserializeOwned + serde::Serialize>(
-    stream: &mut AuthenticatedUnixStream,
+    stream: &mut AuthenticatedStream,
     frame: &[u8],
 ) -> Result<T> {
     stream.send(frame).await?;
@@ -403,7 +443,7 @@ pub async fn put_secret(
     if request.value_len != value.len() as u64 {
         return Err(Error::malformed("value length"));
     }
-    let mut stream = rtk_ipc::connect_unix(socket, token).await?;
+    let mut stream = rtk_ipc::connect_local(socket, token).await?;
     stream
         .send(&rtk_codec::to_vec(&IngestCall::Put { creator, request })?)
         .await?;
@@ -426,13 +466,13 @@ pub async fn ingest(
     if matches!(request, IngestCall::Put { .. }) {
         return Err(Error::malformed("use put_secret for a value"));
     }
-    let mut stream = rtk_ipc::connect_unix(socket, token).await?;
+    let mut stream = rtk_ipc::connect_local(socket, token).await?;
     call(&mut stream, &rtk_codec::to_vec(&request)?).await
 }
 
 /// One call on the use socket.
 pub async fn gate(socket: &Path, token: &ClientToken, request: &GateCall) -> Result<GateAnswer> {
-    let mut stream = rtk_ipc::connect_unix(socket, token).await?;
+    let mut stream = rtk_ipc::connect_local(socket, token).await?;
     call(&mut stream, &rtk_codec::to_vec(request)?).await
 }
 
@@ -444,8 +484,30 @@ pub(crate) async fn accept_tcp(
 ) -> (tokio::net::TcpStream, std::net::SocketAddr) {
     loop {
         match listener.accept().await {
-            Ok(accepted) => return accepted,
+            Ok((stream, peer)) => {
+                // A TLS ticket and a small response are separate short writes: with Nagle's
+                // algorithm the second waits for the tool's delayed acknowledgment, about 40 ms.
+                let _ = stream.set_nodelay(true);
+                return (stream, peer);
+            }
             Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
         }
+    }
+}
+
+#[cfg(all(test, any(feature = "egress-proxy", feature = "remote-custodian")))]
+mod tests {
+    #[tokio::test]
+    async fn an_accepted_connection_sends_short_writes_at_once() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let (client, (accepted, _)) = tokio::join!(
+            tokio::net::TcpStream::connect(address),
+            super::accept_tcp(&listener)
+        );
+        client.unwrap();
+        assert!(accepted.nodelay().unwrap());
     }
 }

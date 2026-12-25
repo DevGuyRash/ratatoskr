@@ -114,10 +114,13 @@ impl fmt::Display for Skip {
 /// ```
 ///
 /// Dropping a cluster stops every server immediately and removes its directories, also while a
-/// test panics.
+/// test panics. A test process that is killed runs no destructors, so a small watching process
+/// does the same for it.
 pub struct PgCluster {
-    // Field order matters: nodes stop (on drop) before their directories are removed.
+    // Field order matters: nodes stop (on drop) before the watch ends, and their directories are
+    // removed last.
     nodes: Vec<PgNode>,
+    _watch: OrphanWatch,
     primary: usize,
     databases: AtomicU32,
     _dir: TempDir,
@@ -128,9 +131,11 @@ impl PgCluster {
     pub async fn start() -> Result<Self, Skip> {
         let bins = PgBins::locate()?;
         let dir = scratch_dir();
+        let watch = OrphanWatch::start(&bins.pg_ctl, dir.path());
         let primary = PgNode::init_primary(&bins, dir.path(), None).await;
         Ok(Self {
             nodes: vec![primary],
+            _watch: watch,
             primary: 0,
             databases: AtomicU32::new(0),
             _dir: dir,
@@ -142,6 +147,7 @@ impl PgCluster {
     pub async fn start_replicated() -> Result<Self, Skip> {
         let bins = PgBins::locate()?;
         let dir = scratch_dir();
+        let watch = OrphanWatch::start(&bins.pg_ctl, dir.path());
         let names = STANDBYS.join(", ");
         let primary =
             PgNode::init_primary(&bins, dir.path(), Some(&format!("ANY 1 ({names})"))).await;
@@ -152,6 +158,7 @@ impl PgCluster {
         }
         let cluster = Self {
             nodes,
+            _watch: watch,
             primary: 0,
             databases: AtomicU32::new(0),
             _dir: dir,
@@ -373,6 +380,64 @@ impl PgCluster {
     }
 }
 
+/// Stops a cluster's servers and removes its directories when this process ends without dropping
+/// the cluster. A server started by `pg_ctl` outlives whoever started it, so a killed test would
+/// otherwise leave it running. The watching process waits on its standard input, whose other end
+/// only this process holds: it reads end-of-file once this process is gone, however it ended.
+struct OrphanWatch(std::process::Child);
+
+impl OrphanWatch {
+    fn start(pg_ctl: &Path, dir: &Path) -> Self {
+        #[cfg(unix)]
+        let mut command = {
+            use std::os::unix::process::CommandExt as _;
+            let mut command = std::process::Command::new("sh");
+            command
+                .arg("-c")
+                .arg(
+                    "read -r _; for pid in \"$2\"/*/postmaster.pid; do \
+                     \"$1\" stop -s -m immediate -D \"${pid%/postmaster.pid}\"; done; rm -rf \"$2\"",
+                )
+                .arg("sh")
+                .arg(pg_ctl)
+                .arg(dir)
+                // A signal to the test's process group must not end the watch as well.
+                .process_group(0);
+            command
+        };
+        #[cfg(windows)]
+        let mut command = {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+            let mut command = std::process::Command::new("cmd");
+            command
+                .raw_arg(format!(
+                    "/d /s /c \"set /p _= & (for /d %d in (\"{dir}\\*\") do @if exist \"%d\\postmaster.pid\" \
+                     \"{pg_ctl}\" stop -s -m immediate -D \"%d\") & rmdir /s /q \"{dir}\"\"",
+                    dir = dir.display(),
+                    pg_ctl = pg_ctl.display(),
+                ))
+                .creation_flags(CREATE_NEW_PROCESS_GROUP);
+            command
+        };
+        let child = command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("cannot watch for an orphaned PostgreSQL: {e}"));
+        Self(child)
+    }
+}
+
+impl Drop for OrphanWatch {
+    fn drop(&mut self) {
+        // The nodes have stopped. End the watch before it can act on the directory.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// One PostgreSQL server of a [`PgCluster`].
 pub struct PgNode {
     name: &'static str,
@@ -530,26 +595,30 @@ impl PgNode {
             // pg_ctl may time out after launching the postmaster. Teardown owns it even
             // when startup fails. A bind failure below has already exited the postmaster.
             self.running = true;
-            let output = Command::new(&self.pg_ctl)
-                .args(["start", "-w", "-t"])
+            // Waiting for EOF on pg_ctl output pipes can block until the
+            // server itself exits on Windows. Wait for pg_ctl's status only.
+            let diagnostics = self.log.with_extension("pg_ctl.log");
+            let output = std::fs::File::create(&diagnostics).expect("create pg_ctl diagnostics");
+            let status = Command::new(&self.pg_ctl)
+                .args(["start", "-s", "-w", "-t"])
                 .arg(START_TIMEOUT.as_secs().to_string())
                 .arg("-D")
                 .arg(&self.data)
                 .arg("-l")
                 .arg(&self.log)
                 .args(["-o", &port])
-                .output()
+                .stdin(std::process::Stdio::null())
+                .stderr(output.try_clone().expect("copy pg_ctl diagnostics handle"))
+                .stdout(output)
+                .status()
                 .await
                 .unwrap_or_else(|e| panic!("cannot run pg_ctl: {e}"));
-            if !output.status.success() && port_retries > 0 {
+            if !status.success() && port_retries > 0 {
                 let log = std::fs::read_to_string(&self.log).unwrap_or_default();
                 let latest = log.get(log_offset as usize..).unwrap_or_default();
                 // PostgreSQL cannot inherit our listener. Cover the small release/exec
                 // gap without retrying arbitrary configuration or recovery failures.
-                if latest.contains("could not bind IPv4 address")
-                    && latest.contains("Address already in use")
-                    && latest.contains("could not create any TCP/IP sockets")
-                {
+                if port_collision(latest) {
                     self.running = false;
                     let (port, reservation) = reserve_port();
                     self.port = port;
@@ -559,12 +628,11 @@ impl PgNode {
                 }
             }
             assert!(
-                output.status.success(),
-                "pg_ctl start of {} failed ({}, startup wait limit {START_TIMEOUT:?}):\n{}{}\n{}",
+                status.success(),
+                "pg_ctl start of {} failed ({}, startup wait limit {START_TIMEOUT:?}):\n{}\n{}",
                 self.name,
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
+                status,
+                std::fs::read_to_string(diagnostics).unwrap_or_default(),
                 self.log_tail()
             );
             return;
@@ -573,7 +641,7 @@ impl PgNode {
 
     /// How far this server's WAL reaches (received or replayed, whichever is further), in
     /// bytes from the start of WAL.
-    async fn wal_reached(&self) -> i64 {
+    pub async fn wal_reached(&self) -> i64 {
         let row = self
             .connect("postgres")
             .await
@@ -622,6 +690,33 @@ impl PgNode {
         let tail = lines[lines.len().saturating_sub(30)..].join("\n");
         format!("--- {} log ({}) ---\n{tail}", self.name, self.log.display())
     }
+}
+
+fn port_collision(startup: &str) -> bool {
+    // PostgreSQL emits this hint only for EADDRINUSE. initdb uses --no-locale,
+    // but the OS-specific socket error text can still vary.
+    startup.contains("could not bind IPv4 address")
+        && startup.contains("Is another postmaster already running on port ")
+        && startup.contains("could not create any TCP/IP sockets")
+}
+
+#[test]
+fn only_retry_a_fatal_bind_collision() {
+    let fatal = "FATAL:  could not create any TCP/IP sockets";
+    let bind = "LOG:  could not bind IPv4 address \"127.0.0.1\": ";
+    let hint = "HINT:  Is another postmaster already running on port 59167?";
+    for reason in [
+        "Address already in use",
+        "Only one usage of each socket address (protocol/network address/port) is normally permitted.",
+    ] {
+        assert!(port_collision(&format!(
+            "{bind}{reason}\r\n{hint}\r\n{fatal}"
+        )));
+        assert!(!port_collision(&format!("{bind}{reason}\n{hint}")));
+    }
+    assert!(!port_collision(&format!(
+        "{bind}Permission denied\n{fatal}"
+    )));
 }
 
 fn bind_port(port: u16) -> std::io::Result<TcpSocket> {
@@ -681,7 +776,7 @@ impl PgBins {
         };
         let find = |tool: &str| {
             dirs.iter()
-                .map(|dir| dir.join(tool))
+                .map(|dir| dir.join(format!("{tool}{}", std::env::consts::EXE_SUFFIX)))
                 .find(|path| path.is_file())
                 .ok_or_else(|| format!("PostgreSQL program `{tool}` not found in {origin}"))
         };

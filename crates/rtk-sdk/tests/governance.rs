@@ -3,12 +3,28 @@ mod common;
 use common::{Member, WAIT, eventually, introduce, join};
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{AndonControl, ControlPayload, Payload, PrincipalKind};
-use rtk_sdk::{Andon, AndonScope, BrokerClient, Compose, RoleMutation, SpaceKind};
+use rtk_sdk::{Andon, AndonScope, BrokerClient, Compose, RoleMutation, RoleWrite, SpaceKind};
 use rtk_types::{DurationMs, Generation, HasOutcome};
 use std::collections::BTreeSet;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_can_be_approved_with_admit_without_invite() {
+    exercise_request(SpaceTemplate::Announce).await;
+}
+
+/// The approver first compares a short code with the requester, in a ceremony (§13.9 step 4). The
+/// Add carries its confirmation, and Bob, who approved nothing, admits Carol by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_into_a_host_confidential_space_is_approved_by_comparing_codes() {
+    exercise_request(SpaceTemplate::Team).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn community_requires_admit_even_when_the_approver_can_invite() {
+    exercise_request(SpaceTemplate::Community).await;
+}
+
+async fn exercise_request(template: SpaceTemplate) {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 9151, PrincipalKind::Human).await;
@@ -25,44 +41,80 @@ async fn a_request_can_be_approved_with_admit_without_invite() {
     c.connected(WAIT).await.unwrap();
     let space = alice
         .endpoint
-        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .create_space(pki.template(template), SpaceKind::Group)
         .await
         .unwrap();
     join(&pki, &alice, &a, &bob, space).await;
+    // These templates take invitations only; this space takes requests as well.
+    let mut policy = alice.endpoint.managed_policy(space).await.unwrap().policy;
+    policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
+    let base = alice.endpoint.space_info(space).await.unwrap();
+    let change = rtk_sdk::space_management::PolicyChange {
+        policy: Some(policy),
+        ..Default::default()
+    };
+    let (id, _) = alice
+        .endpoint
+        .change_space_policy(space, base.policy_generation, change)
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
     let mut rights = alice
         .endpoint
         .authority_view(space, alice.principal)
         .await
         .unwrap()
         .rights;
-    rights.remove(&Right::new("invite").unwrap());
-    assert!(rights.contains(&Right::new("admit").unwrap()));
-    let id = alice
-        .endpoint
-        .publish_authority(
-            space,
-            alice.principal,
-            rtk_sdk::AuthorityRules {
-                rights: Some(rights),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let seq = a.wait_accepted(id, WAIT).await.unwrap();
-    eventually(&bob.endpoint, || async {
-        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
-    })
-    .await;
-    assert_eq!(
-        alice
+    let owner_rights = rights.clone();
+    let publish = |rights| async {
+        let id = alice
             .endpoint
-            .invite(space, carol.principal)
+            .publish_authority(
+                space,
+                alice.principal,
+                rtk_sdk::AuthorityRules {
+                    rights: Some(rights),
+                    ..Default::default()
+                },
+            )
             .await
-            .unwrap_err()
-            .outcome(),
-        rtk_types::Outcome::PolicyDenied
-    );
+            .unwrap();
+        let seq = a.wait_accepted(id, WAIT).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+    };
+    if template == SpaceTemplate::Community {
+        assert!(
+            bob.endpoint
+                .authority_view(space, bob.principal)
+                .await
+                .unwrap()
+                .rights
+                .contains(&Right::new("report").unwrap())
+        );
+        assert!(rights.remove(&Right::new("admit").unwrap()));
+        assert!(rights.contains(&Right::new("invite").unwrap()));
+        publish(rights).await;
+    } else {
+        assert!(rights.remove(&Right::new("invite").unwrap()));
+        assert!(rights.contains(&Right::new("admit").unwrap()));
+        publish(rights).await;
+        assert_eq!(
+            alice
+                .endpoint
+                .invite(space, carol.principal)
+                .await
+                .unwrap_err()
+                .outcome(),
+            rtk_types::Outcome::PolicyDenied
+        );
+    }
     let id = alice
         .endpoint
         .publish_admission_receiver(space)
@@ -83,7 +135,62 @@ async fn a_request_can_be_approved_with_admit_without_invite() {
         .await
         .unwrap();
     alice.endpoint.receive_join_request(bytes).await.unwrap();
-    let rtk_sdk::JoinHandoff::Invitation(invitation) =
+    if template == SpaceTemplate::Team {
+        let refused = alice.endpoint.approve_join_request(request).await;
+        assert_eq!(
+            refused.unwrap_err().outcome(),
+            rtk_types::Outcome::CeremonyRequired
+        );
+        let mut proposals = Vec::new();
+        for _ in 0..2 {
+            match alice.endpoint.queue_join_decision(request, true).await {
+                Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => proposals.push(proposal),
+                other => panic!("codes have to be compared: {other:?}"),
+            }
+        }
+        assert_eq!(proposals[0], proposals[1]);
+        let asked = alice.endpoint.join_request(request).await.unwrap();
+        let own = carol.endpoint.join_request(request).await.unwrap();
+        assert_eq!(asked.code, own.code, "both sides see one code");
+        assert_eq!(
+            (asked.proposal, asked.approved),
+            (Some(proposals[0]), false)
+        );
+        let shown = alice.endpoint.proposal(proposals[0]).await.unwrap();
+        let code = own.code.expect("a code to compare");
+        assert!(shown.text.contains(&code), "{}", shown.text);
+        let confirmation = common::confirmed(&alice, proposals[0]).await;
+        alice
+            .endpoint
+            .confirm_redemption(proposals[0], confirmation)
+            .await
+            .unwrap();
+        let asked = alice.endpoint.join_request(request).await.unwrap();
+        assert_eq!((asked.proposal, asked.approved), (None, true));
+    }
+    if template == SpaceTemplate::Community {
+        assert_eq!(
+            alice
+                .endpoint
+                .queue_join_decision(request, true)
+                .await
+                .unwrap_err()
+                .outcome(),
+            rtk_types::Outcome::PolicyDenied
+        );
+        assert_eq!(
+            alice
+                .endpoint
+                .approve_join_request(request)
+                .await
+                .err()
+                .unwrap()
+                .outcome(),
+            rtk_types::Outcome::PolicyDenied
+        );
+        publish(owner_rights).await;
+    }
+    let rtk_sdk::JoinHandoff::Invitation(invitation, _) =
         alice.endpoint.approve_join_request(request).await.unwrap()
     else {
         panic!("approved invitation")
@@ -112,9 +219,133 @@ async fn a_request_can_be_approved_with_admit_without_invite() {
             .members
             .contains(&carol.principal)
     );
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .members
+            .contains(&carol.principal)
+    })
+    .await;
     a.close().await;
     b.close().await;
     c.close().await;
+}
+
+/// §12.9: a consent rule may name a role in a space. Whoever holds it there is refused by it, and
+/// whoever does not hold it is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_denial_for_a_role_refuses_whoever_holds_it() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9111, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9112, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    let held = bob.endpoint.consent_manifest(bob.principal).await;
+    let mut narrowed = held.unwrap().unwrap().statement;
+    narrowed.base_version = Some(narrowed.version);
+    narrowed.version += 1;
+    for action in [
+        rtk_proto::ConsentAction::Admission,
+        rtk_proto::ConsentAction::Wake,
+    ] {
+        narrowed.rules.push(
+            rtk_proto::ConsentRule::new(
+                rtk_proto::ConsentSubject::Role {
+                    space,
+                    role: "worker".into(),
+                },
+                action,
+                rtk_proto::ConsentDecision::Deny,
+                None,
+                rtk_proto::ConsentScope::Global,
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+    }
+    bob.endpoint.narrow_consent(narrowed).await.unwrap();
+
+    // Alice invites bob into another space, before and after she holds the role.
+    let invite = async || {
+        let other = alice
+            .endpoint
+            .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+            .unwrap();
+        let invitation = alice.endpoint.invite(other, bob.principal).await.unwrap();
+        bob.endpoint.consider_invitation(invitation).await.unwrap()
+    };
+    // And she wakes him in the space they share.
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let wake = async || {
+        let text = rtk_proto::TextPayload {
+            text: "are you there?".into(),
+            supersedes: None,
+        };
+        let mut compose = Compose::new(space, thread, Payload::Text(text));
+        compose.wake = rtk_types::WakeLevel::Normal;
+        compose.wake_targets.insert(bob.principal);
+        let id = alice.endpoint.send(compose).await.unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        let message = alice.endpoint.sent_ref(id).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+        })
+        .await;
+        bob.endpoint.dispatch(message).await.unwrap().level
+    };
+    assert_eq!(wake().await, rtk_types::WakeLevel::Normal);
+    let before = invite().await;
+    assert!(
+        matches!(before, rtk_sdk::JoinDecision::Offer(_)),
+        "{before:?}"
+    );
+    let queued = alice
+        .endpoint
+        .write_role(
+            space,
+            RoleWrite {
+                role: "worker".into(),
+                expected: Generation(0),
+                rights: BTreeSet::from([Right::new("send").unwrap()]),
+                constraints: BTreeSet::new(),
+                holders: BTreeSet::from([alice.principal]),
+                parents: Vec::new(),
+                expires: None,
+                reason: "alice works here".into(),
+                stop: BTreeSet::new(),
+            },
+            RoleMutation::Create,
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(queued, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .role_record(space, "worker".into())
+            .await
+            .is_ok_and(|role| role.holders.contains(&alice.principal))
+    })
+    .await;
+    assert_eq!(invite().await, rtk_sdk::JoinDecision::Declined);
+    assert_eq!(wake().await, rtk_types::WakeLevel::None);
+    a.close().await;
+    b.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -145,16 +376,22 @@ async fn named_roles_are_durable_and_do_not_replace_the_editor_authority() {
         .endpoint
         .write_role(
             space,
-            "worker".into(),
-            Generation(0),
-            rights.clone(),
-            Vec::new(),
-            Some(
-                alice
-                    .endpoint
-                    .now()
-                    .saturating_add(DurationMs::from_hours(1)),
-            ),
+            RoleWrite {
+                role: "worker".into(),
+                expected: Generation(0),
+                rights: rights.clone(),
+                constraints: BTreeSet::new(),
+                holders: BTreeSet::new(),
+                parents: Vec::new(),
+                expires: Some(
+                    alice
+                        .endpoint
+                        .now()
+                        .saturating_add(DurationMs::from_hours(1)),
+                ),
+                reason: "named role".into(),
+                stop: BTreeSet::new(),
+            },
             RoleMutation::Create,
         )
         .await
@@ -198,11 +435,17 @@ async fn named_roles_are_durable_and_do_not_replace_the_editor_authority() {
         .endpoint
         .write_role(
             space,
-            "auditor".into(),
-            Generation(0),
-            BTreeSet::from([Right::new("inspect").unwrap()]),
-            vec!["worker".into()],
-            None,
+            RoleWrite {
+                role: "auditor".into(),
+                expected: Generation(0),
+                rights: BTreeSet::from([Right::new("inspect").unwrap()]),
+                constraints: BTreeSet::new(),
+                holders: BTreeSet::new(),
+                parents: vec!["worker".into()],
+                expires: None,
+                reason: "named role".into(),
+                stop: BTreeSet::new(),
+            },
             RoleMutation::Create,
         )
         .await
@@ -255,11 +498,17 @@ async fn a_role_write_does_not_block_a_later_member_join() {
         .endpoint
         .write_role(
             space,
-            "worker".into(),
-            Generation(0),
-            BTreeSet::from([Right::new("send").unwrap()]),
-            Vec::new(),
-            None,
+            RoleWrite {
+                role: "worker".into(),
+                expected: Generation(0),
+                rights: BTreeSet::from([Right::new("send").unwrap()]),
+                constraints: BTreeSet::new(),
+                holders: BTreeSet::new(),
+                parents: Vec::new(),
+                expires: None,
+                reason: "named role".into(),
+                stop: BTreeSet::new(),
+            },
             RoleMutation::Create,
         )
         .await
@@ -329,11 +578,17 @@ async fn a_late_member_applies_the_same_role_after_its_expiry() {
         .endpoint
         .write_role(
             space,
-            "short-lived".into(),
-            Generation(0),
-            [Right::new("send").unwrap()].into(),
-            vec![],
-            Some(clock.now().saturating_add(DurationMs::from_secs(1))),
+            RoleWrite {
+                role: "short-lived".into(),
+                expected: Generation(0),
+                rights: [Right::new("send").unwrap()].into(),
+                constraints: BTreeSet::new(),
+                holders: BTreeSet::new(),
+                parents: vec![],
+                expires: Some(clock.now().saturating_add(DurationMs::from_secs(1))),
+                reason: "named role".into(),
+                stop: BTreeSet::new(),
+            },
             RoleMutation::Create,
         )
         .await
@@ -385,11 +640,17 @@ async fn a_rejected_queued_role_never_becomes_a_phantom_document() {
         .endpoint
         .write_role(
             space,
-            "racer".into(),
-            Generation(0),
-            rights,
-            vec![],
-            None,
+            RoleWrite {
+                role: "racer".into(),
+                expected: Generation(0),
+                rights,
+                constraints: BTreeSet::new(),
+                holders: BTreeSet::new(),
+                parents: vec![],
+                expires: None,
+                reason: "named role".into(),
+                stop: BTreeSet::new(),
+            },
             RoleMutation::Create,
         )
         .await
@@ -398,11 +659,17 @@ async fn a_rejected_queued_role_never_becomes_a_phantom_document() {
         .endpoint
         .write_role(
             space,
-            "racer".into(),
-            Generation(0),
-            [Right::new("claim").unwrap()].into(),
-            vec![],
-            None,
+            RoleWrite {
+                role: "racer".into(),
+                expected: Generation(0),
+                rights: [Right::new("claim").unwrap()].into(),
+                constraints: BTreeSet::new(),
+                holders: BTreeSet::new(),
+                parents: vec![],
+                expires: None,
+                reason: "named role".into(),
+                stop: BTreeSet::new(),
+            },
             RoleMutation::Create,
         )
         .await
@@ -449,11 +716,17 @@ async fn a_rejected_queued_role_never_becomes_a_phantom_document() {
         .endpoint
         .write_role(
             space,
-            "racer".into(),
-            Generation(1),
-            [Right::new("claim").unwrap()].into(),
-            vec![],
-            None,
+            RoleWrite {
+                role: "racer".into(),
+                expected: Generation(1),
+                rights: [Right::new("claim").unwrap()].into(),
+                constraints: BTreeSet::new(),
+                holders: BTreeSet::new(),
+                parents: vec![],
+                expires: None,
+                reason: "named role".into(),
+                stop: BTreeSet::new(),
+            },
             RoleMutation::Edit,
         )
         .await

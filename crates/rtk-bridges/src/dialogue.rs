@@ -1,0 +1,1016 @@
+//! What a bridge and a member say to each other inside an attachment's space (PRD §17.6
+//! "Identity of bridged humans", "Typed operations from a bridge", "Start talking").
+//!
+//! A bridge is a member of the space it serves, so the ceremonies that need both sides cross as
+//! sealed controls in that space, not as new broker protocol. The member's device, not the
+//! bridge, confirms: a link needs a one-time code confirmed on an enrolled device, and a typed
+//! operation from a linked platform account is a proposal the linked principal confirms under
+//! its own authority.
+//!
+//! Every member of the space can read these controls, so none of them carries anything the
+//! space has not already seen or that could be used by anyone but its subject: a confirmation
+//! is bound to the requesting principal's own device and works once, a proposal repeats an
+//! operation the bridge already sealed into the space as data. They are addressed by the
+//! identifiers only the requester holds, not by an audience restriction: the broker delivers
+//! nothing outside an audience, and a member that never receives a sequence number stalls its
+//! cursor.
+use crate::error::{malformed, mapped};
+use crate::identity::Account;
+use crate::{Error, Result};
+use rtk_proto::{CeremonyConfirmation, ControlPayload, Payload, Proposal, Signed};
+use rtk_sdk::{BrokerClient, Compose, ControlRecord, Endpoint};
+use rtk_types::{
+    MessageRef, Outcome, PrincipalId, ProposalId, RegistrationId, Seq, SpaceId, WakeLevel,
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeSet, time::Duration};
+
+/// The control name every dialogue message carries.
+pub const DIALOGUE: &str = "rtk-bridges.dialogue";
+const WAIT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Dialogue {
+    /// Member to bridge: begin linking this platform account to the sender.
+    LinkRequest {
+        registration: RegistrationId,
+        account: Account,
+    },
+    /// Bridge to member: the code went to the platform account; confirm on an enrolled device.
+    LinkChallenge {
+        registration: RegistrationId,
+        request: MessageRef,
+        proposal: Proposal,
+    },
+    /// Member to bridge: the code as the human typed it, and the device's signed confirmation.
+    LinkConfirm {
+        registration: RegistrationId,
+        proposal: ProposalId,
+        code: String,
+        confirmation: Signed<CeremonyConfirmation>,
+    },
+    /// Bridge to member: the outcome of one confirmation, named by that message.
+    LinkResult {
+        registration: RegistrationId,
+        confirmation: MessageRef,
+        outcome: Option<Outcome>,
+    },
+    /// Bridge to whoever may confirm a typed operation a platform account sent: the linked
+    /// principal the proposal names, or, for an account nobody can confirm for, each of the
+    /// `approvers` the space's policy names, for whom the proposal reads as their own. It carries
+    /// no authority.
+    OperationProposal {
+        registration: RegistrationId,
+        proposal: Proposal,
+        approvers: BTreeSet<PrincipalId>,
+    },
+    /// Bridge to the counterpart of a conversation a platform user started: the invitation into
+    /// the bridged pair space (PRD §6.11). The counterpart's own `via-bridge` contact consent
+    /// decides what happens to it.
+    PairInvitation {
+        registration: RegistrationId,
+        space: SpaceId,
+        invitation: Signed<rtk_sdk::Invitation>,
+    },
+    /// Counterpart to bridge: its signed consent to that exact invitation.
+    PairOffer {
+        registration: RegistrationId,
+        space: SpaceId,
+        offer: rtk_sdk::JoinOffer,
+    },
+    /// Bridge to counterpart: the Welcome of the admitted counterpart.
+    PairWelcome {
+        registration: RegistrationId,
+        space: SpaceId,
+        welcome: rtk_sdk::Welcome,
+    },
+    /// Counterpart to bridge: its own consent declined the conversation. The platform user is told
+    /// only that the person cannot be reached this way (`declined-by-recipient-policy`).
+    PairDeclined {
+        registration: RegistrationId,
+        space: SpaceId,
+    },
+    /// Member to everyone: the sender's device confirmed this proposed operation and is about to
+    /// run it. The space's own order decides between two who confirmed: the first one sequenced
+    /// runs it, and nobody else does.
+    OperationTaken {
+        registration: RegistrationId,
+        proposal: ProposalId,
+    },
+    /// Bridge to everyone: what became of its copy of a burned message. The last one about a message
+    /// counts.
+    CopyBurned {
+        registration: RegistrationId,
+        message: MessageRef,
+        posted_at: rtk_types::Timestamp,
+        state: crate::outbound::CopyState,
+        files: crate::outbound::CopyFiles,
+    },
+}
+
+/// Seal `dialogue` into `space`.
+pub async fn send(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    space: rtk_types::SpaceId,
+    dialogue: &Dialogue,
+) -> Result<MessageRef> {
+    let info = endpoint.space_info(space).await.map_err(mapped)?;
+    let mut compose = Compose::new(
+        space,
+        info.main_thread,
+        Payload::Control(ControlPayload::Domain {
+            name: DIALOGUE.into(),
+            body: rtk_codec::to_vec(dialogue).map_err(malformed)?,
+        }),
+    );
+    compose.wake = WakeLevel::None;
+    let outbox = endpoint.send(compose).await.map_err(mapped)?;
+    client.wait_accepted(outbox, WAIT).await.map_err(mapped)?;
+    endpoint.sent_ref(outbox).await.map_err(mapped)
+}
+
+/// What this endpoint holds of the dialogue in `space` after `after`: the message, its sender and
+/// the decoded body, absent when it does not decode. Messages not addressed here are absent.
+pub async fn read(
+    endpoint: &Endpoint,
+    space: rtk_types::SpaceId,
+    after: Seq,
+    limit: usize,
+) -> Result<Vec<(ControlRecord, Option<Dialogue>)>> {
+    Ok(endpoint
+        .control_records(space, DIALOGUE.into(), after, limit)
+        .await
+        .map_err(mapped)?
+        .into_iter()
+        .map(|record| {
+            let dialogue = rtk_codec::from_slice::<Dialogue>(&record.body).ok();
+            (record, dialogue)
+        })
+        .collect())
+}
+
+/// Dialogue messages read per page. A page bounds the work of one read; it never bounds how
+/// long a conversation may be.
+const PAGE: usize = 256;
+
+/// The first answer `choose` finds among the dialogue messages after `after`, reading page by
+/// page until it finds one or the log ends.
+pub async fn find<T>(
+    endpoint: &Endpoint,
+    space: rtk_types::SpaceId,
+    mut after: Seq,
+    mut choose: impl FnMut(&ControlRecord, &Dialogue) -> Option<T>,
+) -> Result<Option<T>> {
+    loop {
+        let page = read(endpoint, space, after, PAGE).await?;
+        let Some((last, _)) = page.last() else {
+            return Ok(None);
+        };
+        after = last.message.seq;
+        let full = page.len() == PAGE;
+        for (record, dialogue) in &page {
+            if let Some(dialogue) = dialogue
+                && let Some(found) = choose(record, dialogue)
+            {
+                return Ok(Some(found));
+            }
+        }
+        if !full {
+            return Ok(None);
+        }
+    }
+}
+
+/// Every dialogue message after `after`, page by page.
+pub async fn read_all(
+    endpoint: &Endpoint,
+    space: rtk_types::SpaceId,
+    mut after: Seq,
+) -> Result<Vec<(ControlRecord, Option<Dialogue>)>> {
+    let mut all = Vec::new();
+    loop {
+        let page = read(endpoint, space, after, PAGE).await?;
+        let Some((last, _)) = page.last() else {
+            return Ok(all);
+        };
+        after = last.message.seq;
+        let full = page.len() == PAGE;
+        all.extend(page);
+        if !full {
+            return Ok(all);
+        }
+    }
+}
+
+/// The registration a dialogue message is about.
+impl Dialogue {
+    pub fn registration(&self) -> RegistrationId {
+        match self {
+            Self::LinkRequest { registration, .. }
+            | Self::LinkChallenge { registration, .. }
+            | Self::LinkConfirm { registration, .. }
+            | Self::LinkResult { registration, .. }
+            | Self::OperationProposal { registration, .. }
+            | Self::PairInvitation { registration, .. }
+            | Self::PairOffer { registration, .. }
+            | Self::PairWelcome { registration, .. }
+            | Self::PairDeclined { registration, .. }
+            | Self::OperationTaken { registration, .. }
+            | Self::CopyBurned { registration, .. } => *registration,
+        }
+    }
+    /// The operation this proposes to `principal`, if it does, as theirs to confirm.
+    pub(crate) fn operation_for(&self, principal: PrincipalId) -> Option<Proposal> {
+        let Self::OperationProposal {
+            proposal,
+            approvers,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        (proposal.principal == principal || approvers.contains(&principal)).then(|| Proposal {
+            principal,
+            ..proposal.clone()
+        })
+    }
+}
+
+/// A ceremony the member's own endpoint must refuse to start from anything but its own act.
+pub(crate) fn only_bridge(sender: PrincipalId, bridge: PrincipalId) -> Result<()> {
+    if sender == bridge {
+        Ok(())
+    } else {
+        Err(Error(Outcome::PolicyDenied))
+    }
+}
+
+use crate::bridge::{Bridge, transient};
+use crate::identity::EnrolledDevice;
+use crate::mirror::fresh_request;
+use crate::outbound::{Delivery, PlatformTransport};
+use crate::registration::Registration;
+use crate::store::key;
+use rtk_sdk::{EffectOutcome, EffectRunner};
+use rtk_types::RequestId;
+
+/// Dialogue messages one page of a serving pass reads, and the pages a pass reads.
+const SERVE_PAGE: usize = 32;
+const PASS_PAGES: usize = 8;
+
+/// What one pass over a bridge's dialogue did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DialogueReport {
+    /// Messages handled to a conclusion.
+    pub handled: usize,
+    /// Messages refused for good, each with the typed reason; the pass moved on.
+    pub refused: Vec<Outcome>,
+    /// Why the pass stopped early.
+    pub deferred: Option<Outcome>,
+    /// Consents to bridged pairs that could not be taken yet, each with the reason. They are kept
+    /// for the next pass and hold up nothing else.
+    pub waiting: Vec<Outcome>,
+}
+
+/// How long one pass tries at most to bring in those whose consents are kept.
+const TAKING: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Serialize, Deserialize)]
+struct LinkProgress {
+    proposal: Proposal,
+    delivered: bool,
+    sent: bool,
+}
+
+impl<T: PlatformTransport> Bridge<T> {
+    /// Serve what members of the attachment's space have said to this bridge. A fault in one
+    /// message never stops the pass: a definite refusal is reported to the sender where it can
+    /// be, and only a transient fault ends the pass before that message.
+    pub async fn serve_dialogue(&self, registration: &Registration) -> Result<DialogueReport> {
+        let config = registration.config();
+        let mut report = DialogueReport::default();
+        self.sync(registration).await?;
+        drop(registration.admit(self.clock.now()).await?);
+        if !self.ready(config.id).await? {
+            return Ok(report);
+        }
+        let me = self.principal().await?;
+        let cursor_key = key("dialogue-cursor", &config.id)?;
+        let mut cursor: Seq = self.store.get(cursor_key.clone()).await?.unwrap_or(Seq(0));
+        // A pass reads a bounded number of pages, so one busy space cannot hold the loop; the
+        // cursor carries the rest to the next pass.
+        let mut records = Vec::new();
+        let mut from = cursor;
+        for _ in 0..PASS_PAGES {
+            let page = read(&self.endpoint, config.space, from, SERVE_PAGE).await?;
+            let full = page.len() == SERVE_PAGE;
+            let Some((last, _)) = page.last() else {
+                break;
+            };
+            from = last.message.seq;
+            records.extend(page);
+            if !full {
+                break;
+            }
+        }
+        for (record, dialogue) in records {
+            let verdict = match dialogue {
+                _ if record.sender == me => Ok(()),
+                Some(Dialogue::LinkRequest {
+                    registration: id,
+                    account,
+                }) if id == config.id => self.link_request(registration, &record, account).await,
+                Some(Dialogue::LinkConfirm {
+                    registration: id,
+                    proposal,
+                    code,
+                    confirmation,
+                }) if id == config.id => {
+                    self.link_confirm(registration, &record, proposal, &code, confirmation)
+                        .await
+                }
+                Some(Dialogue::PairOffer {
+                    registration: pair,
+                    space,
+                    offer,
+                }) => {
+                    self.keep_consent(registration, &record, pair, space, offer)
+                        .await
+                }
+                Some(Dialogue::PairDeclined {
+                    registration: pair,
+                    space,
+                }) => self.pair_declined(&record, pair, space).await,
+                Some(Dialogue::OperationTaken {
+                    registration: id,
+                    proposal,
+                }) if id == config.id => self.operation_settled(id, proposal).await,
+                _ => Ok(()),
+            };
+            match verdict {
+                Ok(()) => report.handled += 1,
+                Err(error) if transient(&error.0) => {
+                    report.deferred = Some(error.0);
+                    break;
+                }
+                Err(error) => report.refused.push(error.0),
+            }
+            cursor = record.message.seq;
+            self.store.put(cursor_key.clone(), cursor).await?;
+        }
+        self.take_consents(registration, &mut report).await?;
+        Ok(report)
+    }
+
+    /// Keep the counterpart's consent to a bridged pair this bridge opened for
+    /// [`take_consents`](Self::take_consents). Only the invitee is heard, about an invitation of
+    /// this bridge that is still open or was the last. The latest consent counts, unless they are
+    /// being admitted by an earlier one.
+    async fn keep_consent(
+        &self,
+        via: &Registration,
+        record: &ControlRecord,
+        pair: RegistrationId,
+        space: SpaceId,
+        offer: rtk_sdk::JoinOffer,
+    ) -> Result<()> {
+        let held = Registration::open(self.store.clone(), pair).await?;
+        if !held.is_pair().await?
+            || held.config().space != space
+            || offer.invitation.statement.space != space
+            || offer.invitation.statement.invitee != record.sender
+            || self.is("pair-admitted", pair).await?
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        // One that comes too late for the last invitation is kept too: whoever waits for it is told.
+        if self.last_invitation(pair).await?.as_ref() != Some(&offer.invitation)
+            && !self.is_open(&offer.invitation).await?
+        {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        if self.under_way(pair).await?.is_some() {
+            return Err(Outcome::CasConflict.into());
+        }
+        self.store.put(key("pair-consent", &pair)?, offer).await?;
+        let waiting = key("pair-consents", &via.config().id)?;
+        let mut pairs: BTreeSet<RegistrationId> =
+            self.store.get(waiting.clone()).await?.unwrap_or_default();
+        pairs.insert(pair);
+        self.store.put(waiting, pairs).await
+    }
+
+    /// Try to admit everybody whose consent is kept, side by side and for at most [`TAKING`]. One
+    /// that cannot be taken yet is kept for the next pass, as long as it is good. Where it cannot be
+    /// taken any more, the platform user is told.
+    async fn take_consents(&self, via: &Registration, report: &mut DialogueReport) -> Result<()> {
+        let waiting = key("pair-consents", &via.config().id)?;
+        let mut pairs: BTreeSet<RegistrationId> =
+            self.store.get(waiting.clone()).await?.unwrap_or_default();
+        let tried = pairs.clone().into_iter().map(async |pair| {
+            // On the heap: it is by far the largest thing a dialogue pass waits for.
+            let taken = Box::pin(async {
+                match self.take_consent(via, pair).await {
+                    Err(error) if !waits(&error.0) => match self.pair_unreachable(pair).await {
+                        Err(untold) if waits(&untold.0) => Err(untold),
+                        _ => Err(error),
+                    },
+                    taken => taken,
+                }
+            });
+            let taken = tokio::time::timeout(TAKING, taken).await;
+            (
+                pair,
+                taken.unwrap_or_else(|_| Err(Outcome::DurablyQueued.into())),
+            )
+        });
+        for (pair, taken) in futures::future::join_all(tried).await {
+            match taken {
+                Err(error) if waits(&error.0) => {
+                    report.waiting.push(error.0);
+                    continue;
+                }
+                Err(error) => report.refused.push(error.0),
+                Ok(()) => {}
+            }
+            self.store.delete(key("pair-consent", &pair)?).await?;
+            pairs.remove(&pair);
+            self.store.put(waiting.clone(), pairs.clone()).await?;
+        }
+        Ok(())
+    }
+
+    /// Admit the counterpart of `pair` by the consent kept for it, through the SDK's ordinary
+    /// admission, and hand them the Welcome. An admission under way is finished, not begun again.
+    async fn take_consent(&self, via: &Registration, pair: RegistrationId) -> Result<()> {
+        // They declined since.
+        let Some(offer) = self.consent(pair).await? else {
+            return Ok(());
+        };
+        let (endpoint, client) = (&self.endpoint, &self.client);
+        let admission = match self.under_way(pair).await? {
+            Some(admission) => admission,
+            None => {
+                if !self.is_good(via, pair, &offer).await? {
+                    return Err(Outcome::NotAdmitted.into());
+                }
+                crate::attach::begin_admission(endpoint, client, self.kt.as_ref(), offer).await?
+            }
+        };
+        let welcome = match crate::attach::finish_admission(endpoint, client, admission).await {
+            Ok(welcome) => welcome,
+            Err(error) if self.has_failed(admission).await? => return Err(error),
+            // Nobody knows yet whether they are in.
+            Err(_) => return Err(Outcome::DurablyQueued.into()),
+        };
+        send(
+            endpoint,
+            client,
+            via.config().space,
+            &Dialogue::PairWelcome {
+                registration: pair,
+                space: admission.space,
+                welcome,
+            },
+        )
+        .await?;
+        self.store.put(key("pair-admitted", &pair)?, true).await
+    }
+
+    /// Whether the counterpart of `pair` can be admitted by `offer`: the invitation is open, the
+    /// consent has not run out, they did not decline since, and they are still in the space that
+    /// `via` serves, where they find their Welcome.
+    async fn is_good(
+        &self,
+        via: &Registration,
+        pair: RegistrationId,
+        offer: &rtk_sdk::JoinOffer,
+    ) -> Result<bool> {
+        let here = self.endpoint.space_info(via.config().space).await;
+        Ok(self.is_open(&offer.invitation).await?
+            && self.clock.now() < offer.consent.statement.expiry
+            && !self.is("pair-declined", pair).await?
+            && here
+                .map_err(mapped)?
+                .members
+                .contains(&offer.invitation.statement.invitee))
+    }
+
+    /// The consent kept for `pair`.
+    async fn consent(&self, pair: RegistrationId) -> Result<Option<rtk_sdk::JoinOffer>> {
+        self.store.get(key("pair-consent", &pair)?).await
+    }
+
+    /// The admission begun with the consent kept for `pair`, unless the broker refused it for good.
+    async fn under_way(&self, pair: RegistrationId) -> Result<Option<rtk_sdk::PendingAdmission>> {
+        let Some(offer) = self.consent(pair).await? else {
+            return Ok(None);
+        };
+        let begun = self.endpoint.native_admission(&offer.invitation).await;
+        Ok(match begun.map_err(mapped)? {
+            Some(admission) if !self.has_failed(admission).await? => Some(admission),
+            _ => None,
+        })
+    }
+
+    /// The last invitation sent to the counterpart of `pair`.
+    async fn last_invitation(
+        &self,
+        pair: RegistrationId,
+    ) -> Result<Option<Signed<rtk_sdk::Invitation>>> {
+        self.store.get(key("pair-invitation", &pair)?).await
+    }
+
+    async fn is_open(&self, invitation: &Signed<rtk_sdk::Invitation>) -> Result<bool> {
+        let open = self.endpoint.invitation_is_open(invitation).await;
+        open.map_err(mapped)
+    }
+
+    /// Whether `pair` is marked as `what`.
+    async fn is(&self, what: &str, pair: RegistrationId) -> Result<bool> {
+        Ok(self.store.get(key(what, &pair)?).await? == Some(true))
+    }
+
+    /// Whether the broker refused the commit of `admission` for good.
+    async fn has_failed(&self, admission: rtk_sdk::PendingAdmission) -> Result<bool> {
+        let status = self.endpoint.outbox_status(admission.commit).await;
+        Ok(matches!(
+            status.map_err(mapped)?,
+            rtk_sdk::OutboxStatus::Failed(_)
+        ))
+    }
+
+    /// Tell the platform user, once, that whom they wanted to talk to cannot be
+    /// reached, in words that say nothing of why.
+    async fn pair_unreachable(&self, pair: RegistrationId) -> Result<()> {
+        let held = Registration::open(self.store.clone(), pair).await?;
+        let about = statement_about(held.config().space, &("pair-declined", pair))?;
+        self.deliver_direct(
+            &held,
+            about,
+            &held.config().target,
+            Some(crate::start::UNREACHABLE.into()),
+        )
+        .await
+    }
+
+    /// The counterpart's consent declined a pair this bridge opened: the platform user is told. Only
+    /// the counterpart the pair names can decline it. A consent of theirs that was not acted on yet
+    /// goes with it. One that they are being admitted by is told of once that has failed.
+    async fn pair_declined(
+        &self,
+        record: &ControlRecord,
+        pair: RegistrationId,
+        space: SpaceId,
+    ) -> Result<()> {
+        let held = Registration::open(self.store.clone(), pair).await?;
+        let info = self.endpoint.space_info(space).await.map_err(mapped)?;
+        if !held.is_pair().await?
+            || held.config().space != space
+            || !matches!(
+                info.kind,
+                rtk_sdk::SpaceKind::BridgedPair { counterpart, .. } if counterpart == record.sender
+            )
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if self.is("pair-admitted", pair).await? {
+            return Ok(());
+        }
+        self.store.put(key("pair-declined", &pair)?, true).await?;
+        if self.under_way(pair).await?.is_some() {
+            return Ok(());
+        }
+        self.store.delete(key("pair-consent", &pair)?).await?;
+        self.pair_unreachable(pair).await
+    }
+
+    async fn link_request(
+        &self,
+        registration: &Registration,
+        record: &ControlRecord,
+        account: Account,
+    ) -> Result<()> {
+        let config = registration.config();
+        let now = self.clock.now();
+        if account.platform != config.platform || account.workspace != config.namespace {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        account.validate()?;
+        let progress_key = key("link-progress", &(config.id, record.message))?;
+        let direct_key = key("direct-flight", &(config.id, record.message))?;
+        let mut progress: Option<LinkProgress> = self.store.get(progress_key.clone()).await?;
+        let planned = self
+            .store
+            .get::<RequestId>(direct_key.clone())
+            .await?
+            .is_some();
+        let mut text = None;
+        if progress.as_ref().is_none_or(|p| !p.delivered && !planned) {
+            // The code exists only in the delivery that carries it: a challenge whose delivery
+            // was never planned is made again.
+            let (proposal, code) = self
+                .identities()
+                .challenge(account.clone(), record.sender, now, &mut rtk_crypto::OsRng)
+                .await?;
+            text = Some(format!(
+                "Your Ratatoskr link code is {}. Enter it on a device you have enrolled to link \
+                 this account; it works once and lapses in five minutes. If you did not ask for \
+                 this, ignore it.",
+                code.as_str()
+            ));
+            progress = Some(LinkProgress {
+                proposal,
+                delivered: false,
+                sent: false,
+            });
+            self.store
+                .put(progress_key.clone(), progress.clone())
+                .await?;
+        }
+        let Some(mut progress) = progress else {
+            return Err(Outcome::Failed.into());
+        };
+        if !progress.delivered {
+            self.deliver_direct(registration, record.message, &account.user, text)
+                .await?;
+            progress.delivered = true;
+            self.store
+                .put(progress_key.clone(), progress.clone())
+                .await?;
+        }
+        if !progress.sent {
+            send(
+                &self.endpoint,
+                &self.client,
+                config.space,
+                &Dialogue::LinkChallenge {
+                    registration: config.id,
+                    request: record.message,
+                    proposal: progress.proposal.clone(),
+                },
+            )
+            .await?;
+            progress.sent = true;
+            self.store.put(progress_key, progress).await?;
+        }
+        Ok(())
+    }
+
+    async fn link_confirm(
+        &self,
+        registration: &Registration,
+        record: &ControlRecord,
+        proposal: ProposalId,
+        code: &str,
+        confirmation: Signed<CeremonyConfirmation>,
+    ) -> Result<()> {
+        let config = registration.config();
+        let now = self.clock.now();
+        let outcome = match self
+            .enrolled(record.sender, confirmation.statement.device)
+            .await
+        {
+            Ok(device) => self
+                .identities()
+                .confirm_link(proposal, code, Some(&confirmation), &device, now)
+                .await
+                .err()
+                .map(|error| error.0),
+            Err(error) if transient(&error.0) => return Err(error),
+            Err(error) => Some(error.0),
+        };
+        send(
+            &self.endpoint,
+            &self.client,
+            config.space,
+            &Dialogue::LinkResult {
+                registration: config.id,
+                confirmation: record.message,
+                outcome,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// A device of `principal` as the SDK's authenticated device-set chain holds it.
+    async fn enrolled(
+        &self,
+        principal: PrincipalId,
+        device: rtk_types::DeviceId,
+    ) -> Result<EnrolledDevice> {
+        let (key, valid_until) = self
+            .endpoint
+            .confirming_device(principal, device)
+            .await
+            .map_err(mapped)?;
+        Ok(EnrolledDevice {
+            principal,
+            device,
+            key,
+            valid_until,
+        })
+    }
+
+    /// A statement from the bridge to one platform account, journaled before it is sent. It is
+    /// planned once under `about` and resumed from the attempt log after a crash; `text` is
+    /// needed only for the first plan.
+    pub(crate) async fn deliver_direct(
+        &self,
+        registration: &Registration,
+        about: MessageRef,
+        user: &str,
+        text: Option<String>,
+    ) -> Result<()> {
+        let config = registration.config();
+        let now = self.clock.now();
+        let flight_key = key("direct-flight", &(config.id, about))?;
+        let done_key = key("direct-done", &(config.id, about))?;
+        if self
+            .store
+            .get::<bool>(done_key.clone())
+            .await?
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        let runner = EffectRunner::new(self.endpoint.clone());
+        let held: Option<RequestId> = self.store.get(flight_key.clone()).await?;
+        let (delivery, request) = match held {
+            Some(request) => {
+                match Delivery::restore_in(registration, &runner, self.carrier, request).await {
+                    Ok(delivery) => (delivery, request),
+                    // Planned but never stored: nothing was sent.
+                    Err(Error(Outcome::NotFound)) => {
+                        self.store
+                            .put(flight_key.clone(), None::<RequestId>)
+                            .await?;
+                        return Err(Outcome::JournalUnavailable.into());
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            None => {
+                let text = text.ok_or(Error(Outcome::JournalUnavailable))?;
+                let delivery = Delivery::direct(registration, about, user, &text, now)?
+                    .carried_in(self.carrier);
+                let request = fresh_request();
+                self.store.put(flight_key.clone(), Some(request)).await?;
+                delivery
+                    .submit(
+                        &self.endpoint,
+                        &self.client,
+                        self.carrier,
+                        self.principal().await?,
+                        config.platform,
+                        request,
+                        now,
+                    )
+                    .await?;
+                (delivery, request)
+            }
+        };
+        let mut outcome = self.run(registration, &delivery, request).await;
+        if matches!(&outcome, Err(Error(Outcome::Fenced))) {
+            runner
+                .claim(
+                    &self.client,
+                    self.carrier,
+                    request,
+                    rtk_types::Generation(1),
+                )
+                .await
+                .map_err(mapped)?;
+            outcome = self.run(registration, &delivery, request).await;
+        }
+        match outcome? {
+            EffectOutcome::Done { .. } | EffectOutcome::Recovered { .. } => {
+                self.store.put(done_key, true).await
+            }
+            EffectOutcome::FailedDefinite { response, .. } => {
+                self.store.put(flight_key, None::<RequestId>).await?;
+                Err(Error(
+                    std::str::from_utf8(&response.body)
+                        .ok()
+                        .and_then(|body| body.parse::<Outcome>().ok())
+                        .unwrap_or(Outcome::Failed),
+                ))
+            }
+            EffectOutcome::Abandoned => {
+                self.store.put(flight_key, None::<RequestId>).await?;
+                Err(Outcome::Failed.into())
+            }
+            EffectOutcome::OutcomeUnknown { reason } => {
+                Err(Error(Outcome::OutcomeUnknown { reason }))
+            }
+        }
+    }
+}
+
+/// Whether a consent that met `outcome` can still be taken later: something this bridge has to know
+/// first is not here yet, or a change of the pair by the bridge itself is under way.
+fn waits(outcome: &Outcome) -> bool {
+    transient(outcome) || *outcome == Outcome::CasConflict
+}
+
+/// A stand-in for the message a statement to a platform user is about when it answers something
+/// never sealed into the space (a request to start talking, a counterpart's decline). It names the
+/// statement in the ledger, once, and refers to no author's message.
+pub(crate) fn statement_about(
+    space: SpaceId,
+    what: &(impl Serialize + ?Sized),
+) -> Result<MessageRef> {
+    let digest = rtk_crypto::sha256(
+        &rtk_codec::to_vec(&("rtk-bridges.statement", what)).map_err(malformed)?,
+    );
+    Ok(MessageRef {
+        space,
+        seq: Seq(0),
+        header_digest: rtk_types::HeaderDigest::from_bytes(digest),
+    })
+}
+
+/// What a bridge says about a conversation a platform user started, before and after it makes
+/// anything (PRD §6.11, §17.6 "Start talking").
+pub const BRIDGED_LABEL: &str = "Bridged conversation with {user} through {bridge} on {platform}. The bridge operator and {platform} read everything here.";
+pub const NATIVE_OFFER: &str = "You have an enrolled device. Open a direct conversation on it, or say you would rather keep talking here and a bridged conversation will be created instead.";
+
+/// The wording every surface shows for a bridged pair; "direct" never appears in it.
+pub fn bridged_label(user: &str, bridge: PrincipalId, platform: crate::Platform) -> String {
+    BRIDGED_LABEL
+        .replace("{user}", user)
+        .replace("{bridge}", &bridge.to_string())
+        .replace("{platform}", platform.display_name())
+}
+
+/// What starting a conversation from a platform produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Started {
+    /// What the platform user is offered, decided from their link and devices.
+    pub offer: crate::identity::StartOffer,
+    /// The bridged pair space, once it exists.
+    pub space: Option<SpaceId>,
+    /// The pair's registration, once it exists.
+    pub registration: Option<RegistrationId>,
+    /// What the bridge tells the platform user, before anything is created or after.
+    pub statement: String,
+}
+
+impl<T: PlatformTransport> Bridge<T> {
+    /// A platform user asks to talk to `counterpart`, a member of the attachment's space (PRD
+    /// §17.6 "Start talking"). A user who exists only on the platform, or whose linked principal
+    /// has no enrolled device, gets a bridged pair space; one whose principal has an enrolled
+    /// device is first offered a direct space, and gets the pair only if they keep to the
+    /// platform. The pair is locked to the bridge, the counterpart and (if linked) the
+    /// principal, and its label names the bridge and the platform as plaintext recipients.
+    pub async fn start_talking(
+        &self,
+        attachment: &Registration,
+        account: Account,
+        counterpart: PrincipalId,
+        template: rtk_policy::TemplateDocument,
+        keep_on_platform: bool,
+    ) -> Result<Started> {
+        let config = attachment.config();
+        account.validate()?;
+        if account.platform != config.platform || account.workspace != config.namespace {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let (link, offer, said) = self.start_plan(&account, keep_on_platform).await?;
+        let me = self.principal().await?;
+        if matches!(offer, crate::identity::StartOffer::NativeOrBridged { .. }) && !keep_on_platform
+        {
+            return Ok(Started {
+                offer,
+                space: None,
+                registration: None,
+                statement: said,
+            });
+        }
+        let once = key(
+            "pair-start",
+            &(
+                account.platform,
+                &account.workspace,
+                &account.user,
+                counterpart,
+            ),
+        )?;
+        if let Some((space, id)) = self
+            .store
+            .get::<(SpaceId, RegistrationId)>(once.clone())
+            .await?
+            && self
+                .endpoint
+                .space_info(space)
+                .await
+                .is_ok_and(|info| info.state == rtk_sdk::SpaceState::Active)
+        {
+            return Ok(Started {
+                offer,
+                space: Some(space),
+                registration: Some(id),
+                statement: said,
+            });
+        }
+        let linked = link.map(|link| link.principal);
+        let (space, invitation) =
+            crate::identity::start_bridged(&self.endpoint, &account, linked, counterpart, template)
+                .await?;
+        self.endpoint
+            .publish_space(&self.client, space)
+            .await
+            .map_err(mapped)?;
+        let id = RegistrationId::from_bytes({
+            let mut bytes = [0u8; 16];
+            rtk_crypto::rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, &mut bytes);
+            bytes
+        });
+        let registration = Registration::pair(
+            crate::registration::Config {
+                id,
+                generation: rtk_types::Generation(1),
+                space,
+                registrant: me,
+                device: self.endpoint.device(),
+                platform: account.platform,
+                mode: crate::registration::Mode::Mirror,
+                credential: Some(self.provision.local.credential),
+                destination_name: account.platform.display_name().into(),
+                namespace: account.workspace.clone(),
+                target: account.direct_target(),
+                placement: config.placement.clone(),
+                expires: self
+                    .clock
+                    .now()
+                    .saturating_add(rtk_types::DurationMs::from_days(30)),
+            },
+            self.store.clone(),
+        )
+        .await?;
+        self.remember(id).await?;
+        self.make_ready(&registration, registration.destination()?)
+            .await?;
+        self.store.put(once, (space, id)).await?;
+        self.send_invitation(config.space, id, invitation).await?;
+        Ok(Started {
+            offer,
+            space: Some(space),
+            registration: Some(id),
+            statement: said,
+        })
+    }
+
+    /// Hand the counterpart of `pair` their invitation, in the space `via` that reaches them.
+    async fn send_invitation(
+        &self,
+        via: SpaceId,
+        pair: RegistrationId,
+        invitation: Signed<rtk_sdk::Invitation>,
+    ) -> Result<()> {
+        send(
+            &self.endpoint,
+            &self.client,
+            via,
+            &Dialogue::PairInvitation {
+                registration: pair,
+                space: invitation.statement.space,
+                invitation: invitation.clone(),
+            },
+        )
+        .await?;
+        self.store
+            .put(key("pair-invitation", &pair)?, invitation)
+            .await
+    }
+
+    /// What starting a conversation from `account` offers, and the words the bridge says about it
+    /// before it creates anything (PRD §17.6): the link the account holds, what that earns, and
+    /// the statement for the platform user.
+    pub(crate) async fn start_plan(
+        &self,
+        account: &Account,
+        keep_on_platform: bool,
+    ) -> Result<(
+        Option<crate::identity::LinkedAccount>,
+        crate::identity::StartOffer,
+        String,
+    )> {
+        let link = self.identities().linked(account).await?;
+        let has_device = match &link {
+            Some(link) => self.can_decide(link).await?,
+            None => false,
+        };
+        let offer = crate::identity::start_offer(link.as_ref(), has_device);
+        let said = if matches!(offer, crate::identity::StartOffer::NativeOrBridged { .. })
+            && !keep_on_platform
+        {
+            format!("{NATIVE_OFFER} {}", crate::identity::BRIDGED_OFFER)
+        } else {
+            bridged_label(&account.user, self.principal().await?, account.platform)
+        };
+        Ok((link, offer, said))
+    }
+}

@@ -142,7 +142,7 @@ impl SessionProof {
 }
 
 /// Step 3 frame: the proof with the device certificate and principal credential.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SessionProve {
     /// The signed proof.
     pub proof: Signed<SessionProof>,
@@ -150,6 +150,32 @@ pub struct SessionProve {
     pub certificate: Signed<DeviceCertificate>,
     /// The principal credential.
     pub credential: Signed<PrincipalCredential>,
+    /// The identity-authority certificate the credential was signed under, in its canonical
+    /// encoding: the org root renews it (§4.1) after the broker pinned an earlier one. Omitted where
+    /// there is none, as by clients from before it existed.
+    #[serde(skip_serializing_if = "Option::is_none", with = "serde_bytes")]
+    pub authority: Option<Vec<u8>>,
+}
+
+impl<'de> Deserialize<'de> for SessionProve {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            proof: Signed<SessionProof>,
+            certificate: Signed<DeviceCertificate>,
+            credential: Signed<PrincipalCredential>,
+            #[serde(default)]
+            authority: crate::compat::Newer<Option<serde_bytes::ByteBuf>>,
+        }
+        let fields: Fields = crate::compat::fields(deserializer)?;
+        Ok(Self {
+            proof: fields.proof,
+            certificate: fields.certificate,
+            credential: fields.credential,
+            authority: fields.authority.0.map(serde_bytes::ByteBuf::into_vec),
+        })
+    }
 }
 
 /// Step 4: the session is established.

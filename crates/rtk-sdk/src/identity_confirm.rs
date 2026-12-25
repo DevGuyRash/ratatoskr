@@ -12,21 +12,29 @@ use rtk_identity::{
     RecoveryState,
 };
 use rtk_proto::{Admitter, CeremonyConfirmation, RevocationTarget, Signed};
-use rtk_types::{DeviceId, Outcome, ProposalId, Seq, Timestamp};
+use rtk_types::{DeviceId, Outcome, PrincipalId, ProposalId, Seq, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::identity_ops::IdentityDecision;
 use crate::store::kind;
 use crate::{BrokerClient, ControllerWrite, Endpoint, Result, SdkError, TypedDecision};
 
-/// How long a removal waits for the sequencer's acknowledgement.
-const REVOKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// The devices whose removal was decided, each with who decided it.
+pub(crate) const REMOVAL_DECIDED: &str = "device-removal-decided";
+/// The members somebody confirmed the expulsion of.
+pub(crate) const EXPULSION_DECIDED: &str = "expulsion-decided";
+/// The expulsions that were decided and are not finished, by member: since when.
+pub(crate) const EXPULSION_OPEN: &str = "expulsion-open";
 
 /// What a confirmed identity proposal did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IdentityOutcome {
     /// The new device was admitted; hand it this approval out of band.
     Linked(Box<LinkApproval>),
+    /// This device is to be removed; the caller records it with the authority and the broker.
+    RemovalDecided(DeviceId),
+    /// This member is to be expelled; the caller, which holds the org's authority, does it.
+    ExpulsionDecided(PrincipalId),
     /// The lost devices were removed and the replacement announced; its objection window is
     /// open until the given time.
     Recovered {
@@ -41,6 +49,8 @@ pub enum IdentityOutcome {
     /// in the principal's identity journal; the device takes the new key into use once KT
     /// lists the certificate naming it.
     Rotated,
+    /// The approved key-transparency entries are expected from now on.
+    AlertsAccepted,
 }
 
 /// A confirmed decision whose remaining steps need the sequencer.
@@ -87,6 +97,10 @@ impl Endpoint {
         proposal: ProposalId,
         confirmation: Signed<CeremonyConfirmation>,
     ) -> Result<IdentityOutcome> {
+        // A shell decides only until there is a separate device, which another one can have linked.
+        if confirmation.statement.channel == rtk_proto::CeremonyChannel::SharedShell {
+            self.sync_identity(client).await?;
+        }
         let confirmed = self
             .run_changed(move |ctx| {
                 let authorized = ctx
@@ -107,16 +121,24 @@ impl Endpoint {
                 if pending.principal != principal {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
-                let devices = crate::facts::load(ctx.tx, principal)?
-                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-                    .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
-                crate::ceremony::complete(
+                // A person's first separate device is linked before any channel is separated: that
+                // comparison is confirmed where it is made, and labeled for it (§20.1). So is an
+                // expulsion where the operator has no such device.
+                let in_shell = matches!(
+                    decision,
+                    IdentityDecision::LinkDevice { .. } | IdentityDecision::Expel { .. }
+                ) && confirmation.statement.channel
+                    == rtk_proto::CeremonyChannel::SharedShell
+                    && !crate::declaration::has_separate_device(ctx, principal)?;
+                crate::ceremony::complete_own(
+                    ctx,
                     &pending,
                     &confirmation,
-                    &devices,
-                    crate::ceremony::Separation::Required,
-                    ctx.now,
+                    if in_shell {
+                        crate::ceremony::Separation::Labeled
+                    } else {
+                        crate::ceremony::Separation::Required
+                    },
                 )?;
                 let confirmed = match decision {
                     IdentityDecision::LinkDevice { invitation, offer } => {
@@ -128,6 +150,22 @@ impl Endpoint {
                             &offer,
                         )?;
                         Confirmed::Done(IdentityOutcome::Linked(Box::new(approval)))
+                    }
+                    IdentityDecision::RemoveDevice { device } => {
+                        ctx.tx.put(
+                            REMOVAL_DECIDED,
+                            device.as_bytes(),
+                            &rtk_broker::wire::RemovalGround::Confirmed(Box::new(
+                                confirmation.clone(),
+                            )),
+                        )?;
+                        Confirmed::Done(IdentityOutcome::RemovalDecided(device))
+                    }
+                    IdentityDecision::Expel { member } => {
+                        ctx.tx
+                            .put(EXPULSION_DECIDED, member.as_bytes(), &confirmation)?;
+                        ctx.tx.put(EXPULSION_OPEN, member.as_bytes(), &ctx.now)?;
+                        Confirmed::Done(IdentityOutcome::ExpulsionDecided(member))
                     }
                     IdentityDecision::Recover { lost_devices, .. } => {
                         replacement(ctx, &lost_devices)?;
@@ -150,6 +188,10 @@ impl Endpoint {
                         Confirmed::Pending(Action::Rotate)
                     }
                     IdentityDecision::RotateDevice { .. } => Confirmed::Pending(Action::Rotate),
+                    IdentityDecision::AcceptAlerts { alerts } => {
+                        crate::transparency::accept(ctx, &alerts, confirmation.statement.device)?;
+                        Confirmed::Done(IdentityOutcome::AlertsAccepted)
+                    }
                 };
                 match confirmed {
                     Confirmed::Done(_) => {
@@ -220,45 +262,25 @@ impl Endpoint {
         proposed_at: Timestamp,
     ) -> Result<IdentityOutcome> {
         let principal = self.run(|ctx| ctx.principal()).await?;
+        // Every lost device is revoked and the replacement announced before any is taken out of a
+        // space, so that no space holds that up: `remove_departed` takes out who is left.
+        let (mut leaving, mut refused) = (Vec::new(), None);
         for device in &lost {
-            let removal = self.sign_device_removal(*device).await?;
-            let digest = rtk_proto::tagged_digest("ratatoskr.authority.device-removal", &removal)?;
-            let mut id = [0; 16];
-            id.copy_from_slice(&digest[..16]);
-            let id = rtk_proto::RevocationId::from_bytes(id);
-            let target = RevocationTarget::Device {
-                principal,
-                device: *device,
-            };
-            let requested_at = removal.statement.removed_at;
-            let ack: rtk_broker::wire::AuthorityAck = client
-                .request(
-                    &rtk_broker::wire::RevokeSubmit {
-                        id,
-                        target: target.clone(),
-                        compromised_since: None,
-                        requested_at,
-                    },
-                    REVOKE_TIMEOUT,
-                )
-                .await?;
-            let spaces = self
-                .apply_device_removal(
-                    removal,
-                    rtk_identity::RevocationRecord {
-                        id,
-                        target,
-                        sequenced_at: requested_at,
-                        compromised_since: None,
-                        journal_position: Some(Seq(ack.position)),
-                    },
-                )
-                .await?;
-            for space in spaces {
-                let outbox = self.queue_native_removal(space, *device).await?;
-                self.commit_native_change(client, outbox).await?;
+            match self.revoke_lost_device(client, principal, *device).await {
+                Ok(spaces) => leaving.extend(spaces.into_iter().map(|space| (space, *device))),
+                // It keeps none of the others in.
+                Err(error) => {
+                    tracing::warn!(target: "rtk_service", %device, outcome = %rtk_types::HasOutcome::outcome(&error), "a lost device was not revoked");
+                    refused.get_or_insert(error);
+                }
             }
         }
+        // The other members take a device out on its signed removal, which they read there.
+        let journaled = self.submit_device_set_changes(client).await;
+        if let Some(error) = refused {
+            return Err(error);
+        }
+        journaled?;
         let announcement = self
             .run(move |ctx| {
                 let replacement = replacement(ctx, &lost)?;
@@ -287,9 +309,12 @@ impl Endpoint {
                     announcement: announcement.clone(),
                     authority: None,
                     certificate: None,
+                    controllers: None,
+                    code: None,
                 },
             )
             .await?;
+        self.take_out_revoked(client, leaving).await;
         state
             .recoveries
             .iter()
@@ -301,6 +326,35 @@ impl Endpoint {
             .map(|window_ends| IdentityOutcome::Recovered { window_ends })
             .ok_or(SdkError::Outcome(Outcome::PolicyDenied))
     }
+
+    /// Revoke `device`, and say which spaces of this device it is in still. One that another device
+    /// of this principal removed is out already.
+    async fn revoke_lost_device(
+        &self,
+        client: &BrokerClient,
+        principal: PrincipalId,
+        device: DeviceId,
+    ) -> Result<Vec<rtk_types::SpaceId>> {
+        let removal = match self.sign_device_removal(device).await {
+            Err(SdkError::Outcome(Outcome::NotFound)) => return Ok(Vec::new()),
+            signed => signed?,
+        };
+        let digest = rtk_proto::tagged_digest("ratatoskr.authority.device-removal", &removal)?;
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        let mut record = rtk_identity::RevocationRecord {
+            id: rtk_proto::RevocationId::from_bytes(id),
+            target: RevocationTarget::Device { principal, device },
+            // Not the removal's own time: an attempt after an outage would be refused as a replay, and
+            // the removal may be dated later than now.
+            sequenced_at: self.now(),
+            compromised_since: None,
+            journal_position: None,
+        };
+        let ack = self.publish_device_revocation(client, &record).await?;
+        record.journal_position = Some(Seq(ack.position));
+        self.apply_device_removal(removal, record).await
+    }
 }
 
 /// The replacement a surviving device announces: the newest active device it admitted that is
@@ -310,7 +364,7 @@ fn replacement(ctx: &crate::endpoint::Ctx<'_>, lost: &[DeviceId]) -> Result<Devi
     let principal = ctx.principal()?;
     let facts =
         crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let set = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+    let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     if lost.is_empty()
         || lost.contains(&ctx.inner.device)
         || lost.iter().any(|device| set.device(*device).is_none())

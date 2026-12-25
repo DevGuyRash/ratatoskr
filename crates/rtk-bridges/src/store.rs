@@ -32,6 +32,13 @@ impl BridgeStore {
             ingests: Arc::default(),
         }
     }
+    /// Attachments this bridge holds, adopted and not yet detached.
+    pub(crate) async fn attachments(&self) -> Result<Vec<RegistrationId>> {
+        Ok(self
+            .get(key("bridge-attachments", &())?)
+            .await?
+            .unwrap_or_default())
+    }
     pub(crate) fn gate(
         &self,
         id: RegistrationId,
@@ -70,6 +77,18 @@ impl BridgeStore {
             .await
             .map_err(mapped)?
     }
+    /// Run `work` on the pool the store uses, for a caller that has none of its own.
+    #[cfg_attr(not(any(feature = "openpgp", feature = "smime")), allow(dead_code))]
+    pub(crate) async fn compute<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T> {
+        self.pool
+            .submit(work)
+            .map_err(mapped)?
+            .await
+            .map_err(mapped)
+    }
     pub(crate) async fn get<T: DeserializeOwned + Serialize + Send + 'static>(
         &self,
         key: Vec<u8>,
@@ -83,25 +102,56 @@ impl BridgeStore {
     ) -> Result<()> {
         self.transaction(move |tx| put(tx, &key, &value)).await
     }
+    pub(crate) async fn delete(&self, key: Vec<u8>) -> Result<()> {
+        self.transaction(move |tx| {
+            tx.execute("DELETE FROM endpoint_kv WHERE key=?1", [key])
+                .map_err(|_| Error(Outcome::Failed))?;
+            Ok(())
+        })
+        .await
+    }
     /// All attachments sharing a platform workspace use the same origin namespace.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is one column of the one record kept"
+    )]
     pub async fn remember_post(
         &self,
         platform: Platform,
         namespace: String,
         post: String,
+        files: usize,
         registration: RegistrationId,
         message: MessageRef,
         at: Timestamp,
     ) -> Result<()> {
         check_id(&namespace)?;
-        check_id(&post)?;
-        let origin = key("own", &(platform, &namespace, &post))?;
+        check_post(&post)?;
+        // The platform tells of a part by its own name, such as Slack of the text alone.
+        let origins = post
+            .split(' ')
+            .chain([post.as_str()])
+            .map(|part| key("own", &(platform, &namespace, part)))
+            .collect::<Result<Vec<_>>>()?;
         let source = key("post", &(registration, message))?;
+        let counted = files_key(registration, message)?;
         self.transaction(move |tx| {
-            put(tx, &origin, &at)?;
+            for origin in &origins {
+                put(tx, origin, &at)?;
+            }
+            put(tx, &counted, &(files as u64))?;
             put(tx, &source, &(post, at))
         })
         .await
+    }
+    /// How many files the post of `message` was made with; `None` for one made before that was
+    /// kept, whose files the bridge cannot name.
+    pub(crate) async fn post_files(
+        &self,
+        registration: RegistrationId,
+        message: MessageRef,
+    ) -> Result<Option<u64>> {
+        self.get(files_key(registration, message)?).await
     }
     pub async fn is_own_post(
         &self,
@@ -151,6 +201,17 @@ pub(crate) fn check_id(s: &str) -> Result<()> {
         Ok(())
     }
 }
+/// The name of a whole post, which may be several messages of its platform.
+pub(crate) fn check_post(s: &str) -> Result<()> {
+    if s.is_empty() || s.len() > 17 * 256 || s.chars().any(char::is_control) {
+        Err(Outcome::Malformed.into())
+    } else {
+        Ok(())
+    }
+}
+fn files_key(registration: RegistrationId, message: MessageRef) -> Result<Vec<u8>> {
+    key("post-files", &(registration, message))
+}
 pub(crate) fn key(namespace: &str, value: &impl Serialize) -> Result<Vec<u8>> {
     rtk_codec::to_vec(&("rtk-bridges", namespace, value)).map_err(malformed)
 }
@@ -179,4 +240,30 @@ pub(crate) fn put(
     }
     tx.execute("INSERT INTO endpoint_kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",rusqlite::params![key,bytes]).map_err(|_|Error(Outcome::Failed))?;
     Ok(())
+}
+/// Up to `limit` records whose keys start with `prefix` and sort after `after`, in key order. A
+/// key is its prefix and a fixed-width suffix of at most 32 bytes, so every one sorts below the
+/// prefix followed by 32 bytes of `0xFF`.
+pub(crate) fn scan_after<T: DeserializeOwned + Serialize>(
+    tx: &rusqlite::Transaction<'_>,
+    prefix: &[u8],
+    after: Option<&[u8]>,
+    limit: usize,
+) -> Result<Vec<(Vec<u8>, T)>> {
+    let upper = [prefix, &[0xFF; 32]].concat();
+    let mut statement = tx
+        .prepare("SELECT key, value FROM endpoint_kv WHERE key>?1 AND key<?2 ORDER BY key LIMIT ?3")
+        .map_err(|_| Error(Outcome::Failed))?;
+    let rows = statement
+        .query_map(
+            rusqlite::params![after.unwrap_or(prefix), upper, limit as i64],
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        )
+        .map_err(|_| Error(Outcome::Failed))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (key, bytes) = row.map_err(|_| Error(Outcome::Failed))?;
+        out.push((key, rtk_codec::from_slice(&bytes).map_err(malformed)?));
+    }
+    Ok(out)
 }

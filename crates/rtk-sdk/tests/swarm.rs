@@ -90,6 +90,7 @@ where
             ),
             envelopes: Vec::new(),
             policy: Vec::new(),
+            authority: None,
         })
     };
     let id = alice
@@ -233,10 +234,10 @@ where
             .verify(&alice.endpoint.device_key())
             .unwrap();
         for item in bundle.items() {
-            if let BundleItem::Outbound(send) = item
-                && send.header.statement.request_id == request
+            if let BundleItem::SignedOutbound(send) = item
+                && send.statement.header.statement.request_id == request
             {
-                commitment = Some(send.header.statement.content_commitment);
+                commitment = Some(send.statement.header.statement.content_commitment);
             }
         }
     }
@@ -384,6 +385,8 @@ async fn a_member_refuses_a_spend_inside_the_senders_recovery_window() {
         .unwrap(),
         authority: Some(pki.authority_cert.clone()),
         certificate: None,
+        controllers: None,
+        code: None,
     })
     .to_authority()
     .unwrap();
@@ -456,10 +459,10 @@ async fn a_member_refuses_a_spend_inside_the_senders_recovery_window() {
             .verify(&alice.endpoint.device_key())
             .unwrap();
         for item in bundle.items() {
-            if let BundleItem::Outbound(send) = item
-                && send.header.statement.request_id == request
+            if let BundleItem::SignedOutbound(send) = item
+                && send.statement.header.statement.request_id == request
             {
-                commitment = Some(send.header.statement.content_commitment);
+                commitment = Some(send.statement.header.statement.content_commitment);
             }
         }
     }

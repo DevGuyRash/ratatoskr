@@ -12,7 +12,7 @@ pub async fn fetch_box(
     url: &mut OpenUrl,
     redeem: bool,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    fetch_box_with(network, url, redeem, async |request, limits| {
+    fetch_box_with(network, url, redeem, |request, limits| async move {
         Ok(network
             .send(request, limits, SendProgress::default())
             .await?)
@@ -22,12 +22,16 @@ pub async fn fetch_box(
 
 /// Native fetchers provide their accepted OHTTP route and disclosure callback (§5, A4).
 /// The existing URL, size, origin and box parser guards remain shared with direct opening.
-pub async fn fetch_box_with(
+pub async fn fetch_box_with<F, Fut>(
     network: &Network,
     url: &mut OpenUrl,
     redeem: bool,
-    fetch: impl AsyncFn(HttpRequest, Limits) -> Result<rtk_net::HttpResponse>,
-) -> Result<Zeroizing<Vec<u8>>> {
+    fetch: F,
+) -> Result<Zeroizing<Vec<u8>>>
+where
+    F: Fn(HttpRequest, Limits) -> Fut,
+    Fut: std::future::Future<Output = Result<rtk_net::HttpResponse>>,
+{
     let limits = Limits {
         response_bytes: linkbox::MAX_BOX_BYTES,
         ..Limits::default()
@@ -53,6 +57,27 @@ pub async fn fetch_box_with(
     // Reject an instruction page or a redirect response before callers pay for crypto.
     linkbox::bounded_age(&response.body)?;
     Ok(response.body)
+}
+
+/// Redeem a ticket at its link's public URL, for a device that holds no session with the broker
+/// (§4.2). The same body again gets the same answer.
+pub async fn redeem_ticket(
+    network: &Network,
+    url: &str,
+    submission: Zeroizing<Vec<u8>>,
+) -> Result<crate::tickets::TicketAnswer> {
+    let destination = rtk_net::Destination::parse(url).map_err(|_| Error::malformed())?;
+    let request = HttpRequest::new(http::Method::POST, destination, submission);
+    let response = network
+        .send(request, Limits::default(), SendProgress::default())
+        .await?;
+    if response.status == http::StatusCode::NOT_FOUND {
+        return Err(Error::hidden());
+    }
+    if !response.status.is_success() {
+        return Err(Error::new(Outcome::Failed, "ticket redemption refused"));
+    }
+    Ok(rtk_codec::from_slice(&response.body)?)
 }
 
 /// rtk-net's effect-bearing send deliberately rejects redirects without returning headers.

@@ -18,18 +18,9 @@ pub enum Platform {
     Telegram,
 }
 impl Platform {
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::Email => "Email",
-            Self::Slack => "Slack",
-            Self::Github => "GitHub",
-            Self::Discord => "Discord",
-            Self::Sms => "SMS",
-            Self::Teams => "Microsoft Teams",
-            Self::Voice => "Voice",
-            Self::Matrix => "Matrix",
-            Self::Telegram => "Telegram",
-        }
+    /// The name the approval of an attachment shows, which the SDK renders.
+    pub fn display_name(self) -> &'static str {
+        rtk_sdk::platform_display(self.name()).unwrap_or(self.name())
     }
     pub const ORDER: [Self; 9] = [
         Self::Email,
@@ -41,6 +32,16 @@ impl Platform {
         Self::Voice,
         Self::Matrix,
         Self::Telegram,
+    ];
+    /// The first wave (PRD §25 E3): the platforms whose notify milestones ship before any
+    /// ingest/mirror milestone. Voice waits for call transport and is not a prerequisite.
+    pub const FIRST_WAVE: [Self; 6] = [
+        Self::Email,
+        Self::Slack,
+        Self::Github,
+        Self::Discord,
+        Self::Sms,
+        Self::Teams,
     ];
     pub const fn name(self) -> &'static str {
         match self {
@@ -69,17 +70,33 @@ impl Platform {
         }
     }
     pub fn require(self, credential: Option<SecretHandleId>) -> Result<SecretHandleId> {
-        if !self.compiled() || matches!(self, Self::Voice) {
+        if !self.compiled() {
             return Err(Outcome::CapabilityAbsent.into());
         }
         credential.ok_or(Error(Outcome::CapabilityAbsent))
     }
-    pub const fn outbound_kind(self) -> OutboundKind {
-        match self {
-            Self::Email => OutboundKind::BridgeEmail,
-            Self::Sms | Self::Voice => OutboundKind::BridgePhone,
-            _ => OutboundKind::BridgeChat,
-        }
+    pub fn outbound_kind(self) -> OutboundKind {
+        rtk_sdk::platform_effect(self.name()).unwrap_or(OutboundKind::BridgeChat)
+    }
+    /// Whether the bridge can say something to one account alone, which linking an account and
+    /// starting a conversation need (PRD §17.6). A forge has no private channel to an account, and
+    /// a link code said in a comment would let whoever reads it link the account to themselves.
+    pub const fn reaches_accounts(self) -> bool {
+        matches!(
+            self,
+            Self::Email
+                | Self::Slack
+                | Self::Discord
+                | Self::Sms
+                | Self::Teams
+                | Self::Matrix
+                | Self::Telegram
+        )
+    }
+    /// Whether the platform's API can take back a post. A text message is on the recipient's phone
+    /// once it is sent, and a mail in their mailbox: neither has a deletion to request.
+    pub const fn deletes_posts(self) -> bool {
+        !matches!(self, Self::Email | Self::Sms | Self::Voice)
     }
     pub const fn connection_transport(self) -> &'static str {
         match self {
@@ -136,7 +153,17 @@ impl Milestones {
                 return Err(Outcome::CapabilityAbsent.into());
             }
         }
-        if record.stage == Stage::IngestMirror && !self.has(record.platform, Stage::NotifyEgress) {
+        // Notify milestones ship first and never wait on an ingest/mirror milestone; ingest/mirror
+        // follows in the same order (PRD §25 E3). So no ingest/mirror record is accepted until
+        // the first wave's whole notify stream has shipped.
+        // A telephone call carries no notice, so voice has no notify milestone: SMS serves phones.
+        if record.stage == Stage::IngestMirror
+            && ((record.platform != Platform::Voice
+                && !self.has(record.platform, Stage::NotifyEgress))
+                || Platform::FIRST_WAVE
+                    .iter()
+                    .any(|platform| !self.has(*platform, Stage::NotifyEgress)))
+        {
             return Err(Outcome::CapabilityAbsent.into());
         }
         self.records.push(record);

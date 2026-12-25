@@ -3,7 +3,9 @@
 //! permit it (`controller` with the creator controller's signed reveal grant, or
 //! `human-recipient` for a human); rtk-secrets decides. The value is HPKE-sealed to the
 //! ephemeral key the confirming device generated for this reveal, so the endpoint that relays it
-//! holds only ciphertext. The reveal makes the secret S3 (rotate at source) and is recorded in
+//! holds only ciphertext. A custodian that stands apart from that endpoint checks itself whose key
+//! the confirming device's is ([`crate::KeyEvidence`]) and then reveals to the creator alone, on the
+//! device that person decides with. The reveal makes the secret S3 (rotate at source) and is recorded in
 //! the use ledger.
 use crate::custodian::Custodian;
 use crate::envelope::{self, PolicyBundle};
@@ -14,11 +16,9 @@ use rtk_crypto::X25519Public;
 use rtk_proto::{CeremonyChannel, CeremonyDecision, RenderedDigest, SecretEnvelope, Signed};
 use rtk_secrets::custody::{CarryMode, RecipientPath};
 use rtk_secrets::policy::{
-    ControllerEvidence, ControllerGrant, PolicyCredential, PolicyVerification, UsePolicy,
-    VerifiedControllerGrant,
+    ControllerEvidence, ControllerGrant, PolicyVerification, UsePolicy, VerifiedControllerGrant,
 };
 use rtk_types::{DeviceId, EnforcementClass, Outcome, PrincipalId};
-use std::collections::BTreeMap;
 
 /// HPKE `info` for a revealed value; the AAD binds the handle, recipient and device.
 pub const REVEAL_INFO: &[u8] = b"ratatoskr.secret.reveal";
@@ -64,6 +64,28 @@ impl Custodian {
     ) -> Result<(SecretEnvelope, Signed<UseLedgerEntry>)> {
         let now = self.now();
         let policy = PolicyBundle::decode(&call.payload.policy)?.policy;
+        if !self.takes_named_keys() {
+            // The confirming device's key, the grants' keys and what is said of them are the
+            // endpoint's word.
+            let named = self
+                .deciding_device(
+                    call.recipient,
+                    call.device,
+                    &call.device_key,
+                    call.evidence.as_deref(),
+                )
+                .await?;
+            let held = |facts: &crate::protocol::GrantFacts| {
+                named
+                    .controllers
+                    .contains(&rtk_proto::KeyMaterial::Ed25519(facts.key))
+            };
+            if call.recipient != policy.creator || !call.grants.iter().all(held) {
+                return Err(Error::policy(
+                    "a reveal to somebody else, or on a grant of a key the deciding device does not hold",
+                ));
+            }
+        }
         if policy.handle != call.handle || call.payload.handle.id() != call.handle {
             return Err(Error::malformed("reveal names another secret"));
         }
@@ -149,22 +171,11 @@ impl Custodian {
                     .handle(&call.handle)
                     .cloned()
                     .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
-                let signers: BTreeMap<_, _> = record
-                    .relay_signers
-                    .iter()
-                    .map(|(k, v)| (rtk_secrets::CustodianId::from(*k), *v))
-                    .collect();
-                let token = rtk_policy::CapabilityToken::from_bytes(call.token.clone())?;
-                let credential = match &record.bundle.root {
-                    Some(root) => PolicyCredential::from_relay(
-                        root.clone(),
-                        record.bundle.relays.clone(),
-                        token,
-                    )?,
-                    None => PolicyCredential::from_parts(record.bundle.policy.clone(), token),
-                };
+                let signers = record.signers();
+                let (credential, root) =
+                    record.credential(call.token.clone(), call.recipient, &call.facts.revoked)?;
                 let verified = credential.verify(
-                    record.creator_root,
+                    root,
                     &PolicyVerification {
                         caller_is_agent: call.facts.caller_is_agent,
                         relay_signers: &signers,
@@ -231,6 +242,7 @@ impl Custodian {
                         reveal_equivalent: true,
                         echo_detected: false,
                         attempt: None,
+                        on_behalf_of: None,
                     },
                 )
             })

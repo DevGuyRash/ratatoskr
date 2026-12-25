@@ -272,7 +272,10 @@ pub enum AdmissionContext {
     },
     Ticket {
         link: LinkId,
+        verb: crate::LinkVerb,
         space: SpaceId,
+        principal: PrincipalId,
+        device: DeviceId,
         key: [u8; 32],
         key_package: Option<KeyPackageRef>,
     },
@@ -283,14 +286,47 @@ pub struct VerifiedCeremony {
     approver: PrincipalId,
     expiry: Timestamp,
 }
+/// The code both sides of an admission compare over a channel the host does not control: 80 bits
+/// over everything the admission binds. The host can search for a KeyPackage that gives a code it
+/// was shown, so the code has to be longer than what such a search reaches while the link lives.
+pub fn comparison_code(context: &AdmissionContext) -> Result<String> {
+    let digest = rtk_proto::tagged_digest("ratatoskr.link.admission-code/2", context)?;
+    let code = data_encoding::BASE32_NOPAD.encode(&digest[..10]);
+    let groups: Vec<_> = (0..16).step_by(4).map(|at| &code[at..at + 4]).collect();
+    Ok(groups.join("-"))
+}
 pub fn render_ceremony(context: &AdmissionContext) -> Result<String> {
-    let digest = rtk_proto::tagged_digest("ratatoskr.link.admission-code/1", context)?;
-    let code = data_encoding::BASE32_NOPAD.encode(&digest[..7]);
+    let subject = match context {
+        AdmissionContext::Request {
+            space, requester, ..
+        } => format!("Admit principal {requester} to space {space}, as it requested."),
+        AdmissionContext::Ticket {
+            link,
+            verb: crate::LinkVerb::Enroll,
+            principal,
+            device,
+            ..
+        } => format!(
+            "Enroll device {device} as new principal {principal}, through enrollment link {link}."
+        ),
+        AdmissionContext::Ticket {
+            link,
+            space,
+            principal,
+            device,
+            ..
+        } => format!(
+            "Admit device {device} of principal {principal} to space {space} as a guest, through join link {link}. A guest reads every thread from now on."
+        ),
+    };
     Ok(format!(
-        "Approve this specific device only after comparing code {code} over a channel the host does not control. Device binding: {}",
+        "{subject} Approve only after comparing code {} with the person at that device, over a channel the host does not control.\nDevice binding: {}\n",
+        comparison_code(context)?,
         data_encoding::BASE64URL_NOPAD.encode(&rtk_codec::to_vec(context)?)
     ))
 }
+/// Whether `confirmation` proves `proposal` for `context` at `now`. Whoever dated `now` has another
+/// clock than the human's devices, so it is compared with the expiry and with no date of theirs.
 pub fn verify_ceremony(
     proposal: &Proposal,
     confirmation: Option<&Signed<CeremonyConfirmation>>,
@@ -315,11 +351,9 @@ pub fn verify_ceremony(
         || c.proposal != proposal.id
         || c.class != proposal.class
         || c.decision != CeremonyDecision::Confirm
-        || now < proposal.created_at
         || now >= proposal.expiry
         || c.confirmed_at < proposal.created_at
         || c.confirmed_at >= proposal.expiry
-        || c.confirmed_at > now.saturating_add(crate::machine::MAX_CLOCK_SKEW)
         || c.rendered != rtk_proto::rendered_digest(proposal, &rendered)?
         || !matches!(
             c.channel,

@@ -73,6 +73,15 @@ pub(crate) struct Inner {
     pub network: Option<crate::net::NetworkConfig>,
     pub compute: Arc<ComputePool>,
     pub conformance: crate::conformance::ConformanceInput,
+    /// Whether the class the conformance facts earn is withheld for now
+    /// ([`Custodian::establish_conformance`]).
+    conformance_withheld: std::sync::atomic::AtomicBool,
+    /// It is installed apart from its endpoint ([`Custodian::stand_apart`]).
+    apart: std::sync::atomic::AtomicBool,
+    /// What root pinned to check named keys with ([`Custodian::pin_keys`]).
+    pub pins: std::sync::RwLock<Option<crate::KeyPins>>,
+    #[cfg(feature = "test-support")]
+    recipients_vouched: std::sync::atomic::AtomicBool,
     pub cells: CellBackend,
     pub adapters: Registry,
     pub gate_minted_lifetime: DurationMs,
@@ -81,6 +90,9 @@ pub(crate) struct Inner {
     pub cell_uses:
         Mutex<std::collections::BTreeMap<[u8; 32], std::sync::Weak<tokio::sync::Mutex<()>>>>,
     pub in_flight: Mutex<std::collections::BTreeSet<[u8; 32]>>,
+    /// The recipient key made to follow the one in force, until its device certifies it (§4.5).
+    pub next_recipient:
+        tokio::sync::Mutex<Option<(crate::keys::Recipient, crate::keys::WrappedSeeds)>>,
     rng: Mutex<Box<dyn Rng + Send>>,
 }
 
@@ -98,6 +110,31 @@ impl Custodian {
     /// settled: committed as `sealed` if it never committed (its reservation stays charged) and
     /// emitted from its stored bytes.
     pub async fn open(config: CustodianConfig) -> Result<Self> {
+        Self::open_with(config, None).await
+    }
+
+    /// Open a custodian that adopts a restored custody backup's identity (§7.9, §7.11
+    /// "Backups") and holds its secrets again. Only a store without state can adopt one.
+    pub async fn open_restored(
+        config: CustodianConfig,
+        restored: &crate::backup::RestoredCustody,
+    ) -> Result<Self> {
+        if config.deployment_keys.is_some() {
+            return Err(Error::new(
+                Outcome::CapabilityAbsent,
+                "a deployment member is not restored from a custody backup",
+            ));
+        }
+        let custodian = Self::open_with(config, Some(restored)).await?;
+        let held = custodian.restore_held(restored).await?;
+        tracing::info!(held, "custodian restored from a custody backup");
+        Ok(custodian)
+    }
+
+    async fn open_with(
+        config: CustodianConfig,
+        restored: Option<&crate::backup::RestoredCustody>,
+    ) -> Result<Self> {
         let CustodianConfig {
             deployment_keys,
             verifier,
@@ -119,6 +156,12 @@ impl Custodian {
         // A concurrent writer may advance the counter after our read snapshot starts.
         let known_counter = counter_store.state_counter();
         let loaded = store.load().await?;
+        if restored.is_some() && (loaded.seeds.is_some() || loaded.head.is_some()) {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "a custody backup is restored only into a custodian without state",
+            ));
+        }
         let keys = match &loaded.seeds {
             Some(wrapped) => {
                 let wrapped = rtk_codec::from_slice(wrapped)?;
@@ -134,10 +177,20 @@ impl Custodian {
                 }
             }
             None if loaded.head.is_none() => {
-                let (keys, wrapped) = CustodianKeys::generate(
-                    deployment_keys.as_deref().unwrap_or(key_store.as_ref()),
-                    rng.as_mut(),
-                )?;
+                let (keys, wrapped) = match restored {
+                    Some(restored) => (
+                        CustodianKeys::unwrap(
+                            restored.wrapped(),
+                            key_store.as_ref(),
+                            rng.as_mut(),
+                        )?,
+                        restored.wrapped().clone(),
+                    ),
+                    None => CustodianKeys::generate(
+                        deployment_keys.as_deref().unwrap_or(key_store.as_ref()),
+                        rng.as_mut(),
+                    )?,
+                };
                 let keys = if deployment_keys.is_some() {
                     keys.member(key_store.as_ref(), rng.as_mut())?
                 } else {
@@ -162,12 +215,18 @@ impl Custodian {
                     network,
                     compute,
                     conformance,
+                    conformance_withheld: Default::default(),
+                    apart: Default::default(),
+                    pins: Default::default(),
+                    #[cfg(feature = "test-support")]
+                    recipients_vouched: Default::default(),
                     cells,
                     adapters: Registry::with_reviews(reviewed_adapters),
                     gate_minted_lifetime,
                     use_tasks: Mutex::new(tokio::task::JoinSet::new()),
                     cell_uses: Mutex::new(std::collections::BTreeMap::new()),
                     in_flight: Mutex::new(std::collections::BTreeSet::new()),
+                    next_recipient: Default::default(),
                     rng: Mutex::new(rng),
                 });
                 tracing::info!("custodian created");
@@ -210,12 +269,18 @@ impl Custodian {
             network,
             compute,
             conformance,
+            conformance_withheld: Default::default(),
+            apart: Default::default(),
+            pins: Default::default(),
+            #[cfg(feature = "test-support")]
+            recipients_vouched: Default::default(),
             cells,
             adapters: Registry::with_reviews(reviewed_adapters),
             gate_minted_lifetime,
             use_tasks: Mutex::new(tokio::task::JoinSet::new()),
             cell_uses: Mutex::new(std::collections::BTreeMap::new()),
             in_flight: Mutex::new(std::collections::BTreeSet::new()),
+            next_recipient: Default::default(),
             rng: Mutex::new(rng),
         });
         let custodian = Self { inner };
@@ -238,11 +303,12 @@ impl Custodian {
             // detected again. An ordinary restart changes none of this.
             tracing::warn!("custodian restored from an earlier state: discarding its slices");
             let now = custodian.now();
-            let me = custodian.inner.keys.custodian_id();
+            let keys = custodian.inner.keys.clone();
             custodian
                 .transact(|txn, durable| {
                     for id in txn.handle_ids() {
                         if let Some(record) = txn.handle_mut(&id) {
+                            let me = keys.named_in(&record.bundle.policy);
                             record.state.discard_restored_slices(me);
                         }
                     }
@@ -351,6 +417,8 @@ impl Custodian {
                     origin: rtk_proto::IngestOrigin::Exchange,
                     relay_signers: vec![],
                     activation: None,
+                    recipient_root: None,
+                    held_before: false,
                 },
             )
             .await?;
@@ -368,6 +436,7 @@ impl Custodian {
         CustodianIdentity {
             custodian_key: self.inner.keys.custodian_key(),
             statement_key: self.inner.keys.statement_key(),
+            earlier: self.inner.keys.earlier_keys(),
         }
     }
 
@@ -378,7 +447,81 @@ impl Custodian {
 
     /// The custody class and basis this custodian can honestly report now (§25 F2).
     pub fn custody(&self) -> Custody {
+        if self.conformance_withheld() {
+            return Custody {
+                class: rtk_types::CustodianClass::Sc3,
+                basis: rtk_secrets::custody::ClassBasis::Declared,
+            };
+        }
         self.inner.conformance.facts.evaluate(self.now())
+    }
+
+    /// Whether this custodian takes a key on its endpoint's word: another custodian's, at the
+    /// secret's creation or by a relay, or a confirming device's, by a reveal. One that stands apart
+    /// from its endpoint does not, whose breach must not open a value (§7.11 zero-trust table). One
+    /// that runs as its endpoint's own user (SC-3) keeps nothing from it anyway.
+    ///
+    /// Being apart decides, not the class in force, which others withhold and grant.
+    pub(crate) fn takes_named_keys(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        if self
+            .inner
+            .recipients_vouched
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return true;
+        }
+        self.inner.conformance.facts.claimed == rtk_types::CustodianClass::Sc3
+            && !self.inner.apart.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Refuse what rests on a key nobody showed evidence for: everything where [`crate::named`]
+    /// checks none.
+    pub(crate) fn releases_to_named_keys(&self) -> Result<()> {
+        if self.takes_named_keys() {
+            return Ok(());
+        }
+        Err(Error::new(
+            Outcome::CapabilityAbsent,
+            "a custodian apart from its endpoint cannot verify whose key it was named",
+        ))
+    }
+
+    /// This custodian is installed to stand apart from its endpoint, whatever class it can state:
+    /// an installation whose record does not cover its build states SC-3 and still guards what it
+    /// took in before. There is no way back.
+    pub fn stand_apart(&self) {
+        self.inner
+            .apart
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Take the keys this custodian's endpoint names for theirs, as a test's fixtures stand for
+    /// recipients somebody verified.
+    #[cfg(feature = "test-support")]
+    pub fn vouch_for_recipients(&self) {
+        self.inner
+            .recipients_vouched
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether this custodian must establish its construction and has not
+    /// ([`Self::establish_conformance`]). A confined cell then lifts nothing either: what the
+    /// cell is confined from is not known to be separate from it.
+    pub(crate) fn conformance_withheld(&self) -> bool {
+        self.inner
+            .conformance_withheld
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Hold back, or grant again, the class this custodian's conformance facts earn. A
+    /// system install's custodian states the class its verified construction earns, and reports
+    /// SC-3 until that statement's digest is in the custodian key's KT entry and whenever its
+    /// construction no longer verifies (§25 F2, §17.5). It can never raise the class.
+    pub fn establish_conformance(&self, established: bool) {
+        self.inner
+            .conformance_withheld
+            .store(!established, std::sync::atomic::Ordering::Release);
     }
 
     /// Capability observations come from the whole admitted operation set, so selecting
@@ -387,36 +530,25 @@ impl Custodian {
         &self,
         policy: &rtk_secrets::policy::UsePolicy,
     ) -> rtk_secrets::custody::CapabilityEvidence {
-        let mut evidence = policy.evidence.clone();
-        for clause in &policy.uses {
-            if let rtk_secrets::policy::UseForm::Bound {
-                adapter, operation, ..
-            } = &clause.form
-            {
-                evidence.policy_mints |= adapter == "assertion-exchange";
-                evidence.policy_decrypts |= self
-                    .inner
-                    .adapters
-                    .get(adapter)
-                    .and_then(|a| a.manifest().operation(operation).ok())
-                    .is_some_and(|op| {
-                        matches!(
-                            op.output,
-                            Some(
-                                rtk_secrets::custody::CryptoOutput::Decryption
-                                    | rtk_secrets::custody::CryptoOutput::PublicDecryption
-                            )
-                        )
-                    });
-            }
-        }
-        evidence
+        crate::adapter::observed_capabilities(policy)
     }
 
     /// Every adapter in this build and every §25 E1 queue entry, with its evidence status and
     /// the label its uses carry.
     pub fn adapters(&self) -> Vec<crate::adapter::AdapterEvidence> {
         self.inner.adapters.evidence()
+    }
+
+    /// Whether veiled uses can run here: T-CELL, as this host constructs it (§7.11).
+    pub fn t_cell(&self) -> crate::TCellStatus {
+        self.inner.cells.status()
+    }
+
+    /// The CPUs this custodian's L cells run on, every hardware thread of their physical core:
+    /// the launcher keeps E cells off them (§7.11 T-CELL: "L cells run on cores not shared with
+    /// E cells").
+    pub fn cell_cores(&self) -> Vec<usize> {
+        self.inner.cells.cores()
     }
 
     /// This custodian's signed conformance statement for its build (§25 F2).
@@ -485,6 +617,10 @@ impl Custodian {
         self.inner.clock.now()
     }
 
+    pub(crate) fn key_store(&self) -> &dyn KeyStore {
+        self.inner.key_store.as_ref()
+    }
+
     pub(crate) fn rng(&self) -> MutexGuard<'_, Box<dyn Rng + Send>> {
         self.inner
             .rng
@@ -506,10 +642,21 @@ impl Custodian {
         durable: &mut Durable,
         changes: Changes,
     ) -> Result<()> {
+        self.commit_with(durable, changes, None).await
+    }
+
+    /// [`Self::commit_changes`], replacing the wrapped key seeds in the same store transaction
+    /// when `seeds` holds new ones.
+    pub(crate) async fn commit_with(
+        &self,
+        durable: &mut Durable,
+        changes: Changes,
+        seeds: Option<Vec<u8>>,
+    ) -> Result<()> {
         let counter = self.next_counter(durable);
         let prepared = {
             let mut rng = self.rng();
-            durable.prepare_commit(&self.inner.keys, changes, counter, rng.as_mut())?
+            durable.prepare_commit(&self.inner.keys, changes, seeds, counter, rng.as_mut())?
         };
         let Some(prepared) = prepared else {
             return Ok(());

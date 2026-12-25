@@ -13,8 +13,10 @@ fn send(space: rtk_types::SpaceId) -> MessageSendRequest {
         text: "durable offline draft".into(),
         idempotency_key: RequestId::from_bytes([17; 16]),
         reply_to: None,
+        automatic: None,
         quote: None,
         mentions: Vec::new(),
+        role_mentions: Vec::new(),
         refs: Vec::new(),
         attachments: Vec::new(),
         wake: rtk_types::WakeLevel::None,
@@ -30,10 +32,14 @@ async fn burn_returns_the_broker_sequence_and_erases_the_initiators_copy() {
     let mut daemon = Daemon::start().await;
     let up = daemon.up().await;
     let request = send(up.solo.space);
-    outcome(
-        daemon.call::<MessageSend>(&request).await,
-        Outcome::DurablyQueued,
-    );
+    assert!(matches!(
+        daemon.call::<MessageSend>(&request).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     let search = SearchRequest {
         space: Some(up.solo.space),
         query: request.text.clone(),
@@ -59,6 +65,7 @@ async fn burn_returns_the_broker_sequence_and_erases_the_initiators_copy() {
     let committed = completed(
         daemon
             .call::<Burn>(&BurnRequest {
+                preserve_for_report: None,
                 message: target.message,
             })
             .await,
@@ -68,6 +75,7 @@ async fn burn_returns_the_broker_sequence_and_erases_the_initiators_copy() {
     let repeated = completed(
         daemon
             .call::<Burn>(&BurnRequest {
+                preserve_for_report: None,
                 message: target.message,
             })
             .await,
@@ -116,20 +124,28 @@ async fn offline_send_is_idempotent_across_restart_and_inbox_stream_rereads() {
             .is_empty()
     );
     let request = send(space);
-    outcome(
-        daemon.call::<MessageSend>(&request).await,
-        Outcome::DurablyQueued,
-    );
+    assert!(matches!(
+        daemon.call::<MessageSend>(&request).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     // The API reports the durable local draft; no sequence or received message is invented.
     assert!(
         completed(stream.next(Duration::from_secs(10)).await.unwrap().unwrap())
             .messages
             .is_empty()
     );
-    outcome(
-        daemon.call::<MessageSend>(&request).await,
-        Outcome::DurablyQueued,
-    );
+    assert!(matches!(
+        daemon.call::<MessageSend>(&request).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     let mut changed = request.clone();
     changed.text = "changed intent".into();
     outcome(
@@ -138,10 +154,14 @@ async fn offline_send_is_idempotent_across_restart_and_inbox_stream_rereads() {
     );
     drop(stream);
     daemon.restart().await;
-    outcome(
-        daemon.call::<MessageSend>(&request).await,
-        Outcome::DurablyQueued,
-    );
+    assert!(matches!(
+        daemon.call::<MessageSend>(&request).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     outcome(
         daemon.call::<MessageSend>(&changed).await,
         Outcome::CasConflict,
@@ -153,10 +173,14 @@ async fn offline_send_is_idempotent_across_restart_and_inbox_stream_rereads() {
         Outcome::PolicyInputStale,
     );
     changed.space = other.space;
-    outcome(
-        daemon.call::<MessageSend>(&changed).await,
-        Outcome::DurablyQueued,
-    );
+    assert!(matches!(
+        daemon.call::<MessageSend>(&changed).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     assert!(
         completed(daemon.call::<Inbox>(&inbox).await)
             .messages
@@ -211,12 +235,18 @@ async fn authorized_reads_checkpoint_and_missing_message_outcomes_use_the_sdk() 
                 message: missing,
                 text: "edit".into(),
                 idempotency_key: RequestId::from_bytes([18; 16]),
+                automatic: None,
             })
             .await,
         Outcome::NotFound,
     );
     outcome(
-        daemon.call::<Ack>(&AckRequest { message: missing }).await,
+        daemon
+            .call::<Ack>(&AckRequest {
+                message: missing,
+                acted_upon: false,
+            })
+            .await,
         Outcome::NotFound,
     );
     outcome(
@@ -267,14 +297,35 @@ async fn authorized_reads_checkpoint_and_missing_message_outcomes_use_the_sdk() 
     .decode()
     .unwrap();
     assert_eq!(checkpoint.statement.space, up.solo.space);
-    // Publishing the space sequences exactly one initial policy notice before user traffic.
-    assert_eq!(checkpoint.statement.position, rtk_types::Seq(1));
+    // Publishing the space sequences the initial policy notice. What `up` journals about this
+    // principal's device follows it, as every identity event does in each of its spaces (§12.9).
+    let position = checkpoint.statement.position;
+    assert!(position >= rtk_types::Seq(1));
     assert_eq!(checkpoint.statement.signer, up.device);
     assert_eq!(offline_checkpoint.statement.signer, up.device);
     daemon.stop();
     let sdk = rtkd_core::endpoint::EndpointRuntime::open(daemon.state.path())
         .await
         .unwrap();
+    let before: Vec<_> = sdk
+        .endpoint()
+        .history(space)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.message.seq <= position)
+        .collect();
+    assert_eq!(
+        u64::try_from(before.len()).unwrap() + 1,
+        position.0,
+        "the policy notice is the one position that is no message"
+    );
+    assert!(
+        before.iter().all(|entry| {
+            entry.kind == rtk_types::Kind::Control && entry.sender == up.principal
+        }),
+        "nothing refused or read above reached the space: {before:?}"
+    );
     checkpoint.verify(&sdk.endpoint().device_key()).unwrap();
     offline_checkpoint
         .verify(&sdk.endpoint().device_key())
@@ -293,10 +344,14 @@ async fn native_attachment_and_retention_controls_queue_and_incomplete_quotes_re
             data: b"attachment".to_vec(),
         },
     }];
-    outcome(
-        daemon.call::<MessageSend>(&request).await,
-        Outcome::DurablyQueued,
-    );
+    assert!(matches!(
+        daemon.call::<MessageSend>(&request).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     request.attachments.clear();
     request.idempotency_key = RequestId::from_bytes([18; 16]);
     request.quote = Some(QuoteInput {
@@ -308,14 +363,22 @@ async fn native_attachment_and_retention_controls_queue_and_incomplete_quotes_re
     );
     request.quote = None;
     request.retention = Some(Default::default());
-    outcome(
-        daemon.call::<MessageSend>(&request).await,
-        Outcome::DurablyQueued,
-    );
+    assert!(matches!(
+        daemon.call::<MessageSend>(&request).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     request.idempotency_key = RequestId::from_bytes([19; 16]);
     request.retention = None;
-    outcome(
-        daemon.call::<MessageSend>(&request).await,
-        Outcome::DurablyQueued,
-    );
+    assert!(matches!(
+        daemon.call::<MessageSend>(&request).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
 }

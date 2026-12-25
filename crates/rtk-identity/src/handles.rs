@@ -432,6 +432,8 @@ pub enum AttestationSignature {
     OpenPgp { signer: Vec<u8>, armored: String },
     /// Assertion verified by the adopted WebAuthn adapter when creating a passkey binding.
     WebAuthn(rtk_proto::ControllerSignature),
+    /// A detached CMS signature (DER or BER) by an S/MIME key, with the certificate it carries.
+    Cms(#[serde(with = "serde_bytes")] Vec<u8>),
 }
 
 /// The two domain-separated signatures required for an identity attestation. Empty values cannot
@@ -669,7 +671,7 @@ fn verify_attestation_signature(
         }
         #[cfg(not(feature = "openpgp"))]
         (AttestationSignature::OpenPgp { .. }, KeyMaterial::OpenPgp { .. }) => {
-            Err(IdentityError::OpenPgpUnavailable)
+            Err(IdentityError::ExternalKeyUnavailable)
         }
         #[cfg(feature = "openpgp")]
         (
@@ -700,6 +702,26 @@ fn verify_attestation_signature(
             )
             .map_err(|_| IdentityError::SignatureInvalid)
         }
+        #[cfg(not(feature = "smime"))]
+        (AttestationSignature::Cms(_), KeyMaterial::X509 { .. }) => {
+            Err(IdentityError::ExternalKeyUnavailable)
+        }
+        #[cfg(feature = "smime")]
+        (AttestationSignature::Cms(signature), KeyMaterial::X509 { spki }) => {
+            let signer = rtk_crypto::verify_smime_statement(
+                spki,
+                IDENTITY_ATTESTATION,
+                body,
+                signature,
+                body.validity_start,
+            )
+            .map_err(|_| IdentityError::SignatureInvalid)?;
+            // A binding never outlives the external key's own validity (§4.11).
+            if body.expiry > signer.not_after {
+                return Err(IdentityError::PolicyDenied);
+            }
+            Ok(())
+        }
         _ => Err(IdentityError::SignatureInvalid),
     }
 }
@@ -719,7 +741,7 @@ pub(crate) fn verified_external_expiry(
     #[cfg(not(feature = "openpgp"))]
     {
         let _ = (fingerprint, primary, evidence);
-        Err(IdentityError::OpenPgpUnavailable)
+        Err(IdentityError::ExternalKeyUnavailable)
     }
     #[cfg(feature = "openpgp")]
     {
@@ -757,7 +779,7 @@ fn validate_role_binding(
     rtk_types::defaults::Param::KtMaxStaleness
         .check(rtk_types::defaults::Value::Duration(kt_max_staleness))
         .map_err(|_| IdentityError::BoundViolated(rtk_types::Param::KtMaxStaleness))?;
-    if kt_head_at > now || now.saturating_since(kt_head_at) > kt_max_staleness {
+    if !kt_head_at.is_fresh(now, kt_max_staleness) {
         return Err(IdentityError::PolicyInputStale);
     }
     if authorization.principal != attestation.principal {
@@ -767,6 +789,17 @@ fn validate_role_binding(
         return Err(IdentityError::PolicyDenied);
     };
     if matches!(binding.key, KeyMaterial::Ed25519(_))
+        // Mail is encrypted only to an OpenPGP key (§4.11, §17.6), and signed only by an
+        // OpenPGP or S/MIME one, which signs nothing but mail.
+        || (binding.role == BindingRole::MailEncryption
+            && !matches!(binding.key, KeyMaterial::OpenPgp { .. }))
+        || (binding.role == BindingRole::MailSigning
+            && !matches!(
+                binding.key,
+                KeyMaterial::OpenPgp { .. } | KeyMaterial::X509 { .. }
+            ))
+        || (matches!(binding.key, KeyMaterial::X509 { .. })
+            && binding.role != BindingRole::MailSigning)
         || binding.key != attestation.key
         || binding.validity_start != attestation.validity_start
         || binding.expiry != attestation.expiry
@@ -877,6 +910,10 @@ fn attestation_controller_signature(
             rtk_proto::ControllerSignature::OpenPgp(armored.as_bytes().to_vec())
         }
         AttestationSignature::WebAuthn(signature) => signature.clone(),
+        // No controller key signs in this form, so it matches none and counts for nothing.
+        AttestationSignature::Cms(signature) => {
+            rtk_proto::ControllerSignature::OpenPgp(signature.clone())
+        }
     }
 }
 
@@ -1494,7 +1531,7 @@ impl ExternalRoleBinding {
         rtk_types::defaults::Param::KtMaxStaleness
             .check(rtk_types::defaults::Value::Duration(kt_max_staleness))
             .map_err(|_| IdentityError::BoundViolated(rtk_types::Param::KtMaxStaleness))?;
-        if kt_head_at > now || now.saturating_since(kt_head_at) > kt_max_staleness {
+        if !kt_head_at.is_fresh(now, kt_max_staleness) {
             return Err(IdentityError::PolicyInputStale);
         }
         if self.status_high_water.is_some_and(|at| at > now) {

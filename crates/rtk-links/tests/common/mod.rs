@@ -100,6 +100,7 @@ pub fn authority() -> CreationAuthority {
 }
 pub fn facts() -> ActionFacts {
     ActionFacts {
+        admission_key: None,
         creator_authorized: true,
         revoked_capabilities: Default::default(),
         visible: true,
@@ -161,7 +162,7 @@ pub fn ledger_for(plan: &CreationPlan, n: u8) -> DisclosureLedger {
     let event = plan
         .disclosure_event(attempt(n), &effect_key(), &signer())
         .unwrap();
-    ledger_from_event(event)
+    ledger_from_event(event, Some(plan.declaration().link))
 }
 pub fn certificate() -> rtk_proto::DeviceCertificate {
     rtk_proto::DeviceCertificate {
@@ -174,7 +175,7 @@ pub fn certificate() -> rtk_proto::DeviceCertificate {
         issued_at: NOW,
     }
 }
-pub fn ledger_from_event(event: rtk_proto::AttemptEvent) -> DisclosureLedger {
+pub fn ledger_from_event(event: rtk_proto::AttemptEvent, link: Option<LinkId>) -> DisclosureLedger {
     let mut ledger = DisclosureLedger::new(space());
     let mut h = history();
     let auth = ledger
@@ -187,6 +188,12 @@ pub fn ledger_from_event(event: rtk_proto::AttemptEvent) -> DisclosureLedger {
             None,
         )
         .unwrap();
+    let auth = match link {
+        Some(id) => auth
+            .for_exported_object(rtk_labels::ledger::ExportedObjectId::Link(id))
+            .unwrap(),
+        None => auth,
+    };
     let lid = ledger
         .apply(
             auth,
@@ -270,82 +277,32 @@ pub fn drop_identity() -> age::x25519::Identity {
     );
     text.parse().unwrap()
 }
-pub fn imported_payload(expiry: Timestamp) -> rtk_proto::SecretPayload {
-    rtk_proto::SecretPayload {
-        handle: SecretHandle::new(
-            SecretHandleId::from_bytes([61; 16]),
-            "custodian import".into(),
-            SecretKind::Token,
-            vec![],
-            None,
-            expiry,
-            vec![],
-        ),
-        envelopes: vec![],
-        policy: vec![],
+/// The device of `deposit`'s receiver that answers for it.
+pub fn receiver_of(deposit: &rtk_links::dropbox::Deposit) -> rtk_proto::DeviceCertificate {
+    rtk_proto::DeviceCertificate {
+        principal: deposit.receiver,
+        ..certificate()
     }
 }
-pub fn prepared_deposit(
-    d: &Declaration,
+pub fn acceptance(
     deposit: &rtk_links::dropbox::Deposit,
-) -> rtk_links::dropbox::PreparedDeposit {
-    let franking = rtk_crypto::FrankingKey::from_bytes([19; 32]);
-    if deposit.secret {
-        let cert = rtk_proto::DeviceCertificate {
-            principal: deposit.depositor.unwrap(),
+) -> rtk_proto::Signed<rtk_links::dropbox::DepositAcceptance> {
+    let accepted =
+        rtk_links::dropbox::DepositAcceptance::of(deposit, &receiver_of(deposit)).unwrap();
+    rtk_proto::Signed::sign(accepted, &signer()).unwrap()
+}
+/// What a poster sends: a secret with its depositor's signature and card.
+pub fn posting(deposit: &rtk_links::dropbox::Deposit) -> rtk_links::queue::Posting {
+    let depositor = deposit.depositor.map(|principal| {
+        let certificate = rtk_proto::DeviceCertificate {
+            principal,
             ..certificate()
         };
-        let auth = deposit.authorize(&cert, &signer()).unwrap();
-        rtk_links::dropbox::PreparedDeposit::secret(
-            d,
-            deposit,
-            &auth,
-            &cert,
-            imported_payload(d.expiry),
-            franking,
-            |_| Ok(()),
-        )
-        .unwrap()
-    } else {
-        rtk_links::dropbox::PreparedDeposit::external(
-            d,
-            deposit,
-            &drop_identity(),
-            franking,
-            NOW,
-            |_| Ok(()),
-        )
-        .unwrap()
+        deposit.authorize(&certificate, &signer()).unwrap()
+    });
+    rtk_links::queue::Posting {
+        introduction: depositor.as_ref().map(|_| b"card".to_vec().into()),
+        authorization: depositor,
+        deposit: deposit.clone(),
     }
-}
-pub fn screened_deposit(
-    d: &Declaration,
-    deposit: &rtk_links::dropbox::Deposit,
-) -> (
-    rtk_links::dropbox::ScreenedDeposit,
-    rtk_proto::DeviceCertificate,
-) {
-    let prepared = prepared_deposit(d, deposit);
-    let world = mls::World::new();
-    let mut receiver = world.device_for(
-        201,
-        d.receiver.as_ref().unwrap().principal,
-        KeyCustody::PrincipalHeld,
-    );
-    let group = receiver.create(&world, d.space, rtk_mls::GroupPolicy::default());
-    let header = receiver.header(d.space).statement;
-    let tx = receiver.store.transaction();
-    let provider = rtk_mls::Provider::new(&world.crypto, &mut receiver.rng, &tx);
-    let result = prepared
-        .seal(
-            header,
-            &receiver.certificate,
-            &group,
-            &provider,
-            &receiver.signer,
-            &world.validation(),
-        )
-        .unwrap();
-    tx.commit();
-    (result, receiver.certificate)
 }

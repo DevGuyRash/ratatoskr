@@ -2,7 +2,7 @@
 use super::{Env, Start, TestBroker};
 use rtk_proto::{BrokerId, DedupKey, EntryHash, JournalEntry, JournalHead, Scope};
 use rtk_store::*;
-use rtk_types::{Generation, Outcome, Seq, SpaceId, Timestamp};
+use rtk_types::{DeviceId, Generation, Outcome, Seq, SpaceId, Timestamp};
 use std::sync::{Arc, Mutex};
 
 struct ApplyFailure {
@@ -10,6 +10,25 @@ struct ApplyFailure {
     outcome: Outcome,
     remaining: usize,
     observed: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+struct ApplyStall {
+    space: SpaceId,
+    observed: tokio::sync::oneshot::Sender<SequencerLease>,
+    released: tokio::sync::oneshot::Receiver<()>,
+}
+
+struct StandingStall {
+    scope: Scope,
+    observed: tokio::sync::oneshot::Sender<()>,
+    released: tokio::sync::oneshot::Receiver<()>,
+}
+
+struct PageStall {
+    space: SpaceId,
+    from: Seq,
+    observed: tokio::sync::oneshot::Sender<()>,
+    released: tokio::sync::oneshot::Receiver<()>,
 }
 
 struct RegisterStall {
@@ -25,7 +44,12 @@ pub struct Counting<S> {
     apply_failure: Arc<Mutex<Option<ApplyFailure>>>,
     apply_calls: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
     scopes_before_failure: Arc<Mutex<Option<usize>>>,
+    unavailable: Arc<Mutex<Option<Scope>>>,
+    standing_reads: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
+    standing_stall: Arc<Mutex<Option<StandingStall>>>,
+    page_stall: Arc<Mutex<Option<PageStall>>>,
     register_stall: Arc<Mutex<Option<RegisterStall>>>,
+    apply_stall: Arc<Mutex<Option<ApplyStall>>>,
     register_failure: Arc<Mutex<Option<SpaceId>>>,
 }
 
@@ -37,9 +61,44 @@ impl<S> Counting<S> {
             apply_failure: Arc::default(),
             apply_calls: Arc::default(),
             scopes_before_failure: Arc::default(),
+            unavailable: Arc::default(),
+            standing_reads: Arc::default(),
+            standing_stall: Arc::default(),
+            page_stall: Arc::default(),
             register_stall: Arc::default(),
+            apply_stall: Arc::default(),
             register_failure: Arc::default(),
         }
+    }
+
+    pub fn refuse_standing(&self, scope: Scope) {
+        *self.unavailable.lock().unwrap() = Some(scope);
+    }
+
+    pub fn standing_reads(&self, scope: Scope) -> usize {
+        self.standing_reads
+            .lock()
+            .unwrap()
+            .get(&scope)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn hold_standing(
+        &self,
+        scope: Scope,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (observed, entered) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        *self.standing_stall.lock().unwrap() = Some(StandingStall {
+            scope,
+            observed,
+            released,
+        });
+        (entered, release)
     }
 
     pub fn take_reads(&self) -> Vec<(Scope, u64)> {
@@ -54,6 +113,25 @@ impl<S> Counting<S> {
         *self.register_failure.lock().unwrap() = Some(space);
     }
 
+    pub fn hold_page(
+        &self,
+        space: SpaceId,
+        from: Seq,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (observed, seen) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        *self.page_stall.lock().unwrap() = Some(PageStall {
+            from,
+            space,
+            observed,
+            released,
+        });
+        (seen, release)
+    }
+
     pub fn hold_next_register_read(
         &self,
         space: SpaceId,
@@ -64,6 +142,23 @@ impl<S> Counting<S> {
         let (observed, seen) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         *self.register_stall.lock().unwrap() = Some(RegisterStall {
+            space,
+            observed,
+            released,
+        });
+        (seen, release)
+    }
+
+    pub fn hold_next_authority_append(
+        &self,
+        space: SpaceId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<SequencerLease>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (observed, seen) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        *self.apply_stall.lock().unwrap() = Some(ApplyStall {
             space,
             observed,
             released,
@@ -152,17 +247,27 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
         self.inner.advance_generation(space, generation, holder)
     }
 
-    fn read_space_from(
+    async fn read_space_from(
         &self,
         space: SpaceId,
         from: Seq,
         max: usize,
-    ) -> impl Future<Output = StoreResult<Vec<SequencedItem>>> + Send {
+    ) -> StoreResult<Vec<SequencedItem>> {
         self.reads
             .lock()
             .unwrap()
             .push((Scope::Space(space), from.0));
-        self.inner.read_space_from(space, from, max)
+        let page = self.inner.read_space_from(space, from, max).await?;
+        let stall = self
+            .page_stall
+            .lock()
+            .unwrap()
+            .take_if(|s| s.space == space && s.from == from);
+        if let Some(stall) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
+        Ok(page)
     }
 
     async fn read_register(&self, space: SpaceId, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
@@ -189,6 +294,10 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
         value
     }
 
+    async fn read_cursor(&self, space: SpaceId, recipient: DeviceId) -> StoreResult<Option<Seq>> {
+        self.inner.read_cursor(space, recipient).await
+    }
+
     fn sequenced(
         &self,
         space: SpaceId,
@@ -207,6 +316,16 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
         scope: Scope,
         lease: Option<SequencerLease>,
     ) -> StoreResult<Self::ApplyTxn> {
+        if let (JournalKind::Authority, Scope::Space(space), Some(lease)) = (kind, scope, lease) {
+            let stall = {
+                let mut next = self.apply_stall.lock().unwrap();
+                next.take_if(|stall| stall.space == space)
+            };
+            if let Some(stall) = stall {
+                let _ = stall.observed.send(lease);
+                let _ = stall.released.await;
+            }
+        }
         *self.apply_calls.lock().unwrap().entry(scope).or_default() += 1;
         let failed = {
             let mut failure = self.apply_failure.lock().unwrap();
@@ -236,6 +355,34 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
         scope: Scope,
     ) -> impl Future<Output = StoreResult<JournalHead>> + Send {
         self.inner.applied_head(kind, scope)
+    }
+
+    async fn contains_either(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        keys: [DedupKey; 2],
+    ) -> StoreResult<bool> {
+        *self
+            .standing_reads
+            .lock()
+            .unwrap()
+            .entry(scope)
+            .or_default() += 1;
+        if *self.unavailable.lock().unwrap() == Some(scope) {
+            return Err(StoreError::Refused(Outcome::JournalUnavailable));
+        }
+        let found = self.inner.contains_either(kind, scope, keys).await?;
+        let stall = self
+            .standing_stall
+            .lock()
+            .unwrap()
+            .take_if(|pending| pending.scope == scope);
+        if let Some(stall) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
+        Ok(found)
     }
 
     fn state(

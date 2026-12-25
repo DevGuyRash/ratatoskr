@@ -1,0 +1,423 @@
+//! Who may still get into a space (PRD §4.3, §12.3, §13.2, §13.5, §13.8, §13.9).
+//!
+//! One yes to one person is one record at the device that gave it, found by the digest of the
+//! exact invitation that device signed. Whatever ends the yes deletes the record, in the
+//! transaction in which this device learns of it. Only a new yes, of a person or of the space's
+//! rule, writes one. Without a record nobody gets in: what the other side kept, sent late or put
+//! together from several exchanges opens nothing, and an ending that is undone later stays one.
+//!
+//! The one way in beside it is the return of a restored member device (§4.6 step 4), which rests on
+//! that device's own signed request and on its place in the roster. The invitation it takes is no
+//! yes to anybody else, so it has no record.
+
+use rtk_proto::{DeviceCertificate, KeyPackageRef, Signed};
+use rtk_types::{DeviceId, LinkId, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+use crate::Result;
+use crate::endpoint::Ctx;
+use crate::outbox::OutboxId;
+use crate::receive::verdict;
+use crate::space::{self, CommitPurpose, Invitation, InvitationDigest, SpaceRecord};
+
+/// By space, person and invitation.
+const PERMISSION: &str = "admission-permission";
+
+/// The one exchange a yes was given in, and the device it was given to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Exchange {
+    pub request: RequestId,
+    pub device: DeviceId,
+    /// The KeyPackage a join request named, which is the one that was approved.
+    pub key_package: Option<KeyPackageRef>,
+    /// The link it redeems, unless it is about a join request.
+    pub link: Option<LinkId>,
+    pub until: Timestamp,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Permission {
+    until: Timestamp,
+    /// `None` for an invitation to the person, whichever of its devices answers.
+    exchange: Option<Exchange>,
+    /// The space's admission agent gave it, so it rests on the rule (§13.2).
+    by_rule: bool,
+    /// The one removal of this person that does not end this yes: the yes ordered it itself, to take
+    /// out a device of theirs that never joined, or it was under way before the yes was given.
+    ordered: Option<OutboxId>,
+}
+
+fn of_person(space: SpaceId, person: PrincipalId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), person.as_bytes()].concat()
+}
+fn key(space: SpaceId, person: PrincipalId, invitation: &InvitationDigest) -> Vec<u8> {
+    [of_person(space, person).as_slice(), invitation].concat()
+}
+/// The person and the invitation a key names.
+fn named(key: &[u8]) -> Result<(PrincipalId, InvitationDigest)> {
+    let bytes: [u8; 64] = crate::store::exact(key, "permission key")?;
+    let (person, invitation) = bytes[16..].split_at(16);
+    Ok((
+        PrincipalId::from_bytes(crate::store::exact(person, "permission key")?),
+        crate::store::exact(invitation, "permission key")?,
+    ))
+}
+
+/// Write down the yes that `invitation` is. The caller judged it: [`stands`] where the space
+/// exists, and its plan where it does not yet.
+pub(crate) fn give(
+    ctx: &Ctx<'_>,
+    invitation: &Signed<Invitation>,
+    exchange: Option<Exchange>,
+    by_rule: bool,
+    ordered: Option<OutboxId>,
+) -> Result<()> {
+    let statement = &invitation.statement;
+    let (space, person) = (statement.space, statement.invitee);
+    for (key, held) in ctx
+        .tx
+        .scan::<Permission>(PERMISSION, &of_person(space, person))?
+    {
+        if held.until <= ctx.now {
+            ctx.tx.delete(PERMISSION, &key)?;
+        }
+    }
+    let permission = Permission {
+        until: exchange.map_or(statement.expires, |of| of.until.min(statement.expires)),
+        exchange,
+        by_rule,
+        ordered,
+    };
+    let key = key(space, person, &space::invitation_digest(invitation)?);
+    ctx.tx.put(PERMISSION, &key, &permission)
+}
+
+/// `commit` is the step the yes that is `invitation` takes before anybody can answer it. Every other
+/// removal of this person ends that yes, one by this device as well.
+pub(crate) fn order(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    person: PrincipalId,
+    invitation: &InvitationDigest,
+    commit: OutboxId,
+) -> Result<()> {
+    let key = key(space, person, invitation);
+    let Some(held) = ctx.tx.get::<Permission>(PERMISSION, &key)? else {
+        return Ok(());
+    };
+    let ordered = Some(commit);
+    ctx.tx
+        .put(PERMISSION, &key, &Permission { ordered, ..held })
+}
+
+/// Whether this device could give the yes now, by what the space is and by what it knows: asked
+/// when it is given, when somebody answers it, and after each change of the space.
+pub(crate) fn stands(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    person: PrincipalId,
+    exchange: Option<&Exchange>,
+    by_rule: bool,
+) -> Result<()> {
+    let me = ctx.principal()?;
+    let asked = exchange.filter(|of| of.link.is_none());
+    record
+        .policy
+        .invitation_right(me, asked.is_some(), ctx.now)?;
+    // Whoever the evidence named stays out of the space its members went on in (§7.7).
+    let excluded = record.policy.recovery.as_ref().and_then(|r| r.excluded);
+    if excluded == Some(person) || !space::admission_lock(&record.group).permits(person) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if let Some(link) = exchange.and_then(|of| of.link)
+        && (!record
+            .policy
+            .live_join_links(ctx.now)
+            .any(|open| open.link == link)
+            || crate::links::has_ended(ctx, link)?)
+    {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    if let Some(asked) = asked {
+        crate::auto_admit::judge_request(ctx, record, person, asked, by_rule)?;
+    }
+    Ok(())
+}
+
+/// The device behind `offer` may come in: this device said yes to it, nothing ended that since, and
+/// it could be said now. Returns when the yes runs out by itself. While a change of the space by
+/// this device is on its way, nobody is judged by what it replaces: `cas-conflict`, to be asked
+/// again.
+pub(crate) fn take(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    offer: &crate::JoinOffer,
+) -> Result<Timestamp> {
+    if crate::outbox::change_unapplied(ctx.tx, record)? {
+        return Err(Outcome::CasConflict.into());
+    }
+    let (space, candidate) = (record.space, &offer.certificate.statement);
+    let invitation = space::invitation_digest(&offer.invitation)?;
+    let held: Permission = ctx
+        .tx
+        .get(PERMISSION, &key(space, candidate.principal, &invitation))?
+        .filter(|held: &Permission| ctx.now < held.until)
+        .ok_or(Outcome::NotAdmitted)?;
+    let answers = held.exchange.is_none_or(|of| {
+        of.device == candidate.device
+            && of
+                .key_package
+                .is_none_or(|named| named == offer.consent.statement.key_package_ref)
+    });
+    let inside = space::roster(ctx, space)?
+        .iter()
+        .any(|member| member.device == candidate.device);
+    if !answers || inside {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    let person = candidate.principal;
+    match verdict(stands(
+        ctx,
+        record,
+        person,
+        held.exchange.as_ref(),
+        held.by_rule,
+    ))? {
+        Ok(()) => Ok(held.until),
+        // It says nothing about the yes: something this device needs to know is not here yet.
+        Err(Outcome::PolicyInputStale) => Err(Outcome::PolicyInputStale.into()),
+        Err(_) => Err(Outcome::NotAdmitted.into()),
+    }
+}
+
+/// Whether the yes that is `invitation` still lets `person` in.
+pub(crate) fn is_open(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    person: PrincipalId,
+    invitation: &InvitationDigest,
+) -> Result<bool> {
+    Ok(open_until(ctx, space, person, invitation)?.is_some())
+}
+/// Until when it does, and which removal does not end it.
+pub(crate) fn open_until(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    person: PrincipalId,
+    invitation: &InvitationDigest,
+) -> Result<Option<(Timestamp, Option<OutboxId>)>> {
+    let held: Option<Permission> = ctx.tx.get(PERMISSION, &key(space, person, invitation))?;
+    Ok(held
+        .filter(|held| ctx.now < held.until)
+        .map(|held| (held.until, held.ordered)))
+}
+/// Whether the yes given in the exchange `request` still lets anybody in.
+pub(crate) fn exchange_open(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<bool> {
+    let held = ctx.tx.scan::<Permission>(PERMISSION, space.as_bytes())?;
+    Ok(held
+        .iter()
+        .any(|(_, held)| held.is_of(request) && ctx.now < held.until))
+}
+
+/// Which yes ends.
+pub(crate) enum Which<'a> {
+    /// The one given in this exchange.
+    Exchange(RequestId),
+    /// The one that is this invitation.
+    Invitation(PrincipalId, &'a InvitationDigest),
+    /// Every one to this person.
+    Person(PrincipalId),
+}
+impl Permission {
+    fn is_of(&self, request: RequestId) -> bool {
+        self.exchange.is_some_and(|of| of.request == request)
+    }
+}
+
+/// End what this device permitted. `cas-conflict` while it admits somebody by exactly that: once
+/// they are in, only removing them helps.
+pub(crate) fn end(ctx: &Ctx<'_>, space: SpaceId, which: Which<'_>) -> Result<()> {
+    let prefix = match which {
+        Which::Exchange(_) => space.as_bytes().to_vec(),
+        Which::Invitation(person, invitation) => key(space, person, invitation),
+        Which::Person(person) => of_person(space, person),
+    };
+    let ended: Vec<_> = ctx
+        .tx
+        .scan::<Permission>(PERMISSION, &prefix)?
+        .into_iter()
+        .filter(|(_, held)| match which {
+            Which::Exchange(request) => held.is_of(request),
+            Which::Invitation(..) | Which::Person(_) => true,
+        })
+        .map(|(key, _)| key)
+        .collect();
+    if ended.is_empty() {
+        return Ok(());
+    }
+    let under_way = under_way(ctx, space)?;
+    for key in ended {
+        if under_way == Some(named(&key)?.1) {
+            return Err(Outcome::CasConflict.into());
+        }
+        ctx.tx.delete(PERMISSION, &key)?;
+    }
+    Ok(())
+}
+/// The invitation by which this device is letting somebody in right now.
+fn under_way(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<InvitationDigest>> {
+    let Some(commit) = space::find(ctx.tx, space)?.and_then(|record| record.pending_commit) else {
+        return Ok(None);
+    };
+    match crate::outbox::load(ctx.tx, commit)?.map(|entry| entry.kind) {
+        Some(crate::outbox::EntryKind::Commit(purpose)) => match *purpose {
+            CommitPurpose::Add { invitation, .. } => {
+                space::invitation_digest(&invitation).map(Some)
+            }
+            _ => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
+/// Every yes to `person`, or to everybody, ended by something that was sequenced, or that happened
+/// while this device was away. An Add of this device's that is under way was made without it, and
+/// the broker refuses that one.
+pub(crate) fn ended_for(ctx: &Ctx<'_>, space: SpaceId, person: Option<PrincipalId>) -> Result<()> {
+    let prefix = person.map_or_else(
+        || space.as_bytes().to_vec(),
+        |person| of_person(space, person),
+    );
+    ctx.tx.delete_prefix(PERMISSION, &prefix)?;
+    crate::join_flow::end_requests(ctx, space, person)
+}
+
+/// The sequenced control that ends what other devices permitted a person. The broker orders every Add
+/// after it, so one that was made without it is refused.
+pub(crate) const ENDED_CONTROL: &str = "rtk-sdk.admissions-ended/1";
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdmissionsEnded {
+    person: PrincipalId,
+}
+
+/// End every way into `space` that is open to `person`, whichever device opened it. A holder of
+/// `space:admin` ends everybody's, anybody else what this person's other devices permitted.
+/// `not-found` where no other device would heed it.
+pub(crate) fn end_elsewhere(ctx: &mut Ctx<'_>, space: SpaceId, person: PrincipalId) -> Result<()> {
+    let (me, record) = (ctx.principal()?, space::load(ctx.tx, space)?);
+    let everybodys = record.policy.holds_at(me, "space:admin", ctx.now);
+    let heeded = space::roster(ctx, space)?
+        .iter()
+        .any(|member| member.device != ctx.inner.device && (everybodys || member.principal == me));
+    if !heeded {
+        return Err(Outcome::NotFound.into());
+    }
+    end(ctx, space, Which::Person(person))?;
+    // What they asked and nobody decided is no permission: it stays for whoever may decide it.
+    let payload = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+        name: ENDED_CONTROL.into(),
+        body: rtk_codec::to_vec(&AdmissionsEnded { person })?,
+    });
+    crate::outbox::queue(ctx, crate::Compose::new(space, record.main_thread, payload)).map(drop)
+}
+/// Another member ended what lets a person in. It changes nothing members agree on: whether it is
+/// heeded is each device's own matter.
+pub(crate) fn apply_ended(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    author: &crate::state_control::Author,
+    bytes: &[u8],
+) -> Result<()> {
+    let AdmissionsEnded { person } = rtk_codec::from_slice(bytes)?;
+    // This device ended its own when it sent this, and may have said yes to them again since.
+    if author.device == ctx.inner.device {
+        return Ok(());
+    }
+    let policy = space::load(ctx.tx, space)?.policy;
+    if author.principal == ctx.principal()?
+        || policy.holds_at(author.principal, "space:admin", ctx.now)
+    {
+        crate::contact::note_ended(ctx, space, person, author.principal)?;
+        ctx.tx
+            .delete_prefix(PERMISSION, &of_person(space, person))?;
+    }
+    Ok(())
+}
+
+/// This device's disk is older than what it did since, so nothing it permitted counts any more.
+pub(crate) fn forget(tx: &crate::store::Tx<'_>) -> Result<()> {
+    tx.delete_prefix(PERMISSION, &[])
+}
+
+/// [`forget`] for one space.
+pub(crate) fn forget_in(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<()> {
+    tx.delete_prefix(PERMISSION, space.as_bytes())
+}
+
+/// A commit was applied that took out the leaves in `removes`; `own` names it if this device made
+/// it. Nobody whose device was taken out comes back by a yes from before, and a yes the new state no
+/// longer allows ends.
+pub(crate) fn follow_roster(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    own: Option<OutboxId>,
+    roster: &[DeviceCertificate],
+    removes: &[DeviceCertificate],
+) -> Result<()> {
+    let gone: BTreeSet<_> = removes
+        .iter()
+        .filter(|removed| roster.iter().all(|member| member.device != removed.device))
+        .map(|removed| removed.principal)
+        .collect();
+    for person in gone {
+        let held = ctx
+            .tx
+            .scan::<Permission>(PERMISSION, &of_person(space, person))?;
+        ended_for(ctx, space, Some(person))?;
+        for (key, held) in held {
+            if own.is_some() && held.ordered == own {
+                let ordered = None;
+                ctx.tx
+                    .put(PERMISSION, &key, &Permission { ordered, ..held })?;
+            }
+        }
+    }
+    follow(ctx, space)
+}
+
+/// The state of `space` changed: every yes that could not be given any more ends, so that undoing
+/// the change later revives none.
+pub(crate) fn follow(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let held = ctx.tx.scan::<Permission>(PERMISSION, space.as_bytes())?;
+    if held.is_empty() {
+        return Ok(());
+    }
+    let record = space::load(ctx.tx, space)?;
+    for (key, held) in held {
+        let person = named(&key)?.0;
+        let judged = stands(ctx, &record, person, held.exchange.as_ref(), held.by_rule);
+        match verdict(judged)? {
+            // What this device does not know yet is asked again when somebody answers.
+            Ok(()) | Err(Outcome::PolicyInputStale) => {}
+            Err(_) => ctx.tx.delete(PERMISSION, &key)?,
+        }
+    }
+    Ok(())
+}
+
+impl crate::Endpoint {
+    /// Whether `invitation` is one of this device's that still lets its invitee in.
+    pub async fn invitation_is_open(&self, invitation: &Signed<Invitation>) -> Result<bool> {
+        let digest = space::invitation_digest(invitation)?;
+        let (space, invitee) = (invitation.statement.space, invitation.statement.invitee);
+        self.run(move |ctx| is_open(ctx, space, invitee, &digest))
+            .await
+    }
+    /// End every invitation of this device that lets `person` into `space`, and every approval of
+    /// what they asked. `cas-conflict` while one of them is being admitted by it.
+    pub async fn end_invitations(&self, space: SpaceId, person: PrincipalId) -> Result<()> {
+        self.run_changed(move |ctx| end(ctx, space, Which::Person(person)))
+            .await
+    }
+}

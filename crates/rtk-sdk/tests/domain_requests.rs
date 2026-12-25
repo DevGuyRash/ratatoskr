@@ -156,6 +156,7 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
             transparency_report_cadence: "test fixture only".into(),
             roles: Vec::new(),
             inclusion: None,
+            moderators: Vec::new(),
         }),
         Arc::new(ProviderPush::new(None, None)),
         dir.path().join("state"),
@@ -166,6 +167,8 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
         authorities: vec![pki.authority_cert.clone()],
         namespace: None,
         probationary: false,
+        generation: 0,
+        signers: None,
     }])
     .service(
         rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
@@ -192,6 +195,7 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
             },
             pki.now(),
         )
+        .await
         .unwrap();
 
     let port = broker.local_addr().port();
@@ -215,11 +219,14 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
     #[cfg(not(feature = "gateway"))]
     let client = BrokerClient::start(alice.endpoint.clone(), connector);
     client.connected(WAIT).await.unwrap();
-    let card = client
-        .publish_display_name("SDK fixture".into())
-        .await
-        .unwrap();
-    assert_eq!(card.version, 1);
+    let named = |name: &str| rtk_sdk::CardEdit {
+        name: Some(name.into()),
+        ..Default::default()
+    };
+    let version = |listing: rtk_sdk::Listing| listing.card.unwrap().version;
+    let listing = client.list_principal(named("SDK fixture")).await.unwrap();
+    assert_eq!(listing.visibility, rtk_types::Discoverability::Listed);
+    assert_eq!(version(listing), 1);
     let damage = damage::DamagedBody::record_changed(
         &alice,
         "singleton",
@@ -227,36 +234,27 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
         damage::alter_signature::<rtk_proto::Card>,
     );
     let error = client
-        .publish_display_name("SDK fixture".into())
+        .list_principal(named("Renamed SDK fixture"))
         .await
         .unwrap_err();
     assert!(matches!(error, rtk_sdk::SdkError::Store(_)), "{error:?}");
     damage.lift();
-    let repeated = client
-        .publish_display_name("SDK fixture".into())
-        .await
-        .unwrap();
-    assert_eq!(repeated.version, 1);
-    assert_eq!(repeated.position, None);
+    let repeated = client.list_principal(named("SDK fixture")).await.unwrap();
+    assert_eq!(
+        version(repeated),
+        1,
+        "nothing changed, so nothing is published"
+    );
     let renamed = client
-        .publish_display_name("Renamed SDK fixture".into())
+        .edit_listing(named("Renamed SDK fixture"))
         .await
         .unwrap();
-    assert_eq!(renamed.version, 2);
+    assert_eq!(version(renamed), 2);
     client.register_endpoint_state().await.unwrap();
     assert_eq!(
         client.synchronize_endpoint().await.unwrap(),
         rtk_sdk::StartupState::Normal
     );
-    #[cfg(feature = "gateway")]
-    {
-        client.register_gateway_state().await.unwrap();
-        assert_eq!(
-            client.synchronize_gateway().await.unwrap(),
-            rtk_sdk::StartupState::Normal
-        );
-    }
-
     let cap = rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap();
     let reply = client
         .domain_request(cap, "test.domain".into(), Probe(73))
@@ -267,6 +265,30 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
         signed.verify(&alice.endpoint.device_key()).unwrap(),
         &Probe(73)
     );
+    // Callers waiting on the outbox ask the session to send again and again. However many ask,
+    // a request that needs an answer still gets its place.
+    let asking = async {
+        loop {
+            client.flush();
+            tokio::task::yield_now().await;
+        }
+    };
+    let requests = async {
+        for value in 0..8 {
+            client
+                .domain_request(
+                    rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+                    "test.domain".into(),
+                    Probe(value),
+                )
+                .await
+                .expect("a request is not refused for the outbox's sake");
+        }
+    };
+    tokio::select! {
+        () = asking => unreachable!(),
+        () = requests => {}
+    }
     let error = client
         .domain_request(
             rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),

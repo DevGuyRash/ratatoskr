@@ -6,7 +6,8 @@
 //! writes, one channel to the custodian (the value in, a declassification symbol out), destroyed
 //! at the end of its run budget and never reused across lineage sets.
 //!
-//! T-CELL needs a hardware-virtualized cell. This build has no hypervisor backend, so a host
+//! T-CELL needs a hardware-virtualized cell. The `cell-hypervisor` feature builds one on Linux
+//! KVM hosts (`crate::hypervisor`); a host that cannot construct it, or a build without it,
 //! reports T-CELL unavailable and every veiled use is refused with `capability-absent`. The
 //! `cell-test-backend` feature adds an in-process stand-in that enforces the same channel
 //! contract for tests; it is not T-CELL and rtkd never enables it.
@@ -27,7 +28,10 @@ use rtk_secrets::{CellId, CustodianId, ReleaseId, SliceId};
 use rtk_types::{LineageId, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-#[cfg(feature = "cell-test-backend")]
+#[cfg(any(
+    feature = "cell-test-backend",
+    all(feature = "cell-hypervisor", target_os = "linux")
+))]
 use std::sync::Arc;
 
 /// A veiled program the test backend runs: the value and its argument list in, one symbol of
@@ -35,12 +39,55 @@ use std::sync::Arc;
 #[cfg(feature = "cell-test-backend")]
 pub type VeiledProgram = Arc<dyn Fn(&[u8], &[String]) -> u64 + Send + Sync>;
 
+/// Where a veiled program finds the value (§7.11 veiled uses): an environment variable, a file
+/// or its standard input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Placement {
+    /// In this environment variable.
+    Env(String),
+    /// In the file at this absolute path.
+    File(String),
+    /// On its standard input.
+    Stdin,
+}
+
+impl Placement {
+    /// Where the clause's form puts the value; `None` for a veiled form that names no place.
+    pub(crate) fn of(form: &rtk_secrets::policy::UseForm) -> Option<Self> {
+        use rtk_secrets::policy::{ContainedForm, UseForm};
+        match form {
+            UseForm::VeiledAt {
+                form: ContainedForm::Env,
+                position,
+            } => Some(Self::Env(position.clone())),
+            UseForm::VeiledAt {
+                form: ContainedForm::File,
+                position,
+            } => Some(Self::File(position.clone())),
+            UseForm::VeiledAt {
+                form: ContainedForm::Stdin,
+                ..
+            }
+            | UseForm::Veiled {
+                form: ContainedForm::Stdin,
+            } => Some(Self::Stdin),
+            _ => None,
+        }
+    }
+}
+
 /// The veiled-use cell backend.
 #[derive(Clone, Default)]
 pub enum CellBackend {
-    /// No supported hypervisor backend on this host (the only production state in this build).
+    /// No hypervisor backend this host can construct.
     #[default]
     Unavailable,
+    /// T-CELL was not constructed here, for the reason given: a host without what it needs,
+    /// or a cell init that no release channel or conformance record accepted.
+    Unconstructed(String),
+    /// T-CELL: a fresh KVM virtual machine per run.
+    #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+    Hypervisor(Arc<crate::hypervisor::Hypervisor>),
     /// The in-process test stand-in, with programs by executable digest.
     #[cfg(feature = "cell-test-backend")]
     Test(Arc<BTreeMap<[u8; 32], VeiledProgram>>),
@@ -56,6 +103,11 @@ pub enum TCellStatus {
     },
     /// The in-process test stand-in (not T-CELL).
     TestBackend,
+    /// T-CELL is constructed, as described.
+    Hypervisor {
+        /// The construction, in words.
+        construction: String,
+    },
 }
 
 impl CellBackend {
@@ -65,26 +117,99 @@ impl CellBackend {
             Self::Unavailable => TCellStatus::Unavailable {
                 reason: "T-CELL unavailable: no supported hypervisor backend on this host; veiled use is refused".to_owned(),
             },
+            Self::Unconstructed(reason) => TCellStatus::Unavailable {
+                reason: format!("T-CELL unavailable: {reason}; veiled use is refused"),
+            },
             #[cfg(feature = "cell-test-backend")]
             Self::Test(_) => TCellStatus::TestBackend,
+            #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+            Self::Hypervisor(hypervisor) => TCellStatus::Hypervisor {
+                construction: hypervisor.construction(),
+            },
+        }
+    }
+
+    /// The KVM backend this host can construct, or `Unavailable` with the reason logged.
+    /// `init` is the `rtk-cell-init` binary; `programs` holds the veiled programs by digest.
+    #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+    pub fn hypervisor(init: &std::path::Path, programs: &std::path::Path) -> Self {
+        Self::detect(init, programs, None)
+    }
+
+    /// As [`CellBackend::hypervisor`], for a cell init whose bytes must hash to `digest`, the
+    /// one the release channel or the conformance record names; any other init constructs no T-CELL.
+    #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+    pub fn hypervisor_signed(
+        init: &std::path::Path,
+        programs: &std::path::Path,
+        digest: [u8; 32],
+    ) -> Self {
+        Self::detect(init, programs, Some(digest))
+    }
+
+    #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+    fn detect(
+        init: &std::path::Path,
+        programs: &std::path::Path,
+        digest: Option<[u8; 32]>,
+    ) -> Self {
+        match crate::hypervisor::Hypervisor::detect(init, programs, digest) {
+            Ok(hypervisor) => Self::Hypervisor(Arc::new(hypervisor)),
+            Err(reason) => {
+                tracing::info!(reason, "T-CELL unavailable; veiled uses are refused");
+                Self::Unconstructed(reason.to_owned())
+            }
+        }
+    }
+
+    /// The CPUs L cells run on, every hardware thread of their physical core, none of which an
+    /// E cell may run on (§7.11 T-CELL); none without T-CELL.
+    pub fn cores(&self) -> Vec<usize> {
+        match self {
+            #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+            Self::Hypervisor(hypervisor) => hypervisor.core().to_vec(),
+            _ => Vec::new(),
         }
     }
 
     pub(crate) fn veiled_available(&self) -> bool {
-        !matches!(self, Self::Unavailable)
+        !matches!(self, Self::Unavailable | Self::Unconstructed(_))
+    }
+
+    /// How long after admission a veiled run's symbol is emitted: the cell's run budget.
+    pub(crate) fn run_budget_ms(&self) -> u64 {
+        match self {
+            #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+            Self::Hypervisor(_) => crate::hypervisor::RUN_BUDGET_MS,
+            _ => VEILED_RUN_BUDGET_MS,
+        }
     }
 
     /// Run one veiled computation. Every failure is the fixed error symbol 1.
+    #[cfg_attr(
+        not(all(feature = "cell-hypervisor", target_os = "linux")),
+        allow(unused_variables)
+    )]
     #[cfg_attr(not(feature = "cell-test-backend"), allow(unused_variables))]
-    pub(crate) fn run(
+    pub(crate) async fn run(
         &self,
         digest: &[u8; 32],
         value: &SecretValue,
+        placement: Option<Placement>,
         args: &[String],
         symbols: u64,
     ) -> u64 {
         match self {
-            Self::Unavailable => 1,
+            Self::Unavailable | Self::Unconstructed(_) => 1,
+            #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+            Self::Hypervisor(hypervisor) => match placement {
+                Some(placement) => {
+                    hypervisor
+                        .run(digest, value, placement, args, symbols)
+                        .await
+                }
+                None => 1,
+            },
             #[cfg(feature = "cell-test-backend")]
             Self::Test(programs) => match programs.get(digest) {
                 Some(program) => {
@@ -101,7 +226,8 @@ impl CellBackend {
     }
 }
 
-/// The run budget of a veiled cell: its observable is emitted this long after admission.
+/// The run budget of the in-process stand-in: its observable is emitted this long after
+/// admission.
 pub const VEILED_RUN_BUDGET_MS: u64 = 300;
 
 impl Custodian {
@@ -214,7 +340,7 @@ impl Custodian {
         let cell = CellId(self.random());
         let lineage = record.lineage;
         let owner = self.inner.keys.statement_key();
-        let me = self.inner.keys.custodian_id();
+        let me = self.inner.keys.ledger_owner();
         self.transact(|txn, _| {
             // Its only release is the admitted one, already reserved: no further need.
             txn.releases_mut().create_cell(cell, Charge::bits(0)?, 1)?;
@@ -267,7 +393,7 @@ impl Custodian {
     {
         let release = admitted.release();
         let handle = admitted.handle();
-        let me = self.inner.keys.custodian_id();
+        let me = self.inner.keys.ledger_owner();
         let (admission, fence) = self
             .transact(|txn, _| {
                 let fence = txn

@@ -2,9 +2,6 @@
 //! embedded broker; tests of offline paths create spaces directly without calling `up`.
 #![allow(dead_code)]
 
-#[path = "../../../rtk-testkit/src/bin.rs"]
-mod binaries;
-
 use rtk_api::{
     Operation,
     dto::{Reply, Response},
@@ -27,7 +24,7 @@ pub struct Daemon {
 
 impl Daemon {
     pub async fn start() -> Self {
-        Self::start_in(tempfile::tempdir().unwrap()).await
+        Self::start_in(rtk_testkit::private_tempdir().unwrap()).await
     }
 
     pub async fn start_in(state: tempfile::TempDir) -> Self {
@@ -35,13 +32,22 @@ impl Daemon {
     }
 
     pub async fn start_with_failpoints(failpoints: &str) -> Self {
-        Self::start_configured(tempfile::tempdir().unwrap(), Some(failpoints)).await
+        Self::start_configured(rtk_testkit::private_tempdir().unwrap(), Some(failpoints)).await
     }
 
     async fn start_configured(state: tempfile::TempDir, failpoints: Option<&str>) -> Self {
-        let binary = tokio::task::spawn_blocking(|| binaries::bin_path("rtkd", "rtkd"))
+        let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
             .await
             .unwrap();
+        Self::start_binary(state, binary, failpoints).await
+    }
+
+    /// Start `binary`, an `rtkd` executable, such as a copy laid out as a distribution.
+    pub async fn start_binary(
+        state: tempfile::TempDir,
+        binary: std::path::PathBuf,
+        failpoints: Option<&str>,
+    ) -> Self {
         let (child, client, authorization, authorization_seed) =
             Self::launch(&binary, state.path(), failpoints);
         let mut fixture = Self {
@@ -75,6 +81,7 @@ impl Daemon {
             .arg(state)
             .arg("--token-stdin")
             .env_clear()
+            .envs(rtkd_core::process::child_environment())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -84,7 +91,7 @@ impl Daemon {
         let mut child = command.spawn().unwrap();
         child.stdin.take().unwrap().write_all(&*seed).unwrap();
         let mut client =
-            rtk_api::LocalClient::new(state.join("api/rtkd.sock"), nix::unistd::geteuid().as_raw());
+            rtk_api::LocalClient::new(state.join("api/rtkd.sock"), rtk_ipc::current_user_id());
         client.set_token(token.authorization_header());
         (child, client, token.authorization_header(), seed)
     }
@@ -142,6 +149,27 @@ impl Daemon {
         )
     }
 
+    /// The message with this text, once the daemon's broker sequenced it. A send waits for that
+    /// only briefly and then answers `durably-queued`.
+    pub async fn sequenced(&self, space: rtk_types::SpaceId, text: &str) -> rtk_types::MessageRef {
+        let search = rtk_api::dto::SearchRequest {
+            space: Some(space),
+            query: text.into(),
+            page: page(Some(space), 10),
+        };
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let found = completed(self.call::<rtk_api::ops::MessageSearch>(&search).await);
+                if let Some(found) = found.items.into_iter().next() {
+                    return found.message;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the broker sequences the message")
+    }
+
     pub async fn restart(&mut self) {
         self.stop();
         let (child, client, authorization, authorization_seed) =
@@ -153,6 +181,7 @@ impl Daemon {
         self.ready().await;
     }
 
+    #[cfg(unix)]
     pub async fn expect_crash(&mut self, boundary: &str) {
         use std::os::unix::process::ExitStatusExt;
         let status = tokio::time::timeout(Duration::from_secs(30), async {
@@ -181,8 +210,17 @@ impl Daemon {
         );
     }
 
+    pub fn kill(&mut self) {
+        let mut child = self.child.take().expect("running daemon");
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
     pub fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
+            #[cfg(windows)]
+            let _ = child.kill();
+            #[cfg(unix)]
             let _ = nix::sys::signal::kill(
                 nix::unistd::Pid::from_raw(child.id() as i32),
                 nix::sys::signal::Signal::SIGTERM,
@@ -251,5 +289,6 @@ pub fn solo() -> rtk_api::dto::SpaceCreateRequest {
         archive_custodians: Vec::new(),
         witnesses: None,
         kt_max_staleness: None,
+        verified_within: None,
     }
 }

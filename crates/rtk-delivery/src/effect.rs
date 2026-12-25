@@ -180,6 +180,11 @@ pub enum ExternalResult {
     PreCallFailure,
     Ambiguous,
 }
+/// Whether an HTTP answer with this status says that the request it answers did nothing. Any other
+/// answer that is not a success leaves open what the request did.
+pub const fn definite_refusal(status: u16) -> bool {
+    matches!(status, 400 | 401 | 403 | 404 | 410 | 413 | 422)
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum RecoveryAction {
     Lookup(ExtKey),
@@ -733,6 +738,20 @@ impl EffectMachine {
             return Err(Outcome::HeaderMismatch.into());
         }
         Ok(())
+    }
+    /// §18.4. The driver supplies the journal position on the discarded branch
+    /// and the quorum-verified anchor for the same space. Withhold new
+    /// call permits on the successor until reconciliation.
+    pub fn reconcile_succession(
+        &mut self,
+        position: Seq,
+        anchor: crate::Anchor,
+        key: &EffectKey,
+    ) -> Option<RecoveryAction> {
+        if position <= anchor.seq {
+            return None;
+        }
+        Some(self.mark_evidence_gap(key))
     }
     /// Restore with no usable attempt record still marks the request, never executes it.
     pub fn mark_evidence_gap(&mut self, key: &EffectKey) -> RecoveryAction {

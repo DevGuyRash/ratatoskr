@@ -1,22 +1,20 @@
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 use rtk_api::{LocalClient, Operation, Request, SSE_END, dto::*, encode_sse_response, ops};
-use rtk_ipc::TokenRegistry;
+use rtk_ipc::{PeerListener, TokenRegistry, current_user_id};
 use rtk_types::{DurationMs, HasOutcome, Outcome, ProposalId, SpaceId};
 use serde_json::json;
 use std::{
     convert::Infallible,
-    os::unix::fs::MetadataExt,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
     task::JoinSet,
 };
 
@@ -25,18 +23,18 @@ const DEADLINE: Duration = Duration::from_secs(3);
 // A real socket is bound before the client starts. JoinSet owns every server task,
 // including unwinding test failures, so no test leaves a detached task or socket.
 struct Server {
-    dir: tempfile::TempDir,
+    _dir: tempfile::TempDir,
     path: PathBuf,
     tasks: JoinSet<()>,
 }
 impl Server {
-    fn new() -> (Self, UnixListener) {
+    async fn new() -> (Self, PeerListener) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("api.sock");
-        let listener = UnixListener::bind(&path).unwrap();
+        let listener = PeerListener::bind(&path, current_user_id()).await.unwrap();
         (
             Self {
-                dir,
+                _dir: dir,
                 path,
                 tasks: JoinSet::new(),
             },
@@ -44,10 +42,7 @@ impl Server {
         )
     }
     fn client(&self) -> LocalClient {
-        LocalClient::new(
-            &self.path,
-            std::fs::metadata(self.dir.path()).unwrap().uid(),
-        )
+        LocalClient::new(&self.path, current_user_id())
     }
     async fn finish(mut self) {
         tokio::time::timeout(DEADLINE, async {
@@ -58,8 +53,8 @@ impl Server {
         .await
         .unwrap();
     }
-    fn raw(wire: Vec<u8>) -> Self {
-        let (mut server, listener) = Self::new();
+    async fn raw(wire: Vec<u8>) -> Self {
+        let (mut server, listener) = Self::new().await;
         server.tasks.spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             read_request(&mut socket).await;
@@ -70,7 +65,7 @@ impl Server {
     }
 }
 
-async fn read_request(socket: &mut UnixStream) -> Vec<u8> {
+async fn read_request(socket: &mut rtk_ipc::LocalStream) -> Vec<u8> {
     let mut request = Vec::new();
     let mut buf = [0; 1024];
     loop {
@@ -121,7 +116,7 @@ fn page_reply() -> Response<InboxPage> {
 
 #[tokio::test]
 async fn decode_time_bounds_are_reported_in_http_200_envelopes() {
-    let (mut server, listener) = Server::new();
+    let (mut server, listener) = Server::new().await;
     server.tasks.spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let service = service_fn(|request: hyper::Request<Incoming>| async move {
@@ -145,7 +140,7 @@ async fn decode_time_bounds_are_reported_in_http_200_envelopes() {
             .unwrap();
     });
     // Send raw invalid arguments: the typed client correctly refuses them locally.
-    let mut socket = UnixStream::connect(&server.path).await.unwrap();
+    let mut socket = rtk_ipc::connect_stream(&server.path).await.unwrap();
     let body = br#"{"uploads":[]}"#;
     let head = format!(
         "POST /v1/operations/bundle.import HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -177,7 +172,7 @@ async fn decode_time_bounds_are_reported_in_http_200_envelopes() {
 
 #[tokio::test]
 async fn hyper_server_round_trips_typed_requests() {
-    let (mut server, listener) = Server::new();
+    let (mut server, listener) = Server::new().await;
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
     let tokens = TokenRegistry::new();
@@ -237,7 +232,8 @@ async fn exact_ceremony_and_build_refusals() {
         200,
         "application/json",
         &serde_json::to_vec(&response).unwrap(),
-    ));
+    ))
+    .await;
     let result = server
         .client()
         .call::<ops::Confirm>(
@@ -295,7 +291,7 @@ async fn malformed_and_partial_responses_never_claim_definite_failure() {
         ));
     }
     for bytes in cases {
-        let server = Server::raw(bytes);
+        let server = Server::raw(bytes).await;
         let error = server
             .client()
             .call::<ops::Inbox>(&inbox(), DEADLINE)
@@ -309,7 +305,7 @@ async fn malformed_and_partial_responses_never_claim_definite_failure() {
 
 #[tokio::test]
 async fn credentials_and_peer_identity_fail_closed() {
-    let server = Server::raw(wire(401, "application/json", b"{}"));
+    let server = Server::raw(wire(401, "application/json", b"{}")).await;
     let error = server
         .client()
         .call::<ops::Inbox>(&inbox(), DEADLINE)
@@ -317,7 +313,7 @@ async fn credentials_and_peer_identity_fail_closed() {
         .unwrap_err();
     assert_eq!(error.outcome(), Outcome::PolicyDenied);
     server.finish().await;
-    let (mut server, listener) = Server::new();
+    let (mut server, listener) = Server::new().await;
     server.tasks.spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut byte = [0; 1];
@@ -327,10 +323,7 @@ async fn credentials_and_peer_identity_fail_closed() {
             "no credentials or request may reach the wrong UID"
         );
     });
-    let uid = std::fs::metadata(server.dir.path())
-        .unwrap()
-        .uid()
-        .wrapping_add(1);
+    let uid = current_user_id().wrapping_add(1);
     let mut client = LocalClient::new(&server.path, uid);
     let token = TokenRegistry::new().mint(&mut rand_core::OsRng).unwrap();
     client.set_token(token.authorization_header());
@@ -387,7 +380,8 @@ async fn typed_sse_preserves_outcomes_and_requires_explicit_completion() {
         200,
         "text/event-stream",
         format!(": heartbeat\n\n{event}{SSE_END}").as_bytes(),
-    ));
+    ))
+    .await;
     let mut stream = server
         .client()
         .subscribe::<ops::InboxWatch>(&inbox(), DEADLINE)
@@ -397,7 +391,7 @@ async fn typed_sse_preserves_outcomes_and_requires_explicit_completion() {
     assert_eq!(stream.next(DEADLINE).await.unwrap(), None);
     assert_eq!(stream.next(DEADLINE).await.unwrap(), None);
     server.finish().await;
-    let server = Server::raw(wire(200, "text/event-stream", event.as_bytes()));
+    let server = Server::raw(wire(200, "text/event-stream", event.as_bytes())).await;
     let mut stream = server
         .client()
         .subscribe::<ops::InboxWatch>(&inbox(), DEADLINE)
@@ -413,7 +407,7 @@ async fn typed_sse_preserves_outcomes_and_requires_explicit_completion() {
 
 #[tokio::test]
 async fn timeout_closes_the_owned_connection_and_does_not_retry() {
-    let (mut server, listener) = Server::new();
+    let (mut server, listener) = Server::new().await;
     server.tasks.spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         read_request(&mut socket).await;
@@ -436,7 +430,7 @@ async fn timeout_closes_the_owned_connection_and_does_not_retry() {
 
 #[tokio::test]
 async fn cancelled_unary_call_drops_socket_without_detached_driver() {
-    let (mut server, listener) = Server::new();
+    let (mut server, listener) = Server::new().await;
     let (submitted, received) = tokio::sync::oneshot::channel();
     server.tasks.spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
@@ -456,7 +450,7 @@ async fn cancelled_unary_call_drops_socket_without_detached_driver() {
 
 #[tokio::test]
 async fn cancelled_sse_wait_resumes_partial_event_and_drop_closes_socket() {
-    let (mut server, listener) = Server::new();
+    let (mut server, listener) = Server::new().await;
     let response = ops::InboxWatch::response(Reply::Completed {
         result: InboxPage {
             messages: vec![],
@@ -505,7 +499,7 @@ async fn stream_errors_close_and_do_not_hide_as_success() {
         "event: unexpected\ndata: {}\n\n",
         "data: \u{0}\n\n",
     ] {
-        let server = Server::raw(wire(200, "text/event-stream", event.as_bytes()));
+        let server = Server::raw(wire(200, "text/event-stream", event.as_bytes())).await;
         let mut stream = server
             .client()
             .subscribe::<ops::InboxWatch>(&inbox(), DEADLINE)
@@ -525,7 +519,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
     use rtk_types::{
         HeaderDigest, MessageRef, PrincipalId, RequestId, Seq, ThreadId, Timestamp, WakeLevel,
     };
-    let (mut server, listener) = Server::new();
+    let (mut server, listener) = Server::new().await;
     let message = MessageRef {
         space: SpaceId::from_bytes([1; 16]),
         seq: Seq(1),
@@ -548,16 +542,28 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
                     let output = match spec.decode_request(&bytes).unwrap() {
                         Request::MessageSend(args) => {
                             *stored.lock().unwrap() = Some(MessageView {
+                                provenance: None,
                                 message,
                                 author: PrincipalId::from_bytes([4; 16]),
+                                on_behalf_of: None,
                                 thread,
                                 kind: rtk_types::Kind::Text,
+                                state: MessageStateView::Own,
+                                trust: TrustFloorView::MemberVerified,
                                 text: Some(args.text),
+                                content: None,
                                 secret: None,
                                 reply_to: args.reply_to,
+                                reply: None,
+                                mentions: vec![],
                                 refs: args.refs,
                                 attachments: vec![],
+                                supersedes: None,
+                                superseded_by: None,
                                 at: Timestamp::from_millis(100),
+                                shared: None,
+                                burn_label: None,
+                                host_readable: Some(false),
                             });
                             json!(
                                 ops::MessageSend::response(Reply::Reported {
@@ -613,8 +619,10 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
         text: "surface parity".into(),
         idempotency_key: RequestId::from_bytes([5; 16]),
         reply_to: None,
+        automatic: None,
         quote: None,
         mentions: vec![],
+        role_mentions: Vec::new(),
         refs: vec![],
         attachments: vec![],
         wake: WakeLevel::Normal,
@@ -654,7 +662,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
 #[tokio::test]
 async fn rejected_http_arguments_are_definitely_not_submitted() {
     for status in [400, 413] {
-        let server = Server::raw(wire(status, "application/json", b"{}"));
+        let server = Server::raw(wire(status, "application/json", b"{}")).await;
         let error = server
             .client()
             .call::<ops::Inbox>(&inbox(), DEADLINE)
@@ -674,11 +682,17 @@ async fn call_success_comes_from_the_executor_and_pair_refusal_names_the_record(
     };
     let response = ops::CallJoin::response(Reply::Completed {
         result: CallView {
+            phones: vec![],
             assurance: rtk_types::EvidenceStatus::Unreviewed,
             announcement,
+            thread: rtk_types::ThreadId::from_bytes([4; 16]),
+            starter: rtk_types::DeviceId::from_bytes([3; 16]),
             participants: vec![rtk_types::DeviceId::from_bytes([3; 16])],
+            muted: vec![],
+            recorders: vec![],
             active: true,
             hidden_speaking: true,
+            awaiting: None,
         },
     })
     .unwrap();
@@ -686,7 +700,8 @@ async fn call_success_comes_from_the_executor_and_pair_refusal_names_the_record(
         200,
         "application/json",
         &serde_json::to_vec(&response).unwrap(),
-    ));
+    ))
+    .await;
     assert_eq!(
         server
             .client()
@@ -715,7 +730,8 @@ async fn additive_response_fields_preserve_a_completed_mutation() {
         200,
         "application/json",
         &serde_json::to_vec(&wire_reply).unwrap(),
-    ));
+    ))
+    .await;
     let result = server
         .client()
         .call::<ops::ThreadFollow>(
@@ -737,12 +753,12 @@ mod corpus;
 mod exchange;
 
 #[tokio::test]
-async fn every_operation_round_trips_over_its_real_unix_http_or_sse_binding() {
+async fn every_operation_round_trips_over_its_real_local_http_or_sse_binding() {
     let fixtures = corpus::requests();
     let responses = Arc::new(corpus::responses());
     let server_responses = Arc::clone(&responses);
     assert_eq!(fixtures.len(), rtk_api::operations().len());
-    let (mut server, listener) = Server::new();
+    let (mut server, listener) = Server::new().await;
     let count = fixtures.len() - 1; // D1 is the only local refusal.
     server.tasks.spawn(async move {
         for _ in 0..count {

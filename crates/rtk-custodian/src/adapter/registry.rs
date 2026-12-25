@@ -87,6 +87,33 @@ pub fn built(id: &str) -> Option<&'static AdapterManifest> {
         .map(|adapter| adapter.manifest())
 }
 
+/// What a policy's own adapter operations show a secret can do, beside what its creator declared:
+/// the floor its custodian must meet follows it (§25 F2), at sealing as at every use.
+pub fn observed_capabilities(
+    policy: &rtk_secrets::policy::UsePolicy,
+) -> rtk_secrets::custody::CapabilityEvidence {
+    use rtk_secrets::custody::CryptoOutput;
+    let mut evidence = policy.evidence.clone();
+    for clause in &policy.uses {
+        let rtk_secrets::policy::UseForm::Bound {
+            adapter, operation, ..
+        } = &clause.form
+        else {
+            continue;
+        };
+        evidence.policy_mints |= adapter == "assertion-exchange";
+        evidence.policy_decrypts |= built(adapter)
+            .and_then(|manifest| manifest.operation(operation).ok())
+            .is_some_and(|operation| {
+                matches!(
+                    operation.output,
+                    Some(CryptoOutput::Decryption | CryptoOutput::PublicDecryption)
+                )
+            });
+    }
+    evidence
+}
+
 /// The adapters compiled into this build.
 pub(crate) struct Registry {
     adapters: BTreeMap<&'static str, Arc<dyn BoundAdapter>>,
@@ -119,6 +146,8 @@ impl Registry {
     pub(crate) fn compiled() -> Self {
         #[allow(unused_mut)]
         let mut all: Vec<Arc<dyn BoundAdapter>> = generated_http_adapters();
+        #[cfg(feature = "adapter-http")]
+        all.push(Arc::new(super::shlink::Adapter));
         #[cfg(feature = "adapter-platform")]
         all.push(Arc::new(super::platform::Adapter));
         #[cfg(feature = "adapter-crypto")]
@@ -137,6 +166,8 @@ impl Registry {
         all.extend(super::packages::adapters());
         #[cfg(feature = "adapter-ssh")]
         all.push(Arc::new(super::ssh::Adapter));
+        #[cfg(feature = "adapter-ci")]
+        all.push(Arc::new(super::ci::Adapter));
         #[cfg(feature = "adapter-postgres")]
         all.push(Arc::new(super::postgres::Adapter));
         Self {

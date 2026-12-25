@@ -186,6 +186,7 @@ pub fn secret_payload() -> SecretPayload {
             },
         }],
         policy: vec![0xb1, 0x5c],
+        authority: None,
     }
 }
 
@@ -256,6 +257,7 @@ pub fn payloads(keys: &Keys) -> Vec<(&'static str, Payload)> {
         (
             "result",
             Payload::Result(ResultPayload {
+                possible_duplicates: 0,
                 request: request(),
                 status: ResultStatus::Failed(Outcome::BudgetDenied),
                 output: vec![4],
@@ -741,6 +743,14 @@ pub fn controller_bodies() -> Vec<(&'static str, ControllerStatementBody)> {
             },
         ),
         (
+            "derivative-loosen",
+            ControllerStatementBody::DerivativeLoosen {
+                space: space(),
+                base: 7,
+                value: DerivativeValue::Allow,
+            },
+        ),
+        (
             "bridge-opt-in",
             ControllerStatementBody::BridgeOptIn {
                 target: BridgeTarget::Attachment(RegistrationId::from_bytes([36; 16])),
@@ -906,6 +916,19 @@ pub fn authority_events(keys: &Keys) -> Vec<(&'static str, AuthorityEvent)> {
                 filter: vec![46],
             },
         ),
+        (
+            "quiet-hours-change",
+            AuthorityEvent::QuietHoursChange {
+                principal: principal(),
+                at: T0,
+                hours: Some(rtk_types::QuietHours {
+                    from_minute: 22 * 60,
+                    until_minute: 7 * 60,
+                    utc_offset_minutes: -420,
+                    ceiling: rtk_types::WakeLevel::Urgent,
+                }),
+            },
+        ),
     ]
 }
 
@@ -959,6 +982,7 @@ pub fn join_consent() -> JoinConsent {
         key_package_ref: KeyPackageRef([48; 32]),
         inviter_principal: other_principal(),
         expiry: at(600_000),
+        redemption: None,
     }
 }
 
@@ -1015,6 +1039,7 @@ pub fn handshake(keys: &Keys, exporter: Option<[u8; 32]>) -> Handshake {
         )
         .unwrap(),
         credential: Signed::sign(principal_credential(keys), &keys.authority).unwrap(),
+        authority: None,
     };
     Handshake {
         hello,
@@ -1137,6 +1162,7 @@ pub fn use_request(keys: &Keys) -> UseRequest {
         nonce: [61; 32],
         cell_key: keys.session.verifying_key(),
         attestation: vec![62],
+        on_behalf_of: None,
     }
 }
 

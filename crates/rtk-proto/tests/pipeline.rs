@@ -160,6 +160,17 @@ fn an_altered_header_or_a_foreign_aad_never_opens() {
         ProtoError::Invalid("header is not bound to the ciphertext")
     );
 
+    // Another body than the one the sender committed to (§9.4), genuine as its own header is.
+    let error = UnvalidatedMessage::from(sent.deliver.clone())
+        .open(
+            &keys.broker.verifying_key(),
+            &keys.device.verifying_key(),
+            &sent.aad,
+            &other.plaintext,
+        )
+        .unwrap_err();
+    assert_eq!(error, ProtoError::HeaderMismatch("content_commitment"));
+
     // A sender key other than the header's device.
     let error = UnvalidatedMessage::from(sent.deliver.clone())
         .open(
@@ -514,4 +525,35 @@ fn per_principal_triggers_need_a_durable_dispatch_record_before_the_payload_is_r
     let gates = GatesPassed::attest(&validated, WakeLevel::Normal);
     let recorded = DispatchRecorded::attest(&validated);
     assert!(DispatchableMessage::new(validated, gates, None, Some(recorded)).is_ok());
+}
+
+/// Its holder takes the excerpt out of a stored reply when the quoted message burns. That copy
+/// opens the author's commitment no more, and only the holder's own storage may say so.
+#[test]
+fn a_copy_without_its_burned_excerpt_opens_only_as_a_redacted_one() {
+    let keys = keys();
+    let mut sent = send(
+        &keys,
+        header(Kind::Text, OpClass::Inform),
+        &full_body(),
+        &[1024],
+    );
+    let open_redacted = |sent: &Sent| {
+        UnvalidatedMessage::from(sent.deliver.clone()).open_redacted(
+            &keys.broker.verifying_key(),
+            &keys.device.verifying_key(),
+            &sent.aad,
+            &sent.plaintext,
+        )
+    };
+    assert!(open_redacted(&sent).is_err(), "it still quotes");
+    let mut body = full_body();
+    assert!(body.quote.take().is_some());
+    sent.plaintext = body.to_plaintext(&[1024]).unwrap().1;
+    let error = open(&keys, &sent).unwrap_err();
+    assert_eq!(error, ProtoError::HeaderMismatch("content_commitment"));
+    let opened = open_redacted(&sent).unwrap();
+    assert!(validate(opened).body().quote.is_none());
+    sent.aad.push(0);
+    assert!(open_redacted(&sent).is_err(), "everything else is checked");
 }

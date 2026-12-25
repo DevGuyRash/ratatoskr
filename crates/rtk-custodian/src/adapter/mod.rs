@@ -9,6 +9,8 @@
 //! agent-chosen bytes exists anywhere (Appendix F).
 #[cfg(feature = "adapter-aws")]
 pub mod aws;
+#[cfg(feature = "adapter-ci")]
+pub(crate) mod ci;
 #[cfg(feature = "adapter-cloud")]
 pub mod cloud;
 #[cfg(feature = "adapter-git")]
@@ -26,6 +28,9 @@ pub mod platform;
 pub mod postgres;
 pub(crate) mod registry;
 pub mod schema;
+#[cfg(feature = "adapter-http")]
+pub mod shlink;
+pub mod slack_sockets;
 #[cfg(feature = "adapter-ssh")]
 pub mod ssh;
 
@@ -39,12 +44,41 @@ use rtk_proto::ExtKey;
 use rtk_secrets::policy::UseClause;
 use rtk_types::{PrincipalId, Timestamp};
 
-pub use registry::{AdapterEvidence, AdapterStatus, QUEUE, built, review_identity};
-pub use schema::{
-    AdapterKind, AdapterManifest, Charset, CredentialPlacement, FieldRuleSpec, FieldSpec,
-    FieldType, HttpOperation, OperationManifest, ParamMap, ParamSpec, ParamType, PredicateSpec,
-    ProjectedValue, Projection, ReviewState,
+pub use registry::{
+    AdapterEvidence, AdapterStatus, QUEUE, built, observed_capabilities, review_identity,
 };
+pub use schema::{
+    AdapterKind, AdapterManifest, AuthorityListing, Charset, CredentialPlacement, FieldRuleSpec,
+    FieldSpec, FieldType, HttpOperation, OperationManifest, ParamMap, ParamSpec, ParamType,
+    PredicateSpec, ProjectedValue, Projection, ReviewState,
+};
+
+/// A typed use's parameters as a caller writes them in JSON (§7.11 "Typed parameters"): text,
+/// integers and booleans. The gate binds a document by its digest and a provider call by its
+/// reservation's (§14.3); the caller names neither.
+pub fn typed_parameters(
+    given: std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<ParamMap> {
+    use rtk_secrets::policy::Parameter;
+    let unusable = || crate::Error::malformed("typed secret use parameter");
+    given
+        .into_iter()
+        .map(|(name, value)| {
+            if name == "content_sha256" || name == "reservation_sha256" {
+                return Err(schema::outside());
+            }
+            let value = match value {
+                serde_json::Value::String(text) => Parameter::Text(text),
+                serde_json::Value::Bool(flag) => Parameter::Boolean(flag),
+                serde_json::Value::Number(number) => {
+                    Parameter::Integer(number.as_i64().ok_or_else(unusable)?)
+                }
+                _ => return Err(unusable()),
+            };
+            Ok((name, value))
+        })
+        .collect()
+}
 
 /// What an adapter plans from: the operation, its typed parameters and document, and the
 /// creator-signed clause they were admitted under. Never the credential.
@@ -212,6 +246,19 @@ pub(crate) fn admission_metadata<'a>(
         issuer_expiring_credentials: manifest.id == "assertion-exchange",
         whole_value_candidate: manifest.id == "webhook-verify",
         closed_release: operation.is_some_and(|op| op.closed_release()),
+    }
+}
+
+/// Whether a new journaled attempt may repeat a call whose answer was lost: only a whole webhook
+/// event whose registration accepts a second delivery, or whose sink keys by the event ID (§17.3).
+pub(crate) fn repeats(operation: &OperationManifest, params: &ParamMap) -> bool {
+    match operation.name {
+        "deliver_keyed_event" => true,
+        "deliver_event" => matches!(
+            params.get("repeat"),
+            Some(rtk_secrets::policy::Parameter::Boolean(true))
+        ),
+        _ => false,
     }
 }
 

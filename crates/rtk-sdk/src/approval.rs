@@ -52,6 +52,19 @@ impl rtk_proto::Statement for Revocation {
 }
 
 impl crate::Endpoint {
+    /// The members of `space` its policy names as approvers, without `excluded` (§6.9).
+    pub async fn approvers(
+        &self,
+        space: SpaceId,
+        excluded: Vec<PrincipalId>,
+    ) -> Result<BTreeSet<PrincipalId>> {
+        self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            Ok(named_approvers(&record, &excluded, ctx.now))
+        })
+        .await
+    }
+
     /// Withdraw this principal's approval before its durable consumption. A false result
     /// tells the approver that the observed commit point has already passed (§6.9).
     pub async fn revoke_approval(
@@ -71,9 +84,15 @@ impl crate::Endpoint {
                 if approval.principal != ctx.principal()? {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                Ok(approval.approval.digest()?)
+                let digest = approval.approval.digest()?;
+                // Consumed at the commit point: it is too late, and the approver is told so.
+                Ok((digest, consumed(ctx.tx, &digest)?))
             })
             .await?;
+        let (digest, spent) = digest;
+        if spent {
+            return Ok(false);
+        }
         let query = rtk_broker::wire::ApprovalConsumptionQuery {
             space: message.space,
             approval: digest,
@@ -158,13 +177,7 @@ pub(crate) fn record_revocation(
     bytes: &[u8],
 ) -> Result<()> {
     let revocation: Signed<Revocation> = rtk_codec::from_slice(bytes)?;
-    let value = revocation.verify(&facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        sender,
-        device,
-    )?)?;
+    let value = facts::sent(ctx, sender, device, &revocation)?;
     if value.device != device
         || value.approval.statement.approver_principal != sender
         || value.message.space != space
@@ -249,13 +262,7 @@ pub(crate) fn record_ceremony(
     body: &[u8],
 ) -> Result<()> {
     let mut evidence: CeremonyEvidence = rtk_codec::from_slice(body)?;
-    evidence.signed_approval.verify(&facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        sender,
-        device,
-    )?)?;
+    facts::sent(ctx, sender, device, &evidence.signed_approval)?;
     if evidence.signed_approval.digest()? != evidence.approval
         || evidence.signed_approval.statement.space_id != space
         || evidence.signed_approval.statement.approver_principal != sender
@@ -274,21 +281,41 @@ pub(crate) fn required(record: &SpaceRecord, descriptor: &rtk_policy::OperationD
         || (record.policy.policy.approvals_on_e3 && descriptor.effect_class == EffectClass::E3)
 }
 
-/// The approvers a request's approval is counted against: the space members holding
-/// `approval:sign`, never the requester itself.
-fn named_approvers(record: &SpaceRecord, requester: PrincipalId) -> BTreeSet<PrincipalId> {
+/// The approvers a space's policy names (§6.9): the members holding `approval:sign`, never one of
+/// `excluded`, such as the requester itself.
+pub(crate) fn named_approvers(
+    record: &SpaceRecord,
+    excluded: &[PrincipalId],
+    now: Timestamp,
+) -> BTreeSet<PrincipalId> {
     record
         .policy
         .rights
         .keys()
-        .filter(|principal| **principal != requester)
-        .filter(|principal| record.policy.holds(**principal, "approval:sign"))
+        .filter(|principal| !excluded.contains(principal))
+        .filter(|principal| record.policy.holds_at(**principal, "approval:sign", now))
         .copied()
         .collect()
 }
 
 fn consumed(tx: &Tx<'_>, digest: &ApprovalDigest) -> Result<bool> {
     tx.exists(kind::APPROVAL_CONSUMED, &digest.0)
+}
+
+/// Whether `approver` has decided on `request` and the decision still stands.
+pub(crate) fn decided(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    request: RequestId,
+    approver: PrincipalId,
+) -> Result<bool> {
+    let held = held_for(ctx, record.space, request, None, |_| true)?;
+    Ok(held.iter().any(|(held, _)| {
+        let approval = &held.approval.statement;
+        held.principal == approver
+            && approval.policy_generation == record.policy.generation
+            && ctx.now < approval.expiry
+    }))
 }
 
 /// Evaluate the approvals held for `held`'s request and the operation `op` with `args` now,
@@ -346,23 +373,79 @@ fn evaluate(
     args: &[u8],
     selected: Option<&BTreeSet<ApprovalDigest>>,
 ) -> Result<BTreeSet<ApprovalDigest>> {
-    let descriptor = ctx.inner.registry.resolve(op);
+    let descriptor = crate::links::request_descriptor(ctx, record, op, args);
     if !required(record, &descriptor) {
         return Ok(BTreeSet::new());
     }
     let request = held.request_id();
-    let named = named_approvers(record, held.requester);
-    let marks = facts::marks(ctx.tx)?;
-    // An approver whose standing cannot be checked within the revocation feed's freshness bound
-    // fails closed (§6.9 step 7).
-    let standing_fresh = marks.revocation.is_some_and(|(_, at)| {
-        at <= ctx.now
-            && ctx.now.saturating_since(at) <= rtk_types::defaults::REVOCATION_FEED_FRESHNESS
-    });
+    let decision = Decision {
+        space: held.space,
+        generation: record.policy.generation,
+        op,
+        args,
+        schema: &descriptor.args_schema_id,
+        scope: ceremony::operation_scope(op, args, held.message())?,
+        request,
+        named: named_approvers(record, &[held.requester], ctx.now),
+        threshold: record.policy.approval_threshold.max(1),
+        human_required: descriptor.ceremony_required,
+        at: ctx.now,
+        standing_fresh: standing_fresh(ctx, held.space)?,
+        posture: true,
+    };
+    let stored = held_for(ctx, held.space, request, selected, |owner| {
+        selected.is_some() && owner == (held.space, request)
+    })?;
+    judge(ctx, &decision, stored)
+}
+
+/// Whether the revocation feed vouches for an approver's standing now. An approver whose standing
+/// cannot be checked within the feed's freshness bound fails closed (§6.9 step 7).
+pub(crate) fn standing_fresh(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    let marks = facts::marks_in(ctx, space)?;
+    Ok(marks.revocation.is_some_and(|(_, at)| {
+        at.is_fresh(ctx.now, rtk_types::defaults::REVOCATION_FEED_FRESHNESS)
+    }))
+}
+
+/// What a decision is judged against: the exact operation, its arguments and scope, and who may
+/// count toward its threshold.
+pub(crate) struct Decision<'a> {
+    pub space: SpaceId,
+    pub generation: rtk_types::Generation,
+    pub op: &'a str,
+    pub args: &'a [u8],
+    pub schema: &'a str,
+    pub scope: rtk_proto::ApprovalScope,
+    pub request: RequestId,
+    pub named: BTreeSet<PrincipalId>,
+    pub threshold: usize,
+    pub human_required: bool,
+    /// The moment the approvals must be in force: the commit point.
+    pub at: Timestamp,
+    pub standing_fresh: bool,
+    /// Whether the approver's confirming device must be separated by this endpoint's own
+    /// device-posture facts. A member that joined after the approval cannot hold them.
+    pub posture: bool,
+}
+
+/// An approval with the ceremony evidence that completes its human decision.
+pub(crate) type Held = (HeldApproval, Option<CeremonyEvidence>);
+
+/// The approvals this endpoint holds for `request` that are neither revoked nor consumed, with
+/// their ceremony evidence. `reusable` says whether an approval consumed by `owner` may still be
+/// counted: the commit point's own re-check and an idempotent retry.
+pub(crate) fn held_for(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    selected: Option<&BTreeSet<ApprovalDigest>>,
+    reusable: impl Fn((SpaceId, RequestId)) -> bool,
+) -> Result<Vec<Held>> {
     let stored: Vec<(Vec<u8>, HeldApproval)> = ctx
         .tx
-        .scan(kind::APPROVAL, &crate::request::key(held.space, request))?;
-    let mut candidates = Vec::new();
+        .scan(kind::APPROVAL, &crate::request::key(space, request))?;
+    let mut held = Vec::new();
     for (_, approval) in stored {
         let Ok(digest) = approval.approval.digest() else {
             continue;
@@ -376,14 +459,32 @@ fn evaluate(
         if let Some(owner) = ctx
             .tx
             .get::<(SpaceId, RequestId)>(kind::APPROVAL_CONSUMED, &digest.0)?
-            && (selected.is_none() || owner != (held.space, held.request_id()))
+            && !reusable(owner)
         {
             continue;
         }
+        let evidence = ctx
+            .tx
+            .get::<CeremonyEvidence>(kind::CEREMONY_EVIDENCE, &digest.0)?;
+        held.push((approval, evidence));
+    }
+    Ok(held)
+}
+
+/// The approvals that count toward `decision`: each signature independently, the binding to the
+/// space, policy generation, operation, arguments, scope and request, the window, the threshold of
+/// distinct named approvers, and for a human decision a completed ceremony (§6.9, §20.1).
+pub(crate) fn judge(
+    ctx: &Ctx<'_>,
+    decision: &Decision<'_>,
+    stored: Vec<Held>,
+) -> Result<BTreeSet<ApprovalDigest>> {
+    let mut candidates = Vec::new();
+    for (approval, evidence) in stored {
         let Some(approver) = facts::load(ctx.tx, approval.principal)? else {
             continue;
         };
-        let Ok(devices) = approver.device_set_with_trust(ctx.now, &ctx.inner.trust) else {
+        let Ok(devices) = approver.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust) else {
             continue;
         };
         let Some(device) = devices
@@ -393,36 +494,25 @@ fn evaluate(
             continue;
         };
         let human = approver.credential.statement.kind == rtk_proto::PrincipalKind::Human;
-        let (ceremony_confirmed, separation) = match ctx
-            .tx
-            .get::<CeremonyEvidence>(kind::CEREMONY_EVIDENCE, &digest.0)?
-        {
+        let (ceremony_confirmed, separation) = match evidence {
             Some(evidence)
-                // A confirmation made on a device that is not separated does not complete the
-                // decision; a posture this endpoint cannot read says nothing of the device.
-                if crate::receive::verdict(ceremony::separated_device(
-                    ctx,
-                    approval.principal,
-                    evidence.confirmation.statement.device,
-                ))?
-                .is_ok()
+                if (!decision.posture
+                    || crate::receive::verdict(ceremony::separated_device(
+                        ctx,
+                        approval.principal,
+                        evidence.confirmation.statement.device,
+                    ))?
+                    .is_ok())
                     && ceremony_matches(
                         &evidence,
                         &approval.approval,
                         &devices,
-                        &descriptor.args_schema_id,
-                        args,
-                        ctx.now,
+                        decision.schema,
+                        decision.args,
+                        decision.at,
                     )? =>
             {
-                (
-                    true,
-                    match evidence.confirmation.statement.channel {
-                        CeremonyChannel::SeparateDevice => ControllerSeparation::Cc1,
-                        CeremonyChannel::HardwareAuthenticator => ControllerSeparation::Cc2,
-                        CeremonyChannel::SharedShell => ControllerSeparation::Cc3,
-                    },
-                )
+                (true, separation(&evidence))
             }
             _ => (false, ControllerSeparation::Cc3),
         };
@@ -431,26 +521,26 @@ fn evaluate(
             key: device.current_key(),
             principal: approval.principal,
             bridge_asserted: false,
-            standing_fresh,
+            standing_fresh: decision.standing_fresh,
             ceremony_confirmed,
             separation,
             human,
         });
     }
     let context = ApprovalContext {
-        space: held.space,
-        policy_generation: record.policy.generation,
-        op: op.to_owned(),
-        args: args.to_vec(),
-        scope: ceremony::operation_scope(op, args, held.message())?,
-        request,
+        space: decision.space,
+        policy_generation: decision.generation,
+        op: decision.op.to_owned(),
+        args: decision.args.to_vec(),
+        scope: decision.scope.clone(),
+        request: decision.request,
         request_generation: ceremony::REQUEST_GENERATION,
-        threshold: record.policy.approval_threshold.max(1),
-        named_approvers: named,
+        threshold: decision.threshold,
+        named_approvers: decision.named.clone(),
         authority: Ok(()),
-        human_required: descriptor.ceremony_required,
+        human_required: decision.human_required,
     };
-    let plan = ApprovalBook::default().evaluate(&context, &candidates, ctx.now)?;
+    let plan = ApprovalBook::default().evaluate(&context, &candidates, decision.at)?;
     Ok(plan.digests().clone())
 }
 
@@ -472,12 +562,7 @@ fn ceremony_matches(
     else {
         return Ok(false);
     };
-    let Ok(ceremony::TypedDecision::HumanApproval(decided)) = ceremony::decision(&proposal) else {
-        return Ok(false);
-    };
-    Ok(decided.approval == approval.statement
-        && decided.schema == schema
-        && evidence.proposal.principal == approval.statement.approver_principal
+    Ok(decides(&proposal, approval, schema).is_some()
         && ceremony::complete(
             &proposal,
             &evidence.confirmation,
@@ -488,6 +573,58 @@ fn ceremony_matches(
             evidence.confirmation.statement.confirmed_at.min(now),
         )
         .is_ok())
+}
+
+/// The scope `proposal` is about, if it is the human decision to give exactly `approval`.
+fn decides(
+    proposal: &Proposal,
+    approval: &Signed<Approval>,
+    schema: &str,
+) -> Option<rtk_proto::ApprovalScope> {
+    let Ok(ceremony::TypedDecision::HumanApproval(decided)) = ceremony::decision(proposal) else {
+        return None;
+    };
+    (decided.approval == approval.statement
+        && decided.schema == schema
+        && proposal.principal == approval.statement.approver_principal)
+        .then_some(decided.scope)
+}
+
+fn separation(evidence: &CeremonyEvidence) -> ControllerSeparation {
+    match evidence.confirmation.statement.channel {
+        CeremonyChannel::SeparateDevice => ControllerSeparation::Cc1,
+        CeremonyChannel::HardwareAuthenticator => ControllerSeparation::Cc2,
+        CeremonyChannel::SharedShell => ControllerSeparation::Cc3,
+    }
+}
+
+/// What the evidence another member sent beside `approval` shows to every member alike: that one of
+/// the approver's own `devices` confirmed exactly that decision in time, on which channel, and the
+/// scope the decision was about. `None` where it shows something else. Evidence that does not decode
+/// is an error of whoever sent it.
+pub(crate) fn confirmed_by(
+    evidence: &CeremonyEvidence,
+    approval: &Signed<Approval>,
+    devices: &rtk_identity::DeviceSet,
+    schema: &str,
+    args: &[u8],
+    now: Timestamp,
+) -> Result<Option<(ControllerSeparation, rtk_proto::ApprovalScope)>> {
+    let Some(proposal) = ceremony::restore_received(&evidence.proposal, args)? else {
+        return Ok(None);
+    };
+    let Some(scope) = decides(&proposal, approval, schema) else {
+        return Ok(None);
+    };
+    let confirmed = &evidence.confirmation.statement;
+    let signed = devices
+        .device(confirmed.device)
+        .filter(|device| device.is_active())
+        .is_some_and(|device| evidence.confirmation.verify(&device.current_key()).is_ok());
+    let in_time = confirmed.confirmed_at.min(now);
+    let holds = signed
+        && ceremony::confirmed_in_form(&proposal, confirmed, Separation::Required, in_time).is_ok();
+    Ok(holds.then(|| (separation(evidence), scope)))
 }
 
 /// Mark approvals consumed: at the attempt's acknowledged journal append, or at an E1 commit.

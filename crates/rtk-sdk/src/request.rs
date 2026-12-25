@@ -11,8 +11,8 @@
 
 use rtk_delivery::{CloseReason, LifecycleEvent, RequestState};
 use rtk_proto::{
-    PublicHeader, RequestPayload, ResultPayload, ResultStatus, SignedAnnotation, SignedHeader,
-    StateChange,
+    Audience, PublicHeader, RequestPayload, ResultPayload, ResultStatus, SignedAnnotation,
+    SignedHeader, StateChange,
 };
 use rtk_types::{
     DeviceId, Generation, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, Timestamp,
@@ -31,6 +31,15 @@ pub(crate) struct ClaimRecord {
     pub principal: PrincipalId,
     pub generation: Generation,
     pub at: Timestamp,
+    #[serde(skip)]
+    expires_at: Option<Timestamp>,
+}
+
+impl ClaimRecord {
+    pub fn expires(self) -> Timestamp {
+        // A pre-upgrade claim has no proven broker deadline. Fence it until a sequenced renewal.
+        self.expires_at.unwrap_or(self.at)
+    }
 }
 
 /// A request this endpoint holds, sent or received. Its arguments are content and live in the
@@ -59,6 +68,20 @@ impl RequestRecord {
     pub fn request_id(&self) -> RequestId {
         self.header.statement.request_id
     }
+
+    /// Who receives what is said about the request and what comes of it: whoever it was made to, and
+    /// whoever made it (§6.3). The broker sends nobody else more than the header, and the others have
+    /// the keys to read the rest.
+    pub fn audience(&self) -> Audience {
+        match &self.header.statement.audience {
+            Audience::ThreadSubscribers => Audience::ThreadSubscribers,
+            Audience::Principals(asked) => {
+                let mut told = asked.clone();
+                told.insert(self.requester);
+                Audience::Principals(told)
+            }
+        }
+    }
 }
 
 /// `space ‖ request`.
@@ -73,7 +96,12 @@ pub(crate) fn load(
     space: SpaceId,
     request: RequestId,
 ) -> Result<Option<RequestRecord>> {
-    tx.get(kind::REQUEST, &key(space, request))
+    let key = key(space, request);
+    let mut record: Option<RequestRecord> = tx.get(kind::REQUEST, &key)?;
+    if let Some(claim) = record.as_mut().and_then(|record| record.claim.as_mut()) {
+        claim.expires_at = tx.get("claim-deadline", &key)?;
+    }
+    Ok(record)
 }
 
 pub(crate) fn require(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<RequestRecord> {
@@ -207,8 +235,13 @@ pub(crate) fn apply_claim(
     let Some(mut held) = load(tx, header.space, header.request_id)? else {
         return Ok(());
     };
+    let expires = || {
+        at.checked_add(change.lease().ok_or(Outcome::Malformed)?)
+            .filter(|expiry| *expiry > at)
+            .ok_or(Outcome::Malformed)
+    };
     match change {
-        StateChange::Claim => {
+        StateChange::Claim | StateChange::ClaimFor(_) => {
             if held
                 .claim
                 .is_none_or(|claim| header.claim_generation > claim.generation)
@@ -218,14 +251,17 @@ pub(crate) fn apply_claim(
                     principal,
                     generation: header.claim_generation,
                     at,
+                    expires_at: Some(expires()?),
                 });
+                crate::delegate::claimed(tx, header)?;
             }
         }
-        StateChange::Renew => {
+        StateChange::Renew | StateChange::RenewFor(_) => {
             if let Some(claim) = held.claim.as_mut()
                 && claim.device == header.sender_device
                 && claim.generation == header.claim_generation
             {
+                claim.expires_at = Some(claim.expires().max(expires()?));
                 claim.at = at;
             }
         }
@@ -237,6 +273,13 @@ pub(crate) fn apply_claim(
             }
         }
         _ => return Ok(()),
+    }
+    // Keep the existing request encoding. The deadline is written atomically with the claim.
+    let key = key(header.space, header.request_id);
+    if let Some(deadline) = held.claim.and_then(|claim| claim.expires_at) {
+        tx.put("claim-deadline", &key, &deadline)?;
+    } else {
+        tx.delete("claim-deadline", &key)?;
     }
     store(tx, &held)
 }
@@ -305,6 +348,7 @@ pub(crate) fn close(
         ResultStatus::Failed(outcome) => outcome.clone(),
     })?;
     tx.put("request-lifecycle", &lifecycle_key, &lifecycle)?;
+    crate::request_close::changed(tx, held.space, held.request_id())?;
     held.result = Some((payload.status.clone(), message));
     store(tx, &held)
 }

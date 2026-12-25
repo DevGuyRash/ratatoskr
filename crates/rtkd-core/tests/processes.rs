@@ -65,6 +65,11 @@ fn main() {
         return;
     }
     #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|a| a == "agent-cores") {
+        agent_cores(&args[1..]);
+        return;
+    }
+    #[cfg(target_os = "linux")]
     if let Some(layer) = args.first().and_then(|a| a.strip_prefix("deny-")) {
         denied_layer(layer);
         return;
@@ -104,6 +109,7 @@ fn main() {
     #[cfg(target_os = "linux")]
     {
         kernel_confinement();
+        e_cells_stay_off_l_cell_cores();
         service_identity::run();
         installation::run();
         setup_failures_keep_their_outcomes();
@@ -498,6 +504,7 @@ fn kernel_confinement() {
             .into_owned(),
     ];
     request.workspace = Some(workspace.path().to_owned());
+    request.tools = [("helper".into(), "/usr/bin/true".into())].into();
     let (mut gate, inside) = UnixStream::pair().unwrap();
     gate.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let launch = launcher.launch(request, inside);
@@ -570,16 +577,61 @@ fn kernel_confinement() {
             .into_owned(),
     ];
     request.workspace = Some(workspace.path().to_owned());
+    request.tools = [("helper".into(), "/usr/bin/true".into())].into();
     let mut child = launcher.launch(request, inside).unwrap();
     gate.read_exact(&mut data).unwrap();
     let pid = child.id();
     child.terminate().unwrap();
     assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    a_program_gets_all_of_its_input(&launcher, "/usr/bin/cat".into());
+    a_program_starts_from_a_mount_without_devices(&launcher);
     sandbox_lifetime_follows_the_process(&launcher);
     println!(
         "active confined report: {}",
         serde_json::to_string(&report).unwrap()
     );
+}
+/// People keep programs on file systems mounted `nodev`, as `/tmp` and `/home` often are.
+#[cfg(target_os = "linux")]
+fn a_program_starts_from_a_mount_without_devices(launcher: &SandboxLauncher) {
+    use nix::sys::statvfs::{FsFlags, statvfs};
+    let directory = tempfile::tempdir_in("/dev/shm").unwrap();
+    let mount = statvfs(directory.path()).unwrap().flags();
+    assert!(mount.contains(FsFlags::ST_NODEV), "{mount:?}");
+    let program = directory.path().join("cat");
+    std::fs::copy("/usr/bin/cat", &program).unwrap();
+    a_program_gets_all_of_its_input(launcher, program);
+}
+/// What follows the bootstrap belongs to the program, even where both arrive at once.
+#[cfg(target_os = "linux")]
+fn a_program_gets_all_of_its_input(launcher: &SandboxLauncher, program: std::path::PathBuf) {
+    let (mut gate, inside) = std::os::unix::net::UnixStream::pair().unwrap();
+    gate.set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut child = launcher
+        .launch_proxy(SandboxRequest::new(program), inside)
+        .unwrap();
+    // The descriptor of its loopback listener travels with one byte, which is all there is here.
+    gate.read_exact(&mut [0]).unwrap();
+    let mut sent = Vec::new();
+    ToolBootstrap {
+        environment: Default::default(),
+        files: Default::default(),
+    }
+    .send(&mut sent)
+    .unwrap();
+    let input: Vec<u8> = (0..20_000u32).flat_map(|n| n.to_be_bytes()).collect();
+    sent.extend_from_slice(&input);
+    let mut writer = gate.try_clone().unwrap();
+    let writing = std::thread::spawn(move || {
+        writer.write_all(&sent).unwrap();
+        writer.shutdown(std::net::Shutdown::Write).unwrap();
+    });
+    let mut echoed = Vec::new();
+    gate.read_to_end(&mut echoed).unwrap();
+    writing.join().unwrap();
+    assert!(echoed == input, "{} of {} bytes", echoed.len(), input.len());
+    assert!(child.wait().unwrap().success());
 }
 #[cfg(target_os = "linux")]
 fn sandbox_lifetime_follows_the_process(launcher: &SandboxLauncher) {
@@ -720,6 +772,25 @@ fn agent(args: &[String]) {
         Some(nix::libc::EPERM),
         "new UNIX sockets must not bypass the inherited gate"
     );
+    // A connected stream pair has no address; a datagram end could be aimed at a host path.
+    let (mut one, mut other) = std::os::unix::net::UnixStream::pair().unwrap();
+    one.write_all(b"x").unwrap();
+    other.read_exact(&mut [0]).unwrap();
+    assert_eq!(
+        std::os::unix::net::UnixDatagram::pair()
+            .unwrap_err()
+            .raw_os_error(),
+        Some(nix::libc::EPERM)
+    );
+    // The extra executables run from /tools and cannot be replaced there.
+    assert!(
+        std::process::Command::new("/tools/helper")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(std::fs::write("/tools/helper", b"x").is_err());
+    assert!(std::fs::write("/tools/other", b"x").is_err());
     assert_eq!(ptrace::traceme(), Err(nix::errno::Errno::EPERM));
     let mut bytes = [0u8; 1];
     let mut local = [IoSliceMut::new(&mut bytes)];
@@ -758,6 +829,78 @@ fn agent(args: &[String]) {
     std::io::stdout().flush().unwrap();
     let mut command = [0];
     std::io::stdin().read_exact(&mut command).unwrap();
+}
+
+/// The CPUs this thread may run on.
+#[cfg(target_os = "linux")]
+fn allowed_cpus() -> Vec<usize> {
+    let set = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(0)).unwrap();
+    (0..nix::sched::CpuSet::count())
+        .filter(|cpu| set.is_set(*cpu).unwrap())
+        .collect()
+}
+
+/// Inside an E cell: it runs on every allowed core but the excluded one, and cannot move onto it.
+#[cfg(target_os = "linux")]
+fn agent_cores(args: &[String]) {
+    let excluded: usize = args[0].parse().unwrap();
+    let expected: Vec<usize> = args[1].split(',').map(|cpu| cpu.parse().unwrap()).collect();
+    assert_eq!(allowed_cpus(), expected, "the E cell's cores");
+    let mut onto = nix::sched::CpuSet::new();
+    onto.set(excluded).unwrap();
+    assert_eq!(
+        nix::sched::sched_setaffinity(nix::unistd::Pid::from_raw(0), &onto),
+        Err(nix::errno::Errno::EPERM),
+        "an E cell cannot move onto an L cell's core"
+    );
+    assert_eq!(allowed_cpus(), expected);
+    std::io::stdout().write_all(b"OK").unwrap();
+    std::io::stdout().flush().unwrap();
+}
+
+/// §7.11 T-CELL: "L cells run on cores not shared with E cells." The launcher starts an E cell
+/// on every core it may use except the custodian's L-cell cores, and the cell cannot change
+/// that; with no other core left, it starts nothing (`capability-absent`).
+#[cfg(target_os = "linux")]
+fn e_cells_stay_off_l_cell_cores() {
+    use std::os::unix::net::UnixStream;
+    let host = probe_host(&SandboxLauncher::new(std::env::current_exe().unwrap())).unwrap();
+    if !host.sandbox.complete_construction {
+        println!("X2 unavailable: no E cell to place");
+        return;
+    }
+    let cpus = allowed_cpus();
+    assert!(
+        cpus.len() >= 2,
+        "a host with a core for E cells and one for L cells"
+    );
+    let l_core = *cpus.last().unwrap();
+    let expected: Vec<String> = cpus[..cpus.len() - 1]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let launcher =
+        SandboxLauncher::new(std::env::current_exe().unwrap()).excluding_cores(vec![l_core]);
+    let mut request = SandboxRequest::new(std::env::current_exe().unwrap());
+    request.args = vec!["agent-cores".into(), l_core.to_string(), expected.join(",")];
+    let (mut gate, inside) = UnixStream::pair().unwrap();
+    gate.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut child = launcher.launch(request, inside).unwrap();
+    let exited = child.wait().unwrap();
+    let mut answer = Vec::new();
+    gate.read_to_end(&mut answer).unwrap();
+    assert_eq!(String::from_utf8_lossy(&answer), "OK");
+    assert!(exited.success());
+    let (_gate, inside) = UnixStream::pair().unwrap();
+    let refused = match SandboxLauncher::new(std::env::current_exe().unwrap())
+        .excluding_cores(cpus)
+        .launch(SandboxRequest::new("/usr/bin/true"), inside)
+    {
+        Err(error) => error,
+        Ok(_) => panic!("an E cell started with no core outside the L cells'"),
+    };
+    assert_eq!(refused.outcome(), Outcome::CapabilityAbsent);
 }
 
 #[cfg(target_os = "linux")]

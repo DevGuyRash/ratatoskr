@@ -31,13 +31,12 @@ use rtk_secrets::custody::DecryptionFormat;
 use rtk_secrets::machine::{AdapterAdmission, AdmittedUse, UseContext};
 use rtk_secrets::passport::{CellAttestation, PassportBook};
 use rtk_secrets::policy::{
-    ControllerEvidence, Destination, PolicyCredential, PolicyVerification, UseClause, UseForm,
+    ControllerEvidence, Destination, PolicyVerification, UseClause, UseForm,
     VerifiedControllerGrant,
 };
 use rtk_secrets::release::ObservationClass;
 use rtk_secrets::{CellId, CustodianId, SliceId};
 use rtk_types::{AttemptId, EffectClass, MraClass, Outcome, Timestamp, UseClass};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
@@ -67,6 +66,11 @@ pub(crate) struct Prepared {
     pub(crate) plaintext: Option<zeroize::Zeroizing<Vec<u8>>>,
     pub(crate) network_allowed: bool,
     pub(crate) revocation_as_of: Timestamp,
+    /// The time the plan was made at. What finishes it says the same time as what it signed.
+    planned_at: Timestamp,
+    /// Set once the destination may have been asked: from then on only what it answered, or a
+    /// request that provably never left, is a definite failure.
+    calling: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What admission decided.
@@ -104,27 +108,12 @@ fn bound(request: &UseRequest) -> Option<Bound> {
     }
 }
 
-/// A same-process retry cannot overtake the owner between admission and the Calling write.
-/// The owned use task releases this guard on completion; the persisted stage governs later retries.
-struct InFlight {
-    inner: Arc<crate::custodian::Inner>,
-    key: [u8; 32],
-}
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        self.inner
-            .in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.key);
-    }
-}
-
 fn refused(outcome: Outcome, ledger: Option<Signed<UseLedgerEntry>>) -> UseAnswer {
     UseAnswer {
         result: UseResult::Refused(outcome),
         ledger,
         reserve: None,
+        before_call: false,
     }
 }
 
@@ -237,6 +226,7 @@ impl Custodian {
                     .is_some_and(|c| c.class == UseClass::Mediated(MraClass::Mra4)),
                 echo_detected: false,
                 attempt: bound(request).map(|b| b.attempt),
+                on_behalf_of: request.on_behalf_of,
             };
             txn.record(&self.inner.keys, entry).map(Some)
         })
@@ -270,18 +260,10 @@ impl Custodian {
             return Err(Error::denied("a caller-supplied register winner"));
         }
         let _in_flight = if let Some(bound) = bound(&request) {
-            let mut active = self
-                .inner
-                .in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if active.len() >= crate::serve::MAX_CONNECTIONS || !active.insert(bound.key) {
-                return Err(Outcome::Overloaded.into());
-            }
-            Some(InFlight {
-                inner: self.inner.clone(),
-                key: bound.key,
-            })
+            Some(
+                crate::settle::InFlight::hold(&self.inner, bound.key)
+                    .map_err(|_| Error::from(Outcome::Overloaded))?,
+            )
         } else {
             None
         };
@@ -311,7 +293,7 @@ impl Custodian {
         let needs_release = record.bundle.policy.high_value
             || record.bundle.policy.require_charged
             || prepared.clause.charged
-            || matches!(prepared.clause.form, UseForm::Veiled { .. })
+            || prepared.clause.form.is_veiled()
             || prepared.operation.is_some_and(|op| op.predicate.is_some())
             || prepared
                 .adapter
@@ -377,17 +359,31 @@ impl Custodian {
                 result: UseResult::Refused(Outcome::SecretBudgetUnreachable),
                 ledger: None,
                 reserve: Some(reserve),
+                before_call: true,
             })),
+            // An earlier call of this attempt may have reached the destination.
             Admitted::Resume(bound, binding) => self
                 .resume_attempt(&record, &request, prepared, cell_id, bound, binding, now)
                 .await
-                .map(Some),
-            Admitted::Use(admitted, attempt) => self
-                .perform_use(
+                .map(Some)
+                .map_err(|error| Error::unknown(error.reason)),
+            Admitted::Use(admitted, attempt) => {
+                let calling = prepared.calling.clone();
+                self.perform_use(
                     &record, &request, prepared, cell_id, *admitted, attempt, now,
                 )
                 .await
-                .map(Some),
+                .map(Some)
+                // What fails here is this custodian's own record of the use, such as a store that
+                // another holder took over. It says nothing of what the destination did.
+                .map_err(|error| {
+                    if calling.load(std::sync::atomic::Ordering::Acquire) {
+                        Error::unknown(error.reason)
+                    } else {
+                        error
+                    }
+                })
+            }
         }
     }
 
@@ -424,6 +420,8 @@ impl Custodian {
             network_allowed: true,
             revocation_as_of: facts.revocation_as_of,
             clause,
+            planned_at: now,
+            calling: Default::default(),
         };
         if matches!(prepared.clause.form, UseForm::Contained { .. }) {
             #[cfg(feature = "egress-proxy")]
@@ -573,8 +571,41 @@ impl Custodian {
         // A worker must not own Inner (and therefore its own ComputePool); that would make
         // final cancellation drop/join the pool from one of the pool's worker threads.
         let keys = self.inner.keys.clone();
+        let envelope = self.current_envelope(envelope, &policy).await?;
         self.compute(move || envelope::open(&keys, &envelope, &policy))
             .await?
+    }
+
+    /// `envelope`, or the one held here in its place for the same policy: a rotation of this
+    /// custodian's key sealed the value again, while a caller may still have the envelope as it
+    /// was delivered (§4.5).
+    pub(crate) async fn current_envelope(
+        &self,
+        envelope: rtk_proto::SecretEnvelope,
+        policy: &rtk_secrets::policy::UsePolicy,
+    ) -> Result<rtk_proto::SecretEnvelope> {
+        if !self
+            .inner
+            .keys
+            .earlier_keys()
+            .contains(&envelope.custodian_key)
+        {
+            return Ok(envelope);
+        }
+        self.read(|state, _| {
+            Ok(state
+                .handles
+                .get(&policy.handle)
+                .filter(|held| held.bundle.policy == *policy)
+                .and_then(|held| held.envelope.clone()))
+        })
+        .await?
+        .ok_or_else(|| {
+            Error::new(
+                Outcome::DecryptFailed,
+                "sealed to a key this custodian rotated away from",
+            )
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -588,8 +619,8 @@ impl Custodian {
         now: Timestamp,
         reserve_only: bool,
     ) -> Result<Admitted> {
-        let me = self.inner.keys.custodian_id();
         let default_custody = self.custody();
+        let withheld = self.conformance_withheld();
         let veiled_available = self.inner.cells.veiled_available();
         let gate_minted = self.inner.gate_minted_lifetime;
         let keys = &self.inner.keys;
@@ -630,6 +661,7 @@ impl Custodian {
                 .ok_or_else(|| Error::denied("passport cell no longer exists"))?;
             let attestation = attestation(&cell, now);
             let custody = if cell.isolated
+                && !withheld
                 && cell.kind == crate::state::CellKind::Execution
                 && !cell.destroyed
                 && now < cell.valid_until
@@ -668,11 +700,7 @@ impl Custodian {
                 )?,
             };
             *txn.passports_mut() = real;
-            let signers: BTreeMap<CustodianId, rtk_crypto::VerifyingKey> = record
-                .relay_signers
-                .iter()
-                .map(|(k, v)| (CustodianId::from(*k), *v))
-                .collect();
+            let signers = record.signers();
             let verification = PolicyVerification {
                 caller_is_agent: call.facts.caller_is_agent,
                 relay_signers: &signers,
@@ -684,14 +712,9 @@ impl Custodian {
                 revoked: &call.facts.revoked,
                 revocation_as_of: call.facts.revocation_as_of,
             };
-            let token = rtk_policy::CapabilityToken::from_bytes(call.token.clone())?;
-            let credential = match &record.bundle.root {
-                Some(root) => {
-                    PolicyCredential::from_relay(root.clone(), record.bundle.relays.clone(), token)?
-                }
-                None => PolicyCredential::from_parts(record.bundle.policy.clone(), token),
-            };
-            let verified = credential.verify(record.creator_root, &verification)?;
+            let (credential, root) =
+                record.credential(call.token.clone(), cell.principal, &call.facts.revoked)?;
+            let verified = credential.verify(root, &verification)?;
             if verified.policy() != &record.bundle.policy {
                 return Err(Error::denied("token names another policy"));
             }
@@ -740,6 +763,7 @@ impl Custodian {
             {
                 return Err(Outcome::CeremonyRequired.into());
             }
+            let me = keys.named_in(policy);
             let count_slice = policy
                 .budget
                 .slices
@@ -779,6 +803,7 @@ impl Custodian {
                 custody,
                 enforcement: call.facts.enforcement,
                 custodian: me,
+                ledger_owner: keys.ledger_owner(),
                 destination: &prepared.clause.destination,
                 network_policy_allowed: prepared.network_allowed,
                 adapter: adapter_admission.as_ref(),
@@ -848,6 +873,7 @@ impl Custodian {
                                 == UseClass::Mediated(MraClass::Mra4),
                             echo_detected: false,
                             attempt: Some(bound.attempt),
+                            on_behalf_of: request.on_behalf_of,
                         },
                     )?;
                     return Ok(Admitted::Answer(
@@ -861,6 +887,12 @@ impl Custodian {
                     && matches!(&prepared.plan,Some(Plan::Platform(p)) if p.duplicate_tolerant());
                 #[cfg(not(feature = "adapter-platform"))]
                 let repeatable = false;
+                let repeatable = repeatable
+                    || binding.attempt != bound.attempt
+                        && binding.release.is_none()
+                        && prepared.operation.is_some_and(|operation| {
+                            crate::adapter::repeats(operation, &prepared.params)
+                        });
                 binding.attempt = bound.attempt;
                 if let Some(release) = binding.release {
                     // An interrupted charged call never recomputes an observation. Startup
@@ -893,6 +925,7 @@ impl Custodian {
                         },
                         ledger: None,
                         reserve: None,
+                        before_call: false,
                     }),
                     AttemptStage::FailedDefinite { outcome } => {
                         Some(refused(outcome.clone(), None))
@@ -942,7 +975,7 @@ impl Custodian {
                         "Tier-L cryptographic output stays at the gate",
                     ));
                 }
-                if admitted.charged() && !matches!(prepared.clause.form, UseForm::Veiled { .. }) {
+                if admitted.charged() && !prepared.clause.form.is_veiled() {
                     let required = prepared
                         .operation
                         .ok_or_else(|| {
@@ -1015,6 +1048,7 @@ impl Custodian {
                                 request: digest,
                                 stamp: admitted.count(),
                                 stage: AttemptStage::Journaled,
+                                settlement_url: None,
                             },
                         );
                     }
@@ -1060,9 +1094,18 @@ impl Custodian {
                         reveal_equivalent: false,
                         echo_detected: false,
                         attempt: bound(request).map(|b| b.attempt),
+                        on_behalf_of: request.on_behalf_of,
                     };
                     let signed = txn.record(keys, entry)?;
-                    Ok(Admitted::Answer(refused(e.outcome, Some(signed)), false))
+                    // A fresh admission refusal: no attempt was bound to this key, and
+                    // nothing was sent for it.
+                    Ok(Admitted::Answer(
+                        UseAnswer {
+                            before_call: true,
+                            ..refused(e.outcome, Some(signed))
+                        },
+                        false,
+                    ))
                 }
             }
         })
@@ -1095,21 +1138,24 @@ impl Custodian {
         let class = admitted.class();
         // Veiled local execution: provision the value into a fresh L cell and release one
         // charged C1 symbol (T-CELL).
-        if let UseForm::Veiled { .. } = prepared.clause.form {
+        if prepared.clause.form.is_veiled() {
             let Destination::Executable { digest, arguments } = &prepared.clause.destination else {
                 return Err(Error::denied("veiled use needs an executable destination"));
             };
             let symbols = admitted.response_alphabet().factor();
+            let backend = self.inner.cells.clone();
             let channel = channel(
                 ObservationClass::C1Declassified,
                 symbols,
                 now,
-                crate::cells::VEILED_RUN_BUDGET_MS,
+                backend.run_budget_ms(),
             )?;
-            let backend = self.inner.cells.clone();
+            let placement = crate::cells::Placement::of(&prepared.clause.form);
             let observable = self
                 .veiled_run(record, &admitted, channel, async move {
-                    backend.run(digest, &value, arguments, symbols)
+                    backend
+                        .run(digest, &value, placement, arguments, symbols)
+                        .await
                 })
                 .await?;
             return self
@@ -1127,7 +1173,7 @@ impl Custodian {
         #[cfg(feature = "egress-proxy")]
         if let Some(plan) = &prepared.contained {
             let whole = self.release_check(record, &prepared).await? == Check::Whole;
-            self.mark_calling(attempt.as_ref()).await?;
+            self.mark_calling(attempt.as_ref(), &prepared).await?;
             let result = async {
                 let release = self
                     .execute_contained(
@@ -1186,7 +1232,11 @@ impl Custodian {
             )?;
             let observable = self
                 .charged_release(cell_id, &admitted, channel, record.lineage, async {
-                    if self.mark_calling(attempt.as_ref()).await.is_err() {
+                    if self
+                        .mark_calling(attempt.as_ref(), &prepared)
+                        .await
+                        .is_err()
+                    {
                         return 1;
                     }
                     let run = Box::pin(self.execute_assertion(plan, record, &admitted, &value));
@@ -1244,7 +1294,6 @@ impl Custodian {
                         request,
                         record,
                         &value,
-                        now,
                         &received,
                     );
                     match tokio::time::timeout(std::time::Duration::from_millis(deadline), run)
@@ -1282,7 +1331,11 @@ impl Custodian {
             let received = Received::new(Check::Scrub);
             let observable = self
                 .charged_release(cell_id, &admitted, channel, record.lineage, async {
-                    if self.mark_calling(attempt.as_ref()).await.is_err() {
+                    if self
+                        .mark_calling(attempt.as_ref(), &prepared)
+                        .await
+                        .is_err()
+                    {
                         return 1;
                     }
                     let run = self.execute(
@@ -1291,7 +1344,6 @@ impl Custodian {
                         request,
                         record,
                         &value,
-                        now,
                         &received,
                     );
                     match tokio::time::timeout(std::time::Duration::from_millis(19_950), run).await
@@ -1336,7 +1388,7 @@ impl Custodian {
                     )
                     .await;
             }
-            self.mark_calling(attempt.as_ref()).await?;
+            self.mark_calling(attempt.as_ref(), &prepared).await?;
             let received = Received::for_release(
                 check,
                 &value,
@@ -1350,7 +1402,6 @@ impl Custodian {
                     request,
                     record,
                     &value,
-                    now,
                     &received,
                 )
                 .await;
@@ -1374,10 +1425,15 @@ impl Custodian {
                 }
                 Err(e) => Err(e),
             };
-            released_projection(scrubber, output, received, request.handle).map(|release| {
+            released_projection(scrubber, output, received, request).map(|release| {
                 match delivered {
                     Ok(()) => release,
-                    Err(error) => release.refused(error),
+                    // The destination took a journaled use: only its answer cannot enter the
+                    // cell. A read that is refused here can simply be made again.
+                    Err(error) => release.refused(match request.effect {
+                        UseEffect::Journaled { .. } => Error::unknown(error.reason),
+                        UseEffect::Internal => error,
+                    }),
                 }
             })
         };
@@ -1404,7 +1460,6 @@ impl Custodian {
         request: &UseRequest,
         record: &HandleRecord,
         value: &SecretValue,
-        now: Timestamp,
         received: &Received,
     ) -> Result<Projection> {
         let op = prepared.operation.ok_or_else(outside)?;
@@ -1420,7 +1475,7 @@ impl Custodian {
             clause: &prepared.clause,
             domain: &prepared.domain,
             caller: rtk_types::PrincipalId::from_bytes([0; 16]),
-            now,
+            now: prepared.planned_at,
             expires: record.bundle.policy.expires,
             ext_key,
         };
@@ -1536,7 +1591,7 @@ impl Custodian {
         Err(Error::failed("adapter plan did not finish"))
     }
 
-    async fn mark_calling(&self, attempt: Option<&Bound>) -> Result<()> {
+    async fn mark_calling(&self, attempt: Option<&Bound>, prepared: &Prepared) -> Result<()> {
         let Some(attempt) = attempt else {
             return Ok(());
         };
@@ -1556,6 +1611,9 @@ impl Custodian {
             Ok(())
         })
         .await?;
+        prepared
+            .calling
+            .store(true, std::sync::atomic::Ordering::Release);
         rtk_env::failpoint!("custodian.use.after_calling")?;
         Ok(())
     }
@@ -1570,7 +1628,7 @@ impl Custodian {
         provenance: rtk_secrets::release::Provenance,
     ) -> Result<()> {
         let lineage = record.lineage;
-        let me = self.inner.keys.custodian_id();
+        let me = self.inner.keys.ledger_owner();
         // A delivery during a cell's open release transaction waits for its commit (CI-4′:
         // nothing enters the cell between reserve and commit).
         for _ in 0..100 {
@@ -1639,6 +1697,7 @@ impl Custodian {
                         reveal_equivalent: admitted.reveal_equivalent(),
                         echo_detected: echo,
                         attempt: attempt.map(|a| a.attempt),
+                        on_behalf_of: request.on_behalf_of,
                     },
                 )?;
                 Ok((signed, output, echo))
@@ -1653,6 +1712,7 @@ impl Custodian {
                 },
                 ledger: Some(signed),
                 reserve: None,
+                before_call: false,
             },
             Err(error) => refused(error.outcome, Some(signed)),
         })
@@ -1693,6 +1753,7 @@ impl Custodian {
                         reveal_equivalent: admitted.reveal_equivalent(),
                         echo_detected: false,
                         attempt: attempt.map(|a| a.attempt),
+                        on_behalf_of: request.on_behalf_of,
                     },
                 )
             })
@@ -1726,7 +1787,7 @@ impl Custodian {
             record.bundle.policy.evidence.kind,
             prepared.plan.as_ref(),
         )?;
-        self.mark_calling(Some(&bound)).await?;
+        self.mark_calling(Some(&bound), &prepared).await?;
         let keys = &self.inner.keys;
         let run = async {
             if check == Check::Whole && !scrubber.comparable() {
@@ -1761,12 +1822,11 @@ impl Custodian {
                     request,
                     record,
                     &value,
-                    now,
                     &received,
                 )
                 .await
                 .map(|projection| projection.release(|_| true));
-            released_projection(scrubber, output, received, request.handle)
+            released_projection(scrubber, output, received, request)
         };
         let release = match run.await {
             // A rejected projection delivers nothing. Decide it below so its echo is still
@@ -1817,6 +1877,7 @@ impl Custodian {
                             == UseClass::Mediated(MraClass::Mra4),
                         echo_detected: echo,
                         attempt: Some(bound.attempt),
+                        on_behalf_of: request.on_behalf_of,
                     },
                 )?;
                 Ok((signed, output, echo))
@@ -1831,6 +1892,7 @@ impl Custodian {
                 },
                 ledger: Some(signed),
                 reserve: None,
+                before_call: false,
             },
             Err(error) => refused(error.outcome, Some(signed)),
         })
@@ -1983,6 +2045,8 @@ pub(crate) struct Received {
     scanner: Option<Scrubber>,
     kept: std::sync::Mutex<Vec<Zeroizing<Vec<u8>>>>,
     echo: std::sync::atomic::AtomicBool,
+    /// A request was sent that may have taken effect: nothing received since proves otherwise.
+    taken: std::sync::atomic::AtomicBool,
 }
 
 impl Received {
@@ -1993,6 +2057,35 @@ impl Received {
             scanner: None,
             kept: Default::default(),
             echo: std::sync::atomic::AtomicBool::new(false),
+            taken: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Whether what was sent so far may have taken effect at the destination (§10.2).
+    pub(crate) fn taken(&self) -> bool {
+        self.taken.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A request is about to leave, and may take effect from now on. Returns what
+    /// [`Self::taken`] said before it, for [`Self::untaken`].
+    pub(crate) fn sending(&self) -> bool {
+        self.taken.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The last request provably did nothing: it never left, or the destination refused it. What
+    /// was sent before it stands as it did, `earlier`.
+    pub(crate) fn untaken(&self, earlier: bool) {
+        self.taken
+            .store(earlier, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The failure of a use whose effect is `effect`. Once a request may have taken effect, a
+    /// reply that the adapter rejects, or anything else that fails, is no proof that it did not:
+    /// a journaled effect is then `outcome-unknown` (§10.2, §10.3).
+    fn failure(&self, effect: &UseEffect, error: Error) -> Error {
+        match effect {
+            UseEffect::Journaled { .. } if self.taken() => Error::unknown(error.reason),
+            _ => error,
         }
     }
 
@@ -2099,9 +2192,10 @@ fn released_projection(
     scrubber: Scrubber,
     output: Result<Vec<u8>>,
     received: Received,
-    handle: rtk_types::SecretHandleId,
+    request: &UseRequest,
 ) -> Result<Release> {
-    let handle = handle.to_string();
+    let output = output.map_err(|error| received.failure(&request.effect, error));
+    let handle = request.handle.to_string();
     match received.check {
         Check::Scrub => {
             return Ok(match output {
@@ -2282,7 +2376,7 @@ fn check_reserve_preflight(
     Ok(command)
 }
 
-fn reserve_progress(record: &HandleRecord, command: &[u8; 32]) -> ReserveProgress {
+pub(crate) fn reserve_progress(record: &HandleRecord, command: &[u8; 32]) -> ReserveProgress {
     let log = record.spend.as_ref();
     ReserveProgress {
         through: log.map_or(rtk_types::Seq(0), |log| log.through()),
@@ -2329,7 +2423,6 @@ impl Custodian {
     ) -> Result<Signed<rtk_secrets::sealed_register::SpendProposal>> {
         let now = self.now();
         let key = reserve_preflight_key(passport)?;
-        let me = self.inner.keys.custodian_id();
         let proposal = self
             .read(|state, _| {
                 let record = state
@@ -2348,14 +2441,8 @@ impl Custodian {
                     state.meta.count_epoch,
                     now,
                 )?;
-                let log = match &record.spend {
-                    Some(log) => log.clone(),
-                    None => rtk_secrets::sealed_register::SealedSpendLog::new(
-                        record.space,
-                        &record.bundle.policy,
-                    )?,
-                };
-                Ok(log.proposal(me, command, 1)?)
+                let me = self.inner.keys.named_in(&record.bundle.policy);
+                Ok(record.register()?.proposal(me, command, 1)?)
             })
             .await?;
         Ok(Signed::sign(proposal, self.inner.keys.device())?)
@@ -2373,7 +2460,6 @@ impl Custodian {
     ) -> Result<ReserveProgress> {
         let now = self.now();
         let key = reserve_preflight_key(passport)?;
-        let me = self.inner.keys.custodian_id();
         let own = self.inner.keys.statement_key();
         self.transact(|txn, _| {
             let mut record = txn
@@ -2390,39 +2476,56 @@ impl Custodian {
                 txn.meta().count_epoch,
                 now,
             )?;
-            let broker = record.sequencer.ok_or_else(|| {
-                Error::new(
-                    Outcome::PolicyInputStale,
-                    "the space sequencer's key is unknown",
-                )
-            })?;
-            let policy = record.bundle.policy.clone();
-            let mut log = match record.spend.take() {
-                Some(log) => log,
-                None => rtk_secrets::sealed_register::SealedSpendLog::new(record.space, &policy)?,
-            };
-            let through = log.through();
-            let fresh: Vec<_> = items
-                .iter()
-                .filter(|item| item.annotation.statement.seq > through)
-                .map(ReserveProofItem::borrowed)
-                .collect();
-            if terminal > through && !fresh.is_empty() {
-                let mut custodians: BTreeMap<CustodianId, rtk_crypto::VerifyingKey> = record
-                    .relay_signers
-                    .iter()
-                    .map(|(key, signer)| (CustodianId::from(*key), *signer))
-                    .collect();
-                custodians.insert(me, own);
-                log.replay_page(&policy, &broker, &custodians, terminal, &fresh)?;
-                record.spend = Some(log);
-                let progress = reserve_progress(&record, &command);
-                txn.put_handle(passport.statement.handle, record);
-                return Ok(progress);
+            let me = self.inner.keys.named_in(&record.bundle.policy);
+            if record.advance_register(me, own, terminal, items)? {
+                txn.put_handle(passport.statement.handle, record.clone());
             }
-            record.spend = Some(log);
             Ok(reserve_progress(&record, &command))
         })
         .await
+    }
+}
+
+impl HandleRecord {
+    /// The spend register as this custodian verified it so far, or an unread one.
+    pub(crate) fn register(&self) -> Result<rtk_secrets::sealed_register::SealedSpendLog> {
+        Ok(match &self.spend {
+            Some(log) => log.clone(),
+            None => {
+                rtk_secrets::sealed_register::SealedSpendLog::new(self.space, &self.bundle.policy)?
+            }
+        })
+    }
+
+    /// Verify and apply the space's next positions after this custodian's progress. Whether it
+    /// moved; positions already verified are skipped.
+    pub(crate) fn advance_register(
+        &mut self,
+        me: CustodianId,
+        own: rtk_crypto::VerifyingKey,
+        terminal: rtk_types::Seq,
+        items: &[ReserveProofItem],
+    ) -> Result<bool> {
+        let broker = self.sequencer.ok_or_else(|| {
+            Error::new(
+                Outcome::PolicyInputStale,
+                "the space sequencer's key is unknown",
+            )
+        })?;
+        let mut log = self.register()?;
+        let through = log.through();
+        let fresh: Vec<_> = items
+            .iter()
+            .filter(|item| item.annotation.statement.seq > through)
+            .map(ReserveProofItem::borrowed)
+            .collect();
+        if terminal <= through || fresh.is_empty() {
+            return Ok(false);
+        }
+        let mut custodians = self.signers();
+        custodians.insert(me, own);
+        log.replay_page(&self.bundle.policy, &broker, &custodians, terminal, &fresh)?;
+        self.spend = Some(log);
+        Ok(true)
     }
 }

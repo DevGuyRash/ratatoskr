@@ -105,7 +105,10 @@ pub struct UseContext<'a> {
     pub operation_effect: EffectClass,
     pub custody: Custody,
     pub enforcement: rtk_types::EnforcementClass,
+    /// The custodian as the policy names it.
     pub custodian: CustodianId,
+    /// The custodian as its leakage slices name it: the two differ once it rotated its key.
+    pub ledger_owner: CustodianId,
     pub destination: &'a Destination,
     pub network_policy_allowed: bool,
     pub adapter: Option<&'a AdapterAdmission<'a>>,
@@ -322,9 +325,7 @@ impl UseState {
     ) -> Result<()> {
         self.live(policy, now, now)?;
         let clause = policy.clause(use_name)?;
-        if matches!(clause.form, UseForm::Veiled { .. })
-            || clause.class != UseClass::Mediated(MraClass::Mra4)
-        {
+        if clause.form.is_veiled() || clause.class != UseClass::Mediated(MraClass::Mra4) {
             return Err(Error::denied(
                 "value comparison outside a reveal-equivalent use",
             ));
@@ -653,7 +654,9 @@ impl UseState {
                     || actual.position != position
                     || method.as_deref().is_some_and(|m| actual.method != Some(m))
                     || path_prefix.as_deref().is_some_and(|prefix| {
-                        actual.path.is_none_or(|path| !path.starts_with(prefix))
+                        actual
+                            .path
+                            .is_none_or(|path| !crate::policy::path_within(prefix, path))
                     })
                 {
                     return Err(Error::denied(
@@ -677,7 +680,7 @@ impl UseState {
                     return Err(Outcome::CeremonyRequired.into());
                 }
             }
-            UseForm::Veiled { .. } => {
+            UseForm::Veiled { .. } | UseForm::VeiledAt { .. } => {
                 if !context.veiled_cell_available {
                     return Err(Outcome::CapabilityAbsent.into());
                 }
@@ -798,7 +801,7 @@ impl UseState {
             let created = new_ledger.reserve(
                 context.release,
                 context.leak_slice,
-                context.custodian,
+                context.ledger_owner,
                 clause.response_alphabet,
             )?;
             if !created {
@@ -850,7 +853,7 @@ impl UseState {
             response_alphabet: clause.response_alphabet,
             charge_source: crate::release::ChargeSource {
                 slice: context.leak_slice,
-                custodian: context.custodian,
+                custodian: context.ledger_owner,
             },
             output,
             candidates,
@@ -885,7 +888,8 @@ impl UseState {
         Ok(())
     }
     /// D4 records reveal at grant time, even if no use is ever performed. The record
-    /// remains until rotation; the pin restricts gate delivery, not this exposure label.
+    /// remains until rotation; the pin restricts gate delivery, not this exposure label. A person
+    /// keeps pass-through, and no reveal to an agent is recorded for it.
     pub fn record_pass_through_grant(
         &mut self,
         verified: &VerifiedPolicy<'_>,
@@ -901,10 +905,7 @@ impl UseState {
         let clause = p.clause(&g.use_name)?;
         if clause.class != UseClass::Mediated(MraClass::Mra4)
             || !p.acknowledgments.reveal_equivalent
-            || !p
-                .recipients
-                .iter()
-                .any(|r| r.principal == g.recipient && r.agent)
+            || !p.recipients.iter().any(|r| r.principal == g.recipient)
             || !grant.permits(
                 ControllerGrantKind::PassThrough,
                 p,
@@ -915,8 +916,13 @@ impl UseState {
         {
             return Err(Outcome::CeremonyRequired.into());
         }
-        self.revealed_agents.insert(g.recipient);
-        self.rotate_at_source = true;
+        if p.recipients
+            .iter()
+            .any(|r| r.principal == g.recipient && r.agent)
+        {
+            self.revealed_agents.insert(g.recipient);
+            self.rotate_at_source = true;
+        }
         Ok(())
     }
     /// Reveal is separate from a use right. It requires a human recipient under S3 or
@@ -1063,7 +1069,7 @@ impl UseState {
         let mut next_ledger = ledger.clone();
         next_ledger.transfer(
             input.leakage.source,
-            input.source_custodian,
+            input.leakage.owner,
             input.leakage.child,
             input.grant.custodian,
             input.leakage.bits,
@@ -1099,6 +1105,8 @@ impl UseState {
 #[derive(Clone, Copy, Debug)]
 pub struct LeakTransfer {
     pub source: SliceId,
+    /// The relaying custodian as its leakage slices name it.
+    pub owner: CustodianId,
     pub child: SliceId,
     pub bits: u32,
 }

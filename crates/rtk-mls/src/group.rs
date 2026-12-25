@@ -125,12 +125,15 @@ impl ExporterSecret {
 pub enum ExporterPurpose {
     Locator,
     SFrame,
+    /// The sealed space state a committer hands a newcomer in its Welcome.
+    StateHandoff,
 }
 impl ExporterPurpose {
     fn label(self) -> &'static str {
         match self {
             Self::Locator => "ratatoskr.locator.v1",
             Self::SFrame => "ratatoskr.sframe.v1",
+            Self::StateHandoff => "ratatoskr.state-handoff.v1",
         }
     }
 }
@@ -202,9 +205,6 @@ impl Group {
         let cs = v.profiles.require(policy.profile)?;
         policy.check(v.supported)?;
         policy.membership.check(cert)?;
-        if cert.issued_at > v.now.saturating_add(DurationMs::from_secs(60)) {
-            return Err(Error::Credential);
-        }
         (v.verify_certificate)(cert)?;
         let handle = Self { space };
         if MlsGroup::load(p.storage(), &handle.id())?.is_some()
@@ -240,6 +240,24 @@ impl Group {
         )?;
         Ok(handle)
     }
+    /// Routing hint for a single Add (§4.3). Reads only the public KeyPackage reference.
+    /// The caller must still authenticate the consent and Welcome through [Self::join].
+    pub fn welcome_recipient(bytes: &[u8]) -> Result<KeyPackageRef, Error> {
+        let MlsMessageBodyIn::Welcome(welcome) = decode_message(bytes)?.extract() else {
+            return Err(Error::Malformed);
+        };
+        let [recipient] = welcome.secrets() else {
+            return Err(Error::Malformed);
+        };
+        Ok(KeyPackageRef(
+            recipient
+                .new_member()
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Malformed)?,
+        ))
+    }
+
     /// Run the invitee's fresh manifest decision before parsing/decrypting the Welcome or
     /// consuming its KeyPackage. A refusal means discard the Welcome and request a Remove.
     pub fn join<K: MlsKv>(
@@ -281,9 +299,13 @@ impl Group {
             .sender_ratchet_configuration(SenderRatchetConfiguration::new(0, 1000))
             .use_ratchet_tree_extension(true)
             .build();
-        let staged = ProcessedWelcome::new_from_welcome(p, &config, welcome)
+        // A member that has not committed since it joined still has the leaf of its KeyPackage,
+        // whose lifetime bounds when it could be added, not how long it stays (RFC 9420 §7.3
+        // leaves this check to the application). Each member's certificate is checked below.
+        let staged = StagedWelcome::build_from_welcome(p, &config, welcome)
             .map_err(Error::from)?
-            .into_staged_welcome(p, None)
+            .skip_lifetime_validation()
+            .build()
             .map_err(Error::from)?;
         if staged.group_context().group_id() != &handle.id() {
             return Err(Error::JoinConsent);
@@ -390,6 +412,52 @@ impl Group {
         v: &Validation<'_>,
         admit: impl FnOnce(&DeviceCertificate) -> Result<(), Error>,
     ) -> Result<AddMessages, Error> {
+        self.admit(p, signer, header, consent, v, false, admit)
+    }
+    /// Replace the leaf of a member device with the fresh one it consented to, in one commit
+    /// (PRD §4.6 step 4), with the checks of [`add_member`](Self::add_member). `not-found` for a
+    /// device without a leaf.
+    pub fn replace_member<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        signer: &DeviceSigner,
+        header: &SignedHeader,
+        consent: &VerifiedJoinConsent,
+        v: &Validation<'_>,
+        admit: impl FnOnce(&DeviceCertificate) -> Result<(), Error>,
+    ) -> Result<AddMessages, Error> {
+        self.admit(p, signer, header, consent, v, true, admit)
+    }
+    /// The commit of a member that does not keep to the protocol: it adds whoever `package` is of,
+    /// whatever the group's membership lock says. No Welcome comes of it.
+    #[cfg(feature = "test-support")]
+    pub fn add_against_the_lock<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        signer: &DeviceSigner,
+        header: &SignedHeader,
+        package: &crate::KeyPackage,
+        v: &Validation<'_>,
+    ) -> Result<Vec<u8>, Error> {
+        let mut group = self.operational(p, v)?;
+        let own = self.own(&group, signer, v)?;
+        group.set_aad(self.header(header, &own)?);
+        let (commit, _, _) = group
+            .add_members(p, signer, std::slice::from_ref(&package.inner))
+            .map_err(|_| Error::Protocol("add member"))?;
+        commit.to_bytes().map_err(|_| Error::Malformed)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn admit<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        signer: &DeviceSigner,
+        header: &SignedHeader,
+        consent: &VerifiedJoinConsent,
+        v: &Validation<'_>,
+        replace: bool,
+        admit: impl FnOnce(&DeviceCertificate) -> Result<(), Error>,
+    ) -> Result<AddMessages, Error> {
         let mut group = self.operational(p, v)?;
         let policy = self.validate_policy(&group, v)?;
         let own = self.own(&group, signer, v)?;
@@ -400,17 +468,35 @@ impl Group {
             return Err(Error::JoinConsent);
         }
         policy.membership.check(&cert)?;
+        let mut old = None;
         for member in group.members() {
             let existing = v.recorded_credential(&member.credential, &member.signature_key)?;
-            if existing.device == cert.device || existing.device_key == cert.device_key {
+            if replace && existing.device == cert.device && existing.principal == cert.principal {
+                old = Some(member.index);
+            } else if existing.device == cert.device || existing.device_key == cert.device_key {
                 return Err(Error::Credential);
             }
         }
+        if replace && (old.is_none() || cert.device == own.device) {
+            return Err(Error::Refused(Outcome::NotFound));
+        }
         admit(&cert)?;
         group.set_aad(self.header(header, &own)?);
-        let (commit, welcome, _group_info) = group
-            .add_members(p, signer, std::slice::from_ref(&kp.inner))
-            .map_err(|_| Error::Protocol("add member"))?;
+        let package = std::slice::from_ref(&kp.inner);
+        let (commit, welcome) = match old {
+            Some(old) => {
+                let messages = group
+                    .swap_members(p, signer, &[old], package)
+                    .map_err(|_| Error::Protocol("replace member"))?;
+                (messages.commit, messages.welcome)
+            }
+            None => {
+                let (commit, welcome, _group_info) = group
+                    .add_members(p, signer, package)
+                    .map_err(|_| Error::Protocol("add member"))?;
+                (commit, welcome)
+            }
+        };
         Ok(AddMessages {
             consent: consent.signed.clone(),
             commit: commit.to_bytes().map_err(|_| Error::Malformed)?,

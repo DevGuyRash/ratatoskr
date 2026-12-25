@@ -1,4 +1,4 @@
-//! Durable, bounded full-jitter send retries (PRD §10.1). Reconnects retain the attempt count and due time; exhaustion retains the immutable send for late acceptance and reports uncertainty rather than unlinking a possibly accepted sender-chain entry.
+//! Durable, bounded full-jitter send retries (PRD §10.1). Reconnects retain the attempt count and due time; exhaustion retains the immutable send for late acceptance and reports uncertainty rather than unlinking a possibly accepted sender-chain entry. A later session that reads the space to its end without the send ends the uncertainty, and the same bytes go again: the horizon bounds how long a send is tried unanswered, not how long its machine may be off.
 use crate::endpoint::Ctx;
 use crate::store::Tx;
 use crate::{OutboxId, Result};
@@ -7,6 +7,7 @@ use rtk_types::{Outcome, Timestamp};
 use serde::{Deserialize, Serialize};
 
 const RETRY: &str = "outbox-transmission-retry";
+const REFUSALS: &str = "outbox-transmission-refusals";
 const REDRIVE: &str = "outbox-transmission-redrive";
 const EXHAUSTED_AT: &str = "outbox-transmission-exhausted-at";
 
@@ -73,10 +74,7 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
         return Ok(false);
     }
     retry.attempts += 1;
-    let refused = ctx
-        .tx
-        .get::<u32>("outbox-transmission-refusals", &id.0)?
-        .unwrap_or(0);
+    let refused = refusals(ctx.tx, id)?;
     policy.max_attempts = u32::MAX;
     retry.due = match rtk_delivery::retry_after(
         policy,
@@ -89,17 +87,43 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
         RetryDecision::DeadLetter | RetryDecision::Quarantine => ctx.now,
     };
     ctx.tx.put(RETRY, &id.0, &retry)?;
+    // Peeks and offline export do not start a network attempt. Once admitted,
+    // an ambiguous send must retain exactly these bytes until a definite refusal.
+    ctx.tx.delete(crate::outbox::STALE, &id.0)?;
     Ok(true)
+}
+
+/// Whether `id` was ever handed to a transport, so that it may have been sequenced. A redrive
+/// counts its attempts from nothing again; that it was exhausted before stays on record.
+pub(crate) fn attempted(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
+    Ok(current(ctx, id)?.is_some_and(|retry| retry.attempts > 0)
+        || ctx.tx.exists(EXHAUSTED_AT, &id.0)?)
 }
 
 pub(crate) fn exhausted(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
     Ok(current(ctx, id)?.is_some_and(|r| r.exhausted))
 }
 
+/// The broker does not have `id`: give the same bytes a new budget. They were handed to a transport
+/// before, so they stay what they are ([`attempted`]).
+pub(crate) fn again(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
+    clear(ctx.tx, id)?;
+    ctx.tx.put(
+        RETRY,
+        &id.0,
+        &Retry {
+            started: ctx.now,
+            attempts: 1,
+            due: ctx.now,
+            exhausted: false,
+        },
+    )
+}
+
 pub(crate) fn clear(tx: &Tx<'_>, id: OutboxId) -> Result<()> {
     tx.delete(EXHAUSTED_AT, &id.0)?;
     tx.delete(REDRIVE, &id.0)?;
-    tx.delete("outbox-transmission-refusals", &id.0)?;
+    tx.delete(REFUSALS, &id.0)?;
     tx.delete(RETRY, &id.0)
 }
 
@@ -109,15 +133,15 @@ pub(crate) fn definite_refusal(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
         retry.attempts = retry.attempts.saturating_sub(1);
         retry.exhausted = false;
         ctx.tx.put(RETRY, &id.0, &retry)?;
-        let refused = ctx
-            .tx
-            .get::<u32>("outbox-transmission-refusals", &id.0)?
-            .unwrap_or(0)
-            .saturating_add(1);
-        ctx.tx
-            .put("outbox-transmission-refusals", &id.0, &refused)?;
+        let refused = refusals(ctx.tx, id)?.saturating_add(1);
+        ctx.tx.put(REFUSALS, &id.0, &refused)?;
     }
     Ok(())
+}
+
+/// How often the broker refused `id` since it was last sealed or given a new budget.
+pub(crate) fn refusals(tx: &Tx<'_>, id: OutboxId) -> Result<u32> {
+    Ok(tx.get(REFUSALS, &id.0)?.unwrap_or(0))
 }
 
 /// A frame could not be built, so this admission never reached the transport (§10.1).

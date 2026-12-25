@@ -20,7 +20,12 @@ enum EarlierDecision {
 async fn a_recovery_setup_naming_no_client_keeps_its_earlier_shape_and_id() {
     let pki = system_pki();
     let alice = Member::enroll(&pki, 7201, PrincipalKind::Human).await;
-    let id = alice.endpoint.prepare_recovery_handoff().await.unwrap();
+    let id = alice
+        .endpoint
+        .prepare_recovery_handoff()
+        .await
+        .unwrap()
+        .unwrap();
     let shown = alice.endpoint.proposal(id).await.unwrap();
     let TypedDecision::RecoverySetup(decision) =
         rtk_codec::from_slice(&shown.proposal.decision).unwrap()
@@ -40,7 +45,10 @@ async fn a_recovery_setup_naming_no_client_keeps_its_earlier_shape_and_id() {
     );
     assert_eq!(rtk_codec::to_vec(&decoded).unwrap(), earlier);
     // Proposing it again finds the stored proposal.
-    assert_eq!(alice.endpoint.prepare_recovery_handoff().await.unwrap(), id);
+    assert_eq!(
+        alice.endpoint.prepare_recovery_handoff().await.unwrap(),
+        Some(id)
+    );
 
     // A proposal naming a client is read back with it.
     let native = X25519Secret::generate(&mut SeededRng::from_u64(9)).public_key();

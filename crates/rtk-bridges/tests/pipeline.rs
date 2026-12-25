@@ -2,6 +2,9 @@
 // Reuse the existing PKI/real-store fixture; its callers use only public service APIs.
 #[path = "support/enrollment.rs"]
 mod enrollment;
+#[cfg(feature = "openpgp")]
+#[path = "support/mail.rs"]
+mod mail;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
 use rtk_bridges::{
@@ -11,16 +14,17 @@ use rtk_proto::PrincipalKind;
 use rtk_sdk::{BrokerClient, EffectOutcome, EffectRunner};
 use rtk_store::JournalStore;
 use rtk_types::*;
-use rtk_webhooks::registration::RegistrationJournal;
 use rtk_webhooks::workers::{WorkerLimits, Workers};
 use std::{
     collections::BTreeSet,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
 };
 
+#[path = "support/registrations.rs"]
+mod registrations;
+use registrations::*;
+use rtk_webhooks::registration::RegistrationJournal;
+use std::sync::atomic::AtomicBool;
 struct Journal {
     store: rtk_store::SqliteJournalStore,
     space: SpaceId,
@@ -77,63 +81,6 @@ impl RegistrationJournal for Journal {
         self.append(rtk_codec::to_vec(event).unwrap()).await
     }
 }
-fn milestones() -> Milestones {
-    let mut m = Milestones::default();
-    for stage in [Stage::NotifyEgress, Stage::IngestMirror] {
-        for platform in Platform::ORDER {
-            m.record(Milestone {
-                platform,
-                stage,
-                test_record: "test fixture: public-interface conformance".into(),
-                at: Timestamp::from_millis(0),
-            })
-            .unwrap();
-        }
-    }
-    m
-}
-fn config(
-    id: u8,
-    space: SpaceId,
-    principal: PrincipalId,
-    device: DeviceId,
-    mode: Mode,
-    now: Timestamp,
-) -> Config {
-    Config {
-        id: RegistrationId::from_bytes([id; 16]),
-        generation: Generation(1),
-        space,
-        registrant: principal,
-        device,
-        platform: Platform::Slack,
-        mode,
-        credential: Some(SecretHandleId::from_bytes([8; 16])),
-        destination_name: "Team workspace".into(),
-        namespace: "team".into(),
-        target: "channel".into(),
-        placement: rtk_labels::inventory::Placement::EndpointLocal,
-        expires: now.saturating_add(DurationMs::from_hours(2)),
-    }
-}
-fn checks(principal: PrincipalId, locked: bool) -> RegistrationChecks {
-    RegistrationChecks {
-        caller: principal,
-        authority: Ok(()),
-        space_policy: Ok(()),
-        approval: Ok(()),
-        approved_text: Some("Slack: this platform keeps what it receives.".into()),
-        locked,
-        private_repository: true,
-    }
-}
-fn notify_mode() -> Mode {
-    Mode::Notify {
-        opt_ins: OptIns::default(),
-        cadence: Cadence::Hourly,
-        choice: DigestChoice::Summary,
-    }
-}
 fn notify_auth() -> rtk_delivery::NotifyAuthorization {
     rtk_delivery::NotifyAuthorization {
         registration: Ok(()),
@@ -142,24 +89,7 @@ fn notify_auth() -> rtk_delivery::NotifyAuthorization {
         burn: Ok(()),
     }
 }
-fn bridge_auth() -> rtk_delivery::BridgeAuthorization {
-    rtk_delivery::BridgeAuthorization {
-        attachment: Ok(()),
-        approval: Ok(()),
-        operator_declared: true,
-        direct_space: false,
-        secret: false,
-        per_principal_burn: false,
-        consent: Ok(()),
-        burn: Ok(()),
-        authority: Ok(()),
-        network: Ok(()),
-        relay_header_protection: true,
-    }
-}
-fn locator() -> Locator {
-    Locator::parse("ratatoskr:loc/key.sealed".into()).unwrap()
-}
+
 fn workers() -> Workers {
     Workers::new(WorkerLimits {
         total: 8,
@@ -182,7 +112,6 @@ impl rtk_webhooks::signing::MacAdapter for ProviderMac {
         _: &str,
         _: &str,
         _: &[u8],
-        _: rtk_delivery::CallPermit,
     ) -> rtk_webhooks::Result<[u8; 32]> {
         Err(rtk_webhooks::Error::new(
             Outcome::CapabilityAbsent,
@@ -341,13 +270,62 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         config(2, space, principal, device, notify_mode(), now).approval_text(),
         "Activity of this space is reported to Slack for 1 member (notify)."
     );
-    assert_eq!(
-        Delivery::deletion_notice(
+    // What a person reads after a burn never says more than the platform can do (PRD §17.6).
+    use rtk_bridges::outbound::{CopyFiles, CopyState};
+    for (platform, state, files, told) in [
+        (
             Platform::Slack,
-            Timestamp::from_millis((14 * 60 + 2) * 60_000)
+            CopyState::Requested,
+            Some(0),
+            "copied to Slack at 14:02; deletion requested, not guaranteed.",
         ),
-        "copied to Slack at 14:02; deletion requested, not guaranteed. The request covers the message; attachments may remain."
-    );
+        (
+            Platform::Slack,
+            CopyState::Requested,
+            Some(2),
+            "copied to Slack at 14:02; deletion requested, not guaranteed. The request covers its files.",
+        ),
+        (
+            Platform::Slack,
+            CopyState::Trying,
+            Some(2),
+            "copied to Slack at 14:02; not deleted yet; the bridge keeps asking for it. The request covers its files.",
+        ),
+        (
+            Platform::Slack,
+            CopyState::Requested,
+            None,
+            "copied to Slack at 14:02; deletion requested, not guaranteed. It was posted before the bridge kept the names of files: any file it had stays there.",
+        ),
+        (
+            Platform::Github,
+            CopyState::Requested,
+            Some(1),
+            "copied to GitHub at 14:02; deletion requested, not guaranteed. A burn removes a file from the current state of the repository, and the file stays in the repository's history.",
+        ),
+        (
+            Platform::Teams,
+            CopyState::Requested,
+            Some(1),
+            "copied to Microsoft Teams at 14:02; deletion requested, not guaranteed. A burn does not remove files: Microsoft Teams gives a bridge no request for that, so they stay there.",
+        ),
+        (
+            Platform::Discord,
+            CopyState::Refused,
+            None,
+            "copied to Discord at 14:02; the platform refused to delete it, or a file of it. The request covers its files.",
+        ),
+    ] {
+        assert_eq!(
+            Delivery::deletion_notice(
+                platform,
+                Timestamp::from_millis((14 * 60 + 2) * 60_000),
+                state,
+                CopyFiles::of(platform, files),
+            ),
+            told
+        );
+    }
 
     let mut public_repository = c.clone();
     public_repository.id = RegistrationId::from_bytes([99; 16]);
@@ -462,6 +440,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
             Platform::Slack,
             "team".into(),
             "original-post".into(),
+            0,
             mirror.config().id,
             message,
             now,
@@ -474,11 +453,6 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&delete_request.body).unwrap()["ts"],
         "original-post"
-    );
-    assert!(
-        Delivery::deletion_notice(Platform::Slack, now).ends_with(
-            "deletion requested, not guaranteed. The request covers the message; attachments may remain."
-        )
     );
     assert!(
         String::from_utf8(slack_request(&visible, &mirror).unwrap().body)
@@ -946,6 +920,41 @@ where
     })
     .await;
     let runner = EffectRunner::new(bob.endpoint.clone());
+    assert!(
+        matches!(
+            Delivery::restore(&registration, &runner, request).await,
+            Err(rtk_bridges::Error(Outcome::PolicyDenied))
+        ),
+        "a peer cannot supply local aliases"
+    );
+    let op = plan.operation(Platform::Slack);
+    let capability = alice
+        .endpoint
+        .grant_capability(
+            space,
+            bob.endpoint.device_key(),
+            BTreeSet::from([rtk_policy::Right::new(&op).unwrap()]),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap();
+    let (outbox, request) = bob
+        .endpoint
+        .request(rtk_sdk::RequestSpec {
+            space,
+            thread: bob.endpoint.space_info(space).await.unwrap().main_thread,
+            op,
+            args: plan.arguments().unwrap(),
+            capability,
+            deadline: now.saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: rtk_proto::Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: BTreeSet::from([bob.principal]),
+        })
+        .await
+        .unwrap();
+    b.wait_accepted(outbox, sdk::WAIT).await.unwrap();
     runner
         .claim(&b, space, request, Generation(1))
         .await
@@ -976,13 +985,17 @@ where
     rtk_env::failpoints::remove("executor.pb2");
     assert!(interrupted.is_err());
     assert!(seen.lock().await.is_empty());
-    assert!(
-        !bob.endpoint
-            .disclosures(space, None, 128)
-            .await
-            .unwrap()
-            .is_empty()
+    let disclosures = bob.endpoint.disclosures(space, None, 128).await.unwrap();
+    let intent = disclosures
+        .iter()
+        .map(|entry| &entry.intent.statement)
+        .find(|intent| intent.object == rtk_proto::DisclosedObject::Message(message))
+        .expect("notice journaled before the transport ran");
+    assert_eq!(
+        intent.path,
+        rtk_proto::DisclosurePath::Notify("new-message".into())
     );
+    rtk_labels::catalog::path_for(&intent.path).unwrap();
     let original = plan.arguments().unwrap();
     let plan = Delivery::restore(&registration, &runner, request)
         .await
@@ -2109,7 +2122,7 @@ async fn teams_files(
     };
     let key = rsa::RsaPrivateKey::new(&mut rtk_crypto::SeededRng::from_u64(52), 2048).unwrap();
     let b64 = |bytes: &[u8]| data_encoding::BASE64URL_NOPAD.encode(bytes);
-    let keys = serde_json::to_vec(&serde_json::json!({"keys":[{"kty":"RSA","kid":"provider","n":b64(&key.n().to_bytes_be()),"e":b64(&key.e().to_bytes_be())}]})).unwrap();
+    let keys = serde_json::to_vec(&serde_json::json!({"keys":[{"kty":"RSA","kid":"provider","endorsements":["msteams","skype"],"n":b64(&key.n().to_bytes_be()),"e":b64(&key.e().to_bytes_be())}]})).unwrap();
     let verifier = rtk_bridges::ingest::Verifier::Teams(
         rtk_bridges::ingest::TeamsKeys::from_published_keys(
             "https://api.botframework.com".into(),
@@ -2119,7 +2132,7 @@ async fn teams_files(
         .unwrap(),
     );
     let sec = pki.now().as_millis() / 1000;
-    let claims = serde_json::to_vec(&serde_json::json!({"iss":"https://api.botframework.com","aud":"bot-id","nbf":sec,"exp":sec+3600})).unwrap();
+    let claims = serde_json::to_vec(&serde_json::json!({"iss":"https://api.botframework.com","aud":"bot-id","serviceurl":"https://teams.example.test/region/","nbf":sec,"exp":sec+3600})).unwrap();
     let jwt = format!(
         "{}.{}",
         b64(br#"{"alg":"RS256","kid":"provider"}"#),
@@ -2137,7 +2150,7 @@ async fn teams_files(
         .unwrap(),
     );
     for rejected in [false, true] {
-        let body = serde_json::to_vec(&serde_json::json!({"id":if rejected {"teams-sharepoint"} else {"teams-file"},"channelData":{"tenant":{"id":"team"}},"from":{"id":"human"},"conversation":{"id":"channel;messageid=parent"},"text":"Teams human text","attachments":[{"name":"plan.txt","contentType":"application/vnd.microsoft.teams.file.download.info","contentUrl":if rejected {"https://sharepoint.example.test/sites/team/plan.txt"} else {"https://files.example.test/plan.txt"}}]})).unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({"id":if rejected {"teams-sharepoint"} else {"teams-file"},"type":"message","channelId":"msteams","serviceUrl":"https://teams.example.test/region/","channelData":{"tenant":{"id":"team"}},"from":{"id":"human"},"conversation":{"id":"channel;messageid=parent"},"text":"Teams human text","attachments":[{"name":"plan.txt","contentType":"application/vnd.microsoft.teams.file.download.info","contentUrl":if rejected {"https://sharepoint.example.test/sites/team/plan.txt"} else {"https://files.example.test/plan.txt"}}]})).unwrap();
         let event = verifier
             .verify(
                 "teams/team",
@@ -2433,9 +2446,15 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
         seq: Seq(1),
         header_digest: HeaderDigest::from_bytes([0; 32]),
     };
-    for (index, platform) in [Platform::Discord, Platform::Telegram, Platform::Sms]
-        .into_iter()
-        .enumerate()
+    for (index, platform) in [
+        Platform::Discord,
+        Platform::Telegram,
+        Platform::Sms,
+        Platform::Email,
+        Platform::Email,
+    ]
+    .into_iter()
+    .enumerate()
     {
         if !platform.compiled() {
             continue;
@@ -2448,6 +2467,15 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
             Mode::Mirror,
             now,
         );
+        if platform == Platform::Email {
+            cfg.target = "recipient@example.test".into();
+            if index == 4 {
+                if !cfg!(feature = "openpgp") {
+                    continue;
+                }
+                cfg.mode = Mode::RelaySealed;
+            }
+        }
         cfg.platform = platform;
         let mut guards = checks(principal, false);
         guards.approved_text = Some(cfg.approval_text());
@@ -2503,6 +2531,84 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
             )
             .unwrap()
         };
+        if platform == Platform::Email {
+            for size in [5, 380 * 1024] {
+                let post = delivery("ordinary text".into(), vec![size], false);
+                #[cfg(feature = "openpgp")]
+                let mut rng = rtk_crypto::SeededRng::from_u64(42);
+                #[cfg(feature = "openpgp")]
+                let recipient = mail::recipient(&mut rng);
+                #[cfg(feature = "openpgp")]
+                let post = if matches!(registration.config().mode, Mode::RelaySealed) {
+                    use pgp::types::KeyDetails;
+                    let public = recipient.to_public_key();
+                    let key = rtk_bridges::email::BoundEncryptionKey::parse(
+                        &public.to_armored_string(Default::default()).unwrap(),
+                        public.public_subkeys[0].key.fingerprint().as_bytes(),
+                        principal,
+                        now.saturating_add(DurationMs::from_hours(1)),
+                    )
+                    .unwrap();
+                    post.protect_email(
+                        &registration,
+                        "sender@example.test",
+                        "Thu, 9 Oct 2026 00:00:00 +0000",
+                        &"s".repeat(240),
+                        &key,
+                        now,
+                        &mut rng,
+                        None,
+                    )
+                    .unwrap()
+                    .0
+                } else {
+                    post
+                };
+                let request = post
+                    .bound_request(&registration, "sender@example.test")
+                    .unwrap();
+                let rtk_custodian::adapter::platform::Request::Mail { mime, .. } =
+                    rtk_custodian::adapter::platform::Request::decode(&request.body).unwrap()
+                else {
+                    panic!("email was not delivered as mail")
+                };
+                #[cfg(feature = "openpgp")]
+                let mime = if matches!(registration.config().mode, Mode::RelaySealed) {
+                    let outer = mailparse::parse_mail(&mime).unwrap();
+                    let armor = outer.subparts[1].get_body_raw().unwrap();
+                    let (message, _) =
+                        pgp::composed::Message::from_armor(std::io::BufReader::new(&armor[..]))
+                            .unwrap();
+                    let clear = message
+                        .decrypt(&pgp::types::Password::empty(), &recipient)
+                        .unwrap()
+                        .as_data_vec()
+                        .unwrap();
+                    for line in std::str::from_utf8(&clear)
+                        .unwrap()
+                        .lines()
+                        .filter(|l| l.contains("=?UTF-8?B?"))
+                    {
+                        assert!(line.len() <= 76);
+                    }
+                    clear
+                } else {
+                    mime
+                };
+                let payload = mailparse::parse_mail(&mime).unwrap();
+                let text = payload.subparts[0].get_body().unwrap();
+                assert!(text.contains("ordinary text"));
+                if size == 5 {
+                    assert_eq!(payload.subparts[1].get_body_raw().unwrap(), vec![0; 5]);
+                    assert!(!text.contains(WITHHELD_PLACEHOLDER));
+                } else {
+                    assert_eq!(payload.subparts.len(), 1);
+                    assert!(text.contains(WITHHELD_PLACEHOLDER));
+                    assert!(text.contains(locator().as_str()));
+                }
+            }
+            continue;
+        }
         let capped = delivery(
             "ordinary text".into(),
             vec![256 * 1024, 256 * 1024 + 1],
@@ -2567,7 +2673,7 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
                 .clone()
                 .with_mms_media(
                     &registration,
-                    vec!["https://media.example.test/file".into()],
+                    vec![Some("https://media.example.test/file".into())],
                 )
                 .unwrap()
                 .bound_request(&registration, "sender")
@@ -2584,17 +2690,20 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
                 Outcome::Malformed
             );
             assert_eq!(
-                base.with_mms_media(&registration, vec!["http://media.example.test/file".into()])
-                    .err()
-                    .unwrap()
-                    .outcome(),
+                base.with_mms_media(
+                    &registration,
+                    vec![Some("http://media.example.test/file".into())]
+                )
+                .err()
+                .unwrap()
+                .outcome(),
                 Outcome::PolicyDenied
             );
             assert_eq!(
                 delivery(String::new(), vec![], true)
                     .with_mms_media(
                         &registration,
-                        vec!["https://media.example.test/file".into()]
+                        vec![Some("https://media.example.test/file".into())]
                     )
                     .err()
                     .unwrap()
@@ -2675,7 +2784,7 @@ async fn other_issues_and_sms_senders_never_receive_an_ingest_receipt() {
         "3",
         "github/owner/repo",
         Verifier::Github {
-            registration: github,
+            registration: Box::new(github),
         },
         headers,
         body,
@@ -2721,7 +2830,7 @@ async fn other_issues_and_sms_senders_never_receive_an_ingest_receipt() {
             "+12025550100",
             "telnyx/profile",
             Verifier::Telnyx {
-                registration: telnyx,
+                registration: Box::new(telnyx),
             },
             headers,
             body,
@@ -2974,40 +3083,4 @@ impl rtk_bridges::ingest::AttachmentSource for FileSource {
             .unwrap()
             .body)
     }
-}
-
-fn slack_request(
-    delivery: &Delivery,
-    registration: &Registration,
-) -> rtk_bridges::Result<PlatformRequest> {
-    use rtk_custodian::adapter::platform::Request;
-    let native = delivery.bound_request(registration, "team")?;
-    let (path, body) = match Request::decode(&native.body).unwrap() {
-        Request::Delete { target, post } => (
-            "/api/chat.delete",
-            serde_json::json!({"channel":target,"ts":post}),
-        ),
-        Request::Notify { target, notice } => (
-            "/api/chat.postMessage",
-            serde_json::json!({"channel":target,"text":std::str::from_utf8(&notice).unwrap()}),
-        ),
-        Request::Post {
-            target,
-            text,
-            files,
-        } => {
-            assert!(files.is_empty());
-            (
-                "/api/chat.postMessage",
-                serde_json::json!({"channel":target,"text":text}),
-            )
-        }
-        _ => panic!("Slack fixture accepts only chat deliveries"),
-    };
-    Ok(PlatformRequest {
-        method: "POST".into(),
-        path: path.into(),
-        content_type: "application/json".into(),
-        body: serde_json::to_vec(&body).unwrap(),
-    })
 }

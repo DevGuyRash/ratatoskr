@@ -25,6 +25,7 @@ on_both! {
     a_nonce_is_remembered_while_its_proof_is_valid => nonce_memory;
     each_path_binds_the_session_its_own_way => channel_bindings;
     a_device_key_is_authenticated_by_its_principals_device_set => device_authentication;
+    a_linked_device_outlives_the_key_and_the_device_that_linked_it => linked;
     two_live_copies_of_a_device_are_refused_but_a_reconnect_is_not => clones;
     hostile_and_slow_connections_are_dropped_while_others_continue => edge;
     https_holds_each_frame_to_the_frame_limit => https_frame_limit;
@@ -408,10 +409,17 @@ async fn channel_bindings(env: Env) {
     let broker = env.start(Start::default()).await;
     let native = env.org.identity();
     for binding in [Binding::Wrong, Binding::None] {
-        let refused = Client::establish(broker.addr, &env.ca, &native, binding)
-            .await
-            .err();
-        assert_eq!(refused, Some(Outcome::SignatureInvalid), "{binding:?}");
+        let (outcome, detail) =
+            Client::establish_with(broker.addr, &env.ca, &native, binding, None)
+                .await
+                .err()
+                .expect("invalid binding accepted");
+        assert_eq!(outcome, Outcome::SignatureInvalid, "{binding:?}");
+        assert!(detail.starts_with("session.ready after "), "{detail}");
+        assert!(
+            detail.contains("broker refused signature-invalid"),
+            "{detail}"
+        );
     }
     let refused = Client::establish(
         broker.addr,
@@ -608,14 +616,91 @@ async fn device_authentication(env: Env) {
         Some(rtk_proto::Admitter::RecoverySigner(human)),
         &recovery,
     );
-    broker.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(human),
-        kt_entry_of(
-            human,
-            &credential,
-            &[&laptop.certificate, &phone.certificate, &spare.certificate],
-        ),
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(human),
+            kt_entry_of(
+                human,
+                &credential,
+                &[&laptop.certificate, &phone.certificate, &spare.certificate],
+            ),
+        )
+        .await;
+    // The person signs the first agent certificate. Only the authority may
+    // confirm that this key belonged to the active approving device.
+    let mut agent = env.org.identity();
+    agent.certificate = certificate(
+        agent.principal,
+        agent.device,
+        &agent.key,
+        rtk_proto::Admitter::Device(laptop.device),
+        &laptop_key,
     );
+    let mut entry = kt_entry_of(agent.principal, &agent.credential, &[&agent.certificate]);
+    let identifier = rtk_kt::LookupIdentifier::Principal(agent.principal);
+    broker
+        .running
+        .kt_append(identifier.clone(), entry.clone())
+        .await;
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &agent, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::NotAdmitted)
+    );
+    let confirmation = rtk_proto::SponsoredAdmission::new(
+        env.org.id,
+        agent.credential.statement.kind,
+        laptop_key.verifying_key(),
+        agent.credential.statement.issued_at,
+        &agent.certificate,
+    )
+    .unwrap();
+    entry
+        .attributes
+        .push(rtk_kt::KtAttribute::SponsoredAdmission(Box::new(
+            other_org.sign_as_authority(confirmation.clone()),
+        )));
+    broker
+        .running
+        .kt_append(identifier.clone(), entry.clone())
+        .await;
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &agent, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::NotAdmitted)
+    );
+    let mut changed = confirmation.clone();
+    changed.certificate_digest[0] ^= 1;
+    let approved =
+        rtk_kt::KtAttribute::SponsoredAdmission(Box::new(env.org.sign_as_authority(confirmation)));
+    for invalid in [
+        vec![rtk_kt::KtAttribute::SponsoredAdmission(Box::new(
+            env.org.sign_as_authority(changed),
+        ))],
+        vec![approved.clone(), approved.clone()],
+    ] {
+        entry.attributes = invalid;
+        broker
+            .running
+            .kt_append(identifier.clone(), entry.clone())
+            .await;
+        assert_eq!(
+            Client::establish(broker.addr, &env.ca, &agent, Binding::Exporter)
+                .await
+                .err(),
+            Some(Outcome::NotAdmitted)
+        );
+    }
+    entry.attributes = vec![approved];
+    broker.running.kt_append(identifier, entry).await;
+    Client::connect(broker.addr, &env.ca, &agent)
+        .await
+        .close()
+        .await;
+
     let mut laptop_session = Client::connect(broker.addr, &env.ca, &laptop).await;
     let human_space = create_space(&mut laptop_session).await;
     let phone_session = Client::connect(broker.addr, &env.ca, &phone).await;
@@ -663,14 +748,17 @@ async fn device_authentication(env: Env) {
         key: rekeyed_key.clone(),
         ..laptop.clone()
     };
-    broker.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(human),
-        kt_entry_of(
-            human,
-            &credential,
-            &[&rekeyed.certificate, &phone.certificate],
-        ),
-    );
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(human),
+            kt_entry_of(
+                human,
+                &credential,
+                &[&rekeyed.certificate, &phone.certificate],
+            ),
+        )
+        .await;
     let mut rekeyed_session = Client::connect(broker.addr, &env.ca, &rekeyed).await;
     let reply = rekeyed_session
         .call(&message(&rekeyed, human_space, 0, &Spec::text(), b"am I?"))
@@ -697,6 +785,91 @@ async fn device_authentication(env: Env) {
         "a device the current device set dropped"
     );
     member.close().await;
+    broker.stop().await;
+}
+
+/// A computer links two others, changes its key and is removed (§4.3, §4.5, §4.7). Those it linked
+/// still connect after each step, until they are removed themselves.
+async fn linked(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let first = env.org.identity();
+    let link = || {
+        let mut device = env.org.device_of(first.principal);
+        device.certificate = certificate(
+            first.principal,
+            device.device,
+            &device.key,
+            rtk_proto::Admitter::Device(first.device),
+            &first.key,
+        );
+        device.credential = first.credential.clone();
+        device
+    };
+    let (second, third) = (link(), link());
+    let list = async |devices: &[&Identity]| {
+        let certificates: Vec<_> = devices.iter().map(|device| &device.certificate).collect();
+        broker
+            .running
+            .kt_append(
+                rtk_kt::LookupIdentifier::Principal(first.principal),
+                kt_entry_of(first.principal, &first.credential, &certificates),
+            )
+            .await;
+    };
+    let connects = async |device: &Identity| {
+        let session = Client::connect(broker.addr, &env.ca, device).await;
+        session.close().await;
+    };
+    let refused_now = async |device: &Identity| {
+        Client::establish(broker.addr, &env.ca, device, Binding::Exporter)
+            .await
+            .err()
+    };
+    list(&[&first, &second, &third]).await;
+    connects(&second).await;
+
+    let key = SigningKey::generate(&mut OsRng, KeyClass::Device);
+    let rotated = Identity {
+        certificate: certificate(
+            first.principal,
+            first.device,
+            &key,
+            rtk_proto::Admitter::Device(first.device),
+            &key,
+        ),
+        key: key.clone(),
+        ..first.clone()
+    };
+    list(&[&rotated, &second, &third]).await;
+    connects(&rotated).await;
+    connects(&second).await;
+
+    // Gone from the log is not yet removed: nothing then says that the signer was ever a device here.
+    list(&[&second, &third]).await;
+    assert_eq!(refused_now(&second).await, Some(Outcome::NotAdmitted));
+    list(&[&rotated, &second, &third]).await;
+    let mut session = Client::connect(broker.addr, &env.ca, &second).await;
+    let mut remove = async |device: &Identity| {
+        let revoke = RevokeSubmit {
+            id: RevocationId::from_bytes(random16()),
+            target: RevocationTarget::Device {
+                principal: first.principal,
+                device: device.device,
+            },
+            compromised_since: None,
+            requested_at: now(),
+        };
+        let _: AuthorityAck = open_or_refusal(&session.call(&revoke).await).unwrap();
+    };
+    remove(&rotated).await;
+    list(&[&second, &third]).await;
+    connects(&third).await;
+    assert_eq!(refused_now(&rotated).await, Some(Outcome::NotAdmitted));
+    // The log may name a removed device a little longer. It is out all the same.
+    remove(&third).await;
+    assert_eq!(refused_now(&third).await, Some(Outcome::PolicyDenied));
+    session.close().await;
+    connects(&second).await;
     broker.stop().await;
 }
 
@@ -769,11 +942,13 @@ async fn clones(env: Env) {
 async fn edge(env: Env) {
     let limits = Limits {
         max_frame_bytes: 64 * 1024,
-        handshake_timeout_ms: 1_000,
         write_timeout_ms: 1_500,
         compute_threads: 2,
         ..Limits::default()
     };
+    // Use the deployment handshake deadline for real logins, including durable
+    // session setup. Allow one second for the client to observe the close.
+    let close_by = Duration::from_millis(limits.handshake_timeout_ms) + Duration::from_secs(1);
     let broker = env
         .start(Start {
             limits,
@@ -795,27 +970,37 @@ async fn edge(env: Env) {
         "oversized frame drops"
     );
 
-    let mut silent_tcp = tokio::net::TcpStream::connect(broker.addr).await.unwrap();
-    let mut buffer = [0u8; 64];
-    let closed = tokio::time::timeout(Duration::from_secs(10), silent_tcp.read(&mut buffer))
+    let silent_tcp = async {
+        let mut stream = tokio::net::TcpStream::connect(broker.addr).await.unwrap();
+        let closed = tokio::time::timeout(close_by, stream.read(&mut [0; 64]))
+            .await
+            .expect("the handshake deadline closes a silent connection");
+        assert!(matches!(closed, Ok(0) | Err(_)));
+    };
+    let silent_tls = async {
+        let mut stream = tls_connect(broker.addr, &env.ca).await;
+        let closed = tokio::time::timeout(close_by, stream.read(&mut [0; 64]))
+            .await
+            .expect("the header deadline closes a connection that sends no request");
+        assert!(matches!(closed, Ok(0) | Err(_)));
+    };
+    let silent_ws = async {
+        let tls = tls_connect(broker.addr, &env.ca).await;
+        let (mut ws, _) = tokio_tungstenite::client_async("wss://localhost/v1/ws", tls)
+            .await
+            .unwrap();
+        let (outcome, detail) = tokio::time::timeout(
+            close_by,
+            session_reply::<rtk_proto::Signed<rtk_proto::BrokerChallenge>>(&mut ws),
+        )
         .await
-        .expect("the handshake deadline closes a silent connection");
-    assert!(matches!(closed, Ok(0) | Err(_)));
-
-    let mut silent_tls = tls_connect(broker.addr, &env.ca).await;
-    let closed = tokio::time::timeout(Duration::from_secs(10), silent_tls.read(&mut buffer))
-        .await
-        .expect("the header deadline closes a connection that sends no request");
-    assert!(matches!(closed, Ok(0) | Err(_)));
-
-    let tls = tls_connect(broker.addr, &env.ca).await;
-    let (mut ws, _) = tokio_tungstenite::client_async("wss://localhost/v1/ws", tls)
-        .await
-        .unwrap();
-    let ended = tokio::time::timeout(Duration::from_secs(10), recv_frame(&mut ws))
-        .await
-        .expect("the session establishment deadline closes an idle WebSocket");
-    assert!(ended.is_none());
+        .expect("the session establishment deadline closes an idle WebSocket")
+        .expect_err("idle socket received a challenge");
+        assert_eq!(outcome, Outcome::TargetUnavailable);
+        assert!(detail.starts_with("session.challenge after "), "{detail}");
+        assert!(detail.contains(": transport "), "{detail}");
+    };
+    tokio::join!(silent_tcp, silent_tls, silent_ws);
 
     // A TLS 1.2 ClientHello (no supported_versions extension) is refused with an alert.
     let mut legacy = tokio::net::TcpStream::connect(broker.addr).await.unwrap();
@@ -1386,6 +1571,81 @@ async fn credential_namespaces(env: Env) {
 
 on_both! {
     native_startup_compares_generation_before_overwriting_it => native_startup;
+    commits_that_wait_for_a_device_explain_its_epoch_and_those_it_read_do_not => waiting_commits;
+}
+
+/// PRD §4.6 step 1. Bob is off while Alice adds and removes somebody: the broker counts both commits
+/// as waiting for him. Once he has acknowledged something from after them they explain nothing: a
+/// copy of his state from before is that old. A space that removed him meanwhile is compared up
+/// to his removal, and refuses none of the others.
+async fn waiting_commits(env: Env) {
+    use rtk_broker::endpoint_state::{DeviceState, StartupEvidence, StartupQuery};
+    use rtk_proto::{Issuer, Receipt, ReceiptKind, ReceiptSubject, Receipts, Signed, caps};
+    let broker = env.start(Start::default()).await;
+    let bob_id = env.org.identity();
+    let carol = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let (left, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let state = |epoch| {
+        let state = DeviceState {
+            device: bob_id.device,
+            generation: 1,
+            epochs: vec![(space, epoch), (left, 1)],
+        };
+        Signed::sign(state, &bob_id.key).unwrap()
+    };
+    let call = |op: &str, body| Frame {
+        cap: caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: op.into(),
+        corr: 900,
+        body,
+    };
+    let register = call("endpoint.register", rtk_codec::to_vec(&state(1)).unwrap());
+    let reply = bob.call_frame(register).await;
+    rtk_codec::from_slice::<()>(&reply.body).unwrap();
+    bob.close().await;
+
+    add_members(&mut alice, space, 1, &[&carol]).await;
+    send_text(&mut alice, space, 2, b"to all three").await;
+    let removal = commit(&alice.id, space, 2, Generation(1), &[], &[carol.device]);
+    open_or_refusal::<SendAccepted>(&alice.call(&removal).await).unwrap();
+    let last = send_text(&mut alice, space, 3, b"to bob").await;
+    let removal = commit(&alice.id, left, 1, Generation(1), &[], &[bob_id.device]);
+    open_or_refusal::<SendAccepted>(&alice.call(&removal).await).unwrap();
+    add_members(&mut alice, left, 2, &[&carol]).await;
+
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let compare = async |bob: &mut Client, epoch| -> Vec<_> {
+        let query = StartupQuery {
+            nonce: [31; 32],
+            local: state(epoch),
+        };
+        let query = rtk_codec::to_vec(&Signed::sign(query, &bob_id.key).unwrap()).unwrap();
+        let reply = bob.call_frame(call("endpoint.startup", query)).await;
+        let evidence: Signed<StartupEvidence> = rtk_codec::from_slice(&reply.body).unwrap();
+        let evidence = evidence.verify(&broker.key).unwrap();
+        let seen = evidence.epochs.iter();
+        seen.map(|e| (e.space, e.epoch, e.queued_handshakes))
+            .collect()
+    };
+    assert_eq!(compare(&mut bob, 1).await, [(space, 3, 2), (left, 2, 1)]);
+    let receipt = Receipt::new(
+        ReceiptKind::DeliveredToEndpoint,
+        ReceiptSubject::Message(last.annotation.statement.message_ref()),
+        Issuer::Device(bob_id.device),
+        now(),
+    );
+    let receipts = Receipts {
+        receipts: vec![Signed::sign(receipt.unwrap(), &bob_id.key).unwrap()],
+    };
+    open_or_refusal::<Accepted>(&bob.call(&receipts).await).unwrap();
+    assert_eq!(compare(&mut bob, 1).await, [(space, 3, 0), (left, 2, 1)]);
+    assert_eq!(compare(&mut bob, 3).await, [(space, 3, 0), (left, 2, 1)]);
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
 }
 
 async fn native_startup(env: Env) {

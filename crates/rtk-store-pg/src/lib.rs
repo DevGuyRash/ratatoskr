@@ -9,8 +9,8 @@ use deadpool_postgres::Pool;
 use rtk_proto::{BrokerId, DedupKey, EntryHash, JournalEntry, JournalHead, Scope};
 use rtk_store::{
     AppendOutcome, ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore,
-    Qualification, QueuePointer, SeqClaim, SequencedItem, SequencedTxn, SequencerLease, StateTable,
-    StoreError, StoreResult,
+    Qualification, SeqClaim, SequencedItem, SequencedTxn, SequencerLease, StateTable, StoreError,
+    StoreResult,
 };
 use rtk_types::{DeviceId, Generation, RequestId, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
@@ -350,6 +350,19 @@ impl PrimaryStore for PostgresPrimaryStore {
             .map_err(pg_error)
     }
 
+    async fn read_cursor(&self, space: SpaceId, recipient: DeviceId) -> StoreResult<Option<Seq>> {
+        self.client()
+            .await?
+            .query_opt(
+                "SELECT cursor FROM cursors WHERE space_id=$1 AND recipient=$2",
+                &[&space_bytes(space), &recipient.as_bytes().as_slice()],
+            )
+            .await
+            .map_err(pg_error)?
+            .map(|row| i64_u64(row.get(0), "cursor").map(Seq))
+            .transpose()
+    }
+
     async fn sequenced(&self, space: SpaceId, lease: SequencerLease) -> StoreResult<Self::Txn> {
         let client = TransactionClient::begin(self.client().await?).await?;
         let row = client.query_opt("SELECT generation, holder_id, next_seq FROM sequencer WHERE space_id=$1 FOR UPDATE", &[&space.as_bytes().as_slice()]).await.map_err(pg_error)?;
@@ -416,41 +429,52 @@ impl SequencedTxn for PgSequencedTxn {
         self.items.push(item.clone());
         Ok(item)
     }
-    async fn queue_pointer(&mut self, pointer: QueuePointer) -> StoreResult<()> {
+    async fn ciphertext(&mut self, seq: Seq) -> StoreResult<Option<Vec<u8>>> {
+        let seq = u64_i64(seq.0, "sequence")?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        let sql = "SELECT ciphertext FROM space_log
+                   WHERE space_id=$1 AND seq=$2 AND NOT burned";
+        let result = client
+            .query_opt(sql, &[&space_bytes(self.space), &seq])
+            .await
+            .map(|row| row.map(|r| r.get(0)))
+            .map_err(pg_error);
+        client.finish(&mut self.client, result)
+    }
+    async fn queue_recipients(
+        &mut self,
+        seq: Seq,
+        recipients: Vec<DeviceId>,
+        limit: usize,
+    ) -> StoreResult<Vec<DeviceId>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let client = self.client.take().ok_or(StoreError::Backend(
             "primary transaction unavailable".into(),
         ))?;
         let result = async {
-            let exists: bool = client
-                .query_one(
-                    "SELECT EXISTS(SELECT 1 FROM space_log WHERE space_id=$1 AND seq=$2 AND NOT burned)",
-                    &[
-                        &space_bytes(self.space),
-                        &u64_i64(pointer.seq.0, "sequence")?,
-                    ],
-                )
-                .await
-                .map_err(pg_error)?
-                .get(0);
+            let seq = u64_i64(seq.0, "sequence")?;
+            let space = space_bytes(self.space);
+            let query = "SELECT EXISTS(SELECT 1 FROM space_log
+                         WHERE space_id=$1 AND seq=$2 AND NOT burned)";
+            let exists: bool = client.query_one(query, &[&space, &seq]).await.map_err(pg_error)?.get(0);
             if !exists {
-                return Err(StoreError::Invalid(
-                    "queue pointer has no ciphertext".into(),
-                ));
+                return Err(StoreError::Invalid("queue pointer has no ciphertext".into()));
             }
-            client
-                .execute(
-                    "INSERT INTO queue_pointers SELECT $1,$2,$3 WHERE $3 > COALESCE((SELECT cursor FROM cursors WHERE space_id=$1 AND recipient=$2),0) ON CONFLICT DO NOTHING",
-                    &[
-                        &space_bytes(self.space),
-                        &pointer.recipient.as_bytes().as_slice(),
-                        &u64_i64(pointer.seq.0, "sequence")?,
-                    ],
-                )
-                .await
-                .map_err(pg_error)?;
-            Ok(())
-        }
-        .await;
+            let ids: Vec<_> = recipients.iter().map(|id| id.as_bytes().as_slice()).collect();
+            let sql = "INSERT INTO queue_pointers(space_id,recipient,seq)
+                       SELECT $1, pending.device, $3 FROM unnest($2::bytea[]) AS pending(device)
+                       LEFT JOIN cursors c ON c.space_id=$1 AND c.recipient=pending.device
+                       WHERE $3::bigint > COALESCE(c.cursor,0)
+                       AND $4::bigint > (SELECT count(*) FROM queue_pointers q
+                           WHERE q.space_id=$1 AND q.recipient=pending.device AND q.seq>COALESCE(c.cursor,0))
+                       ON CONFLICT DO NOTHING RETURNING recipient";
+            client.query(sql, &[&space, &ids, &seq, &limit]).await.map_err(pg_error)?.into_iter().map(|row| {
+                let bytes = row.get::<_, Vec<u8>>(0);
+                Ok(DeviceId::from_bytes(bytes.try_into().map_err(|_| StoreError::Invalid("recipient length".into()))?))
+            }).collect()
+        }.await;
         client.finish(&mut self.client, result)
     }
     async fn set_cursor(&mut self, recipient: DeviceId, cursor: Seq) -> StoreResult<()> {
@@ -919,6 +943,26 @@ pub struct PgApplyTxn {
     kind: JournalKind,
     head: JournalHead,
 }
+async fn journal_values(
+    client: &deadpool_postgres::Client,
+    kind: JournalKind,
+    scope: Scope,
+    keys: &[DedupKey],
+) -> StoreResult<Vec<Option<Vec<u8>>>> {
+    let keys: Vec<_> = keys.iter().map(|key| key.0.as_slice()).collect();
+    client
+        .query(
+            "SELECT j.value FROM unnest($3::bytea[]) WITH ORDINALITY AS k(id, ord)
+         LEFT JOIN journal_state j ON j.kind=$1 AND j.scope=$2 AND j.key=k.id ORDER BY k.ord",
+            &[&kind.name(), &scope_bytes(scope)?, &keys],
+        )
+        .await
+        .map_err(pg_error)?
+        .into_iter()
+        .map(|r| r.try_get(0).map_err(pg_error))
+        .collect()
+}
+
 impl JournalApplier for PostgresPrimaryStore {
     type ApplyTxn = PgApplyTxn;
     async fn begin_apply(
@@ -995,6 +1039,43 @@ impl JournalApplier for PostgresPrimaryStore {
             .await
             .map_err(pg_error)?
             .map(|r| r.get(0)))
+    }
+    async fn states(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        keys: &[DedupKey],
+    ) -> StoreResult<Vec<Option<Vec<u8>>>> {
+        let client = self.client().await?;
+        journal_values(&client, kind, scope, keys).await
+    }
+    async fn contains_either(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        keys: [DedupKey; 2],
+    ) -> StoreResult<bool> {
+        let client = self.client().await?;
+        let query = client
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM journal_state
+            WHERE kind=$1 AND scope=$2 AND key IN ($3,$4))",
+            )
+            .await
+            .map_err(pg_error)?;
+        let row = client
+            .query_one(
+                &query,
+                &[
+                    &kind.name(),
+                    &scope_bytes(scope)?,
+                    &keys[0].0.as_slice(),
+                    &keys[1].0.as_slice(),
+                ],
+            )
+            .await
+            .map_err(pg_error)?;
+        row.try_get(0).map_err(pg_error)
     }
 }
 impl ApplyTxn for PgApplyTxn {
@@ -1113,6 +1194,45 @@ impl ApplyTxn for PgApplyTxn {
                 .await
                 .map_err(pg_error)?
                 .map(|r| r.get(0)))
+        }
+        .await;
+        client.finish(&mut self.client, result)
+    }
+    async fn get_many(&mut self, keys: &[DedupKey]) -> StoreResult<Vec<Option<Vec<u8>>>> {
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        let result = journal_values(&client, self.kind, self.head.scope, keys).await;
+        client.finish(&mut self.client, result)
+    }
+
+    async fn put_many(
+        &mut self,
+        entries: std::collections::BTreeMap<DedupKey, Vec<u8>>,
+    ) -> StoreResult<()> {
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        let result = async {
+            let (keys, values): (Vec<_>, Vec<_>) = entries
+                .iter()
+                .map(|(key, value)| (key.0.as_slice(), value.as_slice()))
+                .unzip();
+            client
+                .execute(
+                    "INSERT INTO journal_state(kind,scope,key,value)
+                 SELECT $1,$2,k.id,k.data FROM unnest($3::bytea[], $4::bytea[]) AS k(id,data)
+                 ON CONFLICT(kind,scope,key) DO UPDATE SET value=excluded.value",
+                    &[
+                        &self.kind.name(),
+                        &scope_bytes(self.head.scope)?,
+                        &keys,
+                        &values,
+                    ],
+                )
+                .await
+                .map_err(pg_error)?;
+            Ok(())
         }
         .await;
         client.finish(&mut self.client, result)
@@ -1523,7 +1643,7 @@ async fn check_restore(client: &TransactionClient, effect_or_authority: bool) ->
 impl rtk_store::RestoreStore for PostgresPrimaryStore {
     async fn set_restore_decision(&self, decision: &rtk_store::RestoreDecision) -> StoreResult<()> {
         let value = decision.refusal().map(|o| o.to_string());
-        let local_only = decision.local_only();
+        let local_only = decision.evidence_gap_only();
         let client = TransactionClient::begin(self.client().await?).await?;
         client
             .query_one("SELECT pg_advisory_xact_lock($1)", &[&RESTORE_LOCK])

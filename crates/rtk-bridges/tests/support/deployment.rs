@@ -1,0 +1,357 @@
+//! A real in-process broker with test-PKI members, shared by the service tests. The broker is
+//! the production library (`rtk_broker::BrokerBuilder`), so authority-journal registrations,
+//! membership locks and fencing behave as deployed.
+#![allow(dead_code)]
+use super::{enrollment, sdk};
+use rtk_broker::{BrokerBuilder, BrokerKeys, Leases, ProviderPush, TrustAnchor};
+use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+use rtk_proto::PrincipalKind;
+use rtk_sdk::{BrokerClient, WssConnector};
+use rtk_store::{SqliteJournalStore, SqlitePrimaryStore};
+use rtk_testkit::TestCa;
+use rtk_types::KeyCustody;
+use std::sync::Arc;
+
+pub struct Deployment {
+    pub pki: sdk::Pki,
+    pub broker: rtk_broker::Broker<SqlitePrimaryStore, SqliteJournalStore>,
+    pub ca: TestCa,
+    pub port: u16,
+    /// The one address inside this host the broker may send a webhook to.
+    pub hook_port: u16,
+    pub dir: tempfile::TempDir,
+    /// The spaces the members' clients hear nothing new of for now ([`Holding`]).
+    pub held: tokio::sync::watch::Sender<Held>,
+}
+/// What a client does not hear for now.
+#[derive(Clone, Default)]
+pub struct Held {
+    /// What the broker has sequenced in these spaces.
+    pub spaces: Vec<rtk_types::SpaceId>,
+    /// Only from the client's own next change of the space's group on.
+    pub from_commit: bool,
+}
+/// A client's connection that hears everything but what the broker has sequenced in a held space.
+/// That waits, in order, until the space is let go, so a test decides when a member learns what
+/// became of its own change.
+pub struct Holding<C> {
+    inner: C,
+    held: tokio::sync::watch::Sender<Held>,
+}
+impl<C: rtk_sdk::Connector> rtk_sdk::Connector for Holding<C> {
+    type Transport = HoldingTransport<C::Transport>;
+    async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
+        let (inner, exporter) = self.inner.connect().await?;
+        let transport = HoldingTransport {
+            inner,
+            held: self.held.subscribe(),
+            committed: Default::default(),
+            waiting: Default::default(),
+        };
+        Ok((transport, exporter))
+    }
+}
+pub struct HoldingTransport<T> {
+    inner: T,
+    held: tokio::sync::watch::Receiver<Held>,
+    /// The spaces whose group the client changed since anything was held.
+    committed: std::collections::BTreeSet<rtk_types::SpaceId>,
+    waiting: std::collections::VecDeque<rtk_proto::Frame>,
+}
+/// The space `frame` tells of something sequenced in.
+fn sequenced_in(frame: &rtk_proto::Frame) -> Option<rtk_types::SpaceId> {
+    let accepted = frame.open::<rtk_proto::SendAccepted>();
+    let annotation = accepted.map(|accepted| accepted.annotation).or_else(|_| {
+        frame
+            .open::<rtk_proto::Deliver>()
+            .map(|sent| sent.annotation)
+    });
+    annotation.ok().map(|annotation| annotation.statement.space)
+}
+impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for HoldingTransport<T> {
+    fn max_frame_len(&self) -> usize {
+        self.inner.max_frame_len()
+    }
+    async fn send(&mut self, frame: rtk_proto::Frame) -> Result<(), rtk_proto::TransportError> {
+        let batch = rtk_sdk::SessionBatch::open(&frame);
+        for sent in batch.iter().flat_map(|batch| &batch.statement.frames) {
+            if let Ok(commit) = sent.open::<rtk_broker::wire::MembershipCommit>() {
+                self.committed.insert(commit.header.statement.space);
+            }
+        }
+        self.inner.send(frame).await
+    }
+    // Cancellation-safe: a frame is returned or waits in `waiting`.
+    async fn recv(&mut self) -> Result<rtk_proto::Frame, rtk_proto::TransportError> {
+        loop {
+            let held = self.held.borrow_and_update().clone();
+            if held.spaces.is_empty() {
+                self.committed.clear();
+            }
+            if held.spaces.is_empty()
+                && let Some(frame) = self.waiting.pop_front()
+            {
+                return Ok(frame);
+            }
+            tokio::select! {
+                frame = self.inner.recv() => {
+                    let frame = frame?;
+                    let waits = sequenced_in(&frame).is_some_and(|space| {
+                        held.spaces.contains(&space)
+                            && (!held.from_commit || self.committed.contains(&space))
+                    });
+                    if !waits {
+                        return Ok(frame);
+                    }
+                    self.waiting.push_back(frame);
+                }
+                Ok(()) = self.held.changed() => {}
+            }
+        }
+    }
+}
+/// The key the broker of `seed` signs with.
+fn broker_signer(seed: &[u8; 32]) -> SigningKey {
+    let mut signing_seed = zeroize::Zeroizing::new([0; 32]);
+    rtk_crypto::hkdf_sha256(
+        b"ratatoskr.broker.keys/1",
+        seed,
+        b"ratatoskr.broker.signing",
+        &mut *signing_seed,
+    )
+    .unwrap();
+    SigningKey::generate(&mut SeededRng::from_seed(*signing_seed), KeyClass::Broker)
+}
+const SEED: [u8; 32] = [61; 32];
+impl Deployment {
+    pub async fn start() -> Self {
+        Self::start_on(Arc::new(rtk_env::SystemClock)).await
+    }
+    /// As [`Self::start`], with every endpoint, the broker and the test PKI reading `clock`.
+    pub async fn start_on(clock: Arc<dyn rtk_env::Clock>) -> Self {
+        let mut pki = sdk::Pki::new(clock);
+        let seed = SEED;
+        let keys = BrokerKeys::from_seed(&seed, "bridges-test").unwrap();
+        // The members pin exactly the broker that serves them.
+        pki.broker = broker_signer(&seed);
+        assert_eq!(pki.broker.verifying_key(), keys.verifying_key());
+        let dir = tempfile::tempdir().unwrap();
+        let ca = TestCa::new();
+        let leases = Leases::single(keys.broker_id());
+        let hook_port = rtk_testkit::free_port();
+        let broker = BrokerBuilder::new(
+            SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap(),
+            SqliteJournalStore::open(dir.path().join("authority.db")).unwrap(),
+            SqliteJournalStore::open(dir.path().join("evidence.db")).unwrap(),
+            keys,
+            leases,
+            pki.clock.clone(),
+            Arc::new(ca.issue_localhost().server_config()),
+            "127.0.0.1:0".parse().unwrap(),
+            rtk_broker::operator_statement(&rtk_broker::config::OperatorConfig {
+                independence: Default::default(),
+                gateway_configs: Vec::new(),
+                operator: "bridge test operator".into(),
+                jurisdiction: "test".into(),
+                client_ip_retention: "test lifetime".into(),
+                session_log_retention: "test lifetime".into(),
+                audit_log_retention: "test lifetime".into(),
+                delivery_record_retention: "test lifetime".into(),
+                link_webhook_log_retention: "test lifetime".into(),
+                join_request_retention: "test lifetime".into(),
+                call_metadata_retention: "test lifetime".into(),
+                at_rest_encryption: "test fixture only".into(),
+                backup_retention_days: None,
+                legal_demand_policy: "test fixture only".into(),
+                transparency_report_cadence: "test fixture only".into(),
+                roles: Vec::new(),
+                inclusion: None,
+                moderators: Vec::new(),
+            }),
+            Arc::new(ProviderPush::new(None, None)),
+            dir.path().join("state"),
+        )
+        .trust(vec![TrustAnchor {
+            org: pki.org,
+            root: pki.root.verifying_key(),
+            authorities: vec![pki.authority_cert.clone()],
+            namespace: None,
+            probationary: false,
+            generation: 0,
+            signers: None,
+        }])
+        .member_network(sdk::loopback_network(&ca, pki.clock.clone(), &[hook_port]))
+        .start()
+        .await
+        .unwrap();
+        let port = broker.local_addr().port();
+        Self {
+            pki,
+            broker,
+            ca,
+            port,
+            hook_port,
+            dir,
+            held: tokio::sync::watch::channel(Held::default()).0,
+        }
+    }
+    /// Enroll a member and publish its identity in the broker's key-transparency log.
+    pub async fn member(&self, seed: u64, kind: PrincipalKind, custody: KeyCustody) -> sdk::Member {
+        let member = enrollment::enroll_custody(&self.pki, seed, kind, custody).await;
+        self.register(&member).await;
+        member
+    }
+    /// Publish an enrolled member's identity, with every device it knows its principal to have, in
+    /// the key-transparency log. The broker serves no device that is not listed there.
+    pub async fn register(&self, member: &sdk::Member) {
+        let identity = member.endpoint.identity().await.unwrap();
+        let chain = member.facts.chain.iter();
+        self.broker
+            .kt_append(
+                rtk_kt::LookupIdentifier::Principal(member.principal),
+                rtk_kt::KtEntry {
+                    principal: member.principal,
+                    devices: chain.map(|c| c.certificate.statement.clone()).collect(),
+                    custodian_keys: Vec::new(),
+                    credentials: vec![identity.credential.statement.clone()],
+                    controller_set: identity.credential.statement.controller_set.clone(),
+                    attributes: Vec::new(),
+                },
+                self.pki.now(),
+            )
+            .await
+            .unwrap();
+    }
+    pub fn connector(&self) -> WssConnector {
+        self.connector_at(self.port)
+    }
+    /// A connector to the broker where `port` leads to it.
+    pub fn connector_at(&self, port: u16) -> WssConnector {
+        WssConnector::new(
+            sdk::loopback_network(&self.ca, self.pki.clock.clone(), &[port]),
+            rtk_net::Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
+            rtk_net::Limits {
+                request_bytes: rtk_proto::MAX_FRAME_LEN,
+                response_bytes: rtk_proto::MAX_FRAME_LEN,
+                ..Default::default()
+            },
+        )
+    }
+    pub async fn client(&self, member: &sdk::Member) -> Arc<BrokerClient> {
+        let client = Arc::new(BrokerClient::start_bootstrap(
+            member.endpoint.clone(),
+            Holding {
+                inner: self.connector(),
+                held: self.held.clone(),
+            },
+        ));
+        client.connected(sdk::WAIT).await.unwrap();
+        client
+    }
+}
+
+impl Deployment {
+    /// Admit `joiner` into `space` created by `owner`, over the broker's native membership
+    /// commit path.
+    pub async fn join(
+        &self,
+        owner: &sdk::Member,
+        owner_client: &BrokerClient,
+        joiner: &sdk::Member,
+        space: rtk_types::SpaceId,
+    ) {
+        let invitation = owner
+            .endpoint
+            .invite(space, joiner.principal)
+            .await
+            .unwrap();
+        let offer = match joiner
+            .endpoint
+            .consider_invitation(invitation)
+            .await
+            .unwrap()
+        {
+            rtk_sdk::JoinDecision::Offer(offer) => *offer,
+            rtk_sdk::JoinDecision::Held { .. } => sdk::accept_from_airlock(joiner, space).await,
+            rtk_sdk::JoinDecision::Declined => panic!("the invitee's manifest allows the join"),
+        };
+        let pending = owner.endpoint.admit(offer).await.unwrap();
+        owner.endpoint.bind_native_admission(pending).await.unwrap();
+        owner
+            .endpoint
+            .commit_native_change(owner_client, pending.commit)
+            .await
+            .unwrap();
+        let welcome = owner.endpoint.welcome(pending).await.unwrap();
+        joiner.endpoint.accept_welcome(welcome).await.unwrap();
+        sdk::eventually(&joiner.endpoint, || async {
+            joiner.endpoint.create_space_locator(space).await.is_ok()
+        })
+        .await;
+    }
+}
+
+impl Deployment {
+    /// A team space of `owner` with `members`, each of whom took note of everybody in it: content is
+    /// sent only to a membership its sender knows.
+    pub async fn team(
+        &self,
+        owner: (&sdk::Member, &BrokerClient),
+        members: &[(&sdk::Member, &BrokerClient)],
+    ) -> rtk_types::SpaceId {
+        let space = owner
+            .0
+            .endpoint
+            .create_space(
+                self.pki.template(rtk_policy::SpaceTemplate::Team),
+                rtk_sdk::SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        self.publish(owner.0, owner.1, space).await;
+        for (member, client) in members {
+            client.flush();
+            self.join(owner.0, owner.1, member, space).await;
+        }
+        for (member, _) in members.iter().chain([&owner]) {
+            sdk::eventually(&member.endpoint, || async {
+                let info = member.endpoint.space_info(space).await.unwrap();
+                info.devices.len() == members.len() + 1
+            })
+            .await;
+            sdk::confirm_growth(member, space).await;
+            member
+                .endpoint
+                .acknowledge_membership(space, None)
+                .await
+                .unwrap();
+        }
+        space
+    }
+
+    /// Take `device` out of `space`, as `space.remove` does, and wait until the broker has it.
+    pub async fn remove(
+        &self,
+        owner: (&sdk::Member, &BrokerClient),
+        space: rtk_types::SpaceId,
+        device: rtk_types::DeviceId,
+    ) {
+        let endpoint = &owner.0.endpoint;
+        let removal = endpoint.queue_native_removal(space, device).await.unwrap();
+        endpoint
+            .commit_native_change(owner.1, removal)
+            .await
+            .unwrap();
+    }
+
+    /// Publish a newly created space to the broker and let every client pick it up.
+    pub async fn publish(
+        &self,
+        owner: &sdk::Member,
+        client: &BrokerClient,
+        space: rtk_types::SpaceId,
+    ) {
+        owner.endpoint.publish_space(client, space).await.unwrap();
+        client.flush();
+    }
+}

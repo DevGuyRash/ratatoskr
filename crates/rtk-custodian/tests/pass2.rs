@@ -1,4 +1,4 @@
-//! Pass-2 paths: real Unix IPC, HTTPS origins, CONNECT/TLS proxy sessions and mTLS remote
+//! Pass-2 paths: real local IPC, HTTPS origins, CONNECT/TLS proxy sessions and mTLS remote
 //! custody. Expected results come from the AWS SigV4 algorithm, provider wire contracts,
 //! git's own object format, and the PRD's admission and crash/retry rules.
 mod common;
@@ -61,7 +61,6 @@ impl Drop for Gate {
 }
 impl Gate {
     async fn start(env: &Env, custodian: Custodian, creator: &Creator) -> Self {
-        use std::os::unix::fs::MetadataExt;
         let tokens = rtk_ipc::TokenRegistry::new();
         let token = tokens.mint(&mut rtk_crypto::OsRng).unwrap();
         let ingest_tokens = rtk_ipc::TokenRegistry::new();
@@ -69,7 +68,7 @@ impl Gate {
         let creators = rtk_custodian::serve::CreatorTokens::default();
         creators.bind(ingest_token.id(), creator.principal);
         let path = env.dir.path().join("ipc/use.sock");
-        let uid = std::fs::metadata(env.dir.path()).unwrap().uid();
+        let uid = rtk_ipc::current_user_id();
         let config = rtk_custodian::serve::ServeConfig {
             ingest_socket: env.dir.path().join("ipc/ingest.sock"),
             use_socket: path.clone(),
@@ -85,7 +84,7 @@ impl Gate {
         }));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                if rtk_ipc::connect_unix(&path, &token).await.is_ok() {
+                if rtk_ipc::connect_local(&path, &token).await.is_ok() {
                     break;
                 }
                 assert!(
@@ -1096,6 +1095,7 @@ async fn proxy_get(
         .header("host", origin.strip_prefix("https://").unwrap())
         .header("authorization", format!("Bearer {placeholder}"))
         .header("x-placeholder", placeholder)
+        .header("accept-encoding", "gzip")
         .body(http_body_util::Full::new(bytes::Bytes::new()))
         .unwrap();
     sender.ready().await.unwrap();
@@ -1138,6 +1138,7 @@ async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_s
                 seen.authorization.as_deref(),
                 Some(format!("Bearer {value}").as_str())
             );
+            assert!(!seen.headers.iter().any(|(k, _)| k == "accept-encoding"));
             if seen.path == "/api/start" {
                 Reply::Raw(302, vec![("location", "/api/final".into())], vec![])
             } else {
@@ -1674,6 +1675,142 @@ fn pass_through_policy(
     );
     p.acknowledgments.reveal_equivalent = true;
     (p, clause)
+}
+
+/// §7.11 scrubbing: a destination that compresses the value it returns, though nobody asked for
+/// it, hands the tool nothing that unpacks to it. Uncompressed, the same reply is scrubbed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compressed_echo_never_reaches_the_tool() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let api =
+        rtk_testkit::destinations::EchoingDestination::start(&ca, http::header::AUTHORIZATION)
+            .await;
+    // The name the tool's client asks its session for.
+    let origin = api
+        .url("")
+        .trim_end_matches('/')
+        .replace("127.0.0.1", "localhost");
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let destination = rtk_secrets::policy::Destination::Origin {
+        origin: origin.clone(),
+        identity_pin: [0; 32],
+    };
+    let (p, clause) = pass_through_policy(&custodian, &creator, destination, 10, env.now());
+    let value = data_encoding::HEXLOWER.encode(&random32());
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let mut session = LiveSession::start(
+        &env,
+        &custodian,
+        1,
+        &p,
+        &clause,
+        Some(grant(&creator, &p, &clause, env.now())),
+        params(&[]),
+    )
+    .await;
+    let (status, body) = session.request_full(&origin, "/raw").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, format!("Bearer {}", p.handle).into_bytes());
+    let (status, headers, body) = session.respond(&origin, "/gzip").await;
+    assert_ne!(status, 200);
+    assert!(!headers.iter().any(|(name, _)| name == "content-encoding"));
+    assert!(
+        !body.windows(2).any(|bytes| bytes == [0x1f, 0x8b]),
+        "no gzip stream reached the tool"
+    );
+    session.tasks.shutdown().await;
+}
+
+/// §7.11: a creator's limit on the path holds for a tool that would leave it: by a longer name, an
+/// encoded slash, or a header that some servers read in place of the path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_path_limit_cannot_be_left() {
+    use rtk_secrets::policy::UseForm;
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"done".to_vec())).await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let (mut p, mut clause) =
+        pass_through_policy(&custodian, &creator, fake.destination(), 10, env.now());
+    if let UseForm::Contained { path_prefix, .. } = &mut clause.form {
+        *path_prefix = Some("/v1".into());
+    }
+    p.uses = vec![clause.clone()];
+    let value = data_encoding::HEXLOWER.encode(&random32());
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let mut session = LiveSession::start(
+        &env,
+        &custodian,
+        1,
+        &p,
+        &clause,
+        Some(grant(&creator, &p, &clause, env.now())),
+        params(&[]),
+    )
+    .await;
+    assert_eq!(session.request(&fake.origin, "/v1/orders").await, 200);
+    for path in ["/v1-admin", "/v1/..%2fadmin"] {
+        assert_ne!(session.request(&fake.origin, path).await, 200, "{path}");
+    }
+    let mut client = proxy_client(&session.info, &fake.origin, &mut session.tasks).await;
+    let rerouted = http::Request::builder()
+        .uri("/v1/orders")
+        .header("host", fake.origin.strip_prefix("https://").unwrap())
+        .header(
+            "authorization",
+            format!("Bearer {}", session.info.placeholder),
+        )
+        .header("x-original-url", "/admin")
+        .body(http_body_util::Full::new(bytes::Bytes::new()))
+        .unwrap();
+    client.ready().await.unwrap();
+    assert_ne!(client.send_request(rerouted).await.unwrap().status(), 200);
+    assert_eq!(
+        fake.seen().len(),
+        1,
+        "only the request within the limit left"
+    );
+    session.tasks.shutdown().await;
+}
+
+/// §17.5, §25 F2: a confined cell lifts nothing while the custodian's own construction is not
+/// established. A session opened before serves no use then, and serves again once it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confined_cell_serves_no_use_while_the_construction_is_in_doubt() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"done".to_vec())).await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let (p, clause) = pass_through_policy(&custodian, &creator, fake.destination(), 10, env.now());
+    let value = data_encoding::HEXLOWER.encode(&random32());
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let mut session = LiveSession::start(
+        &env,
+        &custodian,
+        1,
+        &p,
+        &clause,
+        Some(grant(&creator, &p, &clause, env.now())),
+        params(&[]),
+    )
+    .await;
+    assert_eq!(session.request(&fake.origin, "/resource").await, 200);
+    custodian.establish_conformance(false);
+    assert_ne!(session.request(&fake.origin, "/resource").await, 200);
+    assert_eq!(fake.seen().len(), 1, "the value went nowhere");
+    custodian.establish_conformance(true);
+    assert_eq!(session.request(&fake.origin, "/resource").await, 200);
+    session.tasks.shutdown().await;
 }
 
 /// §7.11 steps 5–7 and scrubbing, §17.5 (the endpoint never receives a value): a confined
@@ -3331,19 +3468,8 @@ fn client_identity() -> (
     (identity, certificate.der().clone())
 }
 
-/// DMN-17.5-REMOTE-CUSTODIAN: real mutually authenticated TLS and a verified SC-1
-/// statement precede each call. Only public key material and a typed JWT reach the client.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
-    use rtk_custodian::remote::{RemoteClient, serve_remote};
-    use rtk_net::tls::{SpkiPin, SpkiPins, TlsIdentity, TrustRoots};
-    let env = Env::new();
-    let mut config = env.config();
-    config
-        .reviewed_adapters
-        .extend([reviewed("jwt"), reviewed("webhook-verify")]);
-    let custodian = Custodian::open(config).await.unwrap();
-    let creator = Creator::new(1);
+/// The one use of a signing key held on another machine.
+fn remote_signing() -> UseClause {
     let mut clause = bound(
         "jwt",
         "sign_jwt",
@@ -3363,6 +3489,23 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
             ParameterRule::Integer { min: 1, max: 60 },
         ),
     ]);
+    clause
+}
+
+/// DMN-17.5-REMOTE-CUSTODIAN: real mutually authenticated TLS and a verified SC-1
+/// statement precede each call. Only public key material and a typed JWT reach the client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
+    use rtk_custodian::remote::{RemoteClient, serve_remote};
+    use rtk_net::tls::{SpkiPin, SpkiPins, TlsIdentity, TrustRoots};
+    let env = Env::new();
+    let mut config = env.config();
+    config
+        .reviewed_adapters
+        .extend([reviewed("jwt"), reviewed("webhook-verify")]);
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let clause = remote_signing();
     let p = policy(
         &creator,
         custodian.identity().custodian_key,
@@ -3412,6 +3555,9 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
         listener.local_addr().unwrap().port()
     );
     let (stop, shutdown) = tokio::sync::oneshot::channel();
+    // Two machines, as each side marks its own: this one stands in for both.
+    let machine =
+        |id: &'static [u8]| move |name| rtk_identity::HostMark::new(name, Some(id), Some(id));
     let server = custodian.clone();
     let task = tokio::spawn(serve_remote(
         server,
@@ -3419,22 +3565,33 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
         server_identity,
         TrustRoots::Private(vec![client_cert.clone()]),
         vec![SpkiPin::from_certificate(&client_cert).unwrap()],
+        machine(b"the custodian's"),
         async {
             let _ = shutdown.await;
         },
     ));
     let pins = || SpkiPins::new(server_pin, vec![SpkiPin([23; 32])]).unwrap();
-    let client = RemoteClient::new(
-        network(&ca, &[&origin], env.clock.clone()),
-        &origin,
-        &client_identity,
-        pins(),
-        custodian.identity(),
-    )
-    .unwrap();
-    let statement = client.conformance().await.unwrap();
-    assert_eq!(statement.statement.earned, rtk_types::CustodianClass::Sc1);
-    assert!(!statement.statement.attested);
+    let from = |id: &'static [u8]| {
+        RemoteClient::new(
+            network(&ca, &[&origin], env.clock.clone()),
+            &origin,
+            &client_identity,
+            pins(),
+            custodian.identity(),
+            machine(id),
+        )
+        .unwrap()
+    };
+    let client = from(b"the agent's");
+    let (_, seen) = client.call(GateCall::Conformance, None).await.unwrap();
+    assert!(seen.separate);
+    let statement = &seen.statement.statement;
+    assert_eq!(
+        statement.earned_once_published,
+        rtk_types::CustodianClass::Sc1
+    );
+    assert!(!statement.attested);
+    let published = Some(statement.digest().unwrap());
     let args = params(&[
         ("iss", text("remote-issuer")),
         ("aud", text("remote-audience")),
@@ -3454,7 +3611,29 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
             env.now(),
         )))
     };
-    let GateAnswer::Use(answer) = client.call(&make()).await.unwrap() else {
+    // SC-1 is withheld from a caller on the custodian's own machine, from one that has not read
+    // the statement in KT, and from one that read another statement there.
+    let same = from(b"the custodian's");
+    let (_, seen) = same.call(GateCall::Conformance, published).await.unwrap();
+    assert!(!seen.separate);
+    for (caller, published) in [
+        (&same, published),
+        (&client, None),
+        (&client, Some([9; 32])),
+    ] {
+        let (answer, _) = caller.call(make(), published).await.unwrap();
+        assert_eq!(
+            answer,
+            GateAnswer::Refused(rtk_types::Outcome::UnsupportedForRecipient)
+        );
+        // What it holds can be read all the same.
+        let (answer, _) = caller
+            .call(GateCall::Explain { handle: p.handle }, published)
+            .await
+            .unwrap();
+        assert!(matches!(answer, GateAnswer::Explained(_)), "{answer:?}");
+    }
+    let (GateAnswer::Use(answer), _) = client.call(make(), published).await.unwrap() else {
         panic!("typed use")
     };
     let result: serde_json::Value = serde_json::from_slice(&done(&answer)).unwrap();
@@ -3479,9 +3658,10 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
         &client_identity,
         pins(),
         wrong,
+        machine(b"the agent's"),
     )
     .unwrap();
-    assert!(wrong.call(&make()).await.is_err());
+    assert!(wrong.call(make(), published).await.is_err());
     assert_eq!(
         custodian
             .explain(p.handle)
@@ -3546,7 +3726,7 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
         Some(b"{}"),
         env.now(),
     )));
-    let GateAnswer::Use(answer) = client.call(&call).await.unwrap() else {
+    let (GateAnswer::Use(answer), _) = client.call(call, published).await.unwrap() else {
         panic!("charged remote answer");
     };
     let projection = rtk_custodian::adapter::harness::compiled("webhook-verify")
@@ -3563,6 +3743,54 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
     no_value(&answer, &mac);
     let _ = stop.send(());
     task.await.unwrap().unwrap();
+}
+
+/// §7.11 zero-trust table ("breached gate"): a custodian served to another machine seals to nobody
+/// but itself on its client's word, also one without a conformance record, which states SC-3.
+#[tokio::test]
+async fn a_custodian_served_to_another_machine_lets_no_value_out() {
+    use rtk_custodian::protocol::IngestAnswer;
+    use rtk_net::tls::{SpkiPin, TrustRoots};
+    let (env, other) = (Env::new(), Env::new());
+    let mut config = env.config();
+    config.reviewed_adapters.insert(reviewed("jwt"));
+    config.conformance.facts.claimed = rtk_types::CustodianClass::Sc3;
+    let custodian = Custodian::open(config).await.unwrap();
+    let other = Custodian::open(other.config()).await.unwrap();
+    let creator = Creator::new(1);
+    let named = other.identity().custodian_key;
+    let generated = async || {
+        let policy = policy(
+            &creator,
+            named,
+            SecretKind::SigningKey,
+            vec![remote_signing()],
+            None,
+            env.now(),
+        );
+        let origin = rtk_proto::IngestOrigin::Generate;
+        let request = creator.request(&policy, origin, named, 0, env.now());
+        let spec = rtk_custodian::protocol::GenerateSpec::Ed25519SigningKey;
+        custodian.generate(&creator.context(), request, spec).await
+    };
+    let before = generated().await;
+    assert!(matches!(before, IngestAnswer::Sealed { .. }), "{before:?}");
+    let (identity, certificate) = client_identity();
+    rtk_custodian::remote::serve_remote(
+        custodian.clone(),
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        identity,
+        TrustRoots::Private(vec![certificate.clone()]),
+        vec![SpkiPin::from_certificate(&certificate).unwrap()],
+        |name| rtk_identity::HostMark::new(name, None, None),
+        async {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        generated().await,
+        IngestAnswer::Refused(rtk_types::Outcome::CapabilityAbsent)
+    );
 }
 
 /// The V client accepts only signatures over the exact current-epoch request and lets
@@ -4426,9 +4654,9 @@ async fn ssh_proxy_authenticates_to_a_pinned_host_without_an_agent_socket() {
         async fn auth_publickey(
             &mut self,
             user: &str,
-            key: &russh::keys::PublicKey,
+            key: russh::server::VerifiedPublicKey<'_>,
         ) -> Result<Auth, Self::Error> {
-            Ok(if user == "git" && key == &self.client {
+            Ok(if user == "git" && key.public_key == &self.client {
                 Auth::Accept
             } else {
                 Auth::reject()
@@ -4664,9 +4892,12 @@ async fn a_tier_l_ssh_use_checks_stderr_and_the_output_of_a_failed_command() {
         async fn auth_publickey(
             &mut self,
             user: &str,
-            key: &russh::keys::PublicKey,
+            key: russh::server::VerifiedPublicKey<'_>,
         ) -> Result<Auth, Self::Error> {
-            self.user = self.clients.iter().position(|client| client == key);
+            self.user = self
+                .clients
+                .iter()
+                .position(|client| client == key.public_key);
             Ok(if user == "git" && self.user.is_some() {
                 Auth::Accept
             } else {
@@ -4849,6 +5080,7 @@ async fn a_tier_l_ssh_use_checks_stderr_and_the_output_of_a_failed_command() {
 #[cfg(feature = "adapter-postgres")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn postgres_sasl_authenticates_against_postgres_18_and_never_returns_a_password() {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let mut pg = rtk_testkit::PgCluster::start().await.unwrap();
     let password = data_encoding::HEXLOWER.encode(&random32());
@@ -4865,6 +5097,7 @@ async fn postgres_sasl_authenticates_against_postgres_18_and_never_returns_a_pas
     let data_dir = pg.primary().data_dir().to_path_buf();
     std::fs::write(data_dir.join("custodian.crt"), cert.cert_pem()).unwrap();
     std::fs::write(data_dir.join("custodian.key"), cert.key_pem()).unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(
         data_dir.join("custodian.key"),
         std::fs::Permissions::from_mode(0o600),
@@ -5706,6 +5939,21 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
         );
         no_value(&used, token.as_bytes());
         assert_eq!(issuer.seen().len(), 1);
+        // §7.11 closure semantics: the minted token's closure stays open, and the issuing
+        // credential shows its authority possibly live, until the token expires at the issuer.
+        let possibly_live = |c: Custodian| async move {
+            c.explain(p.handle)
+                .await
+                .unwrap()
+                .handle
+                .labels()
+                .contains(&rtk_secrets::labels::AUTHORITY_POSSIBLY_LIVE.to_owned())
+        };
+        if profile == "gcp" {
+            assert!(possibly_live(c.clone()).await);
+            env.clock.advance(rtk_types::DurationMs::from_secs(3600));
+            assert!(!possibly_live(c.clone()).await, "expired at the issuer");
+        }
         gate.close().await;
         if profile == "azure" {
             drop(c);
@@ -6120,7 +6368,9 @@ async fn cancelled_use_finishes_its_commit_and_replays_without_reexecution() {
     let UseEffect::Journaled { attempt_id, .. } = eff else {
         unreachable!()
     };
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    // A test wait, not a product deadline: the cancelled use's own commit must land, however
+    // long a loaded host takes to retry the SQLite writer it was held off.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             if custodian
                 .ledger(p.handle, 0)

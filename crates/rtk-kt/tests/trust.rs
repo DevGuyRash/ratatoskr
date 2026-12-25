@@ -92,8 +92,8 @@ fn update(version: u64, origin: &str) -> ReleaseUpdate {
     let (checkpoint, inclusion_proof) = logged(leaf.clone(), origin, now(), &[1, 2]);
     ReleaseUpdate {
         signatures: vec![
-            sign_release(&signer(80, KeyClass::ReleaseSigner), &artifact).unwrap(),
-            sign_release(&signer(81, KeyClass::ReleaseSigner), &artifact).unwrap(),
+            sign_release(&signer(80, KeyClass::ReleaseSigner), origin, 0, &artifact).unwrap(),
+            sign_release(&signer(81, KeyClass::ReleaseSigner), origin, 0, &artifact).unwrap(),
         ],
         artifact,
         log_leaf: leaf,
@@ -122,6 +122,10 @@ fn verify(update: &ReleaseUpdate, installed: u64) -> Result<(), KtError> {
 fn release_update_checks_threshold_exact_artifact_pinned_log_and_downgrade() {
     let mut offered = update(1, "release.test/log");
     verify(&offered, 0).unwrap();
+    // The same signed package logged in another line, by an operator who holds both logs.
+    offered.signatures = update(1, "gateway.test/log").signatures;
+    assert_eq!(verify(&offered, 0), Err(KtError::ReleaseSignatureInvalid));
+    offered = update(1, "release.test/log");
     offered.signatures.pop();
     assert_eq!(verify(&offered, 0), Err(KtError::ReleaseSignatureInvalid));
     offered = update(1, "release.test/log");
@@ -138,8 +142,22 @@ fn release_update_checks_threshold_exact_artifact_pinned_log_and_downgrade() {
         to_version: 3,
         digest: target.digest,
         signatures: vec![
-            sign_downgrade(&signer(80, KeyClass::ReleaseSigner), 5, &target).unwrap(),
-            sign_downgrade(&signer(81, KeyClass::ReleaseSigner), 5, &target).unwrap(),
+            sign_downgrade(
+                &signer(80, KeyClass::ReleaseSigner),
+                "release.test/log",
+                0,
+                5,
+                &target,
+            )
+            .unwrap(),
+            sign_downgrade(
+                &signer(81, KeyClass::ReleaseSigner),
+                "release.test/log",
+                0,
+                5,
+                &target,
+            )
+            .unwrap(),
         ],
     });
     assert_eq!(verify(&offered, 5), Err(KtError::ReleaseRollbackRefused));
@@ -149,8 +167,22 @@ fn release_update_checks_threshold_exact_artifact_pinned_log_and_downgrade() {
         to_version: 1,
         digest: target.digest,
         signatures: vec![
-            sign_downgrade(&signer(80, KeyClass::ReleaseSigner), 5, &target).unwrap(),
-            sign_downgrade(&signer(81, KeyClass::ReleaseSigner), 5, &target).unwrap(),
+            sign_downgrade(
+                &signer(80, KeyClass::ReleaseSigner),
+                "release.test/log",
+                0,
+                5,
+                &target,
+            )
+            .unwrap(),
+            sign_downgrade(
+                &signer(81, KeyClass::ReleaseSigner),
+                "release.test/log",
+                0,
+                5,
+                &target,
+            )
+            .unwrap(),
         ],
     });
     verify(&offered, 5).unwrap();
@@ -163,7 +195,15 @@ fn release_update_checks_threshold_exact_artifact_pinned_log_and_downgrade() {
     )
     .unwrap();
     assert!(verify(&forged, 5).is_err());
-    assert!(sign_release(&signer(80, KeyClass::Witness), &target).is_err());
+    assert!(
+        sign_release(
+            &signer(80, KeyClass::Witness),
+            "release.test/log",
+            0,
+            &target
+        )
+        .is_err()
+    );
     assert!(ReleaseSignerSet::new(release_set().keys, 0).is_err());
 }
 
@@ -246,6 +286,7 @@ fn listings_use_a_distinct_domain_and_lapse_even_at_a_fresh_head() {
     assert!(
         release_set()
             .verify_release(
+                "release.test/log",
                 &ReleaseArtifact {
                     version: 0,
                     digest: listing.digest().unwrap()
@@ -420,6 +461,53 @@ fn policy_cannot_bypass_the_witness_floor_at_use_time() {
     );
 }
 
+/// §7.6: a log its own members operate has no independent witness. Its operator's cosignature dates
+/// a head, so an old one shown again goes stale, and counts for nothing else.
+#[test]
+fn a_member_operated_log_is_dated_by_its_operator_and_never_counts_as_witnessed() {
+    let policy = WitnessPolicy::member_operated(record(90)).unwrap();
+    let hour = DurationMs::from_hours(1);
+    let eval = |signers: &[u8], at| {
+        let (note, _) = logged(vec![1], "release.test/log", now(), signers);
+        let count = policy.count_independent(&note, at, hour);
+        assert_eq!(count, 0, "an operator is no independent witness");
+        evaluate_freshness(
+            &note,
+            None,
+            &[],
+            &policy,
+            at,
+            hour,
+            "release.test/log",
+            &log_key().public_key(),
+        )
+    };
+    let fresh = |result: Result<KtFreshness, KtError>| matches!(result, Ok(KtFreshness::Fresh(_)));
+    assert!(fresh(eval(&[90], now())));
+    let replayed = now().saturating_add(DurationMs::from_mins(61));
+    assert!(!fresh(eval(&[90], replayed)));
+    // Without the operator's signature nothing dates it, whoever else signed.
+    assert!(!fresh(eval(&[], now())));
+    assert!(!fresh(eval(&[1, 2, 3], now())));
+
+    // What needs a quorum never takes such a policy.
+    assert!(policy.validate_log().is_ok());
+    let quorum = Err(KtError::Bound(rtk_types::Param::KtWitnessK));
+    assert_eq!(policy.validate(), quorum);
+    let release = verify_release_update(
+        &update(2, "release.test/log"),
+        1,
+        &release_set(),
+        &policy,
+        None,
+        now(),
+        hour,
+        "release.test/log",
+        &log_key().public_key(),
+    );
+    assert_eq!(release, quorum);
+}
+
 #[test]
 fn witness_policy_rejects_incomplete_host_facts_at_use_time() {
     let (note, _) = logged(vec![1], "release.test/log", now(), &[1, 2, 3]);
@@ -501,7 +589,7 @@ fn freshness_pins_the_log_enforces_bounds_and_expires_with_actual_signatures() {
     assert_eq!(KtError::VerificationStale.to_string(), "verification-stale");
     assert_eq!(
         KtError::VerificationStale.outcome().to_string(),
-        "policy-denied"
+        "verification-stale"
     );
     assert!(matches!(
         eval(
@@ -1560,14 +1648,25 @@ fn broker_evidence_binds_generation_signature_and_the_ceremony_decision() {
         })
     );
     other.generation = Generation(4);
-    let different_generation = Signed::sign(other, &broker).unwrap();
+    let reassigned = Signed::sign(other, &broker).unwrap();
     assert!(
-        ContradictionEvidence::broker_sequences(
-            &left,
-            &different_generation,
-            &broker.verifying_key()
-        )
-        .is_err()
+        ContradictionEvidence::broker_sequences(&left, &reassigned, &broker.verifying_key())
+            .is_ok(),
+        "a restored broker that gives a position out again conflicts as well"
+    );
+    let mut again = left.statement.clone();
+    again.wake_granted = WakeLevel::Normal;
+    again.generation = Generation(4);
+    let mut redated = again.clone();
+    redated.delivered_at = now().saturating_add(DurationMs::from_mins(1));
+    let [again, redated] = [again, redated].map(|item| Signed::sign(item, &broker).unwrap());
+    assert!(
+        ContradictionEvidence::broker_sequences(&left, &again, &broker.verifying_key()).is_err(),
+        "one item delivered twice is no conflict"
+    );
+    assert!(
+        ContradictionEvidence::broker_sequences(&left, &redated, &broker.verifying_key()).is_ok(),
+        "another time for the same header is another history"
     );
     let mut forged = right.clone();
     forged.statement.seq = Seq(4);

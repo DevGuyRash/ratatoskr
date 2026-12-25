@@ -5,14 +5,9 @@ use crate::{Compose, OutboxId, Result, SdkError};
 use rtk_delivery::{SummaryMembership, SummaryProducer, TaintLineage};
 use rtk_proto::{ControlPayload, HeaderBurnClass, Payload};
 use rtk_types::{MessageRef, Outcome, SpaceId, ThreadId};
-use serde::{Deserialize, Serialize};
 
-pub const CONTROL: &str = "rtk-sdk.summary";
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SummaryContent {
-    pub text: String,
-    pub lineage: TaintLineage,
-}
+pub use rtk_delivery::{SUMMARY_CONTROL as CONTROL, SummaryContent};
+
 impl Endpoint {
     /// Seal an endpoint-produced summary with verified source lineage and the strictest source retention (§6.6).
     pub async fn summarize(
@@ -70,14 +65,15 @@ impl Endpoint {
                 SummaryProducer::MemberAgent,
                 record.policy.policy.confidentiality,
             )?;
-            let (triggers, retention) = rtk_retention::derivatives::inherit(&classes, ctx.now)?;
+            let at = rtk_retention::derivatives::made_at(&classes, ctx.now);
+            let (triggers, retention) = rtk_retention::derivatives::inherit(&classes, at)?;
             lineage.burn = triggers.clone();
             lineage.retention = retention;
             let burn = HeaderBurnClass {
                 triggers,
                 hide_until_floor: false,
             };
-            rtk_retention::policy::check_send(&record.policy.envelope()?, &burn, ctx.now)?;
+            rtk_retention::policy::check_send(&record.policy.envelope()?, &burn, at)?;
             let mut compose = Compose::new(
                 space,
                 thread,
@@ -89,7 +85,7 @@ impl Endpoint {
             // The outbox expands the authenticated lineage of these actual inputs. Inherited
             // foreign references describe an earlier export, not a new cross-space read.
             compose.derived_from = selected;
-            compose.burn = Some(burn);
+            compose.inherit(burn);
             crate::outbox::queue(ctx, compose)
         })
         .await

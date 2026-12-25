@@ -39,6 +39,7 @@ fn classes() -> ClassReport {
         controller: "CC-3".parse().expect("class"),
         delegate: "D2".parse().expect("class"),
         basis: ClassBasis::Declared,
+        s2_guidance: None,
         unavailable: Vec::new(),
     }
 }
@@ -72,6 +73,7 @@ async fn local_api(
         state_dir: directory.to_owned(),
         embedded_broker: false,
         gateway: Default::default(),
+        delegates: Default::default(),
         join_driver: Default::default(),
         changes,
         tokens: tokens.clone(),
@@ -185,7 +187,7 @@ async fn register_and_governance_reads_cross_the_local_api() {
     let consent = client
         .call::<ops::ConsentList>(
             &ConsentRequest {
-                principal: endpoint.principal(),
+                principal: Some(endpoint.principal()),
                 space: Some(space),
             },
             Duration::from_secs(15),

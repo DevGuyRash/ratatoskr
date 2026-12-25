@@ -2,6 +2,33 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 
+/// SHA-256 of a file as large as an executable, read in pieces.
+pub(crate) fn file_digest(mut file: std::fs::File) -> Result<[u8; 32]> {
+    use std::io::Read;
+    let mut hash = rtk_crypto::Sha256Stream::new();
+    let mut piece = vec![0; 1024 * 1024];
+    loop {
+        match file.read(&mut piece)? {
+            0 => return Ok(hash.finish()),
+            read => hash.update(&piece[..read]),
+        }
+    }
+}
+
+/// Winsock loads providers under SystemRoot. Role scratch directories
+/// need a writable temporary root after clearing the rest of the environment.
+pub fn child_environment() -> impl Iterator<Item = (&'static str, OsString)> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("SystemRoot")
+            .map(|root| ("SystemRoot", root))
+            .into_iter()
+            .chain([("TMP", std::env::temp_dir().into_os_string())])
+    }
+    #[cfg(not(windows))]
+    std::iter::empty()
+}
+
 /// Closed platform names prevent unit-name, command and role-identity injection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -13,8 +40,21 @@ pub enum BridgePlatform {
     Sms,
     Teams,
     Voice,
+    Matrix,
+    Telegram,
 }
 impl BridgePlatform {
+    pub const ALL: [Self; 9] = [
+        Self::Email,
+        Self::Slack,
+        Self::Github,
+        Self::Discord,
+        Self::Sms,
+        Self::Teams,
+        Self::Voice,
+        Self::Matrix,
+        Self::Telegram,
+    ];
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Email => "email",
@@ -24,6 +64,8 @@ impl BridgePlatform {
             Self::Sms => "sms",
             Self::Teams => "teams",
             Self::Voice => "voice",
+            Self::Matrix => "matrix",
+            Self::Telegram => "telegram",
         }
     }
 }
@@ -80,6 +122,8 @@ impl ProcessRole {
                     "sms" => BridgePlatform::Sms,
                     "teams" => BridgePlatform::Teams,
                     "voice" => BridgePlatform::Voice,
+                    "matrix" => BridgePlatform::Matrix,
+                    "telegram" => BridgePlatform::Telegram,
                     _ => return Err(Error::malformed("bridge platform")),
                 };
                 Ok(Self::Bridge(platform))
@@ -98,6 +142,18 @@ pub fn prepare_managed_child(expected_parent: u32) -> Result<()> {
         return Err(Error::absent("managed parent exited before child entry"));
     }
     Ok(())
+}
+
+/// An installed custodian's process starts under systemd, not under a parent that prepared it:
+/// no core dump of it is written, and no process of its own user can trace it or read its memory.
+#[cfg(target_os = "linux")]
+pub fn prepare_service() -> Result<()> {
+    use nix::sys::{
+        prctl,
+        resource::{Resource, setrlimit},
+    };
+    setrlimit(Resource::RLIMIT_CORE, 0, 0).map_err(|_| Error::absent("core dump suppression"))?;
+    prctl::set_dumpable(false).map_err(|_| Error::absent("process inspection suppression"))
 }
 
 /// Called only in a fresh binary entry, before a runtime or key loading. Both role and sandbox

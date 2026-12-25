@@ -17,8 +17,8 @@
 #![forbid(unsafe_code)]
 
 use rtk_types::{
-    DurationMs, Generation, HasOutcome, HeaderDigest, Outcome, PrincipalId, Seq, SpaceId,
-    Timestamp, WakeLevel, WakeReason,
+    DurationMs, Generation, HasOutcome, HeaderDigest, MessageRef, Outcome, PrincipalId, Seq,
+    SpaceId, Timestamp, WakeLevel, WakeReason,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
@@ -537,6 +537,41 @@ impl WakeCoalescer {
     }
 }
 
+/// The highest wake a recipient's quiet hours let through at `now` (§11.2).
+pub fn quiet_hours_ceiling(hours: Option<&rtk_types::QuietHours>, now: Timestamp) -> WakeLevel {
+    let Some(hours) = hours else {
+        return WakeLevel::Interrupt;
+    };
+    let day = i64::from(rtk_types::QuietHours::DAY);
+    let minute = i64::try_from(now.as_millis() / 60_000 % u64::from(rtk_types::QuietHours::DAY))
+        .unwrap_or(0)
+        .saturating_add(i64::from(hours.utc_offset_minutes))
+        .rem_euclid(day);
+    let (from, until) = (i64::from(hours.from_minute), i64::from(hours.until_minute));
+    let quiet = if from < until {
+        (from..until).contains(&minute)
+    } else {
+        minute >= from || minute < until
+    };
+    if quiet {
+        hours.ceiling
+    } else {
+        WakeLevel::Interrupt
+    }
+}
+
+/// Whether `new` lets no wake through that `old` held back, at any minute of the day. Anything
+/// else loosens who may wake a principal (§12.9).
+pub fn quiet_hours_tighten(
+    old: Option<&rtk_types::QuietHours>,
+    new: Option<&rtk_types::QuietHours>,
+) -> bool {
+    (0..u64::from(rtk_types::QuietHours::DAY)).all(|minute| {
+        let at = Timestamp::from_millis(minute * 60_000);
+        quiet_hours_ceiling(new, at) <= quiet_hours_ceiling(old, at)
+    })
+}
+
 /// Named broker grant inputs. Consent and quiet hours are evaluated separately for each target.
 pub struct WakeGrantInput<'a> {
     pub now: Timestamp,
@@ -984,7 +1019,7 @@ impl ActivationLimiter {
 }
 
 /// Quorum-wake state: k distinct principals over receipts and claims.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuorumWake {
     required: usize,
     participants: BTreeSet<PrincipalId>,
@@ -1022,6 +1057,11 @@ impl QuorumWake {
             deadline,
             terminal: None,
         })
+    }
+
+    /// The participants counted so far.
+    pub fn arrived(&self) -> &BTreeSet<PrincipalId> {
+        &self.arrived
     }
 
     /// Records a receipt before the deadline. Unknown principals and terminal records do not count.
@@ -1214,6 +1254,46 @@ fn find_path(
     None
 }
 
+/// Depth for display and automatic reply decisions (§6.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplyDepth {
+    pub depth: u32,
+    pub verified: bool,
+}
+
+/// A held ancestor supplies its authenticated reference and its own reply target.
+/// A missing ancestor leaves only the sender's claim. A bounded walk of a long
+/// intact chain retains its lower bound without claiming an exact depth.
+pub fn reply_depth<E>(
+    claimed: u32,
+    mut parent: Option<MessageRef>,
+    mut lookup: impl FnMut(MessageRef) -> Result<Option<(MessageRef, Option<MessageRef>)>, E>,
+) -> Result<ReplyDepth, E> {
+    let mut depth = 0;
+    while let Some(target) = parent {
+        depth += 1;
+        if depth > 64 {
+            return Ok(ReplyDepth {
+                depth: claimed.max(depth),
+                verified: false,
+            });
+        }
+        match lookup(target)? {
+            Some((held, next)) if held == target => parent = next,
+            _ => {
+                return Ok(ReplyDepth {
+                    depth: claimed,
+                    verified: false,
+                });
+            }
+        }
+    }
+    Ok(ReplyDepth {
+        depth: claimed.max(depth),
+        verified: true,
+    })
+}
+
 /// The SDK derives reply depth from held ancestors (§6.7), then calls this guard before sending
 /// an automatic reply. Reaching the cap asks a controller; it does not discard the incoming text.
 pub fn check_auto_reply_depth(
@@ -1299,6 +1379,42 @@ impl MentionStatus {
             Self::Notified => None,
             Self::ValidNotDelivered => Some(Outcome::ValidNotDelivered),
             Self::NotNotified => Some(Outcome::NotNotifiedRecipientPolicy),
+        }
+    }
+}
+
+/// What a mention resolves to for the mentioner (§6.8, Appendix C). Every failure cause
+/// (not in the roster, out of scope, the target's consent, a flood limit) is the one uniform
+/// `mention-unresolved`; a roster member who does not follow the thread is `valid, not
+/// delivered`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MentionResult {
+    /// Valid: the target is in the roster at this epoch and its endpoint reported nothing else.
+    Valid,
+    /// `valid, not delivered`: a roster member not subscribed to the thread; the mentioner may
+    /// offer it a subscription request.
+    ValidNotDelivered,
+    /// `mention-unresolved`: plain text that never notifies and never admits.
+    Unresolved,
+}
+
+impl MentionResult {
+    /// The typed outcome the mentioner is shown, if any.
+    pub fn outcome(self) -> Option<Outcome> {
+        match self {
+            MentionResult::Valid => None,
+            MentionResult::ValidNotDelivered => Some(Outcome::ValidNotDelivered),
+            MentionResult::Unresolved => Some(Outcome::MentionUnresolved),
+        }
+    }
+}
+
+impl From<MentionStatus> for MentionResult {
+    fn from(status: MentionStatus) -> Self {
+        match status {
+            MentionStatus::Notified => Self::Valid,
+            MentionStatus::ValidNotDelivered => Self::ValidNotDelivered,
+            MentionStatus::NotNotified => Self::Unresolved,
         }
     }
 }

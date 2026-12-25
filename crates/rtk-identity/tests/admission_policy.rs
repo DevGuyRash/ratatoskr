@@ -34,6 +34,7 @@ fn admission_fixture() -> (AdmissionRequest, EndpointAdmissionPolicy, SigningKey
             key_package_ref: package,
             inviter_principal: claim.committer_principal,
             expiry: Timestamp::from_millis(1000),
+            redemption: None,
         },
         &candidate,
     )
@@ -78,6 +79,7 @@ fn admission_fixture() -> (AdmissionRequest, EndpointAdmissionPolicy, SigningKey
             )
             .unwrap(),
         ),
+        sequenced_at: Timestamp::from_millis(2),
         certificate,
     };
     (request, policy, committer)

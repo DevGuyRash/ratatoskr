@@ -28,10 +28,10 @@ fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn c_abi_bootstraps_a_standalone_endpoint_from_a_state_directory() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let path = dir.path().to_str().unwrap().as_bytes().to_vec();
     // SAFETY: `path` is initialized, immutable and live for the synchronous call.
     let configuration = success(unsafe { rtk_endpoint_open(path.as_ptr(), path.len()) });
@@ -73,7 +73,7 @@ fn c_abi_bootstraps_a_standalone_endpoint_from_a_state_directory() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn c_abi_refuses_invalid_wss_provisioning() {
     let ca = rtk_testkit::TestCa::new();
@@ -86,12 +86,16 @@ fn c_abi_refuses_invalid_wss_provisioning() {
     // SAFETY: `bytes` owns initialized immutable JSON bytes throughout the call.
     let connector = success(unsafe { rtk_connector_wss(bytes.as_ptr(), bytes.len()) });
     success(rtk_free(connector));
+    // A public broker needs neither: the public CAs vouch for it, at its name's public addresses.
+    let public = json!({ "endpoint": "wss://broker.example/v1/ws", "ca": [], "addresses": [] });
+    let bytes = serde_json::to_vec(&public).unwrap();
+    // SAFETY: `bytes` owns initialized immutable JSON bytes throughout the call.
+    let connector = success(unsafe { rtk_connector_wss(bytes.as_ptr(), bytes.len()) });
+    success(rtk_free(connector));
     for (field, invalid) in [
         ("endpoint", json!("https://127.0.0.1:443/v1/ws")),
         ("endpoint", json!("wss://127.0.0.1:443/other")),
-        ("addresses", json!([])),
         ("addresses", json!(vec!["127.0.0.1"; 17])),
-        ("ca", json!([])),
         ("ca", json!(vec![0; 64 * 1024 + 1])),
         ("ca", json!(["byte"])),
         ("unknown", json!(true)),
@@ -492,7 +496,7 @@ fn concurrent_client_calls_report_overloaded_while_one_operation_is_admitted() {
 #[test]
 fn fresh_device_enrolls_through_handles_and_reopens_its_real_sqlite_store() {
     let pki = common::system_pki();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let path = dir.path().join("endpoint.db");
     let keys = Arc::new(MemoryKeyStore::new());
     let config = prepare(
@@ -743,6 +747,7 @@ fn sdk_refusals_and_secret_handle_projection_survive_the_boundary() {
                 envelope,
             }],
             policy: vec![41, 42, 43],
+            authority: None,
         };
         let id = alice
             .endpoint

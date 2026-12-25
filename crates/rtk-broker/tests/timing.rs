@@ -1,7 +1,8 @@
 //! Uniform not-found timing (LINK-13.4-UNIFORM-NOTFOUND, §13.9): private and unknown cursor
-//! reads retain the interleaved two-sample KS probe. HTTPS lookups use completion barriers and
-//! controlled Tokio time: an expired lookup costs five milliseconds, an unknown lookup none,
-//! yet neither reply may escape before the same response boundary. Real TLS, storage and I/O
+//! reads are timed in pairs of random order and compared by how often chance alone, the same pairs
+//! with their halves swapped at random, sets them as far apart. HTTPS lookups use completion
+//! barriers and controlled Tokio time: an expired lookup costs five milliseconds, an unknown lookup
+//! none, yet neither reply may escape before the same response boundary. Real TLS, storage and I/O
 //! are still exercised; host scheduling and TLS handshakes do not affect the controlled clock.
 
 mod common;
@@ -13,11 +14,13 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use rtk_broker::config::{Rate, RateLimits};
-use rtk_broker::{LinkRequest, LinkResponse, LinkService};
+use rtk_broker::{LinkAnswer, LinkRequest, LinkService};
 use rtk_proto::{CursorRead, Frame};
 use rtk_types::{Outcome, Seq, SpaceId};
 
 const SAMPLES: usize = 60;
+/// How often the pairs are swapped at random to see what chance does.
+const SHUFFLES: usize = 9_999;
 
 /// The two-sample Kolmogorov-Smirnov statistic: the largest gap between the samples'
 /// empirical distribution functions.
@@ -41,14 +44,38 @@ fn ks_statistic(a: &[Duration], b: &[Duration]) -> f64 {
     gap
 }
 
-/// Assert two samples of `SAMPLES` each are not separated at the 0.1% level.
+/// How likely pairs whose order was drawn at random are to lie at least as far apart as `a` and `b`
+/// if it does not matter which half is which. The limit of a KS table asks for independent samples.
+/// Taken in a fixed order on a shared machine they were none: equal lookups seemed apart in 28 of 800
+/// comparisons, not in one. This holds whatever the machine does, because only the drawn order
+/// decides.
+fn chance(a: &[Duration], b: &[Duration]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let observed = ks_statistic(a, b);
+    let as_far = (0..SHUFFLES)
+        .filter(|_| {
+            let (a, b): (Vec<_>, Vec<_>) = a
+                .iter()
+                .zip(b)
+                .map(|(a, b)| if coin() { (*b, *a) } else { (*a, *b) })
+                .unzip();
+            ks_statistic(&a, &b) >= observed
+        })
+        .count();
+    (as_far + 1) as f64 / (SHUFFLES + 1) as f64
+}
+
+fn coin() -> bool {
+    random16()[0] & 1 == 1
+}
+
+/// Assert that two samples taken in pairs of random order are not separated at the 0.1% level.
 fn inseparable(what: &str, a: &[Duration], b: &[Duration]) {
-    let n = SAMPLES as f64;
-    let critical = (-(0.001f64 / 2.0).ln() / 2.0).sqrt() * (2.0 / n).sqrt();
-    let statistic = ks_statistic(a, b);
+    let (statistic, chance) = (ks_statistic(a, b), chance(a, b));
+    println!("{what}: D = {statistic:.3}, by chance {chance:.4}");
     assert!(
-        statistic < critical,
-        "{what}: the timings separate (D = {statistic:.3} >= {critical:.3})"
+        chance > 0.001,
+        "{what}: the timings separate (D = {statistic:.3}, by chance {chance:.4})"
     );
 }
 
@@ -60,17 +87,14 @@ struct Expiring {
 }
 
 impl LinkService for Expiring {
-    fn serve(
-        &self,
-        request: LinkRequest,
-    ) -> Pin<Box<dyn Future<Output = Option<LinkResponse>> + Send + '_>> {
+    fn serve(&self, request: LinkRequest) -> Pin<Box<dyn Future<Output = LinkAnswer> + Send + '_>> {
         Box::pin(async move {
             self.entered.notify_one();
             if request.id == "expired" {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             self.finished.notify_one();
-            None
+            LinkAnswer::NotFound
         })
     }
 }
@@ -98,10 +122,12 @@ async fn measure(env: Env) {
 
     let mut wss = [Vec::new(), Vec::new()];
     for _ in 0..SAMPLES {
-        for (class, space) in [private, SpaceId::from_bytes(random16())]
-            .into_iter()
-            .enumerate()
-        {
+        // Keep the sample index of each class fixed: it names the pair.
+        let mut requests = [(0, private), (1, SpaceId::from_bytes(random16()))];
+        if coin() {
+            requests.reverse();
+        }
+        for (class, space) in requests {
             let read = CursorRead {
                 space,
                 after: Seq(0),
@@ -115,7 +141,7 @@ async fn measure(env: Env) {
             assert_eq!(refused(&reply), Outcome::NotFound);
         }
     }
-    inseparable("a cursor read", &wss[0], &wss[1]);
+    inseparable(&format!("{:?} cursor read", env.backend), &wss[0], &wss[1]);
 
     let https = Https::new(broker.addr, &env.ca);
     rtk_testkit::with_paused_time(async {
@@ -164,8 +190,43 @@ async fn measure(env: Env) {
     broker.stop().await;
 }
 
+/// Time refusals whose lookups keep the runtime busy for two lengths 0.3 ms apart, each held by
+/// `hold` until 25 ms after its request.
+async fn held<F: Future<Output = ()>>(
+    hold: impl Fn(tokio::time::Instant) -> F,
+) -> [Vec<Duration>; 2] {
+    let mut samples = [Vec::new(), Vec::new()];
+    for _ in 0..SAMPLES {
+        let first = usize::from(coin());
+        for class in [first, 1 - first] {
+            let work = Duration::from_micros(100 + 300 * class as u64);
+            let started = tokio::time::Instant::now();
+            while started.elapsed() < work {
+                std::hint::spin_loop();
+            }
+            hold(started + Duration::from_millis(25)).await;
+            samples[class].push(started.elapsed());
+        }
+    }
+    samples
+}
+
+/// The wait itself hides how long the lookup before it took, whatever the store.
+async fn the_wait_hides_the_length_of_a_lookup() {
+    let [short, long] = held(tokio::time::sleep_until).await;
+    // For the record only: a timer alone lets the length through by its phase.
+    println!(
+        "timer alone: D = {:.3}, by chance {:.4}",
+        ks_statistic(&short, &long),
+        chance(&short, &long)
+    );
+    let [short, long] = held(rtk_broker::hold_refusal).await;
+    inseparable("held refusal", &short, &long);
+}
+
 #[tokio::test]
 async fn private_and_unknown_identifiers_take_the_same_time() {
+    the_wait_hides_the_length_of_a_lookup().await;
     for backend in [Backend::Sqlite, Backend::Postgres] {
         if let Some(env) = Env::new(backend).await {
             measure(env).await;

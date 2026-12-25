@@ -1,0 +1,798 @@
+//! How a secret this principal gave ends, and how the end of a secret somebody gave reaches the
+//! custodian here (PRD §7.11 "Revoke and burn", "rotate", §3.9, §8.5).
+//!
+//! Whether a secret still stands is [`rtk_sdk::SecretStanding`]'s to say, from what every member
+//! records of the space. This module does the rest:
+//!
+//! - **The creator's end** is a file of its own ([`secret_state::End`]), written first under the
+//!   handle's lock. Then the custodian here stops, and the space's journal is asked to carry the
+//!   end until it answers with a position, or that nobody of this principal is in the space. What
+//!   this device believes about the space never settles it. The space hears it from this device as
+//!   well, in a sealed word of the endpoint's own ([`rtk_sdk::Endpoint::vouch_for_secrets`]), so a
+//!   broker that leaves the entry out hides nothing.
+//! - **A rotation** ends the generation before it in the journal before the new one goes out
+//!   ([`deliver`]). A holder that is left out, or cannot read the new message, learns it there.
+//! - **The custodian** is brought into line every round ([`settle`]), so one restored from an
+//!   older backup is told again. Only its creator's end closes a handle there for good; every
+//!   other end deletes the envelope and leaves the handle open to a later generation.
+use crate::custody::CustodianPeer;
+use crate::endpoint::EndpointRuntime;
+use crate::ops::{DispatchContext, domain};
+use crate::secret_state::{self, End, Published, Record};
+use crate::{Error, Result};
+use rtk_custodian::protocol::{GateAnswer, GateCall};
+use rtk_sdk::{SecretEnd, SecretGift, SecretRevocationAck, SecretStanding};
+use rtk_types::{Generation, HasOutcome, Outcome, RequestId, SecretHandleId, SpaceId};
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+/// How long a use waits for the space's log to reach the feed that was just read.
+const CATCH_UP: Duration = Duration::from_secs(5);
+/// How long a revocation waits to be confirmed by the device that made the secret.
+const CONFIRMATION: Duration = Duration::from_secs(10);
+/// How long a sent secret waits for its place in the space.
+const ACCEPTANCE: Duration = Duration::from_secs(30);
+
+/// A stop between two steps, for the tests of what goes on after one.
+fn failpoint(name: &'static str) -> Result<()> {
+    rtk_env::failpoint!(name).map_err(|_| Error::refused(Outcome::Failed, name))
+}
+
+/// Whether `gift` stands. Where this device cannot tell, it reads the space's feed and gives the log
+/// a moment to follow.
+async fn standing(endpoint: &EndpointRuntime, gift: SecretGift) -> Result<SecretStanding> {
+    let sdk = endpoint.endpoint();
+    let known = sdk.secret_standing(gift).await.map_err(domain)?;
+    if known != SecretStanding::Unknown {
+        return Ok(known);
+    }
+    let mut changes = sdk.changes();
+    let client = endpoint.sequencer().await?;
+    client.refresh_authority().await.map_err(domain)?;
+    let deadline = tokio::time::Instant::now() + CATCH_UP;
+    loop {
+        let known = sdk.secret_standing(gift).await.map_err(domain)?;
+        if known != SecretStanding::Unknown
+            || !matches!(
+                tokio::time::timeout_at(deadline, changes.changed()).await,
+                Ok(Ok(()))
+            )
+        {
+            return Ok(known);
+        }
+    }
+}
+
+/// Refuse unless `gift` stands: `secret-use-denied` once it is over, `policy-input-stale` while
+/// that cannot be told.
+pub(crate) async fn require_standing(endpoint: &EndpointRuntime, gift: SecretGift) -> Result<()> {
+    match standing(endpoint, gift).await? {
+        SecretStanding::Stands { .. } => Ok(()),
+        SecretStanding::Unknown => {
+            let last = endpoint
+                .endpoint()
+                .secret_last_vouched(gift)
+                .await
+                .map_err(domain)?;
+            let word = match last {
+                _ if gift.creator == endpoint.principal() => String::new(),
+                Some(at) => format!(
+                    " Device {}, which gave it, said last at {} that it stands. That counts for three days: if they are over, that device has to be online again, with its clock right.",
+                    gift.device,
+                    at.rfc3339()
+                ),
+                None => format!(
+                    " Device {}, which gave it, has to be online and say that it stands.",
+                    gift.device
+                ),
+            };
+            Err(Error::Explained {
+                outcome: Outcome::PolicyInputStale,
+                reason: format!(
+                    "The secret may have ended, so it waits until this device has read everything in its space.{word}"
+                ),
+            })
+        }
+        SecretStanding::Ended(_) => Err(secret_state::over()),
+    }
+}
+
+/// What came of ending a secret: whether the custodian here was told, and the journal's answer.
+pub(crate) struct Ending {
+    pub stopped: Result<()>,
+    pub published: Result<Published>,
+}
+
+/// End the secret `handle` this principal created in `space`, everywhere and for good. The caller
+/// holds the handle's lock.
+pub(crate) async fn end(
+    context: &DispatchContext,
+    space: SpaceId,
+    handle: SecretHandleId,
+    burned: bool,
+) -> Result<Ending> {
+    let state = &context.state_dir;
+    let mut end = secret_state::load_end(state, handle)?.unwrap_or(End {
+        space,
+        burned,
+        published: None,
+    });
+    end.burned |= burned;
+    secret_state::save_end(state, handle, &end)?;
+    secret_state::remove_rotation(state, handle)?;
+    failpoint("secret.end.written")?;
+    let withdrawn = match context.endpoint() {
+        Ok(endpoint) => endpoint
+            .endpoint()
+            .withdraw_secret(space, handle, None)
+            .await
+            .map_err(domain),
+        Err(error) => Err(error),
+    };
+    let stopped = stop(context, handle, &end).await;
+    let published = publish(context, handle, &mut end).await;
+    context
+        .changes
+        .send_modify(|value| *value = value.wrapping_add(1));
+    withdrawn?;
+    Ok(Ending { stopped, published })
+}
+
+/// Have the custodian here perform no further use of a secret this principal ended.
+async fn stop(context: &DispatchContext, handle: SecretHandleId, end: &End) -> Result<()> {
+    let custodian = context
+        .custodian
+        .as_ref()
+        .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
+    tell(custodian, closing(handle, end.burned)).await
+}
+
+fn closing(handle: SecretHandleId, burned: bool) -> GateCall {
+    if burned {
+        GateCall::Burn { handle }
+    } else {
+        GateCall::Revoke { handle }
+    }
+}
+
+/// Tell the custodian of an end; one that holds nothing of it has nothing to do.
+pub(crate) async fn tell(custodian: &CustodianPeer, call: GateCall) -> Result<()> {
+    match custodian.gate(call).await? {
+        GateAnswer::Done | GateAnswer::Refused(Outcome::NotFound) => Ok(()),
+        GateAnswer::Refused(outcome) => Err(Error::refused(outcome, "custodian revocation")),
+        _ => Err(Error::malformed("custodian revocation reply")),
+    }
+}
+
+/// Ask the space's journal for `end` until it answered.
+async fn publish(
+    context: &DispatchContext,
+    handle: SecretHandleId,
+    end: &mut End,
+) -> Result<Published> {
+    if let Some(published) = end.published {
+        return Ok(published);
+    }
+    let client = context.endpoint()?.sequencer().await?;
+    failpoint("secret.end.before_publication")?;
+    let published = match client
+        .revoke_secret(end.space, handle, None)
+        .await
+        .map_err(domain)?
+    {
+        SecretRevocationAck::Committed { position } => Published::At(position),
+        SecretRevocationAck::NoneOfYours => Published::NobodyThere,
+    };
+    failpoint("secret.end.after_publication")?;
+    end.published = Some(published);
+    secret_state::save_end(&context.state_dir, handle, end)?;
+    Ok(published)
+}
+
+/// Whether the device that made `gift` said within a moment that the secret is over. Until it has,
+/// a broker that hides the end from it keeps it vouching for the secret.
+pub(crate) async fn confirmed_by_maker(
+    endpoint: &EndpointRuntime,
+    gift: SecretGift,
+) -> Result<bool> {
+    let sdk = endpoint.endpoint();
+    let mut changes = sdk.changes();
+    let deadline = tokio::time::Instant::now() + CONFIRMATION;
+    loop {
+        if sdk.secret_end_confirmed(gift).await.map_err(domain)? {
+            return Ok(true);
+        }
+        if !matches!(
+            tokio::time::timeout_at(deadline, changes.changed()).await,
+            Ok(Ok(()))
+        ) {
+            return Ok(false);
+        }
+    }
+}
+
+/// End everything this principal gave in `space`, before it leaves: afterwards nobody could ask
+/// the journal for it. Fails where an end could not even be written. Otherwise every end is
+/// written, and the result says whether each is published.
+pub(crate) async fn end_all_in(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    space: SpaceId,
+) -> Result<Result<()>> {
+    let me = endpoint.principal();
+    let given = endpoint
+        .endpoint()
+        .secrets_given(space, me)
+        .await
+        .map_err(domain)?;
+    let mut handles: BTreeSet<_> = given.into_iter().map(|gift| gift.handle).collect();
+    // One whose message is still on its way out is given as well, and so is one whose end waits.
+    for record in secret_state::all_created(&context.state_dir)? {
+        if record.space == space && record.payload.is_some() && elsewhere(endpoint, &record) {
+            handles.insert(record.policy.handle);
+        }
+    }
+    handles.extend(ending_in(context, space)?);
+    let mut unwritten = Ok(());
+    let mut unpublished = Ok(());
+    for handle in handles {
+        let _write = secret_state::lock(handle).await;
+        let ending = end(context, space, handle, false).await;
+        let written = secret_state::load_end(&context.state_dir, handle)?.is_some();
+        match ending.and_then(|ending| ending.published) {
+            Ok(_) => {}
+            Err(error) if written => unpublished = Err(error),
+            Err(error) => unwritten = Err(error),
+        }
+    }
+    unwritten?;
+    Ok(unpublished.map_err(|error: Error| {
+        Error::refused(
+            error.outcome(),
+            "the secrets you gave in this space are stopped here, but that is not published yet; leave again once the broker is reachable",
+        )
+    }))
+}
+
+/// Whether any device but this one receives `record`'s secret.
+pub(crate) fn elsewhere(endpoint: &EndpointRuntime, record: &Record) -> bool {
+    record
+        .recipients
+        .iter()
+        .any(|recipient| recipient.device != endpoint.device())
+}
+
+/// Refuse to give `record`'s secret, or its next generation, once it ended, and where this device
+/// came back into the space since it was made: what it had ended before its return it may have
+/// forgotten.
+pub(crate) async fn require_givable(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    record: &Record,
+) -> Result<()> {
+    secret_state::require_not_ended(&context.state_dir, record.policy.handle)?;
+    let gift = record.gift()?;
+    let sdk = endpoint.endpoint();
+    if let SecretStanding::Ended(end) = sdk.secret_standing(gift).await.map_err(domain)?
+        && end != SecretEnd::Expired
+    {
+        return Err(secret_state::over());
+    }
+    if (elsewhere(endpoint, record) || record.replaces.is_some())
+        && !sdk
+            .secret_maker_stayed(gift.space, gift.after)
+            .await
+            .map_err(domain)?
+    {
+        return Err(Error::refused(
+            Outcome::EpochStale,
+            "this device left the space and came back since it made the secret, which ended it for everybody else; put it again as a new secret",
+        ));
+    }
+    Ok(())
+}
+
+/// Send an installed generation to the space, once the journal carries the end of the generation
+/// before it. Each step can be asked again: the caller holds the handle's lock, and [`settle`]
+/// goes on where a crash or a lost connection stopped it.
+pub(crate) async fn deliver(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    record: &mut Record,
+) -> Result<rtk_types::MessageRef> {
+    let sdk = endpoint.endpoint();
+    let client = endpoint.sequencer().await?;
+    let (handle, generation) = (record.policy.handle, record.policy.generation);
+    if record.outbox.is_none() {
+        let payload = record
+            .payload
+            .clone()
+            .ok_or_else(|| Error::refused(Outcome::CeremonyRequired, "secret activation"))?;
+        if let Some(through) = record.replaces
+            && !record.replaced
+        {
+            // The space hears it whether or not the broker ever answers.
+            sdk.withdraw_secret(record.space, handle, Some(through))
+                .await
+                .map_err(domain)?;
+            failpoint("secret.replaced.before_publication")?;
+            client
+                .revoke_secret(record.space, handle, Some(through))
+                .await
+                .map_err(|error| {
+                    Error::refused(
+                        error.outcome(),
+                        "the new value is active here; it goes out once the end of the one before it is published",
+                    )
+                })?;
+            // Once: each request is an entry of its own, and spends the allowance that a real
+            // revocation needs.
+            record.replaced = true;
+            secret_state::save(&context.state_dir, record)?;
+        }
+        failpoint("secret.sent.before")?;
+        let main_thread = sdk
+            .space_info(record.space)
+            .await
+            .map_err(domain)?
+            .main_thread;
+        let intent =
+            rtk_proto::tagged_digest("ratatoskr.daemon.secret-sent", &(handle, generation))
+                .map_err(domain)?;
+        let mut key = [0; 16];
+        key.copy_from_slice(&intent[..16]);
+        let mut compose = rtk_sdk::Compose::new(
+            record.space,
+            main_thread,
+            rtk_proto::Payload::Secret(payload),
+        );
+        // A secret has the expiry its creator confirmed (§8.4). The space's default burn would end
+        // it earlier, unseen.
+        compose.burn = Some(Default::default());
+        let outbox = sdk
+            .send_idempotent(compose, RequestId::from_bytes(key), intent)
+            .await
+            .map_err(domain)?;
+        failpoint("secret.sent.after")?;
+        record.outbox = Some(outbox);
+        secret_state::save(&context.state_dir, record)?;
+    }
+    let outbox = record
+        .outbox
+        .ok_or_else(|| Error::malformed("secret message"))?;
+    client
+        .wait_accepted(outbox, ACCEPTANCE)
+        .await
+        .map_err(domain)?;
+    sdk.sent_ref(outbox).await.map_err(domain)
+}
+
+/// What this process told its custodian and its endpoint already.
+pub(crate) type Told = BTreeSet<(SecretHandleId, Word)>;
+/// A new round: everything is said again, except to the endpoint, which keeps what it was told.
+pub(crate) fn next_round(told: &mut Told) {
+    told.retain(|(_, word)| *word == Word::Withdrawn);
+}
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Word {
+    /// It was asked whether it holds this generation, and handed it where it did not.
+    Holds(Generation),
+    Retired(Generation),
+    Closed {
+        burned: bool,
+    },
+    /// Its end, or its next generation, was offered to the broker.
+    Asked,
+    /// The endpoint was told of its end, and says it in the space.
+    Withdrawn,
+}
+
+/// Bring every secret here in line with what is known of it: finish what this principal began to
+/// give or to end, and end at the custodian what is over. One that cannot be settled now holds up
+/// no other.
+pub(crate) async fn settle(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    custodian: &CustodianPeer,
+    told: &mut Told,
+) -> Result<()> {
+    let mut failed = Ok(());
+    for created in secret_state::all_created(&context.state_dir)? {
+        let handle = created.policy.handle;
+        if let Err(error) = settle_created(context, endpoint, custodian, handle, told).await {
+            failed = Err(error);
+        }
+    }
+    for (handle, end) in secret_state::all_ends(&context.state_dir)? {
+        if let Err(error) = settle_end(context, custodian, handle, &end, told).await {
+            failed = Err(error);
+        }
+    }
+    for received in secret_state::all_received(&context.state_dir)? {
+        let handle = received.policy.handle;
+        if let Err(error) = settle_received(context, endpoint, custodian, handle, told).await {
+            failed = Err(error);
+        }
+    }
+    failed
+}
+
+async fn settle_created(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    custodian: &CustodianPeer,
+    handle: SecretHandleId,
+    told: &mut Told,
+) -> Result<()> {
+    // Judged under the lock: a rotation replaces the record.
+    let _write = secret_state::lock(handle).await;
+    let state = &context.state_dir;
+    if secret_state::load_end(state, handle)?.is_some() {
+        return Ok(());
+    }
+    let mut created = match secret_state::load(state, handle) {
+        Ok(created) if created.payload.is_some() => created,
+        Ok(_) => return Ok(()),
+        Err(error) if error.outcome() == Outcome::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let standing = endpoint
+        .endpoint()
+        .secret_standing(created.gift()?)
+        .await
+        .map_err(domain)?;
+    match standing {
+        // Its message was burned in another way than here, or another device of this principal
+        // revoked it.
+        SecretStanding::Ended(SecretEnd::Burned) => {
+            end(context, created.space, handle, true).await?.published?;
+        }
+        SecretStanding::Ended(SecretEnd::Revoked { burned }) => {
+            end(context, created.space, handle, burned)
+                .await?
+                .published?;
+        }
+        SecretStanding::Ended(SecretEnd::Replaced) => {
+            retire(custodian, handle, created.policy.generation, told).await?;
+        }
+        // This device may come back into the space, and what it made itself is still its own.
+        SecretStanding::Ended(SecretEnd::Expired | SecretEnd::Outside | SecretEnd::CreatorAway) => {
+        }
+        SecretStanding::Stands { .. } | SecretStanding::Unknown => {
+            if created.outbox.is_none() && told.insert((handle, Word::Asked)) {
+                deliver(context, endpoint, &mut created).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn settle_end(
+    context: &DispatchContext,
+    custodian: &CustodianPeer,
+    handle: SecretHandleId,
+    known: &End,
+    told: &mut Told,
+) -> Result<()> {
+    // Also where the broker answered already: a stop right after the end was written leaves an
+    // endpoint that still vouches for the secret.
+    let withdrawn = (handle, Word::Withdrawn);
+    if !told.contains(&withdrawn) {
+        context
+            .endpoint()?
+            .endpoint()
+            .withdraw_secret(known.space, handle, None)
+            .await
+            .map_err(domain)?;
+        told.insert(withdrawn);
+    }
+    drop_envelopes(context, handle).await?;
+    // The custodian does not wait for the broker.
+    let closed = close(custodian, handle, known.burned, told).await;
+    if known.published.is_none() && told.insert((handle, Word::Asked)) {
+        let _write = secret_state::lock(handle).await;
+        if let Some(mut end) = secret_state::load_end(&context.state_dir, handle)? {
+            publish(context, handle, &mut end).await?;
+        }
+    }
+    closed
+}
+
+/// What to tell a person of an end that the device which made the secret has not confirmed.
+pub(crate) fn unconfirmed(gift: &SecretGift) -> String {
+    format!(
+        "Device {}, which made the secret, has not confirmed its end yet: once it is online, `rtk secret revoke` says whether it has. A server that hides the end could let others go on using the secret until {}. To be certain now, or if that device is lost, change the credential at the service that issued it.",
+        gift.device,
+        gift.expires.rfc3339()
+    )
+}
+
+/// End this principal's secret whose newest generation `message` gave, before that message is
+/// burned (§7.11): the end reaches also a holder that never read the message. Returns the secret where
+/// another device made it and has not confirmed the end.
+pub(crate) async fn burning(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    message: rtk_types::MessageRef,
+) -> Result<Option<SecretGift>> {
+    let Some(gift) = endpoint
+        .endpoint()
+        .secret_ended_by_burning(message)
+        .await
+        .map_err(domain)?
+    else {
+        return Ok(None);
+    };
+    let write = secret_state::lock(gift.handle).await;
+    // The next generation may be installed here and not sent yet.
+    match secret_state::load(&context.state_dir, gift.handle) {
+        Ok(record) if record.policy.generation > gift.generation => return Ok(None),
+        Err(error) if error.outcome() != Outcome::NotFound => return Err(error),
+        _ => {}
+    }
+    end(context, gift.space, gift.handle, true)
+        .await?
+        .published
+        .map(drop)
+        .map_err(|error| {
+            Error::refused(
+                error.outcome(),
+                "the secret is stopped on this device, but its end is not published yet and its message not burned; ask again once the broker is reachable",
+            )
+        })?;
+    // Waiting for the other device holds up nobody.
+    drop(write);
+    Ok((!confirmed_by_maker(endpoint, gift).await?).then_some(gift))
+}
+
+/// The secrets in `space` this principal ended whose end is not published yet: a departure that
+/// could not publish them is asked for again.
+pub(crate) fn ending_in(
+    context: &DispatchContext,
+    space: SpaceId,
+) -> Result<BTreeSet<SecretHandleId>> {
+    Ok(secret_state::all_ends(&context.state_dir)?
+        .into_iter()
+        .filter(|(_, end)| end.space == space && end.published.is_none())
+        .map(|(handle, _)| handle)
+        .collect())
+}
+
+/// The secrets here that stand now, each with its generation, once every end known here reached
+/// the custodian: what a backup of its custody may hold.
+pub(crate) async fn standing_here(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    custodian: &CustodianPeer,
+) -> Result<BTreeSet<(SecretHandleId, Generation)>> {
+    let client = endpoint.sequencer().await?;
+    client.refresh_authority().await.map_err(domain)?;
+    if let Err(error) = settle(context, endpoint, custodian, &mut Told::new()).await {
+        tracing::warn!(target: "rtk_service", %error, "ended secrets wait before a custody backup");
+    }
+    let state = &context.state_dir;
+    let mut gifts = Vec::new();
+    for created in secret_state::all_created(state)? {
+        if created.payload.is_some() {
+            gifts.push(created.gift()?);
+        }
+    }
+    for received in secret_state::all_received(state)? {
+        if received.payload.is_some() {
+            gifts.push(received.gift);
+        }
+    }
+    let mut stands = BTreeSet::new();
+    for gift in gifts {
+        if secret_state::load_end(state, gift.handle)?.is_none()
+            && matches!(
+                standing(endpoint, gift).await?,
+                SecretStanding::Stands { .. }
+            )
+        {
+            stands.insert((gift.handle, gift.generation));
+        }
+    }
+    Ok(stands)
+}
+
+/// An ended secret's envelopes leave this daemon's records too (§8.5).
+async fn drop_envelopes(context: &DispatchContext, handle: SecretHandleId) -> Result<()> {
+    let state = &context.state_dir;
+    let _write = secret_state::lock(handle).await;
+    match secret_state::load(state, handle) {
+        Ok(mut record) if record.payload.is_some() => {
+            record.payload = None;
+            secret_state::save(state, &record)?;
+        }
+        Err(error) if error.outcome() != Outcome::NotFound => return Err(error),
+        _ => {}
+    }
+    drop_received(context, handle)
+}
+
+fn drop_received(context: &DispatchContext, handle: SecretHandleId) -> Result<()> {
+    match secret_state::load_received(&context.state_dir, handle)? {
+        Some(mut received) if received.payload.is_some() => {
+            received.payload = None;
+            secret_state::save_received(&context.state_dir, &received)
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn settle_received(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    custodian: &CustodianPeer,
+    handle: SecretHandleId,
+    told: &mut Told,
+) -> Result<()> {
+    let _write = secret_state::lock(handle).await;
+    let state = &context.state_dir;
+    let Some(received) = secret_state::load_received(state, handle)? else {
+        return Ok(());
+    };
+    if secret_state::load_end(state, handle)?.is_some() {
+        return Ok(());
+    }
+    let generation = received.gift.generation;
+    let standing = endpoint
+        .endpoint()
+        .secret_standing(received.gift)
+        .await
+        .map_err(domain)?;
+    match standing {
+        SecretStanding::Ended(SecretEnd::Expired) | SecretStanding::Unknown => Ok(()),
+        SecretStanding::Ended(end) => {
+            drop_received(context, handle)?;
+            match end {
+                SecretEnd::Revoked { burned } => close(custodian, handle, burned, told).await,
+                _ => retire(custodian, handle, generation, told).await,
+            }
+        }
+        // A custodian restored from before it took this one in gets it again.
+        SecretStanding::Stands { .. } => {
+            let Some(payload) = received.payload.filter(|_| received.accepted) else {
+                return Ok(());
+            };
+            if crate::secret_reception::at_first_use(endpoint, custodian, received.gift.creator)
+                || !told.insert((handle, Word::Holds(generation)))
+            {
+                return Ok(());
+            }
+            let holds = match custodian.gate(GateCall::Explain { handle }).await? {
+                GateAnswer::Explained(held) => held.policy.generation >= generation,
+                GateAnswer::Refused(Outcome::NotFound) => false,
+                GateAnswer::Refused(outcome) => {
+                    return Err(Error::refused(outcome, "custodian inventory"));
+                }
+                _ => return Err(Error::malformed("custodian handle reply")),
+            };
+            if holds {
+                return Ok(());
+            }
+            match custodian
+                .gate(GateCall::Accept {
+                    payload,
+                    facts: received.facts,
+                })
+                .await?
+            {
+                GateAnswer::Accepted(_) => Ok(()),
+                // It lost what was spent of the secret with its store, and gives nothing back.
+                GateAnswer::Refused(Outcome::SecretBudgetExhausted) => {
+                    drop_received(context, handle)
+                }
+                GateAnswer::Refused(outcome) => {
+                    Err(Error::refused(outcome, "this device's custodian"))
+                }
+                _ => Err(Error::malformed("custodian acceptance reply")),
+            }
+        }
+    }
+}
+
+/// Close `handle` at the custodian for good, as its creator did.
+async fn close(
+    custodian: &CustodianPeer,
+    handle: SecretHandleId,
+    burned: bool,
+    told: &mut Told,
+) -> Result<()> {
+    let word = (handle, Word::Closed { burned });
+    if told.contains(&word) {
+        return Ok(());
+    }
+    tell(custodian, closing(handle, burned)).await?;
+    told.insert(word);
+    Ok(())
+}
+
+/// Delete the envelope of a generation that is over here, and leave the handle open.
+async fn retire(
+    custodian: &CustodianPeer,
+    handle: SecretHandleId,
+    generation: Generation,
+    told: &mut Told,
+) -> Result<()> {
+    let word = (handle, Word::Retired(generation));
+    if told.contains(&word) {
+        return Ok(());
+    }
+    tell(custodian, GateCall::Retire { handle, generation }).await?;
+    told.insert(word);
+    Ok(())
+}
+
+/// What the views say of a secret's end.
+pub(crate) struct Note {
+    /// It is over on this device, rather than only on those it was given to.
+    pub over: bool,
+    pub text: String,
+}
+impl Note {
+    fn over(text: impl Into<String>) -> Option<Self> {
+        Some(Self {
+            over: true,
+            text: text.into(),
+        })
+    }
+}
+
+/// What is known here of the end of `handle`, where it has one.
+pub(crate) async fn note(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    handle: SecretHandleId,
+) -> Result<Option<Note>> {
+    let state = &context.state_dir;
+    if let Some(end) = secret_state::load_end(state, handle)? {
+        return Ok(Note::over(match end.published {
+            Some(_) => "ended by you, for everybody",
+            None => "ended by you on this device; not published to other devices yet",
+        }));
+    }
+    let sdk = endpoint.endpoint();
+    let mut lost = false;
+    let (gift, given_elsewhere) = match secret_state::load(state, handle) {
+        Ok(record) => (record.gift()?, elsewhere(endpoint, &record)),
+        Err(error) if error.outcome() == Outcome::NotFound => {
+            match secret_state::load_received(state, handle)? {
+                Some(received) => {
+                    lost = received.accepted && received.payload.is_none();
+                    (received.gift, false)
+                }
+                None => return Ok(None),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    let why = match sdk.secret_standing(gift).await.map_err(domain)? {
+        SecretStanding::Ended(SecretEnd::Revoked { .. }) => "its creator revoked it",
+        SecretStanding::Ended(SecretEnd::Replaced) => "its creator replaced this value",
+        SecretStanding::Ended(SecretEnd::Burned) => "its message was burned",
+        SecretStanding::Ended(SecretEnd::Expired) => "it expired",
+        SecretStanding::Ended(SecretEnd::CreatorAway) => "the device that gave it left the space",
+        SecretStanding::Ended(SecretEnd::Outside) => "this device is not in its space",
+        SecretStanding::Stands { .. } | SecretStanding::Unknown if lost => {
+            "this device's custodian was restored and no longer knows how often it was used"
+        }
+        SecretStanding::Stands { .. } | SecretStanding::Unknown => {
+            let copies_ended = given_elsewhere
+                && !sdk
+                    .secret_maker_stayed(gift.space, gift.after)
+                    .await
+                    .map_err(domain)?;
+            return Ok(copies_ended.then(|| Note {
+                over: false,
+                text: "ended for everybody you gave it to, since this device left the space and came back; give it again as a new secret".to_owned(),
+            }));
+        }
+    };
+    Ok(Note::over(if gift.creator == endpoint.principal() {
+        format!("ended: {why}")
+    } else {
+        format!("ended: {why}; ask {} to give it again", gift.creator)
+    }))
+}

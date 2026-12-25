@@ -170,7 +170,7 @@ fn owner_listing_enumerates_allowances_and_flags_membership_growth_and_age() {
         ],
     };
     let at_30 = issued_at.saturating_add(DurationMs::from_days(30));
-    let allowances = list(&manifest, &[], at_30);
+    let allowances = list(&manifest, &[], at_30).unwrap();
     assert_eq!(allowances.len(), 3);
     assert_eq!(
         allowances
@@ -186,23 +186,29 @@ fn owner_listing_enumerates_allowances_and_flags_membership_growth_and_age() {
             .collect::<Vec<_>>(),
         [true, false, true]
     );
-    assert!(allowances.iter().all(|a| !a.older_than_30_days));
+    assert!(
+        allowances
+            .iter()
+            .all(|a| a.older_than_30_days == Some(false))
+    );
     assert!(
         list(
             &manifest,
             &[],
             at_30.saturating_add(DurationMs::from_millis(1))
         )
+        .unwrap()
         .iter()
-        .all(|a| a.older_than_30_days)
+        .all(|a| a.older_than_30_days == Some(true))
     );
-    assert_eq!(list(&manifest, &[], expires).len(), 3);
+    assert_eq!(list(&manifest, &[], expires).unwrap().len(), 3);
     assert!(
         list(
             &manifest,
             &[],
             expires.saturating_add(DurationMs::from_millis(1))
         )
+        .unwrap()
         .is_empty()
     );
     let mut world = ConsentWorld {
@@ -282,7 +288,7 @@ fn owner_listing_flags_every_audience_that_can_grow_without_a_rule_change() {
                 .unwrap(),
             ],
         };
-        let allowances = list(&manifest, &[], now());
+        let allowances = list(&manifest, &[], now()).unwrap();
         assert_eq!(allowances.len(), 1);
         assert_eq!(allowances[0].grows_with_membership, grows);
     }
@@ -336,16 +342,47 @@ fn owner_listing_preserves_allowance_age_across_unchanged_manifest_versions() {
     current.version = 3;
     current.base_version = Some(2);
     current.issued_at = day(99);
-    let allowances = list(&current, &[original.clone(), narrowed.clone()], day(100));
+    let allowances = list(&current, &[original.clone(), narrowed.clone()], day(100)).unwrap();
     assert_eq!(allowances.len(), 1);
-    assert!(allowances[0].older_than_30_days);
+    assert_eq!(allowances[0].older_than_30_days, Some(true));
+    assert_eq!(allowances[0].since, day(1));
+
+    // Without the versions that carried it, a rule re-signed yesterday is of unknown age.
+    let unread = list(&current, &[], day(100)).unwrap();
+    assert_eq!(unread[0].older_than_30_days, None);
+    let unread = list(&current, std::slice::from_ref(&original), day(100)).unwrap();
+    assert_eq!(unread[0].older_than_30_days, None);
+
+    let mut foreign = original.clone();
+    foreign.principal = principal(3);
+    let mut future = current.clone();
+    future.version += 1;
+    for invalid in [
+        vec![foreign],
+        vec![narrowed.clone(), original.clone()],
+        vec![original.clone(), original.clone()],
+        vec![current.clone()],
+        vec![future],
+    ] {
+        assert_eq!(
+            list(&current, &invalid, day(100)),
+            Err(rtk_explain::Error(Outcome::Malformed))
+        );
+    }
 
     // A changed expiry is a renewed allowance; its age starts at that change.
     current.rules[0] = allow(day(150));
-    assert!(!list(&current, &[original.clone(), narrowed.clone()], day(100))[0].older_than_30_days);
+    assert_eq!(
+        list(&current, &[original.clone(), narrowed.clone()], day(100)).unwrap()[0]
+            .older_than_30_days,
+        Some(false)
+    );
 
     // Removing and then reintroducing an identical rule also starts a new allowance.
     current.rules[0] = original.rules[0].clone();
     narrowed.rules.remove(0);
-    assert!(!list(&current, &[original, narrowed], day(100))[0].older_than_30_days);
+    assert_eq!(
+        list(&current, &[original, narrowed], day(100)).unwrap()[0].older_than_30_days,
+        Some(false)
+    );
 }

@@ -23,6 +23,7 @@ use crate::ProtoError;
 use crate::approval::{Approval, ApprovalScope};
 use crate::burn::Checkpoint;
 use crate::consent::DerivativePolicy;
+use crate::custodian::SecretAuthority;
 use crate::effect::AttemptRecord;
 use crate::header::SizeBucket;
 use crate::receipt::Receipt;
@@ -105,8 +106,7 @@ impl SealedBody {
     }
 
     /// The padded plaintext MLS encrypts and its bucket: the body's length-prefixed encoding,
-    /// zero-filled up to the smallest configured bucket (§5 size-padding buckets). With no
-    /// buckets the bucket is the exact length. Refused when the body exceeds every bucket.
+    /// zero-filled up to its bucket ([`SizeBucket::choose`], §5 size-padding buckets).
     pub fn to_plaintext(
         &self,
         buckets: &[u32],
@@ -114,9 +114,8 @@ impl SealedBody {
         let encoded = self.encode()?;
         let mut framed = Zeroizing::new(Vec::with_capacity(encoded.len() + 10));
         rtk_codec::write_bytes(&mut framed, &encoded);
-        let bucket = SizeBucket::choose(framed.len(), buckets).ok_or(ProtoError::Invalid(
-            "sealed body: larger than every size bucket",
-        ))?;
+        let bucket = SizeBucket::choose(framed.len(), buckets)
+            .ok_or(ProtoError::Invalid("sealed body: too large"))?;
         let padded_len =
             usize::try_from(bucket.0).map_err(|_| ProtoError::Invalid("sealed body: bucket"))?;
         framed.resize(padded_len, 0);
@@ -353,15 +352,41 @@ pub enum ResultStatus {
 }
 
 /// `result`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ResultPayload {
     /// The request.
     pub request: RequestId,
     /// How it ended.
     pub status: ResultStatus,
+    /// Retries that may have repeated an earlier effect (§10.2). Omitted at zero
+    /// to preserve the original sealed result encoding.
+    #[serde(skip_serializing_if = "crate::compat::is_zero")]
+    pub possible_duplicates: u64,
     /// The output, RCE-encoded per the operation.
     #[serde(with = "serde_bytes")]
     pub output: Vec<u8>,
+}
+
+impl<'de> Deserialize<'de> for ResultPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            request: RequestId,
+            status: ResultStatus,
+            #[serde(default)]
+            possible_duplicates: crate::compat::Newer<u64>,
+            #[serde(with = "serde_bytes")]
+            output: Vec<u8>,
+        }
+        let fields: Fields = crate::compat::fields(deserializer)?;
+        Ok(Self {
+            request: fields.request,
+            status: fields.status,
+            possible_duplicates: fields.possible_duplicates.0,
+            output: fields.output,
+        })
+    }
 }
 
 /// `progress` (§6.9).
@@ -545,7 +570,7 @@ pub struct SecretEnvelope {
 
 /// `secret` (§7.11): the handle with its display fields, the envelopes, and the creator-signed
 /// use policy. Members and models see only the handle.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SecretPayload {
     /// The handle and its display fields.
     pub handle: SecretHandle,
@@ -554,6 +579,33 @@ pub struct SecretPayload {
     /// The creator-signed use policy (a capability token).
     #[serde(with = "serde_bytes")]
     pub policy: Vec<u8>,
+    /// The creator's device stating whose secret and which generation this is, which every member
+    /// reads. A custodian seals without it; no endpoint takes in a secret that lacks it. Omitted
+    /// where there is none, which keeps the encoding secrets had before they could carry one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authority: Option<Signed<SecretAuthority>>,
+}
+
+impl<'de> Deserialize<'de> for SecretPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            handle: SecretHandle,
+            envelopes: Vec<SecretEnvelope>,
+            #[serde(with = "serde_bytes")]
+            policy: Vec<u8>,
+            #[serde(default)]
+            authority: crate::compat::Newer<Option<Signed<SecretAuthority>>>,
+        }
+        let fields: Fields = crate::compat::fields(deserializer)?;
+        Ok(Self {
+            handle: fields.handle,
+            envelopes: fields.envelopes,
+            policy: fields.policy,
+            authority: fields.authority.0,
+        })
+    }
 }
 
 /// `state`: a register write `{register, value, if_seq?}` (§6.13). The register's name is

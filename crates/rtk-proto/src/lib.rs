@@ -25,6 +25,8 @@
 //!   register-name, or secret field) and [`SignedHeader`]; [`SealedBody`] (the ten sealed fields,
 //!   encoded only as zeroizing padded plaintext) with [`Payload`] and the sealed reference types;
 //!   [`DeliveryAnnotation`] (broker-signed, separate from the header).
+//! - **Transparent spaces (§6.2):** [`ClearMessage`] and [`ClearFrame`], the clear counterpart
+//!   of MLS framing; [`travels_clear`].
 //! - **Typestate (§6.4):** [`UnvalidatedMessage`] → ([`Opened`], [`AdmissionChecked`],
 //!   [`HeaderHonest`], [`RequestChecked`], [`ConsentApplied`]) → [`ValidatedMessage`] →
 //!   ([`GatesPassed`], and [`DispatchRecorded`] for a per-principal burn trigger) →
@@ -57,6 +59,54 @@
 //! Errors are [`ProtoError`] and [`TransportError`], both `rtk_types::HasOutcome`.
 #![forbid(unsafe_code)]
 
+/// Encodings that gained a field after records and frames without it were written
+/// (architecture §4.2, §19). The newer field is written only when it holds a value, so a record
+/// or frame without one keeps the shape written before the field existed (both shapes read back
+/// byte for byte, and earlier readers still read it); a signature over the earlier shape still
+/// verifies. RCE's strict struct decoder needs the exact field count, so these are read as a
+/// map of their fields, which keeps its canonical key order, unique keys and limits; a newer
+/// field written with its default value is not canonical and is refused.
+pub mod compat {
+    use serde::{Deserialize, Deserializer, de::Error as _};
+
+    /// `T`, the derived shape of a versioned encoding (its newer fields [`Newer`], defaulted),
+    /// read from its fields.
+    pub fn fields<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+        deserializer: D,
+    ) -> Result<T, D::Error> {
+        struct Fields<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Fields<T> {
+            type Value = T;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("the fields of a versioned encoding")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        deserializer.deserialize_map(Fields(std::marker::PhantomData))
+    }
+
+    /// A newer field as read: absent (its default), or present with any other value.
+    #[derive(Default)]
+    pub struct Newer<T>(pub T);
+
+    impl<'de, T: Deserialize<'de> + Default + PartialEq> Deserialize<'de> for Newer<T> {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let value = T::deserialize(deserializer)?;
+            if value == T::default() {
+                return Err(D::Error::custom("a newer field written with its default"));
+            }
+            Ok(Newer(value))
+        }
+    }
+
+    /// Whether a newer counter holds its default.
+    pub fn is_zero(value: &u64) -> bool {
+        *value == 0
+    }
+}
+
 mod annotation;
 mod approval;
 mod authority;
@@ -65,6 +115,7 @@ mod bundle;
 mod burn;
 mod card;
 mod ceremony;
+mod clear;
 mod consent;
 mod custodian;
 mod effect;
@@ -74,6 +125,7 @@ mod header;
 mod identity;
 mod ids;
 mod journal;
+mod json;
 mod message;
 mod negotiation;
 mod receipt;
@@ -111,6 +163,7 @@ pub use ceremony::{
     CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, Proposal,
     RenderedDigest, rendered_digest,
 };
+pub use clear::{ClearFrame, ClearMessage, travels_clear};
 pub use consent::{
     AskAnswer, BindingRole, BridgeTarget, BrokerConsentFilter, ConsentAction, ConsentDecision,
     ConsentManifest, ConsentRule, ConsentScope, ConsentSubject, ControllerSetChange,
@@ -118,8 +171,9 @@ pub use consent::{
     DerivativeValue, DeviceNarrowing, RoleBinding, SignedControllerStatement,
 };
 pub use custodian::{
-    CustodianRecipient, ExternalClass, IngestOrigin, IngestRequest, IngestResult, RelayRequest,
-    RelayResult, RelayTarget, ReserveRequest, ReserveResult, UseEffect, UseRequest, UseResult,
+    CustodianRecipient, CustodyBackup, ExternalClass, IngestOrigin, IngestRequest, IngestResult,
+    RelayRequest, RelayResult, RelayTarget, ReserveRequest, ReserveResult, SecretAuthority,
+    UseEffect, UseRequest, UseResult, secret_handle_id,
 };
 pub use effect::{
     ApprovalConsumption, ArgsCommitment, AttemptEvent, AttemptRecord, DisclosedObject,
@@ -133,19 +187,21 @@ pub use frame::{
     SendMessage, TransportError, caps, ops,
 };
 pub use header::{
-    AncestryDigest, Audience, BudgetClaim, CapabilityRef, ChainLink, HeaderBurnClass,
-    IdempotencyKey, PublicHeader, SignedHeader, SizeBucket, StateChange,
+    AncestryDigest, Audience, BudgetClaim, CLAIM_LEASE, CapabilityRef, ChainLink,
+    DEFAULT_SIZE_BUCKETS, HeaderBurnClass, IdempotencyKey, PublicHeader, SignedHeader, SizeBucket,
+    StateChange,
 };
 pub use identity::{
     Admitter, ControllerSet, CustodianKeyCertificate, DeviceCertificate, JoinConsent, KeyMaterial,
-    KeyPackageRef, PrincipalCredential, PrincipalKind,
+    KeyPackageRef, PrincipalCredential, PrincipalKind, SponsoredAdmission,
 };
 pub use ids::{BrokerId, ControllerKeyId, LedgerId, RevocationId, SessionId};
 pub use journal::{DedupKey, EntryHash, JournalEntry, JournalHead, Scope, verify_chain};
+pub use json::{Decimal, JsonDocument, JsonForm, JsonValue};
 pub use message::{
     AdmissionChecked, ConsentApplied, DispatchPayload, DispatchRecorded, DispatchableMessage,
     GatesPassed, HeaderHonest, Opened, OperationClasses, RequestChecked, UnvalidatedMessage,
-    ValidatedMessage,
+    ValidatedMessage, WakeCleared,
 };
 pub use negotiation::{
     CapabilityOffer, CapabilitySelection, check_requirements, mandatory, negotiate,

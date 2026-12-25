@@ -38,6 +38,59 @@ impl Log {
     pub fn consistency(&self, old: &rtk_kt::LogHead) -> Vec<u8> {
         self.log.consistency_proof(old).unwrap()
     }
+    /// The proof that `handle` is the active handle of `certificate`'s principal.
+    pub fn record_handle(
+        &mut self,
+        certificate: DeviceCertificate,
+        handle: &str,
+        now: Timestamp,
+    ) -> KtProof {
+        let principal = certificate.principal;
+        let devices = self.devices.entry(principal).or_default();
+        if !devices.contains(&certificate) {
+            devices.push(certificate);
+        }
+        let binding = rtk_kt::HandleBinding {
+            handle: handle.into(),
+            principal,
+            status: rtk_kt::HandleStatus::Active,
+            kt_position: self.log.head().size,
+            forward_until: None,
+        };
+        self.log
+            .append(
+                LookupIdentifier::Handle(handle.into()),
+                KtEntry {
+                    principal,
+                    devices: devices.clone(),
+                    custodian_keys: Vec::new(),
+                    credentials: Vec::new(),
+                    controller_set: None,
+                    attributes: vec![rtk_kt::KtAttribute::Handle(binding)],
+                },
+                now,
+            )
+            .unwrap();
+        let mut checkpoint = CheckpointNote::sign(self.log.head(), &log_key()).unwrap();
+        for seed in [1, 2] {
+            let key = witness(seed);
+            let signature = Cosignature::sign(&key, &checkpoint, now).unwrap();
+            checkpoint = checkpoint
+                .with_signature(signature.to_note_signature(&key.public_key()))
+                .unwrap();
+        }
+        let LookupResult::Found(lookup) = self
+            .log
+            .lookup(LookupIdentifier::Handle(handle.into()))
+            .unwrap()
+        else {
+            panic!("recorded handle");
+        };
+        KtProof {
+            checkpoint,
+            lookup: *lookup,
+        }
+    }
     pub fn record(&mut self, certificate: DeviceCertificate, now: Timestamp) -> KtProof {
         self.record_with_attributes(certificate, Vec::new(), now)
     }
@@ -52,20 +105,26 @@ impl Log {
         if !devices.contains(&certificate) {
             devices.push(certificate);
         }
+        let entry = KtEntry {
+            principal,
+            devices: devices.clone(),
+            custodian_keys: Vec::new(),
+            credentials: Vec::new(),
+            controller_set: None,
+            attributes,
+        };
+        self.record_entry(entry, now)
+    }
+    /// The proof of `entry` as its principal's current one.
+    pub fn record_entry(&mut self, entry: KtEntry, now: Timestamp) -> KtProof {
+        let principal = entry.principal;
         self.log
-            .append(
-                LookupIdentifier::Principal(principal),
-                KtEntry {
-                    principal,
-                    devices: devices.clone(),
-                    custodian_keys: Vec::new(),
-                    credentials: Vec::new(),
-                    controller_set: None,
-                    attributes,
-                },
-                now,
-            )
+            .append(LookupIdentifier::Principal(principal), entry, now)
             .unwrap();
+        self.current(principal, now)
+    }
+    /// `principal`'s lookup as the log answers it `now`, witnessed again whether it grew or not.
+    pub fn current(&self, principal: PrincipalId, now: Timestamp) -> KtProof {
         let mut checkpoint = CheckpointNote::sign(self.log.head(), &log_key()).unwrap();
         for seed in [1, 2] {
             let key = witness(seed);
