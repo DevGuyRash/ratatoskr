@@ -455,6 +455,11 @@ async fn a_restarted_daemon_ends_the_call_it_can_no_longer_serve() {
         !session().await.call.is_active()
     })
     .await;
+    common::eventually(&t.a.endpoint, || async {
+        let own = t.a.endpoint.call_session(request.announcement).await;
+        !own.unwrap().call.is_active()
+    })
+    .await;
     // And whoever does use calls finds the space free.
     call_of(&second, &t, true).await;
     second.close().await;
