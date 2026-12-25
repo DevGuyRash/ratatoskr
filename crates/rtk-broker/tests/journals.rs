@@ -2182,7 +2182,10 @@ async fn kt_two_servers(env: Env) {
         kt_entry_of(alice.principal, &alice.credential, &both),
     );
     let late = late.await;
-    assert!(matches!(late, Err(rtk_broker::BrokerError::Refused(Outcome::Fenced))));
+    assert!(matches!(
+        late,
+        Err(rtk_broker::BrokerError::Refused(Outcome::Fenced))
+    ));
     publish(&new, &alice, &both).await;
     let head = kt_head(&env, &new).await;
     assert_eq!(head.size, 2, "it continues what the old server published");
