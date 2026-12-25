@@ -1401,6 +1401,9 @@ async fn handshake<T: FrameTransport>(
     }))
 }
 
+/// Where a queued report is stored: its kind and key.
+type ReportKey = (&'static str, Vec<u8>);
+
 #[derive(Default)]
 struct Inflight {
     sends: BTreeMap<u64, OutboxId>,
@@ -1438,6 +1441,11 @@ struct Inflight {
     /// Spaces the broker could not read when last asked, as while their sequencer is away: when to
     /// ask again, and the delays between the tries.
     read_later: BTreeMap<SpaceId, (tokio::time::Instant, Backoff)>,
+    /// The reports under way, and for which space. Each space has those of one pass at a time.
+    reports: BTreeMap<u64, (Option<SpaceId>, Vec<ReportKey>)>,
+    /// Spaces whose reports the broker did not take for now: when to send them again, and the delays
+    /// between the tries.
+    report_later: BTreeMap<Option<SpaceId>, (tokio::time::Instant, Backoff)>,
     push: crate::push::Presented,
     /// The spaces this device is leaving, and when it last told their sequencer so.
     leaving: BTreeMap<SpaceId, tokio::time::Instant>,
@@ -1465,6 +1473,24 @@ impl Inflight {
                 .or_insert_with(|| (tokio::time::Instant::now(), Backoff::new()));
             *due = tokio::time::Instant::now() + delays.wait(draw);
         }
+    }
+
+    /// The broker did not take the reports about `space` for now.
+    fn not_reported(&mut self, space: Option<SpaceId>, draw: Option<u64>) {
+        let (due, delays) = self
+            .report_later
+            .entry(space)
+            .or_insert_with(|| (tokio::time::Instant::now(), Backoff::new()));
+        *due = tokio::time::Instant::now() + delays.wait(draw);
+    }
+
+    /// The spaces that no report is sent for now: earlier ones are not answered yet, or wait.
+    fn unreported(&self) -> BTreeSet<Option<SpaceId>> {
+        let now = tokio::time::Instant::now();
+        let later = self.report_later.iter();
+        let later = later.filter(|(_, (due, _))| *due > now);
+        let sent = self.reports.values().map(|(space, _)| *space);
+        later.map(|(space, _)| *space).chain(sent).collect()
     }
 
     /// Ask again for the spaces whose time has come. One already asked for is not due before its
@@ -1614,7 +1640,7 @@ async fn run_session<T: FrameTransport>(
             }
             due = steps
                 .take(SessionStep::Reports, async {
-                    let more = flush_receipts(endpoint, &mut session).await?;
+                    let more = flush_reports(endpoint, &mut session, &mut inflight).await?;
                     read_quorums(endpoint, &mut session, &mut inflight).await?;
                     Ok(more)
                 })
@@ -2008,47 +2034,71 @@ async fn read_quorums<T: FrameTransport>(
     Ok(())
 }
 
-/// Report queued receipts and typed denials, deleting them once the session has sent them; a
-/// session lost before that reports them again on the next one. Returns whether more may wait.
-async fn flush_receipts<T: FrameTransport>(
+/// Report queued receipts and typed denials, each frame about one space, so that a space that can't be
+/// reached keeps none about another. They stay in the store until the broker answers for them. A session
+/// lost before that reports them again on the next one. Returns whether more may wait.
+async fn flush_reports<T: FrameTransport>(
     endpoint: &Endpoint,
     session: &mut Session<T>,
+    inflight: &mut Inflight,
 ) -> Result<bool> {
     const PAGE: usize = 64;
+    let busy = inflight.unreported();
     let (receipts, denials) = endpoint
-        .run(|ctx| crate::dispatch::pending_reports(ctx.tx, PAGE))
+        .run(move |ctx| crate::dispatch::pending_reports(ctx.tx, PAGE, &busy))
         .await?;
     if receipts.is_empty() && denials.is_empty() {
         return Ok(false);
     }
     let more = receipts.len() == PAGE || denials.len() == PAGE;
-    let mut frames = Vec::new();
-    if !receipts.is_empty() {
-        let corr = session.corr();
-        frames.push(Frame::wrap(
-            corr,
-            &Receipts {
-                receipts: receipts.iter().map(|(_, r)| r.clone()).collect(),
-            },
-        )?);
+    let mut by_space: BTreeMap<_, (Vec<ReportKey>, Vec<_>)> = BTreeMap::new();
+    for (key, receipt) in receipts {
+        let of = by_space.entry(crate::dispatch::receipt_space(&receipt));
+        let (keys, receipts) = of.or_default();
+        keys.push((kind::RECEIPT_OUT, key));
+        receipts.push(receipt);
     }
-    for (_, denial) in &denials {
+    let mut frames = Vec::new();
+    for (space, (keys, receipts)) in by_space {
         let corr = session.corr();
-        frames.push(Frame::wrap(corr, denial)?);
+        frames.push(Frame::wrap(corr, &Receipts { receipts })?);
+        inflight.reports.insert(corr, (space, keys));
+    }
+    for (key, denial) in denials {
+        let corr = session.corr();
+        frames.push(Frame::wrap(corr, &denial)?);
+        let about = (Some(denial.message.space), vec![(kind::DENIAL_OUT, key)]);
+        inflight.reports.insert(corr, about);
     }
     session.send(frames).await?;
+    Ok(more)
+}
+
+/// Whether the broker may take a report later that it answered with `outcome`: it was busy, had trouble of
+/// its own or could not reach the space. Any other refusal is about the report, and is final.
+fn report_waits(outcome: &Outcome) -> bool {
+    matches!(
+        outcome,
+        Outcome::Overloaded
+            | Outcome::TargetUnavailable
+            | Outcome::JournalUnavailable
+            | Outcome::Fenced
+            | Outcome::Failed
+            | Outcome::TimedOut
+            | Outcome::OutcomeUnknown { .. }
+    )
+}
+
+/// The broker has answered for these reports.
+async fn reported(endpoint: &Endpoint, keys: Vec<ReportKey>) -> Result<()> {
     endpoint
         .run(move |ctx| {
-            for (key, _) in &receipts {
-                ctx.tx.delete(kind::RECEIPT_OUT, key)?;
-            }
-            for (key, _) in &denials {
-                ctx.tx.delete(kind::DENIAL_OUT, key)?;
+            for (kind, key) in &keys {
+                ctx.tx.delete(kind, key)?;
             }
             Ok(())
         })
-        .await?;
-    Ok(more)
+        .await
 }
 
 async fn handle_frame(
@@ -2219,6 +2269,14 @@ async fn handle_frame(
             if let Some(held) = held {
                 report_regression(endpoint, status, space, held, Seq(0)).await?;
             }
+        } else if let Some((space, keys)) = inflight.reports.remove(&frame.corr) {
+            if report_waits(&outcome) {
+                tracing::info!(target: "rtk_sdk", %outcome, "receipts are sent again later");
+                let draw = jitter(endpoint).await;
+                inflight.not_reported(space, draw);
+            } else {
+                reported(endpoint, keys).await?;
+            }
         } else if let Some(id) = inflight.quorums.remove(&frame.corr) {
             endpoint
                 .run_changed(move |ctx| crate::quorum::refused(ctx, id, outcome))
@@ -2227,6 +2285,10 @@ async fn handle_frame(
     } else if frame.is::<rtk_broker::wire::Accepted>() {
         for space in inflight.resumes.remove(&frame.corr).unwrap_or_default() {
             inflight.resume_later.remove(&space);
+        }
+        if let Some((space, keys)) = inflight.reports.remove(&frame.corr) {
+            inflight.report_later.remove(&space);
+            reported(endpoint, keys).await?;
         }
     } else if frame.is::<AttemptAck>() {
         let ack: AttemptAck = frame.open()?;

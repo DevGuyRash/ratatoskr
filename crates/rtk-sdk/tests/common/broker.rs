@@ -152,6 +152,10 @@ struct Inner<P, J> {
     unreadable: StdMutex<BTreeMap<SpaceId, u64>>,
     /// How many more resumes of a space are refused, with everything else they name.
     busy: StdMutex<BTreeMap<SpaceId, u64>>,
+    /// Reports to refuse, by the space they are about.
+    unreported: StdMutex<BTreeMap<SpaceId, (u64, Outcome)>>,
+    /// The messages whose receipts were taken.
+    reported: StdMutex<BTreeSet<(SpaceId, Seq)>>,
     send_attempts: AtomicU64,
     hold_overloads: AtomicBool,
     /// The devices no commit may say it removes, and how many such commits were refused.
@@ -257,6 +261,8 @@ where
                 told: StdMutex::default(),
                 unreadable: StdMutex::default(),
                 busy: StdMutex::default(),
+                unreported: StdMutex::default(),
+                reported: StdMutex::default(),
                 send_attempts: AtomicU64::new(0),
                 hold_overloads: AtomicBool::new(false),
                 kept: StdMutex::default(),
@@ -661,6 +667,35 @@ where
     /// Refuse the next `count` resumes that name `space`, as a busy one does. Its reads are answered.
     pub fn refuse_resumes(&self, space: SpaceId, count: u64) {
         self.inner.busy.lock().unwrap().insert(space, count);
+    }
+
+    /// Refuse the next `count` frames of receipts or denials that name `space` with `outcome`.
+    pub fn refuse_reports(&self, space: SpaceId, count: u64, outcome: Outcome) {
+        let mut unreported = self.inner.unreported.lock().unwrap();
+        unreported.insert(space, (count, outcome));
+    }
+
+    /// How many more reports about `space` are to be refused.
+    pub fn reports_to_refuse(&self, space: SpaceId) -> u64 {
+        let unreported = self.inner.unreported.lock().unwrap();
+        unreported.get(&space).map_or(0, |(count, _)| *count)
+    }
+
+    /// Whether a receipt for the message at `seq` of `space` was taken.
+    pub fn reported(&self, space: SpaceId, seq: Seq) -> bool {
+        let reported = self.inner.reported.lock().unwrap();
+        reported.contains(&(space, seq))
+    }
+
+    /// The refusal of a report about `spaces`, if one of them is to be refused.
+    fn report_refused(&self, spaces: impl IntoIterator<Item = SpaceId>) -> Option<Outcome> {
+        let mut unreported = self.inner.unreported.lock().unwrap();
+        let refusal = spaces
+            .into_iter()
+            .find(|space| unreported.get(space).is_some_and(|(count, _)| *count > 0))?;
+        let (count, outcome) = unreported.get_mut(&refusal)?;
+        *count -= 1;
+        Some(outcome.clone())
     }
 
     /// Close every live session (the clients reconnect and resume).
@@ -1536,6 +1571,18 @@ where
         }
         if frame.is::<Receipts>() {
             if let Ok(receipts) = frame.open::<Receipts>() {
+                let about = receipts.receipts.iter().filter_map(|receipt| {
+                    match receipt.statement.subject() {
+                        ReceiptSubject::Message(message) => Some((message.space, message.seq)),
+                        _ => None,
+                    }
+                });
+                let about: Vec<_> = about.collect();
+                let spaces = about.iter().map(|(space, _)| *space);
+                if let Some(outcome) = self.report_refused(spaces) {
+                    return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).ok()?]);
+                }
+                self.inner.reported.lock().unwrap().extend(about);
                 self.inner
                     .receipts
                     .fetch_add(receipts.receipts.len() as u64, Ordering::SeqCst);
@@ -1561,10 +1608,17 @@ where
                     }
                 }
             }
-            return None;
+            let accepted = rtk_broker::wire::Accepted {
+                seq: None,
+                data: None,
+            };
+            return Some(vec![Frame::wrap(frame.corr, &accepted).ok()?]);
         }
         if frame.is::<Denial>() {
             let denial: Denial = frame.open().ok()?;
+            if let Some(outcome) = self.report_refused([denial.message.space]) {
+                return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).ok()?]);
+            }
             let state = self.inner.state.lock().await;
             let sender = state
                 .spaces
@@ -1578,7 +1632,11 @@ where
                     }
                 }
             }
-            return None;
+            let accepted = rtk_broker::wire::Accepted {
+                seq: None,
+                data: None,
+            };
+            return Some(vec![Frame::wrap(frame.corr, &accepted).ok()?]);
         }
         if frame.is::<AttemptAppend>() {
             if self.inner.withhold_evidence.load(Ordering::SeqCst) {

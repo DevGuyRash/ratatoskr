@@ -106,6 +106,9 @@ const RELAYS: usize = 65_536;
 const MAX_MESSAGE: usize = 8 << 20;
 /// Requests, locate queries and lookups one link runs at once.
 const IN_FLIGHT: usize = 256;
+/// What else a link runs at once, for the agreement of an own cluster. The asker holds back everything
+/// else at [`IN_FLIGHT`], so nothing takes this room.
+const AGREEMENT: usize = 64;
 /// Questions, of those [`IN_FLIGHT`], other than where a space is that this broker has open at one peer.
 /// They may take as long as [`ANSWER_WAIT`]. The rest is for the question where a space is: without its
 /// answer nobody hears that a space does not exist.
@@ -1955,7 +1958,7 @@ where
             }
         }
     });
-    let budget = Arc::new(Semaphore::new(IN_FLIGHT));
+    let budget = Arc::new(Semaphore::new(IN_FLIGHT + AGREEMENT));
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     let mut last_heard = tokio::time::Instant::now();
     loop {

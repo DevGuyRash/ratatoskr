@@ -278,7 +278,8 @@ async fn a_failing_agent_is_retried_with_backoff_and_then_quarantined() {
     // Past every retry, and within the hour for which authority stays fresh.
     t.clock.advance(DurationMs::from_mins(30));
     assert!(bob.prepare_activation(16).await.unwrap().is_none());
-    // The sender is told; the message is still there to read.
+    // The sender is told, although the broker was busy at first; the message is still there to read.
+    t.broker.refuse_reports(message.space, 2, Outcome::Overloaded);
     t.b.flush();
     eventually(&t.alice.endpoint, || async {
         t.alice.endpoint.denial(message).await.unwrap() == Some(Outcome::Failed)
