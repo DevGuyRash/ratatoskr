@@ -234,8 +234,8 @@ impl BoundUses {
             runtime.enrolls_as(),
             matches!(clause.form, rtk_secrets::policy::UseForm::Bound { .. }),
         )?;
-        require_path(endpoint, record.space, clause, context.classes.enforcement).await?;
         crate::secret_ends::require_standing(&runtime, record.gift).await?;
+        require_path(endpoint, record.space, clause, context.classes.enforcement).await?;
         self.hold(gate, handle, &record).await?;
         // Once: the lock it takes may be held while something waits for the broker.
         if !record.facts.held_before {
