@@ -22,7 +22,9 @@ use rtk_bridges::{
     principal,
     registration::Registration,
     service::{Round, Service},
-    start::{HAS_JOINED, NOT_IN_YET, NOT_KNOWN_YET, PAIRING_UNAVAILABLE, UNREACHABLE},
+    start::{
+        ASKED_TOO_OFTEN, HAS_JOINED, NOT_IN_YET, NOT_KNOWN_YET, PAIRING_UNAVAILABLE, UNREACHABLE,
+    },
     store::BridgeStore,
 };
 use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
@@ -840,4 +842,79 @@ async fn only_the_counterpart_world() {
         1,
         "none of it tells the user anything"
     );
+}
+
+/// Many accounts on the platform cannot fill a person's airlock, and whom they refused does not come back.
+#[test]
+fn a_bridge_puts_only_so_many_strangers_before_a_person_at_once() {
+    world::on_large_stack(many_strangers_world);
+}
+async fn many_strangers_world() {
+    let _serial = SERIAL.lock().await;
+    let j = Journey::new().await;
+    let (carol, pki) = (&j.s.carol, &j.s.world.pki);
+    let ask = contact(ConsentSubject::Anyone, ConsentDecision::Ask, pki);
+    let actions = [
+        ConsentAction::Admission,
+        ConsentAction::Dispatch,
+        ConsentAction::Wake,
+    ];
+    carol.narrow_consent(pki, vec![ask], &actions).await;
+    for user in 0..18 {
+        let user = format!("U-{user}");
+        j.talks(&user, CAROL_HANDLE).await;
+        assert!(j.told(&user).last().unwrap().contains(NOT_IN_YET));
+    }
+    let sent = j.s.member.endpoint.space_info(j.s.space).await.unwrap();
+    until(&carol.endpoint, || async {
+        let read = carol.endpoint.space_info(j.s.space).await.unwrap().cursor;
+        (read >= sent.cursor).then_some(())
+    })
+    .await;
+    assert_eq!(j.counterpart(carol).await.held.len(), 16);
+    // The other two wait and hold up nothing.
+    assert_eq!(j.counterpart(carol).await, Default::default());
+    let before = carol.endpoint.airlock().await.unwrap();
+    assert_eq!(before.len(), 16);
+    let refused = before[0].space;
+    carol.endpoint.decline_from_airlock(refused).await.unwrap();
+    until(&carol.endpoint, || async {
+        (j.counterpart(carol).await.held.len() == 1).then_some(())
+    })
+    .await;
+    let after = carol.endpoint.airlock().await.unwrap();
+    assert_eq!(after.len(), 16);
+    assert!(after.iter().all(|item| item.space != refused));
+}
+
+/// One account cannot go on asking, and what it is told then says nothing of whom it asks for.
+#[test]
+fn a_platform_user_asks_for_people_only_so_often() {
+    world::on_large_stack(so_often_world);
+}
+async fn so_often_world() {
+    let _serial = SERIAL.lock().await;
+    let clock = OffsetClock::default();
+    let terms = Terms {
+        hours: 3 * 24,
+        ..Default::default()
+    };
+    let s = Scenario::with_terms(Arc::new(clock.clone()), Platform::Slack, terms).await;
+    let j = Journey::on(s).await;
+    for blanks in 0..20 {
+        let text = format!("nobody@test.example{}", " ".repeat(blanks));
+        j.talks("U-dan", &text).await;
+        assert_eq!(j.told("U-dan").last().unwrap(), UNREACHABLE);
+    }
+    for handle in [CAROL_HANDLE, "somebody@test.example"] {
+        j.talks("U-dan", handle).await;
+        assert_eq!(j.told("U-dan").last().unwrap(), ASKED_TOO_OFTEN);
+    }
+    assert!(j.read_by_the_bridge().await.is_empty(), "nobody was asked");
+    // It is that user's own limit, and it ends.
+    j.talks("U-eve", "nobody@test.example").await;
+    assert_eq!(j.told("U-eve"), [UNREACHABLE]);
+    j.s.pass_time(&clock, DurationMs::from_hours(25)).await;
+    j.talks("U-dan", &format!("{CAROL_HANDLE} ")).await;
+    assert_eq!(j.told("U-dan").last().unwrap(), NOT_KNOWN_YET);
 }

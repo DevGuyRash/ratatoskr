@@ -41,6 +41,14 @@ pub const NOT_IN_YET: &str =
 /// What such a user is told once the other person, by the `{handle}` the user gave, is in.
 pub const HAS_JOINED: &str = "{handle} has joined. What you write now reaches them.";
 
+/// What a user is told who asked for people too often, whoever they ask for now.
+pub const ASKED_TOO_OFTEN: &str = "You have asked for people too often. Try again tomorrow. Conversations you already have go on.";
+
+/// How often one platform user may ask for somebody within [`ASKING`]: each request can look up a name
+/// and put a question before a person (PRD §13.3).
+const MAX_ASKED: usize = 20;
+const ASKING: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(24);
+
 /// Requests kept at once for one attachment; more wait on the platform's own retry.
 const PENDING: usize = 64;
 
@@ -165,6 +173,10 @@ impl<T: PlatformTransport> Bridge<T> {
             tell(USAGE).await?;
             return Err(Outcome::Malformed.into());
         };
+        if !self.may_ask(start).await? {
+            tell(ASKED_TOO_OFTEN).await?;
+            return Err(Outcome::PolicyDenied.into());
+        }
         let counterpart = match self.counterpart(target, config.space).await? {
             Ok(counterpart) => counterpart,
             Err((outcome, said)) => {
@@ -210,6 +222,34 @@ impl<T: PlatformTransport> Bridge<T> {
         )
         .await
         .map(drop)
+    }
+
+    /// Whether the user of `start` asked for people less than [`MAX_ASKED`] times lately. The same
+    /// request counts once, however often it is tried.
+    async fn may_ask(&self, start: &Start) -> Result<bool> {
+        let now = self.clock.now();
+        let account = &start.account;
+        let asked = key(
+            "start-asked",
+            &(account.platform, &account.workspace, &account.user),
+        )?;
+        let event = start.event.clone();
+        self.store
+            .transaction(move |tx| {
+                let mut all: Vec<(String, rtk_types::Timestamp)> =
+                    get(tx, &asked)?.unwrap_or_default();
+                all.retain(|(_, at)| at.saturating_add(ASKING) > now);
+                if all.iter().any(|(known, _)| *known == event) {
+                    return Ok(true);
+                }
+                if all.len() >= MAX_ASKED {
+                    return Ok(false);
+                }
+                all.push((event, now));
+                put(tx, &asked, &all)?;
+                Ok(true)
+            })
+            .await
     }
 
     /// The member of `space` a start request names, by what the log says of the members' handles, or
