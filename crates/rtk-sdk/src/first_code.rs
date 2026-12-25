@@ -10,6 +10,10 @@
 //!
 //! A code that somebody was told together with the person, as with an enrollment ticket, stays what it
 //! is while the journal names no other. A later code needs the one it replaces.
+//!
+//! So nobody can say whether a recovery counts before they read the journal up to it. One that a space
+//! announces earlier waits until then, and its window to object is open meanwhile
+//! ([`crate::identity_recovery::with_waiting`]).
 
 use rtk_crypto::VerifyingKey;
 use rtk_identity::{
@@ -67,15 +71,18 @@ pub(crate) enum FirstCode {
     /// It names one further on than this endpoint has read it in order, so what stands before is not
     /// known yet.
     Unread,
-    /// It names one, but a further device was let in before, or is not journaled.
+    /// It names one, but a further device was let in before.
     Late,
+    /// It names this one before every further device it has, but not every device known here. Another
+    /// reader may know of none beside, so this one stands against any other code, and is not taken on.
+    Doubtful(Box<Signed<RecoveryBinding>>),
     /// This one counts, for every reader.
     Counts(Box<Signed<RecoveryBinding>>),
 }
 
 /// Why no code is held of the principal of `facts`.
 pub(crate) fn why_none(ctx: &Ctx<'_>, facts: &PrincipalFacts) -> Result<&'static str> {
-    if ahead(ctx, &journal(ctx, facts)?, facts.principal())? {
+    if ahead(ctx, facts)? {
         return Ok("its journal is not read as far as this yet");
     }
     Ok(match journaled(ctx, facts)? {
@@ -83,7 +90,7 @@ pub(crate) fn why_none(ctx: &Ctx<'_>, facts: &PrincipalFacts) -> Result<&'static
             "this device was told of no recovery code of it, and its journal names none"
         }
         FirstCode::Unread => "its journal is not read as far as its recovery code yet",
-        FirstCode::Late => {
+        FirstCode::Late | FirstCode::Doubtful(_) => {
             "its first recovery code was journaled after a further device, so it does not count"
         }
         FirstCode::Counts(_) => {
@@ -92,10 +99,11 @@ pub(crate) fn why_none(ctx: &Ctx<'_>, facts: &PrincipalFacts) -> Result<&'static
     })
 }
 
-/// Whether some of `journal` arrived ahead of what was read of it in order, so that entries may be
-/// missing in between.
-fn ahead(ctx: &Ctx<'_>, journal: &[JournaledIdentity], principal: PrincipalId) -> Result<bool> {
-    let through = crate::identity_journal::read_through(ctx, principal)?;
+/// Whether some of the journal of the principal of `facts` arrived ahead of what was read of it in
+/// order, so that entries may be missing in between.
+pub(crate) fn ahead(ctx: &Ctx<'_>, facts: &PrincipalFacts) -> Result<bool> {
+    let through = crate::identity_journal::read_through(ctx, facts.principal())?;
+    let journal = journal(ctx, facts)?;
     Ok(journal.last().is_some_and(|last| last.position > through))
 }
 
@@ -153,20 +161,21 @@ pub(crate) fn journaled(ctx: &Ctx<'_>, facts: &PrincipalFacts) -> Result<FirstCo
         admitted.push(certificate);
     }
     let mut further = facts.chain.iter().skip(1);
+    let binding = Box::new(binding.clone());
     Ok(
         if further.all(|entry| admitted.contains(&&entry.certificate)) {
-            FirstCode::Counts(Box::new(binding.clone()))
+            FirstCode::Counts(binding)
         } else {
-            FirstCode::Late
+            FirstCode::Doubtful(binding)
         },
     )
 }
 
 /// Whether the journal names another first code than the one `facts` hold: then neither brings the
-/// principal back.
+/// principal back. The journal alone decides that, not which other devices this endpoint was shown.
 pub(crate) fn contradicted(ctx: &Ctx<'_>, facts: &PrincipalFacts) -> Result<bool> {
     Ok(match journaled(ctx, facts)? {
-        FirstCode::Counts(binding) => facts
+        FirstCode::Counts(binding) | FirstCode::Doubtful(binding) => facts
             .recovery_binding
             .as_ref()
             .is_some_and(|held| *held != *binding),
@@ -211,9 +220,7 @@ pub(crate) fn take_on(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
     let binding = *binding;
     let replaces =
         own && held.recovery_changes.is_empty() && held.recovery_binding.as_ref() != Some(&binding);
-    if (held.recovery_binding.is_some() && !replaces)
-        || ahead(ctx, &journal(ctx, &held)?, principal)?
-    {
+    if (held.recovery_binding.is_some() && !replaces) || ahead(ctx, &held)? {
         return Ok(());
     }
     let first = PrincipalFacts {
@@ -231,8 +238,9 @@ pub(crate) fn take_on(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
         return Ok(());
     }
     ctx.tx.put(kind::PEER, principal.as_bytes(), &first)?;
+    let through = crate::identity_journal::read_through(ctx, principal)?;
     for notice in crate::identity_journal::entries_of(ctx.tx, principal, own)? {
-        crate::identity_journal::learn_device_set(ctx, &notice.event)?;
+        crate::identity_journal::learn_device_set(ctx, &notice, through)?;
     }
     let replayed = crate::facts::load(ctx.tx, principal)?.unwrap_or(first);
     let complete = held

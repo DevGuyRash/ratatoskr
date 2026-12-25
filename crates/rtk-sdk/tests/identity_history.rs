@@ -367,8 +367,12 @@ async fn a_recovered_device_comes_in_with_its_announcement_alone() {
     assert_eq!(devices(&held), [alice.device]);
 
     let recovery = new.announcement(&certificate, &code);
-    let notice = rtk_codec::to_vec(&journaled(&pki, 1, pki.now(), recovery)).unwrap();
-    let held = tell("rtk-sdk.identity", notice).await;
+    let notice = journaled(&pki, 1, pki.now(), recovery);
+    let held = tell("rtk-sdk.identity", rtk_codec::to_vec(&notice).unwrap()).await;
+    assert_eq!(devices(&held), [alice.device], "before he read her journal");
+    broker.keep_journal(vec![notice]);
+    bob.endpoint.sync_member_identities(&b).await.unwrap();
+    let held = bob.endpoint.identity_facts(alice.principal).await.unwrap();
     assert_eq!(devices(&held), [alice.device, new.id]);
     assert_eq!(held.recovery_changes.len(), 1);
     a.close().await;
@@ -517,8 +521,7 @@ impl Met {
         let other = Member::enroll(&self.pki, seed, PrincipalKind::Human).await;
         let genuine = self.alice.facts.clone();
         self.alice.facts.recovery_key = Some(code.verifying_key());
-        self.alice.facts.recovery_binding =
-            Some(binding(self.alice.principal, code, &key, since));
+        self.alice.facts.recovery_binding = Some(binding(self.alice.principal, code, &key, since));
         introduce(&self.alice, &other).await;
         self.alice.facts = genuine;
         let client = BrokerClient::start(other.endpoint.clone(), self.broker.connector());
@@ -940,6 +943,47 @@ async fn a_recovery_heard_of_early_can_be_objected_to_at_once() {
     let open = phone.endpoint.pending_controller_changes().await.unwrap();
     assert_eq!(open, [proposal]);
     p.close().await;
+}
+
+/// §4.6: an identity authority was told another code than Alice's journal names, and heard of the one
+/// there before it read the journal as far. It admits nobody by the code it was told, before or after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_authority_admits_nobody_before_it_read_what_the_journal_names() {
+    let mut met = Met::new([9_701]).await;
+    let told = other_code(9_702);
+    let space = met.told(9_703, &told).await;
+    let (key, since) = met.first_device();
+    let binding = binding(met.alice.principal, &other_code(9_704), &key, since);
+    let bound = IdentityRecord::DeviceSet(DeviceSetChange::RecoveryBound { binding });
+    let bound = journaled(&met.pki, 2, met.pki.now(), bound);
+    let new = Device::new(58);
+    let certificate = new.recovered(met.alice.principal, &told, met.pki.now());
+    let IdentityRecord::Recovery {
+        announcement,
+        code: Some(code),
+        ..
+    } = new.announcement(&certificate, &told)
+    else {
+        panic!("no recovery");
+    };
+    let admission = rtk_identity::RecoveryAdmission {
+        certificate,
+        rotation: code.rotation,
+        device_signature: code.device_signature,
+        announcement,
+        controllers: None,
+    };
+    let admit = async || {
+        let endpoint = &met.others[0].0.endpoint;
+        let key = met.pki.authority_cert.key;
+        let admitted = endpoint.admit_recovered_device(admission.clone(), key);
+        admitted.await.unwrap_err().outcome()
+    };
+    met.say_to(0, space, &bound).await;
+    assert_eq!(admit().await, Outcome::PolicyInputStale);
+    met.broker.keep_journal(vec![bound]);
+    met.read_by(0).await;
+    assert_eq!(admit().await, Outcome::NotAdmitted);
 }
 
 /// §4.6: a device of Alice's that has no session with the broker is handed her journal. There is
