@@ -1777,16 +1777,25 @@ pub fn refusal(error: &BrokerError) -> Frame {
     frame.expect("refusal frames always encode")
 }
 
-pub(crate) async fn ask<T>(
+/// Submit a command to `space` at once, and wait for its answer. The command is not kept in what
+/// waits: a dispatch has one such future for every operation, and together they would fill a
+/// worker thread's stack.
+pub(crate) fn ask<T, B>(
     shared_retry: DurationMs,
     space: crate::space::SpaceHandle,
-    build: impl FnOnce(oneshot::Sender<BrokerResult<T>>) -> Command,
-) -> BrokerResult<T> {
+    build: B,
+) -> impl Future<Output = BrokerResult<T>> + use<T, B>
+where
+    B: FnOnce(oneshot::Sender<BrokerResult<T>>) -> Command,
+{
     let (reply, response) = oneshot::channel();
-    space.submit(build(reply), shared_retry)?;
-    response
-        .await
-        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
+    let submitted = space.submit(build(reply), shared_retry);
+    async move {
+        submitted?;
+        response
+            .await
+            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
+    }
 }
 
 async fn delivery_allowed<P, J>(
@@ -1812,17 +1821,20 @@ where
     }
 }
 
-async fn ask_session<T>(
+fn ask_session<T, B>(
     session: &Arc<Session>,
     retry: DurationMs,
     space: crate::space::SpaceHandle,
-    build: impl FnOnce(oneshot::Sender<BrokerResult<T>>) -> Command,
-) -> BrokerResult<T> {
-    ask(retry, space, |reply| Command::Session {
-        session: session.clone(),
+    build: B,
+) -> impl Future<Output = BrokerResult<T>> + use<T, B>
+where
+    B: FnOnce(oneshot::Sender<BrokerResult<T>>) -> Command,
+{
+    let session = session.clone();
+    ask(retry, space, move |reply| Command::Session {
+        session,
         command: Box::new(build(reply)),
     })
-    .await
 }
 
 async fn dispatch_inner<P, J>(
