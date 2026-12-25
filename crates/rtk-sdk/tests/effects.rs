@@ -2241,6 +2241,10 @@ async fn an_operation_needing_approval_runs_only_with_a_named_approvers_approval
         t.bob.endpoint.space_info(t.space).await.unwrap().cursor >= seq
     })
     .await;
+    // The server's clock may be a little ahead of the machine that acts (§3.9).
+    let ahead = t.clock.now().saturating_add(DurationMs::from_secs(50));
+    let news = common::Pki::feeds_at(&t.pki.broker, ahead, 2);
+    t.bob.endpoint.apply_feeds(news).await.unwrap();
     let outcome = runner.run(&t.b, t.space, request, &system).await.unwrap();
     assert!(matches!(outcome, EffectOutcome::Done { .. }), "{outcome:?}");
     assert_eq!(fake.counts().performed, 1);
