@@ -1350,7 +1350,7 @@
     "schema": "cli.json.secret.revoke/2"
   },
   "secret.use": {
-    "outcomes": "e603d8f03d082c8390e66ba1e606a7b77faa87befe5c2ddda0d6f5693a20f679",
+    "outcomes": "3b56888c5ad4ca5007824f48dd4d75e1c874341940a7eef640eb679f6d99fc3d",
     "request": "dbbd60af61fba4a82fb84ff04e326a45b0144150ffa13fb43d339ff7b37f8a67",
     "response": "db9c0b22e0511b6de3b516e595a6e8d2fd73c4162ca093567f2aacf050c0a0f7",
     "schema": "cli.json.secret.use/2"

@@ -244,7 +244,13 @@ impl OperationSpec {
                 result.extend([F::SignatureInvalid, F::DecryptFailed])
             }
             SpaceSearch => result.extend([F::SignatureInvalid, F::HeaderMismatch]),
-            SecretUse => result.extend([F::DecryptFailed, F::DeclinedByExecutor]),
+            // A provider's call reserves its maximum against the ledger the caller names (§14.3).
+            SecretUse => result.extend([
+                F::DecryptFailed,
+                F::DeclinedByExecutor,
+                F::BudgetDenied,
+                F::BudgetUnboundable,
+            ]),
             SecretRelay => result.push(F::DecryptFailed),
             // The tool's use of a secret is a request that this endpoint's own rules can decline.
             Run => result.push(F::DeclinedByExecutor),
