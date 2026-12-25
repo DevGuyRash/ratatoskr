@@ -22,6 +22,7 @@ use rtk_proto::{
 };
 use rtk_proto::{CeremonyChannel, CeremonyConfirmation, CeremonyDecision, Proposal, Signed};
 use rtk_sdk::{BridgeCandidate, BrokerClient};
+use rtk_testkit::TestCa;
 use rtk_types::Outcome;
 use rtk_types::{
     DurationMs, KeyCustody, MessageRef, RegistrationId, SecretHandleId, SpaceId, Timestamp,
@@ -155,10 +156,35 @@ pub struct Base {
     pub carrier: SpaceId,
     pub platform: Platform,
     pub fake: HttpsFake,
+    /// The org's log, as a broker serves it, and who certified that server.
+    #[allow(dead_code)]
+    pub log: HttpsFake,
+    #[allow(dead_code)]
+    pub log_ca: TestCa,
     pub bridge: Arc<Bridge<FakeTransport>>,
     pub store: BridgeStore,
     pub _dir: tempfile::TempDir,
 }
+/// Counts what an installed service shows its operator.
+#[allow(dead_code)]
+#[derive(Clone, Default)]
+pub struct Shown(pub Arc<std::sync::atomic::AtomicUsize>);
+impl tracing::Subscriber for Shown {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "rtk_service" && *metadata.level() <= tracing::Level::WARN
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 /// Serves the members fresh feeds until it is dropped.
 pub struct Fresh(tokio::task::JoinHandle<()>);
 impl Drop for Fresh {
@@ -167,14 +193,23 @@ impl Drop for Fresh {
     }
 }
 impl Base {
-    /// The bridge holds what the log says of Bob's and Carol's handles. It finds nobody by a handle it
-    /// has no such proof of, and no way of its own to get one (`docs/FOLLOWUPS.md`).
+    /// Where the bridge reads the log.
     #[allow(dead_code)]
-    pub async fn bridge_knows_handles(&self) {
-        for member in [&self.bob, &self.carol] {
-            let facts = member.facts.clone();
-            self.member.endpoint.record_principal(facts).await.unwrap();
+    pub fn log(&self) -> rtk_sdk::KtSource {
+        let (port, clock) = (self.log.port, self.world.pki.clock.clone());
+        rtk_sdk::KtSource {
+            network: sdk::loopback_network(&self.log_ca, clock, &[port]),
+            broker: self.log.origin(),
         }
+    }
+    /// The bridge reads what the log says of the members, as its service does every few seconds.
+    #[allow(dead_code)]
+    pub async fn bridge_reads_the_log(&self) {
+        let bridge = &self.member.endpoint;
+        bridge
+            .keep_member_lookups(&self.log(), self.space)
+            .await
+            .unwrap();
     }
     /// A human who joins `space` only now and can read nothing said there before. Alice confirms
     /// that the audience grew.
@@ -691,7 +726,7 @@ impl Base {
         let mut carol = world
             .member(9203, PrincipalKind::Human, KeyCustody::PrincipalHeld)
             .await;
-        // Bob and Carol can be reached by handle: what a peer holds of them proves it.
+        // Bob and Carol have a name, and the log says so in their own entries.
         for (member, handle) in [(&mut bob, BOB_HANDLE), (&mut carol, CAROL_HANDLE)] {
             let device = member
                 .endpoint
@@ -700,7 +735,8 @@ impl Base {
                 .unwrap()
                 .certificate
                 .statement;
-            member.facts.kt.push(pki.kt_handle(device, handle));
+            let active = rtk_kt::HandleStatus::Active;
+            member.facts.kt.push(pki.kt_named(device, handle, active));
         }
         let member = world
             .member(
@@ -757,8 +793,15 @@ impl Base {
             .await
             .unwrap();
         world.publish(&member, &m, carrier).await;
-        let transport_ca = rtk_testkit::TestCa::new();
+        let transport_ca = TestCa::new();
         let fake = HttpsFake::start(&transport_ca).await;
+        let log_ca = TestCa::new();
+        let answers = pki.kt_answers();
+        let log = HttpsFake::with(
+            &log_ca,
+            Arc::new(move |seen, _| answers(&seen.path, &seen.body)),
+        )
+        .await;
         // The workspace or mailbox the credential serves, and the conversation it mirrors.
         let (namespace, target) = match platform {
             Platform::Email => ("bridge@example.test", "human@example.test"),
@@ -847,6 +890,8 @@ impl Base {
             carrier,
             platform,
             fake,
+            log,
+            log_ca,
             bridge,
             store,
             _dir: bridge_dir,

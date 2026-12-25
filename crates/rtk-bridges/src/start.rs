@@ -28,6 +28,11 @@ pub const PAIRING_UNAVAILABLE: &str =
 /// What a user is told when the person cannot be reached this way, whatever the reason.
 pub const UNREACHABLE: &str = "That person cannot be reached from here.";
 
+/// What a user is told while the bridge does not know yet what the log says of everybody it could
+/// reach, as after it was away. It is the same whoever was asked for, and whether they exist.
+pub const NOT_KNOWN_YET: &str =
+    "The bridge does not know yet who can be reached from here. Try again in a few minutes.";
+
 /// What a user is told beside the opening words while the other person is not in the conversation:
 /// nobody reads there what was said before they came in.
 pub const NOT_IN_YET: &str =
@@ -160,17 +165,11 @@ impl<T: PlatformTransport> Bridge<T> {
             tell(USAGE).await?;
             return Err(Outcome::Malformed.into());
         };
-        let counterpart = match self.counterpart(target, config.space).await {
+        let counterpart = match self.counterpart(target, config.space).await? {
             Ok(counterpart) => counterpart,
-            Err(error) if transient(&error.0) => return Err(error),
-            Err(error) => {
-                tell(if error.0 == Outcome::CapabilityAbsent {
-                    PAIRING_UNAVAILABLE
-                } else {
-                    UNREACHABLE
-                })
-                .await?;
-                return Err(error);
+            Err((outcome, said)) => {
+                tell(said).await?;
+                return Err(outcome.into());
             }
         };
         // Said first, once: what the bridge would create, before it creates anything.
@@ -213,31 +212,34 @@ impl<T: PlatformTransport> Bridge<T> {
         .map(drop)
     }
 
-    /// The principal a start request names: a handle resolved from authenticated, current identity
-    /// facts, who is a member of the attachment's space (the dialogue that reaches them is read
-    /// there). A pairing code is not a handle and this build has no key exchange to check one with.
-    async fn counterpart(&self, target: &str, space: SpaceId) -> Result<PrincipalId> {
+    /// The member of `space` a start request names, by what the log says of the members' handles, or
+    /// what to tell the user instead. Nothing is asked of the log here: it would learn who is asked for,
+    /// and a stranger could make the bridge work. A pairing code is not a handle and this build has no
+    /// key exchange to check one with.
+    async fn counterpart(
+        &self,
+        target: &str,
+        space: SpaceId,
+    ) -> Result<std::result::Result<PrincipalId, (Outcome, &'static str)>> {
         if !target.contains('@') {
-            return Err(Outcome::CapabilityAbsent.into());
+            return Ok(Err((Outcome::CapabilityAbsent, PAIRING_UNAVAILABLE)));
         }
-        // A handle this endpoint cannot resolve from what it holds is one it cannot reach, which
-        // is all the user is told, whether the handle exists or not (§13.9).
-        let principal = self
-            .endpoint
-            .resolve_known_handle(target.to_owned())
-            .await
-            .map_err(|_| Error(Outcome::NotFound))?;
-        let reachable = self
-            .endpoint
-            .space_info(space)
-            .await
-            .map_err(mapped)?
-            .members
-            .contains(&principal);
-        if reachable {
-            Ok(principal)
-        } else {
-            Err(Error(Outcome::NotFound))
+        // Whether a handle exists is not told (§13.9), nor why nobody is reached by it.
+        let unreachable = Ok(Err((Outcome::NotFound, UNREACHABLE)));
+        let named = self.endpoint.members_named(space, target.to_owned()).await;
+        let named = match named.map_err(mapped) {
+            Ok(named) => named,
+            Err(error) if transient(&error.0) => return Err(error),
+            Err(_) => return unreachable,
+        };
+        match named.holders.as_slice() {
+            [] if !named.complete => Ok(Err((Outcome::NotFound, NOT_KNOWN_YET))),
+            [] => unreachable,
+            [one] => Ok(Ok(*one)),
+            several => {
+                tracing::warn!(target: "rtk_service", %space, members = ?several, "somebody on the platform asked for a name that the log gives to more than one member of the space, so nobody was asked. The organization's identity authority has to give the name to one of them");
+                unreachable
+            }
         }
     }
 }

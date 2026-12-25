@@ -4,6 +4,15 @@ use rtk_proto::{CeremonyClass, DeviceCertificate, Signed};
 use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, ProposalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
+/// Whom the log gives a handle among the members of a space, as [`Endpoint::members_named`] finds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedMembers {
+    /// More than one is a fault of whoever keeps the names.
+    pub holders: Vec<PrincipalId>,
+    /// Whether what is held of every member who could have the handle is fresh enough to tell.
+    pub complete: bool,
+}
+
 /// The removal of an own device as this device signed it, by device.
 pub(crate) const PENDING_REMOVAL: &str = "pending-device-removal";
 /// The broker's revocation of an own device that this device removed, by device. Its signed removal
@@ -578,6 +587,58 @@ impl Endpoint {
                 return match binding.status { rtk_kt::HandleStatus::Active => Ok(binding.principal), rtk_kt::HandleStatus::Retired => Err(Outcome::HandleRetired.into()) };
             }
             Err(Outcome::TargetUnavailable.into())
+        })
+        .await
+    }
+    /// The other members of `space` that the log gives the handle `raw` now (§13.9), as far as this
+    /// endpoint knows without asking: by the newest lookup of each, where that is fresh, in the names
+    /// of the member's own org. [`keep_member_lookups`](Self::keep_member_lookups) keeps them so.
+    pub async fn members_named(
+        &self,
+        space: rtk_types::SpaceId,
+        raw: String,
+    ) -> Result<NamedMembers> {
+        let handle = rtk_identity::normalize_handle(&raw)?;
+        self.run(move |ctx| {
+            let me = ctx.principal()?;
+            let members: std::collections::BTreeSet<_> = crate::space::roster(ctx, space)?
+                .into_iter()
+                .map(|member| member.principal)
+                .filter(|member| *member != me)
+                .collect();
+            let mut named = NamedMembers {
+                holders: Vec::new(),
+                complete: true,
+            };
+            for member in members {
+                let Some(facts) = crate::facts::load(ctx.tx, member)? else {
+                    continue;
+                };
+                let trust = &ctx.inner.trust;
+                let org = facts.credential.statement.org;
+                // Somebody of an org that is trusted no longer has no name here.
+                let log = crate::partner::log_of(ctx.tx, trust, org);
+                let Ok(log) = crate::receive::verdict(log)? else {
+                    continue;
+                };
+                if crate::trust::root(ctx, org)?.namespace() != Some(handle.org.as_str())
+                    || facts.credential.statement.expiry <= ctx.now
+                {
+                    continue;
+                }
+                let fresh = facts.log_recent(ctx.tx, ctx.now, trust)?;
+                let Some(proof) = facts.newest_lookup().filter(|_| fresh) else {
+                    named.complete = false;
+                    continue;
+                };
+                let entry = rtk_kt::verify_lookup(&proof.lookup, log.kt.vrf)?;
+                if entry.principal == member
+                    && crate::facts::handles_of(entry).any(|name| name == handle.as_str())
+                {
+                    named.holders.push(member);
+                }
+            }
+            Ok(named)
         })
         .await
     }

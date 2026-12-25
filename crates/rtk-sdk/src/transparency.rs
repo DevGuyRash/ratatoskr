@@ -676,6 +676,49 @@ impl Endpoint {
         self.run(move |ctx| Ok(old(ctx, &principals)?.len())).await
     }
 
+    /// Keep what the log says of the members of `space` fresh, for somebody who names one of them
+    /// ([`members_named`](Self::members_named)). A few lookups are read again at a time, those asked
+    /// longest ago first, so whoever repeats this spreads the questions about a large space.
+    pub async fn keep_member_lookups(
+        &self,
+        source: &KtSource,
+        space: rtk_types::SpaceId,
+    ) -> Result<()> {
+        const AT_A_TIME: usize = 8;
+        /// How long a member whose lookup did not become fresh is left before it is asked again.
+        const PAUSE: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(1);
+        let due = self
+            .run(move |ctx| {
+                let me = ctx.principal()?;
+                let members: std::collections::BTreeSet<_> = crate::space::roster(ctx, space)?
+                    .into_iter()
+                    .map(|member| member.principal)
+                    .filter(|member| *member != me)
+                    .collect();
+                let mut due = Vec::new();
+                for member in members {
+                    let asked: Option<Timestamp> = ctx.tx.get(ASKED, member.as_bytes())?;
+                    if asked.is_some_and(|at| ctx.now.saturating_since(at) < PAUSE) {
+                        continue;
+                    }
+                    if let Some(facts) = crate::facts::load(ctx.tx, member)?
+                        && !facts.log_current(ctx.tx, ctx.now, &ctx.inner.trust)?
+                    {
+                        due.push((asked, member));
+                    }
+                }
+                due.sort_unstable();
+                due.truncate(AT_A_TIME);
+                for (_, member) in &due {
+                    ctx.tx.put(ASKED, member.as_bytes(), &ctx.now)?;
+                }
+                Ok(due.into_iter().map(|(_, member)| member).collect())
+            })
+            .await?;
+        self.refresh_all(source, due).await;
+        Ok(())
+    }
+
     /// Ask the log for each of `principals`. It answers for one at a time, so several are asked at
     /// once.
     async fn refresh_all(&self, source: &KtSource, principals: Vec<rtk_types::PrincipalId>) {

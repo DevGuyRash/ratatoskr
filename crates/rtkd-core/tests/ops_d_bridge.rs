@@ -640,8 +640,8 @@ fn a_platform_users_request_reaches_the_counterparts_daemon_and_is_answered_by_i
 async fn start_talking() {
     let _serial = SERIAL.lock().await;
     let s = world::Scenario::new().await;
-    s.bridge_knows_handles().await;
     s.adopted().await;
+    s.bridge_reads_the_log().await;
     // Bob's daemon runs its worker as `rtkd run` does; the bridge runs its service rounds as
     // `rtkd bridge` does. Neither calls the other's helpers.
     let daemon = Daemon::start_for(&s, &s.bob, s.b.clone()).await;

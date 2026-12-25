@@ -260,11 +260,20 @@ async fn secret_space(
 }
 /// How the daemon in `state` reaches the world's broker.
 fn remote_broker(base: &Base, member: &sdk::Member, state: &std::path::Path) {
+    let broker = (base.world.port, base.world.ca.cert_der().to_vec());
+    provision_broker(base, member, state, broker);
+}
+fn provision_broker(
+    base: &Base,
+    member: &sdk::Member,
+    state: &std::path::Path,
+    (port, ca): (u16, Vec<u8>),
+) {
     std::fs::write(
         state.join("remote-broker.rce"),
         rtk_codec::to_vec(&rtkd_core::endpoint::RemoteBrokerProvision {
-            endpoint: format!("wss://127.0.0.1:{}/v1/ws", base.world.port),
-            ca: base.world.ca.cert_der().to_vec(),
+            endpoint: format!("wss://127.0.0.1:{port}/v1/ws"),
+            ca,
             broker: member.endpoint.secret_sequencer_key(),
             anchor: rtk_sdk::local_broker::TrustAnchor {
                 org: base.world.pki.org,
@@ -289,7 +298,10 @@ impl Running {
     /// With `shipped`, Bob decides everything through `rtk` and `rtkd device`, and has no second
     /// device before he needs one.
     async fn start_for(terms: &Terms, shipped: bool) -> Self {
-        let base = Base::build_for(Arc::new(rtk_env::SystemClock), terms.platform).await;
+        Self::start_on(Arc::new(rtk_env::SystemClock), terms, shipped).await
+    }
+    async fn start_on(clock: Arc<dyn rtk_env::Clock>, terms: &Terms, shipped: bool) -> Self {
+        let base = Base::build_for(clock, terms.platform).await;
         let ca = TestCa::new();
         let fake = ProviderFake::start(&ca, terms.provider).await;
         if terms.provider == Provider::Telegram {
@@ -356,7 +368,9 @@ impl Running {
         } else {
             None
         };
-        remote_broker(&base, &base.member, state.path());
+        // The bridge reads the log at its broker, and this world's broker keeps another one.
+        let log = (base.log.port, base.log_ca.cert_der().to_vec());
+        provision_broker(&base, &base.member, state.path(), log);
         let bridge_daemon = Daemon::start_in(
             &base,
             &base.member,
@@ -2115,22 +2129,39 @@ async fn writes(daemon: &Daemon, space: SpaceId, text: &str) {
 fn a_text_to_the_bridge_starts_a_conversation_with_a_member() {
     world::on_large_stack(start_talking);
 }
+/// A little more than what the log said of a member stays current.
+const HALF_AN_HOUR: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(31);
+/// A world that starts in the past, and whose clock is right once that time has passed in it.
+struct HalfAnHourAgo(world::OffsetClock);
+impl rtk_env::Clock for HalfAnHourAgo {
+    fn now(&self) -> rtk_types::Timestamp {
+        let ahead = rtk_env::Clock::now(&self.0).as_millis();
+        rtk_types::Timestamp::from_millis(ahead - HALF_AN_HOUR.as_millis())
+    }
+}
 async fn start_talking() {
     let _serial = SERIAL.lock().await;
-    let r = Running::start(&TELNYX).await;
-    r.base.bridge_knows_handles().await;
+    let clock = world::OffsetClock::default();
+    let r = Running::start_on(Arc::new(HalfAnHourAgo(clock.clone())), &TELNYX, false).await;
     let caller = "+15550100055";
-    let ask = r.fake.text_message(
-        &r.url,
-        "TALK1",
-        caller,
-        &format!("talk {}", world::BOB_HANDLE),
-        &[],
-        seconds(),
-    );
-    assert_eq!(r.delivers(&ask).await, 200);
+    // Bob gets another name after the bridge has met him, and only the log says so.
+    let robert = "robert@test.example";
+    let own = r.base.bob.endpoint.identity().await.unwrap();
+    let active = rtk_kt::HandleStatus::Active;
+    let pki = &r.base.world.pki;
+    pki.kt_named(own.certificate.statement, robert, active);
+    r.base.pass_time(&clock, HALF_AN_HOUR).await;
     // The bridge says what it will create to the one who asked, before it creates it.
+    let attempt = std::cell::Cell::new(0);
     awaited("the caller to be told", || async {
+        attempt.set(attempt.get() + 1);
+        let event = format!("TALK1-{}", attempt.get());
+        let ask = format!("talk {robert}");
+        let ask = r
+            .fake
+            .text_message(&r.url, &event, caller, &ask, &[], seconds());
+        assert_eq!(r.delivers(&ask).await, 200);
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         r.fake
             .posts()
             .iter()
@@ -2591,7 +2622,6 @@ async fn matrix() {
     // Someone opens a conversation with the bridge's account and asks for Bob in it, before the
     // bridge has joined: it joins, reads what was said, and answers there.
     let dan = "@dan:other.example";
-    r.base.bridge_knows_handles().await;
     let asked = r
         .fake
         .matrix_opens(dan, &format!("talk {}", world::BOB_HANDLE));

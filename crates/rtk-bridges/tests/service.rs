@@ -120,32 +120,13 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
     assert_eq!(s.fake.count(), 2);
 }
 
-/// Counts what an installed service shows its operator.
-#[derive(Clone, Default)]
-struct Shown(Arc<std::sync::atomic::AtomicUsize>);
-impl tracing::Subscriber for Shown {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.target() == "rtk_service" && *metadata.level() <= tracing::Level::WARN
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, _: &tracing::Event<'_>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
 /// Whoever attached the bridge was told that it is attached. Why it does not join is in its log:
 /// once, however many rounds find the same invitation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bridge_says_once_why_it_does_not_answer_an_invitation() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
-    let shown = Shown::default();
+    let shown = world::Shown::default();
     let _guard = tracing::subscriber::set_default(shown.clone());
     let lines = || shown.0.load(Ordering::SeqCst);
     for (invitation, said) in [(vec![1], 1), (vec![2], 2)] {
@@ -193,7 +174,7 @@ async fn an_answer_that_cannot_be_read_is_told_once() {
         recipient: None,
     };
     let _: rtk_broker::wire::Accepted = s.m.request(&submit, sdk::WAIT).await.unwrap();
-    let shown = Shown::default();
+    let shown = world::Shown::default();
     let _guard = tracing::subscriber::set_default(shown.clone());
     for _ in 0..3 {
         assert!(!drive(&s, &s.attacher).await.unwrap());
