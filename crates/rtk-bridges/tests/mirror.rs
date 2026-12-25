@@ -1138,8 +1138,9 @@ async fn an_opt_in_that_arrives_during_a_pass_counts_for_the_message_after_it() 
     let _serial = SERIAL.lock().await;
     let s = Scenario::with_clock(Arc::new(PassClock)).await;
     let registration = s.adopted().await;
+    // Longer ago than the date of an opt-in may lie ahead, so only a later reading finds it.
     let before = rtk_env::Clock::now(&PassClock)
-        .checked_sub(DurationMs::from_secs(1))
+        .checked_sub(DurationMs::from_mins(10))
         .unwrap();
     s.bob_opts_in().await;
     s.says(&s.bob, &s.b, "opted in and wrote at once").await;
