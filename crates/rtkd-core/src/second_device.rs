@@ -446,14 +446,20 @@ pub async fn answer(
     Ok((text(&answer)?, answer.code()?))
 }
 
-/// The local API of the installed `service`, for root alone.
 #[cfg(target_os = "linux")]
-fn as_root(service: crate::service::Service) -> Result<rtk_api::LocalClient> {
+fn require_root() -> Result<()> {
     if !nix::unistd::geteuid().is_root() {
         return Err(Error::denied(
             "only root decides this about a system install",
         ));
     }
+    Ok(())
+}
+
+/// The local API of the installed `service`, for root alone.
+#[cfg(target_os = "linux")]
+fn as_root(service: crate::service::Service) -> Result<rtk_api::LocalClient> {
+    require_root()?;
     let access = crate::service::Access::load(service)?;
     let mut client = rtk_api::LocalClient::new(access.socket, access.server_uid);
     client.set_token(rtk_ipc::BearerToken::from_authorization(
@@ -494,6 +500,8 @@ async fn asked_as_root<O: rtk_api::Operation>(
 /// own, where `rtk` may lie in a directory the agents write to.
 #[cfg(target_os = "linux")]
 pub async fn admit_as_root(service: crate::service::Service, code: String) -> Result<()> {
+    // Nobody else is asked for the answer or told to wait.
+    require_root()?;
     let answer = read().await?;
     let request = rtk_api::dto::EnrollRequest {
         new_device: false,
