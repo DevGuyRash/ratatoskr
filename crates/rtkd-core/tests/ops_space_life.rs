@@ -844,7 +844,6 @@ async fn hide_until_floor_is_the_senders_choice_and_hides_without_deleting() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_shares_history_with_a_newcomer_as_its_author_allows() {
     let life = Life::new().await;
-    let space = life.space();
     let shared = life.send(0, life.message("worth knowing", None)).await;
     let mut private = life.message("not for newcomers", None);
     private.derivative_policy = Some(rtk_proto::DerivativePolicy {

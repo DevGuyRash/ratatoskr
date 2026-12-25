@@ -311,7 +311,7 @@ impl Installation {
         self.operator
     }
     pub fn custodian_uid(&self, _: Service) -> Result<u32> {
-        self.custodian
+        Ok(self.custodian)
     }
     pub fn service_uid(&self, service: Service) -> Result<u32> {
         if !self.receipt.services.contains(&service.name()) {

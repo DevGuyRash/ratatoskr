@@ -5,6 +5,8 @@
 //! [`supervisor::run_child`] owns role bodies; [`custody::run`] opens custodian state only in
 //! that child. Endpoint enrollment and broker-control assembly remain separate integration seams.
 #![forbid(unsafe_code)]
+// The types of the API's event streams are nested too deeply for the default of 128.
+#![recursion_limit = "256"]
 
 #[cfg(any(unix, windows))]
 pub mod agent;

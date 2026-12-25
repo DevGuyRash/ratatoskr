@@ -623,7 +623,7 @@ impl SystemInstaller {
             let given = given
                 .as_ref()
                 .ok_or_else(|| Error::malformed("a first installation pins its release trust"))?;
-            let pinned = decoded(given)?;
+            let pinned: rtk_kt::ReleaseTrust = decoded(given)?;
             for suffix in ["", "-wal", "-shm"] {
                 let mut path = database.clone().into_os_string();
                 path.push(suffix);

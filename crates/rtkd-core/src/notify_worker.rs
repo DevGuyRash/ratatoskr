@@ -574,9 +574,6 @@ impl BoundUse {
     pub(crate) fn content_digest(&self) -> Option<[u8; 32]> {
         self.content.as_deref().map(rtk_crypto::sha256)
     }
-    pub(crate) fn name(&self) -> &str {
-        &self.name
-    }
     /// What the use signs: its parameters, a document by its digest.
     pub(crate) fn parameters(&self) -> &rtk_custodian::adapter::ParamMap {
         &self.parameters

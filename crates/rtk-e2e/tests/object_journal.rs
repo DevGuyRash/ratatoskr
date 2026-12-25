@@ -490,7 +490,7 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     let said = |id: &Identity, text: &[u8]| message(id, space, 1, &Spec::text(), text);
     let mut laptop = Client::connect(old.addr, &env.ca, &laptop_id).await;
     let before = laptop.call(&said(&laptop_id, b"to the old one")).await;
-    open_or_refusal::<rtk_broker::wire::SendAccepted>(&before).unwrap();
+    open_or_refusal::<rtk_proto::SendAccepted>(&before).unwrap();
     let new = Process::spawn(&there, None, true).await;
     assert_eq!(new.mode, "Serving");
     // It ends the sessions it has, and whoever comes back can read there and send nothing.
@@ -498,7 +498,7 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
         loop {
             let mut laptop = Client::connect(old.addr, &env.ca, &laptop_id).await;
             let sent = laptop.call(&said(&laptop_id, b"too late")).await;
-            match open_or_refusal::<rtk_broker::wire::SendAccepted>(&sent) {
+            match open_or_refusal::<rtk_proto::SendAccepted>(&sent) {
                 Err(outcome) => {
                     assert_eq!(outcome, Outcome::Fenced);
                     break;

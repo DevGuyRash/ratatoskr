@@ -16,7 +16,6 @@ use rtk_proto::{
 use rtk_sdk::{BackupPlan, BrokerClient, ControllerWrite, JoinDecision, SpaceKind};
 use rtk_types::{DeviceId, DurationMs, PrincipalId, SpaceId};
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 fn rule(subject: ConsentSubject, action: ConsentAction, decision: ConsentDecision) -> ConsentRule {
     let scope = ConsentScope::Global;
@@ -58,7 +57,7 @@ async fn comes_to_refuse(device: &Member, who: PrincipalId) {
     eventually(&device.endpoint, || refuses(device, who)).await;
 }
 
-async fn online(broker: &SqliteBroker, member: &Member) -> Arc<BrokerClient> {
+async fn online(broker: &SqliteBroker, member: &Member) -> BrokerClient {
     let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
     client
@@ -159,7 +158,7 @@ async fn a_block_holds_on_every_device_of_the_person() {
         comes_to_refuse(&tablet, blocked).await;
     }
     for client in [d, p, b, t] {
-        common::close_broker_client(client).await;
+        client.close().await;
     }
 }
 
@@ -226,7 +225,7 @@ async fn only_the_controllers_lift_a_block_and_they_lift_it_everywhere() {
         });
         let control = Payload::Control(ControlPayload::Domain {
             name: CONTROL.into(),
-            body: rtk_codec::to_vec(&said.to_vec()).unwrap(),
+            body: rtk_codec::to_vec(&Vec::from(said)).unwrap(),
         });
         let thread = phone.endpoint.space_info(notes).await.unwrap().main_thread;
         let compose = rtk_sdk::Compose::new(notes, thread, control);
@@ -256,8 +255,8 @@ async fn only_the_controllers_lift_a_block_and_they_lift_it_everywhere() {
     comes_to_refuse(&desk, bob).await;
     says(phone.device, digest, 50).await;
     assert!(refuses(&desk, bob).await, "it was signed before");
-    common::close_broker_client(d).await;
-    common::close_broker_client(p).await;
+    d.close().await;
+    p.close().await;
 }
 
 /// §12.9: concurrent narrowings take the stricter of each. While the phone is away, the controllers lift
@@ -311,8 +310,8 @@ async fn what_one_device_blocks_outlasts_what_is_lifted_on_another_meanwhile() {
             no_longer_refuses(device, who).await;
         }
     }
-    common::close_broker_client(d).await;
-    common::close_broker_client(p).await;
+    d.close().await;
+    p.close().await;
 }
 
 /// A backup from before the controllers lifted a block refuses that person again on the device it is
@@ -362,6 +361,6 @@ async fn an_old_backup_does_not_bring_back_a_block_that_was_lifted() {
         assert!(!refuses(device, bob).await, "the lift stands");
     }
     for client in [d, p, t] {
-        common::close_broker_client(client).await;
+        client.close().await;
     }
 }

@@ -539,8 +539,8 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
 async fn agents_that_share_a_custodian_each_get_the_same_value_for_themselves() {
     let rtkd = support::binary("rtkd", "rtkd").await;
     let world = deployment::Deployment::start().await;
-    let held = KeyCustody::PrincipalHeld;
-    let mut human = world.member(9301, PrincipalKind::Human, held).await;
+    let held = || KeyCustody::PrincipalHeld;
+    let mut human = world.member(9301, PrincipalKind::Human, held()).await;
     let phone = human.link_device(&world.pki, 9302).await;
     let homes = [(); 2].map(|()| rtk_testkit::private_tempdir().unwrap());
     let supervisor = Supervisor::start_in(
@@ -559,9 +559,9 @@ async fn agents_that_share_a_custodian_each_get_the_same_value_for_themselves() 
     let (_custodian, shared) = separate_custodian(homes[1].path(), true).await;
     let shared = CustodianPeer::Remote(Arc::new(shared.assume_vouched()));
     let mut person = Party::start(&world, human, Some(CustodianPeer::Local(role))).await;
-    let agent = world.member(9303, PrincipalKind::Agent, held).await;
+    let agent = world.member(9303, PrincipalKind::Agent, held()).await;
     let mut b = Party::start(&world, agent, Some(shared.clone())).await;
-    let agent = world.member(9304, PrincipalKind::Agent, held).await;
+    let agent = world.member(9304, PrincipalKind::Agent, held()).await;
     let mut c = Party::start(&world, agent, Some(shared)).await;
     for (left, right) in [(&person, &b), (&person, &c), (&b, &c)] {
         sdk::introduce(&left.member, &right.member).await;
