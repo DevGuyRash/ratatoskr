@@ -990,7 +990,12 @@ impl Federation {
             })
             .await
         {
-            Ok(PeerMessage::Response { frames, .. }) => Ok(frames),
+            Ok(PeerMessage::Response { frames, .. }) => {
+                if frames.iter().any(out_of_reach) {
+                    self.forget_route(space, peer);
+                }
+                Ok(frames)
+            }
             other => {
                 // The next request locates the space afresh, perhaps through another peer.
                 self.forget_route(space, peer);
@@ -1225,6 +1230,14 @@ enum Silence {
     NotAsked,
     /// It may have arrived.
     NoAnswer,
+}
+
+/// Whether the answer says that the space can't be reached that way. The peer may have lost it, as after
+/// a restore, so the next request asks where it is.
+fn out_of_reach(answer: &Frame) -> bool {
+    answer
+        .open::<rtk_proto::Refused>()
+        .is_ok_and(|refused| refused.outcome == Outcome::TargetUnavailable)
 }
 
 /// What a device hears of a request without an answer. A peer that may have a message or a commit may
@@ -2492,7 +2505,12 @@ where
         })
         .await
     {
-        Ok(PeerMessage::Response { frames, .. }) => frames,
+        Ok(PeerMessage::Response { frames, .. }) => {
+            if frames.iter().any(out_of_reach) {
+                federation.forget_route(space, next);
+            }
+            frames
+        }
         other => {
             federation.forget_route(space, next);
             refused(unanswered(other.err(), sequenced))

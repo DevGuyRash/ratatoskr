@@ -69,6 +69,7 @@ on_both! {
     a_secrets_revocation_stays_at_the_broker_of_its_space => secret_stays_home;
     a_space_is_not_missing_while_a_peer_that_may_have_it_is_away => partner_away;
     a_peer_that_does_not_answer_tells_no_private_space_from_a_missing_one => silent_partner;
+    a_peer_that_lost_a_space_is_asked_where_it_is_again => partner_restored;
     a_message_or_commit_a_peer_does_not_answer_for_is_not_refused => unanswered_send;
     a_peers_device_waits_while_its_orgs_root_is_unsure => unsure_root;
 }
@@ -664,6 +665,34 @@ async fn partner_away(env: Env) {
         assert_eq!(hears(&mut bob, space).await, vec![Outcome::NotFound; 4]);
     }
     carol.close().await;
+    bob.close().await;
+    a.stop().await;
+    pair.b.stop().await;
+}
+
+/// A peer comes back with a store from before a space existed. Whoever is in that space hears that it is
+/// missing, as of one that never was: that is how their device notices the loss.
+async fn partner_restored(env: Env) {
+    let mut pair = Pair::new(&env).await;
+    let (alice_id, bob_id) = (env.org.identity(), pair.b_org.identity());
+    let mut alice = Client::connect(pair.a.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    send_text(&mut bob, space, 1, b"B knows the way").await;
+    alice.close().await;
+    pair.a.stop().await;
+    bob.ended(WAIT).await;
+
+    pair.a_site.stores = Stores::named(&env, "a-older").await;
+    let peers = vec![pair.b_site.as_peer(&pair.ca)];
+    let options = Pair::options(&env, &pair.b_org);
+    let a = pair.a_site.start(&env, peers, options).await;
+    wait_peered(&pair.b, pair.a_site.id()).await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &bob_id).await;
+    // The first request finds out that the way is wrong.
+    let first = refused(&bob.call(&read(space)).await);
+    assert_eq!(first, Outcome::TargetUnavailable);
+    assert_eq!(hears(&mut bob, space).await, vec![Outcome::NotFound; 4]);
     bob.close().await;
     a.stop().await;
     pair.b.stop().await;
@@ -2968,7 +2997,7 @@ async fn relayed_space(env: Env) {
     let mut r_at_q = r_site.as_peer(&ca);
     r_at_q.orgs.insert(b_org.id);
     r_at_q.kt.extend(peer_kt([b_org.id]));
-    let q = q_site.start(&env, vec![r_at_q], options()).await;
+    let q = q_site.start(&env, vec![r_at_q.clone()], options()).await;
     let r = r_site
         .start(
             &env,
@@ -3023,8 +3052,28 @@ async fn relayed_space(env: Env) {
         Some(Some(Outcome::TargetUnavailable)),
         "a session whose requests a lost forwarding broker carried ends"
     );
+
+    // Q comes back with a store from before the space, and R forgets that it had it, as H does.
+    let peers = || vec![q_site.as_peer(&ca), h_site.as_peer(&ca)];
+    let r = r_site.start(&env, peers(), options()).await;
+    wait_peered(&r, q_site.id()).await;
+    wait_peered(&h, r_site.id()).await;
+    let mut bob = Client::connect(h.addr, &env.ca, &bob_id).await;
+    send_text(&mut bob, space, 1, b"R knows the way").await;
     alice.close().await;
     q.stop().await;
+    let mut older = q_site;
+    older.stores = Stores::named(&env, "q-older").await;
+    let q = older.start(&env, vec![r_at_q], options()).await;
+    wait_peered(&r, older.id()).await;
+    bob.ended(WAIT).await;
+    let mut bob = Client::connect(h.addr, &env.ca, &bob_id).await;
+    let first = refused(&bob.call(&read(space)).await);
+    assert_eq!(first, Outcome::TargetUnavailable);
+    assert_eq!(hears(&mut bob, space).await, vec![Outcome::NotFound; 4]);
+    bob.close().await;
+    q.stop().await;
+    r.stop().await;
     h.stop().await;
 }
 
