@@ -77,7 +77,7 @@ async fn a_block_holds_on_every_device_of_the_person() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     let mut desk = Member::enroll(&pki, 8_201, PrincipalKind::Human).await;
-    let phone = desk.link_device(&pki, 8_202).await;
+    let mut phone = desk.link_device(&pki, 8_202).await;
     let bob = Member::enroll(&pki, 8_203, PrincipalKind::Human).await;
     let carol = Member::enroll(&pki, 8_204, PrincipalKind::Human).await;
     for other in [&phone, &bob, &carol] {
@@ -102,11 +102,19 @@ async fn a_block_holds_on_every_device_of_the_person() {
     );
 
     // The phone asks its person about an invitation of Bob's when they block him at the desk.
-    let asks = rule(
+    let asks = ConsentRule::new(
         ConsentSubject::Anyone,
         ConsentAction::Admission,
         ConsentDecision::Ask,
-    );
+        None,
+        ConsentScope::Global,
+        // No longer than the allowance it takes the place of.
+        Some(pki.now().saturating_add(DurationMs::from_days(29))),
+        false,
+        None,
+        None,
+    )
+    .unwrap();
     let keep = [
         ConsentAction::Contact,
         ConsentAction::Dispatch,
@@ -149,6 +157,7 @@ async fn a_block_holds_on_every_device_of_the_person() {
     // A tablet that is linked later hears of both once it is let into the note-to-self.
     let tablet = desk.link_device(&pki, 8_205).await;
     introduce(&desk, &tablet).await;
+    phone.facts = tablet.facts.clone();
     introduce(&phone, &tablet).await;
     let t = online(&broker, &tablet).await;
     let left_out = desk.endpoint.devices_without_blocks().await.unwrap();
@@ -323,7 +332,7 @@ async fn an_old_backup_does_not_bring_back_a_block_that_was_lifted() {
     let broker = pki.sqlite_broker();
     broker.serve_journal_pages(JournalPage::Kept);
     let mut desk = Member::enroll(&pki, 8_231, PrincipalKind::Human).await;
-    let phone = desk.link_device(&pki, 8_232).await;
+    let mut phone = desk.link_device(&pki, 8_232).await;
     introduce(&desk, &phone).await;
     let (d, p) = (online(&broker, &desk).await, online(&broker, &phone).await);
     let notes = note_to_self(&pki, &desk, &d, &phone).await;
@@ -346,6 +355,7 @@ async fn an_old_backup_does_not_bring_back_a_block_that_was_lifted() {
 
     let tablet = desk.link_device(&pki, 8_234).await;
     introduce(&desk, &tablet).await;
+    phone.facts = tablet.facts.clone();
     introduce(&phone, &tablet).await;
     let t = online(&broker, &tablet).await;
     let opened = tablet.endpoint.open_backup(backup.envelope, recovery());
@@ -353,6 +363,8 @@ async fn an_old_backup_does_not_bring_back_a_block_that_was_lifted() {
     assert!(restored.unwrap().consent);
     assert!(refuses(&tablet, bob).await, "it knows of no lift yet");
     join(&pki, &desk, &d, &tablet, notes).await;
+    // As its daemon does: the statement was journaled before the tablet was in any space.
+    tablet.endpoint.sync_identity(&t).await.unwrap();
     no_longer_refuses(&tablet, bob).await;
     // Once they have heard of a later block from the tablet, they have read what it said before.
     blocks(&tablet, carol).await;

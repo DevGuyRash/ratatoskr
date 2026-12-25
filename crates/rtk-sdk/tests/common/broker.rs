@@ -142,6 +142,8 @@ struct Inner<P, J> {
     forward_receipts: AtomicBool,
     overload_sends: AtomicU64,
     ungranted_wakes: AtomicU64,
+    /// By operation.
+    answers: StdMutex<BTreeMap<&'static str, Answer>>,
     /// What the next questions about a quorum wake are answered; met, once this is used up.
     quorum_answers:
         StdMutex<std::collections::VecDeque<Result<rtk_broker::quorum::QuorumDecision, Outcome>>>,
@@ -194,6 +196,11 @@ pub enum JournalPage {
     /// shows it to nobody.
     Withheld,
 }
+
+/// What a test has this broker answer a device to a request it does not know itself: the body of the
+/// answer, or the refusal.
+pub type Answer =
+    Box<dyn Fn(DeviceId, VerifyingKey, &Frame) -> Result<Vec<u8>, Outcome> + Send + Sync>;
 
 /// The in-test broker.
 pub struct TestBroker<P, J> {
@@ -251,6 +258,7 @@ where
                 forward_receipts: AtomicBool::new(false),
                 overload_sends: AtomicU64::new(0),
                 ungranted_wakes: AtomicU64::new(0),
+                answers: StdMutex::default(),
                 quorum_answers: StdMutex::default(),
                 fence_next: AtomicU64::new(0),
                 refuse_after_acceptance: AtomicBool::new(false),
@@ -615,6 +623,11 @@ where
     /// does for a wake that joins an earlier one (§11.5) and for one it refuses.
     pub fn grant_no_wake(&self, count: u64) {
         self.inner.ungranted_wakes.store(count, Ordering::SeqCst);
+    }
+
+    /// Answer requests for `operation` with `answer` from now on.
+    pub fn answer(&self, operation: &'static str, answer: Answer) {
+        self.inner.answers.lock().unwrap().insert(operation, answer);
     }
 
     pub fn overload_sends(&self, count: u64, hold: bool) {
@@ -1166,6 +1179,13 @@ where
         frame: Frame,
         end: &mut bool,
     ) -> Option<Vec<Frame>> {
+        if let Some(answer) = self.inner.answers.lock().unwrap().get(frame.op.as_str()) {
+            let key = *self.inner.keys.lock().unwrap().get(&device)?;
+            return Some(vec![match answer(device, key, &frame) {
+                Ok(body) => Frame { body, ..frame },
+                Err(outcome) => Frame::wrap(frame.corr, &Refused { outcome }).ok()?,
+            }]);
+        }
         if frame.op == "burn.sync" {
             let query: Signed<rtk_broker::burn_feed::Query> =
                 rtk_codec::from_slice(&frame.body).ok()?;

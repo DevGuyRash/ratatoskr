@@ -834,6 +834,36 @@ fn sdk_refusals_and_secret_handle_projection_survive_the_boundary() {
 
 /// PRD §8.4: an app reads ahead without spending a view, takes it once, and shares the count with the
 /// person's other device through the broker.
+/// The broker's count of the views of `message`, which `principal`'s devices take between them (§8.4).
+fn counts_views(
+    pki: &common::Pki,
+    broker: &common::SqliteBroker,
+    message: rtk_types::MessageRef,
+    principal: rtk_types::PrincipalId,
+    class: &rtk_proto::HeaderBurnClass,
+) {
+    use rtk_broker::read_claim::{READ_CLAIM, ReadClaimGrant, ReadClaimRequest};
+    use rtk_proto::Signed;
+    use rtk_retention::{copy::ReadClaims, integrity::DeviceAuthority};
+    let signer = pki.broker.clone();
+    let count = std::sync::Mutex::new(ReadClaims::new(message, principal, class).unwrap());
+    broker.answer(
+        READ_CLAIM,
+        Box::new(move |device, key, frame| {
+            let asked: Signed<ReadClaimRequest> = rtk_codec::from_slice(&frame.body).unwrap();
+            let receipt = asked.verify(&key).unwrap().receipt.clone();
+            let mut count = count.lock().unwrap();
+            count.recover_unconfirmed();
+            count.claim(device).map_err(|error| error.outcome())?;
+            let prior = count.clone();
+            let devices = [(device, DeviceAuthority { principal, key })].into();
+            count.record_attempt(&receipt, &devices).unwrap();
+            let grant = Signed::sign(ReadClaimGrant { prior, receipt }, &signer).unwrap();
+            Ok(rtk_codec::to_vec(&grant).unwrap())
+        }),
+    );
+}
+
 #[test]
 fn an_embedded_app_takes_each_view_once_across_a_persons_devices() {
     use common::{Member, WAIT, eventually, introduce};
@@ -843,6 +873,10 @@ fn an_embedded_app_takes_each_view_once_across_a_persons_devices() {
     let rt = runtime();
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
+    let once = HeaderBurnClass {
+        triggers: BurnClass::new([BurnTrigger::ViewOnce]),
+        hide_until_floor: false,
+    };
     let (alice, mut bob, phone, a, [alone, lost, copied], shared) = rt.block_on(async {
         let alice = Member::enroll(&pki, 880, PrincipalKind::Human).await;
         let mut bob = Member::enroll(&pki, 881, PrincipalKind::Human).await;
@@ -862,10 +896,7 @@ fn an_embedded_app_takes_each_view_once_across_a_persons_devices() {
                     supersedes: None,
                 }),
             );
-            compose.burn = Some(HeaderBurnClass {
-                triggers: BurnClass::new([BurnTrigger::ViewOnce]),
-                hide_until_floor: false,
-            });
+            compose.burn = Some(once.clone());
             let id = alice.endpoint.send(compose).await.unwrap();
             a.wait_accepted(id, WAIT).await.unwrap();
             alice.endpoint.sent_ref(id).await.unwrap()
@@ -887,6 +918,7 @@ fn an_embedded_app_takes_each_view_once_across_a_persons_devices() {
         c.connected(WAIT).await.unwrap();
         common::join(&pki, &alice, &a, &phone, space).await;
         let shared = send("for one of two devices").await;
+        counts_views(&pki, &broker, shared, bob.principal, &once);
         for endpoint in [&bob.endpoint, &phone.endpoint] {
             eventually(endpoint, || async {
                 endpoint.inbox_entry(shared).await.unwrap().is_some()

@@ -677,6 +677,7 @@ async fn a_wake_that_joined_a_refused_message_is_due() {
     let keep = [
         ConsentAction::Contact,
         ConsentAction::Admission,
+        ConsentAction::Dispatch,
         ConsentAction::Wake,
     ];
     t.bob.narrow_consent(&t.pki, vec![refuse], &keep).await;

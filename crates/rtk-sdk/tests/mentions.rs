@@ -409,7 +409,7 @@ async fn an_agents_controllers_let_a_mention_pull_it_in() {
     let b = BrokerClient::start(agent.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
     b.connected(WAIT).await.unwrap();
-    let space = common::direct_space(&pki, &alice, &a, &agent).await;
+    let space = common::direct_space(&pki, &agent, &b, &alice).await;
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
     let left = agent.endpoint.set_subscription(space, thread, false).await;
     let left = b.wait_accepted(left.unwrap(), WAIT).await.unwrap();
