@@ -1658,12 +1658,14 @@ async fn agent_approver() {
     for (other, refusal) in [
         (&agents, Outcome::SeparationRequired),
         (&carols, Outcome::PolicyDenied),
+        // Alice asked for it herself.
+        (&daemon, Outcome::PolicyDenied),
     ] {
         assert_eq!(listed(other).await, 0);
         told(
             other.call::<ops::ApprovalPropose>(&ask).await,
             refusal,
-            "a person has to decide this",
+            "did not ask for it",
         );
     }
     completed(bobs.call::<ops::ApprovalPropose>(&ask).await);

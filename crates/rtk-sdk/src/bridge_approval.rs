@@ -598,11 +598,17 @@ impl Endpoint {
     /// The approval request someone sent in `message`, for this member to decide with
     /// [`approve`](Self::approve). Its typed arguments are what is rendered and signed; nothing
     /// the requester wrote beside them is. A person decides it, so an agent gets
-    /// `separation-required`, and whoever the space does not name as an approver `policy-denied`.
+    /// `separation-required`. Whoever the space does not name as an approver, and whoever asked for
+    /// it, gets `policy-denied`: their answer would not count.
     pub async fn approval_ask(&self, message: MessageRef) -> Result<ApprovalRequest> {
         self.run_changed(move |ctx| {
             let ask = read_ask(ctx, message)?;
             approval::may_decide(ctx, &space::load(ctx.tx, message.space)?)?;
+            let asked = crate::receive::message(ctx.tx, message.space, message.seq)?;
+            let me = ctx.principal()?;
+            if asked.is_none_or(|asked| asked.sender == me) {
+                return Err(Outcome::PolicyDenied.into());
+            }
             Ok(ask)
         })
         .await

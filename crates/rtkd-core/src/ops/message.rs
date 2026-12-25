@@ -369,7 +369,7 @@ pub(super) async fn dispatch(
                     outcome @ (Outcome::SeparationRequired | Outcome::PolicyDenied) => {
                         Error::refused(
                             outcome,
-                            "a person has to decide this, one who holds `approval:sign` in this space",
+                            "a person has to decide this who holds `approval:sign` in this space and did not ask for it",
                         )
                     }
                     _ => domain(error),
