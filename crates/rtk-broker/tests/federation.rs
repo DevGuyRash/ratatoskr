@@ -74,6 +74,7 @@ on_both! {
     the_time_of_a_resume_tells_no_space_at_a_peer => resumes_distance;
     the_time_tells_no_space_while_a_peer_says_nothing => silences_distance;
     a_partner_in_doubt_about_somebody_tells_them_of_no_private_space => partner_in_doubt;
+    a_silent_partner_delays_no_space_at_another => silent_beside_another;
     receipts_for_a_private_space_at_a_peer_find_nothing => receipts_nowhere;
     many_spaces_at_a_stopped_partner_hold_up_no_message_at_home => many_spaces_away;
     a_silent_peer_holds_up_no_other_request_and_no_delivery => silent_peer;
@@ -887,6 +888,60 @@ async fn partner_in_doubt(env: Env) {
     }
     a.stop().await;
     pair.b.stop().await;
+}
+
+/// The server that has a space says so at once. The others, which may say nothing, are not waited for.
+async fn silent_beside_another(env: Env) {
+    let ca = PeerCa::new();
+    let (b_org, f_org) = (Org::new(false), Org::new(false));
+    let a_site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let b_site = Site::other(&env, &ca, "b.peers.test", b_org.id, "b.example").await;
+    let key = FakePeer::key_below(b_site.id());
+    let cert = ca.issue("f.peers.test");
+    let silent = Peer {
+        key: key.verifying_key(),
+        name: "f.peers.test".into(),
+        address: std::net::SocketAddr::from(([127, 0, 0, 1], rtk_testkit::free_port())),
+        roots: vec![ca.root()],
+        orgs: [f_org.id].into(),
+        kt: peer_kt([f_org.id]),
+        handle_domains: BTreeSet::new(),
+    };
+    let trust = [&env.org, &b_org, &f_org].map(|org| org.anchor.clone());
+    let options = || Start {
+        trust: Some(trust.to_vec()),
+        ..Start::default()
+    };
+    let a = a_site
+        .start(&env, vec![b_site.as_peer(&ca)], options())
+        .await;
+    let b = b_site
+        .start(&env, vec![a_site.as_peer(&ca), silent], options())
+        .await;
+    let mut fake = FakePeer::connect(&b_site, &ca, &cert, key, None).await;
+    wait_peered(&b, a_site.id()).await;
+    wait_peered(&b, fake.id).await;
+
+    let bob_id = b_org.identity();
+    let mut alice = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(b.addr, &env.ca, &bob_id).await;
+    let space = create_space(&mut alice).await;
+    add_members(&mut alice, space, 0, &[&bob_id]).await;
+    let story = async {
+        let began = std::time::Instant::now();
+        let answer = bob.call(&read(space)).await;
+        assert!(!answer.is::<Refused>(), "{answer:?}");
+        assert!(began.elapsed() < PROMPT, "{:?}", began.elapsed());
+    };
+    tokio::select! {
+        () = story => {}
+        () = refuse_from_afar(&mut fake, Duration::ZERO, &[], false) => {}
+    }
+    alice.close().await;
+    bob.close().await;
+    drop(fake);
+    a.stop().await;
+    b.stop().await;
 }
 
 /// A server that only took receipts for a private space at a peer would tell that the space exists.
