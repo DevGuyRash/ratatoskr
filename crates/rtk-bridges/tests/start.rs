@@ -147,6 +147,21 @@ impl Journey {
         let read = read.await.unwrap().into_iter();
         read.filter_map(|(_, said)| said).collect()
     }
+    /// The bridged pairs the bridge has invited anybody into.
+    async fn invited_pairs(
+        &self,
+    ) -> std::collections::BTreeMap<rtk_types::RegistrationId, SpaceId> {
+        let read = self.read_by_the_bridge().await.into_iter();
+        read.filter_map(|said| match said {
+            Dialogue::PairInvitation {
+                registration,
+                space,
+                ..
+            } => Some((registration, space)),
+            _ => None,
+        })
+        .collect()
+    }
     /// Rounds of the bridge until `user` was told `count` things. What they were told then.
     async fn told_in_all(&self, user: &str, count: usize) -> Vec<String> {
         until(&self.s.member.endpoint, || async {
@@ -186,6 +201,21 @@ async fn also(member: &sdk::Member, rule: ConsentRule) {
     member.endpoint.narrow_consent(narrowed).await.unwrap();
 }
 
+/// Nobody makes contact by an invitation into `space`.
+fn no_contact_in(space: SpaceId) -> ConsentRule {
+    ConsentRule::new(
+        ConsentSubject::Anyone,
+        ConsentAction::Contact,
+        ConsentDecision::Deny,
+        None,
+        ConsentScope::Space(space),
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap()
+}
 fn contact(subject: ConsentSubject, decision: ConsentDecision, pki: &sdk::Pki) -> ConsentRule {
     ConsentRule::new(
         subject,
@@ -875,34 +905,12 @@ async fn many_strangers_world() {
     // The other two wait and hold up nothing.
     assert_eq!(j.counterpart(carol).await, Default::default());
     // What her rules decide needs no place, so it does not wait behind the other one.
-    let mut pairs = std::collections::BTreeMap::new();
-    for said in j.read_by_the_bridge().await {
-        if let Dialogue::PairInvitation {
-            registration,
-            space,
-            ..
-        } = said
-        {
-            pairs.insert(registration, space);
-        }
-    }
+    let mut pairs = j.invited_pairs().await;
     let waiting = carol.endpoint.airlock().await.unwrap();
     pairs.retain(|_, pair| waiting.iter().all(|item| item.space != *pair));
     let (last, pair) = pairs.pop_last().unwrap();
     assert_eq!(pairs.len(), 1);
-    let refuse = ConsentRule::new(
-        ConsentSubject::Anyone,
-        ConsentAction::Contact,
-        ConsentDecision::Deny,
-        None,
-        ConsentScope::Space(pair),
-        None,
-        false,
-        None,
-        None,
-    )
-    .unwrap();
-    also(carol, refuse).await;
+    also(carol, no_contact_in(pair)).await;
     assert_eq!(j.counterpart(carol).await.declined, [last]);
     let before = carol.endpoint.airlock().await.unwrap();
     assert_eq!(before.len(), 16);
@@ -915,6 +923,40 @@ async fn many_strangers_world() {
     let after = carol.endpoint.airlock().await.unwrap();
     assert_eq!(after.len(), 16);
     assert!(after.iter().all(|item| item.space != refused));
+}
+
+/// What finds no place costs only so much in one pass, and each has its turn: the last of many is
+/// decided in the next one.
+#[test]
+fn invitations_that_find_no_place_take_turns() {
+    world::on_large_stack(turns_world);
+}
+async fn turns_world() {
+    let _serial = SERIAL.lock().await;
+    let j = Journey::new().await;
+    let (bridge, carol, pki) = (&j.s.member, &j.s.carol, &j.s.world.pki);
+    world::is_asked(carol, pki).await;
+    let held = world::group_invitations_held(bridge, carol, pki, 16).await;
+    assert_eq!(held, 16, "every place is taken");
+    for user in 0..6 {
+        j.talks(&format!("U-{user}"), CAROL_HANDLE).await;
+    }
+    let sent = bridge.endpoint.space_info(j.s.space).await.unwrap();
+    until(&carol.endpoint, || async {
+        let read = carol.endpoint.space_info(j.s.space).await.unwrap().cursor;
+        (read >= sent.cursor).then_some(())
+    })
+    .await;
+    let pairs = j.invited_pairs().await;
+    assert_eq!(pairs.len(), 6);
+    let (last, pair) = pairs.last_key_value().unwrap();
+    also(carol, no_contact_in(*pair)).await;
+    assert_eq!(j.counterpart(carol).await, Default::default());
+    assert_eq!(j.counterpart(carol).await.declined, [*last]);
+    // The next pass goes on with the others, and one of them gets the place that is free.
+    let refused = carol.endpoint.airlock().await.unwrap()[0].space;
+    carol.endpoint.decline_from_airlock(refused).await.unwrap();
+    assert_eq!(j.counterpart(carol).await.held.len(), 1);
 }
 
 /// Nor can the bridge by inviting them into groups of its own. Others still reach them then, and a

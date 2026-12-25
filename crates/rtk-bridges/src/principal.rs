@@ -506,6 +506,10 @@ pub struct PairReport {
     pub joined: Vec<SpaceId>,
 }
 
+/// How many invitations may find no place in one pass before the others wait for the next. What a
+/// standing rule decides needs no place, so the first refusal does not end it.
+const MAX_TURNED_AWAY: usize = 4;
+
 /// Serve the bridged pairs `bridge` offers this principal in `space` (PRD §6.11, §17.6 "Start
 /// talking"): each new invitation is judged once by this principal's own `via-bridge` contact
 /// consent, an invitation held in the airlock is answered when the principal has accepted it in a
@@ -520,7 +524,14 @@ pub async fn serve_pairs(
 ) -> Result<PairReport> {
     let mut report = PairReport::default();
     let invited = last_invitations(endpoint, space, bridge).await?;
-    for (registration, (pair, invitation, answered)) in &invited {
+    // The pass begins where the last one stopped asking for a place.
+    let turn = key("pair-turn", &(space, bridge))?;
+    let first: Option<RegistrationId> = store.get(turn.clone()).await?;
+    let (mut turned_away, mut next) = (0, None);
+    let (before, from): (Vec<_>, Vec<_>) = invited
+        .iter()
+        .partition(|(registration, _)| first.is_some_and(|first| **registration < first));
+    for (registration, (pair, invitation, answered)) in from.into_iter().chain(before) {
         let (registration, pair, answered) = (*registration, *pair, *answered);
         let invitation = invitation.clone();
         let seen = key("pair-considered", &registration)?;
@@ -568,6 +579,10 @@ pub async fn serve_pairs(
                 }
             }
             Some(_) => continue,
+            None if turned_away == MAX_TURNED_AWAY => {
+                next.get_or_insert(registration);
+                continue;
+            }
             None => {
                 // If a standing rule about contact takes it, nobody is told where their words go, and
                 // they cross only if the manifest opts in to this bridge.
@@ -585,7 +600,10 @@ pub async fn serve_pairs(
                         Considered::Held
                     }
                     // Enough waits before this principal. This one stays outside until there is room.
-                    Err(Error(Outcome::Overloaded)) => continue,
+                    Err(Error(Outcome::Overloaded)) => {
+                        turned_away += 1;
+                        continue;
+                    }
                     Err(Error(Outcome::DeclinedByRecipientPolicy)) => {
                         send(
                             endpoint,
@@ -605,6 +623,9 @@ pub async fn serve_pairs(
             }
         };
         store.put(seen, (now, considered)).await?;
+    }
+    if let Some(next) = next {
+        store.put(turn, next).await?;
     }
     report.joined = accept_pair_welcomes(endpoint, space, bridge).await?;
     for (registration, (pair, ..)) in invited {
