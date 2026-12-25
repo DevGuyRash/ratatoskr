@@ -1353,7 +1353,7 @@ async fn answers_bounded(env: Env) {
             // One frame of nearly the most that a frame may hold.
             if asked.len() == 64 {
                 for (id, mut frame) in asked.drain(..) {
-                    frame.body = vec![0; 1_000_000].into();
+                    frame.body = vec![0; 1_000_000];
                     let frames = vec![frame];
                     fake.send(&PeerMessage::Response { id, frames }).await;
                     seen.send_modify(|seen| *seen += 1);
