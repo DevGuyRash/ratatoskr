@@ -266,9 +266,9 @@ impl Custodian {
             login.extend(value.expose());
             Zeroizing::new(format!("Basic {}", data_encoding::BASE64.encode(&login)))
         } else if plan.platform == "teams" {
-            let token = self
-                .minted(plan, dest, value, self.teams_token(plan, value, received))
-                .await?;
+            // Every call of every platform would hold this exchange in full.
+            let exchange = self.teams_token(plan, value, received);
+            let token = Box::pin(self.minted(plan, dest, value, exchange)).await?;
             Zeroizing::new(format!("Bearer {}", *token))
         } else {
             let token = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
