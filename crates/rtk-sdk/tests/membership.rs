@@ -154,6 +154,56 @@ use rtk_proto::{
 use rtk_sdk::{BrokerClient, Compose, DEVICE_KEY, DirectSpace, JoinDecision, SpaceKind};
 use rtk_types::{HasOutcome, Outcome, PrincipalId, SpaceId, WakeLevel};
 
+/// What somebody said still counts when the device they said it on is out (PRD §17.6: whether a bridge
+/// ever came is read from it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_removed_device_said_still_counts() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 8311, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(&pki, 8312, PrincipalKind::Human).await;
+    let phone = bob.link_device(&pki, 8313).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &phone).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let c = BrokerClient::start(phone.endpoint.clone(), broker.connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    join(&pki, &alice, &a, &phone, space).await;
+    let heard = async || {
+        let heard = alice.endpoint.heard_from(space, bob.principal).await;
+        heard.unwrap()
+    };
+    for (device, client) in [(&bob, &b), (&phone, &c)] {
+        let before = heard().await;
+        common::confirm_growth(device, space).await;
+        let thread = device.endpoint.space_info(space).await.unwrap().main_thread;
+        let said = device.endpoint.send_text(space, thread, "here".into());
+        client
+            .wait_accepted(said.await.unwrap(), WAIT)
+            .await
+            .unwrap();
+        eventually(&alice.endpoint, || async { heard().await > before }).await;
+    }
+    let before = heard().await;
+    let removed = alice.endpoint.remove_device(space, phone.device).await;
+    a.wait_accepted(removed.unwrap(), WAIT).await.unwrap();
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    assert!(!info.devices.contains(&phone.device));
+    assert!(heard().await >= before, "{} of {before}", heard().await);
+    for client in [a, b, c] {
+        client.close().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_self_remove_write_failure_does_not_block_other_spaces_or_leave_a_partial_commit() {
     let pki = common::system_pki();
