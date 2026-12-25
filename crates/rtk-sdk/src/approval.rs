@@ -65,6 +65,21 @@ impl crate::Endpoint {
         .await
     }
 
+    /// Whether the people `space`'s policy names as approvers, without `excluded`, are enough to
+    /// approve what a person has to decide (§6.9, §17.6).
+    pub async fn people_can_approve(
+        &self,
+        space: SpaceId,
+        excluded: Vec<PrincipalId>,
+    ) -> Result<bool> {
+        self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            let threshold = record.policy.approval_threshold.max(1);
+            Ok(named_people(ctx, &record, &excluded)?.len() >= threshold)
+        })
+        .await
+    }
+
     /// Withdraw this principal's approval before its durable consumption. A false result
     /// tells the approver that the observed commit point has already passed (§6.9).
     pub async fn revoke_approval(
@@ -321,6 +336,42 @@ pub(crate) fn named_approvers(
         .collect()
 }
 
+/// Those of [`named_approvers`] whose decision counts where a person has to decide (§6.9, §17.6): an
+/// agent that holds `approval:sign` is none of them.
+fn named_people(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    excluded: &[PrincipalId],
+) -> Result<BTreeSet<PrincipalId>> {
+    let mut people = named_approvers(record, excluded, ctx.now);
+    for named in people.clone() {
+        let facts = facts::load(ctx.tx, named)?;
+        if !facts.is_some_and(|facts| is_person(&facts)) {
+            people.remove(&named);
+        }
+    }
+    Ok(people)
+}
+
+fn is_person(facts: &facts::PrincipalFacts) -> bool {
+    facts.credential.statement.kind == rtk_proto::PrincipalKind::Human
+}
+
+/// Whether this member's own decision counts where a person has to decide. It is refused with
+/// `separation-required` for an agent the space's policy names, and with `policy-denied` for
+/// whoever it does not name.
+pub(crate) fn may_decide(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<()> {
+    let me = ctx.principal()?;
+    if named_people(ctx, record, &[])?.contains(&me) {
+        return Ok(());
+    }
+    Err(if named_approvers(record, &[], ctx.now).contains(&me) {
+        Outcome::SeparationRequired.into()
+    } else {
+        Outcome::PolicyDenied.into()
+    })
+}
+
 fn consumed(tx: &Tx<'_>, digest: &ApprovalDigest) -> Result<bool> {
     tx.exists(kind::APPROVAL_CONSUMED, &digest.0)
 }
@@ -516,7 +567,7 @@ pub(crate) fn judge(
         else {
             continue;
         };
-        let human = approver.credential.statement.kind == rtk_proto::PrincipalKind::Human;
+        let human = is_person(&approver);
         let (ceremony_confirmed, separation) = match evidence {
             Some(evidence)
                 if (!decision.posture

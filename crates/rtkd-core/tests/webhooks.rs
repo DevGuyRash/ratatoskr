@@ -1626,6 +1626,51 @@ async fn shared_egress() {
     r.close().await;
 }
 
+/// A person has to approve what sends messages out. Where only an agent could answer, whoever registers
+/// a webhook hears so at once.
+#[test]
+fn an_agent_does_not_approve_an_egress_webhook() {
+    world::on_large_stack(agent_approver);
+}
+async fn agent_approver() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start("", None).await;
+    r.grant(&["webhook:register:egress"]).await;
+    let (_agent, _client) = r.base.admits_agent(9401).await;
+    let register = async |approval| {
+        let request = WebhookRegisterRequest {
+            approval,
+            stance: WebhookStance::E3AtMostOnce,
+            ..r.request(WebhookKind::Egress)
+        };
+        r.alice.call::<ops::WebhookRegister>(&request).await.reply
+    };
+    let refused = |reply: Reply<WebhookView>| {
+        let said = format!("{reply:?}");
+        assert!(said.contains("a person other than you"), "{said}");
+        assert_eq!(outcome(reply), Outcome::PolicyDenied);
+    };
+    r.base.may_approve(&r.base.bob, false).await;
+    r.base.may_approve(&r.base.carol, false).await;
+    refused(register(None).await);
+    r.base.may_approve(&r.base.bob, true).await;
+    let Reply::Reported {
+        outcome: Outcome::CeremonyRequired,
+        proposal_id: Some(proposal),
+        ..
+    } = register(None).await
+    else {
+        panic!("Bob may approve it")
+    };
+    assert_eq!(
+        outcome(register(Some(proposal)).await),
+        Outcome::CeremonyRequired
+    );
+    r.base.may_approve(&r.base.bob, false).await;
+    refused(register(Some(proposal)).await);
+    r.close().await;
+}
+
 /// Alice asks for an egress webhook; her own confirmation is not the space's approval, and Bob's
 /// daemon turns the request she sent into his decision.
 async fn approved(r: &Running, request: &WebhookRegisterRequest) -> WebhookView {

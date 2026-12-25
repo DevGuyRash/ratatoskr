@@ -492,22 +492,22 @@ pub(crate) mod enabled {
         let store = store(context)?;
         let now = rtk_env::SystemClock.now();
         let identity = endpoint.identity().await.map_err(domain)?;
+        // One's own approval of what one attaches never counts, nor an agent's (PRD §17.6).
+        let approvable = endpoint
+            .people_can_approve(input.space, vec![me, input.principal])
+            .await
+            .map_err(domain)?;
+        let unapprovable = || {
+            crate::api::reported(
+                operation,
+                Outcome::PolicyDenied,
+                None,
+                Some(super::NO_PERSON_APPROVES),
+            )
+        };
         let Some(proposal) = input.approval else {
-            // One's own approval of what one attaches never counts (PRD §17.6).
-            if endpoint
-                .approvers(input.space, vec![me, input.principal])
-                .await
-                .map_err(domain)?
-                .is_empty()
-            {
-                return crate::api::reported(
-                    operation,
-                    Outcome::PolicyDenied,
-                    None,
-                    Some(
-                        "another member has to approve this, and nobody else here holds `approval:sign`: grant it to one first",
-                    ),
-                );
+            if !approvable {
+                return unapprovable();
             }
             // The approval is the space's (PRD §6.9): a standing-scope approval that names the
             // platform and states what it keeps, decided in a ceremony on an enrolled device
@@ -604,6 +604,10 @@ pub(crate) mod enabled {
         .await
         {
             Ok(registration) => registration,
+            // To repeat this would not help before somebody else may approve.
+            Err(rtk_bridges::Error(
+                Outcome::CeremonyRequired | Outcome::SeparationRequired | Outcome::PolicyDenied,
+            )) if !approvable => return unapprovable(),
             // The space's approvers have not all decided, or not on a separated channel: the
             // same proposal stays open for them.
             Err(error)

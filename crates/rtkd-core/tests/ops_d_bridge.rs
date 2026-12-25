@@ -1520,6 +1520,109 @@ async fn attached_before_an_update(forgets_again: bool) {
     daemon.close().await;
 }
 
+/// A person has to approve a bridge. An agent that may approve other things is not told that its answer
+/// counts, and whoever attaches hears at once when no person could approve.
+#[test]
+fn an_agent_does_not_approve_a_bridge() {
+    world::on_large_stack(agent_approver);
+}
+async fn agent_approver() {
+    let _serial = SERIAL.lock().await;
+    let base = Base::build(Arc::new(rtk_env::SystemClock)).await;
+    let daemon = Daemon::start(&base).await;
+    let (agent, client) = base.admits_agent(9401).await;
+    let agents = Daemon::start_for(&base, &agent, client).await;
+    let bobs = Daemon::start_for(&base, &base.bob, base.b.clone()).await;
+    let carols = Daemon::start_for(&base, &base.carol, base.c.clone()).await;
+    let attach = async |approval| {
+        let request = BridgeAttachRequest {
+            approval,
+            ..attach_request(&base)
+        };
+        daemon.call::<ops::BridgeAttach>(&request).await
+    };
+    let asked = async || {
+        let rows = agent.endpoint.history(base.space).await.unwrap();
+        rows.into_iter()
+            .find(|row| row.kind == rtk_types::Kind::ApprovalRequest)
+            .map(|row| row.message)
+    };
+
+    // Beside Alice only the agent may approve.
+    base.may_approve(&base.bob, false).await;
+    base.may_approve(&base.carol, false).await;
+    told(
+        attach(None).await,
+        Outcome::PolicyDenied,
+        "a person other than you",
+    );
+    assert_eq!(
+        asked().await,
+        None,
+        "nobody is asked what they cannot decide"
+    );
+
+    // Bob is a person who may.
+    base.may_approve(&base.bob, true).await;
+    // Where two have to approve, he alone is not enough.
+    let threshold = async |count| {
+        let change = rtk_sdk::space_management::PolicyChange {
+            approval_threshold: Some(count),
+            ..Default::default()
+        };
+        base.change_policy(change).await;
+    };
+    threshold(2).await;
+    told(
+        attach(None).await,
+        Outcome::PolicyDenied,
+        "too few people here",
+    );
+    threshold(1).await;
+    let proposal = ceremony_id(attach(None).await);
+    told(
+        attach(Some(proposal)).await,
+        Outcome::CeremonyRequired,
+        "Repeat this then",
+    );
+    let message = sdk_until(&base, asked).await;
+    let ask = rtk_api::dto::MessageRequest { message };
+    let listed = async |daemon: &Daemon| {
+        let listed = daemon.call::<ops::ApprovalList>(&page()).await;
+        completed(listed).items.len()
+    };
+    sdk_until(&base, || async { (listed(&bobs).await == 1).then_some(()) }).await;
+    for (other, refusal) in [
+        (&agents, Outcome::SeparationRequired),
+        (&carols, Outcome::PolicyDenied),
+    ] {
+        assert_eq!(listed(other).await, 0);
+        told(
+            other.call::<ops::ApprovalPropose>(&ask).await,
+            refusal,
+            "a person has to decide this",
+        );
+    }
+    completed(bobs.call::<ops::ApprovalPropose>(&ask).await);
+
+    // Before he decided he may not any more: to repeat it would not help.
+    base.may_approve(&base.bob, false).await;
+    told(
+        attach(Some(proposal)).await,
+        Outcome::PolicyDenied,
+        "a person other than you",
+    );
+    for daemon in [daemon, agents, bobs, carols] {
+        daemon.close().await;
+    }
+}
+#[track_caller]
+fn told<T: std::fmt::Debug>(response: Response<T>, expected: Outcome, words: &str) {
+    let said = format!("{:?}", response.reply);
+    assert!(said.contains(words), "{said}");
+    outcome(response, expected);
+}
+
 /// A person is nobody's bridge: naming one is refused before anybody is asked to approve it.
 #[test]
 fn a_person_is_not_attached_as_a_bridge() {

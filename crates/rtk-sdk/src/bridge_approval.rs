@@ -597,9 +597,15 @@ impl Endpoint {
 
     /// The approval request someone sent in `message`, for this member to decide with
     /// [`approve`](Self::approve). Its typed arguments are what is rendered and signed; nothing
-    /// the requester wrote beside them is.
+    /// the requester wrote beside them is. A person decides it, so an agent gets
+    /// `separation-required`, and whoever the space does not name as an approver `policy-denied`.
     pub async fn approval_ask(&self, message: MessageRef) -> Result<ApprovalRequest> {
-        self.run_changed(move |ctx| read_ask(ctx, message)).await
+        self.run_changed(move |ctx| {
+            let ask = read_ask(ctx, message)?;
+            approval::may_decide(ctx, &space::load(ctx.tx, message.space)?)?;
+            Ok(ask)
+        })
+        .await
     }
 
     async fn standing_request<S: Standing>(
@@ -625,13 +631,13 @@ impl Endpoint {
 
     /// What members have asked this space's approvers to decide and this one has not: bridge
     /// attachments, egress webhooks and every other operation that needs a human's approval
-    /// (§6.9). A member the space's policy does not name as an approver is asked nothing, and an
+    /// (§6.9). An agent, and a member the space's policy does not name as an approver, is asked nothing, and an
     /// attachment that was made, or a request that closed or lapsed, asks for nothing.
     pub async fn approval_asks(&self, space: SpaceId) -> Result<Vec<ApprovalAsk>> {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let me = ctx.principal()?;
-            if !approval::named_approvers(&record, &[], ctx.now).contains(&me) {
+            if crate::receive::verdict(approval::may_decide(ctx, &record))?.is_err() {
                 return Ok(Vec::new());
             }
             let asks: Vec<(Vec<u8>, Ask)> = ctx.tx.scan(kind::APPROVAL_ASK, space.as_bytes())?;

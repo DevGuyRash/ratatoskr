@@ -249,19 +249,55 @@ impl Base {
         )
         .await;
         self.world.register(&late).await;
+        let client = self.admits(host, space, &late, others).await;
+        (late, client)
+    }
+    /// An agent whom Alice admits. It may approve, as every member of this space may.
+    #[allow(dead_code)]
+    pub async fn admits_agent(&self, seed: u64) -> (sdk::Member, Arc<BrokerClient>) {
+        let agent = self
+            .world
+            .member(seed, PrincipalKind::Agent, KeyCustody::PrincipalHeld)
+            .await;
+        let client = self.admits(&self.alice, self.space, &agent, &[]).await;
+        for human in [&self.alice, &self.bob, &self.carol] {
+            acknowledge_pending(human, self.space).await;
+        }
+        (agent, client)
+    }
+    async fn admits(
+        &self,
+        host: &sdk::Member,
+        space: SpaceId,
+        late: &sdk::Member,
+        others: &[&sdk::Member],
+    ) -> Arc<BrokerClient> {
         for member in [&self.alice, &self.bob, &self.carol, &self.member]
             .iter()
             .chain(others)
         {
-            sdk::introduce(member, &late).await;
+            sdk::introduce(member, late).await;
         }
-        let client = self.world.client(&late).await;
+        let client = self.world.client(late).await;
         // It reads nothing before this, and so never learns that it was admitted.
         client.flush();
         self.world
-            .join(host, self.client_of(host), &late, space)
+            .join(host, self.client_of(host), late, space)
             .await;
-        (late, client)
+        client
+    }
+    /// Whether `member` may approve from now on, as Alice decides it.
+    #[allow(dead_code)]
+    pub async fn may_approve(&self, member: &sdk::Member, may: bool) {
+        self.grant(member, |rights| {
+            let right = rtk_policy::Right::new("approval:sign").unwrap();
+            if may {
+                rights.insert(right);
+            } else {
+                rights.remove(&right);
+            }
+        })
+        .await;
     }
 }
 /// `author` seals `text` in `space` in the format of a bridge to `platform`, as something that a
