@@ -555,7 +555,8 @@ fn record(
         revealed: Option<SecretEnvelope>,
         pending_ledger: Option<Signed<rtk_custodian::UseLedgerEntry>>,
         revealed_at: Option<rtk_types::Seq>,
-        // A record is read only as it is written, so every field of it is here, the empty ones too.
+        // A record is read only as it is written: with every field the first release had, the empty
+        // ones too, and without an empty one that is newer.
         signers: Vec<()>,
         recipients: Vec<CustodianRecipient>,
         authority: Option<Signed<rtk_proto::SecretAuthority>>,
@@ -563,7 +564,6 @@ fn record(
         replaced: bool,
         outbox: Option<()>,
         held: bool,
-        exchanging: Option<()>,
     }
     const WRAP: &str = "rtkd.secret-policy-wrap";
     let authority = state.join("secret-authority");
@@ -619,9 +619,8 @@ fn record(
         replaces: None,
         replaced: false,
         outbox: None,
-        // The custodian activated it above.
-        held: true,
-        exchanging: None,
+        // The custodian activated it above and takes it in at its first use.
+        held: false,
     };
     let directory = state.join("secret-policies");
     rtk_ipc::ensure_secure_socket_dir(&directory).unwrap();

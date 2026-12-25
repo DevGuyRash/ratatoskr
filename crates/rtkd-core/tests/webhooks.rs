@@ -3178,7 +3178,42 @@ async fn uses_of_every_form() {
         })
     };
     let space = r.base.space;
+    // All are made before the first use: from then on the daemon alone opens its record of secrets.
     let handle = made(space, vec![contained(&origin), veiled], None).await;
+    let counted = made(space, vec![contained(&origin)], Some(2)).await;
+    // A `swarm` takes secrets for X2 members only, whoever named the use.
+    let alice = &r.base.alice;
+    let swarm = alice
+        .endpoint
+        .create_space(
+            r.base.world.pki.template(rtk_policy::SpaceTemplate::Swarm),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    alice
+        .endpoint
+        .publish_space(&r.base.a, swarm)
+        .await
+        .unwrap();
+    let view = alice.endpoint.authority_view(swarm, alice.principal).await;
+    let mut rights = view.unwrap().rights;
+    rights.insert(rtk_policy::Right::new("secret:use").unwrap());
+    let named = alice
+        .endpoint
+        .publish_authority(
+            swarm,
+            alice.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights),
+                contained_secret_uses: ["contained-0".to_owned()].into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    r.base.a.wait_accepted(named, PATIENCE).await.unwrap();
+    let strict = made(swarm, vec![contained(&origin)], None).await;
 
     // Contained: once, whoever asks again, and labeled for what it is.
     let first = done(
@@ -3250,7 +3285,6 @@ async fn uses_of_every_form() {
     ));
 
     // A budget shared through the sequencer: two uses, and never a third.
-    let counted = made(space, vec![contained(&origin)], Some(2)).await;
     for id in [7, 8] {
         done(
             call(
@@ -3278,39 +3312,7 @@ async fn uses_of_every_form() {
     );
     assert_eq!(r.sink.deliveries().len(), 3);
 
-    // A `swarm` takes secrets for X2 members only, whoever named the use.
-    let alice = &r.base.alice;
-    let swarm = alice
-        .endpoint
-        .create_space(
-            r.base.world.pki.template(rtk_policy::SpaceTemplate::Swarm),
-            rtk_sdk::SpaceKind::Group,
-        )
-        .await
-        .unwrap();
-    alice
-        .endpoint
-        .publish_space(&r.base.a, swarm)
-        .await
-        .unwrap();
-    let view = alice.endpoint.authority_view(swarm, alice.principal).await;
-    let mut rights = view.unwrap().rights;
-    rights.insert(rtk_policy::Right::new("secret:use").unwrap());
-    let named = alice
-        .endpoint
-        .publish_authority(
-            swarm,
-            alice.principal,
-            rtk_sdk::AuthorityRules {
-                rights: Some(rights),
-                contained_secret_uses: ["contained-0".to_owned()].into(),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    r.base.a.wait_accepted(named, PATIENCE).await.unwrap();
-    let strict = made(swarm, vec![contained(&origin)], None).await;
+    // The swarm refuses it, although its use is named there.
     let refused = call(
         swarm,
         strict,
@@ -3372,7 +3374,10 @@ async fn provider_call() {
             "generate",
             &origin,
             &[
-                ("model", ParameterRule::Text { max_bytes: 32 }),
+                (
+                    "model",
+                    ParameterRule::Enumeration(["gpt-test".to_owned()].into()),
+                ),
                 ("max_tokens", ParameterRule::Integer { min: 1, max: 4096 }),
                 ("reservation_sha256", ParameterRule::Text { max_bytes: 64 }),
             ],
