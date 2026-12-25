@@ -25,8 +25,8 @@ use rtk_broker::wire::{
 use rtk_crypto::{KeyClass, OsRng, SigningKey, VerifyingKey};
 use rtk_proto::{
     AuthorityEvent, BrokerId, ControllerStatement, ControllerStatementBody, Cursor, CursorRead,
-    Frame, RevocationId, RevocationTarget, Scope, SendAccepted, SessionId, SessionResume, Signed,
-    SignedControllerStatement,
+    Frame, Refused, RevocationId, RevocationTarget, Scope, SendAccepted, SessionId, SessionResume,
+    Signed, SignedControllerStatement,
 };
 use rtk_types::{EffectClass, Generation, OrgId, Outcome, Seq, SpaceId};
 
@@ -70,6 +70,7 @@ on_both! {
     a_space_is_not_missing_while_a_peer_that_may_have_it_is_away => partner_away;
     a_peer_that_does_not_answer_tells_no_private_space_from_a_missing_one => silent_partner;
     a_peer_that_lost_a_space_is_asked_where_it_is_again => partner_restored;
+    the_time_tells_no_private_space_at_a_peer_from_a_missing_one => partners_distance;
     a_message_or_commit_a_peer_does_not_answer_for_is_not_refused => unanswered_send;
     a_peers_device_waits_while_its_orgs_root_is_unsure => unsure_root;
 }
@@ -696,6 +697,70 @@ async fn partner_restored(env: Env) {
     bob.close().await;
     a.stop().await;
     pair.b.stop().await;
+}
+
+/// A peer some way off has a private space. Finding it, asking for it and asking about the made-up one takes
+/// more round trips than a missing space does, and the answers leave at the same time (§13.9).
+async fn partners_distance(env: Env) {
+    const AWAY: Duration = Duration::from_millis(50);
+    let f_org = Org::new(false);
+    let (_, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    let (carol_id, bob_id) = (env.org.identity(), env.org.identity());
+    let mut carol = Client::connect(a.addr, &env.ca, &carol_id).await;
+    let mut bob = Client::connect(a.addr, &env.ca, &bob_id).await;
+    let here = create_space(&mut carol).await;
+    let there = SpaceId::from_bytes(random16());
+    let answers = async {
+        loop {
+            let answer = match fake.recv(WAIT).await {
+                Some(PeerMessage::Locate { id, space, .. }) => PeerMessage::Located {
+                    id,
+                    relays: (space == there).then_some(0),
+                },
+                Some(PeerMessage::Request { id, frame, .. }) => {
+                    let outcome = Outcome::NotFound;
+                    PeerMessage::Response {
+                        id,
+                        frames: vec![Frame::wrap(frame.corr, &Refused { outcome }).unwrap()],
+                    }
+                }
+                _ => continue,
+            };
+            tokio::time::sleep(AWAY).await;
+            fake.send(&answer).await;
+        }
+    };
+    let asks = async {
+        let mut took = [Vec::new(), Vec::new(), Vec::new()];
+        for _ in 0..7 {
+            let missing = SpaceId::from_bytes(random16());
+            for (space, took) in [here, there, missing].into_iter().zip(&mut took) {
+                for request in [
+                    Frame::wrap(0, &read(space)).unwrap(),
+                    Frame::wrap(0, &JoinCardRead { space }).unwrap(),
+                ] {
+                    let request = bob.corr_frame(request);
+                    let began = std::time::Instant::now();
+                    assert_eq!(refused(&bob.call_frame(request).await), Outcome::NotFound);
+                    took.push(began.elapsed());
+                }
+            }
+        }
+        took.map(|mut all| {
+            all.sort();
+            all[all.len() / 2]
+        })
+    };
+    let medians = tokio::select! {
+        medians = asks => medians,
+        () = answers => unreachable!(),
+    };
+    let apart = *medians.iter().max().unwrap() - *medians.iter().min().unwrap();
+    assert!(apart < AWAY / 2, "here, there, missing: {medians:?}");
+    carol.close().await;
+    bob.close().await;
+    drop(fake);
+    a.stop().await;
 }
 
 /// The same while the peer keeps its link and answers nothing. It is asked once about either space,

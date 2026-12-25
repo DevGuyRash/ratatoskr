@@ -1606,6 +1606,12 @@ where
         true => BrokerError::refused(reason),
         false => unanswered(),
     };
+    // Whether the answer may take a question to a peer.
+    let mut abroad = matches!(
+        (frame.cap.as_str(), frame.op.as_str()),
+        (caps::SIGNATURE_BINDING, core_ops::SESSION_RESUME)
+            | (AUTHORITY_CAP, wire::ops::IDENTITY_LOG)
+    );
     let started = tokio::time::Instant::now();
     let result = if let Err(error) = session.current(shared, read).await {
         Err(error)
@@ -1620,7 +1626,7 @@ where
         tokio::select! {
             // Give a completed self-revocation its acknowledgment before reporting closure.
             biased;
-            result = dispatch_inner(shared, sessions, router, session, frame) => result,
+            result = dispatch_inner(shared, sessions, router, session, frame, &mut abroad) => result,
             () = session.closer.closed() => {
                 Err(interrupted(session.closer.reason().unwrap_or(Outcome::Failed)))
             }
@@ -1637,11 +1643,25 @@ where
         // It was not begun because the session had ended. That is no word about the message.
         return closed(outcome.clone());
     }
-    if let Err(error) = &result
-        && let Some(deadline) = refusal_floor(error, started.elapsed())
-    {
-        // The uniform not-found also takes uniform time (§13.9): an identifier that does not
-        // exist, one that is private, and one the caller may not see are answered alike.
+    let abroad = abroad
+        && session.origin.is_none()
+        && shared.federation.as_ref().is_some_and(|f| f.has_partners());
+    // The uniform not-found also takes uniform time (§13.9): an identifier that does not
+    // exist, one that is private, and one the caller may not see are answered alike.
+    let elapsed = started.elapsed();
+    let deadline = match &result {
+        Err(error) if abroad => refusal_floor(error, elapsed.max(PEER_FLOOR)),
+        Err(error) => refusal_floor(error, elapsed),
+        // What a peer refused is as good as refused here.
+        Ok(frames) if abroad => frames
+            .iter()
+            .filter_map(|frame| frame.open::<Refused>().ok())
+            .find_map(|Refused { outcome }| {
+                refusal_floor(&BrokerError::refused(outcome), elapsed.max(PEER_FLOOR))
+            }),
+        Ok(_) => None,
+    };
+    if let Some(deadline) = deadline {
         hold_refusal(started + deadline).await;
     }
     let mut frames = match result {
@@ -1658,6 +1678,12 @@ where
 /// arrived, so its timing does not tell an unknown identifier from a private one (§13.9). While a
 /// peer is away that answer is `target-unavailable` ([`unless_elsewhere`]).
 pub(crate) const NOT_FOUND_FLOOR: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// The same for a request about a space, or somebody's journal, where this broker has partners. Such a
+/// space may be at one of them, and then the answer takes up to three round trips: to find it, to ask,
+/// and to hear that every partner answers ([`all_peers_answer`]). This covers partners up to about
+/// 90 ms there and back, as across an ocean.
+const PEER_FLOOR: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// Earliest reply offset for a private or absent identifier (§13.9).
 pub fn refusal_floor(
@@ -1822,6 +1848,7 @@ async fn dispatch_inner<P, J>(
     router: &Router,
     session: &Arc<Session>,
     frame: Frame,
+    abroad: &mut bool,
 ) -> BrokerResult<Vec<Frame>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -1843,7 +1870,7 @@ where
     // A request for a space a peer sequences goes toward that peer (§18.1, §18.7); a proxied
     // session's requests are never forwarded again (forwarding brokers relay below sessions).
     let asker = caller.clone();
-    match remote_target(shared, session, &frame).await? {
+    match remote_target(shared, session, &frame, abroad).await? {
         Some((Reach::Peer(peer), space)) => {
             forward(shared, peer, space, session, frame, caller.probationary).await
         }
@@ -3124,10 +3151,12 @@ where
 }
 
 /// Where a request about spaces is answered, with the first of them; `None` for any other request.
+/// `abroad` is set for one, because a peer may have to be asked.
 async fn remote_target<P, J>(
     shared: &Arc<Shared<P, J>>,
     session: &Session,
     frame: &Frame,
+    abroad: &mut bool,
 ) -> BrokerResult<Option<(Reach, SpaceId)>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -3137,7 +3166,10 @@ where
         return Ok(None);
     }
     match spaces_of(frame) {
-        Some(spaces) => remote_spaces(shared, session, &spaces).await,
+        Some(spaces) => {
+            *abroad = true;
+            remote_spaces(shared, session, &spaces).await
+        }
         None => Ok(None),
     }
 }

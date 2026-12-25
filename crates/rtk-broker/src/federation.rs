@@ -573,6 +573,14 @@ impl Federation {
         self.peers.contains_key(&peer)
     }
 
+    /// Whether this broker peers with any other than the members of its own cluster.
+    pub(crate) fn has_partners(&self) -> bool {
+        let cluster = self.cluster.get();
+        self.peers
+            .keys()
+            .any(|peer| cluster.is_none_or(|members| !members.contains(peer)))
+    }
+
     /// The peers of this broker that share its store.
     #[cfg(feature = "raft")]
     pub(crate) fn set_cluster(&self, members: BTreeSet<BrokerId>) {
