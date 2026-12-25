@@ -33,6 +33,13 @@ enum DeviceStep {
         #[arg(long)]
         invitation: PathBuf,
     },
+    /// Say whether the recovery code on your paper, which you type, is the one that a message names by
+    /// its key. Only on a computer of your own where no agent runs. The code is kept nowhere, but what
+    /// you type stays visible in the terminal and its scrollback: clear them afterwards.
+    CheckCode {
+        #[arg(long)]
+        key: String,
+    },
     /// Answer `rtk enroll --add-device`: makes this device's keys and new controller keys.
     Join {
         /// A directory of its own for this device's keys.
@@ -864,6 +871,7 @@ fn entry() -> Result<()> {
                     let invitation = zeroize::Zeroizing::new(std::fs::read_to_string(invitation)?);
                     rtkd_core::first_device::enroll(&state_dir, &invitation).await
                 }
+                DeviceStep::CheckCode { key } => rtkd_core::recovery::check_code(&key).await,
                 DeviceStep::Join { state_dir } => second_device::join(&state_dir).await,
                 #[cfg(target_os = "linux")]
                 DeviceStep::Admit { service, code } => {

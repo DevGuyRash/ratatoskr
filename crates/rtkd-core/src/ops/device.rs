@@ -60,7 +60,7 @@ pub(super) async fn dispatch(
                 );
             }
             runtime.set_display_name(input.display_name)?;
-            let proposal = endpoint.prepare_recovery_handoff().await.map_err(domain)?;
+            let proposal = crate::recovery::prepare_handoff(&runtime).await?;
             let note = match proposal {
                 None => Some(crate::recovery::no_handoff(endpoint).await?),
                 Some(_) => None,
@@ -127,6 +127,12 @@ pub(super) async fn dispatch(
             }
         }
         (OperationId::DeviceRotate, Request::DeviceRotate(input)) => {
+            // Another device's key is refused for whose it is, and not for who decides here.
+            if input.device == runtime.device()
+                && let Some(refusal) = super::needs_device(operation, &runtime).await?
+            {
+                return Ok(refusal);
+            }
             prepare(
                 operation,
                 endpoint,
@@ -185,6 +191,9 @@ pub(super) async fn dispatch(
                         .ok_or_else(|| Error::refused(Outcome::NotFound, "identity alert"))
                 })
                 .collect::<Result<Vec<_>>>()?;
+            if let Some(refusal) = super::needs_device(operation, &runtime).await? {
+                return Ok(refusal);
+            }
             prepare(
                 operation,
                 endpoint,

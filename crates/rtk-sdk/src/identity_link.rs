@@ -128,6 +128,12 @@ pub(crate) fn complete_link(
     )?;
     let body = rtk_codec::to_vec(&DeviceSetNotice { entry })?;
     crate::identity_journal::broadcast(ctx, DEVICE_SET_CONTROL, &body)?;
+    // The new device is not told of a code that nobody confirmed. It meets that in the journal, and
+    // says so there as this one does.
+    if crate::first_code::foreign(ctx)?.is_some() && facts.recovery_changes.is_empty() {
+        facts.recovery_key = None;
+        facts.recovery_binding = None;
+    }
     let approval = LinkApproval {
         certificate,
         certificate_signer: own_key,

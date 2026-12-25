@@ -230,7 +230,7 @@ fn plainly(outcome: &Outcome) -> &'static str {
 }
 
 /// What a person is told who has no device to decide on.
-pub(crate) const NEEDS_DEVICE: &str = "You decide this on a device of yours that your agents cannot reach, and you have none. Run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours, then repeat this.";
+pub(crate) const NEEDS_DEVICE: &str = "You decide this on a device of yours that your agents cannot reach, and none is known here. If you linked one just now, wait a minute and repeat this. Otherwise run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours, then repeat this.";
 
 /// The refusal of a decision this principal has no device to make on (PRD §20.1): it says what they
 /// need, where a proposal's ID would be one they can do nothing with.

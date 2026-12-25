@@ -72,6 +72,11 @@ pub(crate) fn generate(ctx: &mut Ctx<'_>, principal: PrincipalId) -> Result<(Ver
     Ok((key, true))
 }
 
+/// The recovery signer this device made for `principal`.
+pub(crate) fn made_here(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<VerifyingKey>> {
+    ctx.tx.get(kind::SINGLETON, &marker(principal))
+}
+
 /// Whether the recovery code this device generated for `principal` was never handed over.
 pub(crate) fn unreleased(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<bool> {
     ctx.tx.exists("recovery-code", principal.as_bytes())
@@ -81,10 +86,14 @@ impl Endpoint {
     /// Idempotently create a recovery signer and keep its code sealed under the endpoint wrap
     /// key until a separated ceremony hands it to the human. The proposal contains no code.
     /// `None` where the principal has a code that this device does not hold: it was handed over, or
-    /// made on another device or by a recovery.
+    /// made on another device or by a recovery. Nor is there one while the journal goes by a code that
+    /// nobody confirmed: the one made here counts for nobody then.
     pub async fn prepare_recovery_handoff(&self) -> Result<Option<ProposalId>> {
         self.run(move |ctx| {
             let principal = ctx.principal()?;
+            if crate::first_code::foreign(ctx)?.is_some() {
+                return Ok(None);
+            }
             let made = ctx
                 .tx
                 .get::<VerifyingKey>(kind::SINGLETON, &marker(principal))?;
@@ -227,7 +236,8 @@ impl Endpoint {
     /// On the agent's machine: put `next`, the code of the person's own device, in the place of the
     /// one made here, and destroy that. Nobody ever wrote it down, and whoever can read this
     /// machine's key store could recover with it. Whether there was one; a code that was handed over
-    /// stays the person's.
+    /// stays the person's. Nothing changes while the journal goes by a code that nobody confirmed:
+    /// nobody would accept `next` in the place of one that does not count.
     pub async fn replace_unreleased_code(
         &self,
         client: &crate::BrokerClient,
@@ -236,7 +246,7 @@ impl Endpoint {
         let replaced = self
             .run(move |ctx| {
                 let principal = ctx.principal()?;
-                if !unreleased(ctx, principal)? {
+                if crate::first_code::foreign(ctx)?.is_some() || !unreleased(ctx, principal)? {
                     return Ok(false);
                 }
                 let key = ctx
@@ -479,7 +489,7 @@ fn seal(
 }
 
 /// The recovery signer in force for `principal`, as this endpoint knows it.
-fn in_force(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<VerifyingKey>> {
+pub(crate) fn in_force(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<VerifyingKey>> {
     let facts =
         crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     Ok(facts

@@ -277,7 +277,11 @@ pub(crate) fn recovery_state(
 }
 
 /// The journal entries this endpoint holds for `principal`, in position order.
-fn entries(tx: &Tx<'_>, principal: PrincipalId, own: bool) -> Result<Vec<JournaledIdentity>> {
+pub(crate) fn entries(
+    tx: &Tx<'_>,
+    principal: PrincipalId,
+    own: bool,
+) -> Result<Vec<JournaledIdentity>> {
     let store = if own {
         kind::IDENTITY_JOURNAL
     } else {
@@ -840,21 +844,28 @@ fn relay_open(ctx: &mut Ctx<'_>, state: &IdentityState) -> Result<()> {
 }
 
 /// Learn what a journal entry says about its principal's device set: the device a recovery
-/// admitted, an admission, a removal or a recovery-signer rotation. What is held is skipped.
-fn learn_device_set(ctx: &Ctx<'_>, event: &AuthorityEvent) -> Result<()> {
-    crate::identity_recovery::learn(ctx, event)?;
+/// admitted, an admission, a removal or a recovery-signer rotation. What is held is skipped. Returns
+/// a recovery that does not count, with the reason.
+pub(crate) fn learn_device_set(
+    ctx: &Ctx<'_>,
+    event: &AuthorityEvent,
+) -> Result<Option<crate::identity_recovery::Ignored>> {
+    let ignored = crate::identity_recovery::learn(ctx, event)?;
     if let Ok(Some(IdentityEvent::Record(record))) = IdentityEvent::from_authority(event) {
         apply_record(ctx, &record)?;
     }
-    Ok(())
+    Ok(ignored)
 }
 
 /// Take on every change of `principal`'s device set that the journal entries held here carry. One
-/// that did not check when it arrived, because what it builds on had not, counts once it can.
+/// that did not check when it arrived, because what it builds on had not, counts once it can. A
+/// recovery that does not count now either is ignored, and this device says so.
 fn settle_device_set(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
     let own = principal == ctx.principal()?;
     for notice in entries_of(ctx.tx, principal, own)? {
-        learn_device_set(ctx, &notice.event)?;
+        if let Some(ignored) = learn_device_set(ctx, &notice.event)? {
+            ignored.say(ctx)?;
+        }
     }
     drop_void(ctx, principal)
 }
@@ -1037,6 +1048,8 @@ pub(crate) fn apply_device_set(ctx: &Ctx<'_>, change: &DeviceSetChange) -> Resul
                 device_signature: *device_signature,
             });
         }
+        // Its place in the journal decides whether it counts.
+        DeviceSetChange::RecoveryBound { .. } => return crate::first_code::take_on(ctx, principal),
     }
     if let Err(error) = crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts) {
         tracing::info!(target: "rtk_sdk", %principal, %error, "a journaled device-set change did not check");
@@ -1126,6 +1139,9 @@ fn record_read(
     page: IdentityLog,
 ) -> Result<u64> {
     let through = page_through(ctx, principal, after, &page)?;
+    // First, because what the entries say can rest on nothing being left out before them.
+    ctx.tx
+        .put(kind::AUTHORITY_CURSOR, principal.as_bytes(), &through)?;
     for entry in page.entries {
         let notice = IdentityNotice {
             receipt: entry.receipt,
@@ -1141,8 +1157,6 @@ fn record_read(
     }
     settle_device_set(ctx, principal)?;
     keep_in_force(ctx, principal, false)?;
-    ctx.tx
-        .put(kind::AUTHORITY_CURSOR, principal.as_bytes(), &through)?;
     crate::credential_renewal::settle_due(ctx, principal)?;
     Ok(through)
 }
@@ -1747,6 +1761,7 @@ impl Endpoint {
                 .run_changed(move |ctx| {
                     let through = page_through(ctx, principal, after, &page)?;
                     let done = page.entries.is_empty() && through == after;
+                    ctx.tx.put(kind::SINGLETON, CURSOR, &through)?;
                     for entry in page.entries {
                         accept_own(
                             ctx,
@@ -1756,7 +1771,6 @@ impl Endpoint {
                             },
                         )?;
                     }
-                    ctx.tx.put(kind::SINGLETON, CURSOR, &through)?;
                     Ok(done)
                 })
                 .await?;
@@ -1778,8 +1792,10 @@ impl Endpoint {
 
     /// Journal the changes this device made to its principal's device set (a device it linked,
     /// one it removed, a recovery it took part in), in the order it made them, so every other
-    /// device of the principal and its identity authority apply them too (§4.1).
+    /// device of the principal and its identity authority apply them too (§4.1). The first recovery
+    /// code goes before them all.
     pub async fn submit_device_set_changes(&self, client: &BrokerClient) -> Result<()> {
+        self.queue_first_code().await?;
         loop {
             let next = self
                 .run(|ctx| {

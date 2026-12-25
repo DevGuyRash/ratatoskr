@@ -82,6 +82,7 @@ const MEMBER_OVERDUE: &str = "the identity authority of its organization has not
 
 const SERVER_ROOT: &str = "the server does not accept this identity. The root of its organization was changed: the server may still stand on the earlier one, so ask whoever runs it whether they installed the present root with `rtkd org-root install`, and the organization's operator whether this identity still belongs to it";
 const NOT_KNOWN_YET: &str = "the server does not accept this device. It learns of a device that was just linked from the identity authority of its organization, about a minute later and only while that runs: wait a moment and run `rtk up` again. If this goes on, the device was removed from its identity, or its organization belongs to another server: ask whoever runs the organization which of the two it is";
+const NO_CONNECTION: &str = "this device gets no connection to its server: check that the server runs and that this computer reaches it, and then run this command again";
 const REMOVED: &str = "somebody recovered this identity with its recovery code and removed this device. If that was not you, object within 72 hours of that recovery: `rtk daemon status` says how and until when";
 
 /// Whether the authority key that certifies this daemon's principal is kept here.
@@ -147,12 +148,11 @@ async fn root_changed(runtime: &EndpointRuntime) -> bool {
     root.is_ok_and(|root| root.generation() > 0)
 }
 
-/// What to say of a broker session that `client` did not get in time: `context`, unless the broker
-/// answered that it does not know the device.
-pub(crate) fn unanswered(client: &rtk_sdk::BrokerClient, context: &'static str) -> &'static str {
+/// What to say of a broker session that `client` did not get in time.
+pub(crate) fn unanswered(client: &rtk_sdk::BrokerClient) -> &'static str {
     match &*client.status().borrow() {
         rtk_sdk::ClientStatus::Disconnected(Some(Outcome::NotAdmitted)) => NOT_KNOWN_YET,
-        _ => context,
+        _ => NO_CONNECTION,
     }
 }
 

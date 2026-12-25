@@ -50,6 +50,23 @@
         ],
         "type": "object"
       },
+      "AcceptedRecoveryCode": {
+        "description": "A first recovery code that this installation did not make for its identity `principal`, and that\nwas accepted.",
+        "properties": {
+          "description": {
+            "description": "Which one, when, on which device, and what to do if that was somebody else, in words for a\nperson.",
+            "type": "string"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          }
+        },
+        "required": [
+          "principal",
+          "description"
+        ],
+        "type": "object"
+      },
       "AckRequest": {
         "additionalProperties": false,
         "description": "Record an explicit member acknowledgment, or the claim that the member acted.",
@@ -4988,6 +5005,13 @@
       "DaemonStatus": {
         "description": "Observed role state, without process credentials.",
         "properties": {
+          "accepted_codes": {
+            "description": "Those of them that were accepted since, for good: an agent could have linked a device of its\nown and accepted one there (PRD §20.1). Absent while there are none.",
+            "items": {
+              "$ref": "#/components/schemas/AcceptedRecoveryCode"
+            },
+            "type": "array"
+          },
           "classes": {
             "$ref": "#/components/schemas/ClassReport"
           },
@@ -5006,6 +5030,13 @@
             "description": "What certifies an agent of this installation, should have been renewed by now and was not\n(PRD §4.1, §4.7). Absent while every renewal happens when it is due.",
             "items": {
               "$ref": "#/components/schemas/Expiring"
+            },
+            "type": "array"
+          },
+          "foreign_codes": {
+            "description": "First recovery codes that the identity journal of an agent of this installation names and\nthat were not made here (PRD §4.6, §7.6). `device.alerts` lists them too. Absent while there\nare none.",
+            "items": {
+              "$ref": "#/components/schemas/ForeignRecoveryCode"
             },
             "type": "array"
           },
@@ -8469,6 +8500,28 @@
         "required": [
           "space",
           "action"
+        ],
+        "type": "object"
+      },
+      "ForeignRecoveryCode": {
+        "description": "A first recovery code that this installation did not make for its identity `principal`.",
+        "properties": {
+          "alert": {
+            "description": "The name `device.accept-alerts` approves it by.",
+            "type": "string"
+          },
+          "description": {
+            "description": "What it is and who can do what, in words for a person.",
+            "type": "string"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          }
+        },
+        "required": [
+          "principal",
+          "alert",
+          "description"
         ],
         "type": "object"
       },

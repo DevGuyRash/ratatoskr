@@ -100,6 +100,10 @@ impl Endpoint {
         proposal: ProposalId,
         confirmation: Signed<CeremonyConfirmation>,
     ) -> Result<IdentityOutcome> {
+        // A shell decides only until there is a separate device, which another one can have linked.
+        if confirmation.statement.channel == rtk_proto::CeremonyChannel::SharedShell {
+            self.sync_identity(client).await?;
+        }
         let confirmed = self
             .run_changed(move |ctx| {
                 let authorized = ctx
@@ -188,7 +192,7 @@ impl Endpoint {
                     }
                     IdentityDecision::RotateDevice { .. } => Confirmed::Pending(Action::Rotate),
                     IdentityDecision::AcceptAlerts { alerts } => {
-                        crate::transparency::accept(ctx, &alerts)?;
+                        crate::transparency::accept(ctx, &alerts, confirmation.statement.device)?;
                         Confirmed::Done(IdentityOutcome::AlertsAccepted)
                     }
                 };

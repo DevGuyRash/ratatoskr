@@ -9,7 +9,7 @@
 //! word it rests.
 use crate::Result;
 use crate::endpoint::{Ctx, Endpoint};
-use crate::posture::{ControllerLocation, MemberPosture, current, held, record};
+use crate::posture::{ControllerLocation, MemberPosture, held, record};
 use crate::store::Tx;
 use crate::trust::SignedBy;
 use rtk_crypto::{KeyClass, StatementClass};
@@ -426,12 +426,10 @@ pub(crate) fn has_separate_device(ctx: &Ctx<'_>, principal: PrincipalId) -> Resu
     let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
         return Ok(false);
     };
-    for device in facts
-        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
-        .active_devices()
-    {
-        if current(ctx.tx, &ctx.inner.trust, device, ctx.now)?.is_some_and(|posture| {
-            posture.declaration.controller_separation != ControllerSeparation::Cc3
+    // What the org declared of a device that was removed since, or did not renew, still counts.
+    for entry in &facts.chain {
+        if held(ctx, entry.certificate.statement.device)?.is_some_and(|posture| {
+            posture.statement.declaration.controller_separation != ControllerSeparation::Cc3
         }) {
             return Ok(true);
         }
