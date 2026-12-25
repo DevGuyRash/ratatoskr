@@ -1365,13 +1365,18 @@ struct AirlockEntry {
 }
 
 /// Whether this endpoint knows `space` to be sealed: as a member of it, or from an invitation that
-/// waits in its airlock.
+/// waits in its airlock or that it accepted and has no Welcome for yet.
 pub(crate) fn known_sealed(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
     if let Some(record) = find(ctx.tx, space)? {
         return Ok(!record.group.is_transparent());
     }
-    let held: Option<AirlockEntry> = ctx.tx.get(kind::AIRLOCK, space.as_bytes())?;
-    Ok(held.is_some_and(|held| !held.invitation.statement.group.is_transparent()))
+    let held = airlock_entries(ctx, space)?.into_iter();
+    let accepted = ctx.tx.scan::<PendingJoin>(kind::JOIN, &[])?.into_iter();
+    Ok(held
+        .map(|(_, held)| held.invitation)
+        .chain(accepted.filter_map(|(_, join)| join.invitation))
+        .map(|invitation| invitation.statement)
+        .any(|told| told.space == space && !told.group.is_transparent()))
 }
 
 /// A direct space proposed by this endpoint, created only once the peer's join is admitted.
