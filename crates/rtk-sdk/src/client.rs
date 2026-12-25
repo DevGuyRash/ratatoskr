@@ -2350,7 +2350,25 @@ async fn refuse(endpoint: &Endpoint, id: OutboxId, outcome: Outcome) -> Result<b
                 }))
             })
             .await?;
-    let outcome = if unled { Outcome::Overloaded } else { outcome };
+    // A broker that can't reach the space's sequencer says nothing of the message. Nor does one that
+    // speaks of its own trouble: if an earlier try went without an answer, it may have the message all
+    // the same (§10.1, §19).
+    let waits = match outcome {
+        Outcome::TargetUnavailable => true,
+        // The last one is of a broker that is closed after a restore.
+        Outcome::Failed
+        | Outcome::TimedOut
+        | Outcome::JournalUnavailable
+        | Outcome::OutcomeUnknown {
+            reason: Some(rtk_types::UnknownReason::EvidenceGap),
+        } => {
+            endpoint
+                .run(move |ctx| crate::transmission::unanswered_before(ctx, id))
+                .await?
+        }
+        _ => unled,
+    };
+    let outcome = if waits { Outcome::Overloaded } else { outcome };
     match outcome {
         Outcome::Overloaded | Outcome::OutcomeUnknown { reason: None } => {
             if outcome == Outcome::Overloaded {

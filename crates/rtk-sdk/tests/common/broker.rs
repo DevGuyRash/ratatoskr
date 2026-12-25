@@ -141,6 +141,7 @@ struct Inner<P, J> {
     /// Whether receipts reach the sender of the message they are about, as a real broker has it.
     forward_receipts: AtomicBool,
     overload_sends: AtomicU64,
+    trouble: StdMutex<Option<Outcome>>,
     /// What the next questions about a quorum wake are answered; met, once this is used up.
     quorum_answers:
         StdMutex<std::collections::VecDeque<Result<rtk_broker::quorum::QuorumDecision, Outcome>>>,
@@ -249,6 +250,7 @@ where
                 receipts: AtomicU64::new(0),
                 forward_receipts: AtomicBool::new(false),
                 overload_sends: AtomicU64::new(0),
+                trouble: StdMutex::new(None),
                 quorum_answers: StdMutex::default(),
                 fence_next: AtomicU64::new(0),
                 refuse_after_acceptance: AtomicBool::new(false),
@@ -601,8 +603,15 @@ where
     }
 
     pub fn overload_sends(&self, count: u64, hold: bool) {
+        *self.inner.trouble.lock().unwrap() = None;
         self.inner.overload_sends.store(count, Ordering::SeqCst);
         self.inner.hold_overloads.store(hold, Ordering::SeqCst);
+    }
+
+    /// Answer the next `count` sends with `outcome`, and store none of them.
+    pub fn refuse_sends(&self, count: u64, outcome: Outcome) {
+        self.overload_sends(count, false);
+        *self.inner.trouble.lock().unwrap() = Some(outcome);
     }
 
     /// Refuse every commit that says it removes one of `devices`, as the broker does where its
@@ -1344,15 +1353,9 @@ where
                 if self.inner.hold_overloads.load(Ordering::SeqCst) {
                     return None;
                 }
-                return Some(vec![
-                    Frame::wrap(
-                        frame.corr,
-                        &Refused {
-                            outcome: Outcome::Overloaded,
-                        },
-                    )
-                    .unwrap(),
-                ]);
+                let trouble = self.inner.trouble.lock().unwrap().clone();
+                let outcome = trouble.unwrap_or(Outcome::Overloaded);
+                return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).unwrap()]);
             }
             {
                 let mut state = self.inner.state.lock().await;

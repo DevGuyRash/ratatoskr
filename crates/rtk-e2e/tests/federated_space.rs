@@ -94,7 +94,11 @@ struct World {
 impl World {
     /// Two brokers that peer, each homing its own org. No endpoint knows of the other org yet.
     async fn peered() -> Self {
-        let env = Env::new(Backend::Sqlite).await.unwrap();
+        Self::peered_on(Backend::Sqlite).await
+    }
+
+    async fn peered_on(backend: Backend) -> Self {
+        let env = Env::new(backend).await.unwrap();
         let ca = PeerCa::new();
         let mut a_pki = sdk::system_pki();
         let mut b_pki = a_pki.separate_org(9);
@@ -196,6 +200,25 @@ impl World {
         for broker in [self.a, self.b].into_iter().flatten() {
             broker.stop().await;
         }
+    }
+}
+
+/// A's storage takes no message and no commit while this is held.
+struct Stuck(tokio_postgres::Client);
+
+impl Stuck {
+    async fn at(world: &World) -> Self {
+        let pg = world.env.pg.as_ref().unwrap();
+        let client = pg.cluster.connect(&pg.primary).await;
+        let lock = "BEGIN; LOCK TABLE space_log IN SHARE ROW EXCLUSIVE MODE";
+        client.batch_execute(lock).await.unwrap();
+        Self(client)
+    }
+
+    /// Bob's server has given up waiting for A's answer, and only then A stores what it was given.
+    async fn outlasts_the_answer(self) {
+        tokio::time::sleep(std::time::Duration::from_secs(33)).await;
+        self.0.batch_execute("ROLLBACK").await.unwrap();
     }
 }
 
@@ -336,6 +359,9 @@ async fn has(seat: &Seat, space: SpaceId, expected: &[&str]) {
     })
     .await;
 }
+
+/// The pauses between tries grow, so the one that gets the answer may be some way off.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(90);
 
 struct Seat {
     member: sdk::Member,
@@ -684,14 +710,95 @@ async fn a_partners_server_that_comes_back_is_met_again() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(!bob.member.endpoint.broker_regressed());
     }
+    // What he writes meanwhile waits.
+    let endpoint = &bob.member.endpoint;
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let early = endpoint.send_text(space, thread, "hello?".into()).await;
+    let early = early.unwrap();
+    let waits = std::time::Duration::from_secs(2);
+    let waits = bob.client.wait_accepted(early, waits).await;
+    assert_eq!(waits.unwrap_err().outcome(), Outcome::DurablyQueued);
+    let status = endpoint.outbox_status(early).await.unwrap();
+    assert_eq!(status, rtk_sdk::OutboxStatus::Queued);
     world.starts(0, address).await;
+    bob.client.wait_accepted(early, PATIENCE).await.unwrap();
     say(&alice.member, &alice.client, space, "back again").await;
-    let mut said = vec!["from one org", "from the other", "back again"];
+    let mut said = vec!["from one org", "from the other", "hello?", "back again"];
     has(&bob, space, &said).await;
     say(&bob.member, &bob.client, space, "so am I").await;
     said.push("so am I");
     has(&alice, space, &said).await;
     assert!(!bob.member.endpoint.broker_regressed());
+    world.close([alice, bob]).await;
+}
+
+/// A's broker stores Bob's message after his own has given up waiting for the answer. Everybody has the
+/// message once, his next one follows it, and Alice still writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_a_partners_server_answers_too_late_is_there_once() {
+    logged();
+    let world = World::peered_on(Backend::Postgres).await;
+    let (alice, bob, space) = together(&world, true).await;
+    talk(&alice, &bob, space).await;
+    let endpoint = &bob.member.endpoint;
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let stuck = Stuck::at(&world).await;
+    let sent = endpoint.send_text(space, thread, "stored late".into());
+    let sent = sent.await.unwrap();
+    stuck.outlasts_the_answer().await;
+    bob.client.wait_accepted(sent, PATIENCE).await.unwrap();
+    say(&bob.member, &bob.client, space, "the next one").await;
+    say(&alice.member, &alice.client, space, "and hers").await;
+    let said = [
+        "from one org",
+        "from the other",
+        "stored late",
+        "the next one",
+        "and hers",
+    ];
+    for seat in [&alice, &bob] {
+        has(seat, space, &said).await;
+    }
+    world.close([alice, bob]).await;
+}
+
+/// The same with a commit: Bob burns what he said, so his device ends the epoch. Both are in the same
+/// one afterwards, and both write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_a_partners_server_answers_too_late_is_made_once() {
+    logged();
+    let world = World::peered_on(Backend::Postgres).await;
+    let (alice, bob, space) = together(&world, true).await;
+    talk(&alice, &bob, space).await;
+    let (a, b) = (&alice.member.endpoint, &bob.member.endpoint);
+    let own = b.history(space).await.unwrap();
+    let own = own
+        .iter()
+        .rfind(|entry| entry.sender == bob.member.principal);
+    let burned = own.unwrap().message;
+    let before = b.space_info(space).await.unwrap().epoch;
+    let stuck = Stuck::at(&world).await;
+    b.burn_local(burned).await.unwrap();
+    bob.client.flush();
+    stuck.outlasts_the_answer().await;
+    for endpoint in [a, b] {
+        let moved = async || endpoint.space_info(space).await.unwrap().epoch == before + 1;
+        sdk::eventually(endpoint, moved).await;
+    }
+    say(&alice.member, &alice.client, space, "a new epoch").await;
+    say(&bob.member, &bob.client, space, "for me too").await;
+    has(
+        &alice,
+        space,
+        &[
+            "from one org",
+            "from the other",
+            "a new epoch",
+            "for me too",
+        ],
+    )
+    .await;
+    has(&bob, space, &["from one org", "a new epoch", "for me too"]).await;
     world.close([alice, bob]).await;
 }
 
