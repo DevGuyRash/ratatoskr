@@ -101,6 +101,8 @@ mod implementation {
         behalf: Option<Arc<Live>>,
         /// Whether a use was permitted and the custodian did not refuse it: it may have happened.
         begun: Arc<AtomicBool>,
+        /// Whether that was so of a use before the latest one.
+        used: Arc<AtomicBool>,
     }
     /// A provider call's reservation: the ledger and the durable reservation of its maximum.
     struct ProviderBudget {
@@ -688,7 +690,9 @@ mod implementation {
         client: &rtk_sdk::BrokerClient,
     ) -> Result<()> {
         // What ends the run from here on is said of this use, not of one before it.
-        binding.begun.store(false, Ordering::SeqCst);
+        if binding.begun.swap(false, Ordering::SeqCst) {
+            binding.used.store(true, Ordering::SeqCst);
+        }
         // The gate's own check: only a mounted clause is ever authorized.
         let clause = match binding.clause(&request.use_name) {
             Ok(clause) => clause,
@@ -1120,10 +1124,11 @@ mod implementation {
             .await?;
         let run_id = random_id();
         let begun = Arc::new(AtomicBool::new(false));
+        let used = Arc::new(AtomicBool::new(false));
         let result = async {
             peer.accept_in_cell(payload, record.facts.clone(), cell).await?;
             crate::secret_state::note_held(&context.state_dir, mount.handle, record.policy.generation).await?;
-            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), policy_keys, principal, record, state_dir: context.state_dir.clone(), revoked, clauses, key, attestation, parameters, enforcement: report.x.class, budget, behalf, begun: begun.clone() };
+            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), policy_keys, principal, record, state_dir: context.state_dir.clone(), revoked, clauses, key, attestation, parameters, enforcement: report.x.class, budget, behalf, begun: begun.clone(), used: used.clone() };
             // D4: each mounted pass-through clause's grant is recorded before any use.
             for clause in binding.clauses.iter().filter(pass_through) {
                 let grant_call = binding.call(random_id(), UseEffect::Internal, &clause.name, None, None, None).await?;
@@ -1194,13 +1199,25 @@ mod implementation {
         // be a second one (§10.2).
         let (exit, output) = ended.map_err(|error| {
             let known = matches!(error.outcome(), Outcome::OutcomeUnknown { .. });
-            if known || !begun.load(Ordering::SeqCst) {
+            if known {
                 return error;
+            }
+            if !begun.load(Ordering::SeqCst) {
+                if !used.load(Ordering::SeqCst) {
+                    return error;
+                }
+                let why = error.reason().unwrap_or("the run failed");
+                return Error::Explained {
+                    outcome: error.outcome(),
+                    reason: format!(
+                        "{why}. An earlier use of the secret in this run was made, and running the tool again makes it again"
+                    ),
+                };
             }
             tracing::warn!(target: "rtk_service", %error, "a run failed after a use of its secret began");
             Error::refused(
                 Outcome::OutcomeUnknown { reason: None },
-                "a use of the secret began, and the run failed before it was recorded",
+                "a use of the secret began, and the run failed afterwards",
             )
         })?;
         crate::api::completed(

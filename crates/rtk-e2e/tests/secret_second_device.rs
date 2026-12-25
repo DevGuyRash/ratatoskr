@@ -22,10 +22,17 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use support::{Daemon, WAIT};
 
-/// The tool's one request with the credential, on `device`.
+/// The tool's one request with the credential.
+const USE: &str =
+    "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"";
+
 async fn uses(device: &Daemon, handle: SecretHandleId, origin: &str) -> Value {
+    runs(device, handle, origin, USE).await
+}
+
+/// A tool that is `script`, with the credential, on `device`.
+async fn runs(device: &Daemon, handle: SecretHandleId, origin: &str, script: &str) -> Value {
     let mount = format!("CREDENTIAL={handle}@{origin}");
-    let script = "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"";
     rtk(
         device,
         &[
@@ -208,7 +215,8 @@ async fn received(device: &Daemon, space: rtk_types::SpaceId, text: &str) -> Str
 
 /// A clock may be up to a minute behind the server's (§3.9). Whoever reads a message there answers
 /// it at once, and a tool uses a credential as often as it is run. When what follows such a use goes
-/// wrong, nobody reads that it was refused: a second run would be a second use (§10.2).
+/// wrong, nobody reads that it was refused: a second run would be a second use (§10.2). Where a later
+/// use of the same run is refused, the person learns that as well.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_laptop_whose_clock_is_behind_answers_and_uses_a_credential() {
     let canary = Canary::generate(&mut rand_core::OsRng);
@@ -244,12 +252,34 @@ async fn a_laptop_whose_clock_is_behind_answers_and_uses_a_credential() {
         assert_eq!(desk.api.authorized(), used + 1, "{off} ms");
     }
 
+    // The tool uses it twice, and between the two the clock goes wrong.
+    clock.set_off(0);
+    let twice = format!("{USE}; sleep 12; {USE}");
+    let goes_wrong = async {
+        while desk.api.authorized() < 3 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        clock.set_off(-120_000);
+    };
+    let ran = tokio::time::timeout(WAIT, async {
+        tokio::join!(runs(&laptop, handle, &origin, &twice), goes_wrong).0
+    });
+    let ran = ran.await.expect("the first of the two uses");
+    assert_eq!(desk.api.authorized(), 3, "only the first use: {ran}");
+    assert_eq!(ran["outcome"], "policy-input-stale", "{ran}");
+    let why = ran["reason"].as_str().unwrap();
+    assert!(
+        why.contains("earlier use") && why.contains("again"),
+        "{why}"
+    );
+
     clock.set_off(0);
     laptop.restart_with_failpoints("executor.pb3=error").await;
     let up = json!({ "broker": desk.remote, "display_name": null }).to_string();
     own_devices::completes("the laptop again", &laptop, &["up", "--args", &up]).await;
     let ran = uses(&laptop, handle, &origin).await;
-    assert_eq!(desk.api.authorized(), 3, "the credential was used: {ran}");
+    assert_eq!(desk.api.authorized(), 4, "the credential was used: {ran}");
     assert_eq!(ran["outcome"], "outcome-unknown", "{ran}");
     drop(laptop);
     desk.stop().await;
