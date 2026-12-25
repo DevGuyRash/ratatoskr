@@ -455,7 +455,23 @@ async fn register_egress(
     }
     let endpoint = runtime.endpoint();
     let client = runtime.sequencer().await?;
+    // One's own approval of what one registers never counts, nor an agent's (PRD §6.9).
+    let approvable = endpoint
+        .people_can_approve(input.space, vec![runtime.principal()])
+        .await
+        .map_err(domain)?;
+    let unapprovable = || {
+        crate::api::reported(
+            operation,
+            Outcome::PolicyDenied,
+            None,
+            Some(super::NO_PERSON_APPROVES),
+        )
+    };
     let Some(proposal) = input.approval else {
+        if !approvable {
+            return unapprovable();
+        }
         let now = endpoint.now();
         let id = fresh();
         let config = config(runtime, &input, id, Kind::Egress, sink(&input)?, now)?;
@@ -605,6 +621,9 @@ async fn register_egress(
             .await
         {
             Ok(standing) => standing,
+            Err(rtk_sdk::SdkError::Outcome(
+                Outcome::CeremonyRequired | Outcome::SeparationRequired | Outcome::PolicyDenied,
+            )) if !approvable => return unapprovable(),
             // The space's approvers have not all decided, or not on a separated channel: the
             // same proposal stays open for them.
             Err(rtk_sdk::SdkError::Outcome(

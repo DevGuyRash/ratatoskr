@@ -65,6 +65,21 @@ impl crate::Endpoint {
         .await
     }
 
+    /// Whether the people `space`'s policy names as approvers, without `excluded`, are enough to
+    /// approve what a person has to decide (§6.9, §17.6).
+    pub async fn people_can_approve(
+        &self,
+        space: SpaceId,
+        excluded: Vec<PrincipalId>,
+    ) -> Result<bool> {
+        self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            let threshold = record.policy.approval_threshold.max(1);
+            Ok(named_people(ctx, &record, &excluded)?.len() >= threshold)
+        })
+        .await
+    }
+
     /// Withdraw this principal's approval before its durable consumption. A false result
     /// tells the approver that the observed commit point has already passed (§6.9).
     pub async fn revoke_approval(
@@ -253,6 +268,29 @@ pub(crate) fn record(
     )
 }
 
+/// Where the last of `approvals` of `request` was sequenced first. `None` without one, or while this
+/// endpoint does not hold them all.
+pub(crate) fn all_sequenced(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    approvals: &BTreeSet<ApprovalDigest>,
+) -> Result<Option<rtk_types::Seq>> {
+    let mut first = std::collections::BTreeMap::new();
+    let key = crate::request::key(space, request);
+    for (_, held) in tx.scan::<HeldApproval>(kind::APPROVAL, &key)? {
+        let digest = held.approval.digest()?;
+        if approvals.contains(&digest) {
+            // The rows come in the order of their positions.
+            first.entry(digest).or_insert(held.message.seq);
+        }
+    }
+    if first.len() < approvals.len() {
+        return Ok(None);
+    }
+    Ok(first.into_values().max())
+}
+
 /// Record the ceremony evidence of a human-required approval; it is checked when used.
 pub(crate) fn record_ceremony(
     ctx: &Ctx<'_>,
@@ -296,6 +334,38 @@ pub(crate) fn named_approvers(
         .filter(|principal| record.policy.holds_at(**principal, "approval:sign", now))
         .copied()
         .collect()
+}
+
+/// Those of [`named_approvers`] whose decision counts where a person has to decide (§6.9, §17.6): an
+/// agent that holds `approval:sign` is none of them. Somebody this device has not learned to know may
+/// be a person.
+fn named_people(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    excluded: &[PrincipalId],
+) -> Result<BTreeSet<PrincipalId>> {
+    let mut people = named_approvers(record, excluded, ctx.now);
+    for named in people.clone() {
+        if crate::let_in::is_person(ctx, named)? == Some(false) {
+            people.remove(&named);
+        }
+    }
+    Ok(people)
+}
+
+/// Whether this member's own decision counts where a person has to decide. It is refused with
+/// `separation-required` for an agent the space's policy names, and with `policy-denied` for
+/// whoever it does not name.
+pub(crate) fn may_decide(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<()> {
+    let me = ctx.principal()?;
+    if named_people(ctx, record, &[])?.contains(&me) {
+        return Ok(());
+    }
+    Err(if named_approvers(record, &[], ctx.now).contains(&me) {
+        Outcome::SeparationRequired.into()
+    } else {
+        Outcome::PolicyDenied.into()
+    })
 }
 
 fn consumed(tx: &Tx<'_>, digest: &ApprovalDigest) -> Result<bool> {

@@ -1727,6 +1727,15 @@ impl Endpoint {
         self.run(move |ctx| ctx.tx.get(NATIVE_ADMISSION, &invitation))
             .await
     }
+    /// Whoever was admitted by `invitation` has their Welcome: nobody goes on with the admission.
+    pub async fn forget_native_admission(
+        &self,
+        invitation: &Signed<crate::Invitation>,
+    ) -> Result<()> {
+        let invitation = space::invitation_digest(invitation)?;
+        self.run(move |ctx| ctx.tx.delete(NATIVE_ADMISSION, &invitation))
+            .await
+    }
 }
 
 pub(crate) const LEAVE_CONTROL: &str = "rtk-sdk.leave-request";

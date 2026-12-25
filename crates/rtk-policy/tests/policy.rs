@@ -2576,3 +2576,20 @@ fn a_platform_a_message_names_opens_that_bridge_and_no_other_way_out() {
         );
     }
 }
+
+/// PRD §12.9: a person is asked about somebody who writes through a bridge, and an agent refuses them.
+#[test]
+fn contact_through_a_bridge_asks_a_person_and_is_denied_for_an_agent() {
+    let world = ConsentWorld {
+        sender: Some(rtk_types::PrincipalId::from_bytes([7; 16])),
+        sender_kind: Some(PrincipalKind::Service),
+        via_bridge: true,
+        ..Default::default()
+    };
+    let by_default = |kind| default_consent(ConsentAction::Contact, kind, &world, None);
+    assert_eq!(by_default(PrincipalKind::Human), ConsentResult::Ask);
+    assert!(matches!(
+        by_default(PrincipalKind::Agent),
+        ConsentResult::Deny { .. }
+    ));
+}

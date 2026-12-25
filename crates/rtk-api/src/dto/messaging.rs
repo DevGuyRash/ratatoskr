@@ -81,8 +81,10 @@ pub struct SpaceView {
     pub removed: bool,
     /// What everything sealed for the space is padded to, in bytes (PRD §5).
     pub size_buckets: Vec<u32>,
-    /// Who was revoked and is still a member (PRD §4.7). A member who may remove them does so by
-    /// itself once its daemon is online. Until then nobody who never met them can join. Empty in
+    /// Who has to leave and is still a member: whoever was revoked (PRD §4.7), and a bridge whose
+    /// attachment ended (§17.6), if this device was there when that let it in. A member who may
+    /// remove them does so by itself once its daemon is online, and a bridge only where it was there
+    /// too. Until then nobody who never met somebody revoked can join. Empty in
     /// the answer to a change of the space.
     #[serde(default)]
     pub leaving: Vec<RevokedMember>,
@@ -108,6 +110,9 @@ pub enum RevokedReason {
     DeviceRemoved,
     /// Their organization expelled them.
     Expelled,
+    /// It is a bridge whose attachment to the space ended. It carries nothing any more, and can read
+    /// the space until it is out.
+    AttachmentEnded,
 }
 
 /// A member nobody new can be introduced to (PRD §4.3, §7.6).

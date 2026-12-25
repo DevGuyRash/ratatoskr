@@ -1048,7 +1048,25 @@ async fn an_invitation_and_its_answer_introduce_the_two_who_made_them() {
         JoinDecision::Offer(offer) => *offer,
         _ => common::accept_from_airlock(&bob, space).await,
     };
-    let card = bob.endpoint.own_card(None).await.unwrap();
+    // What the log said of Bob is old enough to be asked again, and the log does not answer.
+    let mut facts = bob.endpoint.identity_facts(bob.principal).await.unwrap();
+    let certificate = bob.endpoint.identity().await.unwrap().certificate;
+    let entry = rtk_kt::KtEntry {
+        principal: bob.principal,
+        devices: vec![certificate.statement],
+        custodian_keys: Vec::new(),
+        credentials: Vec::new(),
+        controller_set: None,
+        attributes: Vec::new(),
+    };
+    let earlier = rtk_types::Timestamp::from_millis(pki.now().as_millis() - 40 * 60_000);
+    facts.kt = vec![pki.kt_entry_at(entry, earlier)];
+    bob.endpoint.record_principal(facts).await.unwrap();
+    let silent = rtk_sdk::KtSource {
+        network: common::loopback_network(&rtk_testkit::TestCa::new(), pki.clock.clone(), &[1]),
+        broker: "https://127.0.0.1:1".into(),
+    };
+    let card = bob.endpoint.own_card(Some(&silent)).await.unwrap();
     // It is taken only as the card of whoever was invited.
     let other = alice.endpoint.meet_invitee(carol.principal, card.clone());
     assert_eq!(other.await.unwrap_err().outcome(), Outcome::NotAdmitted);

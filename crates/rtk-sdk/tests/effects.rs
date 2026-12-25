@@ -2178,7 +2178,13 @@ async fn an_approval_expiring_after_prepare_cannot_reach_the_external_call() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_operation_needing_approval_runs_only_with_a_named_approvers_approval() {
     let _serial = FAILPOINTS.lock().await;
-    let t = team(351, PrincipalKind::Human).await;
+    // Where no person has to decide, an agent's approval counts as anybody's (§6.9).
+    for approver in [PrincipalKind::Human, PrincipalKind::Agent] {
+        approved_operation(approver).await;
+    }
+}
+async fn approved_operation(approver: PrincipalKind) {
+    let t = team(351, approver).await;
     let ca = TestCa::new();
     let fake = ExternalFake::start(
         &ca,

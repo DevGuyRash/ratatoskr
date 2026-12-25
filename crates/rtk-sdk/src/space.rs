@@ -1850,7 +1850,35 @@ impl Endpoint {
     pub async fn decline_from_airlock(&self, space: SpaceId) -> Result<()> {
         self.run_changed(move |ctx| {
             for (key, entry) in airlock_entries(ctx, space)? {
-                burn(ctx, &key, &entry)?;
+                decline(ctx, &key, &entry)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Whether this principal declined `invitation` in the airlock, as far as this device remembers:
+    /// until [`DECLINE_KEPT`] after the invitation ended.
+    pub async fn invitation_declined(&self, invitation: &Signed<Invitation>) -> Result<bool> {
+        let digest = invitation_digest(invitation)?;
+        self.run(move |ctx| ctx.tx.exists(DECLINED, &digest)).await
+    }
+
+    /// Withdraw the questions about invitations to `space` that
+    /// [`consider_handoff`](Self::consider_handoff) put, except those about `waiting`: an answer to
+    /// any other lets nobody in.
+    pub async fn keep_named_questions(
+        &self,
+        space: SpaceId,
+        waiting: Vec<Signed<Invitation>>,
+    ) -> Result<()> {
+        self.run(move |ctx| {
+            for (key, entry) in airlock_entries(ctx, space)? {
+                if key == airlock_key(&entry.invitation, Asked::ForNamed)?
+                    && !waiting.contains(&entry.invitation)
+                {
+                    burn(ctx, &key, &entry)?;
+                }
             }
             Ok(())
         })
@@ -1869,7 +1897,7 @@ impl Endpoint {
                 .into_iter()
                 .find(|(_, entry)| entry.proposal == proposal)
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            burn(ctx, &key, &entry)
+            decline(ctx, &key, &entry)
         })
         .await
     }
@@ -3517,8 +3545,11 @@ pub(crate) fn consider_named(
         return Ok(JoinDecision::Offer(Box::new(offer)));
     }
     if decision == rtk_proto::ConsentDecision::Ask {
+        if ctx.tx.exists(DECLINED, &digest)? {
+            return Ok(JoinDecision::Declined);
+        }
         burn_lapsed_airlock(ctx)?;
-        let key = airlock_key(&invitation.statement);
+        let key = airlock_key(&invitation, Asked::ForNamed)?;
         if let Some(held) = ctx.tx.get::<AirlockEntry>(kind::AIRLOCK, &key)?
             && held.invitation == invitation
         {
@@ -3543,7 +3574,7 @@ fn consider_by(
     crate::withdrawal::require_mandatory(ctx.tx)?;
     crate::withdrawal::require_usable(ctx.tx, &invitation.statement.group.required)?;
     burn_lapsed_airlock(ctx)?;
-    let key = airlock_key(&invitation.statement);
+    let key = airlock_key(&invitation, asked)?;
     let previous: Option<AirlockEntry> = ctx.tx.get(kind::AIRLOCK, &key)?;
     let now = ctx.now;
     let (decision, introduction) = admission_consent_at(ctx, &invitation.statement, now, asked)?;
@@ -3553,12 +3584,21 @@ fn consider_by(
     match rtk_identity::JoinState::invited(decision, ctx.now, ctx.operational()?.airlock_window) {
         rtk_identity::JoinState::Ended => Ok(JoinDecision::Declined),
         rtk_identity::JoinState::AirlockHeld { until } => {
+            // Nobody can accept it after its own end.
+            let until = until.min(invitation.statement.expires);
             // Endpoint backpressure (§15.2): at most 128 pending introductions/asks.
-            if ctx
+            let waiting = ctx
                 .tx
-                .scan_after::<AirlockEntry>(kind::AIRLOCK, &[], None, 128)?
-                .len()
-                >= 128
+                .scan_after::<AirlockEntry>(kind::AIRLOCK, &[], None, 128)?;
+            // Behind one bridge stands everybody on its platform. They leave room for others, whatever
+            // kind of space the bridge says it invites into.
+            let inviter = invitation.statement.inviter;
+            let of_inviter = waiting
+                .iter()
+                .filter(|(_, held)| held.invitation.statement.inviter == inviter)
+                .count();
+            if waiting.len() >= 128
+                || of_inviter >= MAX_ASKED_THROUGH_A_BRIDGE && may_be_a_bridge(ctx, inviter)?
             {
                 return Err(Outcome::Overloaded.into());
             }
@@ -3801,13 +3841,20 @@ pub(crate) fn invitation_digest(invitation: &Signed<Invitation>) -> Result<Invit
 }
 
 /// Each inviting device holds one place in the airlock for a space, so invitations of two members
-/// wait side by side and a newer one of the same device replaces its older one.
-fn airlock_key(invitation: &Invitation) -> Vec<u8> {
-    [
-        invitation.space.as_bytes().as_slice(),
-        invitation.inviter_device.as_bytes(),
+/// wait side by side and a newer one of the same device replaces its older one. An invitation to a
+/// space that the caller named has a place of its own: one device may attach a bridge there twice, and
+/// each attachment waits for its own answer ([`Endpoint::keep_named_questions`]).
+fn airlock_key(invitation: &Signed<Invitation>, asked: Asked) -> Result<Vec<u8>> {
+    let told = &invitation.statement;
+    let mut key = [
+        told.space.as_bytes().as_slice(),
+        told.inviter_device.as_bytes(),
     ]
-    .concat()
+    .concat();
+    if matches!(asked, Asked::ForNamed) {
+        key.extend(invitation_digest(invitation)?);
+    }
+    Ok(key)
 }
 fn airlock_entries(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<(Vec<u8>, AirlockEntry)>> {
     ctx.tx.scan(kind::AIRLOCK, space.as_bytes())
@@ -3815,6 +3862,37 @@ fn airlock_entries(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<(Vec<u8>, Airloc
 fn burn(ctx: &Ctx<'_>, key: &[u8], entry: &AirlockEntry) -> Result<()> {
     ctx.tx.delete(kind::PROPOSAL, entry.proposal.as_bytes())?;
     ctx.tx.delete(kind::AIRLOCK, key)
+}
+
+/// Invitations of one bridge that wait in the airlock at once. Its others wait outside until one of
+/// these is decided or ends.
+const MAX_ASKED_THROUGH_A_BRIDGE: usize = 16;
+
+/// Whether many people may stand behind `inviter`: a service, by the credential its organization
+/// signed, or whoever is attached as a bridge to a space of this device.
+fn may_be_a_bridge(ctx: &Ctx<'_>, inviter: PrincipalId) -> Result<bool> {
+    let kind = facts::load(ctx.tx, inviter)?.map(|facts| facts.credential.statement.kind);
+    Ok(kind == Some(rtk_proto::PrincipalKind::Service)
+        || crate::bridge_approval::is_attached(ctx, inviter)?)
+}
+
+/// When an invitation ends that was declined in the airlock, by its digest.
+const DECLINED: &str = "invitation-declined";
+/// How long a decline is remembered after its invitation ended: whoever has to act on it may have been
+/// offline until then.
+const DECLINE_KEPT: DurationMs = DurationMs::from_days(30);
+
+/// The controller said no: the entry is burned, and the same invitation is not put to them again.
+fn decline(ctx: &Ctx<'_>, key: &[u8], entry: &AirlockEntry) -> Result<()> {
+    for (digest, ends) in ctx.tx.scan::<Timestamp>(DECLINED, &[])? {
+        if ends.saturating_add(DECLINE_KEPT) <= ctx.now {
+            ctx.tx.delete(DECLINED, &digest)?;
+        }
+    }
+    let digest = invitation_digest(&entry.invitation)?;
+    let ends = entry.invitation.statement.expires;
+    ctx.tx.put(DECLINED, &digest, &ends)?;
+    burn(ctx, key, entry)
 }
 
 /// Whether this invitation to `space` still waits for this principal's controller.
@@ -3899,7 +3977,7 @@ fn burn_lapsed_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
 /// what it denies burns. What still asks goes on waiting under the proposal it was shown as.
 fn reconsider_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
     burn_lapsed_airlock(ctx)?;
-    for (_, entry) in ctx.tx.scan::<AirlockEntry>(kind::AIRLOCK, &[])? {
+    for (key, entry) in ctx.tx.scan::<AirlockEntry>(kind::AIRLOCK, &[])? {
         let (decision, _) = admission_consent(ctx, &entry.invitation.statement)?;
         if decision == rtk_proto::ConsentDecision::Ask {
             continue;
@@ -3908,7 +3986,8 @@ fn reconsider_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
         // A decision that fails halfway leaves the invitation as it was: it goes on waiting, and
         // neither it nor what it had begun is lost. The others are decided all the same.
         ctx.tx.raw().execute_batch("SAVEPOINT airlock_item")?;
-        let decided = consider(ctx, entry.invitation);
+        let decided =
+            burn(ctx, &key, &entry).and_then(|()| consider(ctx, entry.invitation).map(drop));
         if decided.is_err() {
             ctx.tx.raw().execute_batch("ROLLBACK TO airlock_item")?;
         }
@@ -5013,6 +5092,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         opened_at: ctx.now,
     };
     store(ctx.tx, &record)?;
+    crate::let_in::joined(ctx, space, rejoined && !returns)?;
     // The state as it stands after the Add replaces the invitation's, which was signed before it.
     // Everything in it was sequenced by then, so it is judged at that time.
     let local_now = std::mem::replace(&mut ctx.now, commit.delivered_at);
