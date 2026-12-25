@@ -89,6 +89,7 @@ Do not rely on these.
 
 - **If you lift a block, everybody you share a space with can find out whom else you still block,** those people included; the same happens when you loosen or replace your consent rules in another way (`rtk consent loosen`, `rtk consent replace`). Until this is repaired, lift no block and loosen nothing if somebody must not learn that they are blocked; blocking somebody tells nobody.
 - **A withdrawn permission for a bridge can come back.** If you withdraw it on one device, another device of yours that still has it in its settings publishes it again. Withdraw it on every device.
+- **Members can disagree about which devices a person has.** After a device was removed, a recovery code changed or a recovery contested, it can matter in which order somebody hears of it. For some members a removed device can then still count, or a new one be missing. The server itself takes nothing from a removed device. A repair is under way.
 - **People you met before you had your first recovery code do not accept a device that you recover with it.** The code comes with your first complete `rtk up` or `rtk enroll --add-device`, so let that finish before you meet anybody. Whoever enrolled with a ticket has a code from the start.
 - **After you link a second computer,** its commands can answer `target-unavailable` for up to a minute. Wait and try again.
 
