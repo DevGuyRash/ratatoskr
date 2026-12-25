@@ -54,6 +54,7 @@ use crate::closure::Closure;
 use crate::context::{Caller, Shared};
 use crate::error::{BrokerError, BrokerResult};
 use crate::hub::{LiveItem, Subscriber};
+use crate::identity_admission::Vouched;
 use crate::journal::{AuthorityChanges, SpaceState, policy_key, space_state_key};
 use crate::mls::{ContentType, Envelope};
 use crate::policy::{SpacePolicy, authorize, holds, rights, wake_rights};
@@ -151,11 +152,13 @@ pub(crate) enum Command {
         caller: Caller,
         commit: MembershipCommit,
         envelope: Envelope,
+        vouched: Vouched,
         reply: oneshot::Sender<BrokerResult<SendAccepted>>,
     },
     IdentityMembership {
         caller: Caller,
         permission: Signed<crate::identity_admission::JournalPermission>,
+        vouched: Vouched,
         reply: oneshot::Sender<BrokerResult<crate::wire::IdentityMembershipAccepted>>,
     },
     Subscribe {
@@ -306,25 +309,22 @@ where
         .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
 }
 
-/// Whether the stored roster of `space` at this broker lists `device` of `principal`. It does not wait for
-/// the space's actor, which may itself wait for a peer.
-pub(crate) async fn lists<P, J>(
+/// The entry of `device` of `principal` in the stored roster of `space` at this broker, if it is listed.
+pub(crate) async fn listed<P, J>(
     shared: &Arc<Shared<P, J>>,
     (principal, device): (PrincipalId, DeviceId),
     space: SpaceId,
-) -> bool
+) -> BrokerResult<Option<RosterEntry>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let stored = shared.journals.primary.read_register(space, roster_key());
-    let Ok(Some(bytes)) = stored.await else {
-        return false;
+    let Some(bytes) = stored.await? else {
+        return Ok(None);
     };
-    decode::<Roster>(&bytes).is_ok_and(|roster| {
-        let entry = roster.members.get(&device);
-        entry.is_some_and(|entry| entry.principal == principal)
-    })
+    let entry = decode::<Roster>(&bytes)?.members.remove(&device);
+    Ok(entry.filter(|entry| entry.principal == principal))
 }
 
 /// Start (or find) the actor of `space`.
@@ -1040,24 +1040,6 @@ where
         Ok(tx)
     }
 
-    /// Begin once more after a transaction that only read, for a command that `session` sent. What it
-    /// read, `seen`, still holds: the lease fences every other writer, and this checks it.
-    async fn begin_again(
-        &mut self,
-        lease: SequencerLease,
-        session: Option<(Arc<crate::hub::Closer>, Timestamp)>,
-        seen: &SpaceState,
-    ) -> BrokerResult<P::Txn> {
-        self.command_session = session;
-        let mut txn = self.begin(lease).await?;
-        if self.sync(&mut txn).await? != *seen {
-            return Err(BrokerError::Overloaded {
-                retry_after: self.retry_after(),
-            });
-        }
-        Ok(txn)
-    }
-
     /// Journal-only commands recheck the session under their apply fence, before the append.
     fn session_validation(
         &mut self,
@@ -1313,18 +1295,22 @@ where
             Command::IdentityMembership {
                 caller,
                 permission,
+                vouched,
                 reply,
             } => {
-                let result = self.upgrade_identity_membership(caller, permission).await;
+                let result = self
+                    .upgrade_identity_membership(caller, permission, vouched)
+                    .await;
                 let _ = reply.send(result);
             }
             Command::Commit {
                 caller,
                 commit,
                 envelope,
+                vouched,
                 reply,
             } => {
-                let result = self.commit(caller, commit, envelope).await;
+                let result = self.commit(caller, commit, envelope, vouched).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
@@ -2994,12 +2980,14 @@ where
         }
     }
 
-    /// Validate permission through the principal's home before the admission is completed.
+    /// Validate permission before the admission is completed, by what the principal's home answered if
+    /// that is a peer.
     async fn validate_identity_permission(
         &self,
         org: rtk_types::OrgId,
         certificate: Signed<rtk_proto::DeviceCertificate>,
         permission: Signed<crate::identity_admission::JournalPermission>,
+        vouched: &mut Vouched,
     ) -> BrokerResult<Signed<crate::identity_admission::ValidatedAdmission>> {
         if permission.statement.sequencer != self.shared.broker_id() {
             return Err(BrokerError::not_found());
@@ -3007,15 +2995,7 @@ where
         if let Some(federation) = &self.shared.federation
             && federation.home_of(org).is_some()
         {
-            let validated = federation
-                .validate_admission(org, certificate.clone(), permission.clone())
-                .await?;
-            if validated.statement.certificate != certificate
-                || validated.statement.permission != permission
-            {
-                return Err(BrokerError::not_found());
-            }
-            return Ok(validated);
+            return vouched.take(&certificate, &permission, self.retry_after());
         }
         crate::identity_admission::validate(
             &self.shared,
@@ -3098,6 +3078,7 @@ where
     async fn admission_validations(
         &self,
         commit: &MembershipCommit,
+        mut vouched: Vouched,
     ) -> BrokerResult<Vec<Signed<crate::identity_admission::ValidatedAdmission>>> {
         if commit.permissions.is_empty() {
             return Ok(Vec::new());
@@ -3137,8 +3118,13 @@ where
                 || self.shared.kt.entry(value.principal)?.is_some()
             {
                 validations.push(
-                    self.validate_identity_permission(org, certificate.clone(), permission.clone())
-                        .await?,
+                    self.validate_identity_permission(
+                        org,
+                        certificate.clone(),
+                        permission.clone(),
+                        &mut vouched,
+                    )
+                    .await?,
                 );
             }
         }
@@ -3149,22 +3135,25 @@ where
         &mut self,
         caller: Caller,
         permission: Signed<crate::identity_admission::JournalPermission>,
+        mut vouched: Vouched,
     ) -> BrokerResult<crate::wire::IdentityMembershipAccepted> {
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
-        let session = self.command_session.clone();
         let mut tx = self.begin(lease).await?;
         let mut state = self.sync(&mut tx).await?;
-        drop(tx);
         let entry = self.member(&caller)?;
         let joined_at = entry.joined_at;
         if permission.statement.space != self.space || permission.statement.consent.is_some() {
             return Err(BrokerError::not_found());
         }
         let validation = self
-            .validate_identity_permission(caller.org, entry.certificate.clone(), permission)
+            .validate_identity_permission(
+                caller.org,
+                entry.certificate.clone(),
+                permission,
+                &mut vouched,
+            )
             .await?;
-        let mut tx = self.begin_again(lease, session, &state).await?;
         let now = self.now();
         if validation.statement.permission.statement.expires <= now {
             return Err(BrokerError::not_found());
@@ -3203,6 +3192,7 @@ where
         caller: Caller,
         commit: MembershipCommit,
         envelope: Envelope,
+        vouched: Vouched,
     ) -> BrokerResult<SendAccepted> {
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
@@ -3213,7 +3203,6 @@ where
         if header.op_class != OpClass::Membership || envelope.content_type != ContentType::Commit {
             return Err(BrokerError::refused(Outcome::HeaderMismatch));
         }
-        let session = self.command_session.clone();
         let mut txn = self.begin(lease).await?;
         let state = self.sync(&mut txn).await?;
         self.member(&caller)?;
@@ -3398,12 +3387,7 @@ where
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
         }
-        // Nothing is written yet. The question may go to a peer, and a transaction that waited for
-        // its answer would hold up the store, and with it other spaces.
-        drop(txn);
-        let validations = self.admission_validations(&commit).await?;
-        let mut txn = self.begin_again(lease, session, &state).await?;
-        let now = self.now();
+        let validations = self.admission_validations(&commit, vouched).await?;
         if !commit.consents.is_empty() {
             let references = crate::mls::welcome_references(&commit.welcome)
                 .map_err(|_| BrokerError::refused(Outcome::Malformed))?;

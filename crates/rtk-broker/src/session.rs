@@ -41,6 +41,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::context::{Caller, Shared};
 use crate::error::{BrokerError, BrokerResult};
 use crate::hub::{Closer, Live, Liveness, SessionLink, Subscriber};
+use crate::identity_admission::Vouched;
 use crate::router::{Router, ServiceRequest};
 use crate::space::{Command, handle, run_compute};
 use crate::wire::{self, AUTHORITY_CAP, LogRecord, Recipient, ViewClass, classify, decode, frame};
@@ -1082,6 +1083,12 @@ impl Session {
 
     /// Whether something is still to be sent: catch-up work, or live frames that a page's byte
     /// limit or unavailable standing left buffered.
+    /// Whether the session is subscribed to `space` at this broker and was not seen to leave it.
+    pub(crate) async fn follows(&self, space: SpaceId) -> bool {
+        let outbox = self.outbox.lock().await;
+        outbox.spaces.get(&space).is_some_and(|sub| !sub.removed)
+    }
+
     pub(crate) async fn delivery_pending(&self) -> bool {
         let outbox = self.outbox.lock().await;
         !outbox.ready.is_empty() || outbox.catching_up()
@@ -2073,12 +2080,28 @@ where
             let envelope = prepare(shared, &caller, &commit.header, &commit.mls).await?;
             check_consents(shared, &commit).await?;
             crate::endpoint_state::observe(shared, &caller, commit.device_generation).await?;
-            let space = handle(shared, commit.header.statement.space);
-            let accepted = sequence(session, retry, space, |reply| Command::Commit {
-                caller,
-                commit,
-                envelope,
-                reply,
+            // The homes answer before the space's actor has the commit, which judges it in one go and
+            // waits for nobody. A stranger's commit asks nobody: the actor refuses it.
+            let id = commit.header.statement.space;
+            let from = (caller.principal, caller.device);
+            let vouched = match crate::space::listed(shared, from, id).await {
+                Ok(Some(_)) => {
+                    let adds = commit.adds.iter().zip(&commit.permissions);
+                    let adds = adds.map(|(added, permission)| {
+                        (permission.statement.org, added.clone(), permission.clone())
+                    });
+                    Vouched::by_homes(shared, adds.collect()).await
+                }
+                _ => Vouched::default(),
+            };
+            let accepted = sequence(session, retry, handle(shared, id), |reply| {
+                Command::Commit {
+                    caller,
+                    commit,
+                    envelope,
+                    vouched,
+                    reply,
+                }
             })
             .await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
@@ -2104,30 +2127,25 @@ where
                     return Err(BrokerError::refused(Outcome::Malformed));
                 }
             }
-            for (space, receipts) in by_space {
-                let reach = remote_space(shared, session, space).await?;
-                if let Reach::Peer(peer) = reach {
-                    let frame = Frame::wrap(frame.corr, &Receipts { receipts })?;
-                    let answers =
-                        forward(shared, peer, space, session, frame, caller.probationary).await?;
-                    let refusal = |answer: &Frame| answer.open::<Refused>().ok();
-                    if let Some(Refused { outcome }) = answers.iter().find_map(refusal) {
-                        return Err(BrokerError::refused(outcome));
-                    }
-                    continue;
-                }
-                let handle = handle(shared, space);
-                let asker = caller.clone();
-                let result = ask_session(session, retry, handle, |reply| Command::Receipts {
-                    caller: asker,
-                    receipts,
-                    reply,
+            // One space that refuses keeps no receipt from the others. All of them may be sent again, so
+            // a refusal that is only for now is the one to hear of.
+            let mut refused: Option<BrokerError> = None;
+            let taken: Vec<_> = by_space
+                .into_iter()
+                .map(|(space, receipts)| {
+                    take_receipts(shared, session, &caller, frame.corr, space, receipts)
                 })
-                .await;
-                match reach {
-                    Reach::Here => unless_elsewhere(shared, &caller, space, result).await?,
-                    _ => result?,
-                };
+                .collect();
+            let mut taken = futures::stream::iter(taken).buffered(RESUMES);
+            while let Some(result) = taken.next().await {
+                if let Err(error) = result
+                    && refused.as_ref().is_none_or(|refused| !passes(refused))
+                {
+                    refused = Some(error);
+                }
+            }
+            if let Some(error) = refused {
+                return Err(error);
             }
             Ok(vec![Frame::wrap(
                 0,
@@ -2920,10 +2938,19 @@ where
         (AUTHORITY_CAP, wire::ops::IDENTITY_MEMBERSHIP) => {
             let upgrade: wire::IdentityMembership = frame.open()?;
             let space = upgrade.permission.statement.space;
+            let from = (caller.principal, caller.device);
+            let vouched = match crate::space::listed(shared, from, space).await {
+                Ok(Some(entry)) => {
+                    let asked = (caller.org, entry.certificate, upgrade.permission.clone());
+                    Vouched::by_homes(shared, vec![asked]).await
+                }
+                _ => Vouched::default(),
+            };
             let ack = ask_session(session, retry, handle(shared, space), |reply| {
                 Command::IdentityMembership {
                     caller,
                     permission: upgrade.permission,
+                    vouched,
                     reply,
                 }
             })
@@ -3047,6 +3074,56 @@ enum Resumed {
     Yes,
     /// The answer, should no other space be resumed.
     No(BrokerResult<Vec<Frame>>),
+}
+
+/// Whether what `error` refused may be taken later.
+fn passes(error: &BrokerError) -> bool {
+    matches!(
+        error.outcome(),
+        Outcome::Overloaded | Outcome::TargetUnavailable | Outcome::JournalUnavailable
+    )
+}
+
+/// Take the receipts for `space`, here or through the peer toward its sequencer.
+async fn take_receipts<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    session: &Arc<Session>,
+    caller: &Caller,
+    corr: u64,
+    space: SpaceId,
+    receipts: Vec<Signed<rtk_proto::Receipt>>,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let reach = remote_space(shared, session, space).await?;
+    if let Reach::Peer(peer) = reach {
+        let frame = Frame::wrap(corr, &Receipts { receipts })?;
+        let answers = forward(shared, peer, space, session, frame, caller.probationary).await?;
+        for answer in &answers {
+            if let Ok(Overloaded { retry_after }) = answer.open() {
+                return Err(BrokerError::Overloaded { retry_after });
+            }
+            if let Ok(Refused { outcome }) = answer.open() {
+                return Err(BrokerError::refused(outcome));
+            }
+        }
+        return Ok(());
+    }
+    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
+    let result = ask_session(session, retry, handle(shared, space), |reply| {
+        Command::Receipts {
+            caller: caller.clone(),
+            receipts,
+            reply,
+        }
+    })
+    .await;
+    match reach {
+        Reach::Here => unless_elsewhere(shared, caller, space, result).await,
+        _ => result,
+    }
 }
 
 /// Resume the space of `cursor`, at this broker or toward its sequencer. An error ends the whole resume.

@@ -5,23 +5,28 @@
 //! one request under way. What a connection may have waiting is bounded, and a request beyond that is
 //! answered `overloaded`. All of it ends with the connection.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rtk_proto::{Frame, caps, ops as core_ops};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{DurationMs, OrgId, PrincipalId, SpaceId};
 use tokio::task::JoinSet;
 
+use crate::config::Limits;
 use crate::error::{BrokerError, BrokerResult};
 use crate::server::Server;
-use crate::session::{Session, dispatch, refusal, spaces_of};
+use crate::session::{Session, dispatch, is_read, member_of, refusal, spaces_of};
 use crate::wire;
 
 /// Lanes a connection may have at once.
 const LANES: usize = 64;
 /// Requests that may wait in all of them, besides the one under way in each.
 const WAITING: usize = 256;
+/// Request bodies of the largest size that the answers may come to together until they are taken. A read
+/// that finds no room then is to be asked again.
+const ANSWERED: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Lane {
@@ -40,15 +45,28 @@ pub(crate) enum Placed {
     Full(Frame),
 }
 
+/// The answer to the request `corr` that says to ask again.
+fn later(limits: &Limits, corr: u64) -> Frame {
+    let mut later = refusal(&BrokerError::Overloaded {
+        retry_after: DurationMs::from_millis(limits.retry_after_ms),
+    });
+    later.corr = corr;
+    later
+}
+
+fn bytes(frames: &[Frame]) -> usize {
+    frames.iter().map(|frame| frame.body.len()).sum()
+}
+
 #[derive(Default)]
 pub(crate) struct Lanes {
-    /// The spaces of this broker in which the device was seen to be a member.
-    home: BTreeSet<SpaceId>,
     /// What waits behind the request under way in each lane.
     lanes: HashMap<Lane, VecDeque<Frame>>,
     waiting: usize,
     waiting_bytes: usize,
     running: JoinSet<(Lane, Vec<Frame>)>,
+    /// The bytes of the answers that were not taken yet.
+    answered: Arc<AtomicUsize>,
 }
 
 impl Lanes {
@@ -79,11 +97,7 @@ impl Lanes {
             self.run(server, session, lane, frame);
             return Placed::Waits;
         }
-        let mut full = refusal(&BrokerError::Overloaded {
-            retry_after: DurationMs::from_millis(limits.retry_after_ms),
-        });
-        full.corr = frame.corr;
-        Placed::Full(full)
+        Placed::Full(later(limits, frame.corr))
     }
 
     /// The answers to the next request that is done, whose lane then goes on; `None` while nothing is
@@ -100,6 +114,7 @@ impl Lanes {
         let Ok((lane, answers)) = self.running.join_next().await? else {
             return Some(Err(BrokerError::Failed("a request's task")));
         };
+        self.answered.fetch_sub(bytes(&answers), Ordering::Relaxed);
         match self.lanes.get_mut(&lane).and_then(VecDeque::pop_front) {
             Some(next) => {
                 self.waiting -= 1;
@@ -124,6 +139,7 @@ impl Lanes {
         J: JournalStore + Clone + 'static,
     {
         let (server, session) = (server.clone(), session.clone());
+        let answered = self.answered.clone();
         self.running.spawn(async move {
             let Server {
                 shared,
@@ -131,18 +147,25 @@ impl Lanes {
                 router,
                 ..
             } = &*server;
-            (
-                lane,
-                dispatch(shared, sessions, router, &session, frame).await,
-            )
+            let (corr, read) = (frame.corr, is_read(frame.cap.as_str(), &frame.op));
+            let mut answers = dispatch(shared, sessions, router, &session, frame).await;
+            let before = answered.fetch_add(bytes(&answers), Ordering::Relaxed);
+            let most = shared.limits.max_body_bytes.saturating_mul(ANSWERED);
+            if read && before > 0 && before.saturating_add(bytes(&answers)) > most {
+                let instead = vec![later(&shared.limits, corr)];
+                answered.fetch_add(bytes(&instead), Ordering::Relaxed);
+                answered.fetch_sub(bytes(&answers), Ordering::Relaxed);
+                answers = instead;
+            }
+            (lane, answers)
         });
     }
 
-    /// The lane of a request that may need another broker. A space is asked about at this one alone
-    /// only where the device is a member. Whether any other is private here or missing must not show in
-    /// how long the connection's next answers take (§13.9).
+    /// The lane of a request that may need another broker. A space needs none while the device follows it
+    /// here and is a member. Nothing is looked up about any other space: whether it is private here or
+    /// missing must not show in how long the connection's next answers take (§13.9).
     async fn lane<P, J>(
-        &mut self,
+        &self,
         server: &Arc<Server<P, J>>,
         session: &Session,
         frame: &Frame,
@@ -192,17 +215,15 @@ impl Lanes {
             }
             _ => spaces_of(frame)?,
         };
-        let device = (session.caller.principal, session.caller.device);
         for space in spaces {
             // What follows a request in a lane stays behind it, also where this broker has the space.
-            if self.lanes.contains_key(&Lane::Space(space)) {
+            if self.lanes.contains_key(&Lane::Space(space))
+                || !session.follows(space).await
+                || member_of(&server.shared, &session.caller, space)
+                    .await
+                    .is_err()
+            {
                 return Some(Lane::Space(space));
-            }
-            if !self.home.contains(&space) {
-                if !crate::space::lists(&server.shared, device, space).await {
-                    return Some(Lane::Space(space));
-                }
-                self.home.insert(space);
             }
         }
         None

@@ -106,10 +106,12 @@ const RELAYS: usize = 65_536;
 const MAX_MESSAGE: usize = 8 << 20;
 /// Requests, locate queries and lookups one link runs at once.
 const IN_FLIGHT: usize = 256;
-/// Devices' requests, of those [`IN_FLIGHT`], that this broker has open at one peer. They may take as
-/// long as [`ANSWER_WAIT`]. The rest is for short questions, such as where a space is: without their
-/// answers nobody hears that a space does not exist.
-const REQUESTS: usize = 192;
+/// Questions, of those [`IN_FLIGHT`], other than where a space is that this broker has open at one peer.
+/// They may take as long as [`ANSWER_WAIT`]. The rest is for the question where a space is: without its
+/// answer nobody hears that a space does not exist.
+const OTHERS: usize = 192;
+/// Home sessions of a peer's device that this broker knows apart, by the order in which they began.
+const HOME_SESSIONS: usize = 4;
 
 /// The statement class of a peer hello, signed with the broker key.
 pub const PEER_HELLO: StatementClass =
@@ -521,6 +523,8 @@ pub(crate) struct Federation {
     relayed: Mutex<HashMap<(BrokerId, DeviceId), Relay>>,
     /// Proxied sessions of peer-homed devices, by peer and device.
     proxied: Mutex<HashMap<(BrokerId, DeviceId), Proxied>>,
+    /// The home sessions of peers' devices, the latest first.
+    homes: Mutex<HashMap<(BrokerId, DeviceId), VecDeque<SessionId>>>,
     /// Serializes proxied-session creation.
     creating: tokio::sync::Mutex<()>,
     /// The peers each homed device's session forwarded to, with that session.
@@ -673,7 +677,7 @@ impl Federation {
         let room = |peer: &BrokerId| {
             let room = Room {
                 all: Semaphore::new(IN_FLIGHT),
-                requests: Semaphore::new(REQUESTS),
+                others: Semaphore::new(OTHERS),
             };
             (*peer, room)
         };
@@ -697,6 +701,7 @@ impl Federation {
             routes: Mutex::new(HashMap::new()),
             relayed: Mutex::new(HashMap::new()),
             proxied: Mutex::new(HashMap::new()),
+            homes: Mutex::new(HashMap::new()),
             creating: tokio::sync::Mutex::new(()),
             forwarded: Mutex::new(HashMap::new()),
             seen: Mutex::new(Seen::default()),
@@ -843,11 +848,14 @@ impl Federation {
         let until = tokio::time::Instant::now() + ANSWER_WAIT;
         let room = self.rooms.get(&peer).ok_or(Silence::NotAsked)?;
         let found = tokio::time::timeout_at(until, async {
-            let request = match question {
-                PeerMessage::Request { .. } => Some(room.requests.acquire().await),
-                _ => None,
+            let other = match question {
+                // The own cluster's agreement waits behind nothing that its devices ask for.
+                #[cfg(feature = "raft")]
+                PeerMessage::RaftRequest { .. } => return None,
+                PeerMessage::Locate { .. } => None,
+                _ => Some(room.others.acquire().await),
             };
-            (request, room.all.acquire().await)
+            Some((other, room.all.acquire().await))
         });
         let _room = found.await.map_err(|_| Silence::NotAsked)?;
         let (reply, answer) = oneshot::channel();
@@ -1040,6 +1048,40 @@ impl Federation {
         }
     }
 
+    /// A request of `device`'s home session `home` arrived from `peer`. One that was not heard of before
+    /// is the device's latest.
+    fn arrived(&self, peer: BrokerId, device: DeviceId, home: SessionId) {
+        let mut homes = self.homes.lock().unwrap_or_else(|e| e.into_inner());
+        if homes.len() >= RELAYS && !homes.contains_key(&(peer, device)) {
+            homes.clear();
+        }
+        let known = homes.entry((peer, device)).or_default();
+        if !known.contains(&home) {
+            known.push_front(home);
+            known.truncate(HOME_SESSIONS);
+        }
+    }
+
+    /// Whether a later home session of `device` than `home` is known.
+    fn is_past(&self, peer: BrokerId, device: DeviceId, home: SessionId) -> bool {
+        let homes = self.homes.lock().unwrap_or_else(|e| e.into_inner());
+        let latest = homes.get(&(peer, device)).and_then(VecDeque::front);
+        latest.is_some_and(|latest| *latest != home)
+    }
+
+    /// `device`'s home session `home` ended. If it was the latest, one before it may still be there.
+    fn left(&self, peer: BrokerId, device: DeviceId, home: SessionId) {
+        let mut homes = self.homes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(known) = homes.get_mut(&(peer, device))
+            && known.front() == Some(&home)
+        {
+            known.pop_front();
+            if known.is_empty() {
+                homes.remove(&(peer, device));
+            }
+        }
+    }
+
     /// The relay of `device`'s requests toward `next`, if this broker relays them.
     fn relay_of(&self, next: BrokerId, device: DeviceId) -> Option<Relay> {
         self.relayed
@@ -1198,15 +1240,17 @@ impl Federation {
         match self
             .ask(peer, |id| PeerMessage::ValidateAdmission {
                 id,
-                certificate: Box::new(certificate),
-                permission: Box::new(permission),
+                certificate: Box::new(certificate.clone()),
+                permission: Box::new(permission.clone()),
             })
             .await
         {
             Ok(PeerMessage::AdmissionValidated {
                 validation: Some(validation),
                 ..
-            }) => {
+            }) if validation.statement.certificate == certificate
+                && validation.statement.permission == permission =>
+            {
                 validation.verify(&self.peers[&peer].key)?;
                 Ok(*validation)
             }
@@ -1264,7 +1308,8 @@ impl Federation {
 /// answers nothing. Further questions wait for room, so a silent peer holds up only its own.
 struct Room {
     all: Semaphore,
-    requests: Semaphore,
+    /// All but [`PeerMessage::Locate`] ([`OTHERS`]).
+    others: Semaphore,
 }
 
 /// Why a peer's answer to a question is missing.
@@ -2240,6 +2285,8 @@ where
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .check(route.message);
+            // Here, where requests come in their order. What serves them runs side by side.
+            federation.arrived(peer, origin.certificate.statement.device, session);
             let shared = shared.clone();
             let federation = federation.clone();
             shared.clone().tracker.spawn(async move {
@@ -2372,6 +2419,7 @@ where
                 federation.notify(other, PeerMessage::Ended { device, session });
             }
             // As the sequencer: the device's home session ended, and so does its proxied one.
+            federation.left(peer, device, session);
             let proxied = {
                 let mut proxied = federation.proxied.lock().unwrap_or_else(|e| e.into_inner());
                 match proxied.get(&(peer, device)) {
@@ -2590,10 +2638,16 @@ where
     let device = (statement.principal, statement.device);
     // A forwarding broker has no roster to look at.
     let here = crate::space::exists(shared, space).await.unwrap_or(false);
-    if here && !crate::space::lists(shared, device, space).await {
-        return BrokerError::not_found();
+    // Everybody may know of a listed one.
+    let public = rtk_proto::CardSubject::Space(space);
+    if !here || shared.directory.get(public).is_some() {
+        return error;
     }
-    error
+    match crate::space::listed(shared, device, space).await {
+        Ok(Some(_)) => error,
+        Ok(None) => BrokerError::not_found(),
+        Err(_) => BrokerError::refused(Outcome::TargetUnavailable),
+    }
 }
 
 /// Run a peer-homed device's request about `space`, if it is about one, in its proxied session here
@@ -2650,7 +2704,8 @@ where
 /// by it), creating it on first use: its credential must chain to a pinned org root, its org
 /// must be one `peer` is pinned to speak for, its certificate must verify, and it must not be
 /// revoked. A proxied session of an earlier home session of the device ends; the new one starts
-/// from the cursors the device resumes with.
+/// from the cursors the device resumes with. A request of an earlier one may arrive late. It does not
+/// end what serves the later one.
 async fn proxied_session<P, J>(
     shared: &Arc<Shared<P, J>>,
     federation: &Arc<Federation>,
@@ -2664,6 +2719,9 @@ where
 {
     let device = origin.certificate.statement.device;
     let _creating = federation.creating.lock().await;
+    if federation.is_past(peer, device, home) {
+        return Err(BrokerError::refused(Outcome::TargetUnavailable));
+    }
     let existing = federation
         .proxied
         .lock()
