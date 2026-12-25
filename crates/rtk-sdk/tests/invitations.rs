@@ -26,7 +26,9 @@ use rtk_proto::{
     ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject, PrincipalKind,
 };
 use rtk_sdk::{BrokerClient, IntroductionStatus, SpaceKind};
-use rtk_types::{DeviceId, DurationMs, HasOutcome, KeyCustody, Outcome, SpaceId, Timestamp};
+use rtk_types::{
+    DeviceId, DurationMs, HasOutcome, IntroductionId, KeyCustody, Outcome, SpaceId, Timestamp,
+};
 use sdk::{Member, close_broker_client, recovery};
 use std::sync::Arc;
 use std::time::Duration;
@@ -997,58 +999,60 @@ mod forged {
     }
 }
 
+impl Team {
+    /// Whoever carries the steps of an invitation puts `handoff` in place of Bob's answer to Alice:
+    /// both cards are public. What it holds is made from the name of the invitation.
+    async fn put_in(&self, handoff: impl FnOnce(IntroductionId) -> rtk_sdk::JoinHandoff) {
+        use rtk_broker::wire::{
+            Accepted, IntroductionCardRead, IntroductionCards, IntroductionList, IntroductionStep,
+            IntroductionSubmit, Introductions,
+        };
+        let client = &self.clients[BOB];
+        let [alice, bob] = [ALICE, BOB].map(|who| self.members[who].principal);
+        let card = async |principal| {
+            let read = IntroductionCardRead { principal };
+            let cards: IntroductionCards = client.request(&read, sdk::WAIT).await.unwrap();
+            rtk_codec::from_slice::<forged::Card>(&cards.cards[0].1).unwrap()
+        };
+        let listed: Introductions = client
+            .request(&IntroductionList {}, sdk::WAIT)
+            .await
+            .unwrap();
+        let id = listed.introductions[0].id;
+        let aad = rtk_codec::to_vec(&(id, bob, alice)).unwrap();
+        let key = rtk_crypto::AeadKey::from_bytes(zeroize::Zeroizing::new([7; 32]));
+        let nonce = rtk_crypto::AeadNonce([7; 12]);
+        let step = forged::Step {
+            card: card(bob).await,
+            handoff: handoff(id),
+        };
+        let to = card(alice).await.key.statement;
+        let info = b"ratatoskr.introduction";
+        let share = rtk_crypto::hpke_seal(&to.key, info, &aad, key.expose_secret()).unwrap();
+        let sealed = forged::Sealed {
+            shares: [(to.device, share)].into(),
+            nonce: nonce.0,
+            body: key
+                .seal(&nonce, &aad, &rtk_codec::to_vec(&step).unwrap())
+                .unwrap(),
+        };
+        let refusal = IntroductionSubmit {
+            recipient: bob,
+            id,
+            step: IntroductionStep::Refuse(rtk_codec::to_vec(&sealed).unwrap().into()),
+        };
+        let _: Accepted = client.request(&refusal, sdk::WAIT).await.unwrap();
+    }
+}
+
 /// Whoever carries the steps of an invitation has all that a refusal of an earlier version was made
-/// of: the two cards, which are public. Such a one ends the invitation, and nobody is removed for it.
+/// of. Such a one ends the invitation, and nobody is removed for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refusal_that_the_device_did_not_sign_removes_nobody() {
-    use rtk_broker::wire::{
-        Accepted, IntroductionCardRead, IntroductionCards, IntroductionList, IntroductionStep,
-        IntroductionSubmit, Introductions,
-    };
     let _serial = FAILPOINTS.lock().await;
     let team = Team::new(7601, 2).await;
-    team.invite(ALICE, BOB).await;
-    team.pass(ALICE).await.unwrap();
-    team.pass(BOB).await.unwrap();
-    team.until_alone(ALICE, async || team.size(ALICE).await == 2)
-        .await;
-    team.pass(ALICE).await.unwrap();
-
-    let client = &team.clients[BOB];
-    let [alice, bob] = [ALICE, BOB].map(|who| team.members[who].principal);
-    let card = async |principal| {
-        let read = IntroductionCardRead { principal };
-        let cards: IntroductionCards = client.request(&read, sdk::WAIT).await.unwrap();
-        rtk_codec::from_slice::<forged::Card>(&cards.cards[0].1).unwrap()
-    };
-    let listed: Introductions = client
-        .request(&IntroductionList {}, sdk::WAIT)
-        .await
-        .unwrap();
-    let id = listed.introductions[0].id;
-    let aad = rtk_codec::to_vec(&(id, bob, alice)).unwrap();
-    let key = rtk_crypto::AeadKey::from_bytes(zeroize::Zeroizing::new([7; 32]));
-    let nonce = rtk_crypto::AeadNonce([7; 12]);
-    let step = forged::Step {
-        card: card(bob).await,
-        handoff: rtk_sdk::JoinHandoff::Declined,
-    };
-    let to = card(alice).await.key.statement;
-    let info = b"ratatoskr.introduction";
-    let share = rtk_crypto::hpke_seal(&to.key, info, &aad, key.expose_secret()).unwrap();
-    let sealed = forged::Sealed {
-        shares: [(to.device, share)].into(),
-        nonce: nonce.0,
-        body: key
-            .seal(&nonce, &aad, &rtk_codec::to_vec(&step).unwrap())
-            .unwrap(),
-    };
-    let refusal = IntroductionSubmit {
-        recipient: bob,
-        id,
-        step: IntroductionStep::Refuse(rtk_codec::to_vec(&sealed).unwrap().into()),
-    };
-    let _: Accepted = client.request(&refusal, sdk::WAIT).await.unwrap();
+    team.let_bob_in().await;
+    team.put_in(|_| rtk_sdk::JoinHandoff::Declined).await;
 
     let declined = IntroductionStatus::Ended(Outcome::DeclinedByRecipientPolicy);
     team.until_alone(ALICE, async || {
@@ -1058,6 +1062,64 @@ async fn a_refusal_that_the_device_did_not_sign_removes_nobody() {
     team.nobody_goes().await;
     assert_eq!(team.unheard(ALICE, BOB).await, [team.members[BOB].device]);
     team.close().await;
+}
+
+/// Bob's device is removed for a refusal that it signed over this very admission. One that somebody
+/// else signed, or that it signed over another invitation, space or device, removes nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_refusal_that_the_device_signed_over_this_admission_removes_it() {
+    use rtk_crypto::KeyStore as _;
+    use rtk_sdk::WelcomeRefusal;
+    type Case = (&'static str, usize, fn(&mut WelcomeRefusal));
+    let _serial = FAILPOINTS.lock().await;
+    let cases: [Case; 5] = [
+        ("signed by Alice", ALICE, |_| {}),
+        ("another invitation", BOB, |refusal| {
+            refusal.introduction = IntroductionId::from_bytes([9; 16]);
+        }),
+        ("another space", BOB, |refusal| {
+            refusal.space = SpaceId::from_bytes([9; 16]);
+        }),
+        ("another device", BOB, |refusal| {
+            refusal.device = DeviceId::from_bytes([9; 16]);
+        }),
+        ("his own", BOB, |_| {}),
+    ];
+    for (index, (what, signer, change)) in cases.into_iter().enumerate() {
+        let team = Team::new(7611 + 10 * index as u64, 2).await;
+        team.let_bob_in().await;
+        let (space, device) = (team.space, team.members[BOB].device);
+        let key = team.members[signer]
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY);
+        let key = key.unwrap().unwrap();
+        team.put_in(|introduction| {
+            let mut refusal = WelcomeRefusal {
+                introduction,
+                space,
+                device,
+            };
+            change(&mut refusal);
+            rtk_sdk::JoinHandoff::Refused(rtk_proto::Signed::sign(refusal, &key).unwrap())
+        })
+        .await;
+        if what == "his own" {
+            team.until_alone(ALICE, async || team.size(ALICE).await == 1)
+                .await;
+        } else {
+            team.until_alone(ALICE, async || {
+                matches!(
+                    team.status(ALICE, BOB).await,
+                    Some(IntroductionStatus::Ended(_))
+                )
+            })
+            .await;
+            assert!(!team.told(ALICE, BOB).await.unwrap().1, "{what}");
+            team.nobody_goes().await;
+            assert_eq!(team.unheard(ALICE, BOB).await, [device], "{what}");
+        }
+        team.close().await;
+    }
 }
 
 /// Bob's device is added and then away until nobody can hand it its Welcome any more. Alice is told
