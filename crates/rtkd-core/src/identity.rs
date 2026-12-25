@@ -1027,7 +1027,7 @@ async fn approved_remotely(
 
 /// `reason` where it is one of the two that name the clocks: what an authority may say to a device
 /// that has no identity yet, and what that device believes.
-fn about_clocks(reason: Option<&str>) -> Option<&'static str> {
+pub(crate) fn about_clocks(reason: Option<&str>) -> Option<&'static str> {
     [rtk_sdk::CLOCKS_APART, rtk_sdk::DATED_AHEAD]
         .into_iter()
         .find(|known| reason == Some(known))

@@ -4059,7 +4059,7 @@ async fn warn_expiring(client: &SurfaceClient) {
     }
     for code in result.foreign_codes {
         eprintln!(
-            "The identity journal of {} names a {}. To accept it, once you have such a device: `rtk device accept-alerts --args '{{\"alerts\": [\"{}\"]}}'`, and confirm there what that proposes.",
+            "The identity journal of {} names a {}. The command that accepts it, only if it is yours: `rtk device accept-alerts --args '{{\"alerts\": [\"{}\"]}}'`, and confirm there what that proposes.",
             code.principal, code.description, code.alert
         );
     }

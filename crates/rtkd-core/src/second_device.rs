@@ -274,10 +274,18 @@ pub(crate) fn id(key: &SigningKey) -> Result<ControllerKeyId> {
 pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
     let endpoint = runtime.endpoint();
     if endpoint.had_separate_device().await.map_err(domain)? {
-        return Err(Error::refused(
-            Outcome::SeparationRequired,
-            "this principal has its own device. If that one did not get the result of its admission, repeat the admission with the same answer and code; if it is lost, `rtk enroll --recover-device` and the recovery code put another in its place; a further device is linked with `rtk enroll --args` and confirmed there (PRD §20.1). If you never linked one, somebody else did, and it decides for this identity: `rtk device list` shows it. Neither removing it nor a new key for this computer is in your hands then. Object to every recovery that you did not begin, and ask whoever runs your organization to issue this identity anew",
-        ));
+        // On an installed service root decides beside that device; elsewhere nobody does.
+        let theirs = if runtime.is_installed() {
+            "Remove it as root with `sudo /opt/ratatoskr/rtkd device revoke --service NAME --device ID`"
+        } else {
+            "Neither removing it nor a new key for this computer is in your hands then. Object to every recovery that you did not begin"
+        };
+        return Err(Error::Explained {
+            outcome: Outcome::SeparationRequired,
+            reason: format!(
+                "this principal has its own device. If that one did not get the result of its admission, repeat the admission with the same answer and code; if it is lost, `rtk enroll --recover-device` and the recovery code put another in its place; a further device is linked with `rtk enroll --args` and confirmed there (PRD §20.1). If you never linked one, somebody else did, and it decides for this identity: `rtk device list` shows it while it is active, and `rtk daemon status` names it if it accepted a recovery code. {theirs}, and ask whoever runs your organization to issue this identity anew"
+            ),
+        });
     }
     let controllers = match endpoint.controller_set().await {
         Ok(set) => {
@@ -566,7 +574,12 @@ pub(crate) async fn code_before_device(runtime: &EndpointRuntime) -> Result<()> 
     };
     let outcome = match tokio::time::timeout(CODE_PATIENCE, journaled).await {
         Ok(Ok(_)) => return Ok(()),
-        Ok(Err(error)) => error.outcome(),
+        Ok(Err(error)) => {
+            if let Some(clocks) = crate::identity::about_clocks(error.reason()) {
+                return Err(Error::refused(error.outcome(), clocks));
+            }
+            error.outcome()
+        }
         Err(_) => Outcome::TimedOut,
     };
     Err(Error::refused(
