@@ -5001,7 +5001,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     let record = load(ctx.tx, space)?;
     crate::transparent::joined(ctx, space, known.as_ref(), &record.policy)?;
     if rejoined {
-        crate::rejoin::readmitted(ctx.tx, space, ctx.now)?;
+        crate::rejoin::readmitted(ctx.tx, space)?;
         // Whether its right went and came back meanwhile, the state it was handed does not say.
         crate::links::left(ctx, space)?;
     }
