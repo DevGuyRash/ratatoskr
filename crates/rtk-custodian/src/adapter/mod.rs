@@ -255,7 +255,14 @@ pub(crate) fn admission_metadata<'a>(
         } => (manifest.operation(operation).ok(), domain.as_str()),
         _ => (None, ""),
     };
-    let key_bound = matches!(manifest.kind, AdapterKind::Crypto | AdapterKind::Decrypt);
+    // The key of a GitHub App signs only the assertion that `platform/github.rs` builds here.
+    #[cfg(feature = "adapter-platform-github")]
+    let app_key = matches!(&clause.form, rtk_secrets::policy::UseForm::Bound { operation, .. }
+        if manifest.id == "bridge-platform"
+            && platform::github::is_app_key(operation, &clause.parameters));
+    #[cfg(not(feature = "adapter-platform-github"))]
+    let app_key = false;
+    let key_bound = app_key || matches!(manifest.kind, AdapterKind::Crypto | AdapterKind::Decrypt);
     rtk_secrets::machine::AdapterAdmission {
         reviewed,
         reflection,
@@ -263,8 +270,19 @@ pub(crate) fn admission_metadata<'a>(
         parameters_safe: true,
         safe_idempotent_read: operation.is_some_and(|op| op.safe_idempotent),
         key_bound,
-        crypto_output: operation.and_then(|op| op.output),
-        signing_authority: signing_authority(manifest, domain, clause),
+        crypto_output: if app_key {
+            Some(rtk_secrets::custody::CryptoOutput::AttachedSignature)
+        } else {
+            operation.and_then(|op| op.output)
+        },
+        signing_authority: if app_key {
+            Some((
+                "assertions that ask GitHub for tokens of the bridged repository alone".into(),
+                "the pinned GitHub App".into(),
+            ))
+        } else {
+            signing_authority(manifest, domain, clause)
+        },
         reads_own_verifier: false,
         entire_object_gate_built: key_bound,
         twin,
