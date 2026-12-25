@@ -17,10 +17,12 @@ use rtk_identity::{
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{Admitter, ControlPayload, Payload, PrincipalKind, Signed};
 use rtk_sdk::{
-    BackupRecipient, BrokerClient, ChainEntry, Compose, DeviceSetNotice, PrincipalFacts, SpaceKind,
+    BackupRecipient, BrokerClient, ChainEntry, Compose, DeviceSetNotice, Endpoint, IdentityNotice,
+    PrincipalFacts, SpaceKind,
 };
 use rtk_types::{
-    ControllerSeparation, DeviceId, DurationMs, HasOutcome, Outcome, PrincipalId, Timestamp,
+    ControllerSeparation, DeviceId, DurationMs, HasOutcome, Outcome, PrincipalId, SpaceId,
+    Timestamp,
 };
 
 /// What the program logged in this process, from the first call on.
@@ -508,6 +510,48 @@ impl Met {
         }
     }
 
+    /// Somebody new, in a direct space with Alice. Whoever has the key of her first device told them
+    /// that `code` is hers. Returns that space.
+    async fn told(&mut self, seed: u64, code: &RecoveryCode) -> SpaceId {
+        let (key, since) = self.first_device();
+        let other = Member::enroll(&self.pki, seed, PrincipalKind::Human).await;
+        let genuine = self.alice.facts.clone();
+        self.alice.facts.recovery_key = Some(code.verifying_key());
+        self.alice.facts.recovery_binding =
+            Some(binding(self.alice.principal, code, &key, since));
+        introduce(&self.alice, &other).await;
+        self.alice.facts = genuine;
+        let client = BrokerClient::start(other.endpoint.clone(), self.broker.connector());
+        client.connected(WAIT).await.unwrap();
+        let space = common::direct_space(&self.pki, &self.alice, &self.a, &other).await;
+        self.others.push((other, client));
+        space
+    }
+
+    /// A device of Alice's says in `space` that her journal has `notice`, and `hears` has read that.
+    async fn say(&self, space: SpaceId, notice: &IdentityNotice, hears: &Endpoint) {
+        let alice = &self.alice.endpoint;
+        let thread = alice.space_info(space).await.unwrap().main_thread;
+        let control = ControlPayload::Domain {
+            name: "rtk-sdk.identity".into(),
+            body: rtk_codec::to_vec(notice).unwrap(),
+        };
+        let said = alice.send(Compose::new(space, thread, Payload::Control(control)));
+        let seq = self.a.wait_accepted(said.await.unwrap(), WAIT).await;
+        let seq = seq.unwrap();
+        eventually(hears, || async {
+            hears.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+    }
+
+    /// The same to the other of that number. Returns the devices they know of Alice then.
+    async fn say_to(&self, other: usize, space: SpaceId, notice: &IdentityNotice) -> Vec<DeviceId> {
+        let hears = &self.others[other].0.endpoint;
+        self.say(space, notice, hears).await;
+        devices(&hears.identity_facts(self.alice.principal).await.unwrap())
+    }
+
     async fn submit(&self, record: IdentityRecord) {
         let journaled = self.alice.endpoint.submit_identity_record(&self.a, record);
         journaled.await.unwrap();
@@ -741,17 +785,7 @@ async fn a_second_first_code_is_never_accepted() {
 async fn a_code_told_in_private_recovers_nobody_when_the_journal_names_another() {
     let mut met = Met::new([9_551]).await;
     let told = other_code(9_552);
-    let (key, since) = met.first_device();
-    let bob = Member::enroll(&met.pki, 9_553, PrincipalKind::Human).await;
-    let genuine = met.alice.facts.clone();
-    met.alice.facts.recovery_key = Some(told.verifying_key());
-    met.alice.facts.recovery_binding = Some(binding(met.alice.principal, &told, &key, since));
-    introduce(&met.alice, &bob).await;
-    met.alice.facts = genuine;
-    let b = BrokerClient::start(bob.endpoint.clone(), met.broker.connector());
-    b.connected(WAIT).await.unwrap();
-    common::direct_space(&met.pki, &met.alice, &met.a, &bob).await;
-    met.others.push((bob, b));
+    met.told(9_553, &told).await;
 
     with_code(&mut met.alice).await;
     let journaled = met.alice.endpoint.journal_first_code(&met.a).await;
@@ -760,6 +794,168 @@ async fn a_code_told_in_private_recovers_nobody_when_the_journal_names_another()
     let held = met.read_by(0).await;
     assert_eq!(held.recovery_key, Some(told.verifying_key()));
     assert_eq!(devices(&held), [met.alice.device]);
+}
+
+/// §4.6: Bob and Carol were told the same code of Alice's. Her journal names another, or that one, or
+/// none, and then a recovery with the code. Bob hears of the recovery in their space before he reads
+/// the journal, and it counts for him only from then on. Carol reads first. Both know the same devices.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovery_counts_alike_whether_the_space_or_the_journal_says_it_first() {
+    let told = other_code(9_621);
+    let named = [Some(other_code(9_622)), Some(other_code(9_621)), None];
+    for (seed, named) in [9_630, 9_640, 9_650].into_iter().zip(named) {
+        let mut met = Met::new([seed]).await;
+        let principal = met.alice.principal;
+        let spaces = [
+            met.told(seed + 1, &told).await,
+            met.told(seed + 2, &told).await,
+        ];
+        let (key, since) = met.first_device();
+        let mut journal = Vec::new();
+        if let Some(code) = &named {
+            let binding = binding(principal, code, &key, since);
+            let bound = IdentityRecord::DeviceSet(DeviceSetChange::RecoveryBound { binding });
+            journal.push(journaled(&met.pki, 2, met.pki.now(), bound));
+        }
+        let new = Device::new(53);
+        let certificate = new.recovered(principal, &told, met.pki.now());
+        let recovery = new.announcement(&certificate, &told);
+        let recovery = journaled(&met.pki, 4, met.pki.now(), recovery);
+        journal.push(recovery.clone());
+
+        let heard = met.say_to(0, spaces[0], &recovery).await;
+        met.broker.keep_journal(journal);
+        let bob = [heard, devices(&met.read_by(0).await)];
+        let read = devices(&met.read_by(1).await);
+        let carol = [read, met.say_to(1, spaces[1], &recovery).await];
+
+        let alone = vec![met.alice.device];
+        let counts = named.is_none_or(|code| code.verifying_key() == told.verifying_key());
+        let after = if counts {
+            vec![met.alice.device, new.id]
+        } else {
+            alone.clone()
+        };
+        assert_eq!(bob, [alone, after.clone()], "heard first");
+        assert_eq!(carol, [after.clone(), after], "read first");
+    }
+}
+
+/// §4.6: whoever has the key of Alice's first device told Bob another code than her journal names, and
+/// of a device that the journal does not name before the recovery. That makes the code no better: for
+/// everybody else the one in the journal is the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_told_with_a_code_does_not_make_the_code_count() {
+    let mut met = Met::new([9_661]).await;
+    let (key, since) = met.first_device();
+    let phone = met.alice.link_device(&met.pki, 9_662).await;
+    let told = other_code(9_663);
+    met.told(9_664, &told).await;
+    met.bind(&other_code(9_665), &key, since).await;
+    met.recover(&told, &Device::new(54)).await;
+    let own = [met.alice.device, phone.device];
+    assert_eq!(devices(&met.read_by(0).await), own);
+    let admitted = met.alice.facts.chain[1].clone();
+    met.submit(IdentityRecord::DeviceSet(DeviceSetChange::Admitted {
+        certificate: admitted.certificate,
+        signer: admitted.signer,
+    }))
+    .await;
+    assert_eq!(devices(&met.read_by(0).await), own);
+}
+
+/// §4.6: a recovery uses Alice's code up, and a change of that code stands behind it in her journal. Bob
+/// hears of the change first. The recovery counts for him all the same, as for everybody who read it
+/// in its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_of_the_code_heard_of_early_does_not_stop_the_recovery_before_it() {
+    let mut met = Met::new([9_671]).await;
+    let code = other_code(9_672);
+    let space = met.told(9_673, &code).await;
+    let new = Device::new(55);
+    let certificate = new.recovered(met.alice.principal, &code, met.pki.now());
+    let recovery = new.announcement(&certificate, &code);
+    let recovery = journaled(&met.pki, 2, met.pki.now(), recovery);
+    let (key, _) = met.first_device();
+    let rotation = RecoveryKeyRotation {
+        principal: met.alice.principal,
+        new_key: other_code(9_674).verifying_key(),
+        rotated_at: met.pki.now(),
+    };
+    let change = DeviceSetChange::RecoveryRotated {
+        device_signature: key
+            .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+            .unwrap(),
+        rotation: signed(rotation, &code),
+        signer: key.verifying_key(),
+    };
+    let change = IdentityRecord::DeviceSet(change);
+    let change = journaled(&met.pki, 4, met.pki.now(), change);
+    met.say_to(0, space, &change).await;
+    met.broker.keep_journal(vec![recovery, change]);
+    let recovered = [met.alice.device, new.id];
+    assert_eq!(devices(&met.read_by(0).await), recovered);
+}
+
+/// §4.6: Alice's phone hears of a recovery in a space before it has read their journal as far. It shows
+/// the recovery at once, and she can object. The device is one of hers only once the journal is read.
+/// Bob withholds her high-risk rights from when he hears of it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovery_heard_of_early_can_be_objected_to_at_once() {
+    let mut met = Met::new([9_681]).await;
+    let principal = met.alice.principal;
+    let code = with_code(&mut met.alice).await;
+    let with_bob = met.told(9_682, &code).await;
+    let phone = met.alice.link_device(&met.pki, 9_683).await;
+    let own = [met.alice.device, phone.device];
+    let p = BrokerClient::start(phone.endpoint.clone(), met.broker.connector());
+    p.connected(WAIT).await.unwrap();
+    let alice = &met.alice.endpoint;
+    let kind = SpaceKind::Solo;
+    let notes = alice.create_space(met.pki.template(SpaceTemplate::Solo), kind);
+    let notes = notes.await.unwrap();
+    join(&met.pki, &met.alice, &met.a, &phone, notes).await;
+
+    let new = Device::new(56);
+    let certificate = new.recovered(principal, &code, met.pki.now());
+    let recovery = new.announcement(&certificate, &code);
+    let recovery = journaled(&met.pki, 4, met.pki.now(), recovery);
+    met.say(notes, &recovery, &phone.endpoint).await;
+    let facts = async || phone.endpoint.identity_facts(principal).await.unwrap();
+    assert_eq!(devices(&facts().await), own);
+    let open = phone.endpoint.pending_controller_changes().await.unwrap();
+    let [proposal] = open[..] else {
+        panic!("{open:?}");
+    };
+    phone.endpoint.objection(proposal).await.unwrap();
+
+    assert_eq!(met.say_to(0, with_bob, &recovery).await, own[..1]);
+    let bob = &met.others[0].0.endpoint;
+    let withheld = bob.high_risk_withheld(principal, met.alice.device);
+    assert!(withheld.await.unwrap());
+
+    met.broker.keep_journal(vec![recovery]);
+    phone.endpoint.sync_identity(&p).await.unwrap();
+    assert_eq!(devices(&facts().await), [own[0], own[1], new.id]);
+    let open = phone.endpoint.pending_controller_changes().await.unwrap();
+    assert_eq!(open, [proposal]);
+    p.close().await;
+}
+
+/// §4.6: a device of Alice's that has no session with the broker is handed her journal. There is
+/// nothing it could read before what it was given, so a recovery there counts at once.
+#[tokio::test]
+async fn a_device_that_reads_no_journal_takes_a_recovery_as_it_is_handed_over() {
+    let pki = Pki::new(Arc::new(ManualClock::new(SystemClock.now())));
+    let mut alice = Member::enroll(&pki, 9_691, PrincipalKind::Human).await;
+    let code = with_code(&mut alice).await;
+    let new = Device::new(57);
+    let certificate = new.recovered(alice.principal, &code, pki.now());
+    let recovery = journaled(&pki, 4, pki.now(), new.announcement(&certificate, &code));
+    let taken = alice.endpoint.take_identity_notices(vec![recovery]).await;
+    taken.unwrap();
+    let held = alice.endpoint.identity_facts(alice.principal).await;
+    assert_eq!(devices(&held.unwrap()), [alice.device, new.id]);
 }
 
 /// §4.6: a member who knows of no code of Alice's is shown her second device together with one. The
