@@ -1886,6 +1886,75 @@ async fn two_members_may_invite_the_same_person_at_once() {
     team.close().await;
 }
 
+/// F1: a lowering is visible even when separation is still required.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_and_invitees_see_both_reduced_controller_requirements() {
+    use rtk_types::ControllerSeparation::{Cc1, Cc2};
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7891, 3).await;
+    team.invite(ALICE, BOB).await;
+    assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
+    let space = team.space;
+    let alice = &team.members[ALICE].endpoint;
+    let bob = &team.members[BOB].endpoint;
+    let revise = async |class, keys| {
+        let base = alice.managed_policy(space).await.unwrap();
+        let mut policy = base.policy;
+        policy.floor.max_separation = class;
+        policy.floor.min_controller_keys = keys;
+        let (id, revision) = alice
+            .change_space_policy(
+                space,
+                base.generation,
+                rtk_sdk::space_management::PolicyChange {
+                    policy: Some(policy),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        team.clients[ALICE]
+            .wait_accepted(id, sdk::WAIT)
+            .await
+            .unwrap();
+        team.until("Bob reads the new floor", async || {
+            bob.managed_policy(space).await.unwrap().generation == revision
+        })
+        .await;
+        let applied = bob.managed_policy(space).await.unwrap();
+        assert_eq!(applied.policy.floor.max_separation, class);
+        assert_eq!(applied.policy.floor.min_controller_keys, keys);
+        bob.space_info(space).await.unwrap().label_text
+    };
+    let raised = revise(Cc1, 3).await;
+    assert!(
+        raised.contains("at least 3 controller keys and separation CC-1"),
+        "{raised}"
+    );
+    let lowered = revise(Cc2, 2).await;
+    let check = |text: &str| {
+        assert!(
+            text.contains("at least 2 controller keys and separation CC-2"),
+            "{text}"
+        );
+        assert!(text.contains("lowered from CC-1 to CC-2"), "{text}");
+        assert!(text.contains("lowered from 3 to 2"), "{text}");
+        assert!(!text.contains("without controller separation"), "{text}");
+    };
+    check(&lowered);
+    team.answer(CAROL, ConsentAction::Admission, ConsentDecision::Ask)
+        .await;
+    team.invite(ALICE, CAROL).await;
+    team.until("Carol's invitation", async || team.is_asked(CAROL).await)
+        .await;
+    let carol = &team.members[CAROL].endpoint;
+    let invitation = carol.airlock().await.unwrap().remove(0);
+    check(&carol.proposal(invitation.proposal).await.unwrap().text);
+    team.close().await;
+}
+
 /// The space's terms change after Bob consented: he is asked again, about what it is now, and
 /// nobody is added on the old answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
