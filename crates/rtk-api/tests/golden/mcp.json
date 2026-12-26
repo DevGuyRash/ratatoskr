@@ -1125,7 +1125,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.evidence/4:request",
+      "$id": "urn:ratatoskr:cli.json.evidence/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object"
     },
@@ -7222,7 +7222,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.archive.read/3:request",
+      "$id": "urn:ratatoskr:cli.json.archive.read/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read this endpoint's archive of a space whose history policy is `archive`, in sequence order.",
@@ -7686,7 +7686,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.backup.read/3:request",
+      "$id": "urn:ratatoskr:cli.json.backup.read/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read the history restored from backups, in space and sequence order.",
@@ -8622,7 +8622,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.send/8:request",
+      "$id": "urn:ratatoskr:cli.json.message.send/9:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Send prose with sealed references. The endpoint creates franking/effect keys, never the surface.",
@@ -9108,7 +9108,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.read/5:request",
+      "$id": "urn:ratatoskr:cli.json.message.read/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -9565,7 +9565,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.search/5:request",
+      "$id": "urn:ratatoskr:cli.json.message.search/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Local authorized message search. This is never people or contact discovery.",
@@ -9860,7 +9860,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.inbox/5:request",
+      "$id": "urn:ratatoskr:cli.json.inbox/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read or long-poll a bounded page. A stream uses exactly these parameters.",
@@ -9963,7 +9963,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.inbox.watch/5:request",
+      "$id": "urn:ratatoskr:cli.json.inbox.watch/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read or long-poll a bounded page. A stream uses exactly these parameters.",
@@ -11986,7 +11986,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.request.get/4:request",
+      "$id": "urn:ratatoskr:cli.json.request.get/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -23051,7 +23051,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.open/6:request",
+      "$id": "urn:ratatoskr:cli.json.link.open/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open by public ID with an existing local grant reference, never a credential in a URL.",
@@ -23170,7 +23170,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.redeem/6:request",
+      "$id": "urn:ratatoskr:cli.json.link.redeem/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open by public ID with an existing local grant reference, never a credential in a URL.",
@@ -23580,7 +23580,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.paste/6:request",
+      "$id": "urn:ratatoskr:cli.json.paste/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "An authenticated paste built from a transient space and snapshot link.",
@@ -30533,7 +30533,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.notice.list/5:request",
+      "$id": "urn:ratatoskr:cli.json.notice.list/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -33010,7 +33010,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.report.read/2:request",
+      "$id": "urn:ratatoskr:cli.json.report.read/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
