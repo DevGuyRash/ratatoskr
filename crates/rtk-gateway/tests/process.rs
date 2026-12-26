@@ -2174,7 +2174,7 @@ async fn run_process_scenario(env: Env) {
         .name(
             std::thread::current()
                 .name()
-                .unwrap_or("standalone_gateway")
+                .unwrap_or("standalone_gateway_with_handle")
                 .to_owned(),
         )
         .stack_size(8 * 1024 * 1024)
@@ -2184,7 +2184,7 @@ async fn run_process_scenario(env: Env) {
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
-on_both! { standalone_gateway => run_process_scenario; }
+on_both! { standalone_gateway_with_handle => run_process_scenario; }
 
 #[test]
 fn undeclared_binary_refuses_before_listening() {
