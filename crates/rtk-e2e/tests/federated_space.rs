@@ -501,7 +501,7 @@ async fn texts(member: &sdk::Member, space: SpaceId) -> Vec<String> {
             rtk_sdk::HistoryStatus::Denied(_) | rtk_sdk::HistoryStatus::Burned
         ) {
             assert_eq!(
-                body.err().expect("metadata only").outcome(),
+                body.expect_err("metadata only").outcome(),
                 if entry.status == rtk_sdk::HistoryStatus::Burned {
                     Outcome::TargetBurned
                 } else {
