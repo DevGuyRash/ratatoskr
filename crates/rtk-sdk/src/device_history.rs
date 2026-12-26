@@ -616,7 +616,7 @@ impl History {
         follows: Option<&Signed<DeviceCertificate>>,
     ) -> bool {
         let after_certificates = self.facts.chain.len();
-        let taken = match change {
+        match change {
             DeviceSetChange::Admitted {
                 certificate,
                 signer,
@@ -688,8 +688,7 @@ impl History {
                 checks
             }
             DeviceSetChange::RecoveryBound { .. } => false,
-        };
-        taken
+        }
     }
 
     /// The number of certificates before the new key that `rotation` gives its device, where that key
