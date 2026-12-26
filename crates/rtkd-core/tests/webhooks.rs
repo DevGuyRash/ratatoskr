@@ -3524,12 +3524,15 @@ async fn provider_call() {
 
     // The provider did the work, and its answer never comes.
     api.hold_completion();
-    let (lost, maximum) = tokio::join!(call(3, true), async {
+    // openai.toml permits 262,144 input bytes at one unit each. The caller asks
+    // for 64 output tokens at ten units each, with no additional tool charge.
+    let maximum = 262_144 + 64 * 10;
+    let (lost, in_flight) = tokio::join!(call(3, true), async {
         api.completion_accepted().await;
-        amounts().await.0
+        amounts().await
     });
+    assert_eq!(in_flight, (maximum, usage, 0));
     assert!(matches!(outcome(lost), Outcome::OutcomeUnknown { .. }));
-    assert!(maximum > usage);
     let held = (0, usage + maximum, maximum);
     assert_eq!(amounts().await, held);
     api.release_completion();
