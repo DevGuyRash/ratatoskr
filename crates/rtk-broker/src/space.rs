@@ -3406,7 +3406,8 @@ where
             .iter()
             .any(|permission| permission.statement.expires <= now)
         {
-            return Err(BrokerError::refused(Outcome::NotAdmitted));
+            // As its home answers for one that ran out.
+            return Err(BrokerError::not_found());
         }
         // After what the commit itself shows, so that one that ran out does not wait for a home for ever.
         let validations = self.admission_validations(&commit, vouched).await?;

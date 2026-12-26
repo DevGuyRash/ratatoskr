@@ -1971,7 +1971,7 @@ async fn addition_without_an_answer(env: Env) {
     }
     tokio::time::sleep_until(runs_out + Duration::from_millis(200)).await;
     let answer = alice.call(&running_out).await;
-    assert_eq!(refused(&answer), Outcome::NotAdmitted);
+    assert_eq!(refused(&answer), Outcome::NotFound);
     alice.close().await;
     a.stop().await;
 }
