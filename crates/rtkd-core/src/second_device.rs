@@ -263,6 +263,13 @@ pub(crate) fn held(runtime: &EndpointRuntime) -> Result<Vec<SigningKey>> {
     Ok(held)
 }
 
+/// A key may still be in the store after its replacement took effect in the journal.
+pub(crate) fn held_in(runtime: &EndpointRuntime, set: &ControllerSet) -> Result<Vec<SigningKey>> {
+    let mut keys = held(runtime)?;
+    keys.retain(|key| set.keys().contains(&material(key)));
+    Ok(keys)
+}
+
 pub(crate) fn material(key: &SigningKey) -> KeyMaterial {
     KeyMaterial::Ed25519(key.verifying_key())
 }
@@ -290,9 +297,8 @@ pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
     }
     let controllers = match endpoint.controller_set().await {
         Ok(set) => {
-            let replaced = held(runtime)?
+            let replaced = held_in(runtime, &set)?
                 .iter()
-                .filter(|key| set.keys().contains(&material(key)))
                 .map(id)
                 .collect::<Result<Vec<_>>>()?;
             Some((set, replaced))
@@ -767,7 +773,6 @@ async fn change_controllers(
     changes: &[SignedControllerStatement],
 ) -> Result<(String, Option<rtk_types::Timestamp>)> {
     let endpoint = runtime.endpoint();
-    let holding = held(runtime)?;
     // This daemon's own org adopts its principal with a controller key, while one is still here.
     crate::identity_authority::adopt(runtime).await?;
     for change in changes {
@@ -782,14 +787,18 @@ async fn change_controllers(
         if set.keys().contains(new) {
             continue;
         }
-        let signers: Vec<_> = holding
-            .iter()
-            .filter(|key| set.keys().contains(&material(key)))
-            .collect();
-        let own = SignedControllerStatement::sign_ed25519(change.statement.clone(), &signers)
-            .map_err(domain)?;
+        // Each change may replace one of our signers. Drop the temporary keys before
+        // submission and select again from the set in force for the next change.
         let mut statement = change.clone();
-        statement.signatures.extend(own.signatures);
+        {
+            let keys = held_in(runtime, &set)?;
+            let own = SignedControllerStatement::sign_ed25519(
+                change.statement.clone(),
+                &keys.iter().collect::<Vec<_>>(),
+            )
+            .map_err(domain)?;
+            statement.signatures.extend(own.signatures);
+        }
         match endpoint
             .submit_controller_statement(client, statement)
             .await
@@ -826,8 +835,10 @@ async fn drop_replaced(runtime: &EndpointRuntime) -> Result<()> {
     let set = runtime.endpoint().controller_set().await.map_err(domain)?;
     let keys = runtime.identity_keys()?;
     for name in CONTROLLER_KEYS {
-        if let Some(key) = keys.signing_key(name).map_err(domain)?
-            && !set.keys().contains(&material(&key))
+        if keys
+            .signing_key(name)
+            .map_err(domain)?
+            .is_some_and(|key| !set.keys().contains(&material(&key)))
         {
             keys.remove(name).map_err(domain)?;
         }
@@ -1021,10 +1032,19 @@ pub async fn sign_statement(state: &Path) -> Result<()> {
             },
         )
         .await?;
-    let keys = held(&runtime)?;
+    // A recovery window can end while the person is reading the statement.
+    let set = endpoint.controller_set().await.map_err(domain)?;
+    let keys = held_in(&runtime, &set)?;
+    if keys.is_empty() {
+        return Err(Error::refused(
+            Outcome::SeparationRequired,
+            "this device holds no current controller key for this principal",
+        ));
+    }
     let signed =
         SignedControllerStatement::sign_ed25519(statement, &keys.iter().collect::<Vec<_>>())
             .map_err(domain)?;
+    drop(keys);
     print(&serde_json::json!({
         "statement": rtk_api::dto::Rce::new(&signed).map_err(domain)?,
     }))
