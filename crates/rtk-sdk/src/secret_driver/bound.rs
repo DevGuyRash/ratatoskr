@@ -134,6 +134,45 @@ pub async fn submit(
     Ok(submitted.0)
 }
 
+/// Ask the space's named approvers about this exact private request when
+/// §6.9 requires it. The runner rechecks and consumes their signatures at
+/// commit. The observation here never authorizes a call by itself.
+pub async fn approved(
+    endpoint: &Endpoint,
+    broker: &crate::BrokerClient,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<bool> {
+    use rtk_types::{HasOutcome, Outcome};
+    let ready = endpoint
+        .run(move |ctx| {
+            let held = crate::request::require(ctx.tx, space, request)?;
+            if held.op != "secret.use" || held.requester != ctx.principal()? {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            let record = crate::space::load(ctx.tx, space)?;
+            let args = crate::request::args(ctx.tx, space, request)?;
+            match crate::approval::plan(ctx, &record, &held, &held.op, &args) {
+                Ok(_) => Ok(true),
+                Err(error) if error.outcome() == Outcome::PolicyDenied => Ok(false),
+                Err(error) => Err(error),
+            }
+        })
+        .await?;
+    if !ready {
+        let status = endpoint
+            .approval_status(rtk_api::dto::RequestRef { space, request })
+            .await?;
+        if status.questions.is_empty() {
+            let question = endpoint.ask_approval(status.ask).await?;
+            broker
+                .wait_accepted(question, std::time::Duration::from_secs(30))
+                .await?;
+        }
+    }
+    Ok(ready)
+}
+
 /// Having lost contact with a running journal is never permission for a fresh call.
 pub async fn begun(runner: &crate::EffectRunner, space: SpaceId, request: RequestId) -> bool {
     !matches!(
@@ -149,6 +188,29 @@ pub fn declaration() -> crate::ExternalDeclaration {
         external_lookup: false,
         external_retention: DurationMs::ZERO,
         duplicate_tolerant: false,
+    }
+}
+
+/// Interpret a private adapter response. A reconciler may establish that the
+/// effect happened without recovering its projection. That is a known result,
+/// not permission to call again or evidence of any particular adapter output.
+pub fn projection(ended: crate::EffectOutcome) -> std::result::Result<Vec<u8>, rtk_types::Outcome> {
+    use crate::EffectOutcome;
+    use rtk_types::Outcome;
+    match ended {
+        EffectOutcome::Done { response, .. } if !response.body.is_empty() => Ok(response.body),
+        EffectOutcome::Done { .. } => Ok(b"null".to_vec()),
+        EffectOutcome::Recovered { record } => match record.statement.status {
+            rtk_proto::OutcomeStatus::Done => Ok(b"null".to_vec()),
+            rtk_proto::OutcomeStatus::FailedDefinite => Err(Outcome::Failed),
+            rtk_proto::OutcomeStatus::Unknown => Err(Outcome::OutcomeUnknown { reason: None }),
+        },
+        EffectOutcome::FailedDefinite { response, .. } => Err(std::str::from_utf8(&response.body)
+            .ok()
+            .and_then(|s| s.parse::<Outcome>().ok())
+            .unwrap_or(Outcome::Failed)),
+        EffectOutcome::Abandoned => Err(Outcome::Failed),
+        EffectOutcome::OutcomeUnknown { reason } => Err(Outcome::OutcomeUnknown { reason }),
     }
 }
 

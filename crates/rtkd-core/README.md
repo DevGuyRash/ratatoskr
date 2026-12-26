@@ -377,7 +377,11 @@ The same holds on a machine that is still yours: every program of the daemon's a
 
 ## Secrets through the local API
 
-`secret.use` performs one use of a secret for the caller: `{space, request, handle, use_name, args, deadline}` (`secret_use`, PRD §7.11). It needs an activated secret and SC-2 or SC-1 custody, which the [Linux system install](#linux-system-install) or a [custodian on another machine](#custodian-on-another-machine) can have. An operation with an external effect is journaled under `request` before the custodian is asked, so the same call again reads its outcome, whatever changed since, and never causes a second effect. Once the use began, an error is `outcome-unknown` and never a refusal.
+`secret.use` performs one use of a secret for the caller: `{space, request, handle, use_name, args, deadline}` (`secret_use`, PRD §7.11). It needs an activated secret and SC-2 or SC-1 custody, which the [Linux system install](#linux-system-install) or a [custodian on another machine](#custodian-on-another-machine) can have. An operation with an external effect is journaled under `request` before the custodian is asked, so a retry reads the journal first. Internal operations use no external journal. Direct uses get separate execution cells, including when one agent starts two uses together.
+
+The external operation is E3 at most once. None of these destinations guarantees both durable idempotency and outcome lookup for the retry horizon. Where the space requires E3 approval, the endpoint asks the named approvers before reserving money or starting a call. Repeat a refused direct use with the same request and arguments after approval. A confined tool waits for that decision within its run deadline.
+
+An ambiguous call remains `outcome-unknown` until evidence or a named reconciler settles it through `rtk reconcile`. Only `confirmed-not-done` allows a deliberate new attempt after an uncertain call. Abandonment ends the request as failed. A confirmed effect without a recoverable projection returns `null` for its output.
 
 What goes into `args`, and what comes back in `output`, depends on the use:
 

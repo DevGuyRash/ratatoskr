@@ -19,7 +19,7 @@
 use crate::{
     Error, Result,
     delegates::Live,
-    notify_worker::{BoundUse, Custody as _, SecretUse, Used},
+    notify_worker::{BoundUse, SecretUse, Used},
     ops::{DispatchContext, domain},
     provider_budget::{self, ProviderBudget},
 };
@@ -27,10 +27,9 @@ use rtk_api::{
     OperationId,
     dto::{SecretUseRequest, SecretUseResult},
 };
-use rtk_proto::OutcomeStatus;
 use rtk_sdk::{
-    CallResult, EffectOutcome, EffectPermit, EffectRunner, ExternalDeclaration, ExternalResponse,
-    ExternalSystem, LookupAnswer,
+    CallResult, EffectPermit, EffectRunner, ExternalDeclaration, ExternalResponse, ExternalSystem,
+    LookupAnswer,
 };
 use rtk_secrets::policy::{ContainedForm, Destination, Parameter, UseClause, UseForm};
 use rtk_types::{
@@ -457,12 +456,7 @@ pub(crate) async fn use_secret(
         .map_err(|_| unknown("the use was performed, and its output does not fit an answer"))
     };
     let custodian = Arc::new(custodian);
-    let custody = SecretUse::within(
-        context.clone(),
-        custodian.clone(),
-        context.lifecycle.bound_uses.clone(),
-    )
-    .on_behalf_of(behalf.clone());
+    let custody = SecretUse::new(context.clone(), custodian.clone()).on_behalf_of(behalf.clone());
     if begun && let Some(call) = &journaled {
         let use_ = Journaled::new(&custody, &custodian, handle, wanted, call);
         let client = endpoint.sequencer().await.map_err(|_| {
@@ -517,7 +511,7 @@ pub(crate) async fn use_secret(
     };
 
     let Some(call) = journaled else {
-        return match custody.run(handle, wanted, None).await {
+        return match custody.perform_once(handle, wanted, None).await.used {
             Used::Done(output) => answer(output, None),
             Used::Refused(outcome) => Err(custodian.refusal(outcome)),
             Used::Unknown => Err(unknown("the custodian's answer was lost")),
@@ -555,6 +549,14 @@ pub(crate) async fn use_secret(
         .wait_accepted(outbox, WAIT)
         .await
         .map_err(|error| Error::refused(error.outcome(), "secret effect request acceptance"))?;
+    if !rtk_sdk::secret_driver::bound::approved(endpoint.endpoint(), &client, record.space, request)
+        .await
+        .map_err(domain)?
+    {
+        return Err(Error::denied(
+            "the space requires approval of this external use; repeat the same request after approval",
+        ));
+    }
     if let Some((operation, ledger)) = provider {
         let budget = ProviderBudget::reserve(
             endpoint.endpoint(),
@@ -597,28 +599,14 @@ async fn recorded(
     space: rtk_types::SpaceId,
     request: rtk_types::RequestId,
 ) -> Error {
-    let last = runner
-        .attempts(space, request)
-        .await
-        .ok()
-        .and_then(|attempts| attempts.last().copied());
-    let status = runner
-        .outcome_records(space, request)
-        .await
-        .ok()
-        .and_then(|records| {
-            records
-                .into_iter()
-                .find(|record| Some(record.statement.attempt_id) == last)
-        })
-        .map(|record| record.statement.status);
-    match status {
-        Some(OutcomeStatus::FailedDefinite) => {
-            Error::refused(Outcome::Failed, "the use was refused at its destination")
+    match runner.standing(space, request).await {
+        Ok(rtk_sdk::EffectStanding::Ended) => {
+            Error::refused(Outcome::Failed, "the use failed or was abandoned")
         }
-        Some(OutcomeStatus::Done) => {
-            unknown("the use was performed, and the secret's policy no longer releases its output")
-        }
+        Ok(rtk_sdk::EffectStanding::Done) => Error::refused(
+            Outcome::PolicyDenied,
+            "the use was performed, and the secret's policy no longer releases its output",
+        ),
         _ => unknown("the use began, and the secret's policy no longer covers it"),
     }
 }
@@ -647,23 +635,15 @@ async fn outcome(
                 Error::refused(error.outcome(), "secret effect")
             }
         })?;
-    match ended {
-        EffectOutcome::Done { response, .. } => serde_json::from_slice(&response.body)
-            .map_err(|_| unknown("the use was performed, and its output cannot be read")),
-        EffectOutcome::FailedDefinite { response, .. } => Err(system.custodian.refusal(
-            std::str::from_utf8(&response.body)
-                .ok()
-                .and_then(|text| text.parse().ok())
-                .unwrap_or(Outcome::Failed),
-        )),
-        EffectOutcome::OutcomeUnknown { reason } => Err(Error::refused(
-            Outcome::OutcomeUnknown { reason },
-            "whether the use took effect must be reconciled",
-        )),
-        EffectOutcome::Recovered { .. } | EffectOutcome::Abandoned => Err(unknown(
-            "the use ended without a result this endpoint holds",
-        )),
-    }
+    let body =
+        rtk_sdk::secret_driver::bound::projection(ended).map_err(|outcome| match outcome {
+            Outcome::OutcomeUnknown { .. } => {
+                Error::refused(outcome, "whether the use took effect must be reconciled")
+            }
+            _ => system.custodian.refusal(outcome),
+        })?;
+    serde_json::from_slice(&body)
+        .map_err(|_| unknown("the use was performed, and its output cannot be read"))
 }
 
 /// One use as the effect runner calls it. No destination of an adapter keeps an idempotency key
@@ -735,7 +715,7 @@ impl ExternalSystem for Journaled<'_> {
                 return refused(error.outcome());
             }
         }
-        let work = self.custody.perform(self.handle, wanted, Some(permit));
+        let work = self.custody.perform_once(self.handle, wanted, Some(permit));
         let performed = match &self.provider {
             Some((endpoint, budget)) => {
                 provider_budget::watch(endpoint, budget.ledger, permit, self.custodian, work).await

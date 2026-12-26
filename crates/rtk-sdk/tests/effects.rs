@@ -5679,3 +5679,162 @@ async fn replay_refuses_a_reconciliation_with_another_devices_posture() {
     t.a.close().await;
     t.c.close().await;
 }
+
+// §7.11 and §10.2. An external secret use is addressed only to its executor.
+// An approver learns the operation being authorized from the approval question.
+#[cfg(feature = "secret-driver")]
+async fn secret_effect<P, J>(pki: Pki, broker: common::TestBroker<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    use rtk_sdk::secret_driver::bound;
+    let owner = Member::enroll(&pki, 934, PrincipalKind::Human).await;
+    let approver = Member::enroll(&pki, 935, PrincipalKind::Human).await;
+    introduce(&owner, &approver).await;
+    let endpoint = &owner.endpoint;
+    let a = BrokerClient::start(endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(approver.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let mut template = pki.template(SpaceTemplate::Team);
+    template.policy.approvals_on_e3 = true;
+    let space = endpoint
+        .create_space(template.sign(&pki.release).unwrap(), SpaceKind::Group)
+        .await
+        .unwrap();
+    common::join(&pki, &owner, &a, &approver, space).await;
+    let view = endpoint
+        .authority_view(space, owner.principal)
+        .await
+        .unwrap();
+    let mut rights = view.rights;
+    rights.insert(Right::new("secret:use").unwrap());
+    let id = endpoint
+        .publish_authority(
+            space,
+            owner.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights),
+                ..view.rules
+            },
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let request = RequestId::from_bytes([91; 16]);
+    let args = rtk_codec::to_vec(&(
+        rtk_types::SecretHandleId::from_bytes([90; 16]),
+        "bound:github-actions:cancel_run",
+        BTreeSet::<String>::new(),
+    ))
+    .unwrap();
+    let deadline = endpoint.now().saturating_add(DurationMs::from_mins(15));
+    let original = bound::submit(
+        endpoint,
+        owner.principal,
+        None,
+        space,
+        endpoint.space_info(space).await.unwrap().main_thread,
+        request,
+        deadline,
+        args.clone(),
+        rtk_crypto::sha256(&args),
+    )
+    .await
+    .unwrap();
+    a.wait_accepted(original, WAIT).await.unwrap();
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let runner = EffectRunner::new(endpoint.clone());
+    assert!(!bound::approved(endpoint, &a, space, request).await.unwrap());
+    assert!(!bound::approved(endpoint, &a, space, request).await.unwrap());
+    runner
+        .claim(&a, space, request, Generation(1))
+        .await
+        .unwrap();
+    let refused = runner.run(&a, space, request, &system).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    assert_eq!(fake.counts().requests, 0);
+    assert!(runner.attempts(space, request).await.unwrap().is_empty());
+    eventually(&approver.endpoint, || async {
+        !approver
+            .endpoint
+            .approval_asks(space)
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    let asks = approver.endpoint.approval_asks(space).await.unwrap();
+    assert_eq!(asks.len(), 1);
+    let question = approver
+        .endpoint
+        .approval_ask(asks[0].message)
+        .await
+        .unwrap();
+    assert_eq!(question.args, args);
+    let signed = approver
+        .endpoint
+        .approve(question, ApprovalDecision::Approve, deadline)
+        .await
+        .unwrap();
+    b.wait_accepted(signed, WAIT).await.unwrap();
+    eventually(endpoint, || async {
+        bound::approved(endpoint, &a, space, request).await.unwrap()
+    })
+    .await;
+    fake.queue(Disposition::FailAfter(503));
+    for _ in 0..2 {
+        assert!(matches!(
+            runner.run(&a, space, request, &system).await.unwrap(),
+            EffectOutcome::OutcomeUnknown { .. }
+        ));
+        assert_eq!(fake.counts().requests, 1);
+    }
+    let attempt = runner
+        .unreconciled_attempt(space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(attempt.statement.effect_class, rtk_types::EffectClass::E3);
+    reconcile(&owner, &a, space, request, Resolution::ConfirmedDone)
+        .await
+        .unwrap();
+    assert_eq!(
+        runner.standing(space, request).await.unwrap(),
+        rtk_sdk::EffectStanding::Done
+    );
+    assert!(
+        runner
+            .unreconciled_attempt(space, request)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fake.counts().requests, 1);
+    a.close().await;
+    b.close().await;
+}
+
+#[cfg(feature = "secret-driver")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secret_effect_approval_and_settlement_sqlite() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    Box::pin(secret_effect(pki, broker)).await;
+}
+
+#[cfg(feature = "secret-driver")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secret_effect_approval_and_settlement_postgres() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    Box::pin(secret_effect(pki, broker)).await;
+}

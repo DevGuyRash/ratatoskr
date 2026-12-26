@@ -317,7 +317,7 @@ pub(crate) fn profile(
 pub(crate) struct SecretUse<G> {
     context: Arc<DispatchContext>,
     pub(crate) gate: Arc<G>,
-    uses: Arc<BoundUses>,
+    uses: BoundUses,
     behalf: Option<Arc<crate::delegates::Live>>,
     rejected: std::sync::Mutex<BTreeMap<(SecretHandleId, rtk_types::Generation), Rejections>>,
 }
@@ -378,22 +378,28 @@ impl<G: Gate> UseGate for BridgeGate<'_, G> {
 impl<G: Gate> SecretUse<G> {
     /// A worker's uses, in an execution cell of their own.
     pub(crate) fn new(context: Arc<DispatchContext>, gate: Arc<G>) -> Self {
-        Self::within(context, gate, Default::default())
-    }
-    /// Uses in the cell of `uses`, which one use's release can hold up for the others in it.
-    pub(crate) fn within(
-        context: Arc<DispatchContext>,
-        gate: Arc<G>,
-        uses: Arc<BoundUses>,
-    ) -> Self {
         Self {
             context,
             gate,
-            uses,
+            uses: Default::default(),
             behalf: None,
             rejected: Default::default(),
         }
     }
+
+    /// A direct use, as opposed to a worker which keeps its cell for the
+    /// lifetime of the transport. A grant and its use share the same passport key.
+    pub(crate) async fn perform_once(
+        &self,
+        handle: SecretHandleId,
+        wanted: BoundUse,
+        permit: Option<&rtk_sdk::EffectPermit>,
+    ) -> Performed {
+        let performed = self.perform(handle, wanted, permit).await;
+        self.uses.finish(&BridgeGate(self.gate.as_ref())).await;
+        performed
+    }
+
     /// The same for a local delegate of the endpoint, while it can act (§12.5).
     pub(crate) fn on_behalf_of(self, behalf: Option<Arc<crate::delegates::Live>>) -> Self {
         Self { behalf, ..self }

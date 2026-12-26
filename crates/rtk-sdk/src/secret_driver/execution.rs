@@ -1,7 +1,7 @@
 //! Gateway bound uses through the endpoint effect runner (§7.11, §10.2, §17.4).
 use super::{Delivery, Gate, bound, domain, queue_ledger, register};
 use crate::{
-    BrokerClient, CallResult, DelegateScope, EffectOutcome, EffectPermit, EffectRunner, Endpoint,
+    BrokerClient, CallResult, DelegateScope, EffectPermit, EffectRunner, Endpoint,
     ExternalDeclaration, ExternalResponse, ExternalSystem, KtSource, LookupAnswer, Result,
     SdkError, SecretGift,
 };
@@ -209,6 +209,9 @@ impl Endpoint {
                 broker
                     .wait_accepted(outbox, Duration::from_secs(30))
                     .await?;
+                if !bound::approved(self, broker, space, request).await? {
+                    return Err(Outcome::PolicyDenied.into());
+                }
                 let claimed = runner.claim(broker, space, request, Generation(1)).await;
                 if earlier.is_none() {
                     claimed?;
@@ -223,20 +226,7 @@ impl Endpoint {
                         e
                     }
                 })?;
-            let output = match ended {
-                EffectOutcome::Done { response, .. } => response.body,
-                EffectOutcome::FailedDefinite { response, .. } => {
-                    return Err(std::str::from_utf8(&response.body)
-                        .ok()
-                        .and_then(|text| text.parse::<Outcome>().ok())
-                        .unwrap_or(Outcome::Failed)
-                        .into());
-                }
-                EffectOutcome::OutcomeUnknown { reason } => {
-                    return Err(Outcome::OutcomeUnknown { reason }.into());
-                }
-                _ => return Err(unknown()),
-            };
+            let output = bound::projection(ended)?;
             (
                 output,
                 runner
