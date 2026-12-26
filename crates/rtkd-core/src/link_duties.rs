@@ -296,6 +296,7 @@ pub(crate) struct Custody<'a> {
     endpoint: &'a Arc<EndpointRuntime>,
     uses: &'a BoundUses,
     credential: SecretHandleId,
+    origin: String,
 }
 
 impl ShlinkUse for Custody<'_> {
@@ -310,6 +311,28 @@ impl ShlinkUse for Custody<'_> {
         permit: &EffectPermit,
     ) -> Result<ShlinkAnswer> {
         let custodian = custodian(self.context)?;
+        // Hosting is the creator's fixed choice in the signed clause. Never retry
+        // a denied shared call as a personal one, including during reconciliation.
+        let name = format!("bound:shlink:{operation}");
+        let record = crate::bound_use::usable(self.context, self.credential).await?;
+        let clause = record.policy.clause(&name).map_err(domain)?;
+        let mut parameters = parameters;
+        let Some(rtk_secrets::policy::ParameterRule::Enumeration(modes)) =
+            clause.parameters.get("hosting")
+        else {
+            return Err(Error::denied("missing shortener hosting policy"));
+        };
+        let mode = modes
+            .first()
+            .filter(|_| modes.len() == 1)
+            .ok_or_else(|| Error::denied("ambiguous shortener hosting policy"))?;
+        if !matches!(&clause.destination, rtk_secrets::policy::Destination::Origin {origin, ..} if origin == &self.origin)
+        {
+            return Err(Error::denied(
+                "shortener origin differs from the key policy",
+            ));
+        }
+        parameters.insert("hosting".into(), Parameter::Text(mode.clone()));
         // Every other operation changes something at the shortener and is journaled.
         let (effect, request) = if operation == LOOKUP {
             (rtk_proto::UseEffect::Internal, None)
@@ -325,7 +348,7 @@ impl ShlinkUse for Custody<'_> {
                 self.context,
                 custodian,
                 self.credential,
-                &format!("bound:shlink:{operation}"),
+                &name,
                 rtk_codec::to_vec(&parameters).map_err(domain)?,
                 None,
                 effect,
@@ -333,6 +356,9 @@ impl ShlinkUse for Custody<'_> {
                 None,
             )
             .await?;
+        if record.policy.clause(&name).map_err(domain)? != clause {
+            return Err(Error::denied("shortener policy changed during use"));
+        }
         let GateAnswer::Use(answer) = custodian.gate(GateCall::Use(Box::new(call))).await? else {
             return Err(Error::malformed("shortener use reply"));
         };
@@ -607,6 +633,7 @@ pub(crate) fn shortener_at<'a>(
             endpoint,
             uses,
             credential,
+            origin: origin.clone(),
         },
         origin,
     )

@@ -18,6 +18,7 @@ pub struct Shared(pub(crate) Action);
 
 #[derive(Clone)]
 pub(crate) enum Action {
+    Use(HttpPlan),
     Begin(String),
     Test(Probe, String),
     Report(String),
@@ -152,7 +153,20 @@ impl BoundAdapter for Adapter {
                 return Ok(Plan::Shlink(Shared(action)));
             }
         };
-        Ok(Plan::Http(request(method, path, body)))
+        let http = request(method, path, body);
+        if matches!(input.params.get("hosting"), Some(rtk_secrets::policy::Parameter::Text(mode)) if mode == "shared-operator")
+        {
+            // Only a fixed shared policy can even plan this. There is no caller parameter
+            // for conformance and no ordinary HTTP plan a driver could send on its own.
+            if !matches!(input.clause.parameters.get("hosting"),
+                Some(rtk_secrets::policy::ParameterRule::Enumeration(modes))
+                if modes.len() == 1 && modes.contains("shared-operator"))
+            {
+                return Err(outside());
+            }
+            return Ok(Plan::Shlink(Shared(Action::Use(http))));
+        }
+        Ok(Plan::Http(http))
     }
 
     fn finish(&self, input: &PlanInput<'_>, result: StepResult<'_>) -> Result<Finish> {

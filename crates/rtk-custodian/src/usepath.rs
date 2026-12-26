@@ -662,6 +662,15 @@ impl Custodian {
             prepared.plaintext = plain;
             prepared.opened = Some(value);
         }
+        #[cfg(feature = "adapter-http")]
+        if let Some(Plan::Shlink(shared)) = &prepared.plan
+            && !self
+                .shlink_listed(shared, &prepared.clause.destination, policy)
+                .await
+        {
+            prepared.plan = None;
+            prepared.plan_error = Some(outside());
+        }
         if prepared.plan.as_ref().is_some_and(Plan::uses_network)
             && let Destination::Origin { origin, .. } = &prepared.clause.destination
         {

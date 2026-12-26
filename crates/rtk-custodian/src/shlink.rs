@@ -1,7 +1,7 @@
 //! PRD §13.7, Appendix E5. Only this holder can advance its live proof. A report is
 //! an audit result, never input to a use. A restart therefore requires a new run.
 use crate::adapter::{
-    HttpPlan, PlanInput, Projection,
+    BoundAdapter, Finish, HttpPlan, PlanInput, Projection, StepResult,
     schema::{outside, shlink},
     shlink::{self as grammar, Action, Probe, Shared},
 };
@@ -43,11 +43,21 @@ impl Listings {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Author {
     creator: PrincipalId,
     handle: SecretHandleId,
     generation: Generation,
+}
+
+impl From<&UsePolicy> for Author {
+    fn from(policy: &UsePolicy) -> Self {
+        Self {
+            creator: policy.creator,
+            handle: policy.handle,
+            generation: policy.generation,
+        }
+    }
 }
 
 struct Run {
@@ -59,6 +69,21 @@ struct Run {
     next: usize,
     failed: Option<&'static str>,
     reported: bool,
+    // Only successful runs of this very version, per owner key. Retesting suspends
+    // shared use. A failure, lost run or change of version drops all previous passes.
+    passes: BTreeMap<Author, Timestamp>,
+}
+
+impl Run {
+    fn pass(&self, author: Author, now: Timestamp) -> Option<Timestamp> {
+        if !self.reported || self.failed.is_some() {
+            return None;
+        }
+        self.passes
+            .get(&author)
+            .copied()
+            .filter(|at| fresh(*at, now))
+    }
 }
 
 struct Session<'a> {
@@ -99,7 +124,47 @@ impl Session<'_> {
     }
 }
 
+const LIFETIME: DurationMs = DurationMs::from_mins(60);
+
+fn fresh(checked: Timestamp, now: Timestamp) -> bool {
+    checked <= now && now < checked.saturating_add(LIFETIME)
+}
+
 impl Custodian {
+    // A missing or expired listing is already a refusal at admission, before a
+    // spend. Execution checks again under the instance lock, with a live version.
+    pub(crate) async fn shlink_listed(
+        &self,
+        plan: &Shared,
+        destination: &Destination,
+        policy: &UsePolicy,
+    ) -> bool {
+        let Destination::Origin {
+            origin,
+            identity_pin,
+        } = destination
+        else {
+            return false;
+        };
+        if *identity_pin == [0; 32] {
+            return false;
+        }
+        if !matches!(&plan.0, Action::Use(_)) {
+            return true;
+        }
+        let slot = self
+            .inner
+            .shlink
+            .slot((origin.clone(), *identity_pin), self.now())
+            .await;
+        slot.try_lock().is_ok_and(|state| {
+            state
+                .as_ref()
+                .and_then(|run| run.pass(policy.into(), self.now()))
+                .is_some()
+        })
+    }
+
     pub(crate) async fn execute_shlink(
         &self,
         shared: &Shared,
@@ -122,16 +187,14 @@ impl Custodian {
         let instance = (origin.clone(), *identity_pin);
         let origin = Origin::parse(origin).map_err(|_| outside())?;
         let slot = self.inner.shlink.slot(instance, self.now()).await;
-        let mut state = slot.lock().await;
+        let mut state = slot
+            .try_lock()
+            .map_err(|_| crate::Error::from(rtk_types::Outcome::Overloaded))?;
         let now = self.now();
         if now >= policy.expires {
             return Err(outside());
         }
-        let author = Author {
-            creator: policy.creator,
-            handle: policy.handle,
-            generation: policy.generation,
-        };
+        let author = Author::from(policy);
         let session = Session {
             holder: self,
             destination,
@@ -140,9 +203,38 @@ impl Custodian {
         };
         let operation = input.operation.name;
         match &shared.0 {
+            Action::Use(http) => {
+                let run = state.as_ref().ok_or_else(outside)?;
+                let checked = run.pass(author, now).ok_or_else(outside)?;
+                // No credential accompanies this check. Never resurrect a pass when a
+                // version changes back or the health endpoint recovers.
+                if !session.version().await.is_ok_and(|v| v == run.version) {
+                    *state = None;
+                    return Err(outside());
+                }
+                let send_at = self.now();
+                if !fresh(checked, send_at) || send_at >= policy.expires {
+                    return Err(outside());
+                }
+                if operation == "health" {
+                    return shlink::project(operation, &json!({"version":run.version}));
+                }
+                let (status, body) = session.send(http.clone()).await?;
+                let Finish::Output(result) = grammar::Adapter.finish(
+                    input,
+                    StepResult::Http {
+                        status,
+                        body: &body,
+                    },
+                )?
+                else {
+                    return Err(outside());
+                };
+                Ok(result)
+            }
             Action::Begin(id) => {
-                // No previous pass survives a retest, even if this call is interrupted.
-                *state = None;
+                // Suspend previous passes until a full same-version retest succeeds.
+                let previous = state.take();
                 let until = now
                     .checked_add(DurationMs::from_mins(10))
                     .ok_or_else(outside)?
@@ -156,6 +248,10 @@ impl Custodian {
                 {
                     return Err(outside());
                 }
+                let passes = previous
+                    .filter(|run| run.reported && run.failed.is_none() && run.version == version)
+                    .map(|run| run.passes)
+                    .unwrap_or_default();
                 *state = Some(Run {
                     id: id.clone(),
                     owner: author,
@@ -165,6 +261,7 @@ impl Custodian {
                     next: 0,
                     failed: None,
                     reported: false,
+                    passes,
                 });
                 shlink::project(operation, &json!({"run":id}))
             }
@@ -225,15 +322,23 @@ impl Custodian {
                         }
                     }
                 }
+                let checked = self.now();
                 let passed = run.failed.is_none();
                 let report = shlink::project(
                     operation,
                     &json!({
-                        "origin":origin.as_str(), "version":run.version, "checked_at_ms":self.now().as_millis(),
+                        "origin":origin.as_str(), "version":run.version, "checked_at_ms":checked.as_millis(),
                         "hosting":if passed {"shared-operator"} else {"personal-only"},
                         "passed":passed, "failed_probe":run.failed.unwrap_or("none")
                     }),
                 )?;
+                if passed {
+                    run.passes.retain(|_, at| fresh(*at, checked));
+                    run.passes.insert(author, checked);
+                    run.until = checked.saturating_add(LIFETIME);
+                } else {
+                    run.passes.clear();
+                }
                 run.reported = true;
                 Ok(report)
             }
