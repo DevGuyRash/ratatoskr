@@ -1255,6 +1255,22 @@ async fn fresh_journey(team: bool, different: bool) {
         assert_eq!(voted, recovery_step(person, args).await);
         votes.push(voted["result"]["handovers"][0]["text"].clone());
     }
+    // Even with the right destination and participants a courier cannot
+    // substitute different starting rules for the ones the people checked.
+    let mut changed = votes.clone();
+    let encoded = data_encoding::BASE64
+        .decode(changed[0].as_str().unwrap().as_bytes())
+        .unwrap();
+    let mut altered: rtk_broker::succession::fresh::Ballot =
+        rtk_codec::from_slice(&encoded).unwrap();
+    altered.rules[0] ^= 1;
+    changed[0] = json!(data_encoding::BASE64.encode(&rtk_codec::to_vec(&altered).unwrap()));
+    let rejected = recovery_step(
+        &a,
+        json!({"step":"certify","offer":offer["offer"],"ballots":changed}),
+    )
+    .await;
+    assert_eq!(rejected["outcome"], "policy-denied", "{rejected}");
     let certify =
         |ballots: Value| json!({"step":"certify","offer":offer["offer"],"ballots":ballots});
     let no = recovery_step(&a, certify(json!([votes[0], votes[0]]))).await;
@@ -1346,6 +1362,15 @@ async fn fresh_journey(team: bool, different: bool) {
             assert!(words.contains(&member.to_string()), "{words}");
         }
         assert!(words.contains("Join"), "{words}");
+        for phrase in [
+            "invitation only",
+            "role limits",
+            "old grants",
+            "creator",
+            "approval threshold",
+        ] {
+            assert!(words.contains(phrase), "{phrase}: {words}");
+        }
         person.restart().await;
         let signed = recovery_step(person, agree.clone()).await;
         assert!(signed["result"]["proposal"].is_null(), "{signed}");
@@ -1397,6 +1422,26 @@ async fn fresh_journey(team: bool, different: bool) {
         assert_eq!(restored["agreed_destination"], next, "{restored}");
         let view = done(person, &["space", "recovery", next.as_str().unwrap()]).await;
         let destination = next.as_str().unwrap();
+        let starting = &view["prepared"];
+        assert_eq!(starting["invitation_only"], true);
+        assert_eq!(starting["approval_threshold"], 1);
+        assert_eq!(
+            starting["creator"],
+            if team {
+                survivors[2].clone()
+            } else {
+                json!(alice.principal)
+            }
+        );
+        if team {
+            let holders = starting["role_holders"]["deputies"].as_array().unwrap();
+            assert_eq!(holders.len(), 2);
+            assert!(
+                holders.contains(&json!(alice.principal))
+                    && holders.contains(&json!(bob.principal))
+            );
+            assert_ne!(starting["creator"], json!(alice.principal));
+        }
         let settings = done(person, &["space", "get", destination]).await;
         assert_eq!(settings["space"], name);
         assert!(

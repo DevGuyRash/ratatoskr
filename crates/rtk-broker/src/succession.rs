@@ -41,6 +41,18 @@ fn fenced() -> BrokerError {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HistoryGap {
     #[error(
+        "The declared auditor is missing. Include the auditor and obtain their agreement. The members cannot drop an audit requirement during recovery."
+    )]
+    Auditor,
+    #[error(
+        "Guest access depends on an old link and its thread limits. Leave guests out and let a member invite them again with a new restricted link."
+    )]
+    Guest,
+    #[error(
+        "The roster includes a member whose authority was revoked. Exclude them from this appointment. A direct pair needs both people in good standing."
+    )]
+    RevokedMember,
+    #[error(
         "This is a read-only recovery archive. The members agreed, but the new server cannot start the group in this version. Keep the original records and the appointment. Read the archive with rtk space recovery."
     )]
     Prepared,
@@ -89,6 +101,7 @@ pub enum HistoryGap {
 impl rtk_types::HasOutcome for HistoryGap {
     fn outcome(&self) -> Outcome {
         match self {
+            Self::Guest | Self::RevokedMember | Self::Auditor => Outcome::PolicyDenied,
             Self::Prepared => Outcome::CapabilityAbsent,
             Self::LeftOut => Outcome::NotAdmitted,
             Self::Different { .. } => Outcome::HeaderMismatch,

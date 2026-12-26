@@ -72,6 +72,7 @@ pub struct Plan {
     pub members: BTreeSet<PrincipalId>,
     pub left_out: BTreeSet<PrincipalId>,
     pub settings: [u8; 32],
+    pub rules: [u8; 32],
     pub checkpoint: [u8; 32],
     pub end: Seq,
     pub fork: Option<Seq>,
@@ -82,6 +83,7 @@ pub struct Ballot {
     pub members: BTreeSet<PrincipalId>,
     pub report: Signed<History>,
     pub vote: SuccessionVote,
+    pub rules: [u8; 32],
     pub checkpoint: [u8; 32],
 }
 
@@ -278,6 +280,7 @@ impl Proposal {
         if ballots.iter().any(|b| {
             b.vote.device != b.report.statement.device
                 || b.checkpoint != checkpoint
+                || b.rules != first.rules
                 || b.members != first.members
         }) {
             return Err(denied());
@@ -290,6 +293,7 @@ impl Proposal {
             devices,
             checkpoint,
             Some(first.members.clone()),
+            first.rules,
         )?;
         let decision = Appointment {
             continuity: None,
@@ -309,6 +313,7 @@ impl Comparison {
         devices: &Devices,
         checkpoint: [u8; 32],
         members: Option<BTreeSet<PrincipalId>>,
+        rules: [u8; 32],
     ) -> BrokerResult<Plan> {
         let members = members.unwrap_or_else(|| self.members.clone());
         if members.is_empty()
@@ -320,7 +325,7 @@ impl Comparison {
         let mut statement = proposal.statement(policy, devices)?;
         let binding = tagged_digest(
             "ratatoskr.succession.fresh/1",
-            &(&statement, self, checkpoint, &members),
+            &(&statement, self, checkpoint, &members, rules),
         )?;
         let mut id = [0; 16];
         id.copy_from_slice(&binding[..16]);
@@ -340,6 +345,7 @@ impl Comparison {
             left_out: self.members.difference(&members).copied().collect(),
             members,
             settings: self.settings,
+            rules,
             checkpoint,
             end: self.end,
             fork: self.fork,

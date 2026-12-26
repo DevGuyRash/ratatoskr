@@ -31,6 +31,12 @@ pub struct PreparedRecovery {
     #[schemars(with = "Vec<Via<PrincipalId>>")]
     pub members: Vec<PrincipalId>,
     pub roles: Vec<String>,
+    #[schemars(with = "std::collections::BTreeMap<String, Vec<Via<PrincipalId>>>")]
+    pub role_holders: std::collections::BTreeMap<String, Vec<PrincipalId>>,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub creator: PrincipalId,
+    pub invitation_only: bool,
+    pub approval_threshold: usize,
     pub guidance: String,
 }
 

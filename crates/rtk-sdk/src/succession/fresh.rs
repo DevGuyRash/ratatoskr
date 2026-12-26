@@ -1,6 +1,7 @@
 //! Comparing survivors' records and appointing a fresh group (PRD §§7.7, 18.4).
 //! Reports can travel in any order. Only a separated confirmation makes a
 //! vote. Neither a report nor a vote is consent to join the new group.
+mod rules;
 use super::{INSPECTION_LIFETIME, VOTE, ballot_ready, membership, refused};
 use crate::endpoint::Ctx;
 use crate::store::{Tx, kind};
@@ -221,6 +222,11 @@ fn examine(ctx: &mut Ctx<'_>, review: &Review) -> Result<(Plan, Signed<History>)
     verify_admissions(ctx, proposal.space, comparison.reports.values())?;
     unchanged_governance(ctx, proposal.space, comparison.through)?;
     let hash = checkpoint(ctx, proposal.space, comparison.through)?;
+    let rules = rules::derive(
+        ctx,
+        proposal.space,
+        review.members.as_ref().unwrap_or(&comparison.members),
+    )?;
     let plan = comparison
         .plan(
             proposal,
@@ -228,6 +234,7 @@ fn examine(ctx: &mut Ctx<'_>, review: &Review) -> Result<(Plan, Signed<History>)
             &here.devices,
             hash,
             review.members.clone(),
+            rules.digest()?,
         )
         .map_err(refused)?;
     if space::find(ctx.tx, plan.destination)?.is_some() {
@@ -245,7 +252,10 @@ fn checked(ctx: &mut Ctx<'_>, certificate: &Certificate) -> Result<Plan> {
     let at = plan.statement.anchor.seq;
     verify_admissions(ctx, source, certificate.ballots.iter().map(|b| &b.report))?;
     unchanged_governance(ctx, source, at)?;
-    if here.history.settings != plan.settings || checkpoint(ctx, source, at)? != plan.checkpoint {
+    if rules::derive(ctx, source, &plan.members)?.digest()? != plan.rules
+        || here.history.settings != plan.settings
+        || checkpoint(ctx, source, at)? != plan.checkpoint
+    {
         return Err(Outcome::HeaderMismatch.into());
     }
     if let Some(own) = certificate
@@ -342,6 +352,7 @@ impl Endpoint {
                 &Ballot {
                     report,
                     vote,
+                    rules: plan.rules,
                     checkpoint: plan.checkpoint,
                     members: plan.members,
                 },
@@ -403,6 +414,9 @@ pub struct FreshArchive {
     pub plan: Plan,
     pub name: String,
     pub roles: Vec<String>,
+    pub role_holders: std::collections::BTreeMap<String, Vec<PrincipalId>>,
+    pub creator: PrincipalId,
+    pub approval_threshold: usize,
     pub carried: Vec<rtk_types::MessageRef>,
 }
 
@@ -644,17 +658,20 @@ impl Endpoint {
                     carried.push(row.reference());
                 }
             }
-            let roles = record
-                .policy
+            let starting = rules::derive(ctx, source, &plan.members)?;
+            let role_holders: std::collections::BTreeMap<_, Vec<_>> = starting
                 .roles
                 .iter()
-                .filter(|(_, role)| role.statement.expires.is_none_or(|expiry| expiry > ctx.now))
-                .map(|(name, _)| name.clone())
+                .filter(|(_, role)| role.expires.is_none_or(|expiry| expiry > ctx.now))
+                .map(|(name, role)| (name.clone(), role.holders.iter().copied().collect()))
                 .collect();
             Ok(Some(FreshArchive {
                 plan,
                 name: record.shown_name(),
-                roles,
+                roles: role_holders.keys().cloned().collect(),
+                role_holders,
+                creator: starting.base.creator,
+                approval_threshold: starting.base.approval_threshold,
                 carried,
             }))
         })
