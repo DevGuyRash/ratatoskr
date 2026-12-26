@@ -211,11 +211,12 @@ fn export(
         // an addressed claim transition that has no body (§5.1, §6.9).
         // A trigger that elapsed burns the copy here first: an export is a content boundary.
         let has_content = message.has_content();
-        let burned_now = has_content
-            && dispatch::retention_gate(ctx, message.reference())? == Err(Outcome::TargetBurned);
+        // Retention can require the bytes to remain here while forbidding
+        // their release. A file is no exception to that hold.
+        let withheld = has_content && dispatch::retention_gate(ctx, message.reference())?.is_err();
         // A secret travels with its message. A body this endpoint kept and cannot read fails the
         // export; it is not left out of it, as if the message had none.
-        let secret = if !burned_now && has_content {
+        let secret = if !withheld && has_content {
             receive::verdict(receive::held_body(ctx.tx, &message))?
                 .ok()
                 .and_then(|body| {
@@ -228,7 +229,7 @@ fn export(
         } else {
             None
         };
-        let mls = if message.status == MessageStatus::Burned || burned_now {
+        let mls = if message.status == MessageStatus::Burned || withheld {
             Vec::new()
         } else {
             message.mls

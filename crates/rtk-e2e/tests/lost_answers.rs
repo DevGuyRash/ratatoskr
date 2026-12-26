@@ -1073,7 +1073,7 @@ async fn wss_returns_after_broker_expiry_when_the_https_route_is_gone() {
 
 /// The requester comes back between operational closure and the raised floor.
 /// The server still holds the progress body but must deliver only its header.
-async fn held_progress(backend: Backend) {
+async fn held_progress(backend: Backend, bundle_first: bool) {
     let _alone = ONE_AT_A_TIME.lock().await;
     let Some(env) = Env::new(backend).await else {
         eprintln!("Skipped held progress on {backend:?}: backend unavailable");
@@ -1149,6 +1149,46 @@ async fn held_progress(backend: Backend) {
         owner.space_info(space).await.unwrap().cursor >= claim.seq
     })
     .await;
+    if bundle_first {
+        let before = sender.space_info(space).await.unwrap().cursor;
+        let files = owner
+            .export_bundle_with_options(
+                space,
+                before,
+                rtk_proto::MAX_BUNDLE_LEN,
+                rtk_proto::MAX_BUNDLE_ITEMS,
+                false,
+            )
+            .await
+            .unwrap();
+        let [file] = files.as_slice() else {
+            panic!("one small bundle")
+        };
+        let verified = rtk_proto::UnverifiedBundle::decode(file)
+            .unwrap()
+            .verify(&owner.device_key())
+            .unwrap();
+        assert!(verified.items().iter().any(|item| matches!(item,
+            rtk_proto::BundleItem::Sequenced(d) if d.annotation.statement.message_ref() == claim && d.mls.is_empty())));
+        let imported = sender.import_bundle(file.clone()).await.unwrap();
+        assert!(
+            imported
+                .items
+                .iter()
+                .any(|item| item.outcome == Some(Outcome::DependencyMissing))
+        );
+        assert!(sender.space_info(space).await.unwrap().cursor < claim.seq);
+        assert!(
+            sender
+                .request_snapshot(space, request)
+                .await
+                .unwrap()
+                .unwrap()
+                .claim
+                .is_none()
+        );
+        assert!(sender.prepare_activation(16).await.unwrap().is_none());
+    }
     let base = owner.space_info(space).await.unwrap().policy_generation;
     let (change, _) = owner
         .change_space_policy(
@@ -1202,10 +1242,20 @@ async fn held_progress(backend: Backend) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn held_progress_on_sqlite() {
-    held_progress(Backend::Sqlite).await;
+    held_progress(Backend::Sqlite, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn held_progress_on_postgres() {
-    held_progress(Backend::Postgres).await;
+    held_progress(Backend::Postgres, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_progress_after_a_bundle_on_sqlite() {
+    held_progress(Backend::Sqlite, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_progress_after_a_bundle_on_postgres() {
+    held_progress(Backend::Postgres, true).await;
 }

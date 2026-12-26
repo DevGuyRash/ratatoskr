@@ -1368,6 +1368,27 @@ fn buffer(
                 let first = existing.annotation().clone();
                 equivocation(ctx, &first, item.annotation())?;
             } else if let (
+                Sequenced::Delivery {
+                    deliver: held,
+                    bundled: true,
+                    ..
+                },
+                Sequenced::Delivery {
+                    deliver: live,
+                    bundled: false,
+                    freshness: None,
+                },
+            ) = (&existing, item)
+                && held.mls.is_empty()
+                && live.mls.is_empty()
+                && live.header.statement.kind == rtk_types::Kind::Progress
+                && live.header.digest()? == statement.header_digest
+                && held.header.digest()? == statement.header_digest
+            {
+                // The sequencer itself has now withheld this exact progress
+                // item. Use its authenticated delivery, never a file's wake.
+                ctx.tx.put(kind::AHEAD, &key, item)?;
+            } else if let (
                 Sequenced::Delivery { deliver: held, .. },
                 Sequenced::Delivery {
                     deliver: incoming, ..
@@ -1804,7 +1825,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             }
             queue_report(ctx, &report)?;
             reports.push(report);
-            if live {
+            if live && !retired_progress {
                 crate::activation::granted(ctx.tx, &statement)?;
             }
             follow_chain(ctx, &annotation, &header, before)?;
