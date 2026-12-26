@@ -96,6 +96,7 @@ pub(super) async fn dispatch(
                     controller_set: rtk_api::dto::Rce::new(&controller_set)
                         .map_err(|_| Error::malformed("controller set"))?,
                     pending,
+                    unread_consent: endpoint.endpoint().unread_consent().await.map_err(domain)?,
                     custody: endpoint
                         .endpoint()
                         .controller_custody(endpoint.principal(), endpoint.device())
@@ -688,14 +689,28 @@ pub(super) async fn dispatch(
                     lifted.join(", ")
                 )
             });
+            let reach = if matches!(
+                operation,
+                OperationId::ConsentLoosen | OperationId::ConsentReplace
+            ) {
+                crate::consent::unreached(sdk).await
+            } else {
+                None
+            };
+            let notices = [lifted, reach]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let notices = (!notices.is_empty()).then_some(notices.as_str());
             match result {
                 rtk_sdk::ControllerWrite::Applied => {
-                    crate::api::reported(operation, Outcome::DurablyQueued, None, lifted.as_deref())
+                    crate::api::reported(operation, Outcome::DurablyQueued, None, notices)
                 }
                 rtk_sdk::ControllerWrite::Pending(change) => {
                     let window =
                         "PRD §12.9: the change takes effect after an unvetoed objection window.";
-                    let reason = [Some(window), lifted.as_deref()];
+                    let reason = [Some(window), notices];
                     let reason: Vec<_> = reason.into_iter().flatten().collect();
                     crate::api::reported(
                         operation,

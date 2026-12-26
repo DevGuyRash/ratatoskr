@@ -257,6 +257,62 @@ async fn a_linked_device_vetoes_a_broadcast_controller_change() {
     f.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn consent_writes_name_the_device_outside_the_note_to_self() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let (dir, runtime) = new_device(&f).await;
+    let d = api::Api::start(dir.path(), runtime.clone()).await;
+    let approval = approve_link(&f, &a, &d).await;
+    let (other, d) = install(&f, &dir, d, runtime, approval).await;
+    let endpoint = f.members[0].endpoint();
+    let principal = f.members[0].principal();
+    for replace in [true, false] {
+        let base = endpoint
+            .consent_manifest(principal)
+            .await
+            .unwrap()
+            .map_or(0, |m| m.statement.version);
+        let next = rtk_proto::ConsentManifest {
+            principal,
+            base_version: Some(base),
+            version: base + 1,
+            rules: vec![],
+            issued_at: endpoint.now(),
+        };
+        let body = if replace {
+            ControllerStatementBody::ConsentReplace(next)
+        } else {
+            ControllerStatementBody::ConsentLoosen(next)
+        };
+        let signed = rtk_proto::SignedControllerStatement::sign_ed25519(
+            rtk_proto::ControllerStatement {
+                principal,
+                signed_at: endpoint.now(),
+                body: body.sealed(&mut rand_core::OsRng).unwrap(),
+            },
+            &[&f.working, &f.recovery],
+        )
+        .unwrap();
+        let input = ControllerStatementRequest {
+            statement: Rce::new(&signed).unwrap(),
+        };
+        let reply = if replace {
+            a.call::<ops::ConsentReplace>(&input).await
+        } else {
+            a.call::<ops::ConsentLoosen>(&input).await
+        };
+        assert!(
+            matches!(reply.reply, Reply::Reported { outcome: Outcome::DurablyQueued, reason: Some(ref reason), .. } if reason.contains(&other.device().to_string())),
+            "{reply:?}"
+        );
+    }
+    d.close().await;
+    drop(other);
+    a.close().await;
+    f.close().await;
+}
+
 /// One daemon whose endpoint and broker share a manual clock, so an objection window can pass.
 struct Clocked {
     dir: tempfile::TempDir,
@@ -1290,6 +1346,44 @@ async fn late_refusal(reset: bool) {
     let before = consent_of(&daemon).await;
     assert!(before.rules.contains(&block));
 
+    let id = rtk_sdk::proposal_id(&unread.statement.decode().unwrap().digest().unwrap());
+    let view = api::completed(
+        a.call::<ops::ControllerGet>(&PrincipalRequest { principal })
+            .await,
+    );
+    assert!(view.pending.is_empty());
+    assert_eq!(view.unread_consent, [id]);
+    let trace = api::completed(
+        a.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Controller(principal),
+            diagram: false,
+        })
+        .await,
+    );
+    assert_eq!(trace.controller.unwrap().unread_consent, [id]);
+    let mut context = (*a.context()).clone();
+    let token = context.tokens.mint(&mut rand_core::OsRng).unwrap();
+    context.agents = rtkd_core::api::AgentDirectory::new(token.id());
+    let caller = rtkd_core::api::ApiCaller {
+        uid: rtk_ipc::current_user_id(),
+        token: token.id(),
+        frontend: None,
+        administrator: false,
+    };
+    let review = context
+        .consent_step(
+            caller,
+            rtkd_core::consent::Request {
+                agent: None,
+                step: rtkd_core::consent::Step::Review { code: None },
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(review.outcome(), Outcome::PolicyInputStale);
+    assert!(review.to_string().contains(&id.to_string()));
+    drop(context);
+
     if reset {
         // Whoever has the external key starts the rules anew, with everything open.
         second().await;
@@ -1316,6 +1410,7 @@ async fn late_refusal(reset: bool) {
             &external,
         );
         apply(&taken).await;
+        assert!(endpoint.unread_consent().await.unwrap().is_empty());
         let opened = consent_of(&daemon).await;
         assert!(opened.rules.contains(&wide) && !opened.rules.contains(&block));
 
@@ -1332,6 +1427,7 @@ async fn late_refusal(reset: bool) {
             );
         }
     }
+    assert_eq!(endpoint.unread_consent().await.unwrap(), [id]);
     // Another device of the person is back and says what the unread statement refuses.
     let signed = unread.statement.decode().unwrap();
     let ControllerStatementBody::ConsentSealed(sealed) = &signed.statement.body else {
@@ -1350,6 +1446,7 @@ async fn late_refusal(reset: bool) {
         consent_of(&daemon).await.rules.contains(&permission),
         !reset
     );
+    assert!(endpoint.unread_consent().await.unwrap().is_empty());
     a.close().await;
     drop(daemon.runtime);
     daemon.broker.shutdown().await;

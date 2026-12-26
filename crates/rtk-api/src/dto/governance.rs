@@ -986,6 +986,10 @@ pub struct ControllerView {
     pub controller_set: Rce<rtk_proto::ControllerSet>,
     #[schemars(with = "Vec<Via<ProposalId>>")]
     pub pending: Vec<ProposalId>,
+    /// Consent changes in force whose text this device cannot read yet.
+    #[serde(default)]
+    #[schemars(with = "Vec<Via<ProposalId>>")]
+    pub unread_consent: Vec<ProposalId>,
     /// Where each key of the set is, as signed in the principal's identity journal (§12.9).
     #[serde(default)]
     pub custody: Vec<ControllerCustodyView>,

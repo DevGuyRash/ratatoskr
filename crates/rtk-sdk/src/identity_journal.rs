@@ -800,7 +800,12 @@ pub(crate) fn last_consent(
 /// Whether a consent statement in effect cannot be read on this device yet, so that the version it
 /// holds is not the one in force.
 pub(crate) fn unread(ctx: &Ctx<'_>, state: &IdentityState) -> Result<bool> {
+    Ok(!unread_ids(ctx, state)?.is_empty())
+}
+
+fn unread_ids(ctx: &Ctx<'_>, state: &IdentityState) -> Result<Vec<ProposalId>> {
     let (standing, _) = resets(ctx, state)?;
+    let mut ids = Vec::new();
     for (_, record) in consent_in_effect(state) {
         if record.position > standing
             && matches!(
@@ -809,10 +814,10 @@ pub(crate) fn unread(ctx: &Ctx<'_>, state: &IdentityState) -> Result<bool> {
             )
             && !ctx.tx.exists(kind::IDENTITY_EFFECT, &record.digest)?
         {
-            return Ok(true);
+            ids.push(proposal_id(&record.digest));
         }
     }
-    Ok(false)
+    Ok(ids)
 }
 
 /// The last entry of this endpoint's own identity journal it holds.
@@ -2645,6 +2650,12 @@ impl Endpoint {
     /// statement and recovery event and where its window stands.
     pub async fn identity_state(&self) -> Result<IdentityState> {
         self.run(|ctx| settle(ctx)).await
+    }
+
+    /// Changes already in force whose sealed text this device lacks.
+    /// Their objection window has closed, so these are not pending vetoes.
+    pub async fn unread_consent(&self) -> Result<Vec<ProposalId>> {
+        self.run(|ctx| unread_ids(ctx, &settle(ctx)?)).await
     }
 
     /// The identity events of `principal` this endpoint holds, as a member sees them: its own

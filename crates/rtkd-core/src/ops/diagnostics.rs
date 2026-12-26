@@ -995,6 +995,7 @@ async fn explain_endpoint(
                     &endpoint.controller_set().await.map_err(domain)?,
                 )
                 .map_err(|_| Error::malformed("controller set"))?,
+                unread_consent: endpoint.unread_consent().await.map_err(domain)?,
                 pending: endpoint
                     .pending_controller_changes()
                     .await

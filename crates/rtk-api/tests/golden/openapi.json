@@ -5241,6 +5241,14 @@
             },
             "type": "array"
           },
+          "unread_consent": {
+            "default": [],
+            "description": "Consent changes in force whose text this device cannot read yet.",
+            "items": {
+              "$ref": "#/components/schemas/ProposalId"
+            },
+            "type": "array"
+          },
           "vetoes": {
             "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor.",
             "items": {
@@ -5273,6 +5281,14 @@
             "type": "array"
           },
           "pending": {
+            "items": {
+              "$ref": "#/components/schemas/ProposalId"
+            },
+            "type": "array"
+          },
+          "unread_consent": {
+            "default": [],
+            "description": "Consent changes in force whose text this device cannot read yet.",
             "items": {
               "$ref": "#/components/schemas/ProposalId"
             },

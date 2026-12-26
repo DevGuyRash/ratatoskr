@@ -178,6 +178,29 @@ pub enum Step {
     },
 }
 
+/// The signed text follows the same note-to-self routes as local blocks.
+pub(crate) async fn unreached(endpoint: &rtk_sdk::Endpoint) -> Option<String> {
+    match endpoint.devices_without_blocks().await {
+        Ok(devices) if devices.is_empty() => None,
+        Ok(devices) => {
+            let names = devices.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+            Some(format!("These devices share no note-to-self with this one and will not receive the text of the change: {names}. Give them the signed statement or add them to the note-to-self."))
+        }
+        Err(_) => Some("Could not check which devices share this note-to-self. Other devices may need the signed statement.".into()),
+    }
+}
+
+pub(crate) fn unread_notice(ids: &[rtk_types::ProposalId]) -> String {
+    let changes = ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "This device cannot read these consent changes already in force: {changes}. Bring another device online in the shared note-to-self or provide the signed text before reviewing the rules."
+    )
+}
+
 /// `rtk consent block`: refuse `other` at once and in everything it could ask of `runtime`, on
 /// this device and on the others that share its note-to-self (§12.9, `consent:narrow`). Says where
 /// else it holds. Only denials are added, so this needs no controller and no manifest
@@ -447,6 +470,13 @@ pub(crate) async fn review(
     code: Option<&str>,
 ) -> Result<Option<(rtk_types::ProposalId, String)>> {
     let endpoint = runtime.endpoint();
+    let unread = endpoint.unread_consent().await.map_err(domain)?;
+    if !unread.is_empty() {
+        return Err(Error::Explained {
+            outcome: Outcome::PolicyInputStale,
+            reason: unread_notice(&unread),
+        });
+    }
     let identity = endpoint.identity().await.map_err(domain)?;
     if identity.credential.statement.kind != PrincipalKind::Agent {
         return Err(Error::refused(
