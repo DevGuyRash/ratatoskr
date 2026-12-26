@@ -143,11 +143,12 @@ pub use router::{
     ServiceRequest,
 };
 pub use server::{EXPORTER_LABEL, PROOF_HEADER};
-pub use session::{hold_refusal, refusal, refusal_floor};
+pub use session::{hold_refusal, refusal, refusal_floor, spaces_of};
 pub use sink::SinkSession;
 pub use wire::TrustAnchor;
 
 pub mod request_control;
+pub mod succession;
 
 /// Flush using the writing handle. Windows cannot flush a read-only file.
 async fn publish_bytes(

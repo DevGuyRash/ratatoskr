@@ -33,6 +33,7 @@ use crate::wire::{TrustAnchor, decode};
 
 /// Everything a broker is built from.
 pub struct BrokerBuilder<P, J> {
+    appointment: Option<crate::succession::Appointment>,
     primary: P,
     authority: J,
     evidence: J,
@@ -110,6 +111,7 @@ where
         state_dir: PathBuf,
     ) -> Self {
         Self {
+            appointment: None,
             primary,
             authority,
             evidence,
@@ -316,6 +318,13 @@ where
         Ok(self)
     }
 
+    /// Start on the surviving stores of a direct space after the former server
+    /// was lost (§18.4). This requires exclusive operation of the deployment.
+    pub fn succeed(mut self, appointment: crate::succession::Appointment) -> Self {
+        self.appointment = Some(appointment);
+        self
+    }
+
     /// Repair and check the journals, then serve.
     pub async fn start(mut self) -> BrokerResult<Broker<P, J>> {
         if let Some(configuration) = &self.witnessing {
@@ -360,6 +369,13 @@ where
                 self.clock.now(),
             )
             .await?;
+        crate::succession::start(
+            &journals,
+            &self.leases,
+            self.keys.verifying_key(),
+            self.appointment,
+        )
+        .await?;
         for (kind, scope, failure) in &report.failures {
             tracing::warn!(?kind, ?scope, ?failure, "journal check failed");
         }
@@ -860,6 +876,45 @@ where
         consistency: Vec<u8>,
     ) -> BrokerResult<()> {
         crate::peer_trust::take(&self.shared, peer, org, checkpoint, consistency).await
+    }
+
+    /// Proof for the members that this broker committed their appointment (§18.4).
+    pub async fn installed(
+        &self,
+        space: rtk_types::SpaceId,
+    ) -> BrokerResult<rtk_proto::Signed<crate::succession::Installed>> {
+        let scope = Scope::Space(space);
+        let record = self
+            .shared
+            .journals
+            .authority_state(scope, crate::succession::current_key())
+            .await?
+            .ok_or_else(BrokerError::not_found)?;
+        let appointment: crate::succession::Appointment = decode(&record)?;
+        if self.serving_mode() != ServingMode::Serving
+            || appointment.statement.new_broker != self.broker_id()
+            || self
+                .shared
+                .journals
+                .primary
+                .read_register(space, rtk_store::pending_transfer())
+                .await?
+                .is_some()
+        {
+            return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
+        }
+        let keys = self.shared.keys.clone();
+        Ok(self
+            .shared
+            .journals
+            .compute()
+            .submit(move || {
+                rtk_proto::Signed::sign(
+                    crate::succession::Installed(appointment.statement),
+                    keys.signing(),
+                )
+            })?
+            .await??)
     }
 
     /// Its broker ID.

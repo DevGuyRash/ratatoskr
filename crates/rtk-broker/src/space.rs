@@ -772,6 +772,22 @@ where
             .await?
             .map(|bytes| decode::<SpacePolicy>(&bytes))
             .transpose()?;
+        // A journal outage normally still allows cursor reads. It cannot open a
+        // pending installation or bring back a retired holder on that path.
+        if policy.is_some() && shared.journals.mode() != crate::journal::ServingMode::Serving {
+            let primary = &shared.journals.primary;
+            if primary
+                .read_register(space, rtk_store::pending_transfer())
+                .await?
+                .is_some()
+                || primary
+                    .read_register(space, rtk_store::designated_broker())
+                    .await?
+                    .is_some_and(|id| id.as_slice() != shared.broker_id().as_bytes())
+            {
+                return Err(BrokerError::refused(Outcome::Fenced));
+            }
+        }
         let (state, roster) = if policy.is_some() {
             let mut tx = shared
                 .journals
@@ -1782,6 +1798,13 @@ where
         }
         let policy = create.policy;
         policy.validate(self.space)?;
+        if policy
+            .succession
+            .as_ref()
+            .is_some_and(|p| p.origin != shared.broker_id())
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
         let creator_rights = policy.rights_of(caller.principal);
         if policy.generation != Generation(1)
             || !holds(&creator_rights, rights::ADMIN)
@@ -4101,6 +4124,14 @@ where
         let current = self.policy.clone();
         let policy = change.policy;
         policy.validate(self.space)?;
+        if policy.succession != current.succession
+            && policy
+                .succession
+                .as_ref()
+                .is_some_and(|p| p.origin != shared.broker_id())
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
         policy.check_change(
             &current,
             caller.principal,

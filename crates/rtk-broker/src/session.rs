@@ -3455,7 +3455,7 @@ where
 }
 
 /// The spaces a request is about.
-pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
+pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
     let space = match (frame.cap.as_str(), frame.op.as_str()) {
         (caps::SIGNATURE_BINDING, "request.force-close") => {
             frame

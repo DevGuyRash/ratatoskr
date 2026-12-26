@@ -50,6 +50,7 @@ use crate::wire::{decode, encode, state_key};
 /// need no supplement retain their original wire encoding; earlier entries remain readable.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AuthorityData {
+    pub(crate) appointment: Option<Box<crate::succession::Appointment>>,
     pub(crate) sequenced_at: Option<Timestamp>,
     /// With the announcement of a recovery: the principal's devices immediately before it, as the
     /// transparency log and the journal named them, each with its key then. Each may object to it,
@@ -74,6 +75,7 @@ impl Serialize for AuthorityData {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let legacy = self.legacy_encoding
+            && self.appointment.is_none()
             && self.burn_proof.is_none()
             && self.retention.is_none()
             && self.present.is_none();
@@ -84,11 +86,15 @@ impl Serialize for AuthorityData {
             )?,
             false => serializer.serialize_struct(
                 "AuthorityDataV2",
-                4 + usize::from(self.retention.is_some())
+                4 + usize::from(self.appointment.is_some())
+                    + usize::from(self.retention.is_some())
                     + usize::from(self.present.is_some())
                     + usize::from(self.sequenced_at.is_some()),
             )?,
         };
+        if let Some(appointment) = &self.appointment {
+            fields.serialize_field("appointment", appointment)?;
+        }
         fields.serialize_field("card", &self.card)?;
         fields.serialize_field("credential", &self.credential)?;
         fields.serialize_field("delivery", &self.delivery)?;
@@ -122,6 +128,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                 self,
                 mut map: M,
             ) -> Result<Self::Value, M::Error> {
+                let mut appointment = None;
                 let mut card = None;
                 let mut credential = None;
                 let mut delivery = None;
@@ -140,6 +147,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                             }
                             present = value;
                         }
+                        "appointment" => appointment = Some(map.next_value()?),
                         "card" => card = Some(map.next_value()?),
                         "credential" => credential = Some(map.next_value()?),
                         "delivery" => delivery = Some(map.next_value()?),
@@ -155,6 +163,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                             return Err(serde::de::Error::unknown_field(
                                 &key,
                                 &[
+                                    "appointment",
                                     "card",
                                     "credential",
                                     "delivery",
@@ -168,6 +177,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                     }
                 }
                 Ok(AuthorityData {
+                    appointment,
                     sequenced_at,
                     present,
                     legacy_encoding: burn_proof.is_none(),
@@ -1519,6 +1529,30 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             return Ok(());
         }
         let (event, data) = authority_record(entry.body()).map_err(store_invalid)?;
+        if let Some(appointment) = &data.appointment {
+            // A journal suffix alone cannot install an appointment over a
+            // primary that lost the transfer or its agreed sequence history.
+            let expected = store_encode(appointment)?;
+            if appointment.event().map_err(store_invalid)? != event
+                || entry.scope() != event.scope()
+                || entry.generation() != appointment.statement.generation
+                || tx
+                    .get_sequenced(StateTable::Registers, rtk_store::pending_transfer())
+                    .await?
+                    .as_deref()
+                    != Some(expected.as_slice())
+                || tx
+                    .get_sequenced(StateTable::Registers, rtk_store::designated_broker())
+                    .await?
+                    .as_deref()
+                    != Some(appointment.statement.new_broker.as_bytes().as_slice())
+            {
+                return Err(StoreError::Fenced);
+            }
+            tx.put(crate::succession::current_key(), expected).await?;
+            tx.delete_sequenced(StateTable::Registers, rtk_store::pending_transfer())
+                .await?;
+        }
         if let Some(retention) = data.retention {
             let AuthorityEvent::PolicyGeneration { generation, .. } = &event else {
                 return Err(StoreError::Refused(Outcome::Malformed));
