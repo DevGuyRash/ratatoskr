@@ -94,6 +94,15 @@ const SHOWN: &str = "attempt-shown";
 // Keep the last journaled decision separate from sealed copies. A replacement
 // may recover a response only against this replay's authenticated decision.
 const SETTLED: &str = "extension-settled";
+pub(crate) fn outcome_decision(status: rtk_proto::OutcomeStatus) -> Option<rtk_proto::Resolution> {
+    use rtk_proto::{OutcomeStatus, Resolution};
+    match status {
+        OutcomeStatus::Done => Some(Resolution::ConfirmedDone),
+        OutcomeStatus::FailedDefinite => Some(Resolution::ConfirmedNotDone),
+        OutcomeStatus::Unknown => None,
+    }
+}
+
 fn remember_settlement(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -447,13 +456,10 @@ fn apply_event(
                 return Err(gap());
             }
             crate::label_state::record_event(ctx, space, &EvidenceEvent::Outcome(outcome.clone()))?;
-            if outcome.statement.status == rtk_proto::OutcomeStatus::Done {
-                remember_settlement(
-                    ctx,
-                    space,
-                    outcome.statement.attempt_id,
-                    rtk_proto::Resolution::ConfirmedDone,
-                )?;
+            // Project the terminal fact for PB5 only. A definite refusal
+            // does not append a reconciliation or authorize another epoch.
+            if let Some(decision) = outcome_decision(outcome.statement.status) {
+                remember_settlement(ctx, space, outcome.statement.attempt_id, decision)?;
             }
             ctx.tx.put(
                 OUTCOME,
