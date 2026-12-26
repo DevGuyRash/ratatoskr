@@ -1474,7 +1474,12 @@ async fn a_silent_subscription_and_receipt_recover_on_the_same_session() {
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
+    // Admission needs a live reader for the locator key. Only the next
+    // connection should encounter the unanswered subscription.
+    let joining = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    joining.connected(WAIT).await.unwrap();
     let space = direct_space(&pki, &alice, &a, &bob).await;
+    joining.close().await;
     let thread = alice
         .endpoint
         .space_position(space)
