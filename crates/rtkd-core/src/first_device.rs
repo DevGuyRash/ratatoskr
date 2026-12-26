@@ -187,6 +187,17 @@ async fn show_code(
 ) -> Result<()> {
     let endpoint = runtime.endpoint();
     let identity = endpoint.identity().await.map_err(domain)?;
+    if endpoint
+        .recovery_code_recorded()
+        .await
+        .map_err(domain)?
+        .is_none()
+    {
+        runtime
+            .start_remote_broker(&runtime.enrollment()?.endpoint)
+            .await?;
+        crate::identity::require_recorded_code(runtime).await?;
+    }
     let sealed = endpoint
         .first_device_recovery_code()
         .await

@@ -136,30 +136,17 @@ pub(crate) fn journaled(ctx: &Ctx<'_>, facts: &PrincipalFacts) -> Result<FirstCo
 /// What `journal`, read in order `through` that position, says about it. Nothing but the entries up to
 /// there and the first device decides, so everybody who read as far comes to the same.
 fn first_code(journal: &[JournaledIdentity], facts: &PrincipalFacts, through: u64) -> FirstCode {
-    let Some((entry, binding)) = named(journal, facts).next() else {
+    let Some((position, binding, alone)) = facts.chain.first().and_then(|first| {
+        rtk_identity::history::first_binding(journal, &first.certificate.statement)
+    }) else {
         return FirstCode::Unnamed;
     };
-    if entry.position > through {
-        return FirstCode::Unread;
-    }
-    let mut before = journal.iter().filter(|held| held.position < entry.position);
-    // Whether that admission counted is no question: a doubt here is no reason to take a code on.
-    let admitted = before.any(|entry| {
-        matches!(
-            &entry.event,
-            IdentityEvent::Record(
-                IdentityRecord::DeviceSet(DeviceSetChange::Admitted { .. })
-                    | IdentityRecord::Recovery {
-                        certificate: Some(_),
-                        ..
-                    }
-            )
-        )
-    });
-    if admitted {
-        FirstCode::Late
-    } else {
+    if position > through {
+        FirstCode::Unread
+    } else if alone {
         FirstCode::Counts(Box::new(binding.clone()))
+    } else {
+        FirstCode::Late
     }
 }
 
@@ -175,15 +162,6 @@ pub(crate) fn contradicted(ctx: &Ctx<'_>, facts: &PrincipalFacts) -> Result<bool
     })
 }
 
-/// Whether `principal` is this device's own, and its journal goes by a first code that nobody
-/// accepted here although this device made another. Then somebody else has had this device's key, and
-/// this device lets nobody in with that code.
-pub(crate) fn displaced(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<bool> {
-    Ok(principal == ctx.principal()?
-        && foreign(ctx)?.is_some()
-        && crate::recovery_handoff::made_here(ctx, principal)?.is_some())
-}
-
 /// The first code that the history of a principal goes by.
 pub(crate) struct InForce {
     pub binding: Option<Signed<RecoveryBinding>>,
@@ -195,9 +173,7 @@ pub(crate) struct InForce {
 /// order: the one it names, where none is held here. A device of the principal goes by the journal
 /// also where it made another code or was told of one: it sees what the others accept, and its owner
 /// can object to a recovery with a code that is not theirs. The alert about that code stays until they
-/// accept it. One case is left out: a device that made a code and already changed it when it first
-/// reads another one before it keeps its own, because what it changed may not be journaled yet.
-/// Members accept a recovery with the other code then, and this device does not show it.
+/// accept it. Unpublished changes stay in the submission queue.
 pub(crate) fn in_force(
     ctx: &Ctx<'_>,
     held: &PrincipalFacts,
@@ -209,22 +185,15 @@ pub(crate) fn in_force(
     if own {
         report_foreign(ctx, held, journal, &journaled)?;
     }
-    let told = held.recovery_binding.clone();
-    let FirstCode::Counts(named) = journaled else {
-        return Ok(InForce {
-            binding: told,
-            contradicted: false,
-        });
+    let contradicted = journaled == FirstCode::Unread;
+    let binding = match journaled {
+        FirstCode::Counts(named) => Some(*named),
+        FirstCode::Late => None,
+        FirstCode::Unread | FirstCode::Unnamed => held.recovery_binding.clone(),
     };
-    Ok(match told {
-        Some(told) if told != *named && !(own && held.recovery_changes.is_empty()) => InForce {
-            binding: Some(told),
-            contradicted: true,
-        },
-        _ => InForce {
-            binding: Some(*named),
-            contradicted: false,
-        },
+    Ok(InForce {
+        binding,
+        contradicted,
     })
 }
 

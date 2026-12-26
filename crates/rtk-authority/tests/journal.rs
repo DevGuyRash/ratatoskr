@@ -607,3 +607,32 @@ async fn only_an_operator_can_page_current_members() {
         [two.principal]
     );
 }
+
+/// §4.6. The same first binding decides for the authority and the people who read the journal.
+#[tokio::test]
+async fn the_first_journaled_code_supersedes_a_private_one() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, _) = Person::new(&mut f, &a, 2).await;
+    let code = RecoveryCode::generate(&mut f.rng);
+    let binding = Signed::sign(
+        rtk_identity::RecoveryBinding {
+            principal: person.principal,
+            key: code.verifying_key(),
+            bound_at: f.clock.now(),
+        },
+        &person.key,
+    )
+    .unwrap();
+    person.changes(
+        &f,
+        DeviceSetChange::RecoveryBound {
+            binding: binding.clone(),
+        },
+    );
+    for _ in 0..2 {
+        let record = person.read_by(&a).await.record;
+        assert_eq!(record.recovery_key, Some(code.verifying_key()));
+        assert_eq!(record.recovery_binding.as_ref(), Some(&binding));
+    }
+}

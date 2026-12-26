@@ -219,6 +219,24 @@ async fn meet_logged(runtime: &EndpointRuntime, client: &BrokerClient) -> Result
     Ok(())
 }
 
+pub(crate) async fn require_recorded_code(runtime: &EndpointRuntime) -> Result<()> {
+    let client = runtime.sequencer().await?;
+    let endpoint = runtime.endpoint();
+    if endpoint.journal_first_code(&client).await.map_err(domain)?
+        && endpoint
+            .recovery_code_recorded()
+            .await
+            .map_err(domain)?
+            .is_some()
+    {
+        return Ok(());
+    }
+    Err(Error::refused(
+        Outcome::PolicyInputStale,
+        "Check the identity journal and recovery alerts before retrying the code handoff.",
+    ))
+}
+
 /// Name this device's recovery signer to an authority that is not this daemon, if it has one to
 /// name; the next round tries again.
 pub(crate) async fn register_recovery(runtime: &EndpointRuntime) {
@@ -2178,6 +2196,7 @@ pub(crate) async fn enroll_link(
             )
         }
         EnrollLink::RecoveryCode { confirmation } => {
+            require_recorded_code(runtime).await?;
             let confirmation = confirmation
                 .decode()
                 .map_err(|_| Error::malformed("ceremony confirmation"))?;

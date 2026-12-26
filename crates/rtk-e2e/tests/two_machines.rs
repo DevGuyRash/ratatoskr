@@ -1008,11 +1008,17 @@ fn an_installed_first_device_finishes_offline_until_the_code_is_written_down() {
     drop(page);
     running.stop();
 
+    // An installed device alone cannot promise that the server recorded its code.
+    let offline = enroll_command(&machine).output().unwrap();
+    assert!(!offline.status.success());
+    assert!(!String::from_utf8_lossy(&offline.stdout).contains("Recovery code"));
+    let running = server.run();
     // Closing without acknowledging the sheet must leave the same release available.
     let mut unread = Enrolling::start(enroll_command(&machine));
     drop(unread.client.stdin.take());
     let (_, first) = unread.line_with("Recovery code");
     assert!(!unread.client.wait().unwrap().success());
+    running.stop();
     std::fs::remove_file(machine.invitation()).unwrap();
     let written = Enrolling::start(enroll_command(&machine)).finish();
     assert!(written == first);

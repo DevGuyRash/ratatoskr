@@ -992,3 +992,32 @@ impl<'a> History<'a> {
             .then_some(place)
     }
 }
+
+/// The first binding signed by the enrollment device and whether it preceded every
+/// further admission. A gap before this position must be filled before using it (§4.6).
+pub fn first_binding<'a>(
+    journal: &'a [JournaledIdentity],
+    first: &DeviceCertificate,
+) -> Option<(u64, &'a Signed<crate::RecoveryBinding>, bool)> {
+    let mut alone = true;
+    for entry in journal {
+        match record_in(entry) {
+            Some(IdentityRecord::DeviceSet(DeviceSetChange::RecoveryBound { binding }))
+                if binding.statement.principal == first.principal
+                    && binding.statement.bound_at >= first.issued_at
+                    && binding.verify(&first.device_key).is_ok() =>
+            {
+                return Some((entry.position, binding, alone));
+            }
+            Some(
+                IdentityRecord::DeviceSet(DeviceSetChange::Admitted { .. })
+                | IdentityRecord::Recovery {
+                    certificate: Some(_),
+                    ..
+                },
+            ) => alone = false,
+            _ => {}
+        }
+    }
+    None
+}

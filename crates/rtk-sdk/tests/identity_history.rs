@@ -824,20 +824,23 @@ async fn a_second_first_code_is_never_accepted() {
 }
 
 /// §4.6: somebody was told another code than Alice's journal names, by whoever has her first device.
-/// The two differ, so that code recovers nobody there.
+/// Only the journaled code recovers Alice, even for someone told a different one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_code_told_in_private_recovers_nobody_when_the_journal_names_another() {
     let mut met = Met::new([9_551]).await;
     let told = other_code(9_552);
     met.told(9_553, &told).await;
 
-    with_code(&mut met.alice).await;
+    let named = with_code(&mut met.alice).await;
     let journaled = met.alice.endpoint.journal_first_code(&met.a).await;
     assert!(journaled.unwrap());
     met.recover(&told, &Device::new(44)).await;
     let held = met.read_by(0).await;
-    assert_eq!(held.recovery_key, Some(told.verifying_key()));
+    assert_eq!(held.recovery_key, Some(named.verifying_key()));
     assert_eq!(devices(&held), [met.alice.device]);
+    let new = Device::new(45);
+    met.recover(&named, &new).await;
+    assert_eq!(devices(&met.read_by(0).await), [met.alice.device, new.id]);
 }
 
 /// §4.6: Bob and Carol were told the same code of Alice's. Her journal names another, or that one, or

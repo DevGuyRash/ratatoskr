@@ -133,13 +133,21 @@ fn walk(
             IdentityEvent::Record(
                 word @ IdentityRecord::Recovery {
                     certificate: Some(certificate),
+                    code: Some(code),
                     ..
                 },
             ) => {
-                let own = record
-                    .recoveries
-                    .iter()
-                    .any(|held| held.notice().as_ref() == Some(word));
+                let own = record.recoveries.iter().any(|held| match held.notice() {
+                    Some(notice) => &notice == word,
+                    // A transfer supplies the signed admission and spend, but the
+                    // announcement stays in the original journal.
+                    None => {
+                        &held.certificate == certificate
+                            && held.signer == code.signer
+                            && held.rotation == code.rotation
+                            && held.device_signature == code.device_signature
+                    }
+                });
                 if own {
                     announced.insert(certificate.statement.device);
                 }
@@ -282,7 +290,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(missing());
         }
         let history = self.device_history(principal).await?;
-        let first_code = history.first_code.or(held.first_recovery_key());
+        let binding =
+            rtk_identity::history::first_binding(entries, &held.enrollment.certificate.statement);
+        let first_code = match binding {
+            Some((_, binding, alone)) => alone.then_some(binding.statement.key),
+            None => history.first_code.or(held.first_recovery_key()),
+        };
         let Some(initial) = self.initial_set(&held, first_code).await? else {
             return Ok(None);
         };
@@ -325,6 +338,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .transpose()?;
 
         let mut record = held.clone();
+        if let Some((_, binding, alone)) = binding {
+            record.recovery_binding = alone.then(|| binding.clone());
+        }
         // A code that the controllers in force ended admits nobody any more.
         record.recovery_key = walked.set.recovery_key().filter(|code| {
             state
