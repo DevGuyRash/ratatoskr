@@ -488,6 +488,7 @@ pub fn extra_reader(path: &Path, enable: bool) {
 /// Options for one broker start.
 #[derive(Clone)]
 pub struct Start {
+    pub metadata: Option<Arc<dyn rtk_broker::MetadataExtension>>,
     pub member_network: Option<rtk_net::Network>,
     pub secret_revocations: Option<Arc<dyn rtk_broker::SecretRevocations>>,
     pub limits: Limits,
@@ -522,6 +523,7 @@ pub struct Start {
 impl Default for Start {
     fn default() -> Self {
         Self {
+            metadata: None,
             member_network: None,
             secret_revocations: None,
             limits: Limits {
@@ -579,6 +581,7 @@ pub trait Running: Send + Sync {
                 + '_,
         >,
     >;
+    fn webhook_breaker_open(&self, id: rtk_types::RegistrationId) -> bool;
     fn authority(&self) -> rtk_broker::Authority;
     fn delivery_outcome(
         &self,
@@ -631,6 +634,9 @@ where
         Box::pin(Broker::checkpoint_journals(self))
     }
 
+    fn webhook_breaker_open(&self, id: rtk_types::RegistrationId) -> bool {
+        Broker::webhook_breaker_open(self, id)
+    }
     fn authority(&self) -> rtk_broker::Authority {
         Broker::authority(self)
     }
@@ -812,6 +818,15 @@ impl Env {
         rtk_net::tls::server_config(&identity, None, Arc::new(rtk_env::SystemClock)).unwrap()
     }
 
+    /// With the unwitnessed broker stopped, model a crash before the first
+    /// collection. Keep both primary and journals, start with a legacy empty cursor.
+    pub fn before_first_audit(&self) {
+        rusqlite::Connection::open(self.path("state/audit.db")).unwrap().execute_batch(
+            "BEGIN; DELETE FROM audit_heads; DELETE FROM audit_records; DROP TABLE audit_collection;
+             CREATE TABLE audit_collection(scope BLOB PRIMARY KEY, authority INTEGER NOT NULL DEFAULT 1, messages INTEGER NOT NULL DEFAULT 1); COMMIT;"
+        ).unwrap();
+    }
+
     /// Start a broker in this process over this world's stores.
     pub async fn start(&self, options: Start) -> TestBroker {
         let stores = Stores::main(self);
@@ -950,6 +965,10 @@ impl Env {
         .restored(options.restored)
         .embedded(options.embedded)
         .postgres(postgres);
+        let broker = match options.metadata {
+            Some(policy) => broker.metadata_extension(policy),
+            None => broker,
+        };
         let broker = match options.member_network {
             Some(network) => broker.member_network(network),
             None => broker,

@@ -39,10 +39,11 @@ use std::sync::{Arc, OnceLock, Weak};
 /// The capabilities ordinary links travel under (§4.1): one per level, so a session that did
 /// not negotiate a level cannot create or manage links of it.
 const CAPABILITIES: [&str; 3] = ["link.l0", "link.l1", "link.l2"];
-const OPS: [&str; 10] = [
+const OPS: [&str; 11] = [
     endpoint::CREATE,
     endpoint::GET,
     endpoint::LIST,
+    endpoint::INVENTORY,
     endpoint::REVOKE,
     endpoint::INVALIDATE,
     rtk_links::tickets::REDEEM,
@@ -90,6 +91,7 @@ where
     for op in [
         endpoint::GET,
         endpoint::LIST,
+        endpoint::INVENTORY,
         endpoint::REVOKE,
         endpoint::INVALIDATE,
     ]
@@ -197,7 +199,6 @@ where
         link: LinkId,
         space: SpaceId,
         credential: Option<[u8; 32]>,
-        creator: rtk_types::DeviceId,
     ) -> BrokerResult<()> {
         let mut tx = shared
             .journals
@@ -216,24 +217,7 @@ where
         }
         tx.put(index_key(link)?, entry).await?;
         tx.commit().await?;
-        use rtk_retention::audit::{AuditEvent, AuditKind, AuditSubject};
-        let head = shared.journals.authority.head(Scope::Space(space)).await?;
-        let source = rtk_proto::tagged_digest("ratatoskr.audit.link-created", &(space, link))?;
-        crate::audit::observed(
-            shared,
-            space,
-            head.generation,
-            vec![(
-                source,
-                AuditEvent {
-                    kind: AuditKind::LinkCreated,
-                    subject: AuditSubject::Link(link),
-                    actor: Some(creator),
-                    at: shared.now(),
-                },
-            )],
-        )
-        .await
+        Ok(())
     }
 
     async fn space_of(&self, shared: &Shared<P, J>, link: LinkId) -> BrokerResult<SpaceId> {
@@ -343,7 +327,7 @@ where
                 // The row is durable; the index makes it servable. A retry after a crash
                 // between the two finds the row (identical creation is idempotent) and
                 // completes the index here.
-                self.index(&shared, declaration.link, space, credential, caller.device)
+                self.index(&shared, declaration.link, space, credential)
                     .await?;
                 rtk_codec::to_vec(&declaration.link)?
             }
@@ -389,8 +373,7 @@ where
                     )
                     .await
                     .map_err(|e| BrokerError::from_outcome(&e))?;
-                self.index(&shared, declaration.link, space, None, caller.device)
-                    .await?;
+                self.index(&shared, declaration.link, space, None).await?;
                 rtk_codec::to_vec(&declaration.link)?
             }
             endpoint::GET => {
@@ -406,6 +389,23 @@ where
                     return Err(BrokerError::not_found());
                 }
                 rtk_codec::to_vec(&row.info(shared.now()))?
+            }
+            endpoint::INVENTORY => {
+                let query = verified::<endpoint::InventoryQuery>(request)?;
+                let store = self
+                    .member_store(&shared, caller, query.space, &restore)
+                    .await?;
+                let inventory = store
+                    .inventory(query.nonce)
+                    .await
+                    .map_err(|e| BrokerError::from_outcome(&e))?;
+                let key = shared.keys.signing().clone();
+                let signed = shared
+                    .journals
+                    .compute()
+                    .submit(move || Signed::sign(inventory, &key))?
+                    .await??;
+                rtk_codec::to_vec(&signed)?
             }
             endpoint::LIST => {
                 let query = verified::<LinkListQuery>(request)?;

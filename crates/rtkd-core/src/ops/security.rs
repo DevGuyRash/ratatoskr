@@ -64,7 +64,10 @@ async fn answer(question: SecurityQuestion, context: &DispatchContext) -> Result
             SecurityAnswer::verification(endpoint.verification_answer(space).await.map_err(domain)?)
         }
         SecurityQuestion::Burn { message } => {
+            endpoint.message_trace(message).await.map_err(domain)?;
+            let missing = synchronize(&runtime, &[message.space]).await;
             SecurityAnswer::burn(endpoint.burn_consequences(message).await.map_err(domain)?)
+                .without(missing)
         }
         SecurityQuestion::Revocation { revocation } => {
             self::revocation(context, &runtime, revocation.into()).await?
@@ -100,7 +103,10 @@ async fn answer(question: SecurityQuestion, context: &DispatchContext) -> Result
 
 /// Read the evidence journals of `spaces`, and name those that could not be read: effects of
 /// other executors there may be missing from an answer built on what is held here.
-async fn synchronize(runtime: &EndpointRuntime, spaces: &[rtk_types::SpaceId]) -> Vec<String> {
+pub(super) async fn synchronize(
+    runtime: &EndpointRuntime,
+    spaces: &[rtk_types::SpaceId],
+) -> Vec<String> {
     let deadline = tokio::time::Instant::now() + EVIDENCE_WAIT;
     let missing = |space: &rtk_types::SpaceId, why: Outcome| {
         format!(
@@ -135,11 +141,14 @@ async fn readers(runtime: &EndpointRuntime, space: rtk_types::SpaceId) -> Result
             error.outcome()
         ));
     }
-    let inventory = runtime
+    let mut inventory = runtime
         .endpoint()
         .space_inventories(space)
         .await
         .map_err(domain)?;
+    if let Err(error) = super::labels::room_links(runtime, space, &mut inventory.exported).await {
+        unknown.push(format!("current live links ({})", error.outcome()));
+    }
     unknown.extend(
         inventory
             .plaintext

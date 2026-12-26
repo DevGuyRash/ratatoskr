@@ -196,4 +196,14 @@ pub struct EvidenceResult {
     /// Native evidence owner model, including exact build/configuration and uncovered cases.
     #[schemars(with = "Via<rtk_labels::EvidenceManifest>")]
     pub manifest: rtk_labels::EvidenceManifest,
+    /// Derived separately from the signed manifest for the daemon's selected hosts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extension_runtimes: Vec<ExtensionRuntimeEvidence>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ExtensionRuntimeEvidence {
+    pub capability: String,
+    pub runtime: String,
+    pub evidence: String,
 }

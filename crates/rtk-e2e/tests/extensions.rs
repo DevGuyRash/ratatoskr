@@ -146,6 +146,7 @@ fn provision_broker_policy(
         budgets,
         runtime: Runtime::Wasmi,
         policy: BrokerPolicy {
+            options: None,
             operation,
             principal: PrincipalId::from_bytes([77; 16]),
             spaces: spaces.iter().copied().collect(),
@@ -224,6 +225,7 @@ async fn broker_applies_a_header_policy_to_exactly_the_provisioned_spaces() {
     let rules = file(
         "policy.json",
         serde_json::to_vec(&BrokerPolicy {
+            options: None,
             operation: policy.manifest.operations[0].name.clone(),
             principal: PrincipalId::from_bytes([77; 16]),
             spaces: [space].into(),
@@ -564,6 +566,20 @@ async fn installing_grants_nothing_and_each_capability_needs_its_own_bound_grant
     let e = endpoint(vec![package(state_and_output(), ECHO)], unhurried()).await;
     e.authorize(&ALL_RIGHTS).await;
     let installation = e.install().await;
+    // A file staged after startup cannot relabel the running host.
+    provision_runtime(
+        e.daemon.state.path(),
+        Runtime::Wasmtime,
+        vec![package(state_and_output(), ECHO)],
+        unhurried(),
+        Default::default(),
+    );
+    assert_unproven_runtime(&e.daemon, "wasmi").await;
+    provision(
+        e.daemon.state.path(),
+        vec![package(state_and_output(), ECHO)],
+        unhurried(),
+    );
     assert!(installation.plaintext_recipient);
     assert!(
         installation
@@ -2323,6 +2339,18 @@ async fn a_runtime_this_build_lacks_is_capability_absent_not_a_weaker_one() {
         })
         .await;
     assert_eq!(outcome_of(installed.reply), Outcome::CapabilityAbsent);
+    assert_unproven_runtime(&e.daemon, "wasmtime").await;
+}
+
+async fn assert_unproven_runtime(daemon: &Daemon, runtime: &str) {
+    let evidence = completed(daemon.call::<ops::Evidence>(&Empty {}).await);
+    let host = evidence
+        .extension_runtimes
+        .iter()
+        .find(|host| host.capability == "extension.endpoint")
+        .unwrap();
+    assert_eq!(host.runtime, runtime);
+    assert_eq!(host.evidence, "unproven in this build");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2344,6 +2372,7 @@ async fn each_space_gets_its_own_process_and_a_clean_shutdown_retires_the_declar
                 confidentiality: rtk_types::Confidentiality::Sealed,
                 discoverability: rtk_types::Discoverability::Private,
                 required_capabilities: Vec::new(),
+                required_proven: Vec::new(),
                 retention: None,
                 policy: None,
                 profile: Default::default(),
@@ -2894,6 +2923,45 @@ impl Keyed {
             .await;
         self.e.invoke(request, grants).await
     }
+    async fn result(
+        &self,
+        request: RequestId,
+        expected: rtk_proto::ResultStatus,
+        body: &[u8],
+    ) -> rtk_types::MessageRef {
+        use std::time::Duration;
+        let query = RequestRef {
+            space: self.e.space,
+            request,
+        };
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                let detail = completed(self.e.daemon.call::<ops::RequestGet>(&query).await);
+                if let Some(ReadableMessage::Readable { message }) = detail.result {
+                    assert_eq!(detail.status.state, RequestStateView::OperationallyClosed);
+                    assert_eq!(detail.status.result, Some(message.message));
+                    assert_eq!(message.thread, self.e.thread);
+                    let Some(MessageContent::Result {
+                        request: original,
+                        status,
+                        possible_duplicates,
+                        output: ValueView::Opaque { bytes },
+                    }) = message.content
+                    else {
+                        panic!("missing external result")
+                    };
+                    assert_eq!(original, request);
+                    assert_eq!(status, expected);
+                    assert_eq!(possible_duplicates, 0);
+                    assert_eq!(bytes, body);
+                    break message.message;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .expect("the original request received its result")
+    }
     async fn unknown(&self) -> rtk_labels::ux::UnknownAnswer {
         let answer = completed(
             self.e
@@ -3054,8 +3122,9 @@ async fn an_e2_effect_cut_off_by_a_crash_is_settled_by_its_key_and_not_sent_agai
         .queue(rtk_testkit::Disposition::DelayAfter(Duration::from_secs(
             25,
         )));
+    let (request, grants) = k.e.network_call(&k.installation, &k.origin, 10).await;
     {
-        let call = k.call(10);
+        let call = k.e.invoke(request, grants);
         tokio::pin!(call);
         tokio::select! {
             reply = &mut call => panic!("the call was still open: {reply:?}"),
@@ -3083,8 +3152,98 @@ async fn an_e2_effect_cut_off_by_a_crash_is_settled_by_its_key_and_not_sent_agai
     })
     .await
     .expect("the daemon asks and settles the effect by itself");
+    let status = rtk_proto::ResultStatus::Completed;
+    let result = k.result(request, status.clone(), br#"{"outcome":1}"#).await;
+    k.e.daemon.restart().await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    assert_eq!(k.result(request, status, br#"{"outcome":1}"#).await, result);
     let counts = k.fake.counts();
     assert_eq!((counts.requests, counts.performed), (1, 1));
+}
+
+/// PB4 is after the outcome acknowledgement but before the result is queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2_effect_interrupted_after_its_outcome_only_needs_the_result() {
+    let mut k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
+    k.e.daemon
+        .restart_with_failpoints("executor.pb4=error")
+        .await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    let (request, grants) = k.e.network_call(&k.installation, &k.origin, 10).await;
+    assert!(matches!(
+        k.e.invoke(request, grants).await,
+        Reply::Reported { .. }
+    ));
+    k.e.daemon.restart().await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    k.result(
+        request,
+        rtk_proto::ResultStatus::Completed,
+        br#"{"outcome":1}"#,
+    )
+    .await;
+    let counts = k.fake.counts();
+    assert_eq!(
+        (counts.requests, counts.performed, counts.lookups),
+        (1, 1, 0)
+    );
+}
+
+/// PB2 is after the journal acknowledgement and before the one-call permit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2_effect_interrupted_before_start_is_absent_on_lookup() {
+    let mut k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
+    k.e.daemon
+        .restart_with_failpoints("executor.pb2=error")
+        .await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    let (request, grants) = k.e.network_call(&k.installation, &k.origin, 10).await;
+    assert!(matches!(
+        k.e.invoke(request, grants).await,
+        Reply::Reported { .. }
+    ));
+    k.e.daemon.restart().await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    k.result(
+        request,
+        rtk_proto::ResultStatus::Failed(Outcome::Failed),
+        &[],
+    )
+    .await;
+    assert!(k.fake.counts().lookups > 0);
+    assert_eq!(k.fake.counts().requests, 0);
+    assert!(k.unknown().await.effects.is_empty());
+}
+
+/// A missing key alone permits a same-key retry inside the invocation. A final
+/// negative after the invocation closes the original request without another POST.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2_effect_confirmed_absent_after_restart_fails_the_original_request_once() {
+    let mut k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
+    for _ in 0..rtk_wasm::E2_SENDS {
+        k.fake.queue(rtk_testkit::Disposition::FailBefore(503));
+    }
+    let (request, grants) = k.e.network_call(&k.installation, &k.origin, 10).await;
+    assert!(matches!(
+        outcome_of(k.e.invoke(request, grants).await),
+        Outcome::OutcomeUnknown { .. }
+    ));
+    assert_eq!(k.unknown().await.effects.len(), 1);
+    drop(k.e.daemon.process.take());
+    k.fake.confirm_absence(effect_key(&k.fake.requests()));
+    k.e.daemon.restart().await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    let status = rtk_proto::ResultStatus::Failed(Outcome::Failed);
+    let result = k.result(request, status.clone(), &[]).await;
+    assert!(k.unknown().await.effects.is_empty());
+    k.e.daemon.restart().await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    assert_eq!(k.result(request, status, &[]).await, result);
+    let counts = k.fake.counts();
+    assert_eq!(
+        (counts.requests, counts.performed),
+        (u64::from(rtk_wasm::E2_SENDS), 0)
+    );
 }
 
 /// PRD §10.2, §10.1: a system that breaks its contract gets a bounded number of sends. "Not found"
@@ -3175,4 +3334,111 @@ fn an_e2_operation_whose_system_forgets_its_keys_too_soon_is_not_provisioned() {
         }
     );
     provision(30).unwrap();
+}
+
+/// §16.5. The CLI only stages code. Wait for the live broker's own report,
+/// then observe the decision through the endpoint and after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broker_swaps_live_and_keeps_only_a_healthy_candidate() {
+    let daemon = Daemon::start().await;
+    let up = up(&daemon).await;
+    let space = up.solo.space;
+    let thread = main_thread(&daemon, space).await;
+    let manifest = manifest(
+        Side::Broker,
+        [Capability::Metadata],
+        vec![operation("test.ext.admit", &[])],
+    );
+    let module = |verdict: u8, health: u8| {
+        format!(
+            r#"(module
+        (func (export "run") (result i32) i32.const {verdict})
+        (func (export "health_check") (result i32) i32.const {health}))"#
+        )
+    };
+    completed_status(broker(&daemon, false).await);
+    provision_broker_policy(
+        &daemon,
+        package(manifest.clone(), &module(0, 0)),
+        &[space],
+        unhurried(),
+    );
+    completed_status(broker(&daemon, true).await);
+    completed(
+        daemon
+            .call::<ops::RequestSubmit>(&send_request(space, thread, 50))
+            .await,
+    );
+    let files = tempfile::tempdir().unwrap();
+    let wasm = files.path().join("candidate.wasm");
+    let description = files.path().join("manifest.json");
+    std::fs::write(&description, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let report = daemon
+        .state
+        .path()
+        .join("broker/metadata-extension.report.json");
+    for (health, generation) in [(1, 3), (0, 4)] {
+        std::fs::write(&wasm, wat::parse_str(module(1, health)).unwrap()).unwrap();
+        let (status, staged) = daemon
+            .cli(
+                &[
+                    "--state-dir",
+                    daemon.state.path().to_str().unwrap(),
+                    "ext",
+                    "provision",
+                    "--module",
+                    wasm.to_str().unwrap(),
+                    "--manifest",
+                    description.to_str().unwrap(),
+                    "--swap-broker-policy",
+                ],
+                None,
+            )
+            .await;
+        assert!(status.success(), "{staged}");
+        assert_eq!(staged["staged"], true);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                if let Ok(bytes) = std::fs::read(&report) {
+                    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    if value["request"] == staged["request"] {
+                        break serde_json::from_value::<Result<rtk_wasm::SwapReport, Outcome>>(
+                            value["result"].clone(),
+                        )
+                        .unwrap()
+                        .unwrap();
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.generation, Generation(generation));
+        assert!(result.effects.is_empty());
+        let sent = daemon
+            .call::<ops::RequestSubmit>(&send_request(space, thread, 60 + health))
+            .await;
+        if health == 1 {
+            assert!(matches!(
+                result.status,
+                rtk_wasm::SwapStatus::RolledBack { .. }
+            ));
+            completed(sent);
+        } else {
+            assert!(matches!(result.status, rtk_wasm::SwapStatus::Activated));
+            assert_eq!(outcome_of(sent.reply), Outcome::PolicyDenied);
+        }
+    }
+    completed_status(broker(&daemon, false).await);
+    completed_status(broker(&daemon, true).await);
+    assert_eq!(
+        outcome_of(
+            daemon
+                .call::<ops::RequestSubmit>(&send_request(space, thread, 70))
+                .await
+                .reply
+        ),
+        Outcome::PolicyDenied
+    );
 }

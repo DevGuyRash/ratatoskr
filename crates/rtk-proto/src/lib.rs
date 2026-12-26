@@ -204,7 +204,8 @@ pub use message::{
     ValidatedMessage, WakeCleared,
 };
 pub use negotiation::{
-    CapabilityOffer, CapabilitySelection, check_requirements, mandatory, negotiate,
+    CapabilityOffer, CapabilitySelection, check_requirements, check_unattested, mandatory,
+    negotiate,
 };
 pub use receipt::{Issuer, Receipt, ReceiptIssuer, ReceiptKind, ReceiptSubject};
 pub use session::{

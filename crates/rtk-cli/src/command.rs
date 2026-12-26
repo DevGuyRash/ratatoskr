@@ -911,6 +911,9 @@ pub struct SpaceCreateArgs {
     /// What members call the space.
     #[arg(long)]
     pub name: Option<String>,
+    /// Require proof of a capability from every member (repeatable). Unavailable without build evidence.
+    #[arg(long, requires = "name", conflicts_with = "args")]
+    pub require_proven: Vec<rtk_types::CapabilityId>,
     /// A private template: `team`, `swarm` or `announce`.
     #[arg(long, default_value = "team", conflicts_with = "args")]
     pub template: String,
@@ -1476,6 +1479,10 @@ pub struct ExtProvisionArgs {
     /// that decides, the `principal` it acts as and the `spaces` whose headers it may see.
     #[arg(long, requires = "module")]
     pub broker_policy: Option<PathBuf>,
+    /// Stage code for the running broker under its existing policy.
+    /// Match the returned request with broker/metadata-extension.report.json.
+    #[arg(long, requires = "module", conflicts_with = "broker_policy")]
+    pub swap_broker_policy: bool,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -1499,6 +1506,11 @@ fn provision_extension(args: &ExtProvisionArgs, state: &Path) -> Result<Value, L
         _ => return Err(Outcome::Malformed.into()),
     };
     let namespace = manifest.namespace.clone();
+    if args.swap_broker_policy {
+        let request =
+            rtkd_core::extension::stage_broker_swap(&state.join("broker"), manifest, wasm)?;
+        return Ok(serde_json::json!({"namespace": namespace, "request": request, "staged": true}));
+    }
     let hash = match &args.broker_policy {
         None => rtkd_core::extension::provision(state, manifest, wasm),
         Some(policy) => rtkd_core::extension::provision_broker_policy(
@@ -2158,6 +2170,7 @@ fn space_create_invocation(args: &SpaceCreateArgs) -> Result<Invocation, Surface
         confidentiality,
         discoverability,
         required_capabilities: Vec::new(),
+        required_proven: args.require_proven.clone(),
         retention: None,
         policy,
         profile: Default::default(),
@@ -2545,6 +2558,7 @@ fn paste_invocation(args: &PasteArgs) -> Result<Invocation, SurfaceError> {
     let request = PasteRequest {
         passphrase_transfer,
         content: AttachmentInput {
+            expires_at: None,
             name: args.name.clone(),
             media_type: media_type.to_owned(),
             source: AttachmentSource::Staged { upload: body_id },
@@ -3973,6 +3987,13 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
     match response {
         Some(value) => {
             emit_line(render(&value, json_mode));
+            // Keep stdout a single schema-checked response for JSON consumers.
+            let scope = "This result covers only the selected catalogue checks. The catalogue samples five SQLite fault schedules per seed. It omits the full takeover and restore matrix, PostgreSQL, live federation, native platform launches, R0/R1/R2 journeys through shipped services and confirmation through a pseudo-terminal. See rtk-e2e for separate process tests.";
+            if json_mode {
+                eprintln!("{scope}");
+            } else {
+                emit_line(scope);
+            }
             response_exit_code(&value)
         }
         None => {

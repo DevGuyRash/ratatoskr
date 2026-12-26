@@ -486,7 +486,7 @@ pub(crate) fn apply_sequenced(
         }
     }
     crate::reshare::record(ctx, annotation, header, body)?;
-    crate::attachment::record(ctx.tx, message, body)?;
+    crate::attachment::record(ctx, message, body)?;
     if !header.statement.burn_class.is_per_principal() {
         crate::search::index(ctx.tx, message, body)?;
     }
@@ -557,6 +557,17 @@ pub(crate) fn apply_sequenced(
                 if let Err(error) = crate::reputation::apply_response(
                     ctx,
                     message,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                ) {
+                    return Ok(Some(void(error)?));
+                }
+            }
+            crate::reputation::SHARED_CONTROL if !own && !history_only => {
+                if let Err(error) = crate::reputation::receive_shared(
+                    ctx,
+                    record,
                     sender,
                     header.statement.sender_device,
                     bytes,
@@ -675,6 +686,14 @@ pub(crate) fn apply_sequenced(
             crate::space_archive::PAGE_CONTROL if !own && !history_only => {
                 let device = header.statement.sender_device;
                 crate::space_archive::receive_page(ctx, record, (device, sender), bytes)?;
+            }
+            crate::effect::EXTENSION_TARGET if !history_only => {
+                crate::effect::receive_extension_target(
+                    ctx,
+                    record.space,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
             }
             crate::effect::DISCLOSURE_CONTROL => {
                 crate::effect::receive_disclosure(ctx, record.space, sender, bytes)?;

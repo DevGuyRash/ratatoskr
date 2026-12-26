@@ -2782,6 +2782,16 @@ async fn ingest() {
     r.stop_worker().await;
     r.broker.is(OPEN);
     assert!(r.keeps("waiting when the right went"));
+    let directory = r.alice.context.state_dir.join("webhooks");
+    assert!(std::fs::read_dir(&directory).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "inbound")
+    }));
+    let bad = rtk_testkit::unportable_names(&directory).unwrap();
+    assert!(bad.is_empty(), "{bad:?}");
     let ingest = rtk_policy::Right::new("webhook:register:ingest").unwrap();
     awaited("the broker to be back", || async {
         r.base.a.refresh_authority().await.is_ok()

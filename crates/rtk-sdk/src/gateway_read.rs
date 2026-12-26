@@ -141,33 +141,9 @@ impl DelegatedEndpoint {
     /// The author's daemon renews that when it is back, so the message is to be waited for (§12.9).
     /// Nobody renews the decision of an author who left the space.
     pub async fn awaits_author(&self, message: MessageRef) -> Result<bool> {
-        self.endpoint
-            .run(move |ctx| {
-                let Some(held) = crate::receive::message(ctx.tx, message.space, message.seq)?
-                    .filter(|held| held.reference() == message)
-                else {
-                    return Ok(false);
-                };
-                // Any other fault is for the read itself to report.
-                if !opened(ctx, &held)
-                    .is_err_and(|error| error.outcome() == Outcome::PolicyStaleSyncRequired)
-                {
-                    return Ok(false);
-                }
-                let body = crate::receive::held_body(ctx.tx, &held)?;
-                let author = crate::reshare::decides(&body, held.sender)?;
-                let decided: Option<rtk_policy::ConsentProjection> = ctx.tx.get(
-                    crate::derivation::CONSENT,
-                    &rtk_codec::to_vec(&(message.space, author))?,
-                )?;
-                Ok(body.derivative_policy.snapshot == DerivativeValue::Allow
-                    && decided.is_some_and(|decided| decided.value == DerivativeValue::Allow)
-                    && crate::space::roster(ctx, message.space)?
-                        .iter()
-                        .any(|member| member.principal == author))
-            })
-            .await
+        Ok(self.endpoint.waiting_consent(message).await?.is_some())
     }
+
     /// [`Self::request_info`] for a delegate at a gateway, before it takes the request or answers it:
     /// a request that [`Self::prepare_read`] would keep from it is refused with the same outcome. What
     /// this gateway asked itself, for a delegate, is no other author's to open.
@@ -195,6 +171,38 @@ impl DelegatedEndpoint {
 /// What a gateway does for the L3 links it serves (§13.5). A link's reader is no delegate: it holds
 /// the link's own credential, which GatewayStore checks.
 impl crate::Endpoint {
+    /// The deciding author and generation of an expired allow, for ordered gateway retries.
+    pub async fn waiting_consent(&self, message: MessageRef) -> Result<Option<(PrincipalId, u64)>> {
+        self.run(move |ctx| {
+            let Some(held) = crate::receive::message(ctx.tx, message.space, message.seq)?
+                .filter(|held| held.reference() == message)
+            else {
+                return Ok(None);
+            };
+            // Any other fault is for the read itself to report.
+            if !opened(ctx, &held)
+                .is_err_and(|error| error.outcome() == Outcome::PolicyStaleSyncRequired)
+            {
+                return Ok(None);
+            }
+            let body = crate::receive::held_body(ctx.tx, &held)?;
+            let author = crate::reshare::decides(&body, held.sender)?;
+            let decided: Option<rtk_policy::ConsentProjection> = ctx.tx.get(
+                crate::derivation::CONSENT,
+                &rtk_codec::to_vec(&(message.space, author))?,
+            )?;
+            let Some(decided) = decided else {
+                return Ok(None);
+            };
+            Ok((body.derivative_policy.snapshot == DerivativeValue::Allow
+                && decided.value == DerivativeValue::Allow
+                && crate::space::roster(ctx, message.space)?
+                    .iter()
+                    .any(|member| member.principal == author))
+            .then_some((author, decided.cg)))
+        })
+        .await
+    }
     /// Current non-content inputs for GatewayStore. Final author, delegate and burn checks
     /// still run inside prepare_l3_read after the store authenticates the header credential.
     pub async fn link_facts(
@@ -351,12 +359,22 @@ impl crate::Endpoint {
         space: SpaceId,
         limit: usize,
     ) -> Result<Vec<GatewayDisclosure>> {
+        self.gateway_disclosures_after(space, None, limit).await
+    }
+    /// Continue an inspection of the local disclosure ledger in ledger ID order.
+    pub async fn gateway_disclosures_after(
+        &self,
+        space: SpaceId,
+        after: Option<LedgerId>,
+        limit: usize,
+    ) -> Result<Vec<GatewayDisclosure>> {
         if limit == 0 || limit > 128 {
             return Err(Outcome::Overloaded.into());
         }
         self.run(move |ctx| {
+            let after = after.map(|id| disclosure_key(space, id));
             ctx.tx
-                .scan_after::<GatewayDisclosure>(READS, space.as_bytes(), None, limit)?
+                .scan_after::<GatewayDisclosure>(READS, space.as_bytes(), after.as_deref(), limit)?
                 .into_iter()
                 .map(|(_, v)| {
                     v.intent
@@ -441,14 +459,16 @@ fn view(
     let mentions = crate::surface::scoped_mentions(ctx, &held, &view)?;
     crate::surface::held_view(ctx, &held, view, mentions)
 }
+fn disclosure_key(space: SpaceId, id: LedgerId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), id.as_bytes()].concat()
+}
 fn persist(ctx: &Ctx<'_>, disclosure: GatewayDisclosure) -> Result<()> {
     crate::effect::record_disclosure(ctx, &disclosure.intent)?;
 
-    let key = [
-        disclosure.intent.statement.space.as_bytes().as_slice(),
-        disclosure.intent.statement.ledger_id.as_bytes(),
-    ]
-    .concat();
+    let key = disclosure_key(
+        disclosure.intent.statement.space,
+        disclosure.intent.statement.ledger_id,
+    );
     ctx.tx.put(READS, &key, &disclosure)
 }
 fn record(

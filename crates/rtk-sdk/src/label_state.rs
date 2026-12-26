@@ -455,6 +455,9 @@ pub(crate) fn snapshot(ctx: &Ctx<'_>, space: SpaceId) -> Result<LabelStateSnapsh
             .scan::<crate::StandingPath>("standing-plaintext-path", space.as_bytes())?
             .into_iter()
             .map(|(_, path)| path)
+            // Only gateway destinations feed the plaintext label. Thousands of inert
+            // link placeholders must not crowd the actual label inputs out of a Welcome.
+            .filter(|path| path.destination.is_some())
             .collect(),
         declarations: ctx
             .tx
@@ -856,8 +859,10 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
         .into_iter()
         .map(|(_, event)| event)
         .collect();
+    let mut operator_statements = input.operator.statements.clone();
+    operator_statements.extend(crate::operator_labels::storage_facts(ctx, space)?);
     Ok(SpaceInventories {
-        operator_statements: input.operator.statements.clone(),
+        operator_statements,
         declarations: signed_declarations,
         egress_changes,
         roster: CryptographicMembershipInventory::new(rtk_labels::Epoch(epoch), input.roster),

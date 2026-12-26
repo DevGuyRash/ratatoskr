@@ -209,20 +209,57 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             sealed_declaration,
         )
         .await?;
+        rtk_store::audit::Observation {
+            action: rtk_store::audit::Action::LinkCreated {
+                link: id,
+                exports_content: row.declaration.verb == LinkVerb::View
+                    && row.declaration.level != LinkLevel::L0,
+            },
+            actor: row.declaration.device,
+            at: self.clock.now(),
+            generation: self.lease.generation,
+        }
+        .apply(&mut tx)
+        .await?;
         tx.commit().await?;
         Ok(())
+    }
+    /// One fenced cut across the entire bounded index. Project each row immediately so
+    /// neither large snapshot scopes nor the number of list pages determine reply size.
+    pub async fn inventory(&self, nonce: [u8; 32]) -> Result<crate::endpoint::LinkInventory> {
+        let mut tx = self.current().await?;
+        let index = space_index(&mut tx, self.space).await?;
+        let now = self.clock.now();
+        let mut live = std::collections::BTreeMap::new();
+        for (id, expiry) in index.0 {
+            if expiry <= now {
+                continue;
+            }
+            let bytes = tx
+                .get_sequenced(StateTable::Registers, row_key(id))
+                .await?
+                .ok_or_else(|| Error::new(Outcome::JournalUnavailable, "missing indexed link"))?;
+            let row: LinkRecord = decode(&bytes)?;
+            let d = row.declaration();
+            if d.link != id || d.space != self.space || d.expiry != expiry {
+                return Err(Error::new(Outcome::Fenced, "link index mismatch"));
+            }
+            if row.state(now) == State::Live {
+                live.insert(id, crate::endpoint::LiveLink::from(d));
+            }
+        }
+        Ok(crate::endpoint::LinkInventory {
+            space: self.space,
+            nonce,
+            live,
+        })
     }
     /// The space's links in ID order after `after`, at most `limit` (the space index is
     /// bounded; see [`MAX_SPACE_LINKS`]). Each is read under the fence, so an entry whose row
     /// is gone is skipped rather than reported.
     pub async fn list(&self, after: Option<LinkId>, limit: usize) -> Result<Vec<LinkRecord>> {
         let mut tx = self.current().await?;
-        let index: SpaceIndex = tx
-            .get_sequenced(StateTable::Registers, index_key(self.space))
-            .await?
-            .map(|bytes| decode(&bytes))
-            .transpose()?
-            .unwrap_or_default();
+        let index = space_index(&mut tx, self.space).await?;
         let ids: Vec<LinkId> = index
             .0
             .keys()
@@ -835,6 +872,18 @@ fn index_key(space: SpaceId) -> DedupKey {
         &[b"ratatoskr.link.space-index/1".as_slice(), space.as_bytes()].concat(),
     ))
 }
+async fn space_index<T: ApplyTxn>(tx: &mut T, space: SpaceId) -> Result<SpaceIndex> {
+    let index: SpaceIndex = tx
+        .get_sequenced(StateTable::Registers, index_key(space))
+        .await?
+        .map(|bytes| decode(&bytes))
+        .transpose()?
+        .unwrap_or_default();
+    if index.0.len() > MAX_SPACE_LINKS {
+        return Err(Error::new(Outcome::Overloaded, "space link limit"));
+    }
+    Ok(index)
+}
 async fn index_link<T: ApplyTxn>(
     tx: &mut T,
     space: SpaceId,
@@ -842,12 +891,7 @@ async fn index_link<T: ApplyTxn>(
     expiry: Timestamp,
     now: Timestamp,
 ) -> Result<()> {
-    let mut index: SpaceIndex = tx
-        .get_sequenced(StateTable::Registers, index_key(space))
-        .await?
-        .map(|bytes| decode(&bytes))
-        .transpose()?
-        .unwrap_or_default();
+    let mut index = space_index(tx, space).await?;
     if index.0.len() >= MAX_SPACE_LINKS {
         let horizon = now
             .checked_sub(rtk_types::defaults::LEDGER_DETAIL_RETENTION)

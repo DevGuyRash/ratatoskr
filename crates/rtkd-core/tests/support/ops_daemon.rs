@@ -302,6 +302,7 @@ pub fn solo() -> rtk_api::dto::SpaceCreateRequest {
         confidentiality: rtk_types::Confidentiality::Sealed,
         discoverability: rtk_types::Discoverability::Private,
         required_capabilities: Vec::new(),
+        required_proven: Vec::new(),
         retention: None,
         policy: None,
         profile: rtk_api::dto::CryptoProfile::Standard,

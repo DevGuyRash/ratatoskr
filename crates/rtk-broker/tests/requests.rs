@@ -31,6 +31,7 @@ use rtk_types::{
 use rtk_wake::QuorumDecision;
 
 on_both! {
+    only_completed_external_content_deliveries_are_declassifications => exports;
     a_commit_yields_only_to_a_change_of_authority => overtaken_commit;
     a_change_of_authority_counts_by_what_its_sender_could_do_then => overtaken_by_former_editors;
     apns_uses_h2_and_rotating_credential_handles_for_content_free_pings => push_apns;
@@ -2720,5 +2721,119 @@ async fn host_ingest(env: Env) {
     let broker = env.start(Start::default()).await;
     let https = Https::new(broker.addr, &env.ca);
     assert_eq!(post(&https, &late, "too late").await, 404);
+    broker.stop().await;
+}
+
+async fn exports(env: Env) {
+    use rtk_proto::{
+        AttemptAck, AttemptAppend, AttemptEvent, DisclosureIntent, DisclosurePath, DisclosureState,
+        EvidenceEvent, OutcomeRecord, OutcomeStatus, Signed,
+    };
+    use rtk_retention::audit::{AuditKind, AuditSubject};
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut client]).await;
+    owner.close().await;
+    let mut expected = 0;
+    for (path, status, state, exported) in [
+        (
+            DisclosurePath::Webhook,
+            OutcomeStatus::FailedDefinite,
+            DisclosureState::Rejected,
+            false,
+        ),
+        (
+            DisclosurePath::Webhook,
+            OutcomeStatus::Unknown,
+            DisclosureState::Possible,
+            false,
+        ),
+        (
+            DisclosurePath::Projection,
+            OutcomeStatus::Done,
+            DisclosureState::Acknowledged,
+            false,
+        ),
+        (
+            DisclosurePath::Webhook,
+            OutcomeStatus::Done,
+            DisclosureState::Acknowledged,
+            true,
+        ),
+        (
+            DisclosurePath::Bridge("mirror".into()),
+            OutcomeStatus::Done,
+            DisclosureState::Acknowledged,
+            true,
+        ),
+    ] {
+        let request = request_and_claim(&mut client, space, EffectClass::E3).await;
+        let mut append = attempt(&id, space, request, Generation(1), EffectClass::E3);
+        let EvidenceEvent::Attempt(a) = &append.event else {
+            unreachable!()
+        };
+        let mut record = a.record().statement.clone();
+        let ledger_id = rtk_proto::LedgerId::from_bytes(random16());
+        record.disclosure_ref = Some(ledger_id);
+        let intent = DisclosureIntent {
+            ledger_id,
+            attempt_id: record.attempt_id,
+            space,
+            object: rtk_proto::DisclosedObject::Space,
+            recipient_class: if matches!(path, DisclosurePath::Bridge(_)) {
+                rtk_proto::RecipientClass::NamedPlatform
+            } else {
+                rtk_proto::RecipientClass::NamedSink
+            },
+            path,
+            host_operated: false,
+            actor: id.device,
+            time: record.time,
+            expiry: None,
+        };
+        append.event = EvidenceEvent::Attempt(Box::new(
+            AttemptEvent::new(
+                Signed::sign(record.clone(), &id.key).unwrap(),
+                Some(Signed::sign(intent, &id.key).unwrap()),
+                Default::default(),
+            )
+            .unwrap(),
+        ));
+        open_or_refusal::<AttemptAck>(&client.call(&append).await).unwrap();
+        let count = |events: Vec<rtk_retention::audit::AuditEvent>| {
+            events
+                .iter()
+                .filter(|e| {
+                    e.kind == AuditKind::Declassified
+                        && e.actor == Some(id.device)
+                        && e.subject == AuditSubject::Space(space)
+                })
+                .count()
+        };
+        assert_eq!(count(broker.audited(space).await), expected);
+        let outcome = OutcomeRecord {
+            attempt_id: record.attempt_id,
+            effect_id: record.effect_id,
+            request_id: request,
+            claim_generation: Generation(1),
+            executor: id.device,
+            time: now(),
+            status,
+            details_seq: Some(Seq(1)),
+            disclosure_state: Some(state),
+        };
+        let result = AttemptAppend {
+            space,
+            event: EvidenceEvent::Outcome(Signed::sign(outcome, &id.key).unwrap()),
+        };
+        for _ in 0..2 {
+            open_or_refusal::<AttemptAck>(&client.call(&result).await).unwrap();
+        }
+        expected += usize::from(exported);
+        assert_eq!(count(broker.audited(space).await), expected);
+    }
+    client.close().await;
     broker.stop().await;
 }

@@ -355,18 +355,24 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
     .unwrap();
         let pin = rtk_crypto::sha256(&wasm);
         let package = ExtensionPackage::sign(m, wasm, &signer()).unwrap();
-        let declaration = match exchange(
-            &mut stream,
-            Command::Install {
-                instance: RegistrationId::from_bytes([4; 16]),
-                package,
-                pin,
-                budgets: Budgets::default(),
-                generation: Generation(1),
-            },
-        )
-        .await
-        {
+        let selected = select_runtime(runtime).unwrap().runtime();
+        let install = |runtime| Command::Install {
+            runtime: Some(runtime),
+            instance: RegistrationId::from_bytes([4; 16]),
+            package: package.clone(),
+            pin,
+            budgets: Budgets::default(),
+            generation: Generation(1),
+        };
+        let other = match selected {
+            Runtime::Wasmi => Runtime::Wasmtime,
+            Runtime::Wasmtime => Runtime::Wasmi,
+        };
+        assert!(matches!(
+            exchange(&mut stream, install(other)).await,
+            Response::Refused(Error::Refused(Outcome::PolicyInputStale))
+        ));
+        let declaration = match exchange(&mut stream, install(selected)).await {
             Response::Installed(d) => d,
             _ => panic!("install failed"),
         };

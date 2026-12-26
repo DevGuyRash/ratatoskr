@@ -1363,6 +1363,7 @@ struct Ready {
 pub(crate) struct Outbox {
     pub(crate) tx: mpsc::Sender<Live>,
     spaces: BTreeMap<SpaceId, Sub>,
+    last_page: Option<SpaceId>,
     ready: VecDeque<Ready>,
 }
 
@@ -1371,6 +1372,7 @@ impl Outbox {
         Self {
             tx,
             spaces: BTreeMap::new(),
+            last_page: None,
             ready: VecDeque::new(),
         }
     }
@@ -1445,6 +1447,7 @@ impl Outbox {
     /// Take in one live item or frame.
     fn absorb(&mut self, live: Live) {
         match live {
+            Live::CatchUp => {}
             Live::Frame(frame) => self.ready.push_back(Ready { frame, item: None }),
             Live::Item(item) => {
                 let Some(sub) = self.spaces.get_mut(&item.space) else {
@@ -1500,15 +1503,22 @@ impl Outbox {
             }
         }
         if self.ready.len() < max {
+            // Rotate pages so a busy space routed by cursor cannot
+            // monopolize a shared session's catch-up work.
+            use std::ops::Bound::{Excluded, Unbounded};
+            let start = self.last_page.map_or(Unbounded, Excluded);
             let space = self
                 .spaces
-                .iter()
+                .range((start, Unbounded))
+                .chain(self.spaces.iter())
+                .take(self.spaces.len())
                 .find(|(_, sub)| {
                     !sub.removed
                         && (sub.catch_up != CatchUp::Live || sub.lagged.load(Ordering::Acquire))
                 })
                 .map(|(space, _)| *space);
             if let Some(space) = space {
+                self.last_page = Some(space);
                 self.catch_up_page(shared, space).await?;
             }
         }
@@ -1978,12 +1988,12 @@ where
 
 /// Hand the actor a message or a commit to sequence. An actor that ends without answering, as when
 /// the broker shuts down, may have stored it.
-async fn sequence(
+async fn sequence<T>(
     session: &Arc<Session>,
     retry: DurationMs,
     space: crate::space::SpaceHandle,
-    build: impl FnOnce(oneshot::Sender<BrokerResult<rtk_proto::SendAccepted>>) -> Command,
-) -> BrokerResult<rtk_proto::SendAccepted> {
+    build: impl FnOnce(oneshot::Sender<BrokerResult<T>>) -> Command,
+) -> BrokerResult<T> {
     let (reply, response) = oneshot::channel();
     let command = Command::Session {
         session: session.clone(),
@@ -1995,6 +2005,55 @@ async fn sequence(
         error => error,
     })?;
     response.await.map_err(|_| unanswered())?
+}
+
+/// A guest must never block its space actor. Other subscriptions may
+/// need that actor to authorize an earlier frame in the same delivery page.
+async fn send_message<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    session: &Arc<Session>,
+    caller: Caller,
+    message: SendMessage,
+    parent: Option<rtk_delivery::ParentAncestry>,
+) -> BrokerResult<rtk_proto::SendAccepted>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
+    let header = &message.header.statement;
+    let space = handle(shared, header.space);
+    let _evaluation;
+    let decision = if let Some(policy) = shared.metadata.as_ref().filter(|p| p.covers(header.space))
+    {
+        // Even if busy, check membership and prior acceptance before
+        // returning overload. A non-member learns nothing about traffic.
+        let reservation = space.evaluation.try_lock();
+        let prior = sequence(session, retry, space.clone(), |reply| Command::Send {
+            caller: caller.clone(),
+            message: message.clone(),
+            parent,
+            decision: None,
+            reply,
+        })
+        .await?;
+        if let Some(accepted) = prior {
+            return Ok(accepted);
+        }
+        _evaluation = reservation.map_err(|_| BrokerError::Overloaded { retry_after: retry })?;
+        policy.decide(header.clone()).await?
+    } else {
+        crate::metadata::Decision::default()
+    };
+    sequence(session, retry, space.clone(), |reply| Command::Send {
+        caller,
+        message,
+        parent,
+        decision: Some(decision),
+        reply,
+    })
+    .await?
+    .ok_or_else(unanswered)
 }
 
 /// The answer to a request that may have taken effect without anybody hearing of it (§10.1, §19). It is
@@ -2169,14 +2228,7 @@ where
             };
             check_header(shared, &caller, &message.header).await?;
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
-            let space = handle(shared, message.header.statement.space);
-            let accepted = sequence(session, retry, space, |reply| Command::Send {
-                caller,
-                message,
-                parent: None,
-                reply,
-            })
-            .await?;
+            let accepted = send_message(shared, session, caller, message, None).await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::SEND_CHILD) => {
@@ -2185,14 +2237,7 @@ where
             check_header(shared, &caller, &message.header).await?;
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
             let parent = verify_parent(shared, &message.header.statement, child.parent).await?;
-            let space = handle(shared, message.header.statement.space);
-            let accepted = sequence(session, retry, space, |reply| Command::Send {
-                caller,
-                message,
-                parent: Some(parent),
-                reply,
-            })
-            .await?;
+            let accepted = send_message(shared, session, caller, message, Some(parent)).await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::SPACE_SEARCH) => {
@@ -2330,7 +2375,12 @@ where
         }
         (caps::SIGNATURE_BINDING, core_ops::CURSOR_READ) => {
             let read: CursorRead = frame.open()?;
-            cursor_read(shared, &caller, read).await
+            let selected = session
+                .selection
+                .ids
+                .iter()
+                .any(|id| id.as_str() == rtk_types::capabilities::STORE_E1);
+            cursor_read(shared, &caller, read, selected).await
         }
         (caps::SIGNATURE_BINDING, core_ops::SESSION_RESUME) => {
             let resume: SessionResume = frame.open()?;
@@ -3908,6 +3958,7 @@ async fn cursor_read<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
     read: CursorRead,
+    e1_selected: bool,
 ) -> BrokerResult<Vec<Frame>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -4020,9 +4071,22 @@ where
         Ok(frames)
     })
     .await?;
+    // The signed selection is a ceiling. The primary can lose its quorum mid-session.
+    let e1_available = if read.max == 0 {
+        shared
+            .journals
+            .primary
+            .primary_durability()
+            .await
+            .ok()
+            .map(|d| e1_selected && d.supports_e1())
+    } else {
+        None
+    };
     frames.push(Frame::wrap(
         0,
         &CursorEnd {
+            e1_available,
             space: read.space,
             through,
         },

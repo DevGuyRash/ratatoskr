@@ -17,8 +17,22 @@ pub(super) async fn dispatch(
             Some("no-vetting-record:cpace"),
         ),
         (OperationId::Evidence, Request::Evidence(_)) => {
-            let manifest = context.config.evidence(&context.state_dir).await?;
-            crate::api::completed(operation, rtk_api::dto::EvidenceResult { manifest })
+            // Use the active selection. A newly staged catalog has no
+            // bearing on the host of an already running instance.
+            let mut engines = Vec::new();
+            if let Some(endpoint) = &context.endpoint
+                && let Ok(service) = endpoint.extensions()
+            {
+                engines.push(("extension.endpoint", service.runtime()));
+            }
+            if context.embedded_broker {
+                engines.push(("extension.broker", crate::extension::BROKER_RUNTIME));
+            }
+            let evidence = context
+                .config
+                .evidence_for(&context.state_dir, engines)
+                .await?;
+            crate::api::completed(operation, evidence)
         }
         (OperationId::Explain, Request::Explain(input)) => {
             explain(operation, input, &context).await
@@ -175,6 +189,11 @@ async fn preflight_endpoint(
     let (preview, evaluated) = endpoint
         .preview_message(
             rtk_sdk::SendPreviewInput {
+                attachment_deadlines: send
+                    .attachments
+                    .iter()
+                    .filter_map(|a| a.expires_at)
+                    .collect(),
                 space: send.space,
                 thread: send.thread,
                 wake: send.wake,
@@ -223,6 +242,12 @@ async fn explain(
         Some(read_execution_evidence(&runtime, message.space, *request).await?)
     } else {
         None
+    };
+    let missing = if let rtk_api::dto::ExplainTarget::Message(message) = &target {
+        endpoint.message_trace(*message).await.map_err(domain)?;
+        super::security::synchronize(&runtime, &[message.space]).await
+    } else {
+        Vec::new()
     };
     let mut value = match &target {
         rtk_api::dto::ExplainTarget::Key(id) => {
@@ -578,6 +603,9 @@ async fn explain(
         }
         .await;
         let result = &mut value["reply"]["result"];
+        if let Some(unknown) = result["unknown"].as_array_mut() {
+            unknown.extend(missing.into_iter().map(Value::String));
+        }
         match entries {
             Ok(entries) => {
                 let generation: Option<rtk_types::Generation> =
@@ -1559,9 +1587,31 @@ fn evaluated_preflight(
     };
     let effect = match &report.effect.classification {
         Ok(classification) => classification.class(),
+        Err(_) if report.effect.declared == rtk_types::EffectClass::E1 => {
+            rtk_types::EffectClass::E1
+        }
         Err(_) => rtk_types::EffectClass::E3,
     };
+    let mut unknown = Vec::<String>::new();
     let mut unavailable = unavailable_guarantees(&report.unavailable_guarantees)?;
+    if report.effect.declared == rtk_types::EffectClass::E1
+        && let Err(reason) = &report.effect.classification
+    {
+        let condition = if *reason == Outcome::Unknown {
+            unknown.push("store.e1 live primary durability".into());
+            "live primary durability unknown"
+        } else {
+            "E1 durability is unavailable in this session. Acknowledged writes may be lost on failover."
+        };
+        unavailable.push(rtk_api::dto::UnavailableGuarantee {
+            capability: rtk_types::capabilities::STORE_E1
+                .parse()
+                .map_err(|_| Error::malformed("store.e1 capability"))?,
+            parameter: None,
+            condition: condition.into(),
+            outcome: reason.clone(),
+        });
+    }
     if let Some(outcome) = outcome {
         unavailable.push(rtk_api::dto::UnavailableGuarantee {
             capability: "diag.preflight"
@@ -1587,7 +1637,6 @@ fn evaluated_preflight(
             outcome,
         });
     }
-    let mut unknown = Vec::<String>::new();
     if matches!(
         report.source,
         rtk_explain::preflight::SnapshotSource::CacheOnly

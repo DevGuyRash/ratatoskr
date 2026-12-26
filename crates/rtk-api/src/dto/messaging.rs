@@ -33,6 +33,10 @@ pub struct SpaceCreateRequest {
     pub discoverability: Discoverability,
     #[schemars(with = "Vec<Via<CapabilityId>>")]
     pub required_capabilities: Vec<CapabilityId>,
+    /// Require proof for these capabilities from every member, in addition to support.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<CapabilityId>>")]
+    pub required_proven: Vec<CapabilityId>,
     #[schemars(with = "Option<Via<RetentionClass>>")]
     pub retention: Option<RetentionClass>,
     /// Full edited template policy; evaluated together with the explicit constraints above.
@@ -244,6 +248,10 @@ pub struct SpaceUpdateRequest {
     pub retention: Option<RetentionClass>,
     #[schemars(with = "Option<Vec<Via<CapabilityId>>>")]
     pub required_capabilities: Option<Vec<CapabilityId>>,
+    /// Require proof for these capabilities from every member, in addition to support.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<CapabilityId>>")]
+    pub required_proven: Vec<CapabilityId>,
     #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]
     pub policy: Option<rtk_policy::TemplatePolicy>,
     pub profile: Option<CryptoProfile>,
@@ -335,6 +343,9 @@ pub enum DmRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AttachmentInput {
+    /// Additional absolute deadline for a message attachment (§8.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
     pub name: String,
     pub media_type: String,
     pub source: AttachmentSource,
@@ -601,6 +612,11 @@ pub struct SendResult {
 /// Attachment metadata; content is read by message reference and index.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AttachmentInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+    /// This endpoint has erased the key. No assertion about any other copy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub erased: bool,
     pub index: u32,
     pub name: String,
     pub media_type: String,
@@ -1005,6 +1021,9 @@ pub struct BurnRequest {
 /// the latest.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BurnResult {
+    /// The message's disclosure ledger and limits of deletion, when readable here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disclosures: Option<rtk_labels::ux::DisclosureAnswer>,
     #[schemars(with = "Via<Generation>")]
     pub generation: Generation,
     #[schemars(with = "Via<Seq>")]

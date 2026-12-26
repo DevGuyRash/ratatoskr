@@ -84,7 +84,7 @@ pub fn operator_statement(config: &OperatorConfig) -> OperatorStatement {
         at_rest_encryption: config.at_rest_encryption.clone(),
         backup_retention_ms: config
             .backup_retention_days
-            .map(|days| days.saturating_mul(86_400_000)),
+            .and_then(|days| days.checked_mul(86_400_000)),
         legal_demand_policy: config.legal_demand_policy.clone(),
         transparency_report_cadence: config.transparency_report_cadence.clone(),
         gateway_configs: config.gateway_configs.clone(),

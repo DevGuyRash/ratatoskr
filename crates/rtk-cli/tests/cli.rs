@@ -119,22 +119,28 @@ fn missing_api_token_matches_mcp_policy_denial() {
 #[test]
 fn rehearsal_reports_all_102_passes_for_every_requested_seed() {
     let home = tempfile::tempdir().unwrap();
-    let run = |scenario: &str, seeds: &str| {
+    let run = |scenario: &str, seeds: &str, json: bool| {
         Command::new(env!("CARGO_BIN_EXE_rtk"))
             .arg("--state-dir")
             .arg(home.path())
-            .args([
-                "--json",
-                "rehearse",
-                "--scenario",
-                scenario,
-                "--seeds",
-                seeds,
-            ])
+            .args(json.then_some("--json"))
+            .args(["rehearse", "--scenario", scenario, "--seeds", seeds])
             .output()
             .unwrap()
     };
-    let output = run("all", "3");
+    let output = run("all", "3", true);
+    let scope = String::from_utf8_lossy(&output.stderr);
+    for limit in [
+        "SQLite",
+        "takeover and restore",
+        "PostgreSQL",
+        "live federation",
+        "native platform",
+        "R0/R1/R2",
+        "pseudo-terminal",
+    ] {
+        assert!(scope.contains(limit), "{scope}");
+    }
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(output.status.success(), "{value}");
     let result = &value["reply"]["result"];
@@ -152,7 +158,10 @@ fn rehearsal_reports_all_102_passes_for_every_requested_seed() {
                 .eq(rtk_harness::scenario_registry().iter().copied())
         );
     }
-    let unknown = run("H-UNKNOWN-1", "1");
+    let human = run("H-RCH-1", "1", false);
+    assert!(human.status.success());
+    assert!(String::from_utf8_lossy(&human.stdout).contains("selected catalogue checks"));
+    let unknown = run("H-UNKNOWN-1", "1", true);
     assert!(!unknown.status.success());
     let value: serde_json::Value = serde_json::from_slice(&unknown.stdout).unwrap();
     assert_eq!(value["reply"]["outcome"], "not-found");

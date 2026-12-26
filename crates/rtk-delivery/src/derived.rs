@@ -33,6 +33,10 @@ pub struct SummaryContent {
 /// Attachment metadata, without its key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<rtk_types::Timestamp>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub erased: bool,
     pub name: String,
     pub media_type: String,
     pub size: u64,
@@ -42,6 +46,8 @@ impl AttachmentInfo {
     /// What `value` is, without the key that opens it.
     pub fn of(value: &Attachment) -> Self {
         Self {
+            expires_at: value.expires_at,
+            erased: value.erased(),
             name: value.name.clone(),
             media_type: value.media_type.clone(),
             size: value.size,

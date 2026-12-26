@@ -91,7 +91,7 @@ pub(crate) struct Shared<P, J> {
     pub(crate) offer: rtk_proto::CapabilityOffer,
     pub(crate) secret_revocations: Option<Arc<dyn crate::router::SecretRevocations>>,
     /// An operator-installed policy over message headers (§16.1).
-    pub(crate) metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
+    pub(crate) metadata: Option<crate::metadata::Policies>,
     /// Who moderates transparent spaces for the operator (§13.1).
     pub(crate) moderators: std::collections::BTreeSet<PrincipalId>,
 }

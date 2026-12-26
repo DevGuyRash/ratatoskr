@@ -107,6 +107,8 @@ struct RawConfig {
     install: InstallType,
     socket_directory: Option<PathBuf>,
     broker_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    required_proven_broker: BTreeSet<rtk_types::CapabilityId>,
     credentials: BTreeMap<String, SecretHandleId>,
     bounds: BTreeMap<Param, String>,
     #[serde(deserialize_with = "operational_settings")]
@@ -748,6 +750,11 @@ impl DaemonConfig {
         &self.0.webhooks
     }
     pub fn validate(&self) -> Result<()> {
+        // All daemon routes use the standard connector. Refuse before startup or
+        // atomic replacement rather than run a session under a weaker policy.
+        rtk_proto::check_unattested(&self.0.required_proven_broker).map_err(|e| {
+            Error::refused(rtk_types::HasOutcome::outcome(&e), "broker build evidence")
+        })?;
         self.0.loopback.validate()?;
         if self.0.webhooks.internal.len() > 128 || self.0.webhooks.ca.len() > 8 {
             return Err(Error::malformed("webhook configuration bound"));
@@ -1081,9 +1088,41 @@ impl ConfigStore {
     /// Without a published artifact return only the running identity and obligations.
     /// Empty status sets and no signature mean no evidence, including for implementation.
     pub async fn evidence(&self, state_dir: &Path) -> Result<rtk_labels::EvidenceManifest> {
-        if let Some(verified) = self.verified_evidence(state_dir).await? {
-            return Ok(verified.manifest().clone());
-        }
+        Ok(self.evidence_for(state_dir, Vec::new()).await?.manifest)
+    }
+
+    pub(crate) async fn evidence_for(
+        &self,
+        state_dir: &Path,
+        engines: Vec<(&'static str, rtk_wasm::Runtime)>,
+    ) -> Result<rtk_api::dto::EvidenceResult> {
+        let verified = self.verified_evidence(state_dir).await?;
+        let manifest = match &verified {
+            Some(verified) => verified.manifest().clone(),
+            None => self.missing_evidence().await?,
+        };
+        let extension_runtimes = engines
+            .into_iter()
+            .map(|(capability, engine)| {
+                let runtime = engine.name();
+                let label = rtk_labels::evidence::results::extension_runtime_label(
+                    verified.as_ref(),
+                    runtime,
+                );
+                rtk_api::dto::ExtensionRuntimeEvidence {
+                    capability: capability.into(),
+                    runtime: runtime.into(),
+                    evidence: label.into(),
+                }
+            })
+            .collect();
+        Ok(rtk_api::dto::EvidenceResult {
+            manifest,
+            extension_runtimes,
+        })
+    }
+
+    async fn missing_evidence(&self) -> Result<rtk_labels::EvidenceManifest> {
         let build = self
             .pool
             .submit(Self::running_hash)

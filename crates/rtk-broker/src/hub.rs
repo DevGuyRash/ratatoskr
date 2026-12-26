@@ -106,6 +106,8 @@ impl LiveItem {
 /// What a session's live channel carries.
 #[derive(Debug)]
 pub(crate) enum Live {
+    /// Wake the receiver to service a subscription flagged for cursor delivery.
+    CatchUp,
     /// A committed item of a subscribed space.
     Item(Arc<LiveItem>),
     /// A frame addressed to this device (forwarded receipts and denials).
@@ -121,6 +123,14 @@ pub(crate) struct Subscriber {
 }
 
 impl Subscriber {
+    pub(crate) fn cursor(&self) -> bool {
+        if !self.lagged.swap(true, Ordering::AcqRel) {
+            // A full channel already wakes the receiver.
+            let _ = self.tx.try_send(Live::CatchUp);
+        }
+        !self.tx.is_closed()
+    }
+
     /// Offer an item; a full channel marks the subscription lagging (it catches up by cursor)
     /// and a closed one reports that the session is gone.
     pub(crate) fn offer(&self, item: &Arc<LiveItem>) -> bool {

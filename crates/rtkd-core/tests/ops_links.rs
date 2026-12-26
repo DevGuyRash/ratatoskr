@@ -235,6 +235,18 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].link, created.link);
 
+    let indicator = completed(
+        api.call::<ops::SpaceInventory>(&SpaceRequest { space })
+            .await,
+    )
+    .exported_objects;
+    assert!(indicator.contains("1 live sealed link"));
+    assert!(indicator.contains(&created.link.to_string()));
+    assert!(indicator.contains("holders of link"));
+    assert!(indicator.contains(&expiry.rfc3339()));
+    assert!(!indicator.contains(text));
+    assert!(!indicator.contains('#'));
+
     let revoked = completed(
         api.call::<ops::LinkRevoke>(&LinkRevokeRequest {
             link: created.link,
@@ -254,6 +266,13 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
             .await,
     );
     assert!(view.revoked);
+    let indicator = completed(
+        api.call::<ops::SpaceInventory>(&SpaceRequest { space })
+            .await,
+    )
+    .exported_objects;
+    assert!(!indicator.contains(&created.link.to_string()));
+    assert!(!indicator.contains("1 live sealed link"));
     api.close().await;
     server.shutdown().await;
 }
@@ -266,6 +285,7 @@ async fn a_paste_is_a_declared_ledgered_link_of_a_note_and_burns_after_one_read(
     let request = PasteRequest {
         passphrase_transfer: None,
         content: AttachmentInput {
+            expires_at: None,
             name: "note.bin".into(),
             media_type: "application/octet-stream".into(),
             source: AttachmentSource::Inline {
@@ -321,6 +341,7 @@ async fn a_paste_is_a_declared_ledgered_link_of_a_note_and_burns_after_one_read(
         api.call::<ops::Paste>(&PasteRequest {
             passphrase_transfer: Some(pass),
             content: AttachmentInput {
+                expires_at: None,
                 name: "secret.txt".into(),
                 media_type: "text/plain".into(),
                 source: AttachmentSource::Inline {
@@ -690,6 +711,7 @@ async fn an_l3_link_is_handed_to_its_gateway_through_the_local_api() {
         confidentiality: policy.confidentiality,
         discoverability: policy.discoverability,
         required_capabilities: vec![],
+        required_proven: Vec::new(),
         retention: None,
         policy: Some(policy),
         profile: Default::default(),

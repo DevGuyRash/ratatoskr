@@ -132,7 +132,9 @@ pub(crate) enum Command {
         message: SendMessage,
         /// A parent sequenced by another broker, already proven.
         parent: Option<ParentAncestry>,
-        reply: oneshot::Sender<BrokerResult<SendAccepted>>,
+        /// None checks the submission and returns only a prior receipt.
+        decision: Option<crate::metadata::Decision>,
+        reply: oneshot::Sender<BrokerResult<Option<SendAccepted>>>,
     },
     /// What `caller`, or anyone, may read of a transparent space here.
     Reading {
@@ -283,6 +285,8 @@ pub(crate) struct Subscribed {
 #[derive(Clone)]
 pub(crate) struct SpaceHandle {
     tx: mpsc::Sender<Command>,
+    /// At most one evaluation through acceptance per covered space.
+    pub(crate) evaluation: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl SpaceHandle {
@@ -351,7 +355,10 @@ where
         return handle.clone();
     }
     let (tx, rx) = mpsc::channel(shared.limits.space_mailbox);
-    let handle = SpaceHandle { tx };
+    let handle = SpaceHandle {
+        tx,
+        evaluation: Default::default(),
+    };
     spaces.insert(space, handle.clone());
     let shared_task = shared.clone();
     shared.tracker.spawn(async move {
@@ -539,7 +546,8 @@ fn refuse(command: Command, error: BrokerError) {
         Command::Session { command, .. } => refuse(*command, error),
         Command::IdentityMembership { reply, .. } => drop(reply.send(Err(error))),
         Command::Create { reply, .. } => drop(reply.send(Err(error))),
-        Command::Send { reply, .. } | Command::Commit { reply, .. } => drop(reply.send(Err(error))),
+        Command::Send { reply, .. } => drop(reply.send(Err(error))),
+        Command::Commit { reply, .. } => drop(reply.send(Err(error))),
         Command::Reading { reply, .. } => drop(reply.send(Err(error))),
         Command::ModeratePost { reply, .. } => drop(reply.send(Err(error))),
         Command::Exists { reply } => drop(reply.send(Err(error))),
@@ -1306,9 +1314,10 @@ where
                 caller,
                 message,
                 parent,
+                decision,
                 reply,
             } => {
-                let result = self.send(caller, message, parent).await;
+                let result = self.send(caller, message, parent, decision).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
@@ -1967,7 +1976,8 @@ where
         caller: Caller,
         message: SendMessage,
         proven_parent: Option<ParentAncestry>,
-    ) -> BrokerResult<SendAccepted> {
+        decision: Option<crate::metadata::Decision>,
+    ) -> BrokerResult<Option<SendAccepted>> {
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
         let shared = self.shared.clone();
@@ -1976,20 +1986,6 @@ where
         let now = self.now();
         let mut retention_next = self.retention_deadline(&header, now)?;
         let (epoch, body) = self.read_content(&caller, &message).await?;
-        // An operator-installed policy sees the public header and nothing else (§16.1). It runs
-        // before the transaction opens, on the compute pool, so that a slow policy never holds
-        // the store's writer. It judges every submission, including the retry of one the broker
-        // already accepted; the policy is the operator's and changes only when they change it.
-        if let Some(extension) = shared.metadata.clone() {
-            let public = header.clone();
-            run_compute(&shared, move || {
-                extension.admit(&public).map_err(BrokerError::refused)
-            })
-            .await?;
-        }
-        let mut txn = self.begin(lease).await?;
-        let state = self.sync(&mut txn).await?;
-        self.member(&caller)?;
         let key = SendKey {
             sender_device: caller.device,
             space: self.space,
@@ -1997,13 +1993,24 @@ where
             idempotency_key: header.idempotency_key,
         };
         let dedup = send_dedup_key(&key)?;
+        let mut txn = self.begin(lease).await?;
+        let state = self.sync(&mut txn).await?;
+        self.member(&caller)?;
         if let Some(prior) = txn.get_dedup(dedup).await? {
             drop(txn);
             let prior: Acceptance = decode(&prior)?;
             if prior.header_digest != digest {
                 return Err(BrokerError::refused(Outcome::HeaderMismatch));
             }
-            return self.accepted(prior.seq, true).await;
+            return self.accepted(prior.seq, true).await.map(Some);
+        }
+        let Some(policy_decision) = decision else {
+            // Release both the actor and its writer while the caller runs
+            // the guest. The commit pass repeats all checks under the fence.
+            return Ok(None);
+        };
+        if let Some(limit) = policy_decision.per_minute {
+            crate::metadata::debit(&mut txn, caller.principal, now, limit).await?;
         }
         // A downgrade cannot turn a lost acceptance into a definite refusal.
         if header.effect_class == Some(EffectClass::E1) || header.budget_claim.is_some() {
@@ -2118,7 +2125,14 @@ where
         }
         self.check_dispatch_consent(&caller, &header, now).await?;
         let (grants, wake) = self
-            .grant_wakes(&caller, &header, &role_rights, state.next_seq, now)
+            .grant_wakes(
+                &caller,
+                &header,
+                &role_rights,
+                state.next_seq,
+                now,
+                policy_decision.wake_ceiling.unwrap_or(WakeLevel::Interrupt),
+            )
             .await?;
         let request = SendRequest {
             sender_device: caller.device,
@@ -2130,12 +2144,12 @@ where
             header_digest: digest,
         };
         let mut machine = self.machine(lease, state.next_seq)?;
-        let decision = self.accept(&machine, now, &request)?;
-        let acceptance = match decision {
+        let sequencer_decision = self.accept(&machine, now, &request)?;
+        let acceptance = match sequencer_decision {
             SequencerDecision::Accepted(acceptance) => acceptance,
             SequencerDecision::Deduplicated(prior) => {
                 drop(txn);
-                return self.accepted(prior.seq, true).await;
+                return self.accepted(prior.seq, true).await.map(Some);
             }
             SequencerDecision::Overloaded { retry_after, .. } => {
                 return Err(BrokerError::Overloaded { retry_after });
@@ -2224,7 +2238,7 @@ where
         txn.put_dedup(dedup, encode(&acceptance)?).await?;
         self.queue_pointers(&mut txn, &record, acceptance.seq, caller.device)
             .await?;
-        machine.commit(request, &decision)?;
+        machine.commit(request, &sequencer_decision)?;
         rtk_env::failpoint!("broker.before_send_commit")
             .map_err(|_| BrokerError::refused(Outcome::Failed))?;
         if let Err(error) = txn.commit().await {
@@ -2257,8 +2271,14 @@ where
         });
         self.ping_offline(&record, now);
         let reply = self.accepted_from(acceptance.seq, lease.generation, &record, false);
-        self.publish(acceptance.seq, lease.generation, record).await;
-        reply
+        self.route(
+            acceptance.seq,
+            lease.generation,
+            record,
+            policy_decision.cursor_unwoken,
+        )
+        .await;
+        reply.map(Some)
     }
 
     /// Read as much of a message's content as its form lets the broker read: the epoch it was
@@ -3079,6 +3099,7 @@ where
         role_rights: &BTreeSet<rtk_policy::Right>,
         next_seq: Seq,
         now: Timestamp,
+        ceiling: WakeLevel,
     ) -> BrokerResult<(BTreeMap<PrincipalId, WakeLevel>, Option<Outcome>)> {
         let request = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
         if request.wake_requested() == WakeLevel::None {
@@ -3116,6 +3137,8 @@ where
                 );
                 continue;
             }
+            // Apply the extension at the source of the ceiling. A joined
+            // wake must obey it just as a new grant does.
             let consent_ceiling = match self.shared.consent_filter(*target).await? {
                 Some(filter) => {
                     let world = self.consent_world(caller, header);
@@ -3124,7 +3147,8 @@ where
                         .unwrap_or(WakeLevel::None)
                 }
                 None => WakeLevel::Interrupt,
-            };
+            }
+            .min(ceiling);
             let quiet = self.shared.quiet_hours_ceiling(*target, now).await?;
             let grant = grant_wake(WakeGrantInput {
                 now,
@@ -3904,7 +3928,6 @@ where
         if receipts.iter().any(|signed| matches!(signed.statement.subject(), ReceiptSubject::Message(reference) if reference.seq >= state.next_seq)) {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
-        let mut observations = Vec::new();
         let mut delivered_through: Option<Seq> = None;
         let mut acknowledged = false;
         let mut reported: BTreeMap<DeviceId, Vec<Report>> = BTreeMap::new();
@@ -3926,19 +3949,19 @@ where
                     .await?;
                 }
                 if signed.statement.kind() == ReceiptKind::DeliveredToEndpoint && device != sender {
-                    use rtk_retention::audit::{AuditEvent, AuditKind, AuditSubject};
-                    observations.push((
-                        rtk_proto::tagged_digest(
-                            "ratatoskr.audit.delivered",
-                            &(reference, device),
-                        )?,
-                        AuditEvent {
-                            kind: AuditKind::Delivered,
-                            subject: AuditSubject::Message(*reference),
-                            actor: Some(device),
+                    let seen =
+                        rtk_proto::DedupKey(crate::audit::delivery_source(*reference, device)?);
+                    if txn.get(StateTable::Registers, seen).await?.is_none() {
+                        rtk_store::audit::Observation {
+                            action: rtk_store::audit::Action::Delivered(*reference),
+                            actor: device,
                             at: now,
-                        },
-                    ));
+                            generation: lease.generation,
+                        }
+                        .record(&mut txn)
+                        .await?;
+                        txn.put(StateTable::Registers, seen, vec![1]).await?;
+                    }
                 }
                 let reports = reported.entry(sender).or_default();
                 reports.push(signed.clone().into());
@@ -4011,7 +4034,6 @@ where
         if acknowledged {
             self.retention_next = Some(now);
         }
-        crate::audit::observed(&self.shared, space, lease.generation, observations).await?;
         for (sender, reports) in reported {
             for report in reports {
                 if let Report::Receipt(receipt) = report {
@@ -5192,33 +5214,7 @@ where
             let Some(recipient) = recipient else {
                 return Err(BrokerError::refused(Outcome::Malformed));
             };
-            let decision = || async {
-                use rtk_retention::audit::{AuditEvent, AuditKind, AuditSubject};
-                let source = rtk_proto::tagged_digest(
-                    "ratatoskr.audit.join-decision",
-                    &(self.space, request, recipient),
-                )?;
-                crate::audit::observed(
-                    &self.shared,
-                    self.space,
-                    lease.generation,
-                    vec![(
-                        source,
-                        AuditEvent {
-                            kind: AuditKind::JoinRequestDecided,
-                            subject: AuditSubject::Principal(recipient),
-                            actor: Some(caller.device),
-                            at: now,
-                        },
-                    )],
-                )
-                .await
-            };
             if value.handoffs.get(&caller.device) == Some(&(recipient, response.clone())) {
-                if !value.readmission && value.approver_device == Some(caller.device) {
-                    drop(txn);
-                    decision().await?;
-                }
                 return Ok(Accepted {
                     seq: None,
                     data: None,
@@ -5306,10 +5302,17 @@ where
             txn.put(StateTable::Registers, key, encode(&value)?).await?;
             txn.put(StateTable::Registers, index_key, encode(&active)?)
                 .await?;
-            txn.commit().await?;
             if deciding {
-                decision().await?;
+                rtk_store::audit::Observation {
+                    action: rtk_store::audit::Action::JoinDecision(request, recipient),
+                    actor: caller.device,
+                    at: now,
+                    generation: lease.generation,
+                }
+                .record(&mut txn)
+                .await?;
             }
+            txn.commit().await?;
             return Ok(Accepted {
                 seq: None,
                 data: None,
@@ -5853,7 +5856,18 @@ where
     /// Hand a committed item to the fan-out (bounded; the sequencer machine's schedule keeps the
     /// backlog under the queue limit, so this waits only briefly).
     async fn publish(&mut self, seq: Seq, generation: Generation, record: LogRecord) {
+        self.route(seq, generation, record, false).await;
+    }
+
+    async fn route(
+        &mut self,
+        seq: Seq,
+        generation: Generation,
+        record: LogRecord,
+        cursor_unwoken: bool,
+    ) {
         let item = Committed {
+            cursor_unwoken,
             seq,
             generation,
             burns: self.burns.count(),
@@ -5927,6 +5941,7 @@ pub(crate) enum Fanout {
 
 /// A committed item awaiting fan-out.
 pub(crate) struct Committed {
+    cursor_unwoken: bool,
     seq: Seq,
     generation: Generation,
     /// The space's burn count at the commit.
@@ -5962,6 +5977,7 @@ async fn fanout_task<P, J>(
                 // A slow fan-out (tests slow it here) backs accepted messages up against the
                 // space's queue limit, past which senders get `overloaded` (§15.2).
                 let _ = rtk_env::failpoint!("broker.before_fanout");
+                let cursor_unwoken = committed.cursor_unwoken;
                 let item = match sign_item(&shared, space, *committed).await {
                     Ok(item) => Arc::new(item),
                     Err(error) => {
@@ -5975,7 +5991,13 @@ async fn fanout_task<P, J>(
                         continue;
                     }
                 };
-                subscribers.retain(|_, (_, subscriber)| subscriber.offer(&item));
+                subscribers.retain(|_, (recipient, subscriber)| {
+                    if cursor_unwoken && matches!(item.record.as_ref(), LogRecord::Message(m) if !m.grants.contains_key(&recipient.principal)) {
+                        subscriber.cursor()
+                    } else {
+                        subscriber.offer(&item)
+                    }
+                });
                 drained.fetch_add(1, Ordering::AcqRel);
             }
         }

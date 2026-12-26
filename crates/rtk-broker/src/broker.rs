@@ -493,7 +493,10 @@ where
             enrollment: self.enrollment,
             enrollment_relay: Default::default(),
             secret_revocations: self.secret_revocations,
-            metadata: self.metadata,
+            metadata: self
+                .metadata
+                .map(crate::metadata::Policies::new)
+                .transpose()?,
             moderators: self.moderators,
             journals,
             keys: Arc::new(self.keys),
@@ -794,6 +797,14 @@ where
     /// describe decisions inside transactions, including those later rolled back.
     pub fn trace_decisions(&self, sink: Arc<dyn rtk_env::TraceSink>) -> bool {
         self.shared.trace.set(sink).is_ok()
+    }
+
+    /// Whether the hosted webhook pool is cooling down this registration (§15.3).
+    pub fn webhook_breaker_open(&self, id: rtk_types::RegistrationId) -> bool {
+        self.shared
+            .member_hooks
+            .workers()
+            .breaker_open(id, self.shared.now())
     }
 
     /// The trusted hosted-service interface for durable lifecycle changes and replay.

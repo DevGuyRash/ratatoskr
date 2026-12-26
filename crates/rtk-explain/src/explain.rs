@@ -305,6 +305,7 @@ pub struct RequestReport {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct MessageReport {
+    pub disclosures: rtk_labels::ux::DisclosureAnswer,
     pub message: MessageRef,
     pub kind: Kind,
     pub burn: rtk_proto::HeaderBurnClass,
@@ -747,6 +748,7 @@ impl DisclosureReport {
 #[derive(Clone, Debug, Serialize)]
 pub struct BoundReport {
     /// Per readable space, whether the requested bound holds. None means unobserved.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub observations: BTreeMap<SpaceId, Option<bool>>,
     pub parameter: Option<Param>,
     pub guarantees: Vec<Result<rtk_labels::GuaranteeView, Outcome>>,

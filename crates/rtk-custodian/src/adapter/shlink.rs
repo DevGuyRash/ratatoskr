@@ -290,7 +290,7 @@ struct Meta {
 }
 
 /// Whether the name that was asked for certainly has another destination now. The answer says only
-/// that: the other destination stays here. With redirect rules nothing is certain.
+/// that: the other destination stays here. Without one, or with redirect rules, nothing is certain.
 fn leads_elsewhere(bytes: &[u8], origin: &Origin, slug: &str, long: &str) -> Result<bool> {
     // Whoever changed the destination may have dropped the expiry and the visit limit too.
     #[derive(Deserialize)]
@@ -305,7 +305,10 @@ fn leads_elsewhere(bytes: &[u8], origin: &Origin, slug: &str, long: &str) -> Res
     Ok(leads.short_code == slug
         && leads.short_url == format!("{}/{slug}", origin.as_str())
         && !leads.has_redirect_rules
-        && leads.long_url != long)
+        && leads.long_url != long
+        && leads.long_url.parse::<http::Uri>().is_ok_and(|other| {
+            matches!(other.scheme_str(), Some("http" | "https")) && other.host().is_some()
+        }))
 }
 
 fn checked_response(

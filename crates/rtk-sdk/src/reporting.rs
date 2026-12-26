@@ -820,6 +820,9 @@ impl ExternalSystem for ReportSystem {
                         .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
                     crate::receive::check_opening(ctx.tx, &held, bytes)?
                 };
+                if body.has_timed_attachments() {
+                    return Err(Outcome::PolicyDenied.into());
+                }
                 let recipient = &recipient.statement;
                 let policy = ReportPolicy {
                     enabled: true,

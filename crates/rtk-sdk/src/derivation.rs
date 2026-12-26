@@ -1253,7 +1253,7 @@ fn prepare(
             return Err(Outcome::PolicyDenied.into());
         }
         // Blob adapters re-key attachments before composition; never copy their space keys.
-        if !with_attachments && !body.attachments.is_empty() {
+        if body.has_timed_attachments() || (!with_attachments && !body.attachments.is_empty()) {
             return Err(Outcome::CapabilityAbsent.into());
         }
         attachment_count += body.attachments.len();

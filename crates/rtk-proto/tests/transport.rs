@@ -62,6 +62,7 @@ fn the_memory_transport_carries_encoded_frames_both_ways() {
         assert_eq!(got.open::<CursorRead>().unwrap(), read);
 
         let end = CursorEnd {
+            e1_available: None,
             space: space(),
             through: Seq(12),
         };
