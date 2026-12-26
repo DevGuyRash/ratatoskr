@@ -1970,12 +1970,12 @@ where
             }
             return self.accepted(prior.seq, true).await.map(Some);
         }
-        let Some(decision) = decision else {
+        let Some(policy_decision) = decision else {
             // Release both the actor and its writer while the caller runs
             // the guest. The commit pass repeats all checks under the fence.
             return Ok(None);
         };
-        if let Some(limit) = decision.per_minute {
+        if let Some(limit) = policy_decision.per_minute {
             crate::metadata::debit(&mut txn, caller.principal, now, limit).await?;
         }
         // A downgrade cannot turn a lost acceptance into a definite refusal.
@@ -2089,7 +2089,7 @@ where
                 &role_rights,
                 state.next_seq,
                 now,
-                decision.wake_ceiling.unwrap_or(WakeLevel::Interrupt),
+                policy_decision.wake_ceiling.unwrap_or(WakeLevel::Interrupt),
             )
             .await?;
         let request = SendRequest {
@@ -2102,8 +2102,8 @@ where
             header_digest: digest,
         };
         let mut machine = self.machine(lease, state.next_seq)?;
-        let decision = machine.accept(now, request.clone())?;
-        let acceptance = match decision {
+        let sequencer_decision = machine.accept(now, request.clone())?;
+        let acceptance = match sequencer_decision {
             SequencerDecision::Accepted(acceptance) => acceptance,
             SequencerDecision::Deduplicated(prior) => {
                 drop(txn);
@@ -2196,7 +2196,7 @@ where
         txn.put_dedup(dedup, encode(&acceptance)?).await?;
         self.queue_pointers(&mut txn, &record, acceptance.seq, caller.device)
             .await?;
-        machine.commit(request, &decision)?;
+        machine.commit(request, &sequencer_decision)?;
         rtk_env::failpoint!("broker.before_send_commit")
             .map_err(|_| BrokerError::refused(Outcome::Failed))?;
         if let Err(error) = txn.commit().await {
@@ -2233,7 +2233,7 @@ where
             acceptance.seq,
             lease.generation,
             record,
-            decision.cursor_unwoken,
+            policy_decision.cursor_unwoken,
         )
         .await;
         reply.map(Some)
