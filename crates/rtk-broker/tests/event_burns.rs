@@ -15,6 +15,7 @@ use rtk_types::{
 use std::sync::Arc;
 
 on_both! {
+    editors_cannot_extend_a_projected_right => editor;
     publication_rechecks_an_already_closed_request => resume_request;
     deletions_wait_for_the_sealed_hold_across_role_publication => hold;
     a_raise_without_publication_still_expires_and_withholds => abandoned;
@@ -709,4 +710,106 @@ async fn resume_request(env: Env) {
             window_end: None,
         }
     );
+}
+
+async fn editor(env: Env) {
+    use rtk_broker::policy::Departure;
+    use rtk_broker::wire::{AuthorityAck, PolicyChange};
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut editor = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut reader = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut editor, &mut reader]).await;
+    let until = clock_now(&clock).saturating_add(DurationMs::from_secs(20));
+    let burn = rtk_policy::Right::new("burn").unwrap();
+    let edit = rtk_policy::Right::new("role:edit").unwrap();
+    let grants = Departure {
+        conferred: [burn.clone(), edit].into(),
+        ..Default::default()
+    };
+    let mut base = rtk_broker::SpacePolicy::new_private(id.principal)
+        .with_departures(&[(editor.id.principal, grants.clone())].into());
+    base.generation = Generation(2);
+    base.expires
+        .insert(editor.id.principal, [(burn.clone(), until)].into());
+    open_or_refusal::<AuthorityAck>(
+        &owner
+            .call(&PolicyChange {
+                space,
+                policy: base.clone(),
+            })
+            .await,
+    )
+    .unwrap();
+    let mut policy = base.with_departures(
+        &[
+            (editor.id.principal, grants),
+            (
+                reader.id.principal,
+                Departure {
+                    conferred: [burn.clone()].into(),
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into(),
+    );
+    policy.generation = Generation(3);
+    policy.expires = base.expires;
+    assert_eq!(
+        refused(
+            &editor
+                .call(&PolicyChange {
+                    space,
+                    policy: policy.clone()
+                })
+                .await
+        ),
+        Outcome::PolicyDenied
+    );
+    policy
+        .expires
+        .insert(reader.id.principal, [(burn.clone(), until)].into());
+    open_or_refusal::<AuthorityAck>(
+        &editor
+            .call(&PolicyChange {
+                space,
+                policy: policy.clone(),
+            })
+            .await,
+    )
+    .unwrap();
+    policy.generation = Generation(4);
+    policy.expires.remove(&reader.id.principal);
+    assert_eq!(
+        refused(
+            &editor
+                .call(&PolicyChange {
+                    space,
+                    policy: policy.clone()
+                })
+                .await
+        ),
+        Outcome::PolicyDenied
+    );
+    clock.set(until);
+    policy.expires.insert(
+        reader.id.principal,
+        [(burn, until.saturating_add(DurationMs::from_secs(1)))].into(),
+    );
+    assert_eq!(
+        refused(&editor.call(&PolicyChange { space, policy }).await),
+        Outcome::PolicyDenied
+    );
+    owner.close().await;
+    editor.close().await;
+    reader.close().await;
+    broker.stop().await;
 }
