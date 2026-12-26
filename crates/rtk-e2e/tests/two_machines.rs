@@ -741,10 +741,8 @@ fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
     assert!(restored, "{said}");
     let elsewhere = Server {
         machine: Machine {
-            disk: tempfile::tempdir().unwrap(),
             state: PathBuf::from(path("new")).join("operator"),
-            id: None,
-            partners: false,
+            ..Machine::new()
         },
         directory: path("new").into(),
         fingerprint: server.fingerprint.clone(),
