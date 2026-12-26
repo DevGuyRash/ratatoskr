@@ -1532,16 +1532,20 @@ pub(crate) struct SpaceState {
     /// ([`Self::stamp`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) last_at: Option<Timestamp>,
-    /// Higher floor ordered by a signed control, until its envelope is published (§8.3).
+    /// Latest signed raise position and the highest unpublished floor (§8.3).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) pending_floor: Option<(rtk_types::Generation, rtk_types::DurationMs)>,
+    pub(crate) pending_floor: Option<(rtk_types::Seq, rtk_types::DurationMs)>,
 }
 
 impl SpaceState {
+    pub(crate) fn time(&self, now: Timestamp) -> Timestamp {
+        self.last_at.map_or(now, |last| last.max(now))
+    }
+
     /// The time of the next item, sequenced at `now`: a clock that was set back, or another broker's
     /// that runs behind, must not date it before the one it follows.
     pub(crate) fn stamp(&mut self, now: Timestamp) -> Timestamp {
-        let at = self.last_at.map_or(now, |last| last.max(now));
+        let at = self.time(now);
         self.last_at = Some(at);
         at
     }
@@ -1565,7 +1569,7 @@ impl<'de> Deserialize<'de> for SpaceState {
             wake_seq: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
             #[serde(default)]
             pending_floor:
-                crate::wire::compat::Newer<Option<(rtk_types::Generation, rtk_types::DurationMs)>>,
+                crate::wire::compat::Newer<Option<(rtk_types::Seq, rtk_types::DurationMs)>>,
         }
         let fields: Fields = crate::wire::compat::fields(deserializer)?;
         Ok(Self {
@@ -1675,10 +1679,12 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 store_encode(&(*generation, retention))?,
             )
             .await?;
-            // A changed envelope invalidates the derived schedule, including on replay.
-            tx.delete_sequenced(
+            // A changed envelope must re-evaluate already fired events too. Persist
+            // the scan obligation with the publication so a restart cannot lose it.
+            tx.put_sequenced(
                 StateTable::Registers,
                 crate::retention_policy::deadline_key(),
+                store_encode(&Some(Timestamp::UNIX_EPOCH))?,
             )
             .await?;
         }
@@ -1771,6 +1777,21 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 crate::closure::apply(tx, *space, record).await
             }
             AuthorityEvent::Burn(notice) => {
+                if let Some(proof) = &data.burn_proof
+                    && let Some(bytes) = tx
+                        .get_sequenced(StateTable::Registers, space_state_key())
+                        .await?
+                {
+                    let mut state: SpaceState =
+                        rtk_codec::from_slice(&bytes).map_err(store_invalid)?;
+                    state.stamp(proof.0.statement.time);
+                    tx.put_sequenced(
+                        StateTable::Registers,
+                        space_state_key(),
+                        store_encode(&state)?,
+                    )
+                    .await?;
+                }
                 tx.burn_ciphertext(notice.seq).await?;
                 crate::posts::burned(tx, notice.seq).await?;
                 tx.put(burn_key(notice.seq), store_encode(notice)?).await
@@ -1799,6 +1820,9 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                     None => SpaceState::default(),
                 };
                 state.policy_generation = *generation;
+                if data.retention.is_some() {
+                    state.pending_floor = None;
+                }
                 crate::posts::policy_applied(tx, before.as_ref(), &policy, state.next_seq).await?;
                 tx.put_sequenced(
                     StateTable::Registers,

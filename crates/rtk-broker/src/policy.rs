@@ -263,14 +263,16 @@ impl SpacePolicy {
     /// Apply published deadlines at the time members will judge the action.
     pub fn rights_at(&self, principal: PrincipalId, at: Timestamp) -> BTreeSet<Right> {
         let mut held = self.rights_of(principal);
-        if let Some(ends) = self.expires.get(&principal) {
-            held.retain(|right| {
-                !ends
-                    .iter()
-                    .any(|(expired, end)| at >= *end && right.covers(expired))
-            });
-        }
+        held.retain(|right| self.end(principal, right).is_none_or(|end| at < end));
         held
+    }
+
+    fn end(&self, principal: PrincipalId, right: &Right) -> Option<Timestamp> {
+        self.expires
+            .get(&principal)?
+            .iter()
+            .filter_map(|(limited, end)| right.covers(limited).then_some(*end))
+            .min()
     }
 
     /// Whether a control of `principal` may have changed what members may do, or whom they may let in. Nobody else's can have,
@@ -357,11 +359,17 @@ impl SpacePolicy {
         policy
     }
 
-    /// Whether this policy differs from `current` only in departures a publisher holding `held` may
-    /// vouch for. The sealed roles that justify a departure are not visible here, so the publisher
-    /// adds only rights it holds itself. It may withdraw prior additions and tighten
-    /// wake ceilings (§11.3), but cannot take away assigned send or membership rights.
-    fn realigns(&self, current: &SpacePolicy, held: &BTreeSet<Right>) -> bool {
+    /// Editors may confer only rights they hold for at least as long, withdraw
+    /// earlier departures and tighten wake ceilings (§11.3, §12.2).
+    fn realigns(&self, current: &SpacePolicy, editor: PrincipalId, held: &BTreeSet<Right>) -> bool {
+        let may_confer = |recipient: PrincipalId, added: &Right| {
+            held.iter().any(|right| {
+                right.covers(added)
+                    && current.end(editor, right).is_none_or(|until| {
+                        self.end(recipient, added).is_some_and(|end| end <= until)
+                    })
+            })
+        };
         let assigned = current.assigned();
         let mut unchanged = assigned.clone();
         unchanged.generation = self.generation;
@@ -374,7 +382,7 @@ impl SpacePolicy {
                         .and_then(|e| e.get(right))
                         .is_some_and(|new| new <= end)
                         || !holds(&self.rights_of(*principal), right.as_str())
-                        || holds(held, right.as_str())
+                        || may_confer(*principal, right)
                 })
             })
             && self.expires.iter().all(|(principal, ends)| {
@@ -393,7 +401,7 @@ impl SpacePolicy {
                     let base = assigned.rights_of(*principal);
                     after
                         .difference(&before)
-                        .all(|added| held.iter().any(|right| right.covers(added)))
+                        .all(|added| may_confer(*principal, added))
                         && before.difference(&after).all(|gone| {
                             !base.contains(gone)
                                 || matches!(
@@ -509,7 +517,7 @@ impl SpacePolicy {
         }
         // An editor of named roles may bring the rights enforced here in line with them, and
         // change nothing else.
-        let realigns = holds(&held, rights::ROLE_EDIT) && self.realigns(current, &held);
+        let realigns = holds(&held, rights::ROLE_EDIT) && self.realigns(current, principal, &held);
         let lists = holds(&held, rights::LIST) && self.only_lists(current);
         if !holds(&held, rights::ADMIN) && !realigns && !lists {
             // Request/yield may update only the separately authenticated floor state,

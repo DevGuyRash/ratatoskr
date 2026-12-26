@@ -198,7 +198,7 @@ where
 pub(super) fn retention_envelope(
     header: &rtk_proto::PublicHeader,
     policy: Option<(Generation, rtk_types::RetentionClass)>,
-    pending: Option<(Generation, DurationMs)>,
+    pending: Option<(Seq, DurationMs)>,
 ) -> BrokerResult<Envelope> {
     let mut envelope = match policy {
         Some((generation, retention)) => Envelope {
@@ -211,11 +211,8 @@ pub(super) fn retention_envelope(
             generation: header.policy_generation,
         },
     };
-    // A role or listing change can advance the broker generation without
-    // publishing an envelope. Only a newer retention publication lifts this fence.
-    if let Some((generation, floor)) = pending
-        && policy.is_none_or(|(published, _)| published <= generation)
-    {
+    // A role or listing publication leaves the ordered floor in force.
+    if let Some((_, floor)) = pending {
         let hold = rtk_types::RetentionClass::new(floor, None)
             .ok_or(BrokerError::refused(Outcome::Malformed))?;
         envelope.retention = rtk_retention::policy::live_retention(hold, envelope.retention)
@@ -375,19 +372,20 @@ where
 
     /// A handoff checks only its requested rows; maintenance visits the full retained log.
     /// Both paths use the same sequenced burn decision and journal commit (PRD §8.5).
+    /// During delivery, return positions retained under a floor as headers only.
     pub(super) async fn expire_content(
         &mut self,
         targets: Option<BTreeSet<Seq>>,
-    ) -> BrokerResult<()> {
+    ) -> BrokerResult<BTreeSet<Seq>> {
+        let mut hidden = BTreeSet::new();
         if !self.exists() {
-            return Ok(());
+            return Ok(hidden);
         }
         let shared = self.shared.clone();
         let now = self.now();
-        let now = self.state.last_at.map_or(now, |last| last.max(now));
         let full_scan = targets.is_none();
         if full_scan && self.retention_next.is_none_or(|at| at > now) {
-            return Ok(());
+            return Ok(hidden);
         }
         self.retention_policy = shared
             .journals
@@ -503,7 +501,12 @@ where
                     (decision, _) => {
                         // A trigger that fired inside the floor deletes at the floor (§8.3).
                         let pending = match decision {
-                            BurnDecision::Hide { cause, .. } => Some(cause),
+                            BurnDecision::Hide { cause, .. } => {
+                                if !full_scan {
+                                    hidden.insert(item.seq);
+                                }
+                                Some(cause)
+                            }
                             _ => None,
                         };
                         let at = rtk_retention::policy::next_deadline(
@@ -583,6 +586,7 @@ where
                         move |tx| inputs.validate(tx),
                     )
                     .await?;
+                self.state.stamp(now);
                 self.burns.burn(item.seq);
             }
         }
@@ -606,6 +610,6 @@ where
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&self.space);
         }
-        Ok(())
+        Ok(hidden)
     }
 }

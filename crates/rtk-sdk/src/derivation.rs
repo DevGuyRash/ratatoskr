@@ -1845,7 +1845,7 @@ pub(crate) fn finish_item(ctx: &Ctx<'_>, arrival: MessageRef) -> Result<()> {
     let key = seq_key(arrival.space, arrival.seq);
     if let Some(copy) = ctx.tx.get::<MessageRef>(LATE, &key)? {
         ctx.tx.delete(LATE, &key)?;
-        crate::receive::burn_copy(ctx, copy.space, copy.seq)?;
+        crate::dispatch::retire_local(ctx, copy, crate::dispatch::LocalBurn::Source)?;
     }
     Ok(())
 }
@@ -1951,9 +1951,9 @@ pub(crate) fn burn_sources(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
             for (key, (from, copy)) in rows {
                 if from == original
                     && crate::receive::message(ctx.tx, copy.space, copy.seq)?
-                        .is_some_and(|m| m.has_content())
+                        .is_some_and(|m| m.has_content() && m.reference() == copy)
+                    && crate::dispatch::retire_one(ctx, copy, crate::dispatch::LocalBurn::Source)?
                 {
-                    crate::receive::burn_copy_only(ctx, copy.space, copy.seq)?;
                     ctx.tx.put(WORK, &seq_key(copy.space, copy.seq), &copy)?;
                 }
                 after = Some(key);

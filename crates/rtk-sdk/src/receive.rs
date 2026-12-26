@@ -1169,8 +1169,8 @@ enum Step {
 /// What processing one delivery produced.
 enum Processed {
     Done(DeliveryReport),
-    /// An addressed progress header with evidence of erasure. Its fence can
-    /// still be checked in log order, before the result that triggered the burn.
+    /// An addressed progress header without a body. Its fence can still be
+    /// checked in log order before the result that triggered the burn.
     RetiredProgress(DeliveryReport),
     Wait,
     WaitUntil(Timestamp),
@@ -1369,6 +1369,27 @@ fn buffer(
             if !existing.annotation().statement.same_item(statement) {
                 let first = existing.annotation().clone();
                 equivocation(ctx, &first, item.annotation())?;
+            } else if let (
+                Sequenced::Delivery {
+                    deliver: held,
+                    bundled: true,
+                    ..
+                },
+                Sequenced::Delivery {
+                    deliver: live,
+                    bundled: false,
+                    freshness: None,
+                },
+            ) = (&existing, item)
+                && held.mls.is_empty()
+                && live.mls.is_empty()
+                && live.header.statement.kind == rtk_types::Kind::Progress
+                && live.header.digest()? == statement.header_digest
+                && held.header.digest()? == statement.header_digest
+            {
+                // The sequencer itself has now withheld this exact progress
+                // item. Use its authenticated delivery, never a file's wake.
+                ctx.tx.put(kind::AHEAD, &key, item)?;
             } else if let (
                 Sequenced::Delivery { deliver: held, .. },
                 Sequenced::Delivery {
@@ -1814,7 +1835,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             }
             queue_report(ctx, &report)?;
             reports.push(report);
-            if live && let Some(join) = join {
+            if live && !retired_progress && let Some(join) = join {
                 crate::activation::arrived(ctx, &header.statement, &statement, &join)?;
             }
             follow_chain(ctx, &annotation, &header, before)?;
@@ -2082,7 +2103,17 @@ fn header_only(
         receipts: Vec::new(),
         denial: None,
     };
-    Ok(if (burned || proven) && progress {
+    // A live sequencer withholds expired progress under a retention floor.
+    // No erasure proof exists yet. Project only the signed transition, after
+    // the same party, generation and lease checks as an erased progress item.
+    let withheld = !bundled
+        && header
+            .statement
+            .burn_class
+            .triggers
+            .triggers()
+            .contains(&rtk_types::BurnTrigger::OnOperationalClose);
+    Ok(if (burned || proven || withheld) && progress {
         Processed::RetiredProgress(report)
     } else {
         Processed::Done(report)
@@ -2853,10 +2884,7 @@ fn foreign_delivery(
     // Keep the chain position but neither plaintext nor recoverable ciphertext.
     // A quote follows the target's burn feed independently of request parties (§6.7).
     let subject = &header.statement;
-    if subject.kind != rtk_types::Kind::Request
-        && subject.op_class != OpClass::Control
-        && validated.body().quote.is_none()
-        && crate::request_close::burns_with_request(subject)
+    if crate::request_close::needs_authority(subject, validated.body())?
         && !crate::request_close::known(ctx.tx, subject.space, subject.subject_request())?
     {
         return Ok(Processed::Done(deny(

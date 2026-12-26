@@ -463,7 +463,10 @@ pub(crate) fn project_rights(
                     )?;
             }
             if may
-                && matches!(name, rights::BURN | rights::ADMIN | rights::SEND)
+                && matches!(
+                    name,
+                    rights::BURN | rights::ADMIN | rights::SEND | rights::ROLE_EDIT
+                )
                 && let Some(end) = record.policy.runs_out(*principal, name, ctx.now)
             {
                 expires

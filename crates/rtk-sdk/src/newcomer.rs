@@ -141,9 +141,6 @@ struct Handoff {
     commit: Seq,
     newcomer: DeviceId,
     state: State,
-    /// Audience-specific evidence is never part of the shared anchor digest.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    requests: crate::request_close::handoff::Requests,
     /// The identity facts of principals who signed a document in the state and left since: the
     /// newcomer could not check their signatures without them. Each authenticates itself.
     departed: Vec<PrincipalFacts>,
@@ -560,7 +557,6 @@ fn mandatory(
         commit,
         newcomer,
         state,
-        requests: BTreeMap::new(),
         departed,
         labels,
         roots,
@@ -569,7 +565,7 @@ fn mandatory(
 }
 
 /// Budget the signed statement's field names, Ed25519 signature, AEAD tag,
-/// byte-string lengths and optional requests map header.
+/// byte-string lengths and field framing.
 const SEAL_OVERHEAD: usize = 256;
 
 pub(crate) fn projected_size(
@@ -630,30 +626,12 @@ pub(crate) fn handoff(
     space: SpaceId,
     commit: Seq,
     newcomer: DeviceId,
-    welcome: &space::Welcome,
 ) -> Result<Vec<u8>> {
     let state = capture(ctx, space)?;
     #[cfg(feature = "test-support")]
     let state = falsified(ctx, space, state)?;
     let roster = space::roster(ctx, space)?;
-    let recipient = roster
-        .iter()
-        .find(|member| member.device == newcomer)
-        .ok_or(Outcome::NotAdmitted)?
-        .principal;
-    let mut handoff = mandatory(ctx, space, commit, newcomer, state, &roster)?;
-    let mandatory_size =
-        rtk_codec::to_vec(welcome)?.len() + rtk_codec::to_vec(&handoff)?.len() + SEAL_OVERHEAD;
-    let room = crate::identity_card::MAX_WELCOME
-        .checked_sub(mandatory_size)
-        .ok_or(crate::identity_card::TOO_LARGE)?;
-    handoff.requests = crate::request_close::handoff::capture(
-        ctx,
-        space,
-        recipient,
-        welcome.commit.statement.delivered_at,
-        room,
-    )?;
+    let handoff = mandatory(ctx, space, commit, newcomer, state, &roster)?;
     let signed = Signed::sign(handoff, ctx.inner.keys().signing())?;
     // The key is used once: it is bound to this epoch, commit and newcomer.
     let (key, aad) = handoff_key(ctx, space, commit, newcomer)?;
@@ -740,7 +718,6 @@ pub(crate) fn accept(
     record.policy = state.policy.clone();
     record.policy_statement = state.statement.clone();
     space::store(ctx.tx, &record)?;
-    crate::request_close::handoff::install(ctx, space, commit, &handoff.requests)?;
     #[cfg(feature = "calls")]
     crate::calls::snapshot::install(ctx, space, state.calls.as_deref(), &group)?;
     ctx.tx.delete_prefix(ADMISSION, space.as_bytes())?;

@@ -1587,7 +1587,15 @@ impl Outbox {
                 let seqs = checks.iter().map(|(_, seq)| *seq).collect();
                 let decisions = delivery_allowed(shared, space, seqs, sub.recipient).await?;
                 for ((index, _), decision) in checks.into_iter().zip(decisions) {
-                    allowed[index] = decision;
+                    allowed[index] = decision != ViewClass::Skip;
+                    if decision == ViewClass::Header {
+                        // A frame may already be queued when its trigger fires under a hold.
+                        // Keep the authenticated position, never the held ciphertext.
+                        let ready = &mut self.ready[index];
+                        let mut delivery = ready.frame.open::<rtk_proto::Deliver>()?;
+                        delivery.mls.clear();
+                        ready.frame = Frame::wrap(ready.frame.corr, &delivery)?;
+                    }
                 }
             }
         }
@@ -2115,7 +2123,7 @@ async fn delivery_allowed<P, J>(
     space: SpaceId,
     seqs: Vec<Seq>,
     recipient: Recipient,
-) -> BrokerResult<Vec<bool>>
+) -> BrokerResult<Vec<ViewClass>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -2644,7 +2652,7 @@ where
             let ack = ask_session(session, retry, space, |reply| Command::Policy {
                 caller,
                 change: change.policy,
-                retention: Some(change.retention),
+                retention: Some((change.retention, change.through)),
                 reply,
             })
             .await?;
@@ -4435,7 +4443,9 @@ where
         wanted = wanted
             .into_iter()
             .zip(allowed)
-            .filter_map(|(item, allowed)| allowed.then_some(item))
+            .filter_map(|((seq, generation, record, _), class)| {
+                (class != ViewClass::Skip).then_some((seq, generation, record, class))
+            })
             .collect();
     }
     let space = read.space;

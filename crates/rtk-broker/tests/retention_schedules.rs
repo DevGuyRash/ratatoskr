@@ -508,6 +508,7 @@ async fn set_ceiling(owner: &mut Client, space: SpaceId, ceiling: u64) -> rtk_pr
     let mut policy = rtk_broker::SpacePolicy::new_private(owner.id.principal);
     policy.generation = rtk_types::Generation(2);
     let change = rtk_broker::retention_policy::Change {
+        through: None,
         policy: rtk_broker::wire::PolicyChange { space, policy },
         retention: rtk_types::RetentionClass::new(
             DurationMs::ZERO,

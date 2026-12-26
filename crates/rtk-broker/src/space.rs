@@ -69,6 +69,10 @@ pub(crate) use retention::start as start_retention;
 /// What a space actor is asked to do.
 pub(crate) enum Command {
     RetentionTick,
+    Observe {
+        at: Timestamp,
+        reply: oneshot::Sender<BrokerResult<(Seq, Timestamp)>>,
+    },
     SecretRevocation {
         credential: Box<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
         event: rtk_proto::AuthorityEvent,
@@ -103,7 +107,7 @@ pub(crate) enum Command {
     Deliver {
         recipient: Recipient,
         seqs: Vec<Seq>,
-        reply: oneshot::Sender<BrokerResult<Vec<bool>>>,
+        reply: oneshot::Sender<BrokerResult<Vec<crate::wire::ViewClass>>>,
     },
     MemberTransport {
         device: DeviceId,
@@ -211,7 +215,7 @@ pub(crate) enum Command {
     Policy {
         caller: Caller,
         change: PolicyChange,
-        retention: Option<rtk_types::RetentionClass>,
+        retention: Option<(rtk_types::RetentionClass, Option<Seq>)>,
         reply: oneshot::Sender<BrokerResult<AuthorityAck>>,
     },
     Burn {
@@ -322,6 +326,26 @@ where
     let (reply, response) = oneshot::channel();
     let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
     handle(shared, space).submit(Command::Exists { reply }, retry)?;
+    response
+        .await
+        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
+}
+
+/// A signed freshness observation is an ordered clock read even on an idle space.
+pub(crate) async fn observe<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    space: SpaceId,
+    at: Timestamp,
+) -> BrokerResult<(Seq, Timestamp)>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let (reply, response) = oneshot::channel();
+    handle(shared, space).submit(
+        Command::Observe { at, reply },
+        DurationMs::from_millis(shared.limits.retry_after_ms),
+    )?;
     response
         .await
         .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
@@ -473,11 +497,7 @@ where
                     _ => break,
                 }
             }
-            let targets = requests.iter().map(|(_, seq)| *seq).collect();
-            let result = match actor.expire_content(Some(targets)).await {
-                Ok(()) => actor.deliver_batch(&requests).await,
-                Err(error) => Err(error),
-            };
+            let result = actor.deliver_batch(&requests).await;
             let result = actor.fenced(result).await;
             match result {
                 Ok(results) => {
@@ -541,6 +561,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::Floor { reply, .. } => drop(reply.send(Err(error))),
         Command::Quorum { reply, .. } => drop(reply.send(Err(error))),
         Command::RetentionTick => {}
+        Command::Observe { reply, .. } => drop(reply.send(Err(error))),
         Command::BudgetSettle { reply, .. } => drop(reply.send(Err(error))),
         Command::Deliver { reply, .. } => drop(reply.send(Err(error))),
         Command::MemberTransport { reply, .. } => drop(reply.send(Err(error))),
@@ -599,9 +620,14 @@ pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> Bro
         restored.next_seq = restored.next_seq.max(current.next_seq);
         restored.epoch = restored.epoch.max(current.epoch);
         restored.roster_version = restored.roster_version.max(current.roster_version);
+        restored.pending_floor = match restored.policy_generation.cmp(&current.policy_generation) {
+            std::cmp::Ordering::Less => current.pending_floor,
+            std::cmp::Ordering::Equal => restored.pending_floor.max(current.pending_floor),
+            std::cmp::Ordering::Greater => restored.pending_floor,
+        };
         restored.policy_generation = restored.policy_generation.max(current.policy_generation);
         restored.noticed_through = restored.noticed_through.max(current.noticed_through);
-        restored.pending_floor = restored.pending_floor.max(current.pending_floor);
+
         restored.last_at = restored.last_at.max(current.last_at);
         restored.wake_seq = current.wake_seq;
         let latest = |changes: &AuthorityChanges| changes.last.0;
@@ -755,6 +781,15 @@ async fn advance_sender(
             stored = tx.get(StateTable::Registers, key).await?;
         }
     }
+    tx.put(StateTable::Registers, key, next_sender(stored, header)?)
+        .await?;
+    Ok(())
+}
+
+pub(crate) fn next_sender(
+    stored: Option<Vec<u8>>,
+    header: &rtk_proto::SignedHeader,
+) -> BrokerResult<Vec<u8>> {
     let (position, link) = match stored {
         Some(bytes) => decode::<(u64, rtk_proto::ChainLink)>(&bytes)?,
         None => (0, rtk_proto::ChainLink::GENESIS),
@@ -766,9 +801,7 @@ async fn advance_sender(
         .checked_add(1)
         .ok_or(BrokerError::Failed("sender position overflow"))?;
     let link = link.next(position, header)?;
-    tx.put(StateTable::Registers, key, encode(&(position, link))?)
-        .await?;
-    Ok(())
+    encode(&(position, link))
 }
 
 /// One bridge attachment's admission handoff, kept until it lapses (PRD §17.6, §4.3).
@@ -1197,7 +1230,21 @@ where
     }
 
     fn now(&self) -> Timestamp {
-        self.shared.now()
+        self.state.time(self.shared.now())
+    }
+
+    async fn observe(&mut self, at: Timestamp) -> BrokerResult<(Seq, Timestamp)> {
+        let lease = self.writable().await?;
+        let mut tx = self.begin(lease).await?;
+        let mut state = self.sync(&mut tx).await?;
+        let at = state.stamp(at);
+        if state != self.state {
+            tx.put(StateTable::Registers, space_state_key(), encode(&state)?)
+                .await?;
+            tx.commit().await?;
+            self.state = state;
+        }
+        Ok((Seq(state.next_seq.0.saturating_sub(1)), at))
     }
 
     fn retry_after(&self) -> DurationMs {
@@ -1360,6 +1407,10 @@ where
             }
         }
         match command {
+            Command::Observe { at, reply } => {
+                let result = self.observe(at).await;
+                let _ = reply.send(self.fenced(result).await);
+            }
             Command::RetentionTick => {
                 let result = self.expire_content(None).await;
                 let result = self.fenced(result).await;
@@ -1571,7 +1622,10 @@ where
                     .map(|_| crate::retention_policy::Current {
                         space: self.space,
                         policy: self.policy.clone(),
-                        retention: self.retention_policy.map(|(_, class)| class),
+                        retention: self
+                            .retention_policy
+                            .filter(|_| self.state.pending_floor.is_none())
+                            .map(|(_, class)| class),
                     });
                 let _ = reply.send(current);
             }
@@ -2302,6 +2356,7 @@ where
                     }
                 }
                 Accepting::Message(header) => {
+                    let now = state.time(now);
                     if header.kind == Kind::Request
                         && let Audience::Principals(targets) = &header.audience
                     {
@@ -2456,6 +2511,10 @@ where
             // the guest. The commit pass repeats all checks under the fence.
             return Ok(None);
         };
+        // All checks, leases, wake decisions and the signed annotation use this cut.
+        let before_send = state;
+        let now = state.stamp(now);
+        let mut retention_next = self.retention_deadline(&header, now)?;
         if let Some(limit) = policy_decision.per_minute {
             crate::metadata::debit(&mut txn, caller.principal, now, limit).await?;
         }
@@ -2468,9 +2527,7 @@ where
         if header.policy_generation != self.policy.generation {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
-        // After dedup and before any effects. A retry keeps its original stamp.
-        let before_send = state;
-        let accepted_at = state.stamp(now);
+        let accepted_at = now;
         if let Some(deadline) = header.retention_class.attachment_deadline() {
             let envelope =
                 retention::retention_envelope(&header, self.retention_policy, state.pending_floor)?;
@@ -2500,12 +2557,7 @@ where
         {
             return Err(BrokerError::refused(Outcome::HeaderMismatch));
         }
-        if closing
-            && !self.policy.may_close(
-                caller.principal,
-                state.last_at.map_or(now, |last| last.max(now)),
-            )
-        {
+        if closing && !self.policy.may_close(caller.principal, now) {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         if let Some(StateChange::RaiseRetentionFloor(_)) = header.claimed_state_change {
@@ -2516,17 +2568,11 @@ where
             {
                 return Err(BrokerError::refused(Outcome::HeaderMismatch));
             }
-            if !holds(
-                &self.rights_at(
-                    caller.principal,
-                    state.last_at.map_or(now, |last| last.max(now)),
-                ),
-                rights::ADMIN,
-            ) {
+            if !holds(&self.rights_at(caller.principal, now), rights::ADMIN) {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
         }
-        let role_rights = self.rights_of(caller.principal);
+        let role_rights = self.rights_at(caller.principal, now);
         let registry = &shared.registry;
         if let Some(guest) = self.guest(caller.principal) {
             // A guest's `send` is for the threads its link names (§13.5).
@@ -2641,13 +2687,9 @@ where
         advance_sender(&mut txn, state.next_seq, &message.header).await?;
         let mut next = state;
         if let Some(StateChange::RaiseRetentionFloor(floor)) = header.claimed_state_change {
-            let prior = state.pending_floor.filter(|(generation, _)| {
-                self.retention_policy
-                    .is_none_or(|(published, _)| published <= *generation)
-            });
             next.pending_floor = Some((
-                header.policy_generation,
-                prior.map_or(floor, |(_, old)| old.max(floor)),
+                acceptance.seq,
+                state.pending_floor.map_or(floor, |(_, old)| old.max(floor)),
             ));
         }
         let record = LogRecord::Message(MessageRecord {
@@ -2897,7 +2939,7 @@ where
         let mut tx = self.begin(lease).await?;
         let mut state = self.sync(&mut tx).await?;
         self.member(&caller)?;
-        let role_rights = self.rights_of(caller.principal);
+        let role_rights = self.rights_at(caller.principal, now);
         authorize(
             &shared.registry,
             caller.principal,
@@ -3323,7 +3365,7 @@ where
     }
 
     fn authorize_claim(&self, principal: PrincipalId, now: Timestamp) -> BrokerResult<()> {
-        let granted = self.rights_of(principal);
+        let granted = self.rights_at(principal, now);
         let result = authorize(
             &self.shared.registry,
             principal,
@@ -4203,6 +4245,7 @@ where
         } = self
             .begin_acceptance(lease, &mut caller, dedup, Accepting::Membership(&commit))
             .await?;
+        let now = state.time(now);
         if let Some(prior) = prior {
             drop(txn);
             if prior.header_digest != digest {
@@ -4229,7 +4272,7 @@ where
         if header.policy_generation != self.policy.generation {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
-        let role_rights = self.rights_of(caller.principal);
+        let role_rights = self.rights_at(caller.principal, now);
         let registry = &shared.registry;
         let mut added = BTreeSet::new();
         // Whether the commit takes `invite`: all but a readmission by a stand-in do.
@@ -4695,7 +4738,7 @@ where
                 // A burn removed what was counted, and nothing is counted after it.
                 if !self.is_burned(&mut txn, reference.seq).await? {
                     let target = crate::quorum::QuorumTarget::Message(*reference);
-                    self.arrive(&mut txn, &target, caller.principal, self.shared.now())
+                    self.arrive(&mut txn, &target, caller.principal, self.now())
                         .await?;
                 }
             }
@@ -4813,10 +4856,10 @@ where
         use crate::quorum::{MAX_PARTICIPANTS, QuorumTarget};
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
-        let now = self.shared.now();
         let key = crate::quorum::key(&asked.target);
         let mut txn = self.begin(lease).await?;
         self.sync(&mut txn).await?;
+        let now = self.now();
         self.member(&caller)?;
         let mut presence: crate::quorum::Presence =
             match txn.get(StateTable::Registers, key).await? {
@@ -5126,7 +5169,7 @@ where
         &mut self,
         caller: Caller,
         change: PolicyChange,
-        retention: Option<rtk_types::RetentionClass>,
+        retention: Option<(rtk_types::RetentionClass, Option<Seq>)>,
     ) -> BrokerResult<AuthorityAck> {
         self.change_policy_authorized(caller, change, None, retention)
             .await
@@ -5139,7 +5182,7 @@ where
             rtk_delivery::FloorAction,
             Option<rtk_delivery::FloorControl>,
         )>,
-        retention: Option<rtk_types::RetentionClass>,
+        retention: Option<(rtk_types::RetentionClass, Option<Seq>)>,
     ) -> BrokerResult<AuthorityAck> {
         self.member_write(&caller).await?;
         self.require_open()?;
@@ -5149,16 +5192,23 @@ where
         let current = self.policy.clone();
         let policy = change.policy;
         policy.validate(self.space)?;
-        let at = self.state.last_at.map_or(now, |last| last.max(now));
         policy.check_change(
             &current,
             caller.principal,
             floor_update.as_ref().map(|(action, _)| action),
-            at,
+            now,
         )?;
         // Retention comes with every published policy; only an administrator's sets it.
         let retention =
-            retention.filter(|_| holds(&current.rights_at(caller.principal, at), rights::ADMIN));
+            retention.filter(|_| holds(&current.rights_at(caller.principal, now), rights::ADMIN));
+        let pending = self.state.pending_floor;
+        if let (Some((class, through)), Some((position, floor))) = (retention, pending)
+            && class.floor() < floor
+            && through.is_none_or(|seen| seen < position || seen >= self.state.next_seq)
+        {
+            return Err(BrokerError::refused(Outcome::PolicyInputStale));
+        }
+        let retention = retention.map(|(class, _)| class);
         if policy.card.is_some()
             && (current.visibility != policy.visibility || policy.card != current.card)
         {
@@ -5211,6 +5261,23 @@ where
                         if generation != Some(expected) {
                             return Err(rtk_store::StoreError::Refused(Outcome::PolicyInputStale));
                         }
+                        if retention.is_some() {
+                            let state = rtk_store::ApplyTxn::get_sequenced(
+                                tx,
+                                StateTable::Registers,
+                                space_state_key(),
+                            )
+                            .await?
+                            .as_deref()
+                            .map(rtk_codec::from_slice::<SpaceState>)
+                            .transpose()
+                            .map_err(crate::journal::store_invalid)?;
+                            if state.and_then(|state| state.pending_floor) != pending {
+                                return Err(rtk_store::StoreError::Refused(
+                                    Outcome::PolicyInputStale,
+                                ));
+                            }
+                        }
                         crate::budget::validate_slices(tx, &budget_slices).await
                     })
                 },
@@ -5221,19 +5288,10 @@ where
             self.floor = floor;
         }
         if let Some(retention) = retention {
+            self.state.pending_floor = None;
             self.retention_policy = Some((self.policy.generation, retention));
-            // The authority commit already changed the envelope. Even if deriving or
-            // persisting its schedule fails, the live actor must service the new policy.
-            self.retention_next = Some(now);
-            self.retention_next = retention::stored_deadline(&shared, self.space).await?;
-            let mut tx = self.begin(lease).await?;
-            tx.put(
-                StateTable::Registers,
-                crate::retention_policy::deadline_key(),
-                encode(&self.retention_next)?,
-            )
-            .await?;
-            tx.commit().await?;
+            // apply_authority durably schedules the same event-aware scan.
+            self.retention_next = Some(Timestamp::UNIX_EPOCH);
         }
         self.state.policy_generation = self.policy.generation;
         self.list();
@@ -5241,13 +5299,18 @@ where
         Ok(ack(&outcome))
     }
 
-    async fn deliver_batch(&mut self, requests: &[(Recipient, Seq)]) -> BrokerResult<Vec<bool>> {
+    async fn deliver_batch(
+        &mut self,
+        requests: &[(Recipient, Seq)],
+    ) -> BrokerResult<Vec<crate::wire::ViewClass>> {
         self.shared.journals.require_not_fail_closed()?;
         // This branch bypasses `handle`: settle committed authority work before any release
         // decision and publish its notices, just as other state-dependent commands do.
         if self.shared.journals.needs_repair(Scope::Space(self.space)) {
             self.refresh().await?;
         }
+        let targets = requests.iter().map(|(_, seq)| *seq).collect();
+        let hidden = self.expire_content(Some(targets)).await?;
         let lease = self.writable().await?;
         let mut tx = self.begin(lease).await?;
         // Every viewer still gets a separate authorization. Only the signed
@@ -5259,7 +5322,7 @@ where
                 .or_insert_with(Vec::new)
                 .push((index, recipient));
         }
-        let mut results = vec![false; requests.len()];
+        let mut results = vec![crate::wire::ViewClass::Skip; requests.len()];
         let mut dirty = false;
         for (seq, recipients) in viewers {
             let Some(ciphertext) = tx.ciphertext(seq).await? else {
@@ -5292,12 +5355,16 @@ where
                 if class == crate::wire::ViewClass::Skip {
                     continue;
                 }
+                if hidden.contains(&seq) {
+                    results[index] = crate::wire::ViewClass::Header;
+                    continue;
+                }
                 if class != crate::wire::ViewClass::Header
                     && let Some(history) = &mut delivery
                 {
                     changed |= history.delivered.insert(recipient.device);
                 }
-                results[index] = true;
+                results[index] = class;
             }
             // The fence serializes read/merge/write, even for duplicate holders.
             // Store one monotonic set per sequence instead of a row per viewer.
@@ -5323,6 +5390,13 @@ where
             self.refresh().await?;
         }
         self.member_write(caller).await?;
+        if self
+            .expire_content(Some([message.seq].into()))
+            .await?
+            .contains(&message.seq)
+        {
+            return Err(BrokerError::refused(Outcome::NotVisible));
+        }
         let lease = self.writable().await?;
         match self.delivery_state(message, caller.device).await? {
             Some(rtk_retention::copy::CopyState::Delivered) => {}
@@ -5414,7 +5488,6 @@ where
         let lease = self.writable().await?;
         let shared = self.shared.clone();
         let now = self.now();
-        let now = self.state.last_at.map_or(now, |last| last.max(now));
         request.verify(&caller.key)?;
         let target = request.statement.target;
         if request.statement.requester != caller.device || target.space != self.space {
@@ -5548,6 +5621,9 @@ where
                 move |tx| inputs.validate(tx),
             )
             .await?;
+        if matches!(&outcome, rtk_store::AppendOutcome::Committed(_)) {
+            self.state.stamp(now);
+        }
         // Decided: no queued frame of the item is sent from now on.
         self.burns.burn(seq);
         self.publish_notices().await?;
@@ -6414,7 +6490,7 @@ where
                 if resolution.statement.reconciler != caller.device {
                     return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }
-                let role_rights = self.rights_of(caller.principal);
+                let role_rights = self.rights_at(caller.principal, now);
                 authorize(
                     &shared.registry,
                     caller.principal,
@@ -6613,12 +6689,12 @@ where
         noticed_through: Option<u64>,
     ) -> BrokerResult<Vec<Seq>> {
         let lease = self.writable().await?;
-        let now = self.now();
         let mut txn = self.begin(lease).await?;
         let mut state = self.sync(&mut txn).await?;
         let mut sequenced = Vec::new();
         for (key, mut notice) in notices {
-            notice.accepted_at = state.stamp(now);
+            // An acknowledgment and its resulting tombstone share one decision time.
+            notice.accepted_at = state.stamp(notice.accepted_at);
             notice.epoch = state.epoch;
             let record = LogRecord::Notice(notice);
             let item = txn.append_ciphertext(key, record.encode()?).await?;

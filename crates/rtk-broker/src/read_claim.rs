@@ -56,6 +56,57 @@ struct Row {
     granted: ReadClaimGrant,
 }
 
+/// One authority-journal entry. The historical signer verifies this receipt
+/// even if the device has rotated since. Old receipts stay in the primary only.
+#[derive(Serialize, Deserialize)]
+struct Attempt {
+    previous: u32,
+    principal: PrincipalId,
+    signer: rtk_crypto::VerifyingKey,
+    receipt: Signed<Receipt>,
+    class: rtk_proto::HeaderBurnClass,
+}
+
+impl Attempt {
+    fn advance(&self, message: MessageRef, previous: Option<Row>) -> BrokerResult<Row> {
+        let Issuer::Device(device) = self.receipt.statement.issuer() else {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        };
+        let refused = |error: rtk_retention::Error| BrokerError::from_outcome(&error);
+        let mut claims = match previous {
+            Some(row) => row.claims,
+            None => ReadClaims::new(message, self.principal, &self.class).map_err(refused)?,
+        };
+        if claims.attempts() != self.previous
+            || claims.target() != message
+            || claims.principal() != self.principal
+        {
+            return Err(BrokerError::refused(Outcome::CasConflict));
+        }
+        claims.recover_unconfirmed();
+        claims.claim(device).map_err(refused)?;
+        if claims.overtook(&self.receipt).map_err(refused)? {
+            return Err(BrokerError::refused(Outcome::CasConflict));
+        }
+        let granted = ReadClaimGrant {
+            prior: claims.clone(),
+            receipt: self.receipt.clone(),
+        };
+        let devices = [(
+            device,
+            DeviceAuthority {
+                principal: self.principal,
+                key: self.signer,
+            },
+        )]
+        .into();
+        claims
+            .record_attempt(&self.receipt, &devices)
+            .map_err(refused)?;
+        Ok(Row { claims, granted })
+    }
+}
+
 fn key(message: MessageRef, principal: PrincipalId) -> rtk_proto::DedupKey {
     let mut bytes = message.seq.0.to_be_bytes().to_vec();
     bytes.extend_from_slice(principal.as_bytes());
@@ -120,46 +171,27 @@ where
     }
     let key = key(message, caller.principal);
     let prior = tx.get(StateTable::Registers, key).await?;
-    let mut claims = match prior.as_deref() {
-        Some(bytes) => {
-            let row: Row = crate::wire::decode(bytes)?;
-            if row.granted.receipt == request.receipt {
-                return Ok(row.granted);
-            }
-            row.claims
-        }
-        None => ReadClaims::new(message, caller.principal, &header.burn_class)
-            .map_err(|error| BrokerError::from_outcome(&error))?,
-    };
-    let refused = |error: rtk_retention::Error| BrokerError::from_outcome(&error);
-    // An earlier attempt stays consumed whether or not its device ever acknowledged it.
-    claims.recover_unconfirmed();
-    claims.claim(caller.device).map_err(refused)?;
-    // Another attempt was recorded since the device signed this one. The refusal is its own, so
-    // that the device signs again instead of giving up the views that are left.
-    if claims.overtook(&request.receipt).map_err(refused)? {
-        return Err(BrokerError::refused(Outcome::CasConflict));
+    let previous = prior
+        .as_deref()
+        .map(crate::wire::decode::<Row>)
+        .transpose()?;
+    if let Some(row) = &previous
+        && row.granted.receipt == request.receipt
+    {
+        return Ok(row.granted.clone());
     }
-    let granted = ReadClaimGrant {
-        prior: claims.clone(),
+    let attempt = Attempt {
+        previous: previous.as_ref().map_or(0, |row| row.claims.attempts()),
+        principal: caller.principal,
+        signer: caller.key,
         receipt: request.receipt,
+        class: header.burn_class.clone(),
     };
-    let devices = [(
-        caller.device,
-        DeviceAuthority {
-            principal: caller.principal,
-            key: caller.key,
-        },
-    )]
-    .into();
-    claims
-        .record_attempt(&granted.receipt, &devices)
-        .map_err(refused)?;
-    let row = Row { claims, granted };
+    let row = attempt.advance(message, previous)?;
     drop(tx);
     let event = rtk_proto::AuthorityEvent::ViewConsumed {
         space: message.space,
-        counter: crate::wire::encode(&row)?,
+        counter: crate::wire::encode(&attempt)?,
     };
     shared
         .journals
@@ -215,14 +247,30 @@ pub(crate) async fn apply(
     space: rtk_types::SpaceId,
     counter: &[u8],
 ) -> rtk_store::StoreResult<()> {
-    let row: Row = rtk_codec::from_slice(counter).map_err(crate::journal::store_invalid)?;
+    use crate::journal::{store_encode, store_invalid};
+    let row = if let Ok(attempt) = rtk_codec::from_slice::<Attempt>(counter) {
+        let ReceiptSubject::Message(message) = attempt.receipt.statement.subject() else {
+            return Err(StoreError::Refused(Outcome::Malformed));
+        };
+        let previous = tx
+            .get_sequenced(StateTable::Registers, key(*message, attempt.principal))
+            .await?
+            .as_deref()
+            .map(rtk_codec::from_slice::<Row>)
+            .transpose()
+            .map_err(store_invalid)?;
+        attempt.advance(*message, previous).map_err(store_invalid)?
+    } else {
+        // Older journals stored a complete projection. Never rewrite their chain.
+        rtk_codec::from_slice::<Row>(counter).map_err(store_invalid)?
+    };
     if row.claims.target().space != space {
         return Err(StoreError::Refused(Outcome::Malformed));
     }
     tx.put_sequenced(
         StateTable::Registers,
         key(row.claims.target(), row.claims.principal()),
-        counter.to_vec(),
+        store_encode(&row)?,
     )
     .await
 }
