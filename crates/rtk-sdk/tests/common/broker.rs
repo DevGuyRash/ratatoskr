@@ -86,6 +86,7 @@ struct State {
 /// What a broker that lost or changed part of a space's record says instead of what it sequenced.
 #[derive(Default)]
 struct Told {
+    departed: Option<(DeviceId, Seq)>,
     unrelated_end: bool,
     after_page: Option<Notice>,
     /// Its record ends here.
@@ -862,6 +863,11 @@ where
         }
     }
 
+    // Former members can read through their removal, never beyond it.
+    pub fn departed_at(&self, space: SpaceId, device: DeviceId, until: Seq) {
+        self.inner.told.lock().unwrap().entry(space).or_default().departed = Some((device, until));
+    }
+
     pub fn append_after_page(&self, space: SpaceId, notice: Notice) {
         self.inner
             .told
@@ -1476,6 +1482,11 @@ where
                     .get(&session)
                     .map(|handle| (handle.principal, handle.selected_e1))
             }?;
+            let departed = self.inner.told.lock().unwrap().get(&read.space).and_then(|t| t.departed);
+            if departed.is_some_and(|(who, until)| who == device && read.after >= until) {
+                let outcome = Outcome::NotFound;
+                return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).ok()?]);
+            }
             let max = usize::try_from(read.max).ok()?;
             let refused = {
                 let mut unreadable = self.inner.unreadable.lock().unwrap();

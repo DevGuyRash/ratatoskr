@@ -2494,13 +2494,25 @@ async fn handle_frame(
                 inflight.unread(space, draw);
                 return Ok(None);
             }
+            // The last authorized page can end with our own removal.
+            // A continuation past that point is not authorized. Ask from
+            // the applied prefix while the admission ahead of it waits.
+            let record = endpoint.run(move |ctx| space::find(ctx.tx, space)).await?;
+            let departed = record.as_ref().is_none_or(|r| {
+                matches!(r.state, SpaceState::Removed | SpaceState::Rejoining)
+            });
+            if !departed && let Some(record) = record
+                && inflight.read_after.get(&space).is_some_and(|after| *after > record.cursor)
+            {
+                inflight.read_after.insert(space, record.cursor);
+                inflight.unread(space, jitter(endpoint).await);
+                return Ok(None);
+            }
             inflight.read_later.remove(&space);
-            // A broker that knows nothing of the space, or not of this device in it, was restored
-            // from before.
             let held = inflight.catching_up.remove(&space);
             inflight.read_after.remove(&space);
             inflight.again.remove(&space);
-            if let Some(held) = held {
+            if !departed && let Some(held) = held {
                 report_regression(endpoint, status, space, held, Seq(0)).await?;
             }
         } else if let Some((space, keys)) = inflight.reports.remove(&frame.corr) {
