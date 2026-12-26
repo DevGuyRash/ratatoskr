@@ -709,7 +709,7 @@ catalogue! {
     ApprovalReject: "approval.reject", 1, MessageRequest => ProposalView, Write, false, "Prepare a refusal of a human approval request. Confirm the proposal in a separate ceremony.";
     ApprovalDecide: "approval.decide", 1, ApprovalDecisionRequest => SendResult, Send, false, "Sign and queue an approval or rejection for a question that needs no human ceremony.";
     SpacePolicySetThreshold: "space.policy.set_threshold", 1, ApprovalThresholdRequest => Committed, Identity, false, "Set the number of distinct approvers required in this space at the given policy generation.";
-    ApprovalList: "approval.list", 1, PageRequest => Page<ApprovalAskView>, Read, false, "List pending human approval ceremonies. For other questions read the approval-request message and use approval.decide.";
+    ApprovalList: "approval.list", 1, PageRequest => Page<ApprovalAskView>, Read, false, "List pending human approval ceremonies and controller reply reviews. For other questions read the approval-request message and use approval.decide.";
     ApprovalPropose: "approval.propose", 1, MessageRequest => ProposalView, Write, false, "Prepare agreement to a human approval request. Confirm the proposal in a separate ceremony.";
     ApprovalRevoke: "approval.revoke", 2, MessageRequest => ApprovalRevocationResult, Write, false, "Revoke an approval before its commit point, reporting when the operation can no longer be stopped.";
     MentionResults: "mention.results", 1, MessageRequest => Vec<MentionReport>, Read, false, "Read how each mention in one of the caller's messages ended, with the subscription offer a member that does not follow the thread can be sent.";

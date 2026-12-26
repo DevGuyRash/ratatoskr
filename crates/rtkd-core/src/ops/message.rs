@@ -481,15 +481,47 @@ pub(super) async fn dispatch(
         }
         (OperationId::ApprovalList, Request::ApprovalList(page)) => {
             super::thread::offset(&page)?;
+            let mut items = Vec::new();
+            let controller = match context.caller {
+                Some(caller) if context.agents.is_managed().await => {
+                    context.agents.is_owner(caller.token).await
+                }
+                _ => true,
+            };
+            if controller {
+                let mut seen = std::collections::BTreeSet::new();
+                // A frontend's label checks covered only its own endpoint.
+                let mut agents = vec![endpoint.clone()];
+                if let Some(caller) = context.caller
+                    && caller.frontend.is_none()
+                    && context.agents.is_owner(caller.token).await
+                {
+                    agents.extend(context.agents.endpoints().await);
+                }
+                for agent in agents {
+                    if !seen.insert(agent.principal()) {
+                        continue;
+                    }
+                    for message in agent.endpoint().reply_reviews().await.map_err(domain)? {
+                        if page.space.is_none_or(|space| space == message.space) {
+                            items.push(rtk_api::dto::ApprovalAskView {
+                                reply_review: true, message, requester: agent.principal(),
+                                operation: "reply-review".into(),
+                                rendered: "Automatic replies stopped. Inspect the message and send a directed reply as this principal to continue.".into(),
+                            });
+                        }
+                    }
+                }
+            }
             let endpoint = endpoint.endpoint();
             let spaces = match page.space {
                 Some(space) => vec![space],
                 None => endpoint.spaces().await.map_err(domain)?,
             };
-            let mut items = Vec::new();
             for space in spaces {
                 let asks = endpoint.approval_asks(space).await.map_err(domain)?;
                 items.extend(asks.into_iter().map(|ask| rtk_api::dto::ApprovalAskView {
+                    reply_review: false,
                     message: ask.message,
                     requester: ask.requester,
                     operation: ask.request.op,
@@ -1072,7 +1104,7 @@ const SPACE_IS_PUBLIC: &str = "PRD §6.2: this space is public now. Anyone can s
 
 /// What an agent is told when its automatic replies stop (§6.7 rule 6).
 pub(super) const REPLIES_STOPPED: &str = "PRD §6.7: automatic replies in this conversation have reached \
-    their limit, and so have edits of answered messages. Ask your controller to inspect reply_review in `rtk daemon status`. For a result, omit reply_to. Otherwise send what a person \
+    their limit, and so have edits of answered messages. Ask your controller to inspect `rtk approval list`. For a result, omit reply_to. Otherwise send what a person \
     asked for with `rtk send --directed`, or edit with `\"automatic\": false` in the `--args` of \
     `rtk message edit`";
 
