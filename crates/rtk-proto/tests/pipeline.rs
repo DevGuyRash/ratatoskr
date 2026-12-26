@@ -141,7 +141,7 @@ fn only_a_signed_join_stands_in_for_a_missing_grant() {
         )
         .unwrap();
     let validated = validate(opened);
-    let level = |join| {
+    let level = |join: &Signed<WakeJoin>| {
         GatesPassed::attest_joined(
             &validated,
             WakeLevel::Interrupt,

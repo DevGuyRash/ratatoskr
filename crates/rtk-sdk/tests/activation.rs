@@ -772,15 +772,20 @@ async fn a_former_member_answers_only_for_what_was_sent_before_it_left() {
     let before = t.sends(t.text("before", WakeLevel::None)).await;
     let removal = alice.remove_device(t.space, t.bob.device).await.unwrap();
     t.a.wait_accepted(removal, WAIT).await.unwrap();
-    let after = alice.send(t.text("after", WakeLevel::None)).await.unwrap();
-    t.a.wait_accepted(after, WAIT).await.unwrap();
-    let after = alice.sent_ref(after).await.unwrap();
-
     // A second admission must neither erase the first interval nor cover the gap.
     eventually(&t.bob.endpoint, || async {
         t.bob.endpoint.space_info(t.space).await.unwrap().state == rtk_sdk::SpaceState::Removed
     })
     .await;
+    // Drop the old test-broker subscription before the gap and fresh Welcome.
+    t.b.close().await;
+    t.b = BrokerClient::start(t.bob.endpoint.clone(), t.broker.connector());
+    t.b.connected(WAIT).await.unwrap();
+    t.clock.advance(DurationMs::from_secs(1));
+    let after = alice.send(t.text("after", WakeLevel::None)).await.unwrap();
+    t.a.wait_accepted(after, WAIT).await.unwrap();
+    let after = alice.sent_ref(after).await.unwrap();
+
     join(&t.pki, &t.alice, &t.a, &t.bob, t.space).await;
     let again = t.sends(t.text("again", WakeLevel::None)).await;
     let removal = alice.remove_device(t.space, t.bob.device).await.unwrap();
