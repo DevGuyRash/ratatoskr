@@ -178,13 +178,8 @@ pub(crate) fn remove_received(state: &Path, handle: SecretHandleId) -> Result<()
         _ => Ok(()),
     }
 }
-/// Every secret created here.
-pub(crate) fn all_created(state: &Path) -> Result<Vec<Record>> {
-    let mut all = Vec::new();
-    for handle in handles(state, RECORDS)? {
-        all.extend(load_from(state, RECORDS, handle)?);
-    }
-    Ok(all)
+pub(crate) fn created(state: &Path) -> impl Iterator<Item = Result<SecretHandleId>> {
+    handles(state, RECORDS)
 }
 /// This principal ended a secret it created: by revoking it, by burning its message, or by leaving
 /// its space. Written first, under the handle's lock, and kept apart from the secret's record: a
@@ -209,12 +204,12 @@ pub(crate) fn load_end(state: &Path, handle: SecretHandleId) -> Result<Option<En
 pub(crate) fn save_end(state: &Path, handle: SecretHandleId, end: &End) -> Result<()> {
     save_in(state, ENDS, handle, end)
 }
-pub(crate) fn all_ends(state: &Path) -> Result<Vec<(SecretHandleId, End)>> {
-    let mut all = Vec::new();
-    for handle in handles(state, ENDS)? {
-        all.extend(load_end(state, handle)?.map(|end| (handle, end)));
-    }
-    Ok(all)
+pub(crate) fn all_ends(state: &Path) -> impl Iterator<Item = Result<(SecretHandleId, End)>> {
+    handles(state, ENDS).filter_map(|entry| {
+        entry
+            .and_then(|handle| Ok(load_end(state, handle)?.map(|end| (handle, end))))
+            .transpose()
+    })
 }
 /// Refuse a secret that this principal ended, whatever else this device still holds of it.
 pub(crate) fn require_not_ended(state: &Path, handle: SecretHandleId) -> Result<()> {
@@ -223,13 +218,16 @@ pub(crate) fn require_not_ended(state: &Path, handle: SecretHandleId) -> Result<
         None => Ok(()),
     }
 }
-/// Every secret received here, in custody or on its way there.
-pub(crate) fn all_received(state: &Path) -> Result<Vec<Received>> {
-    let mut all = Vec::new();
-    for handle in handles(state, RECEIVED)? {
-        all.extend(load_received(state, handle)?);
+pub(crate) fn received(state: &Path) -> impl Iterator<Item = Result<SecretHandleId>> {
+    handles(state, RECEIVED)
+}
+pub(crate) fn has_received_payload(state: &Path) -> Result<bool> {
+    for handle in received(state) {
+        if load_received(state, handle?)?.is_some_and(|received| received.payload.is_some()) {
+            return Ok(true);
+        }
     }
-    Ok(all)
+    Ok(false)
 }
 fn load_from<T: Serialize + for<'de> Deserialize<'de>>(
     state: &Path,
@@ -289,44 +287,50 @@ pub(crate) fn remove_rotation(state: &Path, handle: SecretHandleId) -> Result<()
 }
 /// The secrets with a record in `directory`. Only `<bare handle>.rce` files are records; another file
 /// beside them is not one.
-fn handles(state: &Path, directory: &str) -> Result<Vec<SecretHandleId>> {
-    let entries = match std::fs::read_dir(state.join(directory)) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
+fn handles(state: &Path, directory: &str) -> impl Iterator<Item = Result<SecretHandleId>> {
+    let (entries, failure) = match std::fs::read_dir(state.join(directory)) {
+        Ok(entries) => (Some(entries), None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, None),
+        Err(error) => (None, Some(error)),
     };
-    let mut handles = Vec::new();
-    for (index, entry) in entries.enumerate() {
-        if index >= 4096 {
-            return Err(Error::refused(
-                Outcome::Overloaded,
-                "secret proposal inventory",
-            ));
-        }
-        let path = entry?.path();
-        if path.extension().is_some_and(|extension| extension == "rce") {
-            handles.extend(
-                path.file_stem()
-                    .and_then(|name| name.to_str())
-                    .and_then(|name| SecretHandleId::from_bare_str(name).ok()),
-            );
-        }
-    }
-    Ok(handles)
+    // Keep only the directory cursor, including while an async consumer settles a handle.
+    failure
+        .into_iter()
+        .map(Err)
+        .chain(entries.into_iter().flatten())
+        .filter_map(|entry| {
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(error) => return Some(Err(error.into())),
+            };
+            let name = path.file_name()?.to_str()?.strip_suffix(".rce")?;
+            SecretHandleId::from_bare_str(name).ok().map(Ok)
+        })
 }
+
+fn proposals(state: &Path) -> impl Iterator<Item = Result<Record>> {
+    [RECORDS, ROTATIONS].into_iter().flat_map(move |directory| {
+        handles(state, directory).filter_map(move |entry| {
+            entry
+                .and_then(|handle| load_from(state, directory, handle))
+                .transpose()
+        })
+    })
+}
+
 /// The secrets with an exchange nobody has finished, and its request.
-pub(crate) fn all_exchanging(state: &Path) -> Result<Vec<(SecretHandleId, rtk_types::RequestId)>> {
-    let mut all = Vec::new();
-    for directory in [RECORDS, ROTATIONS] {
-        for handle in handles(state, directory)? {
-            all.extend(
-                load_from::<Record>(state, directory, handle)?
-                    .and_then(|record| record.exchanging)
-                    .map(|exchanging| (handle, exchanging.request)),
-            );
-        }
-    }
-    Ok(all)
+pub(crate) fn all_exchanging(
+    state: &Path,
+) -> impl Iterator<Item = Result<(SecretHandleId, rtk_types::RequestId)>> {
+    proposals(state).filter_map(|entry| {
+        entry
+            .map(|record| {
+                record
+                    .exchanging
+                    .map(|exchange| (record.policy.handle, exchange.request))
+            })
+            .transpose()
+    })
 }
 /// The record of `handle` whose exchange is `request`, active or a rotation.
 pub(crate) fn load_exchanging(
@@ -357,13 +361,10 @@ pub(crate) fn save_waiting(state: &Path, record: &Record) -> Result<()> {
 }
 /// The first active record, then rotation, that `matches`.
 pub(crate) fn find(state: &Path, matches: impl Fn(&Record) -> bool) -> Result<Option<Record>> {
-    for directory in [RECORDS, ROTATIONS] {
-        for handle in handles(state, directory)? {
-            if let Some(record) = load_from(state, directory, handle)?
-                && matches(&record)
-            {
-                return Ok(Some(record));
-            }
+    for entry in proposals(state) {
+        let record = entry?;
+        if matches(&record) {
+            return Ok(Some(record));
         }
     }
     Ok(None)

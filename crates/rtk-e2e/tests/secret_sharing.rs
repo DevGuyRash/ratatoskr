@@ -421,6 +421,10 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     .await
     .unwrap();
     staged(&plan, &fresh()).await;
+    let waiting = put(&person, credential(space, VALUE_LEN, &[(who(&c), 2)], &[]))
+        .await
+        .unwrap();
+    staged(&waiting, &fresh()).await;
     sdk::stopped(&person.client).await;
     let reply = revoke(&person, away).await;
     assert!(
@@ -436,11 +440,36 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     );
     assert!(!ended(&c_custodian, away).await);
     let (member, state) = person.stop().await;
+    // Exercise the real inventory threshold without 4097 network ceremonies. Each
+    // extra directory entry links to the same retained record of a revoked secret.
+    let records = state.path().join("secret-policies");
+    let retained = records.join(format!("{}.rce", revoked.to_bare_string()));
+    let padding: Vec<_> = (1..=4097u128)
+        .map(|index| {
+            let id = rtk_types::SecretHandleId::from_bytes(index.to_le_bytes());
+            let path = records.join(format!("{}.rce", id.to_bare_string()));
+            std::fs::hard_link(&retained, &path).unwrap();
+            path
+        })
+        .collect();
     let person = Party::resume(&world, member, state, Some(person_peer)).await;
     eventually("the revocation once the broker is back", || {
         ended(&c_custodian, away)
     })
     .await;
+    let (ready, confirmed) = confirm(&person, &phone, waiting.proposal.unwrap()).await;
+    assert!(matches!(confirmed, Reply::Completed { .. }));
+    eventually("the waiting proposal reached its recipient", || async {
+        c.remaining(ready).await == Some(2)
+    })
+    .await;
+    for path in padding {
+        std::fs::remove_file(path).unwrap();
+    }
+    assert!(matches!(
+        revoke(&person, ready).await,
+        Reply::Completed { .. }
+    ));
     assert!(
         find_refused(&person, &phone, plan.proposal.unwrap()).await,
         "the rotation that waited does not bring it back"

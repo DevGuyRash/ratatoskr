@@ -239,7 +239,8 @@ pub(crate) async fn end_all_in(
         .map_err(domain)?;
     let mut handles: BTreeSet<_> = given.into_iter().map(|gift| gift.handle).collect();
     // One whose message is still on its way out is given as well, and so is one whose end waits.
-    for record in secret_state::all_created(&context.state_dir)? {
+    for handle in secret_state::created(&context.state_dir) {
+        let record = secret_state::load(&context.state_dir, handle?)?;
         if record.space == space && record.payload.is_some() && elsewhere(endpoint, &record) {
             handles.insert(record.policy.handle);
         }
@@ -420,22 +421,36 @@ pub(crate) async fn settle(
     told: &mut Told,
 ) -> Result<()> {
     let mut failed = Ok(());
-    for created in secret_state::all_created(&context.state_dir)? {
-        let handle = created.policy.handle;
-        if let Err(error) = settle_created(context, endpoint, custodian, handle, told).await {
+    let state = &context.state_dir;
+    for entry in secret_state::all_ends(state) {
+        let settled = match entry {
+            Ok((handle, end)) => settle_end(context, custodian, handle, &end, told).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = settled {
             failed = Err(error);
         }
+        tokio::task::consume_budget().await;
     }
-    for (handle, end) in secret_state::all_ends(&context.state_dir)? {
-        if let Err(error) = settle_end(context, custodian, handle, &end, told).await {
+    for entry in secret_state::created(state) {
+        let settled = match entry {
+            Ok(handle) => settle_created(context, endpoint, custodian, handle, told).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = settled {
             failed = Err(error);
         }
+        tokio::task::consume_budget().await;
     }
-    for received in secret_state::all_received(&context.state_dir)? {
-        let handle = received.policy.handle;
-        if let Err(error) = settle_received(context, endpoint, custodian, handle, told).await {
+    for entry in secret_state::received(state) {
+        let settled = match entry {
+            Ok(handle) => settle_received(context, endpoint, custodian, handle, told).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = settled {
             failed = Err(error);
         }
+        tokio::task::consume_budget().await;
     }
     failed
 }
@@ -574,11 +589,14 @@ pub(crate) fn ending_in(
     context: &DispatchContext,
     space: SpaceId,
 ) -> Result<BTreeSet<SecretHandleId>> {
-    Ok(secret_state::all_ends(&context.state_dir)?
-        .into_iter()
-        .filter(|(_, end)| end.space == space && end.published.is_none())
-        .map(|(handle, _)| handle)
-        .collect())
+    let mut handles = BTreeSet::new();
+    for entry in secret_state::all_ends(&context.state_dir) {
+        let (handle, end) = entry?;
+        if end.space == space && end.published.is_none() {
+            handles.insert(handle);
+        }
+    }
+    Ok(handles)
 }
 
 /// The secrets here that stand now, each with its generation, once every end known here reached
@@ -595,13 +613,16 @@ pub(crate) async fn standing_here(
     }
     let state = &context.state_dir;
     let mut gifts = Vec::new();
-    for created in secret_state::all_created(state)? {
+    for handle in secret_state::created(state) {
+        let created = secret_state::load(state, handle?)?;
         if created.payload.is_some() {
             gifts.push(created.gift()?);
         }
     }
-    for received in secret_state::all_received(state)? {
-        if received.payload.is_some() {
+    for handle in secret_state::received(state) {
+        if let Some(received) = secret_state::load_received(state, handle?)?
+            && received.payload.is_some()
+        {
             gifts.push(received.gift);
         }
     }
