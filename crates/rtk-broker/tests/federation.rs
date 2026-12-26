@@ -34,6 +34,7 @@ on_both! {
     peered_brokers_carry_a_cross_org_space_both_ways => cross_org_space;
     handles_resolve_through_the_hosting_peers_kt_by_exact_match => handle_resolution;
     an_ambiguous_handle_route_is_not_an_unknown_name => ambiguous_handle;
+    two_pinned_homes_answer_questions_but_only_one_gets_the_introduction => two_homes;
     an_introduction_reaches_its_recipient_at_the_peer_that_homes_it => introduction_across;
     an_endpoint_asks_each_sequencer_about_its_own_spaces => endpoint_questions;
     revocations_take_effect_at_peers_and_survive_a_partition => revocation_propagation;
@@ -2194,6 +2195,121 @@ async fn two_neighbors(env: &Env, same_org: bool) -> (TestBroker, Org, FakePeer,
     wait_peered(&r, h.id).await;
     wait_peered(&r, q.id).await;
     (r, h_org, h, q)
+}
+
+async fn two_homes(env: Env) {
+    use rtk_broker::wire::{
+        AcrossRequest, IntroductionAcross, IntroductionCards, IntroductionStep, IntroductionSubmit,
+    };
+    let (r, org, mut h, mut q) = two_neighbors(&env, true).await;
+    let alice_id = env.org.identity();
+    let mut alice = Client::connect(r.addr, &env.ca, &alice_id).await;
+    let bob = org.identity();
+    let space = create_space(&mut alice).await;
+    let mut adding = commit(&alice_id, space, 0, Generation(1), &[&bob], &[]);
+    permit(&mut adding, &[&bob], space, r.id);
+    let frame = alice.corr_frame(Frame::wrap(0, &adding).unwrap());
+    let sent = alice.send_frames(vec![frame]).await;
+    let (absent, found) = tokio::join!(
+        asked_about_an_addition(&mut h),
+        asked_about_an_addition(&mut q)
+    );
+    let PeerMessage::ValidateAdmission { id, .. } = absent else {
+        unreachable!()
+    };
+    h.send(&PeerMessage::AdmissionValidated {
+        id,
+        validation: None,
+    })
+    .await;
+    let proof = vouched(&q.key, found);
+    q.send(&proof).await;
+    open_or_refusal::<SendAccepted>(&alice.response(sent[0]).await.unwrap()).unwrap();
+
+    let introduction = IntroductionAcross {
+        org: org.id,
+        request: AcrossRequest::Submit(IntroductionSubmit {
+            recipient: bob.principal,
+            id: rtk_types::IntroductionId::from_bytes(random16()),
+            step: IntroductionStep::Introduce(b"invitation".to_vec().into()),
+        }),
+    };
+    let frame = alice.corr_frame(Frame::wrap(0, &introduction).unwrap());
+    let sent = alice.send_frames(vec![frame]).await;
+    let mut questions = [0, 0];
+    let mut changes = [0, 0];
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let (index, message) = tokio::select! {
+            msg = h.recv(WAIT) => (0, msg),
+            msg = q.recv(WAIT) => (1, msg),
+            () = tokio::time::sleep_until(deadline) => panic!("waiting for introduction"),
+        };
+        let peer = if index == 0 { &mut h } else { &mut q };
+        match message.expect("linked") {
+            PeerMessage::Locate { id, .. } => {
+                peer.send(&PeerMessage::Located { id, relays: None }).await
+            }
+            PeerMessage::Request { id, frame, .. } => {
+                let reply = match frame.open::<IntroductionAcross>().unwrap().request {
+                    AcrossRequest::Cards(read) => {
+                        assert_eq!(read.principal, bob.principal);
+                        questions[index] += 1;
+                        if index == 0 {
+                            Frame::wrap(
+                                frame.corr,
+                                &Refused {
+                                    outcome: Outcome::NotFound,
+                                },
+                            )
+                            .unwrap()
+                        } else {
+                            Frame::wrap(
+                                frame.corr,
+                                &IntroductionCards {
+                                    cards: vec![(bob.device, b"card".to_vec().into())],
+                                },
+                            )
+                            .unwrap()
+                        }
+                    }
+                    AcrossRequest::Submit(change) => {
+                        assert_eq!(AcrossRequest::Submit(change), introduction.request);
+                        changes[index] += 1;
+                        Frame::wrap(
+                            frame.corr,
+                            &Accepted {
+                                seq: None,
+                                data: None,
+                            },
+                        )
+                        .unwrap()
+                    }
+                    AcrossRequest::Read(_) => panic!("unexpected read"),
+                };
+                peer.send(&PeerMessage::Response {
+                    id,
+                    frames: vec![reply],
+                })
+                .await;
+                if changes[1] == 1 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    open_or_refusal::<Accepted>(&alice.response(sent[0]).await.unwrap()).unwrap();
+    assert_eq!(questions, [1, 1]);
+    assert_eq!(changes, [0, 1]);
+    for peer in [&mut h, &mut q] {
+        while let Some(message) = peer.recv(QUIET).await {
+            assert!(!matches!(message, PeerMessage::Request { .. }));
+        }
+    }
+    alice.close().await;
+    drop((h, q));
+    r.stop().await;
 }
 
 /// Both peers claim the same domain. Neither one was uniquely selected to answer.

@@ -2725,13 +2725,7 @@ where
                     crate::introduction::from_peer(shared, &caller, across.request).await?;
                 return Ok(vec![answer]);
             }
-            let peer = shared
-                .federation
-                .as_ref()
-                .ok_or_else(BrokerError::not_found)?
-                .route_to_home(across.org)?;
-            let nowhere = crate::introduction::NO_SPACE;
-            forward(shared, peer, nowhere, session, frame, caller.probationary).await
+            across_homes(shared, session, frame, across, caller.probationary).await
         }
         (caps::SIGNATURE_BINDING, wire::ops::BRIDGE_HANDOFF) => {
             let input: wire::BridgeHandoffSubmit = frame.open()?;
@@ -3535,6 +3529,101 @@ where
         }
         _ => Err(BrokerError::refused(Outcome::Malformed)),
     }
+}
+
+/// Reads may use any matching home. A change is sent once, after exactly
+/// one destination has answered for the recipient or the existing exchange.
+async fn across_homes<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    session: &Session,
+    frame: Frame,
+    across: wire::IntroductionAcross,
+    probationary: bool,
+) -> BrokerResult<Vec<Frame>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    use wire::AcrossRequest;
+    let federation = shared
+        .federation
+        .as_ref()
+        .ok_or_else(BrokerError::not_found)?;
+    let peers: Vec<_> = federation.homes(across.org).collect();
+    let nowhere = crate::introduction::NO_SPACE;
+    match peers.as_slice() {
+        [] => return Err(BrokerError::not_found()),
+        [peer] => return forward(shared, *peer, nowhere, session, frame, probationary).await,
+        _ => {}
+    }
+    let submit = matches!(&across.request, AcrossRequest::Submit(_));
+    let request = match across.request {
+        AcrossRequest::Submit(change) => match change.step {
+            wire::IntroductionStep::Introduce(_) => {
+                AcrossRequest::Cards(wire::IntroductionCardRead {
+                    principal: change.recipient,
+                })
+            }
+            _ => AcrossRequest::Read(wire::IntroductionRead {
+                recipient: change.recipient,
+                id: change.id,
+            }),
+        },
+        query => query,
+    };
+    let cards = matches!(&request, AcrossRequest::Cards(_));
+    let probe = Frame::wrap(
+        frame.corr,
+        &wire::IntroductionAcross {
+            org: across.org,
+            request,
+        },
+    )?;
+    let mut answers: futures::stream::FuturesUnordered<_> = peers
+        .into_iter()
+        .map(|peer| {
+            let request = forward(shared, peer, nowhere, session, probe.clone(), probationary);
+            async move { (peer, request.await) }
+        })
+        .collect();
+    let mut destination = None;
+    let mut uncertain = false;
+    let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
+    while let Some((peer, answer)) = answers.next().await {
+        let Ok(frames) = answer else {
+            uncertain = true;
+            continue;
+        };
+        let [reply] = frames.as_slice() else {
+            uncertain = true;
+            continue;
+        };
+        if reply
+            .open::<Refused>()
+            .is_ok_and(|r| r.outcome == Outcome::NotFound)
+        {
+            continue;
+        }
+        let found = if cards {
+            reply
+                .open::<wire::IntroductionCards>()
+                .is_ok_and(|c| !c.cards.is_empty())
+        } else {
+            reply.open::<wire::IntroductionContent>().is_ok()
+        };
+        if !found {
+            uncertain = true;
+        } else if !submit {
+            return Ok(frames);
+        } else if destination.replace(peer).is_some() {
+            return Err(unavailable());
+        }
+    }
+    if uncertain {
+        return Err(unavailable());
+    }
+    let peer = destination.ok_or_else(BrokerError::not_found)?;
+    forward(shared, peer, nowhere, session, frame, probationary).await
 }
 
 /// Forward `frame` of `session`'s device for `space` to `peer`, the next broker toward the

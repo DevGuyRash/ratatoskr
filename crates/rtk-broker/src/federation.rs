@@ -792,9 +792,12 @@ impl Federation {
         Ok(first)
     }
 
-    pub(crate) fn route_to_home(&self, org: OrgId) -> BrokerResult<BrokerId> {
-        self.unique_route(|peer| peer.orgs.contains(&org))?
-            .ok_or_else(BrokerError::not_found)
+    /// Pins for an organization are routes, not a choice of one authoritative log.
+    pub(crate) fn homes(&self, org: OrgId) -> impl Iterator<Item = BrokerId> + '_ {
+        self.peers
+            .iter()
+            .filter(move |(_, peer)| peer.orgs.contains(&org))
+            .map(|(id, _)| *id)
     }
 
     /// The peer hosting the KT of a handle's domain, if any.
@@ -1331,7 +1334,28 @@ impl Federation {
         certificate: rtk_proto::Signed<rtk_proto::DeviceCertificate>,
         permission: rtk_proto::Signed<crate::identity_admission::JournalPermission>,
     ) -> BrokerResult<rtk_proto::Signed<crate::identity_admission::ValidatedAdmission>> {
-        let peer = self.route_to_home(org)?;
+        let mut answers: futures::stream::FuturesUnordered<_> = self
+            .homes(org)
+            .map(|peer| self.ask_admission(peer, org, &certificate, &permission))
+            .collect();
+        let mut refusal = BrokerError::not_found();
+        while let Some(answer) = answers.next().await {
+            match answer {
+                Ok(proof) => return Ok(proof),
+                Err(BrokerError::Refused(Outcome::NotFound)) => {}
+                Err(error) => refusal = error,
+            }
+        }
+        Err(refusal)
+    }
+
+    async fn ask_admission(
+        &self,
+        peer: BrokerId,
+        org: OrgId,
+        certificate: &rtk_proto::Signed<rtk_proto::DeviceCertificate>,
+        permission: &rtk_proto::Signed<crate::identity_admission::JournalPermission>,
+    ) -> BrokerResult<rtk_proto::Signed<crate::identity_admission::ValidatedAdmission>> {
         let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
         self.require_trust(peer).map_err(|_| unavailable())?;
         match self
@@ -1345,8 +1369,8 @@ impl Federation {
             Ok(PeerMessage::AdmissionValidated {
                 validation: Some(validation),
                 ..
-            }) if validation.statement.certificate == certificate
-                && validation.statement.permission == permission =>
+            }) if &validation.statement.certificate == certificate
+                && &validation.statement.permission == permission =>
             {
                 validation.verify(&self.peers[&peer].key)?.check_home(org)?;
                 Ok(*validation)
