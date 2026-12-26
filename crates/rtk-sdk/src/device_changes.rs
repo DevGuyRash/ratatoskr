@@ -56,7 +56,9 @@ impl<'a> ByCertificate<'a> {
         let [removals, codes, keys] = held.map_or([0; 3], |held| {
             [
                 held.removals.len().min(facts.removals.len()),
-                held.recovery_changes.len().min(facts.recovery_changes.len()),
+                held.recovery_changes
+                    .len()
+                    .min(facts.recovery_changes.len()),
                 held.rotations.len().min(facts.rotations.len()),
             ]
         });
@@ -122,11 +124,13 @@ impl Changes<'_> {
         let mut next: BTreeSet<usize> = (0..self.keys.len()).collect();
         let mut applied = vec![false; self.keys.len()];
         loop {
-            let applies = if let Some(change) =
+            // A key that is there from now on, or that signed one change less.
+            let key = if let Some(change) =
                 (self.codes).pop_front_if(|change| set.active_with(&change.signer).is_some())
             {
                 let rotation = change.rotation.clone();
                 set.rotate_recovery_key(rotation, change.device_signature, &change.signer)?;
+                signed.entry(change.signer).and_modify(|left| *left -= 1);
                 change.signer
             } else if let Some(index) = self.next_key(&mut next, &signed, set) {
                 set.apply_device_key_rotation(self.keys[index].clone())?;
@@ -134,19 +138,27 @@ impl Changes<'_> {
                 self.keys[index].new_key
             } else if let Some(change) = self.removals.pop_front() {
                 set.remove(change.removal.clone(), &change.signer)?;
+                signed.entry(change.signer).and_modify(|left| *left -= 1);
                 change.signer
             } else {
                 break;
             };
-            if let Some(left) = signed.get_mut(&applies) {
-                *left = left.saturating_sub(1);
-            }
-            next.extend(follow.get(&applies).into_iter().flatten().filter(|index| !applied[**index]));
+            next.extend(
+                follow
+                    .get(&key)
+                    .into_iter()
+                    .flatten()
+                    .filter(|index| !applied[**index]),
+            );
         }
         if !self.codes.is_empty() {
             return Err(Outcome::NotAdmitted.into());
         }
-        let left = self.keys.iter().zip(applied).filter(|(_, applied)| !applied);
+        let left = self
+            .keys
+            .iter()
+            .zip(applied)
+            .filter(|(_, applied)| !applied);
         for (rotation, _) in left {
             check_of_removed(set, of_removed, rotation)?;
         }

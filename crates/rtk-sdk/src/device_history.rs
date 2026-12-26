@@ -469,7 +469,8 @@ impl Waiting {
 
     fn wake(&mut self, came: impl IntoIterator<Item = Awaits>) {
         for came in came {
-            self.ready.extend(self.by.remove(&came).into_iter().flatten());
+            self.ready
+                .extend(self.by.remove(&came).into_iter().flatten());
         }
     }
 
@@ -731,7 +732,8 @@ impl History<'_> {
 
     fn count(&mut self, change: &DeviceSetChange, position: u64) {
         let signer = change.decided_with();
-        self.counted.extend(signer.map(|signer| (position, *signer)));
+        self.counted
+            .extend(signer.map(|signer| (position, *signer)));
     }
 
     fn has(&self, record: &IdentityRecord) -> bool {
@@ -820,7 +822,7 @@ impl History<'_> {
     fn recover(&mut self, record: &IdentityRecord) -> Tried {
         let changes = match self.recovery(record) {
             Ok(changes) => changes,
-            Err((tried, _)) => return tried,
+            Err(why) => return why.0,
         };
         let before = self.clone();
         for change in changes {
@@ -837,15 +839,15 @@ impl History<'_> {
     fn recovery(
         &self,
         record: &IdentityRecord,
-    ) -> std::result::Result<[DeviceSetChange; 2], (Tried, Option<String>)> {
-        let because = |tried, why: &str| (tried, Some(why.to_owned()));
+    ) -> std::result::Result<[DeviceSetChange; 2], Box<(Tried, Option<String>)>> {
+        let because = |tried, why: &str| Box::new((tried, Some(why.to_owned())));
         let never = |why| because(Tried::Never, why);
         let (certificate, code) = crate::identity_recovery::announced_device(record)
             .ok_or_else(|| never("what it announces does not fit together"))?;
         if self.set.device(certificate.statement.device).is_some() {
             return Err(never("the identity has that device already"));
         }
-        let signer = self.set.recovery_key().ok_or((Tried::Never, None))?;
+        let signer = (self.set.recovery_key()).ok_or_else(|| Box::new((Tried::Never, None)))?;
         if self.contradicted {
             return Err(never(
                 "its journal names another first recovery code than this device was told",
@@ -878,8 +880,10 @@ impl History<'_> {
     fn ignores(&self, ctx: &Ctx<'_>, record: &IdentityRecord) -> Result<Option<Ignored>> {
         let why = match self.recovery(record) {
             Ok(_) => return Ok(None),
-            Err((_, Some(why))) => why,
-            Err((_, None)) => crate::first_code::why_none(ctx, &self.facts)?.to_owned(),
+            Err(why) => match why.1 {
+                Some(why) => why,
+                None => crate::first_code::why_none(ctx, &self.facts)?.to_owned(),
+            },
         };
         Ok(Ignored::of(record, why))
     }
@@ -974,7 +978,8 @@ impl History<'_> {
                 if self.set.active_with(signer).is_none() {
                     return Tried::Awaits(Awaits::Key(*signer));
                 }
-                if self.set.recovery_key().is_none() || !self.set.code_may_follow(&rotation.statement)
+                if self.set.recovery_key().is_none()
+                    || !self.set.code_may_follow(&rotation.statement)
                 {
                     return Tried::Never;
                 }

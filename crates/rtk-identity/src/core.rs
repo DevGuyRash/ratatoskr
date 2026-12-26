@@ -570,12 +570,9 @@ impl DeviceSet {
     /// certificate.
     pub(crate) fn recovery_signer_of(&self, device: DeviceId) -> Option<VerifyingKey> {
         let device = self.devices.get(&device)?;
-        device.code.filter(|_| {
-            matches!(
-                device.certificate.admitted_by,
-                Admitter::RecoverySigner(_)
-            )
-        })
+        device
+            .code
+            .filter(|_| matches!(device.certificate.admitted_by, Admitter::RecoverySigner(_)))
     }
 
     /// Whether `certificate` is in the chain, `code` admitted it, and what put this code in force is

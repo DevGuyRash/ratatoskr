@@ -1891,8 +1891,7 @@ fn verified_recovery(
     device_set: &DeviceSet,
     window: DurationMs,
 ) -> Result<RecoveryEvent, IdentityError> {
-    let event =
-        RecoveryAnnouncement::verify(announcement, device_set, authority, point, window)?;
+    let event = RecoveryAnnouncement::verify(announcement, device_set, authority, point, window)?;
     if !names_its_controllers(&announcement.statement, controllers, device_set) {
         return Err(IdentityError::PolicyDenied);
     }
@@ -1923,9 +1922,17 @@ pub(crate) fn recovery_by_code(
     };
     let shown = certificate.as_ref().zip(code.as_ref());
     let (controllers, at) = (controllers.as_ref(), entry.point());
-    verified_recovery(announcement, None, controllers, shown, at, device_set, window)
-        .ok()
-        .filter(|event| event.kind == RecoveryEventKind::RecoveredWithRecoveryKey)
+    verified_recovery(
+        announcement,
+        None,
+        controllers,
+        shown,
+        at,
+        device_set,
+        window,
+    )
+    .ok()
+    .filter(|event| event.kind == RecoveryEventKind::RecoveredWithRecoveryKey)
 }
 
 /// Verify one journaled recovery announcement and decide where it stands at `now`.

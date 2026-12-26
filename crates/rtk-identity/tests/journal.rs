@@ -3322,7 +3322,12 @@ fn void(c: &Contested, devices: &DeviceSet, entries: &[(u64, IdentityEvent)]) ->
     let index = JournalIndex::of(&entries);
     let mut contested = ContestedDevices::default();
     Objections::of(&index, c.p.id, WINDOW)
-        .read(entries.len() - 1, true, &mut devices.clone(), &mut contested)
+        .read(
+            entries.len() - 1,
+            true,
+            &mut devices.clone(),
+            &mut contested,
+        )
         .unwrap();
     let void = entries.iter().filter(|entry| match &entry.event {
         IdentityEvent::Record(IdentityRecord::DeviceSet(change)) => {

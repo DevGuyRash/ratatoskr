@@ -93,15 +93,15 @@ pub use handles::{
     RECOVERY_ROLE_BINDING_AUTHORIZATION, RenameEvent, RenameInitiator, normalize_handle,
 };
 pub use join::{JoinState, VerifiedJoinConsent, WelcomeAuthorization, sign_join_consent};
-pub use objections::{ContestedDevices, JournalIndex, Objections};
 pub use journal::{
-    AnnouncementSigner, BindingRevocationRecord, DeviceSetChange, EXPULSION,
-    Expulsion, IdentityContext, IdentityEvent, IdentityRecord, IdentityState, JournaledIdentity,
+    AnnouncementSigner, BindingRevocationRecord, DeviceSetChange, EXPULSION, Expulsion,
+    IdentityContext, IdentityEvent, IdentityRecord, IdentityState, JournaledIdentity,
     RECOVERY_ANNOUNCEMENT_AUTHORITY, RECOVERY_ANNOUNCEMENT_DEVICE, RecoveryAnnouncement,
     RecoveryContest, RecoveryRecord, RecoveryState, RevocationState, SpentCode, StatementRecord,
     StatementState, replay_custody, replay_identity, replay_recoveries,
 };
 pub use markings::*;
+pub use objections::{ContestedDevices, JournalIndex, Objections};
 pub use openpgp::OpenPgpCert;
 pub use org::{
     IdentityAuthorityKeyCertificate, ORG_NAMESPACE, OrgNamespace, OrgRoot, OrgRootRotation,
