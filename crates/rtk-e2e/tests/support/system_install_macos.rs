@@ -434,9 +434,11 @@ struct Proof {
     directory: PathBuf,
     build: String,
     sip_status: String,
-    /// What [`snapshot`] answered an agent on this machine, or why there was none to open.
+    /// What [`snapshot`] answered an agent on this machine.
     snapshot: Value,
     steps: Vec<String>,
+    /// What this Mac did not let the proof try, and why. `passed` says nothing about these.
+    not_tried: Vec<String>,
     started: Instant,
 }
 impl Proof {
@@ -457,6 +459,7 @@ impl Proof {
                 "build": self.build,
                 "passed": passed,
                 "steps": self.steps,
+                "not_tried": self.not_tried,
                 "snapshot": self.snapshot,
                 "system_integrity_protection": self.sip_status,
                 "macos": tool("/usr/bin/sw_vers", &["-productVersion"]).trim(),
@@ -854,6 +857,7 @@ fn prove(directory: &Path) {
             &fs::read(directory.join("rtkd")).unwrap(),
         )),
         snapshot: Value::Null,
+        not_tried: Vec::new(),
         steps: Vec::new(),
         started: Instant::now(),
     };
@@ -1079,7 +1083,7 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
     proof.step("no process of the operator's account, an administrator's, or of another reads the keys, the seeds or the memory of a service, changes what it runs, takes its place or uses the custodian, also after it restarted the service where launchd lets it; root, with the same attempts, reads all of it");
 
     // Time Machine takes one every hour by itself. A Mac without room for one, or a virtual one, may refuse;
-    // that this was not tried there is then part of the record, and nobody reads a step that did not happen.
+    // the record then names this among what was not tried.
     let (made, said, why) = run(Command::new("/usr/bin/tmutil").arg("localsnapshot"));
     if made.success() {
         let taken = tool(
@@ -1104,8 +1108,12 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
         );
         proof.step("a snapshot of the disk gives the keys to no program without Full Disk Access; what one with it gets is recorded in this proof");
     } else {
-        proof.snapshot = json!({"not_tried": format!("{said} {why}").trim()});
-        println!("NOT TRIED, this Mac takes no snapshot of its disk: {made} {said} {why}");
+        let why = format!(
+            "whether a snapshot of the disk gives the keys away: tmutil localsnapshot, {made}, {}",
+            format!("{said} {why}").trim()
+        );
+        println!("NOT TRIED: {why}");
+        proof.not_tried.push(why);
     }
 
     // ---- Damage ----
