@@ -5061,15 +5061,13 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     // A retry can leave more than one signed consent for this space. Select only the
     // KeyPackage named by this Welcome, then authenticate it before consuming any key.
     let (decision, _) = admission_consent_at(ctx, &statement, added_at, asked)?;
-    let distrusted = needs_word(ctx, &statement)?;
     // The consent had to stand when the commit was sequenced. A device that was away since reads
     // the Welcome later, and is a member all the same.
     let authorized = |pending: &PendingJoin| {
         pending.consent.statement.space == statement.space
             && pending.consent.statement.inviter_principal == statement.inviter
             && pending.consent.statement.expiry > commit.delivered_at
-            && (pending.accepted_in_ceremony
-                || (decision == rtk_proto::ConsentDecision::Allow && !distrusted))
+            && (pending.accepted_in_ceremony || decision == rtk_proto::ConsentDecision::Allow)
     };
     // On Ask the ceremony must cover this exact signed invitation before even
     // the public routing hint is read. Recheck the selected package below.
