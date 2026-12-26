@@ -343,7 +343,7 @@ pub(crate) fn named_approvers(
 /// Those of [`named_approvers`] whose decision counts where a person has to decide (§6.9, §17.6): an
 /// agent that holds `approval:sign` is none of them. Somebody this device has not learned to know may
 /// be a person.
-fn named_people(
+pub(crate) fn named_people(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     excluded: &[PrincipalId],

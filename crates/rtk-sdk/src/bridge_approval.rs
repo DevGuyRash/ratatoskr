@@ -349,9 +349,9 @@ pub struct ApprovalAsk {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Ask {
+pub(crate) struct Ask {
     requester: PrincipalId,
-    message: MessageRef,
+    pub message: MessageRef,
 }
 
 /// The approvals an attachment relied on, as the attacher judged them at its commit point and as

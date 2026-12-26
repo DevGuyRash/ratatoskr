@@ -564,6 +564,7 @@ pub async fn dispatch_with_caller(
         | SpaceFork
         | SpaceSearch
         | SpacePolicySetEnvelope
+        | SpacePolicySetThreshold
         | SpacePolicySetPadding
         | SpaceLegalHoldApply
         | Dm
@@ -576,7 +577,8 @@ pub async fn dispatch_with_caller(
         MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageReshare
         | MessageSearch | MessageModerate | AttachmentRead | Inbox | InboxWatch | Ack
         | ReactionSend | ProgressSend | IntroductionSend | Burn | BurnOwnCopy | Checkpoint
-        | ApprovalList | ApprovalPropose | ApprovalRevoke => {
+        | ApprovalAsk | ApprovalStatus | ApprovalDecide | ApprovalReject | ApprovalList
+        | ApprovalPropose | ApprovalRevoke => {
             apart(move || message::dispatch(operation, request, context))
         }
         AirlockList | AirlockDecline => {

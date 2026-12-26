@@ -794,3 +794,101 @@ async fn an_answer_to_somebody_elses_question_leaves_the_real_one_open() {
     e.close().await;
     w.close().await;
 }
+
+#[cfg(feature = "surface")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preview_binds_the_question_and_status_follows_signed_answers() {
+    use rtk_api::dto::{
+        ApprovalAudience, ApprovalDecisionRequest, ApprovalDecisionView, RequestRef,
+    };
+    let w = world(8900).await;
+    let bob = &w.bob.endpoint;
+    let carol = &w.carol.endpoint;
+    let target = RequestRef {
+        space: w.space,
+        request: id(1),
+    };
+    w.asks_for_payout(id(1), 5).await;
+    let before = bob.approval_status(target.clone()).await.unwrap();
+    let ApprovalAudience::Principals(recipients) = &before.ask.audience else {
+        panic!("private question")
+    };
+    assert_eq!(
+        recipients.iter().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from([w.alice.principal, w.bob.principal, w.carol.principal])
+    );
+    assert_eq!(before.approvers, [w.carol.principal]);
+    assert!(before.ceremony_required && before.questions.is_empty() && before.answers.is_empty());
+    let mut wrong = before.ask.clone();
+    wrong.audience = ApprovalAudience::Principals(vec![w.bob.principal]);
+    assert_eq!(
+        bob.ask_approval(wrong).await.unwrap_err().outcome(),
+        Outcome::CasConflict
+    );
+    let sent = bob.ask_approval(before.ask).await.unwrap();
+    let seq = w.b.wait_accepted(sent, WAIT).await.unwrap();
+    w.through(seq).await;
+    let message = w.at(seq).await;
+    assert_eq!(
+        bob.approval_status(target.clone()).await.unwrap().questions,
+        [message]
+    );
+    let direct = ApprovalDecisionRequest {
+        message,
+        decision: ApprovalDecisionView::Approve,
+    };
+    assert_eq!(
+        carol.decide_approval(direct).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    let seq = answer(&w.carol, &w.c, message).await;
+    w.through(seq).await;
+    let status = bob.approval_status(target.clone()).await.unwrap();
+    assert_eq!(status.answers.len(), 1);
+    assert_eq!(status.answers[0].decision, ApprovalDecisionView::Approve);
+    assert_eq!(status.answers[0].approver, w.carol.principal);
+    assert!(
+        carol
+            .revoke_approval(status.answers[0].message, &w.c)
+            .await
+            .unwrap()
+    );
+    w.through(carol.space_info(w.space).await.unwrap().cursor)
+        .await;
+    assert!(
+        bob.approval_status(target)
+            .await
+            .unwrap()
+            .answers
+            .is_empty()
+    );
+
+    let target = RequestRef {
+        space: w.space,
+        request: id(2),
+    };
+    w.asks(
+        id(2),
+        DEPLOY_E2,
+        rtk_codec::to_vec(&7u32).unwrap(),
+        &[&w.bob],
+    )
+    .await;
+    let before = bob.approval_status(target.clone()).await.unwrap();
+    assert!(!before.ceremony_required);
+    let sent = bob.ask_approval(before.ask).await.unwrap();
+    let seq = w.b.wait_accepted(sent, WAIT).await.unwrap();
+    w.through(seq).await;
+    let refusal = ApprovalDecisionRequest {
+        message: w.at(seq).await,
+        decision: ApprovalDecisionView::Reject,
+    };
+    let sent = carol.decide_approval(refusal).await.unwrap();
+    let seq = w.c.wait_accepted(sent, WAIT).await.unwrap();
+    w.through(seq).await;
+    let status = bob.approval_status(target).await.unwrap();
+    assert_eq!(status.answers.len(), 1);
+    assert_eq!(status.answers[0].decision, ApprovalDecisionView::Reject);
+    assert_eq!(status.answers[0].message, w.at(seq).await);
+    w.close().await;
+}

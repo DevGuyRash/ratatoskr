@@ -357,7 +357,37 @@ pub(super) async fn dispatch(
             }
             crate::api::completed(operation, super::thread::page(items, &page)?)
         }
-        (OperationId::ApprovalPropose, Request::ApprovalPropose(input)) => {
+        (OperationId::ApprovalStatus, Request::ApprovalStatus(input)) => crate::api::completed(
+            operation,
+            endpoint
+                .endpoint()
+                .approval_status(input)
+                .await
+                .map_err(domain)?,
+        ),
+        (OperationId::ApprovalAsk, Request::ApprovalAsk(input)) => {
+            queued(
+                operation,
+                endpoint.endpoint().ask_approval(input).await,
+                &context,
+            )
+            .await
+        }
+        (OperationId::ApprovalDecide, Request::ApprovalDecide(input)) => {
+            queued(
+                operation,
+                endpoint.endpoint().decide_approval(input).await,
+                &context,
+            )
+            .await
+        }
+        (OperationId::ApprovalPropose, Request::ApprovalPropose(input))
+        | (OperationId::ApprovalReject, Request::ApprovalReject(input)) => {
+            let decision = if operation == OperationId::ApprovalReject {
+                rtk_proto::ApprovalDecision::Reject
+            } else {
+                rtk_proto::ApprovalDecision::Approve
+            };
             // The request's typed arguments decide what the human is shown; the ask itself may
             // have been written by anyone in the space.
             let ask = endpoint
@@ -379,11 +409,7 @@ pub(super) async fn dispatch(
             }
             let expiry = rtk_env::Clock::now(&rtk_env::SystemClock)
                 .saturating_add(rtk_types::DurationMs::from_mins(10));
-            match endpoint
-                .endpoint()
-                .approve(ask, rtk_proto::ApprovalDecision::Approve, expiry)
-                .await
-            {
+            match endpoint.endpoint().approve(ask, decision, expiry).await {
                 Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
                     let held = endpoint
                         .endpoint()
@@ -399,7 +425,6 @@ pub(super) async fn dispatch(
                     )
                 }
                 Err(error) => Err(domain(error)),
-                // An operation no human must decide is approved by asking for it.
                 Ok(_) => Err(Error::refused(
                     Outcome::PolicyDenied,
                     "this request needs no human decision",

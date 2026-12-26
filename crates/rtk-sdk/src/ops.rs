@@ -2154,13 +2154,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let asked = request.payload();
             let audience = crate::approval::asked_of(ctx, request.space, &asked)?;
-            let mut compose = Compose::new(
-                request.space,
-                request.thread,
-                Payload::ApprovalRequest(asked),
-            );
-            compose.audience = audience;
-            outbox::queue(ctx, compose)
+            queue_question(ctx, request.space, request.thread, asked, audience)
         })
         .await
     }
@@ -2177,17 +2171,7 @@ impl Endpoint {
             if let Err(outcome) = crate::dispatch::retention_gate(ctx, held.message())? {
                 return Ok(Err(outcome));
             }
-            let args = crate::request::args(ctx.tx, space, request)?;
-            Ok(Ok(ApprovalRequest {
-                question: None,
-                space,
-                thread: held.header.statement.thread,
-                request,
-                request_generation: crate::ceremony::REQUEST_GENERATION,
-                op: held.op.clone(),
-                args: args.to_vec(),
-                scope: crate::ceremony::operation_scope(&held.op, &args, held.message())?,
-            }))
+            held_question(ctx, &held).map(Ok)
         })
         .await?
         .map_err(SdkError::Outcome)
@@ -3460,4 +3444,34 @@ pub(crate) fn queue_request(
     });
     let id = outbox::queue(ctx, compose)?;
     Ok((id, request_id))
+}
+
+pub(crate) fn held_question(
+    ctx: &Ctx<'_>,
+    held: &crate::request::RequestRecord,
+) -> Result<ApprovalRequest> {
+    let space = held.space;
+    let request = held.request_id();
+    let args = crate::request::args(ctx.tx, space, request)?;
+    Ok(ApprovalRequest {
+        question: None,
+        space,
+        thread: held.header.statement.thread,
+        request,
+        request_generation: crate::ceremony::REQUEST_GENERATION,
+        op: held.op.clone(),
+        args: args.to_vec(),
+        scope: crate::ceremony::operation_scope(&held.op, &args, held.message())?,
+    })
+}
+pub(crate) fn queue_question(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    thread: ThreadId,
+    asked: ApprovalRequestPayload,
+    audience: rtk_proto::Audience,
+) -> Result<OutboxId> {
+    let mut compose = Compose::new(space, thread, Payload::ApprovalRequest(asked));
+    compose.audience = audience;
+    outbox::queue(ctx, compose)
 }

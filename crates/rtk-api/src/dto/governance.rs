@@ -916,7 +916,7 @@ pub struct ConfirmRequest {
 }
 
 /// A decision another member asked the space's approvers for, that the caller, one of them, has not
-/// made. `approval.propose` on `message` prepares it.
+/// made. Use `approval.propose` for agreement or `approval.reject` for refusal.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ApprovalAskView {
     #[schemars(with = "Via<MessageRef>")]
@@ -929,7 +929,7 @@ pub struct ApprovalAskView {
     pub rendered: String,
 }
 
-/// Prepare or submit an approval; only canonical signed decisions authorize consumption.
+/// Check an existing proposal. The daemon requires a separate ceremony and never submits this artifact.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ApproveRequest {
@@ -1691,4 +1691,71 @@ pub struct ConfigDocument {
 pub struct ConfigResult {
     pub toml: String,
     pub restart_required: bool,
+}
+
+/// The argument audience of an approval question (§6.9). Subscribers are a live group.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ApprovalAudience {
+    /// All current members may receive the arguments. Membership may change before delivery.
+    ThreadSubscribers(#[schemars(with = "Vec<Via<PrincipalId>>")] Vec<PrincipalId>),
+    Principals(#[schemars(with = "Vec<Via<PrincipalId>>")] Vec<PrincipalId>),
+}
+
+/// Echo the ask from approval.status. A changed target, policy or audience requires another look.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalAskRequest {
+    pub target: RequestRef,
+    #[schemars(with = "Via<MessageRef>")]
+    pub original: MessageRef,
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
+    pub audience: ApprovalAudience,
+}
+
+/// A signed answer observed here. Only the executor checks whether it counts at commit.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalAnswer {
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub approver: PrincipalId,
+    pub decision: ApprovalDecisionView,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expiry: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalStatusView {
+    pub ask: ApprovalAskRequest,
+    pub operation: String,
+    pub ceremony_required: bool,
+    pub threshold: u32,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub approvers: Vec<PrincipalId>,
+    /// Matching questions already sequenced here.
+    #[schemars(with = "Vec<Via<MessageRef>>")]
+    pub questions: Vec<MessageRef>,
+    /// Matching signatures under this policy, excluding revoked answers. This is not authorization.
+    pub answers: Vec<ApprovalAnswer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalDecisionRequest {
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+    pub decision: ApprovalDecisionView,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalThresholdRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<Generation>")]
+    pub if_generation: Generation,
+    /// Number of distinct approvers required, at least one.
+    pub threshold: u32,
 }

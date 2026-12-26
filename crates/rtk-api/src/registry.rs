@@ -257,7 +257,16 @@ impl OperationSpec {
             SecretForward => result.push(F::TargetBurned),
             HandleResolve => result.push(F::HandleRetired),
             // The request to decide on is itself a message that can burn before it is read.
-            ApprovalPropose => result.extend([F::TargetBurned, F::NotVisible, F::DecryptFailed]),
+            ApprovalAsk | ApprovalDecide => result.extend([
+                F::TargetBurned,
+                F::NotVisible,
+                F::DecryptFailed,
+                F::TargetMismatch,
+                F::CasConflict,
+            ]),
+            ApprovalStatus | ApprovalReject | ApprovalPropose => {
+                result.extend([F::TargetBurned, F::NotVisible, F::DecryptFailed])
+            }
             // Every gate of the first attempt decides again, the message's burn among them.
             WebhookRedrive => result.extend([
                 F::TargetBurned,
@@ -358,6 +367,7 @@ impl OperationSpec {
         if matches!(
             self.id,
             SpaceUpdate
+                | SpacePolicySetThreshold
                 | SpaceRemove
                 | SpaceAutoAdmit
                 | DirectoryList
@@ -656,10 +666,15 @@ pub fn operation(id: &str) -> Result<&'static OperationSpec, ApiError> {
     Ok(id.parse::<OperationId>()?.spec())
 }
 
-/// Resolve exactly the name emitted by `mcp_tools`, including IDs containing hyphens.
-pub fn operation_for_tool(name: &str) -> Result<&'static OperationSpec, ApiError> {
+pub(crate) fn mcp_operations() -> impl Iterator<Item = &'static OperationSpec> {
     operations()
         .iter()
+        .filter(|spec| spec.id != OperationId::Rehearse)
+}
+
+/// Resolve exactly the name emitted by `mcp_tools`, including IDs containing hyphens.
+pub fn operation_for_tool(name: &str) -> Result<&'static OperationSpec, ApiError> {
+    mcp_operations()
         .find(|spec| spec.mcp_name() == name)
         .ok_or_else(|| ApiError::new(ErrorKind::UnknownOperation))
 }
@@ -688,8 +703,13 @@ catalogue! {
     SpacePolicySetPadding: "space.policy.set_padding", 1, PaddingRequest => Committed, Identity, false, "Choose the size buckets that messages and attachments of a space are padded to.";
     SpaceLegalHoldApply: "space.legal_hold.apply", 2, LegalHoldRequest => Committed, Identity, false, "Raise the retention floor and, when required, ceiling for messages not already deleted.";
     CallSetSpeakingMode: "call.set_speaking_mode", 2, SpeakingModeRequest => Committed, Write, false, "Sequence the space's visible or hidden speaking policy; never silently downgrade a call.";
-    ApprovalList: "approval.list", 1, PageRequest => Page<ApprovalAskView>, Read, false, "List decisions other members asked for that wait for the caller as an approver.";
-    ApprovalPropose: "approval.propose", 1, MessageRequest => ProposalView, Write, false, "Prepare this principal's decision on an approval another member asked the space for; confirm it in a ceremony.";
+    ApprovalStatus: "approval.status", 1, RequestRef => ApprovalStatusView, Read, false, "Preview who receives the held request's arguments and poll for questions and signed answers. Only the executor checks authorization.";
+    ApprovalAsk: "approval.ask", 1, ApprovalAskRequest => SendResult, Send, false, "Queue a question with the exact ask from approval.status. Poll approval.status with target for its message and answers.";
+    ApprovalReject: "approval.reject", 1, MessageRequest => ProposalView, Write, false, "Prepare a refusal of a human approval request. Confirm the proposal in a separate ceremony.";
+    ApprovalDecide: "approval.decide", 1, ApprovalDecisionRequest => SendResult, Send, false, "Sign and queue an approval or rejection for a question that needs no human ceremony.";
+    SpacePolicySetThreshold: "space.policy.set_threshold", 1, ApprovalThresholdRequest => Committed, Identity, false, "Set the number of distinct approvers required in this space at the given policy generation.";
+    ApprovalList: "approval.list", 1, PageRequest => Page<ApprovalAskView>, Read, false, "List pending human approval ceremonies. For other questions read the approval-request message and use approval.decide.";
+    ApprovalPropose: "approval.propose", 1, MessageRequest => ProposalView, Write, false, "Prepare agreement to a human approval request. Confirm the proposal in a separate ceremony.";
     ApprovalRevoke: "approval.revoke", 2, MessageRequest => ApprovalRevocationResult, Write, false, "Revoke an approval before its commit point, reporting when the operation can no longer be stopped.";
     MentionResults: "mention.results", 1, MessageRequest => Vec<MentionReport>, Read, false, "Read how each mention in one of the caller's messages ended, with the subscription offer a member that does not follow the thread can be sent.";
     MentionPull: "mention.pull", 1, MentionPullRequest => Empty, Identity, false, "Allow a member's mentions to reach the caller in threads it does not follow, through a ceremony and for 30 days, or stop that at once.";
@@ -789,7 +809,7 @@ catalogue! {
     ClaimRelease: "claim.release", 2, ClaimRequest => Committed, Request, false, "Release a claim under its current generation.";
     Result: "result", 2, ResultRequest => RequestView, Request, false, "Return a typed result under the current claim.";
     Accept: "accept", 2, AcceptRequest => RequestView, Request, false, "Accept a result with signed, referenced evidence.";
-    Approve: "approve", 2, ApproveRequest => ProposalView, Write, false, "Propose or submit an approval; absent ceremony returns a proposal ID.";
+    Approve: "approve", 2, ApproveRequest => ProposalView, Write, false, "Check an existing proposal and report ceremony-required. Use approval.propose or approval.reject and confirm separately.";
     Confirm: "confirm", 4, ConfirmRequest => Committed, Identity, false, "Verify a signed ceremony confirmation on an authenticated ceremony path and carry out the confirmed decision.";
     ProposalGet: "proposal.get", 2, ProposalRequest => ProposalView, Read, false, "Fetch typed fields for local ceremony rendering.";
     Reconcile: "reconcile", 4, ReconcileRequest => Committed, Request, false, "Resolve a request's uncertain effect, optionally naming its attempt; the endpoint signs confirmed-done, confirmed-not-done or abandoned.";
@@ -799,7 +819,7 @@ catalogue! {
     Explain: "explain", 6, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
     SecurityAnswer: "security.answer", 1, SecurityQuestion => rtk_labels::SecurityAnswer, Read, false, "Answer one security question of PRD §20 from the endpoint's real state: a typed decision, its normative wording and whatever could not be established.";
     Preflight: "preflight", 15, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
-    Rehearse: "rehearse", 4, RehearseRequest => RehearseResult, Read, false, "Run deterministic harness scenarios and return replayable evidence.";
+    Rehearse: "rehearse", 4, RehearseRequest => RehearseResult, Read, false, "Run deterministic scenarios locally with rtk rehearse. The daemon returns target-unavailable.";
     RoleList: "role.list", 4, PageRequest => Page<RoleView>, Read, false, "List visible role documents.";
     RoleGet: "role.get", 4, RoleRequest => RoleView, Read, false, "Read a role, its version and holders.";
     RoleCreate: "role.create", 5, RoleWriteRequest => RoleView, Identity, false, "Create a sequenced role document naming its rights, holders and reason.";

@@ -188,6 +188,20 @@ pub(super) async fn dispatch(
             )
             .await
         }
+        (OperationId::SpacePolicySetThreshold, Request::SpacePolicySetThreshold(input)) => {
+            let change = rtk_sdk::space_management::PolicyChange {
+                approval_threshold: Some(input.threshold as usize),
+                ..Default::default()
+            };
+            commit_policy(
+                operation,
+                input.space,
+                input.if_generation,
+                change,
+                &endpoint,
+            )
+            .await
+        }
         (OperationId::SpacePolicySetPadding, Request::SpacePolicySetPadding(input)) => {
             let change = rtk_sdk::space_management::PolicyChange {
                 size_buckets: Some(input.size_buckets.unwrap_or_default()),
