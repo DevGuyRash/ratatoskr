@@ -227,6 +227,7 @@ impl Custodian {
                 txn.record(
                     keys,
                     UseLedgerEntry {
+                        readers: crate::state::ledger_readers(&policy),
                         scope: None,
                         seq: 0,
                         use_class: None,

@@ -17,7 +17,7 @@ use rtk_types::{
     AttemptId, LineageId, Outcome, PrincipalId, SecretHandleId, SecretKind, SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The custodian's own facts.
 #[derive(Clone, Debug, Serialize)]
@@ -272,12 +272,29 @@ impl HandleRecord {
     }
 }
 
+/// Snapshot the audience while this generation is authoritative. Rotation and
+/// deletion cannot change who should see a use still awaiting publication.
+pub(crate) fn ledger_readers(policy: &rtk_secrets::policy::UsePolicy) -> BTreeSet<PrincipalId> {
+    std::iter::once(policy.creator)
+        .chain(
+            policy
+                .recipients
+                .iter()
+                .map(|recipient| recipient.principal),
+        )
+        .collect()
+}
+
 /// One entry of the sealed use ledger (§7.11 "Use ledger"): handle, use, destination, slice
 /// ordinal or register slot, time, outcome, and the `reveal-equivalent` mark. Signed by the
 /// custodian; the endpoint sends it as a sealed control message visible to the secret's
 /// creator and recipients. It never holds the value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UseLedgerEntry {
+    /// The creator and recipients at the time of use. Empty only for local or
+    /// historical records without publication evidence, never a broadcast.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub readers: BTreeSet<PrincipalId>,
     /// Absent on historical entries and events without a caller.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<LedgerScope>,
@@ -322,6 +339,8 @@ impl<'de> Deserialize<'de> for UseLedgerEntry {
             handle: SecretHandleId,
             #[serde(default)]
             scope: rtk_proto::compat::Newer<Option<LedgerScope>>,
+            #[serde(default)]
+            readers: rtk_proto::compat::Newer<BTreeSet<PrincipalId>>,
             use_class: Option<rtk_types::UseClass>,
             event: LedgerEvent,
             use_name: String,
@@ -340,6 +359,7 @@ impl<'de> Deserialize<'de> for UseLedgerEntry {
             seq: fields.seq,
             handle: fields.handle,
             scope: fields.scope.0,
+            readers: fields.readers.0,
             use_class: fields.use_class,
             event: fields.event,
             use_name: fields.use_name,

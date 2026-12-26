@@ -2889,45 +2889,66 @@ pub(crate) async fn queue_ledger(
             .map_err(|_| Error::refused(Outcome::Failed, "use ledger queue"))?;
     }
     let body = rtk_codec::to_vec(ledger).map_err(domain)?;
-    queue_record(endpoint, space, "rtk.secret.use-ledger/1", body).await
+    if ledger
+        .statement
+        .scope
+        .is_some_and(|scope| scope.space != space)
+    {
+        return Err(Error::refused(Outcome::PolicyDenied, "use ledger space"));
+    }
+    queue_record(
+        endpoint,
+        space,
+        &ledger.statement.readers,
+        "rtk.secret.use-ledger/1",
+        body,
+    )
+    .await
 }
 /// The same for a summary of uses that judged a signature and refused it.
 #[cfg(all(any(unix, windows), feature = "notify"))]
 pub(crate) async fn queue_rejections(
     endpoint: &rtk_sdk::Endpoint,
     space: rtk_types::SpaceId,
+    readers: &std::collections::BTreeSet<rtk_types::PrincipalId>,
     uses: &impl serde::Serialize,
 ) -> Result<rtk_sdk::OutboxId> {
     let body = rtk_codec::to_vec(uses).map_err(domain)?;
-    queue_record(endpoint, space, "rtk.secret.uses-rejected/1", body).await
+    queue_record(endpoint, space, readers, "rtk.secret.uses-rejected/1", body).await
 }
 async fn queue_record(
     endpoint: &rtk_sdk::Endpoint,
     space: rtk_types::SpaceId,
+    readers: &std::collections::BTreeSet<rtk_types::PrincipalId>,
     name: &str,
     body: Vec<u8>,
 ) -> Result<rtk_sdk::OutboxId> {
+    if readers.is_empty() {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "missing use ledger audience",
+        ));
+    }
     let position = endpoint.space_position(space).await.map_err(domain)?;
-    let intent = rtk_proto::tagged_digest("ratatoskr.secret.use-ledger-post", &(space, &body))
-        .map_err(domain)?;
+    let intent =
+        rtk_proto::tagged_digest("ratatoskr.secret.use-ledger-post", &(space, readers, &body))
+            .map_err(domain)?;
     let key = rtk_types::RequestId::from_bytes(
         intent[..16]
             .try_into()
             .map_err(|_| Error::malformed("use-ledger post key"))?,
     );
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        position.main_thread,
+        rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+            name: name.into(),
+            body,
+        }),
+    );
+    compose.audience = rtk_proto::Audience::Principals(readers.clone());
     endpoint
-        .send_idempotent(
-            rtk_sdk::Compose::new(
-                space,
-                position.main_thread,
-                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                    name: name.into(),
-                    body,
-                }),
-            ),
-            key,
-            intent,
-        )
+        .send_idempotent(compose, key, intent)
         .await
         .map_err(domain)
 }

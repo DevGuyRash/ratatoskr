@@ -372,7 +372,7 @@ mod implementation {
     }
     /// What is posted of the custodian's answer, for the other devices of whoever ran the tool: how
     /// the use ended. What it returned goes to the tool alone (§7.11 steps 7-8), and nothing
-    /// derived from it here. The other members read the use ledger.
+    /// derived from it here. The creator and recipients read the use ledger.
     fn receipt(answer: &UseAnswer) -> Vec<u8> {
         let mut receipt = answer.clone();
         if let UseResult::Done { output, .. } = &mut receipt.result {

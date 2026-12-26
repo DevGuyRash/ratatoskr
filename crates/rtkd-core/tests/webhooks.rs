@@ -1286,7 +1286,7 @@ async fn local_use() {
     assert_eq!(again.output, first.output);
     // What it returned is the caller's. Bob, another member, is outside the audience of the call, so
     // its request and its result are not for him (§6.3). He reads that each attempt ended, the refused
-    // one's too, with nothing of an answer, and in the secret's use ledger how this one did (§7.11).
+    // one's too, but the secret's use ledger is only for its creator and recipients (§7.11).
     let told = async || {
         let bob = &r.base.bob.endpoint;
         let (mut details, mut results, mut uses) = (Vec::new(), 0, Vec::new());
@@ -1331,7 +1331,23 @@ async fn local_use() {
     assert_eq!(Some(*made), first.attempt);
     assert_eq!((of_refused, of_made), (&nothing, &nothing));
     assert_eq!(results, 0, "the result is not for another member");
-    assert_eq!(uses, [(handle, None)], "the use was made, once");
+    assert!(uses.is_empty(), "another member must not read this use");
+    let alice = &r.base.alice.endpoint;
+    let mut own = Vec::new();
+    for row in alice.history(r.base.space).await.unwrap() {
+        if let Ok(envelope) = alice.body(row.message).await
+            && let rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
+                envelope.payload
+            && name == "rtk.secret.use-ledger/1"
+        {
+            let entry: rtk_proto::Signed<rtk_custodian::UseLedgerEntry> =
+                rtk_codec::from_slice(&body).unwrap();
+            if entry.statement.attempt == first.attempt {
+                own.push((entry.statement.handle, entry.statement.outcome));
+            }
+        }
+    }
+    assert_eq!(own, [(handle, None)], "the creator sees the use once");
     // Its deadline cannot make it a use that did not happen.
     let late = within(
         rtk_types::Timestamp::from_millis(1),

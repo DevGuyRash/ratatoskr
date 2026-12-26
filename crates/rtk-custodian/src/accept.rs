@@ -605,6 +605,7 @@ impl Custodian {
                             txn.record(
                                 keys,
                                 UseLedgerEntry {
+                                    readers: Default::default(),
                                     scope: None,
                                     seq: 0,
                                     use_class: None,
