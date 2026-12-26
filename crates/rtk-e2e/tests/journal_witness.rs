@@ -384,10 +384,17 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
         // replaying its incoming authority lane (PRD §19).
         let mut peer = FakePeer::connect_unsynced(&site, &ca, &certificate, peer_key.clone()).await;
         peer.finish_sync().await.unwrap();
-        while !matches!(
-            peer.recv(WAIT).await.expect("initial retained heads"),
-            PeerMessage::JournalHeads(_)
-        ) {}
+        let initial = loop {
+            if let PeerMessage::JournalHeads(heads) =
+                peer.recv(WAIT).await.expect("initial retained heads")
+            {
+                break *heads;
+            }
+        };
+        peer.send(&PeerMessage::JournalStored(rtk_crypto::sha256(
+            &rtk_codec::to_vec(&initial).unwrap(),
+        )))
+        .await;
         assert!(
             !publisher.running.peered(peer.id),
             "the incoming replay is still pending"
@@ -502,6 +509,20 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
         .await
         .expect("retained heads retried");
         assert_eq!(rtk_codec::to_vec(&retried).unwrap(), retained);
+        // A receiver with a full mirror queue cannot acknowledge that offer.
+        // Nothing changes on disk or on the link before the next attempt.
+        let again = tokio::time::timeout(WAIT, async {
+            loop {
+                if let PeerMessage::JournalHeads(heads) =
+                    peer.recv(WAIT).await.expect("unacknowledged offer")
+                {
+                    break *heads;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(again, retried);
         drop(peer);
         publisher.stop().await;
     }
@@ -1350,7 +1371,7 @@ async fn partner_keeps_both_journals_through_the_witnessed_positions() {
     owner.stop().await;
     // Recovery is a separate authenticated connection. No running owner, no
     // ordinary federation session, and no source journal is used to populate the copy.
-    use rtk_broker::{config::JournalTarget, mirror::Source};
+    use rtk_broker::mirror::Source;
     use rtk_store::JournalStore;
     let config_path = home.config(
         &env,
@@ -1359,26 +1380,61 @@ async fn partner_keeps_both_journals_through_the_witnessed_positions() {
         &[&env.org.anchor, &other.anchor],
         "",
     );
-    let mut config = rtk_broker::BrokerConfig::load(&config_path).unwrap();
-    let target = |name: &str| {
-        Some(JournalTarget::Sqlite {
-            path: config.state.dir.join(name),
-        })
-    };
-    config.journal.authority = target("restored-authority.db");
-    config.journal.evidence = target("restored-evidence.db");
-    let witness_file = config.state.dir.join("witnessing.rce");
-    std::fs::write(&witness_file, rtk_codec::to_vec(&configuration).unwrap()).unwrap();
-    config.journal.witnessing = Some(witness_file);
+    let config_text = std::fs::read_to_string(&config_path)
+        .unwrap()
+        .replace(
+            "[journal.authority]",
+            "[journal]\nwitnessing = \"witnessing.rce\"\n[journal.authority]",
+        )
+        .replace(
+            env.path(&home.stores.authority).to_str().unwrap(),
+            "restored-authority.db",
+        )
+        .replace(
+            env.path(&home.stores.evidence).to_str().unwrap(),
+            "restored-evidence.db",
+        );
+    std::fs::write(&config_path, config_text).unwrap();
+    let config = rtk_broker::BrokerConfig::load(&config_path).unwrap();
+    std::fs::write(
+        config.state.dir.join("witnessing.rce"),
+        rtk_codec::to_vec(&configuration).unwrap(),
+    )
+    .unwrap();
+    let standalone =
+        tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-broker", "rtk-broker"))
+            .await
+            .unwrap();
     let anchor: rtk_broker::WitnessedHeads =
         rtk_codec::from_slice(&std::fs::read(&configuration.retained_heads).unwrap()).unwrap();
     let holder = remote
         .start(&env, vec![source_pin.clone()], options())
         .await;
-    let counts = rtk_broker::mirror::recover(&config, Source::Partner(&remote.name))
+    let result = tokio::process::Command::new(&standalone)
+        .arg("--recover-journals")
+        .arg(&remote.name)
+        .arg(&config_path)
+        .output()
         .await
         .unwrap();
-    assert_eq!(counts[1], previous);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let counts = [
+        anchor
+            .authority
+            .iter()
+            .map(|h| h.journal_head.position)
+            .sum::<u64>(),
+        previous,
+    ];
+    assert!(
+        String::from_utf8_lossy(&result.stdout)
+            .contains(&format!("authority={} evidence={previous}", counts[0]))
+    );
+
     for (heads, file) in [
         (&anchor.authority, "restored-authority.db"),
         (&anchor.evidence, "restored-evidence.db"),
@@ -1429,7 +1485,7 @@ async fn partner_keeps_both_journals_through_the_witnessed_positions() {
         .path(&remote.stores.state)
         .join("peer-heads")
         .join(format!(
-            "{}.sqlite",
+            "{}.db",
             data_encoding::HEXLOWER.encode(home.id().as_bytes())
         ));
     rusqlite::Connection::open(file)

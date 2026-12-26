@@ -104,8 +104,9 @@ pub(crate) fn read_heads(file: &Path) -> BrokerResult<WitnessedHeads> {
 
 // Each pinned peer has its own SQLite allocation ceiling (1 GiB with 4096-byte pages).
 // Rollback journaling bounds temporary storage too. No existing prefix is evicted to fit.
+// Use .db so a live server backup takes a consistent SQLite snapshot.
 fn database(file: &Path) -> BrokerResult<Connection> {
-    let db = Connection::open(file.with_extension("sqlite")).map_err(storage)?;
+    let db = Connection::open(file.with_extension("db")).map_err(storage)?;
     db.execute_batch(
         "PRAGMA page_size=4096; PRAGMA max_page_count=262144;
         PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
@@ -176,16 +177,12 @@ fn walk(
     let heads = read_heads(&file)?;
     heads.check_extension(None, rtk_env::SystemClock.now())?;
     visit(&encode(&heads)?)?;
-    let db = Connection::open_with_flags(
-        file.with_extension("sqlite"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .map_err(storage)?;
+    let reader = Reader::open(&file)?;
     let mut counts = [0u64; 2];
     for (evidence, end) in streams(&heads) {
         let mut before = JournalHead::genesis(end.scope);
         for pos in 1..=end.position {
-            let bytes = lookup(&db, evidence, end.scope, pos)?;
+            let bytes = reader.read(evidence, end.scope, pos)?;
             before = follows(key, evidence, before, end, &bytes)?.head;
             visit(&bytes)?;
         }
@@ -381,18 +378,21 @@ impl Parts {
 
 pub(crate) struct Reader(Connection);
 impl Reader {
+    fn open(file: &Path) -> BrokerResult<Self> {
+        Connection::open_with_flags(
+            file.with_extension("db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map(Self)
+        .map_err(storage)
+    }
     pub(crate) fn read(&self, kind: bool, scope: Scope, position: u64) -> BrokerResult<Vec<u8>> {
         lookup(&self.0, kind, scope, position)
     }
 }
 pub(crate) fn reader(file: &Path) -> BrokerResult<(WitnessedHeads, Reader)> {
     let heads = read_heads(file)?;
-    let db = Connection::open_with_flags(
-        file.with_extension("sqlite"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .map_err(storage)?;
-    Ok((heads, Reader(db)))
+    Ok((heads, Reader::open(file)?))
 }
 
 fn opened(
@@ -708,6 +708,36 @@ pub fn record_succession(state: &Path, from: &str, to: &str) -> BrokerResult<()>
 mod tests {
     use super::*;
     use crate::federation::PeerMessage;
+
+    #[test]
+    fn sealed_entry_exposes_only_the_link_and_opens_only_for_the_origin() {
+        let owner = BrokerKeys::from_seed(&[21; 32], crate::KT_KEY_NAME).unwrap();
+        let partner = BrokerKeys::from_seed(&[22; 32], crate::KT_KEY_NAME).unwrap();
+        let start = JournalHead::genesis(Scope::Deployment);
+        let body = b"private execution record kept by the originating organization";
+        let entry = JournalEntry::after(
+            &start,
+            rtk_types::Generation(2),
+            rtk_proto::DedupKey([78; 32]),
+            body.to_vec(),
+        )
+        .unwrap();
+        let bytes = seal(&owner, true, &entry).unwrap();
+        assert!(!bytes.windows(body.len()).any(|w| w == body));
+        let link = follows(&owner.verifying_key(), true, start, entry.head(), &bytes).unwrap();
+        let aad = encode(&(true, link.head, link.previous)).unwrap();
+        assert!(
+            partner
+                .mirror
+                .open(&AeadNonce(link.nonce), &aad, &link.ciphertext)
+                .is_err()
+        );
+        assert!(follows(&owner.verifying_key(), false, start, entry.head(), &bytes).is_err());
+        assert_eq!(
+            opened(&owner, true, start, entry.head(), &bytes).unwrap(),
+            entry
+        );
+    }
 
     #[test]
     fn many_scope_checkpoint_crosses_the_link_in_bounded_parts() {

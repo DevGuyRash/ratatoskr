@@ -28,7 +28,7 @@ pub use copies::{
     GOES_ON, Restored, Standing, WAY_BACK, back_up, hold_operator, require_original, restore,
 };
 pub use journals::copy_heads;
-pub use resume::{Resumed, resume};
+pub use resume::{Resumed, resume, resume_with};
 
 /// What the broker pins of the organization.
 const TRUST: &str = "trust.rce";
