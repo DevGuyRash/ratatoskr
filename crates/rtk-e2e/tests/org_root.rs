@@ -2,72 +2,27 @@
 //! `rtkd org-root` steps on each key holder's machine, `rtk org-root` on a member's, the org's own
 //! authority and broker, and a member that shares no space with whoever published the change.
 #![cfg(unix)]
-#[path = "support/first_device.rs"]
-mod first_device;
+#[path = "support/org_commands.rs"]
+mod org_commands;
+use org_commands::{host, step};
+#[path = "support/authority.rs"]
+#[allow(dead_code)]
+mod authority;
 #[path = "support/recovery_client.rs"]
 mod recovery_client;
 #[path = "support/second_device.rs"]
 mod second_device;
-#[path = "support/authority.rs"]
-#[allow(dead_code)]
-mod support;
+use authority as support;
 
 use rtk_env::{Clock, SystemClock};
 use rtkd_core::endpoint::RemoteBrokerProvision;
 use rtkd_core::org_root::OrgTrust;
 use rtkd_core::roles::AuthorityRequest;
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use support::{Daemon, Org, enrolled, issued};
-
-/// One offline step: `input` on its standard input, then the code it shows, typed back. Returns
-/// what it printed after that, or what it said when it refused.
-fn step(args: &[&str], input: &str) -> Result<Vec<Value>, String> {
-    let mut child = Command::new(support::binary())
-        .arg("org-root")
-        .args(args)
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    if !input.is_empty() {
-        let _ = writeln!(stdin, "{}", input.trim());
-    }
-    let mut printed = Vec::new();
-    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
-        let value: Value = serde_json::from_str(&line.unwrap()).unwrap();
-        match value["code"].as_str() {
-            Some(code) => {
-                let rendered = value["rendered"].as_str().unwrap();
-                if args[0] == "invite" {
-                    assert!(rendered.contains("Invite one person"), "{rendered}");
-                } else if args[0] == "revoke" {
-                    assert!(rendered.contains(args[args.len() - 1]), "{rendered}");
-                } else {
-                    assert!(rendered.contains("oot: "));
-                }
-                // Who signs a rotation sees which online keys it certifies, and until when.
-                if ["rotate", "sign"].contains(&args[0]) {
-                    assert!(rendered.contains(" until 20"), "{rendered}");
-                }
-                writeln!(stdin, "CONFIRM {code}").unwrap();
-            }
-            None => printed.push(value),
-        }
-    }
-    let output = child.wait_with_output().unwrap();
-    if output.status.success() {
-        Ok(printed)
-    } else {
-        assert!(printed.is_empty(), "a refused step printed {printed:?}");
-        Err(String::from_utf8(output.stderr).unwrap())
-    }
-}
 
 fn trust_of(printed: &Value) -> OrgTrust {
     let bytes = data_encoding::BASE64
@@ -225,30 +180,6 @@ fn carried(step: &[&str], code: &str, request: &Value) -> (String, String) {
     let (sheet, proof) = client.spend(code);
     let text = |value: &Value, field: &str| value[field].as_str().unwrap().to_owned();
     (text(&proof, "handover"), text(&sheet, "code"))
-}
-
-async fn host(org: &Org) -> Daemon {
-    use rtk_api::dto::{DaemonRole, Empty, Reply};
-    let daemon = Daemon::start_shared(org.state.path()).await;
-    let client = daemon.client();
-    let wait = std::time::Duration::from_secs(5);
-    tokio::time::timeout(std::time::Duration::from_secs(90), async {
-        loop {
-            if let Ok(response) = client
-                .call::<rtk_api::ops::DaemonStatus>(&Empty {}, wait)
-                .await
-                && let Reply::Completed { result } = response.reply
-                && result.running.contains(&DaemonRole::Broker)
-                && result.running.contains(&DaemonRole::Authority)
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the org's broker and authority are ready");
-    daemon
 }
 
 /// The org's keys, each in its holder's own directory, and its present trust as printed.
@@ -955,46 +886,13 @@ fn phrase(member: &Member, text: &str) {
 }
 
 impl Offline {
-    fn operator(&self, org: &Org, action: &str, args: &[&str]) -> Value {
-        let key = self.path("operator");
-        let common = [
-            action,
-            "--state-dir",
-            org.state.path().to_str().unwrap(),
-            "--key-dir",
-            key.to_str().unwrap(),
-        ];
-        step(&[common.as_slice(), args].concat(), "")
-            .unwrap()
-            .remove(0)
-    }
-
     fn invite(&self, org: &Org, member: &Member) -> (Value, String) {
-        let path = member.workspace.path().join("invitation");
-        let principal =
-            self.operator(org, "invite", &["--out", path.to_str().unwrap()])["principal"].clone();
-        let mut command = Command::new(support::binary());
-        command
-            .env_clear()
-            .args(["device", "enroll", "--state-dir"])
-            .arg(member.state.path())
-            .arg("--invitation")
-            .arg(path);
-        // The simulated browser uses a blocking HTTP client outside the Tokio runtime.
-        let code = std::thread::spawn(move || {
-            let page = std::fs::File::create(
-                Path::new(env!("CARGO_TARGET_TMPDIR")).join("first-device-page.lock"),
-            )
-            .unwrap();
-            page.lock().unwrap();
-            let mut enrolling = first_device::Enrolling::start(command);
-            enrolling.confirm();
-            enrolling.finish()
-        })
-        .join()
-        .unwrap();
-        assert!(!code.is_empty());
-        (principal, code)
+        org_commands::invite(
+            org,
+            &self.path("operator"),
+            member.state.path(),
+            &member.workspace.path().join("invitation"),
+        )
     }
 }
 
@@ -1064,7 +962,9 @@ async fn invited_people_meet_and_a_service_revocation_removes_only_the_named_dev
     let mut org = Org::new();
     let (offline, provision, kt, _) = certified(&mut org);
     let host = host(&org).await;
-    let operator = |action: &str, args: &[&str]| offline.operator(&org, action, args);
+    let operator = |action: &str, args: &[&str]| {
+        org_commands::operator(&org, &offline.path("operator"), action, args)
+    };
     let owner = Member::new(&provision, &kt);
     let guest = Member::new(&provision, &kt);
     let (owner_id, _) = offline.invite(&org, &owner);

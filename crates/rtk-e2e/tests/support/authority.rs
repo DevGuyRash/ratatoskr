@@ -183,9 +183,12 @@ impl Daemon {
         Self::ready(Self::spawn(state, binary).await).await
     }
     /// Also let the shipped commands use this test daemon's local API.
-    #[allow(dead_code)] // Only the org_root journeys also start CLI clients.
+    #[allow(dead_code)]
     pub async fn start_shared(state: &Path) -> Self {
-        Self::ready(Self::launch(state, &binary(), true).await).await
+        Self::start_shared_with(state, &binary()).await
+    }
+    pub async fn start_shared_with(state: &Path, binary: &Path) -> Self {
+        Self::ready(Self::launch(state, binary, true).await).await
     }
     async fn ready(mut daemon: Self) -> Self {
         let mut client = rtk_api::LocalClient::new(&daemon.socket, nix::unistd::geteuid().as_raw());
