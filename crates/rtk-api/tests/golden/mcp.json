@@ -11779,7 +11779,7 @@
   },
   {
     "name": "request_submit",
-    "description": "Ask a member to perform a registered operation such as send with JSON args. Save a fresh request ID and idempotency_key before sending. Use an absolute Unix deadline in milliseconds. Empty targets selects thread subscribers. Follow with request_get.",
+    "description": "Ask a member to perform a registered operation such as send with JSON args. Save a fresh request ID and idempotency_key before sending. Use an absolute Unix deadline in milliseconds. A wake requires distinct named targets and asks to wake each. Empty targets with wake none selects thread subscribers. Follow with request_get.",
     "inputSchema": {
       "$defs": {
         "PrincipalId": {
@@ -33093,7 +33093,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.recovery/1:request",
+      "$id": "urn:ratatoskr:cli.json.space.recovery/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {

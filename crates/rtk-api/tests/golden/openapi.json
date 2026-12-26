@@ -5399,6 +5399,26 @@
         ],
         "type": "object"
       },
+      "CopyAttribution": {
+        "description": "What supports a copy's delegate attribution (§12.5).",
+        "oneOf": [
+          {
+            "const": "author-signed",
+            "description": "The endpoint holds the author's signed delegate statement for this message.",
+            "type": "string"
+          },
+          {
+            "const": "link-creator",
+            "description": "Only the creator of the link names the delegate.",
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "No delegate statement is available. The author may still have used a delegate.",
+            "type": "string"
+          }
+        ]
+      },
       "CryptoProfile": {
         "enum": [
           "standard",
@@ -13020,6 +13040,17 @@
             ],
             "description": "The typed content of a kind that carries more than prose; absent for `text`."
           },
+          "copy_attribution": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CopyAttribution"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Evidence for delegate authorship in an archive, restored backup or link snapshot.\nAbsent on live messages and from older endpoints."
+          },
           "host_readable": {
             "description": "Whether the space's host can read this message, because it was sent in a transparent space\n(PRD §3.5). Absent where the endpoint cannot tell: a snapshot opened from a link, or a\nrestored message of a space it has not joined again.",
             "type": [
@@ -13048,7 +13079,7 @@
                 "type": "null"
               }
             ],
-            "description": "The author's delegate that wrote it under its own capability (§10.6, §12.5). The author\nvouches for this name; it is no member of the space."
+            "description": "The delegate named as writing for the author (§10.6, §12.5). For a copy, check\n`copy_attribution` before relying on this name. A delegate is no member of the space."
           },
           "provenance": {
             "description": "For content from outside the space, who vouches for it and who could have made it up.",
@@ -26917,6 +26948,17 @@
               "string",
               "null"
             ]
+          },
+          "wake": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WakeTrace"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Broker receipt on submission when a wake was requested (§11.2)."
           }
         },
         "required": [
@@ -67599,7 +67641,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Ask a member to perform a registered operation such as send with JSON args. Save a fresh request ID and idempotency_key before sending. Use an absolute Unix deadline in milliseconds. Empty targets selects thread subscribers. Follow with request_get.",
+        "summary": "Ask a member to perform a registered operation such as send with JSON args. Save a fresh request ID and idempotency_key before sending. Use an absolute Unix deadline in milliseconds. A wake requires distinct named targets and asks to wake each. Empty targets with wake none selects thread subscribers. Follow with request_get.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.request.submit/3",
         "x-rtk-outcome-families": [
@@ -73661,7 +73703,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.recovery/1"
+                          "const": "cli.json.space.recovery/2"
                         }
                       }
                     }
@@ -73686,7 +73728,7 @@
         },
         "summary": "Show what stops work in a space, whose evidence says so, and how its members can go on.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.recovery/1",
+        "x-rtk-json-capability": "cli.json.space.recovery/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
