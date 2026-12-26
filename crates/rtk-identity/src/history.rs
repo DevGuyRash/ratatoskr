@@ -59,7 +59,7 @@ pub struct KeyRotationRecord {
 /// ([`DeviceLists::has_room`]).
 pub const LONGEST: usize = 4096;
 /// How many recoveries with the recovery code count. Each uses up a code that a person wrote down.
-const RECOVERIES: usize = 32;
+pub const RECOVERIES: usize = 32;
 
 /// Ordered records from which a reader rebuilds its device set.
 #[derive(Clone, Default)]

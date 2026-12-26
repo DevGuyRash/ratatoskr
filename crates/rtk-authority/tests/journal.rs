@@ -241,6 +241,33 @@ async fn the_code_in_force_is_the_one_the_journal_says() {
     assert_eq!(read.record.recovery_key, Some(third.verifying_key()));
 }
 
+/// §4.6. The last usable code stays in force when the next recovery cannot fit.
+#[tokio::test]
+async fn the_authority_refuses_the_33rd_recovery_before_spending_the_code() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (person, mut current) = Person::new(&mut f, &a, 2).await;
+    for id in 80..=112 {
+        f.clock.advance(DurationMs::from_mins(2));
+        let next = RecoveryCode::generate(&mut f.rng);
+        let key = device_key(&mut f);
+        let admission = person.recovers(&f, (&current, &next), id, &key);
+        if id == 112 {
+            let before = a.principal(person.principal).await.unwrap();
+            assert_eq!(
+                a.recover_device(admission).await.unwrap_err().outcome(),
+                Outcome::PolicyDenied
+            );
+            assert_eq!(a.principal(person.principal).await.unwrap(), before);
+            assert_eq!(before.recovery_key, Some(current.verifying_key()));
+            break;
+        }
+        a.recover_device(admission.clone()).await.unwrap();
+        a.recover_device(admission).await.unwrap();
+        current = next;
+    }
+}
+
 /// §4.6: a recovery by a code that the journal had replaced before it counts for no member. It counts
 /// for nothing here either, and its owner's own code goes on working.
 #[tokio::test]

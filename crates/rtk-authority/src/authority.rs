@@ -1940,6 +1940,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             }
             return Ok(record);
         }
+        if record.recoveries.len() >= rtk_identity::history::RECOVERIES {
+            return Err(denied());
+        }
         let signer = record.recovery_key.ok_or_else(missing)?;
         // A spent code signs for nobody any more.
         admission

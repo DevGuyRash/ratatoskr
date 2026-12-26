@@ -129,6 +129,10 @@ fn checked(
     if set.device(certificate.device).is_some() {
         return Err(Outcome::DeviceDuplicate.into());
     }
+    facts.require_room(&rtk_identity::DeviceSetChange::Admitted {
+        certificate: admission.certificate.clone(),
+        signer,
+    })?;
     let announced = admission.announced(signer, ctx.now)?;
     let facts = recovered(
         facts.clone(),
