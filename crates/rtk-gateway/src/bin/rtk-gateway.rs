@@ -62,6 +62,8 @@ async fn dispatch(args: &[std::ffi::OsString]) -> Result<()> {
     match args.as_slice() {
         ["--help" | "help"] => println!("{HELP}"),
         ["--version"] => println!("rtk-gateway {}", env!("CARGO_PKG_VERSION")),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        ["installed"] => launch::installed().await?,
         ["managed", config] => launch::run_managed(Path::new(config)).await?,
         ["run", config] => launch::run(launch::load(Path::new(config))?).await?,
         ["declare", config, operator, infrastructure] => {

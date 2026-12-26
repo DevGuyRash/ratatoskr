@@ -707,6 +707,9 @@ enum Command {
     /// Install, upgrade or remove the Linux system install as root, or stage its files for
     /// review (§17.5). Options left out of an upgrade keep what is installed.
     Install(Box<InstallArgs>),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[command(hide = true)]
+    GatewayService,
 }
 #[derive(clap::Args)]
 struct InstallArgs {
@@ -745,6 +748,14 @@ struct InstallArgs {
     /// one named here has to be that.
     #[arg(long)]
     release_trust: Option<PathBuf>,
+    /// Separately released gateway program and witnessed release record.
+    #[arg(long, requires = "gateway_release")]
+    gateway_executable: Option<PathBuf>,
+    #[arg(long, requires = "gateway_executable")]
+    gateway_release: Option<PathBuf>,
+    /// Pin the gateway release channel independently on first install.
+    #[arg(long, requires = "gateway_executable")]
+    gateway_release_trust: Option<PathBuf>,
     /// Run a bridge with this operator configuration.
     #[arg(long = "bridge", value_name = "PLATFORM=FILE")]
     bridges: Vec<String>,
@@ -1520,6 +1531,12 @@ fn execute(cli: Cli) -> Result<()> {
             }
         }
         Command::Install(args) => install(*args),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Command::GatewayService => {
+            runtime()?.block_on(rtkd_core::custody::gateway_service(async {
+                let _ = shutdown_signal().await;
+            }))
+        }
         Command::Bridge {
             platform,
             state_dir,
@@ -1713,11 +1730,29 @@ fn install(args: InstallArgs) -> Result<()> {
             _ => Err(Error::refused(Outcome::Malformed, "bridge platform")),
         }
     })?;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    if args.gateway_executable.is_some() {
+        return Err(Error::refused(
+            Outcome::CapabilityAbsent,
+            "installed gateway custody is unavailable on this platform",
+        ));
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let gateway = args
+        .gateway_executable
+        .zip(args.gateway_release)
+        .map(|(executable, release)| rtkd_core::service::GatewayRelease {
+            executable,
+            release,
+            trust: args.gateway_release_trust,
+        });
     if let Some(stage) = args.stage {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let bridges = bridges.into_keys().map(Service::Bridge);
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let bridges = std::iter::empty();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let bridges = bridges.chain(gateway.map(|_| Service::Gateway));
         return rtkd_core::service::SystemInstall::native(
             &rtkd_core::service::SystemInstallRequest {
                 executable: args
@@ -1743,6 +1778,8 @@ fn install(args: InstallArgs) -> Result<()> {
             conformance: args.conformance,
             cell_init: args.cell_init,
             release_trust: args.release_trust,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            gateway,
             bridges,
             networks: named(args.networks, Service::parse)?,
             brokers: named(args.brokers, Service::parse)?,

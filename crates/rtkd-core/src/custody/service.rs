@@ -360,7 +360,15 @@ impl ServicePeer {
             ))
         } else {
             whole.and_then(|()| {
-                ServiceSeparation::observe(&stream, &self.service.custody_root()).map_err(|_| {
+                #[cfg(unix)]
+                let observed = ServiceSeparation::observe_account(
+                    &stream,
+                    &self.service.custody_root(),
+                    self.service.custody_account(),
+                );
+                #[cfg(windows)]
+                let observed = ServiceSeparation::observe(&stream, &self.service.custody_root());
+                observed.map_err(|_| {
                     Error::absent(
                         "the custodian does not run as its own user with its keys private to it",
                     )
@@ -373,9 +381,17 @@ impl ServicePeer {
     /// One command. A lost answer after the custodian took the call is `outcome-unknown`; the
     /// call is never sent twice.
     pub(super) async fn call(&self, command: &[u8]) -> Result<Vec<u8>> {
+        self.call_with_digest(command, self.established()).await
+    }
+
+    async fn call_with_digest(
+        &self,
+        command: &[u8],
+        published: Option<[u8; 32]>,
+    ) -> Result<Vec<u8>> {
         let (mut stream, separation) = self.connect().await?;
         let digest = match separation {
-            Ok(_) => self.established(),
+            Ok(_) => published,
             Err(_) => None,
         };
         let mut frame = Zeroizing::new(Vec::with_capacity(DIGEST + command.len()));
@@ -433,15 +449,20 @@ impl ServicePeer {
         statement.digest().map_err(domain)
     }
 
+    async fn inspect(&self) -> Result<(CustodianInfo, Option<[u8; 32]>)> {
+        let info = self.describe().await?;
+        let (_, separation) = self.connect().await?;
+        let accepted = separation.and_then(|_| self.accept(&info)).ok();
+        Ok((info, accepted))
+    }
+
     /// Certify the custodian, at the class its construction earns now, for the next publication
     /// of the principal's KT entry (§4.1, §7.11).
     pub(crate) async fn certify(&self, endpoint: &rtk_sdk::Endpoint) -> Result<()> {
-        let info = self.describe().await?;
-        let (_, separation) = self.connect().await?;
-        let accepted = self.accept(&info);
-        *lock(&self.accepted) = accepted.as_ref().ok().copied();
+        let (info, accepted) = self.inspect().await?;
+        *lock(&self.accepted) = accepted;
         *lock(&self.certified) = Some((info.identity.custodian_key, false));
-        let class = if separation.is_ok() && accepted.is_ok() {
+        let class = if accepted.is_some() {
             CustodianClass::Sc2
         } else {
             CustodianClass::Sc3
@@ -532,3 +553,8 @@ impl ServicePeer {
         Ok(separation)
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod gateway;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use gateway::gateway_service;

@@ -131,14 +131,14 @@ fn tls_identity(config: &GatewayConfig) -> Result<net::tls::TlsIdentity> {
 }
 
 pub async fn run(config: GatewayConfig) -> Result<()> {
-    run_owned(config, None).await
+    run_owned(config, None, None).await
 }
 
 /// Management is available only over the private pipes inherited from the daemon.
 pub async fn run_managed(path: &Path) -> Result<()> {
     let mut parent = crate::management::Parent::open().await?;
     let result = match load(path) {
-        Ok(config) => run_owned(config, Some(&mut parent)).await,
+        Ok(config) => run_owned(config, Some(&mut parent), None).await,
         Err(error) => Err(error),
     };
     if let Err(error) = result {
@@ -156,9 +156,41 @@ pub async fn run_managed(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Only the installed service account uses the supervisor's channel. No file
+/// or command argument selects a custodian class (§17.5).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub async fn installed() -> Result<()> {
+    use rtk_sdk::services::ipc;
+    let uid = ipc::current_user_id();
+    let account = nix::unistd::User::from_name("rtk-gateway")
+        .map_err(|_| Outcome::PolicyDenied)?
+        .ok_or(Outcome::PolicyDenied)?;
+    let state = Path::new("/var/lib/rtk-gateway");
+    if uid == 0 || uid != account.uid.as_raw() {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let path = state.join("gateway.json");
+    if !path.try_exists().map_err(|_| Outcome::Failed)? {
+        println!("{}", serde_json::json!({"provisioning":true}));
+        while !path.try_exists().map_err(|_| Outcome::Failed)? {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
+    let config = load(&path)?;
+    if config.state != state || config.custodian.is_some() {
+        return Err(Error::new(
+            Outcome::Malformed,
+            "installed gateway requires its own state and service custodian",
+        ));
+    }
+    let peer = crate::CustodianClient::installed(state).await?;
+    run_owned(config, None, Some(peer)).await
+}
+
 async fn run_owned(
     config: GatewayConfig,
     mut parent: Option<&mut crate::management::Parent>,
+    installed: Option<crate::CustodianClient>,
 ) -> Result<()> {
     setup::declared(&config.state)?;
     let installation = Installation::open(&config).await?;
@@ -282,10 +314,15 @@ async fn run_owned(
         .local_addr()
         .map_err(|_| Error::from(Outcome::Failed))?;
     let operator = control::bind(&config.state).await?;
-    let (mut child, custodian) = if let Some(remote) = config.custodian.clone() {
-        let peer = pool
-            .submit(move || crate::CustodianClient::remote(&remote))?
-            .await??;
+    let separate = if let Some(remote) = config.custodian.clone() {
+        Some(
+            pool.submit(move || crate::CustodianClient::remote(&remote))?
+                .await??,
+        )
+    } else {
+        installed
+    };
+    let (mut child, custodian) = if let Some(peer) = separate {
         installation.state_gate(&client).await?;
         peer.refresh(&endpoint, &client).await?;
         (None, peer)

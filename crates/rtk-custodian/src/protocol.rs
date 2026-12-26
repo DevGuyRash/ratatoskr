@@ -796,3 +796,19 @@ pub struct CustodianIdentity {
     #[serde(default)]
     pub earlier: Vec<X25519Public>,
 }
+
+/// The independently released gateway's private channel to its service supervisor (§17.5, B2).
+/// Only the supervisor can open the installation link. Publication is per request.
+#[derive(Serialize, Deserialize)]
+pub struct InstalledUse {
+    pub published: Option<[u8; 32]>,
+    pub call: GateCall,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct InstalledReply {
+    pub identity: CustodianIdentity,
+    /// Digest accepted by both service checks, before key transparency publication.
+    pub verified: Option<[u8; 32]>,
+    pub answer: GateAnswer,
+}

@@ -241,7 +241,6 @@ pub fn waits(outcome: &Outcome) -> bool {
     )
 }
 
-/// Whether a custodian that stands apart from this user withholds its class now.
 /// The authenticated use channel shared by gateway custody and the endpoint gate.
 pub trait Gate: Sync {
     fn ask(
@@ -253,6 +252,8 @@ pub trait Gate: Sync {
 pub mod bound;
 #[cfg(feature = "gateway")]
 mod execution;
+#[cfg(all(feature = "gateway", any(target_os = "linux", target_os = "macos")))]
+pub mod installed;
 #[cfg(feature = "gateway")]
 mod reception;
 pub mod register;

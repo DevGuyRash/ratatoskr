@@ -310,7 +310,10 @@ impl Installation {
     pub fn operator_uid(&self) -> u32 {
         self.operator
     }
-    pub fn custodian_uid(&self, _: Service) -> Result<u32> {
+    pub fn custodian_uid(&self, service: Service) -> Result<u32> {
+        if service == Service::Gateway {
+            return uid(service.custody_account());
+        }
         Ok(self.custodian)
     }
     pub fn service_uid(&self, service: Service) -> Result<u32> {
@@ -318,6 +321,22 @@ impl Installation {
             return Err(Error::refused(Outcome::NotFound, "installed service"));
         }
         uid(&service.user())
+    }
+    /// Only a program covered by this completed installation may act as the gateway.
+    pub(crate) fn gateway_program(&self) -> Result<PathBuf> {
+        let program = super::gateway_program();
+        if !self.receipt.services()?.contains(&Service::Gateway)
+            || !self.receipt.files.contains_key(&program)
+        {
+            return Err(Error::absent(
+                "the gateway is missing from the installation receipt",
+            ));
+        }
+        let file = open_root_owned(&program)?.0;
+        if self.receipt.files.get(&program) != Some(&hex(file_digest(file)?)) {
+            return Err(Error::denied("the installed gateway changed"));
+        }
+        Ok(program)
     }
     /// SHA-256 of the installed executable.
     pub fn build(&self) -> [u8; 32] {
@@ -364,7 +383,13 @@ impl Installation {
                 .files
                 .keys()
                 .cloned()
-                .chain([RECEIPT.into(), super::custody_root()])
+                .chain([RECEIPT.into()])
+                .chain(
+                    self.receipt
+                        .services()?
+                        .into_iter()
+                        .map(Service::custody_root),
+                )
                 .chain(self.receipt.services()?.into_iter().map(Service::state)),
         )?;
         Ok(())

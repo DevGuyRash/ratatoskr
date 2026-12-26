@@ -221,10 +221,18 @@ impl ServiceSeparation {
     /// rows of Linux and macOS). No key values are opened, read, or serialized.
     #[cfg(unix)]
     pub fn observe(peer: &rtk_ipc::AuthenticatedStream, key_store: &Path) -> Result<Self> {
+        Self::observe_account(peer, key_store, "rtk-custodian")
+    }
+    #[cfg(unix)]
+    pub(crate) fn observe_account(
+        peer: &rtk_ipc::AuthenticatedStream,
+        key_store: &Path,
+        account: &str,
+    ) -> Result<Self> {
         use std::os::unix::fs::MetadataExt;
         let uid = peer.peer_credentials().uid;
         let own = nix::unistd::geteuid().as_raw();
-        let custodian = nix::unistd::User::from_name("rtk-custodian")
+        let custodian = nix::unistd::User::from_name(account)
             .map_err(|_| Error::absent("dedicated custodian account lookup"))?;
         let md = std::fs::symlink_metadata(key_store)?;
         if !key_store.is_absolute()
