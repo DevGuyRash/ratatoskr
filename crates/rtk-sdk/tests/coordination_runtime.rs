@@ -561,6 +561,15 @@ async fn burned_summaries(prepared: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn latest_only_register_fallback_lasts_until_its_replacement_trigger() {
+    fallback_deadline(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn latest_only_register_fallback_observes_an_earlier_second_deadline() {
+    fallback_deadline(true).await;
+}
+
+async fn fallback_deadline(shorten: bool) {
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
         &rtk_env::SystemClock,
     )));
@@ -643,7 +652,55 @@ async fn latest_only_register_fallback_lasts_until_its_replacement_trigger() {
             .value,
         b"first"
     );
-    clock.advance(DurationMs::from_millis(5500));
+    // Replacing the fallback at t=6 adds a deadline at t=8 or t=16.
+    // The first replacement already set one at t=11.
+    if shorten {
+        let mode = member
+            .endpoint
+            .coordinate(
+                space,
+                rtk_delivery::CoordinationCommand::RegisterHistory {
+                    register: "plan".into(),
+                    history: rtk_delivery::RegisterHistory::LatestOnly(
+                        rtk_types::BurnTrigger::AfterDuration {
+                            after: DurationMs::from_secs(2),
+                        },
+                    ),
+                },
+            )
+            .await
+            .unwrap();
+        client.wait_accepted(mode, WAIT).await.unwrap();
+    }
+    let id = member
+        .endpoint
+        .write_register(
+            space,
+            thread,
+            "plan".into(),
+            b"fourth".to_vec(),
+            Some(first),
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    member
+        .endpoint
+        .burn_local(member.endpoint.sent_ref(id).await.unwrap())
+        .await
+        .unwrap();
+    clock.advance(DurationMs::from_millis(if shorten { 1500 } else { 4500 }));
+    assert_eq!(
+        member
+            .endpoint
+            .register(space, "plan".into())
+            .await
+            .unwrap()
+            .unwrap()
+            .seq,
+        first
+    );
+    clock.advance(DurationMs::from_secs(1));
     assert!(
         member
             .endpoint

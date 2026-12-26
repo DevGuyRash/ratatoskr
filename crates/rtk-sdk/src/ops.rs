@@ -20,8 +20,8 @@ use rtk_proto::{
     SealedBody, Signed, SignedAnnotation, SignedHeader, StateChange, TextPayload,
 };
 use rtk_types::{
-    DeviceId, Generation, HasOutcome, HeaderDigest, Kind, MessageRef, Outcome, PrincipalId,
-    RequestId, Seq, SpaceId, ThreadId, Timestamp, WakeLevel,
+    BurnTrigger, DeviceId, Generation, HasOutcome, HeaderDigest, Kind, MessageRef, Outcome,
+    PrincipalId, RequestId, Seq, SpaceId, ThreadId, Timestamp, WakeLevel,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -349,6 +349,42 @@ fn register_key(space: SpaceId, name: &str) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(name.as_bytes());
     key
+}
+
+// A fallback can be replaced repeatedly (§6.13). Keep the earliest known deadline
+// in the existing row format. Older rows may still name an acknowledgment directly.
+pub(crate) fn replacement_deadline(ctx: &Ctx<'_>, key: &[u8]) -> Result<Option<Timestamp>> {
+    let Some((trigger, start, replacement)) = ctx
+        .tx
+        .get::<(BurnTrigger, Timestamp, MessageRef)>("register-replacement-burn", key)?
+    else {
+        return Ok(None);
+    };
+    Ok(match trigger {
+        BurnTrigger::AtTime { at } => Some(at),
+        BurnTrigger::AfterDuration { after } => Some(start.saturating_add(after)),
+        BurnTrigger::AfterAck => {
+            crate::acknowledgment::load(ctx.tx, replacement)?.map(|ack| ack.at.min(ctx.now))
+        }
+        _ => None,
+    })
+}
+
+pub(crate) fn retire_by(
+    ctx: &Ctx<'_>,
+    prior: Seq,
+    replacement: MessageRef,
+    deadline: Timestamp,
+) -> Result<()> {
+    let key = seq_key(replacement.space, prior);
+    if replacement_deadline(ctx, &key)?.is_none_or(|old| deadline < old) {
+        ctx.tx.put(
+            "register-replacement-burn",
+            &key,
+            &(BurnTrigger::AtTime { at: deadline }, deadline, replacement),
+        )?;
+    }
+    Ok(())
 }
 
 /// The register's current value under the retention decision in force now: a write whose
@@ -951,21 +987,23 @@ pub(crate) fn apply_sequenced(
                     .unwrap_or(rtk_delivery::RegisterHistory::All);
                 if let (rtk_delivery::RegisterHistory::LatestOnly(trigger), Some(seq)) =
                     (mode, prior)
-                    && !ctx
-                        .tx
-                        .exists("register-replacement-burn", &seq_key(record.space, seq))?
                 {
-                    ctx.tx.put(
-                        "register-replacement-burn",
-                        &seq_key(record.space, seq),
-                        &(trigger, annotation.statement.delivered_at, message),
-                    )?;
-                    if trigger == rtk_types::BurnTrigger::AfterAck {
-                        ctx.tx.put(
+                    // Each acknowledgment waits independently. Only verified evidence
+                    // supplies a deadline, even if this replacement itself burns first.
+                    match trigger {
+                        BurnTrigger::AfterAck => ctx.tx.put(
                             "register-replaced",
                             &seq_key(record.space, message.seq),
                             &seq,
-                        )?;
+                        )?,
+                        BurnTrigger::AtTime { at } => retire_by(ctx, seq, message, at)?,
+                        BurnTrigger::AfterDuration { after } => retire_by(
+                            ctx,
+                            seq,
+                            message,
+                            annotation.statement.delivered_at.saturating_add(after),
+                        )?,
+                        _ => return Err(Outcome::PolicyDenied.into()),
                     }
                 }
             }

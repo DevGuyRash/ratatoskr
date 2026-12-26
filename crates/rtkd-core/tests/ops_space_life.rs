@@ -427,22 +427,33 @@ async fn latest_only_waits_for_every_recipient_of_the_replacement() {
         life.accepted(0, id).await
     };
     let first = write(1).await;
-    let second = write(2).await;
-    life.f.members[1]
-        .endpoint()
-        .acknowledge(second)
-        .await
-        .unwrap();
-    for member in &life.f.members {
-        assert!(member.endpoint().body(first).await.is_ok());
+    let middle = write(9).await;
+    let reader = life.f.members[1].endpoint();
+    reader.burn_local(middle).await.unwrap();
+    assert_eq!(
+        reader
+            .register(space, "plan".into())
+            .await
+            .unwrap()
+            .unwrap()
+            .seq,
+        first.seq
+    );
+    let latest = write(2).await;
+    reader.acknowledge(latest).await.unwrap();
+    // Each member must retain its own prior value until the last acknowledgment.
+    for (index, member) in life.f.members.iter().enumerate() {
+        let prior = if index == 1 { first } else { middle };
+        assert!(member.endpoint().body(prior).await.is_ok());
     }
     life.f.members[2]
         .endpoint()
-        .acknowledge(second)
+        .acknowledge(latest)
         .await
         .unwrap();
-    for member in &life.f.members {
-        until(async || member.endpoint().erasure(first).await.unwrap() != rtk_sdk::Erasure::Held)
+    for (index, member) in life.f.members.iter().enumerate() {
+        let prior = if index == 1 { first } else { middle };
+        until(async || member.endpoint().erasure(prior).await.unwrap() != rtk_sdk::Erasure::Held)
             .await;
         assert_eq!(
             member
@@ -452,9 +463,17 @@ async fn latest_only_waits_for_every_recipient_of_the_replacement() {
                 .unwrap()
                 .unwrap()
                 .seq,
-            second.seq
+            latest.seq
         );
     }
+    reader.burn_local(latest).await.unwrap();
+    assert!(
+        reader
+            .register(space, "plan".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
     life.close().await;
 }
 

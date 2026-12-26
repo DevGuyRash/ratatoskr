@@ -812,28 +812,10 @@ fn check_retention(
         .get(kind::COPY, &key)?
         .unwrap_or_else(|| RecipientCopy::new(message, me, held.annotation.statement.delivered_at));
     let mut effective_burn = held.header.statement.burn_class.clone();
-    if let Some((trigger, replaced_at, replacement)) =
-        ctx.tx
-            .get::<(rtk_types::BurnTrigger, rtk_types::Timestamp, MessageRef)>(
-                "register-replacement-burn",
-                &key,
-            )?
-    {
-        let due = match trigger {
-            rtk_types::BurnTrigger::AtTime { at } => Some(at),
-            rtk_types::BurnTrigger::AfterDuration { after } => {
-                Some(replaced_at.saturating_add(after))
-            }
-            rtk_types::BurnTrigger::AfterAck => {
-                crate::acknowledgment::load(ctx.tx, replacement)?.map(|ack| ack.at.min(ctx.now))
-            }
-            _ => None,
-        };
-        if let Some(at) = due {
-            let mut triggers = effective_burn.triggers.triggers().to_vec();
-            triggers.push(rtk_types::BurnTrigger::AtTime { at });
-            effective_burn.triggers = rtk_types::BurnClass::new(triggers);
-        }
+    if let Some(at) = crate::ops::replacement_deadline(ctx, &key)? {
+        let mut triggers = effective_burn.triggers.triggers().to_vec();
+        triggers.push(rtk_types::BurnTrigger::AtTime { at });
+        effective_burn.triggers = rtk_types::BurnClass::new(triggers);
     }
     let envelope =
         crate::space_management::message_envelope(ctx.tx, &record, &held.header.statement)?;
