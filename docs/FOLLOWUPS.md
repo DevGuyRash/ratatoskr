@@ -453,7 +453,6 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
   - A device that began to serve agents counts as the one the person decides on until its name expires, 7 days at most. One whose controllers were replaced stops counting as soon as the log has the new ones.
   - After a change of the organization's root it refuses until the installer is run again with the new connection.
   - The consent of a recipient, and the number of controllers a reveal needs, stay the daemon's word.
-  - The reveal and the sealing were tested at the custodian, and the authority's declaration through daemons. The whole path inside an installed system was not run.
 - **Limits of a custodian on another machine (SC-1)** (PRD §17.5, §7.11; [the guide](../crates/rtkd-core/README.md#custodian-on-another-machine)):
   - *Not proven yet:* `remote_custodian` in `rtk-e2e` walks the whole way with a disposable virtual machine as the second machine. Between two real machines, and on macOS and Windows, nobody has tried it.
   - A value reaches it only from another computer of the same person. Typing one in at the custodian's own machine needs a policy that the daemon signed to be carried there and back, and is not built.
@@ -487,7 +486,6 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 Open:
 
 - **Installed bridges to anything but Slack** were not tried.
-- **Revealing a secret that waits for a person** is not part of the proof.
 - **A real host.** The guest is one kernel and one systemd version, without a security module, package manager, desktop or network.
 - **A bridge that is an organization of its own** cannot enter its operator's spaces. With a custodian on another machine the workers of bridges and notices have no path either.
 - **Two versions with different stores.** No two released versions exist, so going back was shown with files in place of a store.
