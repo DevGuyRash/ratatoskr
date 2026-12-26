@@ -580,20 +580,8 @@ fn an_introduction_that_waited_opens_once_its_controller_approved() {
     running.stop();
 }
 
-/// A final backup moves the server to another computer, also when nothing of the old one is left: the
-/// operator's keys, which are bound to the machine they were made on, go with it (§19).
 #[cfg(target_os = "linux")]
-#[test]
-fn a_server_moves_to_another_machine() {
-    let old = Server::set_up_on(Machine::with_id("a"), rtk_testkit::free_port());
-    let running = old.run();
-    let (ada, ada_daemon, ada_id) = old.enroll_agent();
-    let (bob, bob_daemon, bob_id) = old.enroll_agent();
-    let space = open_direct(&ada, &bob_id);
-    say(&ada, &space, "before the move");
-    hears(&bob, "before the move");
-    running.stop();
-
+fn move_server(old: Server) -> Server {
     let mut machine = Machine::with_id("b");
     let carried = machine.disk.path().join("carried");
     let directory = machine.disk.path().join("server");
@@ -614,11 +602,28 @@ fn a_server_moves_to_another_machine() {
     let paths = [("--from", &*carried), ("--dir", &*directory)];
     keep(&machine, "restore", paths, &[]);
     machine.state = directory.join("operator");
-    let new = Server {
+    Server {
         machine,
         directory,
         fingerprint,
-    };
+    }
+}
+
+/// A final backup moves the server to another computer, also when nothing of the old one is left: the
+/// operator's keys, which are bound to the machine they were made on, go with it (§19).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_server_moves_to_another_machine() {
+    let old = Server::set_up_on(Machine::with_id("a"), rtk_testkit::free_port());
+    let running = old.run();
+    let (ada, ada_daemon, ada_id) = old.enroll_agent();
+    let (bob, bob_daemon, bob_id) = old.enroll_agent();
+    let space = open_direct(&ada, &bob_id);
+    say(&ada, &space, "before the move");
+    hears(&bob, "before the move");
+    running.stop();
+
+    let new = move_server(old);
     let running = new.run();
     say(&ada, &space, "after the move");
     hears(&bob, "after the move");
@@ -1643,6 +1648,20 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
     say(&nils, &space, "after certificate renewal");
     hears(&petra, "after certificate renewal");
     read_file(&petra, &space, "evening notes", reply);
+
+    // Move the sequencer to a fresh machine at its existing address.
+    // Neither the members nor the other operator should have to repin it.
+    #[cfg(target_os = "linux")]
+    let (here, home) = {
+        home.stop();
+        let here = move_server(here);
+        let home = here.run();
+        say(&petra, &space, "from the new machine");
+        hears(&nils, "from the new machine");
+        say(&nils, &space, "to the new machine");
+        hears(&petra, "to the new machine");
+        (here, home)
+    };
 
     let running = [home, away];
     // End trust on both sides. A machine that is off gets the new list
