@@ -142,6 +142,7 @@ struct Stored {
 }
 #[derive(Clone)]
 pub struct Registration {
+    trace: Option<Arc<dyn rtk_env::TraceSink>>,
     pub(crate) config: Config,
     pub(crate) store: BridgeStore,
     lock: Arc<RwLock<bool>>,
@@ -237,6 +238,7 @@ impl Registration {
         let lock = store.gate(config.id, false)?;
         let ingest = store.ingest_gate(config.id)?;
         let reg = Self {
+            trace: None,
             config,
             store,
             lock,
@@ -381,6 +383,7 @@ impl Registration {
     }
     async fn persisted(config: Config, store: BridgeStore) -> Result<Self> {
         let reg = Self {
+            trace: None,
             lock: store.gate(config.id, false)?,
             ingest: store.ingest_gate(config.id)?,
             config,
@@ -414,12 +417,19 @@ impl Registration {
         let lock = store.gate(s.config.id, s.removed)?;
         let ingest = store.ingest_gate(s.config.id)?;
         Ok(Self {
+            trace: None,
             config: s.config,
             store,
             lock,
             ingest,
         })
     }
+    /// Record admission facts without platform credentials or destination names.
+    pub fn with_trace(mut self, sink: Arc<dyn rtk_env::TraceSink>) -> Self {
+        self.trace = Some(sink);
+        self
+    }
+
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -637,7 +647,18 @@ impl Registration {
             .get(self.key()?)
             .await?
             .ok_or(Error(Outcome::NotFound))?;
-        if removed || stored.removed || stored.config != self.config || now >= self.config.expires {
+        let same = stored.config == self.config;
+        let live = !removed && !stored.removed && same && now < self.config.expires;
+        if let Some(sink) = &self.trace {
+            sink.record(rtk_env::TraceRecord::new(
+                "runtime.bridge.live",
+                rtk_codec::to_vec(&(removed, stored.removed, same, self.config.expires))
+                    .unwrap_or_default(),
+                rtk_codec::to_vec(&live).unwrap_or_default(),
+                now,
+            ));
+        }
+        if !live {
             return Err(Outcome::PolicyDenied.into());
         }
         Ok(())

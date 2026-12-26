@@ -3990,7 +3990,7 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
         Some(value) => {
             emit_line(render(&value, json_mode));
             // Keep stdout a single schema-checked response for JSON consumers.
-            let scope = "This result covers only the selected catalogue checks. The catalogue samples five SQLite fault schedules per seed. It omits the full takeover and restore matrix, PostgreSQL, live federation, native platform launches, R0/R1/R2 journeys through shipped services and confirmation through a pseudo-terminal. See rtk-e2e for separate process tests.";
+            let scope = "This result covers only the selected catalogue checks. The catalogue samples five SQLite fault schedules per seed. It omits the full takeover and restore matrix, PostgreSQL, live federation, native platform launches, R0/R1/R2 journeys through shipped services and confirmation through a pseudo-terminal. Separate runtime trace tests sample sequencing, claims, ledger reservations, burn, wake, private consent, claim authorization, cost bounds, register resolution, retries and activation recovery. H-LNK-7 checks bridge expiry. Coverage excludes controller objection windows, secret use policy, secret spend registers, reconciliation and remaining authorization, adapter and bridge transitions. See rtk-e2e for separate process tests.";
             if json_mode {
                 eprintln!("{scope}");
             } else {

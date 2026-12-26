@@ -47,6 +47,43 @@ fn replay(record: &TraceRecord, wakes: &mut BTreeMap<SpaceId, Wakes>) -> Result<
     let at = record.at;
     let bytes = &record.input;
     match record.machine.as_str() {
+        "runtime.maximum" => {
+            let (input, prices, mode) = rtk_codec::from_slice_with_limits(bytes, LIMITS)?;
+            return Ok(encode(&rtk_delivery::defensible_maximum(
+                input, prices, mode,
+            ))?);
+        }
+        "runtime.consent.private" => {
+            type Consent = (
+                Option<rtk_proto::ConsentManifest>,
+                rtk_proto::ConsentAction,
+                rtk_policy::ConsentWorld,
+                rtk_proto::PrincipalKind,
+                Option<rtk_policy::AgentConsentPolicy>,
+            );
+            let (manifest, action, world, kind, policy): Consent =
+                rtk_codec::from_slice_with_limits(bytes, LIMITS)?;
+            return Ok(rtk_codec::to_vec(&rtk_policy::evaluate_private_consent(
+                at,
+                manifest.as_ref(),
+                action,
+                &world,
+                kind,
+                policy.as_ref(),
+            ))?);
+        }
+        "runtime.bridge.live" => {
+            let (removed, persisted, same, expires): (bool, bool, bool, rtk_types::Timestamp) =
+                rtk_codec::from_slice_with_limits(bytes, LIMITS)?;
+            return Ok(rtk_codec::to_vec(
+                &(!removed && !persisted && same && at < expires),
+            )?);
+        }
+        "runtime.activation" => {
+            let input: rtk_adapters::activation::RecoveryInput =
+                rtk_codec::from_slice_with_limits(bytes, LIMITS)?;
+            return Ok(rtk_codec::to_vec(&input.decide())?);
+        }
         "runtime.authorize.claim" => {
             use rtk_broker::policy::{authorize, registry, rights::CLAIM};
             let (principal, space, held): (rtk_types::PrincipalId, SpaceId, bool) =

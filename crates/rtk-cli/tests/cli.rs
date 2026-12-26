@@ -138,6 +138,9 @@ fn rehearsal_reports_all_102_passes_for_every_requested_seed() {
         "native platform",
         "R0/R1/R2",
         "pseudo-terminal",
+        "controller objection windows",
+        "secret spend registers",
+        "reconciliation",
     ] {
         assert!(scope.contains(limit), "{scope}");
     }

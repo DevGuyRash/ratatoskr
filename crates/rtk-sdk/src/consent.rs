@@ -284,12 +284,23 @@ pub(crate) fn evaluate(
 ) -> Result<ConsentResult> {
     let identity = ctx.identity()?;
     let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
-    Ok(rtk_policy::evaluate_private_consent(
+    let kind = identity.credential.statement.kind;
+    let decision = rtk_policy::evaluate_private_consent(
         ctx.now,
         manifest.as_ref(),
         action,
         world,
-        identity.credential.statement.kind,
+        kind,
         policy.as_ref(),
-    ))
+    );
+    if let Some(sink) = ctx.inner.consent_trace.get() {
+        use rtk_env::TraceSink;
+        sink.record(rtk_env::TraceRecord::new(
+            "runtime.consent.private",
+            rtk_codec::to_vec(&(manifest, action, world, kind, policy)).unwrap_or_default(),
+            rtk_codec::to_vec(&decision).unwrap_or_default(),
+            ctx.now,
+        ));
+    }
+    Ok(decision)
 }

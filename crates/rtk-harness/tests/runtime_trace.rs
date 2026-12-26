@@ -11,6 +11,79 @@ use rtk_harness::{Error, TraceFailure, secrets::Canary, trace::*};
 use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, PrincipalId, Timestamp, WakeLevel};
 use std::sync::Arc;
 
+fn verify_each(records: &[rtk_env::TraceRecord], expected: &[&str]) -> Result<(), Error> {
+    check_runtime_trace(records, expected)?;
+    let mut altered = records.to_vec();
+    for index in 0..records.len() {
+        altered[index].decision.push(0);
+        assert!(matches!(check_runtime_trace(&altered, expected),
+            Err(Error::Trace {index: at, kind: TraceFailure::Decision}) if at == index));
+        altered[index].decision.pop();
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_posture_is_replayed_only_with_explicit_memory_capture() {
+    let w = world::world().await;
+    let space = world::bare_space(&w).await;
+    let endpoint = &w.alice.endpoint;
+    let public = Arc::new(MemorySink::new());
+    let private = Arc::new(MemorySink::new());
+    assert!(endpoint.trace_decisions(public.clone()));
+    assert!(endpoint.trace_private_consent(private.clone()));
+    endpoint
+        .check_notify_registration(space, "slack".into())
+        .await
+        .unwrap();
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
+    let deny = ConsentRule::new(
+        ConsentSubject::Principal(w.alice.principal),
+        ConsentAction::SpacePosture,
+        ConsentDecision::Deny,
+        None,
+        ConsentScope::Space(space),
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    w.alice.narrow_consent(&w.pki, vec![deny], &[]).await;
+    assert!(
+        endpoint
+            .check_notify_registration(space, "slack".into())
+            .await
+            .is_err()
+    );
+    let mut records = private.take();
+    assert!(
+        public
+            .take()
+            .iter()
+            .all(|r| r.machine != "runtime.consent.private")
+    );
+    world::shutdown(w).await;
+    let expected = ["runtime.consent.private"; 4];
+    verify_each(&records, &expected).unwrap();
+    for (row, allow) in records.iter().zip([true, true, false, false]) {
+        assert_eq!(
+            rtk_codec::from_slice::<rtk_policy::ConsentResult>(&row.decision)
+                .unwrap()
+                .is_allow(),
+            allow
+        );
+    }
+    records[2].decision = records[0].decision.clone();
+    assert!(matches!(
+        check_runtime_trace(&records, &expected),
+        Err(Error::Trace {
+            index: 2,
+            kind: TraceFailure::Decision
+        })
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wss_register_falls_back_without_recording_names_or_values() {
     let w = world::world().await;
@@ -59,7 +132,7 @@ async fn wss_register_falls_back_without_recording_names_or_values() {
             canary.scan(&rtk_codec::to_vec(record).unwrap()).unwrap();
         }
     }
-    check_runtime_trace(
+    verify_each(
         &remote,
         &["runtime.wake.start", "runtime.sequence", "runtime.sequence"],
     )
@@ -74,7 +147,7 @@ async fn wss_register_falls_back_without_recording_names_or_values() {
         "runtime.register",
         "runtime.burn",
     ];
-    check_runtime_trace(&records, &expected).unwrap();
+    verify_each(&records, &expected).unwrap();
     records.pop();
     assert!(matches!(
         check_runtime_trace(&records, &expected),
@@ -179,21 +252,24 @@ async fn accepted_request_claim_and_strict_reservation_including_refusal() {
     let mut records = local.take();
     let expected = [
         "runtime.burn",
+        "runtime.maximum",
         "runtime.reserve",
         "runtime.burn",
+        "runtime.maximum",
         "runtime.reserve",
         "runtime.burn",
+        "runtime.maximum",
         "runtime.reserve",
     ];
-    check_runtime_trace(&records, &expected).unwrap();
-    assert_eq!(records[5].decision, records[1].decision);
-    assert_ne!(records[5].decision, records[3].decision);
+    verify_each(&records, &expected).unwrap();
+    assert_eq!(records[8].decision, records[2].decision);
+    assert_ne!(records[8].decision, records[5].decision);
     // Replacing the parent refusal with the successful local decision must fail replay.
-    records[5].decision = records[3].decision.clone();
+    records[8].decision = records[5].decision.clone();
     assert!(matches!(
         check_runtime_trace(&records, &expected),
         Err(Error::Trace {
-            index: 5,
+            index: 8,
             kind: TraceFailure::Decision
         })
     ));
@@ -205,7 +281,7 @@ async fn accepted_request_claim_and_strict_reservation_including_refusal() {
         .unwrap();
     let records = broker.take();
     world::shutdown(w).await;
-    check_runtime_trace(
+    verify_each(
         &records,
         &[
             "runtime.authorize.claim",
@@ -311,7 +387,7 @@ async fn broker_wake_uses_the_space_budget_and_recipient_history() {
         .collect();
     client.stop().await.unwrap();
     world::shutdown(w).await;
-    check_runtime_trace(
+    verify_each(
         &wakes,
         &["runtime.wake.start", "runtime.wake", "runtime.wake"],
     )
@@ -326,7 +402,8 @@ async fn broker_wake_uses_the_space_budget_and_recipient_history() {
 
 #[test]
 fn activation_recovery_matches_the_recorded_keeper_events() {
-    use rtk_adapters::activation::{Recovered, RunEnd, recover};
+    use rtk_adapters::activation::{Recovered, RunEnd, recover_traced};
+    let sink = MemorySink::new();
     // Feed the same observations to the keeper's filesystem and the §17.1 model.
     // No command, briefing, process identifier or exit diagnostic enters the trace.
     enum Event {
@@ -353,8 +430,12 @@ fn activation_recovery_matches_the_recorded_keeper_events() {
             started = true;
             Recovered::NotStarted
         };
-        assert_eq!(recover(dir.path()).unwrap(), expected);
+        assert_eq!(
+            recover_traced(dir.path(), &sink, Timestamp::UNIX_EPOCH).unwrap(),
+            expected
+        );
     }
+    verify_each(&sink.take(), &["runtime.activation"; 3]).unwrap();
 }
 
 #[test]
@@ -426,7 +507,7 @@ fn egress_record_replays_a_per_principal_burn_refusal() {
 proptest::proptest! {
     #[test]
     fn malformed_runtime_records_fail_closed(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(),0..1024)) {
-        for name in ["runtime.wake.start", "runtime.wake", "runtime.burn", "runtime.register", "runtime.authorize.claim", "webhook.egress.authorize"] {
+        for name in ["runtime.maximum", "runtime.consent.private", "runtime.activation", "runtime.bridge.live", "runtime.wake.start", "runtime.wake", "runtime.burn", "runtime.register", "runtime.authorize.claim", "webhook.egress.authorize"] {
             let record = rtk_env::TraceRecord::new(name, bytes.clone(), vec![255], Timestamp::UNIX_EPOCH);
             proptest::prop_assert!(check_runtime_trace(&[record], &[name]).is_err());
         }
