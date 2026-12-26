@@ -94,14 +94,19 @@ impl Monitor {
         state: &Path,
     ) -> Result<Self> {
         let network = config.network()?;
-        Ok(Self::start_with(endpoint, config, state, network))
+        let channel = if config.release.is_some() {
+            crate::service::monitor_channel(state)?
+        } else {
+            None
+        };
+        Ok(Self::start_with(endpoint, config, channel, network))
     }
 
     /// [`Self::start`] over a network that is already made.
     pub(crate) fn start_with(
         endpoint: rtk_sdk::Endpoint,
         config: MonitoringConfiguration,
-        state: &Path,
+        channel: Option<rtk_kt::channel::MonitorChannel>,
         network: rtk_net::Network,
     ) -> Self {
         let kt = rtk_sdk::KtSource {
@@ -111,7 +116,6 @@ impl Monitor {
         let (stop, mut stopped) = watch::channel(false);
         let (observed, first) = watch::channel(false);
         let mut tasks = JoinSet::new();
-        let channel = state.join("release.db");
         tasks.spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -128,7 +132,7 @@ impl Monitor {
                         &network,
                         config.broker.trim_end_matches('/'),
                         config.release.clone(),
-                        Some(channel.clone()),
+                        channel.clone(),
                     )
                     .await;
                 if let Err(error) = cycle {

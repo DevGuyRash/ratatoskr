@@ -412,7 +412,7 @@ impl Endpoint {
         network: &rtk_net::Network,
         broker: &str,
         release: Option<(rtk_kt::ReleaseTrust, String)>,
-        channel: Option<std::path::PathBuf>,
+        channel: Option<rtk_kt::channel::MonitorChannel>,
     ) -> Result<TransparencyStatus> {
         let result: Result<TransparencyStatus> = async {
             let (trust, expected, old) = self.monitoring_inputs().await?;
@@ -980,18 +980,15 @@ impl Endpoint {
     pub async fn monitor_operator_with_channel(
         &self,
         mut observation: OperatorObservation,
-        channel: Option<std::path::PathBuf>,
+        channel: Option<rtk_kt::channel::MonitorChannel>,
     ) -> Result<()> {
         self.run_changed(move |ctx| {
             let key = ctx.inner.trust.broker;
             let id = key.to_bytes();
             let old: Option<OperatorObservation> = ctx.tx.get(OPERATORS, &id)?;
-            if let Some(path) = channel {
-                observation.trust = rtk_kt::ReleaseChannel::monitored_trust(
-                    &path,
-                    &observation.trust,
-                    old.as_ref().map(|o| &o.trust),
-                )?;
+            if let Some(channel) = channel {
+                observation.trust =
+                    channel.resolve(&observation.trust, old.as_ref().map(|o| &o.trust))?;
             } else if old.as_ref().is_some_and(|o| o.trust != observation.trust) {
                 return Err(Outcome::PolicyDenied.into());
             }

@@ -93,7 +93,7 @@ Nothing but its next update, whichever channel file it has:
 
 A new channel file or `--release-trust` alone moves no installation to another trust. If the signers' change is missing, the update is refused.
 
-An operator-statement monitor configured in `monitoring.rce` follows the changes accepted in the same state directory’s `release.db` when its pin belongs to that line. Keep the consistency endpoint available at its configured address. A change of witnesses alone still requires consistency with the last observed head.
+An operator-statement monitor configured in `monitoring.rce` follows the changes accepted in the same state directory's `release.db` when its pin belongs to that line. On a system installation the installer supplies the public trust history to the services when it installs the executable. Keep the consistency endpoint available at its configured address. A change of witnesses alone still requires consistency with the last observed head.
 
 ### Too few signers or witnesses are left
 

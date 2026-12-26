@@ -1592,7 +1592,7 @@ impl EndpointRuntime {
                 ca: Vec::new(),
                 internal_destinations: Vec::new(),
             },
-            &self.state_dir,
+            None,
             provisioned_network(&destinations, roots, None)?,
         );
         // An unreachable witness must not keep the session from opening.

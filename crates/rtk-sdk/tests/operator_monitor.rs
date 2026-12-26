@@ -227,21 +227,40 @@ async fn operator_changes_need_exact_logged_statements_and_cannot_erase_adverse_
     assert!(
         alice
             .endpoint
-            .monitor_operator_with_channel(migrated.clone(), Some(path.clone()))
+            .monitor_operator_with_channel(
+                migrated.clone(),
+                Some(rtk_kt::channel::MonitorChannel::Database(path.clone()))
+            )
             .await
             .is_err()
     );
     assert!(channel.change_trust(&change, pki.now()).unwrap());
     alice
         .endpoint
-        .monitor_operator_with_channel(migrated, Some(path.clone()))
+        .monitor_operator_with_channel(
+            migrated,
+            Some(rtk_kt::channel::MonitorChannel::Database(path.clone())),
+        )
         .await
         .unwrap();
+    let installed = rtk_codec::to_vec(&channel.history().unwrap()).unwrap();
+    let system = rtk_kt::channel::MonitorChannel::System(std::sync::Arc::new(
+        rtk_codec::from_slice(&installed).unwrap(),
+    ));
+    assert_eq!(
+        system
+            .resolve(&change.previous, Some(&change.previous))
+            .unwrap(),
+        change.next
+    );
     alice.reopen(&pki).await;
     assert!(
         alice
             .endpoint
-            .monitor_operator_with_channel(changed, Some(path))
+            .monitor_operator_with_channel(
+                changed,
+                Some(rtk_kt::channel::MonitorChannel::Database(path))
+            )
             .await
             .is_err()
     );
