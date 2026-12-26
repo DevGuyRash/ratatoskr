@@ -1714,7 +1714,9 @@ pub(crate) fn for_release(
     ctx: &mut Ctx<'_>,
     mut entry: OutboxEntry,
 ) -> Result<Option<SendMessage>> {
-    if crate::contradiction::lost(ctx.tx, entry.space)? {
+    if crate::contradiction::lost(ctx.tx, entry.space)?
+        || crate::receive::waiting_at_cursor(ctx.tx, entry.space)?
+    {
         return Ok(None);
     }
     let mut refusal = match burn_refusal(ctx.tx, &entry)? {
@@ -1727,6 +1729,11 @@ pub(crate) fn for_release(
     {
         let body = crate::store::stored_body(&bytes)?;
         let record = space::load(ctx.tx, entry.space)?;
+        for source in &body.lineage.derived_from {
+            if crate::receive::waiting_at_cursor(ctx.tx, source.space)? {
+                return Ok(None);
+            }
+        }
         refusal = verdict(check_mechanisms(ctx, &record, &body.payload, &body.refs))?.err();
     }
     if refusal.is_none() && held_by_pre_send(ctx, &entry)? {
@@ -1933,7 +1940,10 @@ pub(crate) fn sendable(
         {
             continue;
         }
-        if unread.contains(&space.space) || crate::contradiction::lost(ctx.tx, space.space)? {
+        if unread.contains(&space.space)
+            || crate::contradiction::lost(ctx.tx, space.space)?
+            || crate::receive::waiting_at_cursor(ctx.tx, space.space)?
+        {
             continue;
         }
         hold_unsent(ctx, space.space)?;
