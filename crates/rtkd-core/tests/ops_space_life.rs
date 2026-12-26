@@ -1319,3 +1319,34 @@ async fn closure_redacts_a_quote_and_burns_the_edited_input() {
     until(async || life.host(edit).await.is_none()).await;
     life.close().await;
 }
+
+/// §7.3, §8.6: joining after the request differs from being outside its audience.
+/// No old header reached the newcomer, so no body dependent on that proof may stick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_request_header_leaves_no_unverifiable_input() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, None).await;
+    let request = life.ask(224, None).await;
+    life.admit_newcomer().await;
+    let input = life
+        .about(
+            0,
+            request,
+            "temporary instructions",
+            Some(BurnTrigger::OnOperationalClose),
+            None,
+        )
+        .await;
+    assert!(life.read(1, input).await.is_ok());
+    let late = life.f.members[2].endpoint();
+    let row = late.history_entry(input).await.unwrap().unwrap();
+    assert_eq!(
+        row.status,
+        rtk_sdk::HistoryStatus::Denied(Outcome::DependencyMissing)
+    );
+    assert!(late.body(input).await.is_err());
+    assert_eq!(life.find(2, "temporary instructions").await, None);
+    let next = life.send(0, life.message("independent news", None)).await;
+    until(async || life.read(2, next).await.is_ok()).await;
+    life.close().await;
+}
