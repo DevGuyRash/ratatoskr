@@ -3057,7 +3057,7 @@ async fn urgent_ends<P, J>(
         use crate::wire::ViewClass::{Header, Skip};
         let whole = |class: &_| !matches!(class, Skip | Header);
         if checked.is_ok_and(|classes| classes.first().is_some_and(whole))
-            && !send_delivery(&shared, &federation, &session, frame).await
+            && !send_delivery(&shared, &federation, &session, &frame).await
         {
             break;
         }
