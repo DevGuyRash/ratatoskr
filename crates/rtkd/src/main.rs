@@ -703,10 +703,41 @@ enum Command {
         #[arg(long)]
         state_dir: PathBuf,
     },
-    Verifier,
+    /// Pin a signed initial V set from stdin before custody first starts.
+    #[cfg(any(unix, windows))]
+    VerifierInit(VerifierArgs),
+    /// Print the public key for a single-transition log. Supply its origin on stdin.
+    #[cfg(any(unix, windows))]
+    VerifierLogKey(VerifierArgs),
+    /// Freeze, witness and adopt the successor plan from stdin, or resume that handover.
+    #[cfg(any(unix, windows))]
+    VerifierChange(VerifierArgs),
+    /// Check the active V set with a fresh signed challenge.
+    #[cfg(any(unix, windows))]
+    VerifierCheck(VerifierArgs),
+    /// Install a dedicated HTTPS verifier from a JSON declaration on stdin.
+    #[cfg(any(unix, windows))]
+    VerifierInstall {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// Serve the installed verifier.
+    Verifier {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
     /// Install, upgrade or remove the Linux system install as root, or stage its files for
     /// review (§17.5). Options left out of an upgrade keep what is installed.
     Install(Box<InstallArgs>),
+}
+#[cfg(any(unix, windows))]
+#[derive(clap::Args)]
+struct VerifierArgs {
+    #[arg(long)]
+    state_dir: PathBuf,
+    /// Use the gateway custodian state directory and key layout.
+    #[arg(long)]
+    gateway: bool,
 }
 #[derive(clap::Args)]
 struct InstallArgs {
@@ -1218,6 +1249,43 @@ fn execute(cli: Cli) -> Result<()> {
             runtime()?.block_on(service.start())
         }
         #[cfg(any(unix, windows))]
+        Command::VerifierInit(args) => runtime()?
+            .block_on(rtkd_core::roles::verifiers::initialize(
+                &args.state_dir,
+                args.gateway,
+                verifier_input()?,
+            ))
+            .and_then(verifier_output),
+        #[cfg(any(unix, windows))]
+        Command::VerifierLogKey(args) => verifier_output(rtkd_core::roles::verifiers::log_key(
+            &args.state_dir,
+            args.gateway,
+            verifier_input()?,
+        )?),
+        #[cfg(any(unix, windows))]
+        Command::VerifierChange(args) => runtime()?
+            .block_on(rtkd_core::roles::verifiers::change(
+                &args.state_dir,
+                args.gateway,
+                verifier_input()?,
+            ))
+            .and_then(verifier_output),
+        #[cfg(any(unix, windows))]
+        Command::VerifierCheck(args) => runtime()?
+            .block_on(rtkd_core::roles::verifiers::check(
+                &args.state_dir,
+                args.gateway,
+            ))
+            .and_then(verifier_output),
+        #[cfg(any(unix, windows))]
+        Command::VerifierInstall { state_dir } => verifier_output(
+            rtkd_core::roles::verifiers::install(&state_dir, verifier_input()?)?,
+        ),
+        #[cfg(any(unix, windows))]
+        Command::Verifier { state_dir } => {
+            runtime()?.block_on(rtkd_core::roles::verifiers::serve(&state_dir))
+        }
+        #[cfg(any(unix, windows))]
         Command::VerifierKey { state_dir } => {
             let mut bytes = Vec::new();
             std::io::stdin()
@@ -1624,12 +1692,32 @@ fn execute(cli: Cli) -> Result<()> {
             Outcome::CapabilityAbsent,
             "extension process isolation construction",
         )),
-        Command::Authority | Command::Witness { .. } | Command::Verifier => Err(Error::refused(
+        #[cfg(not(any(unix, windows)))]
+        Command::Verifier { .. } => Err(Error::refused(Outcome::CapabilityAbsent, "verifier")),
+        Command::Authority | Command::Witness { .. } => Err(Error::refused(
             Outcome::TargetUnavailable,
             "role requires authenticated deployment configuration",
         )),
     }
 }
+#[cfg(any(unix, windows))]
+fn verifier_input() -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(1_048_577)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > 1_048_576 {
+        return Err(Error::refused(Outcome::Overloaded, "verifier installation"));
+    }
+    Ok(bytes)
+}
+#[cfg(any(unix, windows))]
+fn verifier_output(report: serde_json::Value) -> Result<()> {
+    serde_json::to_writer(std::io::stdout().lock(), &report)
+        .map_err(|_| Error::refused(Outcome::Failed, "verifier report"))
+}
+
 fn daemon_config(state_dir: &std::path::Path) -> Result<rtkd_core::config::DaemonConfig> {
     let path = state_dir.join("daemon.toml");
     if path.try_exists()? {

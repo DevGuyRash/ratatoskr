@@ -1086,46 +1086,44 @@ async fn remove(
             )),
         );
     }
-    let mut devices = endpoint
-        .endpoint()
-        .managed_member_devices(space, principal, true)
-        .await
-        .map_err(domain)?;
-    devices.retain(|member| device.is_none_or(|device| device == *member));
-    if devices.is_empty() {
-        return Err(Error::refused(
-            Outcome::NotFound,
-            "this device of theirs is not in the space",
-        ));
-    }
-    // The order is about their membership as it is now. While one device is taken out, somebody may
-    // let another one in again.
-    let mut members = Vec::new();
-    for device in devices {
-        let since = endpoint.endpoint().admitted_at(space, device).await;
-        members.push((device, since.map_err(domain)?));
-    }
     let client = endpoint.sequencer().await?;
-    // This decision is the later one: an open invitation does not bring them back.
-    endpoint
-        .endpoint()
-        .end_invitations(space, principal)
+    let sdk = endpoint.endpoint();
+    let members = sdk
+        .order_removal(space, principal, device)
         .await
         .map_err(domain)?;
+    if members.is_empty() {
+        // A later admission is a new decision. Check absence against the sequencer,
+        // without silently extending the operator's order to a stay they never saw.
+        client
+            .read_through(space, std::time::Duration::from_secs(10))
+            .await
+            .map_err(domain)?;
+        match sdk.managed_member_devices(space, principal, true).await {
+            Ok(devices) if devices.iter().any(|d| device.is_none_or(|only| *d == only)) => {
+                return Err(domain(Outcome::CasConflict));
+            }
+            Err(error) if error.outcome() != Outcome::NotFound => return Err(domain(error)),
+            _ => {
+                return Err(Error::refused(
+                    Outcome::NotFound,
+                    "no matching device is in the space",
+                ));
+            }
+        }
+    }
     let generation = endpoint
         .endpoint()
         .space_info(space)
         .await
         .map_err(domain)?
         .policy_generation;
-    let sdk = endpoint.endpoint();
-    // Every device is tried, whatever becomes of another.
-    let mut unfinished = Vec::new();
+    // Only one commit can be outstanding. The other admissions are durable already.
     let mut refused = None;
     for (device, since) in &members {
         match take_out(sdk, &client, space, *device, *since).await {
             Ok(()) => {}
-            Err(NotOut::Unanswered) => unfinished.push(*device),
+            Err(NotOut::Unanswered) => break,
             Err(NotOut::Refused(error)) => {
                 refused.get_or_insert(error);
             }
@@ -1154,15 +1152,13 @@ async fn remove(
         (inside, seq) = left().await?;
     }
     if !inside.is_empty() {
-        let others = inside.iter().any(|device| !unfinished.contains(device));
-        return Err(match (unfinished.is_empty(), others) {
-            (false, false) => unknown(),
-            (false, true) => Error::refused(
+        if sdk.removal_pending(space, inside).await.map_err(domain)? {
+            return Err(Error::refused(
                 Outcome::OutcomeUnknown { reason: None },
-                "the broker has not confirmed the removal of one of their devices, so whether it happened is not known yet. This daemon goes on trying that one by itself, and not the others that are still in the space. Look at the space again in a minute or two and remove those again",
-            ),
-            (true, _) => refused.unwrap_or_else(|| domain(Outcome::CasConflict)),
-        });
+                "the removal has not finished. This daemon continues with the original admissions only. Check the space again before repeating the order",
+            ));
+        }
+        return Err(refused.unwrap_or_else(|| domain(Outcome::CasConflict)));
     }
     let returns = endpoint
         .endpoint()

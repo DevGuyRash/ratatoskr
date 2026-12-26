@@ -268,7 +268,13 @@ impl<T: PlatformTransport> Bridge<T> {
         if !self.ready(id).await? {
             return Ok(report);
         }
-        let pending = self.recover_finished(registration, &mut report).await?;
+        let pending = match self.recover_finished(registration, &mut report).await {
+            Err(Error(Outcome::DurablyQueued)) => {
+                report.deferred = Some(Outcome::DurablyQueued);
+                return Ok(report);
+            }
+            result => result?,
+        };
         // Relay-sealed mail is encrypted to the key the attacher's live mail-encryption binding
         // names (PRD §17.6, §4.11), read again on every pass: a revoked, expired or stale binding
         // stops it with its typed outcome, and nothing is posted or skipped meanwhile.
@@ -683,8 +689,8 @@ impl<T: PlatformTransport> Bridge<T> {
         }
     }
 
-    /// Account for a completed post before consulting today's relay key or
-    /// author consent. Only work that still needs the runner proceeds to resume.
+    /// Account for completed work or release a proven unsent, expired plan.
+    /// Fresh plans go through today's relay key, burn feed and author consent.
     async fn recover_finished(
         &self,
         registration: &Registration,
@@ -707,6 +713,20 @@ impl<T: PlatformTransport> Bridge<T> {
         else {
             return Ok(Some(flight));
         };
+        if standing == rtk_sdk::EffectStanding::NotDone {
+            // A new plan replaces this message's burn watch. Erase the old
+            // copy first, leaving both the source cursor and deletion watch intact.
+            if !flight.deletion {
+                self.burn_carried(&Posted {
+                    message: flight.message,
+                    request: flight.request,
+                })
+                .await?;
+                crate::bridge::boundary("bridge.mirror.erased_unsent")?;
+            }
+            self.set_flight(id, None).await?;
+            return Ok(None);
+        }
         if standing == rtk_sdk::EffectStanding::Done {
             let placeholder = match flight.placeholder {
                 Some(value) => value,
@@ -755,15 +775,7 @@ impl<T: PlatformTransport> Bridge<T> {
     ) -> Result<bool> {
         let runner = EffectRunner::new(self.endpoint.clone());
         let delivery =
-            match Delivery::restore_in(registration, &runner, self.carrier, flight.request).await {
-                Ok(delivery) => delivery,
-                Err(Error(Outcome::NotFound)) => {
-                    // Never reached the sealed store: nothing was sent.
-                    self.set_flight(registration.config().id, None).await?;
-                    return Ok(true);
-                }
-                Err(error) => return Err(error),
-            };
+            Delivery::restore_in(registration, &runner, self.carrier, flight.request).await?;
         let mut outcome = self.run(registration, &delivery, flight.request).await;
         if matches!(&outcome, Err(Error(Outcome::Fenced))) {
             runner
@@ -846,6 +858,7 @@ impl<T: PlatformTransport> Bridge<T> {
                 files,
             };
             crate::dialogue::send(&self.endpoint, &self.client, config.space, &dialogue).await?;
+            crate::bridge::boundary("bridge.copy.announced")?;
             store.put(said, state).await?;
         }
         Ok(Some(Delivery::deletion_notice(

@@ -134,7 +134,10 @@ impl<T: PlatformTransport> Sender<T> {
             return Ok(report);
         }
         match registration.flight().await? {
-            Some(flight) => self.resume(registration, flight, now, report).await,
+            Some(flight) => {
+                self.resume(registration, flight, now, report, aliases)
+                    .await
+            }
             None => self.flush(registration, aliases, now, report).await,
         }
     }
@@ -474,9 +477,10 @@ impl<T: PlatformTransport> Sender<T> {
         flight: Flight,
         now: Timestamp,
         mut report: Pass,
+        aliases: &LocalAliases,
     ) -> Result<Pass> {
         let runner = EffectRunner::new(self.endpoint.clone());
-        if let Some(standing) = Delivery::settled(
+        let settled = Delivery::settled(
             registration,
             &runner,
             &self.client,
@@ -484,8 +488,16 @@ impl<T: PlatformTransport> Sender<T> {
             flight.request,
             flight.source,
         )
-        .await?
-        {
+        .await;
+        if matches!(settled, Err(Error(Outcome::DurablyQueued))) {
+            report.deferred = Some(Outcome::DurablyQueued);
+            return Ok(report);
+        }
+        if let Some(standing) = settled? {
+            if standing == rtk_sdk::EffectStanding::NotDone {
+                registration.finish_flight(false, now).await?;
+                return self.flush(registration, aliases, now, report).await;
+            }
             if standing == rtk_sdk::EffectStanding::Done {
                 self.delivered(registration, now, &mut report).await?;
             } else {
@@ -512,11 +524,6 @@ impl<T: PlatformTransport> Sender<T> {
                     } else {
                         first
                     }
-                }
-                Err(Error(Outcome::NotFound)) => {
-                    // The request never reached the sealed store: nothing was sent.
-                    registration.finish_flight(false, now).await?;
-                    return Ok(report);
                 }
                 Err(error) => Err(error),
             };

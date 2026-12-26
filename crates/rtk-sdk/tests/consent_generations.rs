@@ -251,7 +251,16 @@ async fn a_bridge_opt_in_from_a_newly_linked_device_withdraws_nothing() {
             Err(error) => panic!("{error}"),
         }
     };
-    let seq = new.p.wait_accepted(sent, WAIT).await.unwrap();
+    use rtk_types::HasOutcome;
+    let refused = new.p.wait_accepted(sent, WAIT).await.unwrap_err();
+    assert_eq!(refused.outcome(), rtk_types::Outcome::CasConflict);
+    let seq = new
+        .phone
+        .endpoint
+        .space_info(new.space)
+        .await
+        .unwrap()
+        .cursor;
     for member in [&new.alice, &new.bob] {
         eventually(&member.endpoint, || async {
             let info = member.endpoint.space_info(new.space).await.unwrap();
@@ -447,7 +456,10 @@ impl NewPhone {
             })
             .await;
         }
-        assert_eq!(new.held(&new.phone).await, None, "it has read none of it");
+        assert_eq!(
+            new.held(&new.phone).await,
+            Some((published, DerivativeValue::Allow))
+        );
         new
     }
 
@@ -775,7 +787,9 @@ async fn a_narrowed_consent_is_widened_by_a_new_decision_and_by_nothing_else() {
         .await;
         accepts_everybody(member, space).await;
     }
-    // She holds nothing of Bob's, and still takes no widening that his controllers did not sign.
+    // The withdrawal reached her in the Welcome. The rejected widening takes
+    // its generation without changing the decision.
+    assert_eq!(held(&carol).await, Some((9, DerivativeValue::Deny)));
     let one_key = sign(&to_sign(DerivativeValue::Allow).await, &his[..1]);
     assert_eq!(raw(10, &one_key).await, Err(Outcome::CasConflict));
     all_hold(10, DerivativeValue::Deny).await;
@@ -784,7 +798,7 @@ async fn a_narrowed_consent_is_widened_by_a_new_decision_and_by_nothing_else() {
         carol.endpoint.space_info(space).await.unwrap().cursor >= read
     })
     .await;
-    assert_eq!(held(&carol).await, None);
+    assert_eq!(held(&carol).await, Some((10, DerivativeValue::Deny)));
     let decision = sign(&to_sign(DerivativeValue::Allow).await, &his);
     let opened = bob.endpoint.widen_derivative_consent(decision);
     b.wait_accepted(opened.await.unwrap(), WAIT).await.unwrap();
@@ -967,4 +981,50 @@ async fn confirm(member: &Member, space: rtk_types::SpaceId, proposal: rtk_types
             .await
             .unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_cannot_opt_in_with_two_keys_on_its_host() {
+    use rtk_types::{ControllerSeparation, HasOutcome, Outcome};
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let agent = Member::enroll(&pki, 5021, PrincipalKind::Agent).await;
+    let endpoint = &agent.endpoint;
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let mut posture = pki
+        .posture(endpoint, 2, rtk_types::EnforcementClass::X0)
+        .await
+        .statement;
+    posture.declaration.controller_separation = ControllerSeparation::Cc3;
+    for location in &mut posture.controllers {
+        location.separation = ControllerSeparation::Cc3;
+        location.on_agent_host = true;
+    }
+    endpoint
+        .record_posture(rtk_proto::Signed::sign(posture, &pki.root).unwrap())
+        .await
+        .unwrap();
+    let keys = common::controller_keys(agent.principal);
+    let opt = rtk_proto::SignedControllerStatement::sign_ed25519(
+        rtk_proto::ControllerStatement {
+            principal: agent.principal,
+            signed_at: endpoint.now(),
+            body: rtk_proto::ControllerStatementBody::BridgeOptIn {
+                target: rtk_proto::BridgeTarget::Attachment(BRIDGE),
+                space: None,
+                expiry: endpoint
+                    .now()
+                    .saturating_add(rtk_types::DurationMs::from_days(1)),
+            },
+        },
+        &keys.iter().collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let refused = endpoint
+        .submit_controller_statement(&client, opt)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::SeparationRequired);
+    client.close().await;
 }

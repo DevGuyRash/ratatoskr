@@ -1376,6 +1376,10 @@ mod untrusted_input {
             let _ = rtk_codec::from_slice_with_limits::<GateCall>(&bytes, limits);
             let _ = rtk_codec::from_slice_with_limits::<IngestCall>(&bytes, limits);
             let _ = rtk_codec::from_slice_with_limits::<RelayNarrowing>(&bytes, limits);
+            use rtk_custodian::verifier::{OnlineRequest, Barrier, Ballot};
+            let _ = rtk_codec::from_slice_with_limits::<OnlineRequest>(&bytes, limits);
+            let _ = rtk_codec::from_slice_with_limits::<rtk_proto::Signed<Barrier>>(&bytes, limits);
+            let _ = rtk_codec::from_slice_with_limits::<rtk_proto::Signed<Ballot>>(&bytes, limits);
         }
     }
 }

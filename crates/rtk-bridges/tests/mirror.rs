@@ -283,11 +283,26 @@ async fn burning_a_mirrored_message_requests_deletion_with_the_platforms_own_pos
         s.member.endpoint.message_facts(message).await.is_err()
     })
     .await;
+    // First stop before the deletion call, then stop after its outcome.
+    rtk_env::failpoints::set(
+        "bridge.outbound.submitted",
+        rtk_env::failpoints::Action::Error,
+    );
+    let planned = s.bridge.mirror_pass(&registration).await;
+    rtk_env::failpoints::remove("bridge.outbound.submitted");
+    assert!(planned.unwrap().deferred.is_some());
+    assert_eq!(s.fake.count(), 1);
+    s.pass_time(&clock, DurationMs::from_mins(61)).await;
     rtk_env::failpoints::set("executor.pb4", rtk_env::failpoints::Action::Error);
     let interrupted = s.bridge.mirror_pass(&registration).await;
     rtk_env::failpoints::remove("executor.pb4");
     assert!(interrupted.unwrap().deferred.is_some());
     s.pass_time(&clock, DurationMs::from_mins(61)).await;
+    let cut = "bridge.copy.announced";
+    rtk_env::failpoints::set(cut, rtk_env::failpoints::Action::Error);
+    let announced = s.bridge.mirror_pass(&registration).await;
+    rtk_env::failpoints::remove(cut);
+    assert!(announced.is_err());
     let report = s.bridge.mirror_pass(&registration).await.unwrap();
     assert_eq!(report.deletions.len(), 1, "{report:?}");
     assert_eq!(report.deletions[0].0, message);
@@ -316,6 +331,18 @@ async fn burning_a_mirrored_message_requests_deletion_with_the_platforms_own_pos
     })
     .await;
     assert_eq!((told.1, told.2), (CopyState::Requested, CopyFiles::None));
+    let replies = world::bridge_replies(&s, &s.alice.endpoint, message).await;
+    let notices = replies.iter().filter(|reply| {
+        matches!(
+            reply,
+            rtk_bridges::dialogue::Dialogue::CopyBurned {
+                message: about,
+                state: CopyState::Requested,
+                ..
+            } if *about == message
+        )
+    });
+    assert_eq!(notices.count(), 1);
     // The deletion is requested once.
     s.bridge.mirror_pass(&registration).await.unwrap();
     assert_eq!(
@@ -335,17 +362,44 @@ async fn burning_a_mirrored_message_requests_deletion_with_the_platforms_own_pos
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_bridges_carried_copy_of_a_mirrored_message_burns_with_it() {
     let _serial = SERIAL.lock().await;
-    let s = Scenario::new().await;
+    let clock = OffsetClock::default();
+    let s = Scenario::with_clock(Arc::new(clock.clone())).await;
     let registration = s.adopted().await;
     s.opts_in(&s.alice, &s.a).await;
     let words = "a thought that must not outlive its burn";
     let message = s.says(&s.alice, &s.a, words).await;
+    // Let the broker take the request but withhold its acceptance from the
+    // bridge, including during a second pass over the same flight.
+    s.world.held.send_replace(deployment::Held {
+        spaces: vec![s.carrier],
+        from_commit: false,
+    });
+    let cut = "outbound.queued";
+    rtk_env::failpoints::set(cut, rtk_env::failpoints::Action::Error);
+    let queued = s.bridge.mirror_pass(&registration).await;
+    rtk_env::failpoints::remove(cut);
+    assert_eq!(queued.unwrap().deferred, Some(rtk_types::Outcome::Failed));
+    let waiting = s.bridge.mirror_pass(&registration).await;
+    s.world.held.send_replace(Default::default());
+    assert_eq!(
+        waiting.unwrap().deferred,
+        Some(rtk_types::Outcome::DurablyQueued)
+    );
+    assert_eq!(s.fake.count(), 0);
+    sdk::eventually(&s.member.endpoint, || async {
+        carried(&s, words).await == 1
+    })
+    .await;
+    // Now expire the accepted request so its replacement must erase it.
+    s.pass_time(&clock, DurationMs::from_mins(61)).await;
+    s.opts_in(&s.alice, &s.a).await;
     assert_eq!(s.bridge.mirror_pass(&registration).await.unwrap().posted, 1);
     assert_eq!(
         carried(&s, words).await,
         1,
         "the carrier holds the posted copy"
     );
+    assert_eq!(s.texts(), [words]);
     let request = s.alice.endpoint.request_burn(message).await.unwrap();
     s.a.burn(request).await.unwrap();
     sdk::eventually(&s.member.endpoint, || async {
@@ -1469,4 +1523,55 @@ async fn an_interrupted_mirror_notice_retries_only_the_notice() {
     .await;
     assert_eq!(notices().await, [first, next]);
     assert_eq!(s.texts(), ["accepted once", "next post"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_an_unsent_expired_mirror_is_planned_again() {
+    let _serial = SERIAL.lock().await;
+    for boundary in [
+        "bridge.outbound.planned",
+        "outbound.accepted",
+        "bridge.outbound.submitted",
+        "executor.pb1",
+        "executor.pb2",
+        "executor.pb3",
+        "executor.pb5",
+    ] {
+        let clock = OffsetClock::default();
+        let s = Scenario::with_clock(Arc::new(clock.clone())).await;
+        let registration = s.adopted().await;
+        s.bob_opts_in().await;
+        let words = "interrupted before retirement";
+        s.says(&s.bob, &s.b, words).await;
+        rtk_env::failpoints::set(boundary, rtk_env::failpoints::Action::Error);
+        let stopped = s.bridge.mirror_pass(&registration).await;
+        rtk_env::failpoints::remove(boundary);
+        assert!(stopped.unwrap().deferred.is_some(), "{boundary}");
+        let called = matches!(boundary, "executor.pb3" | "executor.pb5");
+        assert_eq!(s.fake.count(), usize::from(called), "{boundary}");
+        s.pass_time(&clock, DurationMs::from_mins(61)).await;
+        s.bob_opts_in().await;
+        s.says(&s.bob, &s.b, "following post").await;
+        let reopened = Registration::open(s.store.clone(), s.id).await.unwrap();
+        if boundary == "executor.pb2" {
+            let cut = "bridge.mirror.erased_unsent";
+            rtk_env::failpoints::set(cut, rtk_env::failpoints::Action::Error);
+            let erased = s.bridge.mirror_pass(&reopened).await;
+            rtk_env::failpoints::remove(cut);
+            assert!(erased.is_err());
+            assert_eq!(carried(&s, words).await, 0);
+            assert_eq!(s.fake.count(), 0);
+        }
+        let resumed = s.bridge.mirror_pass(&reopened).await.unwrap();
+        if boundary == "executor.pb3" {
+            // The call left but the runner never recorded its outcome.
+            assert!(resumed.deferred.is_some());
+            assert_eq!(s.texts(), [words]);
+            assert!(!s.store.mirror_waits().await.unwrap().is_empty());
+        } else {
+            assert_eq!(resumed.deferred, None, "{boundary}");
+            assert_eq!(s.texts(), [words, "following post"], "{boundary}");
+        }
+        assert_eq!(carried(&s, words).await, 1, "{boundary}");
+    }
 }

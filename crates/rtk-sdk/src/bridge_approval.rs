@@ -370,6 +370,8 @@ struct Carried {
     /// How the approver came to the device that confirmed: a second device is often one that no
     /// other member has met.
     devices: crate::facts::DeviceHistory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    posture: Option<Signed<crate::MemberPosture>>,
 }
 
 impl StandingApproval {
@@ -448,6 +450,40 @@ fn decidable<S: Standing + serde::de::DeserializeOwned>(
             && matches!(ask.scope, ApprovalScope::Standing { expiry, .. } if now < expiry)
             && excluded.contains(&requester)
             && !excluded.contains(&member)
+    })
+}
+
+/// For an ordinary operation the executor excludes the original requester (§6.9).
+/// A later member may have only the question. Until it knows the original sender
+/// it excludes the asker, so other approvers can still answer the typed question.
+/// This check never chooses the recipients of an answer.
+pub(crate) fn can_answer(
+    ctx: &crate::endpoint::Ctx<'_>,
+    request: &ApprovalRequest,
+    asker: PrincipalId,
+    member: PrincipalId,
+) -> Result<bool> {
+    if request.request_generation != ceremony::REQUEST_GENERATION {
+        return Ok(false);
+    }
+    let space = request.space;
+    Ok(match request.op.as_str() {
+        OP => {
+            let made = RegistrationId::from_bytes(*request.request.as_bytes());
+            decidable::<BridgeAttachment>(request, asker, member, ctx.now)
+                && !ctx.tx.exists(ANNOUNCED, &row_key(space, made))?
+        }
+        EGRESS_OP => decidable::<EgressWebhook>(request, asker, member, ctx.now),
+        _ => match crate::request::load(ctx.tx, space, request.request)? {
+            Some(held) => {
+                held.requester != member && held.result.is_none() && ctx.now < held.deadline
+            }
+            None => {
+                crate::safety::header_record(ctx, space, request.request)?
+                    .map_or(asker, |header| header.sender)
+                    != member
+            }
+        },
     })
 }
 
@@ -632,13 +668,13 @@ impl Endpoint {
     /// The approval request someone sent in `message`, for this member to decide with
     /// [`approve`](Self::approve). Its typed arguments are what is rendered and signed; nothing
     /// the requester wrote beside them is. A person decides it, so an agent gets
-    /// `separation-required`. Whoever the space does not name as an approver, and whoever asked for
-    /// it, gets `policy-denied`: their answer would not count.
+    /// `separation-required`. The original requester cannot approve the work. If even its
+    /// header is unknown, the sender of the question is excluded instead.
     pub async fn approval_ask(&self, message: MessageRef) -> Result<ApprovalRequest> {
         self.run_changed(move |ctx| {
             let (asked, ask) = read_ask(ctx, message)?;
             approval::may_decide(ctx, &space::load(ctx.tx, message.space)?)?;
-            if asked.sender == ctx.principal()? {
+            if !can_answer(ctx, &ask, asked.sender, ctx.principal()?)? {
                 return Err(Outcome::PolicyDenied.into());
             }
             Ok(ask)
@@ -686,17 +722,7 @@ impl Endpoint {
                 let Ok((asked, request)) = read_ask(ctx, ask.message) else {
                     continue;
                 };
-                let askable = match request.op.as_str() {
-                    OP => {
-                        let made = RegistrationId::from_bytes(*request.request.as_bytes());
-                        decidable::<BridgeAttachment>(&request, ask.requester, me, ctx.now)
-                            && !ctx.tx.exists(ANNOUNCED, &row_key(space, made))?
-                    }
-                    EGRESS_OP => decidable::<EgressWebhook>(&request, ask.requester, me, ctx.now),
-                    _ => crate::request::load(ctx.tx, space, request.request)?
-                        .is_none_or(|held| held.result.is_none() && ctx.now < held.deadline),
-                } && ask.requester != me
-                    && request.request_generation == ceremony::REQUEST_GENERATION;
+                let askable = can_answer(ctx, &request, asked.sender, me)?;
                 let asked = &asked.header.statement.audience;
                 if !askable || approval::decided(ctx, &record, &request, asked, me)? {
                     continue;
@@ -932,15 +958,21 @@ fn verify_standing<S: Standing>(
             )
         })
         .collect();
+    for carried in &standing.approvals {
+        verify_posture(
+            ctx,
+            carried,
+            carried.approval.statement.approver_principal,
+            at,
+        )?;
+    }
     let mut judged = decision(ctx, &record, attachment, &args, &schema)?;
-    // The approvals are judged where they were signed and when the attachment was
-    // sequenced. The revocation feed cannot vouch for that past moment, and this member
-    // never held the approvers' device postures: the attacher's commit point checked both.
+    // The approval carries its own signed posture as of sequencing.
+    // The bridge can additionally check the current keys it holds.
     judged.named = standing.approvers();
     judged.threshold = judged.named.len().max(1);
     judged.generation = standing.generation;
     judged.at = at;
-    judged.standing_fresh = true;
     judged.posture = false;
     let counted = approval::judge(ctx, &judged, held)?;
     if counted.len() != standing.approvals.len() {
@@ -1244,6 +1276,7 @@ fn judge_in_space(
         else {
             continue;
         };
+        verify_posture(ctx, carried, signer.principal, ctx.now)?;
         let confirmed = match &carried.ceremony {
             Some(evidence) => approval::confirmed_by(
                 evidence,
@@ -1351,6 +1384,32 @@ pub(crate) fn is_bridge(
     Ok(false)
 }
 
+fn verify_posture(
+    ctx: &crate::endpoint::Ctx<'_>,
+    carried: &Carried,
+    principal: PrincipalId,
+    at: Timestamp,
+) -> Result<()> {
+    let evidence = carried.ceremony.as_ref().ok_or(Outcome::CeremonyRequired)?;
+    let device = evidence.confirmation.statement.device;
+    let signed = carried
+        .posture
+        .as_ref()
+        .ok_or(Outcome::SeparationRequired)?;
+    let posture = crate::posture::presented(ctx, signed, (principal, device), at)?;
+    // A chain supplied by the attacher cannot override a removal or
+    // rotation already known to this member.
+    if let Some(facts) = crate::facts::load(ctx.tx, principal)? {
+        let local = facts.device_set_with_trust(ctx.tx, at, &ctx.inner.trust)?;
+        if let Some(known) = local.device(device)
+            && (!known.is_active() || evidence.confirmation.verify(&known.current_key()).is_err())
+        {
+            return Err(Outcome::SeparationRequired.into());
+        }
+    }
+    crate::ceremony::check_separation(ctx, &posture)
+}
+
 fn carry(
     ctx: &crate::endpoint::Ctx<'_>,
     generation: Generation,
@@ -1367,6 +1426,15 @@ fn carry(
         approvals.push(Carried {
             approval: approval.approval,
             device: approval.device,
+            posture: match &ceremony {
+                Some(evidence) => crate::posture::signed(
+                    ctx.tx,
+                    &ctx.inner.trust,
+                    evidence.confirmation.statement.device,
+                    ctx.now,
+                )?,
+                None => None,
+            },
             ceremony,
             devices: approver.device_history(),
         });

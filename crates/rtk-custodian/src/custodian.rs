@@ -724,13 +724,13 @@ impl Custodian {
         Ok(())
     }
 
-    fn next_counter(&self, durable: &Durable) -> u64 {
+    pub(crate) fn next_counter(&self, durable: &Durable) -> u64 {
         durable.counter.max(self.inner.key_store.state_counter()) + 1
     }
 
     /// Advance the key store's counter to a value a committed head records. A failure here
     /// leaves the key store behind the database, which is never mistaken for a restoration.
-    fn advance_key_store(&self, counter: u64) {
+    pub(crate) fn advance_key_store(&self, counter: u64) {
         if let Err(e) = advance_counter(self.inner.key_store.as_ref(), counter) {
             tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&e), "custodian key store counter not advanced");
         }
@@ -791,7 +791,7 @@ impl Custodian {
             let mut grants = std::collections::VecDeque::new();
             for (command, release) in commands {
                 grants.push_back(
-                    self.authorize_v(&mut verifier, command, release, None)
+                    self.authorize_v(&mut verifier, command, release, None, &mut Vec::new())
                         .await?,
                 );
             }

@@ -568,72 +568,8 @@ impl Endpoint {
         ) {
             return Err(Outcome::Malformed.into());
         }
-        self.run_changed(move |ctx| {
-            let record = crate::space::load(ctx.tx, space)?;
-            let old = crate::gateway_inventory::records(ctx, space)?
-                .into_iter()
-                .find(|inventory| {
-                    inventory.statement.declaration.statement.device == ctx.inner.device
-                });
-            let previous = old.as_ref().map(|inventory| &inventory.statement);
-            let mut destinations = previous
-                .map(|inventory| inventory.declaration.statement.destinations.clone())
-                .unwrap_or_default();
-            destinations.retain(|current| current.id != destination.id);
-            if !removed {
-                destinations.push(destination);
-            }
-            let declaration = rtk_proto::Signed::sign(
-                rtk_labels::inventory::EgressDeclaration {
-                    space,
-                    member: ctx.principal()?,
-                    device: ctx.inner.device,
-                    policy_generation: record.policy.generation,
-                    issued_at: ctx.now,
-                    refresh_interval: rtk_types::DurationMs::from_days(1),
-                    destinations,
-                    persists_plaintext_to_disk: true,
-                    user_backup: previous
-                        .is_some_and(|inventory| inventory.declaration.statement.user_backup),
-                    backup_includes_custodian_keys: previous.is_some_and(|inventory| {
-                        inventory
-                            .declaration
-                            .statement
-                            .backup_includes_custodian_keys
-                    }),
-                    unmediated_paths: previous
-                        .map(|inventory| inventory.declaration.statement.unmediated_paths.clone())
-                        .unwrap_or_default(),
-                    unknown_paths: previous
-                        .map(|inventory| inventory.declaration.statement.unknown_paths.clone())
-                        .unwrap_or_default(),
-                },
-                ctx.inner.keys().signing(),
-            )?;
-            crate::egress::check_publication(ctx, space, &declaration)?;
-            let inventory = rtk_proto::Signed::sign(
-                crate::GatewayInventory {
-                    org_attestation: None,
-                    declaration,
-                    host_parties: previous
-                        .map(|inventory| inventory.host_parties.clone())
-                        .unwrap_or_default(),
-                },
-                ctx.inner.keys().signing(),
-            )?;
-            crate::outbox::queue(
-                ctx,
-                crate::Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(rtk_proto::ControlPayload::Domain {
-                        name: crate::gateway_inventory::CONTROL.into(),
-                        body: rtk_codec::to_vec(&inventory)?,
-                    }),
-                ),
-            )
-        })
-        .await
+        self.publish_destination(space, destination, removed, true)
+            .await
     }
 }
 

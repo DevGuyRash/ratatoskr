@@ -409,6 +409,15 @@ pub(crate) struct PendingCommit {
 }
 impl PendingCommit {
     pub(crate) async fn authorize(mut self, custodian: &crate::Custodian) -> Result<Prepared> {
+        // Avoid stranding a minority on a new head when a partition is already known.
+        if custodian
+            .inner
+            .verifier
+            .as_ref()
+            .is_some_and(|v| v.installed)
+        {
+            custodian.probe(&self.prepared.verifier).await?;
+        }
         let command = self
             .prepared
             .anchor
@@ -422,6 +431,7 @@ impl PendingCommit {
                     previous: self.prepared.anchor.head().clone(),
                     next_digest: self.digest,
                 }),
+                &mut self.prepared.write.head.certificate,
             )
             .await?;
         rtk_env::failpoint!("custodian.commit.after_v_authorization")?;
@@ -444,6 +454,7 @@ pub(crate) struct Durable {
     digests: BTreeMap<String, [u8; 32]>,
     pub anchor: AnchorGuard,
     pub verifier: VerifierState,
+    pub certificate: crate::verifier::Certificate,
     /// The key-store counter value the anchored head records. Every commit records the next
     /// value and then advances the key store's monotonic counter to it, so a database restored
     /// behind the key store is detected at its next start (§4.6).
@@ -561,6 +572,7 @@ impl Durable {
         })?;
         let digests = BTreeMap::new();
         let head = HeadRecord {
+            certificate: Vec::new(),
             anchored: rtk_secrets::epoch::AnchoredHead {
                 epoch: verifier.epoch(),
                 sequence: rtk_types::Seq(0),
@@ -572,6 +584,7 @@ impl Durable {
         Ok((
             Self {
                 state: State::new(keys.custodian_key()),
+                certificate: Vec::new(),
                 digests,
                 anchor: AnchorGuard::new(head.anchored.clone()),
                 verifier,
@@ -612,6 +625,7 @@ impl Durable {
             anchor,
             verifier,
             counter: head.counter,
+            certificate: head.certificate,
             halted,
         })
     }
@@ -819,6 +833,7 @@ impl Durable {
         let write = Write {
             expected: Some((previous.sequence.0, previous.fencing)),
             head: HeadRecord {
+                certificate: self.certificate.clone(),
                 anchored: anchor.head().clone(),
                 counter,
             },
@@ -855,6 +870,7 @@ impl Durable {
             verifier,
             counter,
         } = prepared;
+        let certificate = write.head.certificate.clone();
         if let Err(e) = store.commit(write).await {
             // Never serve a possibly stale view if a lost COMMIT reply
             // could not be resolved under the head lock. Reopen verifies it.
@@ -867,6 +883,7 @@ impl Durable {
             }
             return Err(e);
         }
+        self.certificate = certificate;
         self.publish(changes, digests, anchor, verifier);
         self.counter = counter;
         Ok(())

@@ -93,33 +93,48 @@ pub(crate) fn expelled(
     now: Timestamp,
     principal: PrincipalId,
 ) -> Result<bool> {
+    Ok(expulsion(tx, trust, now, principal)?.is_some())
+}
+
+fn expulsion(
+    tx: &Tx<'_>,
+    trust: &TrustAnchors,
+    now: Timestamp,
+    principal: PrincipalId,
+) -> Result<Option<Word>> {
     let words = words(tx, principal)?;
     if words.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(facts) = crate::facts::load(tx, principal)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let org = facts.credential.statement.org;
     let Ok(root) = crate::receive::verdict(crate::trust::root_in(tx, trust, org))? else {
-        return Ok(false);
+        return Ok(None);
     };
     for (expulsion, held) in words {
         let counts = |certificate: &IdentityAuthorityKeyCertificate| {
             certificate.key == held.key
                 && Expulsion::verify(&expulsion, certificate, &root, now).is_ok()
         };
-        if counts(&held) || root.authority(&held.key).is_some_and(counts) {
-            return Ok(true);
+        if counts(&held) {
+            return Ok(Some((expulsion, held)));
+        }
+        if let Some(cert) = root.authority(&held.key).filter(|cert| counts(cert)) {
+            return Ok(Some((expulsion, cert.clone())));
         }
         // The certificate it came with ran out. The org renews it for as long as it uses the key,
         // and its members' credentials bring the renewed one.
         let peers = tx.scan::<crate::PrincipalFacts>(kind::PEER, &[])?;
-        if peers.iter().any(|(_, facts)| counts(&facts.authority)) {
-            return Ok(true);
+        if let Some((_, facts)) = peers
+            .into_iter()
+            .find(|(_, facts)| counts(&facts.authority))
+        {
+            return Ok(Some((expulsion, facts.authority)));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Every expulsion held here that `authority`, this endpoint's own authority key, signed: what has
@@ -274,6 +289,124 @@ fn departures(
     Ok(departures)
 }
 
+/// A peer can read a principal's journal only while they still share a space. Send
+/// the evidence before taking the last device out, including for peers currently offline.
+pub(crate) const CONTROL: &str = "rtk-sdk.departure";
+const PROVED: &str = "departure-proved";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Evidence {
+    Expelled(Box<Word>),
+    Removed(Box<crate::facts::DeviceHistory>),
+}
+
+pub(crate) fn announce(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    principal: PrincipalId,
+    device: DeviceId,
+) -> Result<()> {
+    let evidence = if let Some(word) = expulsion(ctx.tx, &ctx.inner.trust, ctx.now, principal)? {
+        Evidence::Expelled(Box::new(word))
+    } else {
+        let facts =
+            crate::facts::load(ctx.tx, principal)?.ok_or(rtk_types::Outcome::PolicyDenied)?;
+        if removal_of(ctx, &facts, device)?.is_none() {
+            return Err(rtk_types::Outcome::PolicyDenied.into());
+        }
+        Evidence::Removed(Box::new(facts.device_history()))
+    };
+    let control = rtk_proto::ControlPayload::Domain {
+        name: CONTROL.into(),
+        body: rtk_codec::to_vec(&(principal, device, evidence))?,
+    };
+    crate::outbox::queue(
+        ctx,
+        crate::Compose::new(
+            record.space,
+            record.main_thread,
+            rtk_proto::Payload::Control(control),
+        ),
+    )?;
+    if !crate::outbox::prepare_queued(ctx, record.space)? {
+        return Err(rtk_types::Outcome::PolicyInputStale.into());
+    }
+    Ok(())
+}
+
+fn proof_key(space: SpaceId, sender: DeviceId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), sender.as_bytes().as_slice()].concat()
+}
+
+pub(crate) fn receive(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    sender: DeviceId,
+    at: Timestamp,
+    bytes: &[u8],
+) -> Result<()> {
+    let (principal, device, evidence): (PrincipalId, DeviceId, Evidence) =
+        rtk_codec::from_slice_with_limits(
+            bytes,
+            rtk_codec::Limits {
+                max_size: 4 * 1024 * 1024,
+                max_depth: 24,
+                max_seq_len: 4096,
+            },
+        )?;
+    let held = crate::facts::load(ctx.tx, principal)?.ok_or(rtk_types::Outcome::NotAdmitted)?;
+    let valid = match evidence {
+        Evidence::Expelled(word) => {
+            let (signed, certificate) = *word;
+            let root = crate::trust::root(ctx, held.credential.statement.org)?;
+            signed.statement.principal == principal
+                && Expulsion::verify(&signed, &certificate, &root, at).is_ok()
+        }
+        Evidence::Removed(history) => {
+            let facts = history.with_identity(&held, principal)?;
+            removal_of(ctx, &held, device)?.is_some()
+                || (facts.chain.starts_with(&held.chain)
+                    && facts.removals.starts_with(&held.removals)
+                    && facts.rotations.starts_with(&held.rotations)
+                    && facts.recovery_changes.starts_with(&held.recovery_changes)
+                    && removal_of(ctx, &facts, device)?.is_some())
+        }
+    };
+    if !valid {
+        return Err(rtk_types::Outcome::PolicyDenied.into());
+    }
+    ctx.tx.put(
+        PROVED,
+        &proof_key(record.space, sender),
+        &(
+            record.joined_at,
+            record.membership_generation,
+            principal,
+            device,
+        ),
+    )
+}
+
+pub(crate) fn proved(
+    tx: &Tx<'_>,
+    record: &SpaceRecord,
+    summary: &rtk_mls::CommitSummary,
+) -> Result<bool> {
+    let [member] = summary.removes.as_slice() else {
+        return Ok(false);
+    };
+    if !summary.adds.is_empty() || summary.policy != summary.previous_policy {
+        return Ok(false);
+    }
+    let expected = (
+        record.joined_at,
+        record.membership_generation,
+        member.principal,
+        member.device,
+    );
+    Ok(tx.get(PROVED, &proof_key(record.space, summary.committer.device))? == Some(expected))
+}
+
 /// The place of this device among the members of `roster` that may remove `target`, if it is one.
 /// Whoever has to leave itself takes no turn.
 fn turn(
@@ -288,9 +421,15 @@ fn turn(
         if leaving.iter().any(|other| other.device == member.device) {
             continue;
         }
-        let target = (target.principal, target.device);
-        let right = space::removal_right(ctx, record, member.principal, target);
-        if crate::receive::verdict(right)?.is_err() {
+        if target.reason == DepartureReason::AttachmentEnded
+            && crate::receive::verdict(space::removal_right(
+                ctx,
+                record,
+                member.principal,
+                (target.principal, target.device),
+            ))?
+            .is_err()
+        {
             continue;
         }
         if member.device == ctx.inner.device {

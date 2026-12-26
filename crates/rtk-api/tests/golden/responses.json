@@ -10286,7 +10286,9 @@
               "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
             }
           ],
-          "excluded": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "excluded": [
+            "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
           "source": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"

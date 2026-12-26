@@ -282,6 +282,9 @@ pub struct SpacePolicy {
     pub auto_admit: Option<crate::AutoAdmitRule>,
     /// Who was declared to receive reports (§9.4), once anybody or nobody was.
     pub reporting: Option<crate::ReportingPolicy>,
+    /// Previous separation and key count when the last change to these
+    /// requirements lowered either of them (§25 F1). Covered by the policy signature.
+    pub lowered_from: Option<(rtk_types::ControllerSeparation, u8)>,
 }
 
 /// Who may write a restricted register (§6.13): the holders of the named roles and the named
@@ -367,6 +370,8 @@ struct SpacePolicyFieldsV2 {
     auto_admit: Option<crate::AutoAdmitRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reporting: Option<crate::ReportingPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lowered_from: Option<(rtk_types::ControllerSeparation, u8)>,
 }
 #[derive(Serialize)]
 struct SpacePolicyRef<'a>(#[serde(with = "SpacePolicyFieldsV2")] &'a SpacePolicy);
@@ -2554,6 +2559,34 @@ pub(crate) fn require_creator_floor(ctx: &Ctx<'_>, policy: &SpacePolicy) -> Resu
     )
 }
 
+/// Members and invitees see the same terms of the signed group policy (§25 F1).
+pub(crate) fn controller_label(policy: &SpacePolicy) -> String {
+    let floor = &policy.policy.floor;
+    let mut text = format!(
+        "Administrative rights require at least {} controller keys and separation {} or stronger.",
+        floor.min_controller_keys, floor.max_separation
+    );
+    if let Some((class, keys)) = policy.lowered_from {
+        if floor.max_separation > class {
+            text.push_str(&format!(
+                " Required separation was lowered from {class} to {}.",
+                floor.max_separation
+            ));
+        }
+        if floor.min_controller_keys < keys {
+            text.push_str(&format!(
+                " The minimum controller key count was lowered from {keys} to {}.",
+                floor.min_controller_keys
+            ));
+        }
+    }
+    if floor.without_separation() {
+        text.push('\n');
+        text.push_str(WITHOUT_SEPARATION);
+    }
+    text
+}
+
 /// What every member and invitee reads where the space lowered F1's floor.
 pub(crate) const WITHOUT_SEPARATION: &str =
     "Members may hold administrative rights without controller separation.";
@@ -2605,6 +2638,7 @@ fn initial_policy(
         issuers: BTreeMap::new(),
         join_links: Default::default(),
         reporting: None,
+        lowered_from: None,
     };
     crate::transparent::require(&policy, &mut group)?;
     for principal in principals {
@@ -2835,8 +2869,9 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         label_text.push('\n');
         label_text.push_str(&line);
     }
-    if record.policy.kind == SpaceKind::Group && record.policy.policy.floor.without_separation() {
-        label_text = format!("{label_text}\n{WITHOUT_SEPARATION}");
+    if record.policy.kind == SpaceKind::Group {
+        label_text.push('\n');
+        label_text.push_str(&controller_label(&record.policy));
     }
     if roster
         .iter()
@@ -3398,6 +3433,43 @@ fn admission_world(
     Ok((action, world))
 }
 
+/// A linked account can be refused independently of the bridge inviting
+/// us. Its identity never supplies an allowance to the bridge (§17.6).
+fn linked_refusal(
+    ctx: &Ctx<'_>,
+    policy: &SpacePolicy,
+    manifest: &rtk_proto::ConsentManifest,
+    world: &rtk_policy::ConsentWorld,
+    at: Timestamp,
+) -> Result<bool> {
+    let SpaceKind::BridgedPair {
+        linked_principal: Some(principal),
+        counterpart,
+        ..
+    } = &policy.kind
+    else {
+        return Ok(false);
+    };
+    if *counterpart != ctx.principal()? {
+        return Ok(false);
+    }
+    let credential = facts::load(ctx.tx, *principal)?.map(|facts| facts.credential.statement);
+    let linked = rtk_policy::ConsentWorld {
+        sender: Some(*principal),
+        sender_roles: crate::consent::named_roles(ctx, *principal)?,
+        sender_org: credential.as_ref().map(|c| c.org),
+        sender_kind: credential.map(|c| c.kind),
+        sender_rights: policy.rights_at(*principal, at),
+        ..world.clone()
+    };
+    Ok(rtk_policy::withdraws(
+        at,
+        manifest,
+        ConsentAction::Contact,
+        &linked,
+    ))
+}
+
 /// Whether this restored device knew `principal` as a member of `record`'s space, or it is this
 /// device's own (§4.6 step 4). Everything else it learns of the space now, it learns from the
 /// broker, or from somebody the broker chose. So it returns only through a member of its own
@@ -3428,7 +3500,11 @@ pub(crate) fn consent_withdrawn(
         &record.group,
         ctx.now,
     )?;
-    Ok(manifest.is_some_and(|held| rtk_policy::withdraws(ctx.now, &held, action, &world)))
+    let Some(held) = manifest else {
+        return Ok(false);
+    };
+    Ok(rtk_policy::withdraws(ctx.now, &held, action, &world)
+        || linked_refusal(ctx, &record.policy, &held, &world, ctx.now)?)
 }
 
 /// The invitee's consent to an invitation, and whether it is an introduction. Opening a direct
@@ -3511,6 +3587,11 @@ fn admission_consent_at(
         world.sender_rights.extend(rights(&["invite"]));
     }
     let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
+    if let Some(held) = &manifest
+        && linked_refusal(ctx, &invitation.policy, held, &world, ctx.now)?
+    {
+        return Ok((rtk_proto::ConsentDecision::Deny, !shares_a_space));
+    }
     // Contact is whether a stranger reaches this principal at all, whatever it proposes: a live
     // `deny` there ends an invitation to a group too (§12.9).
     if action == ConsentAction::Admission
@@ -4208,7 +4289,7 @@ pub(crate) fn check_admission(
         .policy
         .recovery
         .as_ref()
-        .is_some_and(|r| r.excluded == Some(candidate.principal))
+        .is_some_and(|r| r.excluded.contains(&candidate.principal))
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -4891,7 +4972,14 @@ pub(crate) fn remove_device(
             .map(|m| m.principal))
     })?
     .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    let right = removal_right(ctx, &record, me, (target_principal, device))?;
+    let right = match removal_right(ctx, &record, me, (target_principal, device)) {
+        Err(SdkError::Outcome(Outcome::PolicyDenied)) => {
+            crate::departure::announce(ctx, &record, target_principal, device)?;
+            record = load(ctx.tx, space)?;
+            None
+        }
+        result => result?,
+    };
     if let Some(right) = right {
         outbox::require_lasting(ctx, &record, right)?;
     }
@@ -4931,8 +5019,11 @@ pub(crate) fn rules_out(ctx: &Ctx<'_>, welcome: &Welcome) -> Result<bool> {
         added_at,
     )?;
     world.sender_roles.clear();
-    let live = |at| rtk_policy::withdraws(at, &manifest, action, &world);
-    Ok(live(added_at) && live(ctx.now))
+    let live = |at| -> Result<bool> {
+        Ok(rtk_policy::withdraws(at, &manifest, action, &world)
+            || linked_refusal(ctx, &invitation.policy, &manifest, &world, at)?)
+    };
+    Ok(live(added_at)? && live(ctx.now)?)
 }
 
 pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<SpaceId> {
@@ -5515,6 +5606,7 @@ pub(crate) fn process_commit(
         consents.push(data.consent);
     }
     if removes_unasked(tx, record, summary)?
+        && !crate::departure::proved(tx, record, summary)?
         && !record
             .policy
             .holds_at(summary.committer.principal, "space:admin", at)

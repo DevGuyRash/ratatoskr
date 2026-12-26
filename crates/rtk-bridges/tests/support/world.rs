@@ -1657,3 +1657,23 @@ pub fn on_large_stack<F: std::future::Future<Output = ()> + 'static>(journey: fn
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
+
+/// Count replies only after the reader has caught up through the retry.
+pub async fn bridge_replies(
+    s: &Scenario,
+    reader: &rtk_sdk::Endpoint,
+    after: MessageRef,
+) -> Vec<rtk_bridges::dialogue::Dialogue> {
+    let sent = s.member.endpoint.space_info(s.space).await.unwrap().cursor;
+    sdk::eventually(reader, || async {
+        reader.space_info(s.space).await.unwrap().cursor >= sent
+    })
+    .await;
+    rtk_bridges::dialogue::read_all(reader, s.space, after.seq)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(record, _)| record.sender == s.member.principal)
+        .filter_map(|(_, dialogue)| dialogue)
+        .collect()
+}

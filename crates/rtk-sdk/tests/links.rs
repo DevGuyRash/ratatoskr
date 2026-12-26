@@ -337,6 +337,29 @@ async fn a_snapshot_names_the_delegate_that_wrote_a_message_for_its_author() {
     };
     assert_eq!(shown.author, world.alice.principal);
     assert_eq!(shown.on_behalf_of, Some(delegate));
+    #[cfg(feature = "surface")]
+    {
+        let view = endpoint.snapshot_view(shown.clone()).unwrap();
+        assert_eq!(view.on_behalf_of, Some(delegate));
+        assert_eq!(
+            view.copy_attribution,
+            Some(rtk_api::dto::CopyAttribution::LinkCreator)
+        );
+        assert_eq!(view.trust, rtk_api::dto::TrustFloorView::External);
+
+        // A creator can leave out the name even on this same delegated message.
+        let mut omitted = snapshot;
+        omitted.messages[0].on_behalf_of = None;
+        let decoded = Snapshot::decode(&omitted.encode().unwrap()).unwrap();
+        let view = endpoint
+            .snapshot_view(decoded.messages.into_iter().next().unwrap())
+            .unwrap();
+        assert_eq!(view.on_behalf_of, None);
+        assert_eq!(
+            view.copy_attribution,
+            Some(rtk_api::dto::CopyAttribution::Unknown)
+        );
+    }
     shutdown(world).await;
 }
 

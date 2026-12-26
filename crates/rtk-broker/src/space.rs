@@ -501,10 +501,8 @@ where
         .remove(&space);
     shared.retention_changed.notify_one();
     let mut pending = None;
-    if actor.exists()
-        && let Err(error) = actor.expire_content(None).await
-    {
-        retention::retry(&shared, space, &error);
+    if actor.exists() {
+        actor.maintain_retention().await;
     }
     let period = std::time::Duration::from_secs(1);
     let mut retention = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -708,7 +706,7 @@ pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> Bro
 enum Accepting<'a> {
     Preview,
     Message(&'a rtk_proto::PublicHeader),
-    Membership(&'a MembershipCommit),
+    Membership(&'a MembershipCommit, bool),
 }
 
 /// One entry per checked device, true when enrollment reports it inactive.
@@ -1013,6 +1011,8 @@ struct Actor<P, J> {
     deposed: bool,
     /// The burns decided here, which no queued frame of a burned item gets past.
     burns: Arc<crate::hub::Burns>,
+    /// Retry an unsequenced authority notice even without a deletion deadline.
+    notices_pending: bool,
     retention_next: Option<Timestamp>,
     retention_policy: Option<(Generation, rtk_types::RetentionClass)>,
     /// Set once a signed close statement is sequenced (§8.4).
@@ -1137,6 +1137,7 @@ where
             unresolved: None,
             deposed: false,
             burns: Arc::default(),
+            notices_pending: false,
             retention_next,
             retention_policy,
             closure: crate::closure::load(&shared.journals.primary, space).await?,
@@ -1164,7 +1165,7 @@ where
                             .await?;
                         tx.commit().await?;
                     }
-                    let _ = actor.publish_notices().await;
+                    actor.publish_committed().await;
                 }
             }
         }
@@ -1275,7 +1276,10 @@ where
                 .remove(&self.space);
             self.shared.retention_changed.notify_one();
         } else if self.exists()
-            && let Some(at) = self.retention_next
+            && let Some(at) = self
+                .notices_pending
+                .then_some(Timestamp::UNIX_EPOCH)
+                .or(self.retention_next)
         {
             let retries = self
                 .shared
@@ -1483,13 +1487,7 @@ where
                 let result = self.observe(at).await;
                 let _ = reply.send(self.fenced(result).await);
             }
-            Command::RetentionTick => {
-                let result = self.expire_content(None).await;
-                let result = self.fenced(result).await;
-                if let Err(error) = &result {
-                    retention::retry(&self.shared, self.space, error);
-                }
-            }
+            Command::RetentionTick => self.maintain_retention().await,
             Command::SecretRevocation {
                 credential,
                 event,
@@ -2271,7 +2269,7 @@ where
                 self.policy.card.clone(),
             );
         }
-        self.publish_notices().await?;
+        self.publish_committed().await;
         tracing::info!(space = %self.space, "space created");
         Ok(SpaceCreated {
             space: self.space,
@@ -2367,10 +2365,6 @@ where
             let session = self.command_session.clone();
             let mut tx = self.begin(lease).await?;
             let state = self.sync(&mut tx).await?;
-            self.member(caller)?;
-            if retry {
-                self.recheck_acceptance(&mut tx, caller, lease).await?;
-            }
             let now = self.now();
             if let Some((closer, expires)) = &session
                 && let Some(reason) = crate::session::ended(closer, *expires, now)
@@ -2382,6 +2376,18 @@ where
                 .await?
                 .map(|bytes| decode(&bytes))
                 .transpose()?;
+            // A prior acceptance of this authenticated sender's exact header remains final,
+            // even after its device lost standing. No new write escapes the checks below.
+            if prior.is_some() && matches!(input, Accepting::Membership(..)) {
+                break (tx, state, prior, now);
+            }
+            self.member(caller)?;
+            if matches!(input, Accepting::Membership(_, true)) {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            if retry {
+                self.recheck_acceptance(&mut tx, caller, lease).await?;
+            }
             let journals = &self.shared.journals;
             // With no outstanding repair or enrollment call, the fenced
             // lookups below already have everything they need.
@@ -2394,7 +2400,13 @@ where
             let mut devices = BTreeSet::new();
             match input {
                 Accepting::Preview => {}
-                Accepting::Membership(commit) => {
+                Accepting::Membership(commit, _) => {
+                    if commit.adds.is_empty()
+                        && let [device] = commit.removes.as_slice()
+                        && let Some(entry) = self.roster.members.get(device)
+                    {
+                        principals.insert(entry.principal);
+                    }
                     for cert in &commit.adds {
                         let d = &cert.statement;
                         principals.insert(d.principal);
@@ -4283,7 +4295,14 @@ where
         envelope: Envelope,
         vouched: Vouched,
     ) -> BrokerResult<SendAccepted> {
-        self.member_write(&caller).await?;
+        self.shared.journals.require_not_fail_closed()?;
+        if !self.exists() {
+            return Err(BrokerError::not_found());
+        }
+        let revoked = self
+            .shared
+            .is_revoked(caller.principal, caller.device)
+            .await?;
         let lease = self.writable().await?;
         let shared = self.shared.clone();
         let header = commit.header.statement.clone();
@@ -4305,12 +4324,18 @@ where
             enrollment,
             now,
         } = self
-            .begin_acceptance(lease, &mut caller, dedup, Accepting::Membership(&commit))
+            .begin_acceptance(
+                lease,
+                &mut caller,
+                dedup,
+                Accepting::Membership(&commit, revoked),
+            )
             .await?;
         let now = state.time(now);
         if let Some(prior) = prior {
             drop(txn);
             if prior.header_digest != digest {
+                self.member(&caller)?;
                 return Err(BrokerError::refused(Outcome::HeaderMismatch));
             }
             return self.accepted(prior.seq, true).await;
@@ -4463,10 +4488,14 @@ where
                 .as_ref()
                 .is_some_and(|guest| guest.creator == caller.principal)
                 && self.guest(caller.principal).is_none();
-            // Whoever asked to leave is taken out by any member, in a commit that does nothing else.
+            // Any member can carry out a departure or a journaled revocation alone.
             let leaves = commit.adds.is_empty()
                 && commit.removes.len() == 1
-                && self.leaves(&mut txn, *device, entry.joined_at).await?;
+                && (self.leaves(&mut txn, *device, entry.joined_at).await?
+                    || (commit.rotation.is_none()
+                        && shared
+                            .journal_revoked(Some(&mut txn), entry.principal, *device)
+                            .await?));
             // Replaced, and judged with its Add above.
             if entry.principal != caller.principal
                 && !added.contains(device)
@@ -5153,7 +5182,7 @@ where
                 previous
             }
         };
-        self.publish_notices().await?;
+        self.publish_committed().await;
         Ok(crate::request_control::ForceClosed {
             space: self.space,
             record,
@@ -5364,11 +5393,11 @@ where
         self.state.policy_generation = self.policy.generation;
         self.list();
         if retention.is_some() {
-            // Return with the actual next deadline. An interruption or stale
-            // result leaves the journal's immediate scan obligation in place.
-            self.expire_content(None).await?;
+            // Scan inputs can change after the policy committed (§19).
+            // The result of that maintenance cannot change the answer.
+            self.maintain_retention().await;
         } else {
-            self.publish_notices().await?;
+            self.publish_committed().await;
         }
         Ok(ack(&outcome))
     }
@@ -5708,7 +5737,7 @@ where
         }
         // Decided: no queued frame of the item is sent from now on.
         self.burns.burn(seq);
-        self.publish_notices().await?;
+        self.publish_committed().await;
         Ok(ack(&outcome))
     }
 
@@ -6690,10 +6719,31 @@ where
         })
     }
 
-    /// Sequence a notice for every applied authority entry of this space not yet noticed
-    /// (policy generations and burns), in journal order. Also run at load, so a crash between an
-    /// authority commit and its notice is repaired before the space serves.
+    /// The authority acknowledgment describes the journal commit, not the
+    /// later log append. The durable noticed_through cursor survives restart.
+    async fn publish_committed(&mut self) {
+        let result = self.publish_notices().await;
+        if let Err(error) = self.fenced(result).await {
+            // Retry on the actor tick without postponing unrelated deletions.
+            tracing::warn!(space = %self.space, %error, "authority notice pending");
+        }
+    }
+
+    async fn maintain_retention(&mut self) {
+        let result = self.expire_content(None).await;
+        if let Err(error) = self.fenced(result).await {
+            retention::retry(&self.shared, self.space, &error);
+        }
+        // Even a partially completed scan can have committed burns.
+        if self.notices_pending && !self.deposed {
+            self.publish_committed().await;
+        }
+    }
+
+    /// Publish outstanding authority notices in journal order, including
+    /// any left by a crash. A failed append stays pending for the next tick.
     async fn publish_notices(&mut self) -> BrokerResult<()> {
+        self.notices_pending = true;
         let shared = self.shared.clone();
         let scope = Scope::Space(self.space);
         let applied = shared
@@ -6760,6 +6810,7 @@ where
             self.sequence_notices(notices, Some(last)).await?;
             from = last;
         }
+        self.notices_pending = from < applied;
         Ok(())
     }
 
