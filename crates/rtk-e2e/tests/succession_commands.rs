@@ -113,6 +113,34 @@ async fn two_people_replace_a_dead_server_and_a_closed_daemon_catches_up() {
     }
 }
 
+async fn notify_preview(person: &Daemon, home: rtk_types::SpaceId, moved: rtk_types::SpaceId, cached: bool) {
+    use rtk_api::dto::{NotifyAddRequest, NotifySpace, DigestChoice, DigestCadence, Platform, PreflightRequest, PreflightAction};
+    for pair in [[home, moved], [moved, home]] {
+        let notify = NotifyAddRequest {
+            platform: Platform::Email,
+            destinations: pair.into_iter().map(|space| NotifySpace {
+                space,
+                space_alias: if space == home { "notebook" } else { "conversation" }.into(),
+            }).collect(),
+            mentions: true,
+            replies: false,
+            sender_alias: false,
+            choice: DigestChoice::EveryMessage,
+            cadence: DigestCadence::Immediate,
+            credential: Some(rtk_types::SecretHandleId::from_bytes([93;16])),
+            target: "owner@example.test".into(),
+        };
+        let preview = completed(person.call::<ops::Preflight>(&PreflightRequest {
+            action: PreflightAction::Notify(notify),
+            cached_only: false,
+        }).await);
+        assert_eq!(preview.cached_only, cached);
+        for space in pair {
+            assert_eq!(preview.unknown.contains(&format!("notify policy refresh for {space:?}")), cached);
+        }
+    }
+}
+
 async fn journey(env: Env) {
     let (mut people, mut old, remote) = provisioned::moderated_team(&env, &["", ""], 0).await;
     let mut b = people.pop().unwrap();
@@ -166,6 +194,7 @@ async fn journey(env: Env) {
     receives(&b, "before").await;
     done(&b, &["send", "--space", space, "--text", "agreed"]).await;
     receives(&a, "agreed").await;
+    notify_preview(&a, owner.solo.space, space.parse().unwrap(), false).await;
     // Wait for the signed collector, then lose the process and its signing key.
     let scope = rtk_codec::to_vec(&rtk_proto::Scope::Space(space.parse().unwrap())).unwrap();
     until("signed audit prefix", async || {
@@ -303,6 +332,9 @@ async fn journey(env: Env) {
     let preflight = json!({"action":action,"cached_only":false}).to_string();
     let preview = done(&a, &["preflight", "--args", &preflight]).await;
     assert_eq!(preview["cached_only"], false, "{preview}");
+    // Neither ordering may send the other destination to the first
+    // broker. Home is gone, so only a cached combined preview is possible.
+    notify_preview(&a, owner.solo.space, space.parse().unwrap(), true).await;
     let trace =
         json!({"target":{"kind":"message","id":sent["message"]},"diagram":false}).to_string();
     let explained = done(&b, &["explain", "--args", &trace]).await;

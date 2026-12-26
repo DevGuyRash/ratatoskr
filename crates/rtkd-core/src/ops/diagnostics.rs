@@ -139,28 +139,29 @@ async fn preflight(
         && let Some(space) = preflight_space(&input.action)
     {
         let runtime = context.endpoint()?;
-        match runtime.sequencer_for(space).await {
-            Ok(client) => match client
-                .preview_current_spaces(
-                    space,
-                    &others,
-                    std::time::Duration::from_secs(10),
-                    evaluate_preflight(operation, input.clone(), context),
-                )
-                .await
-            {
+        // Each space can have a different sequencer. Keep a single deadline
+        // for reaching all of them, and evaluate under the primary's fresh
+        // snapshot only if every other read also completed (§17.6).
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let refresh = async {
+            for destination in others {
+                let client = runtime.sequencer_for(destination).await?;
+                client.preview_current(destination, deadline.saturating_duration_since(tokio::time::Instant::now()), std::future::ready(())).await.map_err(domain)?;
+            }
+            runtime.sequencer_for(space).await
+        };
+        match tokio::time::timeout_at(deadline, refresh).await {
+            Ok(Ok(client)) => match client.preview_current(
+                space,
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+                evaluate_preflight(operation, input.clone(), context),
+            ).await.map_err(domain) {
                 Ok(answer) => return answer,
-                Err(error)
-                    if matches!(
-                        error.outcome(),
-                        Outcome::TargetUnavailable
-                            | Outcome::TimedOut
-                            | Outcome::JournalUnavailable
-                    ) => {}
-                Err(error) => return Err(domain(error)),
+                Err(error) if offline(&error) => {}
+                Err(error) => return Err(error),
             },
-            Err(error) if offline(&error) => {}
-            Err(error) => return Err(error),
+            Ok(Err(error)) if !offline(&error) => return Err(error),
+            _ => {}
         }
     }
     evaluate_preflight(operation, input, context).await
