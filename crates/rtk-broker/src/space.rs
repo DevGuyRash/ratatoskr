@@ -170,11 +170,8 @@ pub(crate) enum Command {
         caller: Caller,
         /// The last position the device has.
         after: Seq,
-        subscriber: Subscriber,
+        subscriber: std::sync::Weak<Subscriber>,
         reply: oneshot::Sender<BrokerResult<Subscribed>>,
-    },
-    Unsubscribe {
-        session: SessionId,
     },
     /// Whether, and what, the caller may read of the space after `after`.
     Member {
@@ -307,7 +304,7 @@ impl SpaceHandle {
         })
     }
 
-    /// Hand a command that must not be dropped (unsubscriptions, lease loss), waiting for room.
+    /// Hand a command that must not be dropped (delivery decisions, lease loss), waiting for room.
     pub(crate) async fn submit_wait(&self, command: Command) {
         let _ = self.tx.send(command).await;
     }
@@ -511,7 +508,11 @@ where
     retention.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_request = tokio::time::Instant::now();
     loop {
-        let idle = if actor.exists() { IDLE } else { PHANTOM_IDLE };
+        let idle = if actor.exists() && rtk_env::failpoint!("broker.short_idle").is_ok() {
+            IDLE
+        } else {
+            PHANTOM_IDLE
+        };
         let command = match pending.take() {
             Some(command) => Some(command),
             None => tokio::select! {
@@ -602,6 +603,7 @@ where
     }
     rx.close();
     let deposed = actor.deposed;
+    rtk_env::failpoints::rendezvous("broker.actor_retiring").await;
     actor.stop().await;
     let mut leftovers: Vec<_> = pending.into_iter().collect();
     while let Some(command) = rx.recv().await {
@@ -661,7 +663,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::BridgeHandoff { reply, .. } => drop(reply.send(Err(error))),
         Command::BridgeHandoffs { reply, .. } => drop(reply.send(Err(error))),
         Command::Evidence { reply, .. } => drop(reply.send(Err(error))),
-        Command::Unsubscribe { .. } | Command::LeaseLost => {}
+        Command::LeaseLost => {}
     }
 }
 
@@ -1001,7 +1003,7 @@ struct Actor<P, J> {
     drained: Arc<AtomicUsize>,
     consumed: usize,
     fanout: mpsc::Sender<Fanout>,
-    subscribers: usize,
+    subscribers: BTreeMap<SessionId, std::sync::Weak<Subscriber>>,
     budgets: WakeBudgetLedger,
     coalescer: WakeCoalescer,
     cycles: WakeCycleDetector,
@@ -1128,7 +1130,7 @@ where
             drained,
             consumed: 0,
             fanout,
-            subscribers: 0,
+            subscribers: BTreeMap::new(),
             budgets,
             coalescer,
             cycles,
@@ -1258,7 +1260,7 @@ where
     }
 
     fn idle(&self) -> bool {
-        self.subscribers == 0
+        !self.subscribers.values().any(|s| s.strong_count() != 0)
     }
 
     async fn stop(&mut self) {
@@ -1461,7 +1463,6 @@ where
             command,
             Command::Member { .. }
                 | Command::Subscribe { .. }
-                | Command::Unsubscribe { .. }
                 | Command::Exists { .. }
                 | Command::LeaseLost
         );
@@ -1667,11 +1668,6 @@ where
             } => {
                 let result = self.subscribe(caller, after, subscriber).await;
                 let _ = reply.send(result);
-            }
-            Command::Unsubscribe { session } => {
-                if self.fanout.send(Fanout::Unsubscribe(session)).await.is_ok() {
-                    self.subscribers = self.subscribers.saturating_sub(1);
-                }
             }
             Command::Member {
                 caller,
@@ -4672,14 +4668,20 @@ where
         &mut self,
         caller: Caller,
         after: Seq,
-        subscriber: Subscriber,
+        subscriber: std::sync::Weak<Subscriber>,
     ) -> BrokerResult<Subscribed> {
         let recipient = self.reader(&caller, after).await?;
+        let id = subscriber
+            .upgrade()
+            .ok_or_else(|| BrokerError::refused(Outcome::TargetUnavailable))?
+            .session;
         self.fanout
-            .send(Fanout::Subscribe(recipient, subscriber))
+            .send(Fanout::Subscribe(id, recipient, subscriber.clone()))
             .await
             .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
-        self.subscribers += 1;
+        self.subscribers.retain(|_, s| s.strong_count() != 0);
+        self.subscribers.insert(id, subscriber);
+        rtk_env::failpoints::rendezvous("broker.before_subscribe_reply").await;
         Ok(Subscribed {
             recipient,
             burns: self.burns.clone(),
@@ -6887,8 +6889,7 @@ where
 pub(crate) enum Fanout {
     CatchUp,
     Item(Box<Committed>),
-    Subscribe(Recipient, Subscriber),
-    Unsubscribe(SessionId),
+    Subscribe(SessionId, Recipient, std::sync::Weak<Subscriber>),
     Remove(DeviceId),
 }
 
@@ -6914,17 +6915,17 @@ async fn fanout_task<P, J>(
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let mut subscribers: BTreeMap<SessionId, (Recipient, Subscriber)> = BTreeMap::new();
+    let mut subscribers: BTreeMap<SessionId, (Recipient, std::sync::Weak<Subscriber>)> =
+        BTreeMap::new();
     while let Some(command) = rx.recv().await {
         match command {
             Fanout::CatchUp => {
-                subscribers.retain(|_, (_, subscriber)| subscriber.cursor());
+                subscribers
+                    .retain(|_, (_, subscriber)| subscriber.upgrade().is_some_and(|s| s.cursor()));
             }
-            Fanout::Subscribe(recipient, subscriber) => {
-                subscribers.insert(subscriber.session, (recipient, subscriber));
-            }
-            Fanout::Unsubscribe(session) => {
-                subscribers.remove(&session);
+            Fanout::Subscribe(id, recipient, subscriber) => {
+                subscribers.retain(|_, (_, s)| s.strong_count() != 0);
+                subscribers.insert(id, (recipient, subscriber));
             }
             Fanout::Remove(device) => {
                 subscribers.retain(|_, (recipient, _)| recipient.device != device);
@@ -6941,17 +6942,24 @@ async fn fanout_task<P, J>(
                     Ok(item) => {
                         let item = Arc::new(item);
                         subscribers.retain(|_, (recipient, subscriber)| {
-                    if cursor_unwoken && matches!(item.record.as_ref(), LogRecord::Message(m) if !m.grants.contains_key(&recipient.principal)) {
-                        subscriber.cursor()
-                    } else {
-                        subscriber.offer(&item)
-                    }
-                });
+                            let Some(subscriber) = subscriber.upgrade() else {
+                                return false;
+                            };
+                            let unwoken = matches!(item.record.as_ref(), LogRecord::Message(m)
+                                if !m.grants.contains_key(&recipient.principal));
+                            if cursor_unwoken && unwoken {
+                                subscriber.cursor()
+                            } else {
+                                subscriber.offer(&item)
+                            }
+                        });
                     }
                     Err(error) => {
                         tracing::warn!(%space, %error, "fan-out signing failed; subscribers catch up");
                         rtk_env::failpoints::rendezvous("broker.sign_failed").await;
-                        subscribers.retain(|_, (_, subscriber)| subscriber.cursor());
+                        subscribers.retain(|_, (_, subscriber)| {
+                            subscriber.upgrade().is_some_and(|s| s.cursor())
+                        });
                     }
                 }
                 if scheduled {

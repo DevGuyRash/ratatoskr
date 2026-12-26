@@ -9,6 +9,8 @@ use tokio::sync::oneshot;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 on_both! {
+    disconnect_before_subscription_reply_releases_the_actor => cancel_subscribe;
+    removal_and_rejoin_do_not_double_count_a_session => rejoin;
     a_notice_does_not_release_an_accepted_messages_slot => notice_backlog;
     a_signing_failure_wakes_an_idle_subscriber => signing_failure;
 }
@@ -102,4 +104,59 @@ async fn notice_backlog(env: Env) {
     );
     owner.close().await;
     broker.stop().await;
+}
+
+async fn retires(broker: TestBroker) {
+    let (retiring, finish) = hold("broker.actor_retiring");
+    failpoints::set("broker.short_idle", Action::Error);
+    entered(retiring).await;
+    failpoints::remove("broker.short_idle");
+    finish.send(()).unwrap();
+    broker.stop().await;
+}
+
+async fn cancel_subscribe(env: Env) {
+    let _guard = SERIAL.lock().await;
+    let broker = env.start(Start::default()).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut client).await;
+    let (installed, reply) = hold("broker.before_subscribe_reply");
+    let frame = client.frame(&rtk_proto::SessionResume {
+        cursors: vec![rtk_proto::Cursor {
+            space,
+            after: rtk_types::Seq(0),
+        }],
+    });
+    client.send_frames(vec![frame]).await;
+    entered(installed).await;
+    client.close().await;
+    reply.send(()).unwrap();
+    retires(broker).await;
+}
+
+async fn rejoin(env: Env) {
+    let _guard = SERIAL.lock().await;
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut reader = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut owner).await;
+    let added = add_members(&mut owner, space, 0, &[&reader.id]).await;
+    resume(&mut reader, space, added).await;
+    let remove = commit(
+        &owner.id,
+        space,
+        1,
+        rtk_types::Generation(1),
+        &[],
+        &[reader.id.device],
+    );
+    let removed: rtk_proto::SendAccepted = open_or_refusal(&owner.call(&remove).await).unwrap();
+    let last = removed.annotation.statement.seq.0;
+    assert_seqs(&items(&mut reader, 1, WAIT).await, &broker.key, &[last]);
+    let again = add_members(&mut owner, space, 2, &[&reader.id]).await;
+    resume(&mut reader, space, last).await;
+    assert_seqs(&items(&mut reader, 1, WAIT).await, &broker.key, &[again]);
+    reader.close().await;
+    owner.close().await;
+    retires(broker).await;
 }

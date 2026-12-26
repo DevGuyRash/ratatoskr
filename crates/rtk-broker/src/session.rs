@@ -279,8 +279,6 @@ pub(crate) struct Session {
     pub(crate) http_lanes: std::sync::OnceLock<crate::lanes::HttpLanes>,
     /// One coalesced notification slot: new catch-up work wakes every delivery consumer.
     pub(crate) delivery_changed: tokio::sync::watch::Sender<()>,
-    /// The spaces subscribed, for unsubscribing when the session ends.
-    subscribed: Mutex<BTreeSet<SpaceId>>,
     pub(crate) closer: Arc<Closer>,
     pub(crate) liveness: Arc<Liveness>,
 }
@@ -550,7 +548,6 @@ impl Sessions {
             live: tokio::sync::Mutex::new(rx),
             http_lanes: Default::default(),
             delivery_changed: tokio::sync::watch::channel(()).0,
-            subscribed: Mutex::new(BTreeSet::new()),
             closer: closer.clone(),
             liveness: liveness.clone(),
         });
@@ -698,7 +695,6 @@ impl Sessions {
             live: tokio::sync::Mutex::new(rx),
             http_lanes: Default::default(),
             delivery_changed: tokio::sync::watch::channel(()).0,
-            subscribed: Mutex::new(BTreeSet::new()),
             closer: closer.clone(),
             liveness: liveness.clone(),
         });
@@ -767,17 +763,6 @@ impl Sessions {
             && let Some(federation) = &shared.federation
         {
             federation.session_ended(session.caller.device, session.id);
-        }
-        let spaces =
-            std::mem::take(&mut *session.subscribed.lock().unwrap_or_else(|e| e.into_inner()));
-        for space in spaces {
-            let handle = handle(shared, space);
-            let id = session.id;
-            shared.tracker.spawn(async move {
-                handle
-                    .submit_wait(Command::Unsubscribe { session: id })
-                    .await;
-            });
         }
     }
 
@@ -1358,15 +1343,16 @@ enum CatchUp {
 struct Sub {
     recipient: Recipient,
     delivered: Seq,
-    lagged: Arc<AtomicBool>,
+    subscriber: Option<Arc<Subscriber>>,
     catch_up: CatchUp,
-    removed: bool,
     burns: Arc<crate::hub::Burns>,
 }
 
 impl Sub {
     fn pending(&self) -> bool {
-        !self.removed && (self.catch_up != CatchUp::Live || self.lagged.load(Ordering::Acquire))
+        self.subscriber
+            .as_ref()
+            .is_some_and(|s| self.catch_up != CatchUp::Live || s.lagged.load(Ordering::Acquire))
     }
 }
 
@@ -1406,7 +1392,9 @@ fn wake_joins(selection: &CapabilitySelection) -> bool {
 
 impl Outbox {
     fn follows(&self, space: SpaceId) -> bool {
-        self.spaces.get(&space).is_some_and(|sub| !sub.removed)
+        self.spaces
+            .get(&space)
+            .is_some_and(|sub| sub.subscriber.is_some())
     }
 
     fn new(tx: mpsc::Sender<Live>, selection: &CapabilitySelection) -> Self {
@@ -1437,17 +1425,19 @@ impl Outbox {
         }
         // Refused before anything is subscribed, so a refusal leaves nothing to undo.
         check_cursor(cursor.after)?;
-        let lagged = Arc::new(AtomicBool::new(true));
+        // This future owns the subscription until the outbox takes it.
+        // Cancellation at any await drops it, including before the reply.
+        let subscriber = Arc::new(Subscriber {
+            session: session.id,
+            tx: self.tx.clone(),
+            lagged: AtomicBool::new(true),
+        });
         let (reply, response) = oneshot::channel();
         handle(shared, cursor.space).submit(
             Command::Subscribe {
                 caller: session.caller.clone(),
                 after: cursor.after,
-                subscriber: Subscriber {
-                    session: session.id,
-                    tx: self.tx.clone(),
-                    lagged: lagged.clone(),
-                },
+                subscriber: Arc::downgrade(&subscriber),
                 reply,
             },
             DurationMs::from_millis(shared.limits.retry_after_ms),
@@ -1455,20 +1445,14 @@ impl Outbox {
         let subscribed = response
             .await
             .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??;
-        session
-            .subscribed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(cursor.space);
         let start = Seq(subscribed.recipient.joined_at.0.saturating_sub(1)).max(cursor.after);
         self.spaces.insert(
             cursor.space,
             Sub {
                 recipient: subscribed.recipient,
                 delivered: start,
-                lagged,
+                subscriber: Some(subscriber),
                 catch_up: CatchUp::Notices { from: after(start) },
-                removed: false,
                 burns: subscribed.burns,
             },
         );
@@ -1490,14 +1474,17 @@ impl Outbox {
                 let Some(sub) = self.spaces.get_mut(&item.space) else {
                     return;
                 };
-                if sub.removed || item.seq <= sub.delivered {
+                let Some(subscriber) = &sub.subscriber else {
+                    return;
+                };
+                if item.seq <= sub.delivered {
                     return;
                 }
                 if sub.catch_up != CatchUp::Live {
                     // Fan-out is already armed during Tail. Its snapshot
                     // may predate this item, so read again before going live.
                     if sub.catch_up == CatchUp::Tail {
-                        sub.lagged.store(true, Ordering::Release);
+                        subscriber.lagged.store(true, Ordering::Release);
                     }
                     return;
                 }
@@ -1519,7 +1506,7 @@ impl Outbox {
                 }
                 sub.delivered = item.seq;
                 if removes(&item.record, sub.recipient.device) {
-                    sub.removed = true;
+                    sub.subscriber = None;
                 }
             }
         }
@@ -1799,7 +1786,9 @@ impl Outbox {
             (CatchUp::Items { .. }, None) => {
                 // Caught up: re-arm the live fan-out, then read once more to the head so an item
                 // committed before re-arming is not missed.
-                sub.lagged.store(false, Ordering::Release);
+                if let Some(subscriber) = &sub.subscriber {
+                    subscriber.lagged.store(false, Ordering::Release);
+                }
                 sub.catch_up = CatchUp::Tail;
             }
             (CatchUp::Tail, Some(last)) => {
@@ -1812,7 +1801,7 @@ impl Outbox {
         if let Some(seq) = removed_at
             && seq <= sub.delivered
         {
-            sub.removed = true;
+            sub.subscriber = None;
         }
         Ok(())
     }
