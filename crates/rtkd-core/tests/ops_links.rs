@@ -218,6 +218,11 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
     );
     assert_eq!(opened.items.len(), 1);
     assert_eq!(opened.items[0].text.as_deref(), Some(text));
+    assert_eq!(opened.items[0].on_behalf_of, None);
+    assert_eq!(
+        opened.items[0].copy_attribution,
+        Some(CopyAttribution::Unknown)
+    );
     let view = completed(
         api.call::<ops::LinkGet>(&LinkRequest { link: created.link })
             .await,

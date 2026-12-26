@@ -499,9 +499,12 @@ async fn an_archived_message_names_the_delegate_that_wrote_it() {
     let seats: [Seat<'_>; 2] = [(&carol, &c), (&bob, &b)];
     world.answered(&carol, &bob, &seats, space).await;
     for member in [&bob, &carol] {
-        let held = member.endpoint.archived_messages(space, Seq(0), 64).await;
+        let held = member
+            .endpoint
+            .archived_messages(space, Seq(0), 64)
+            .await
+            .unwrap();
         let writers: Vec<_> = held
-            .unwrap()
             .iter()
             .map(|held| (held.sender, held.on_behalf_of))
             .collect();
@@ -509,6 +512,24 @@ async fn an_archived_message_names_the_delegate_that_wrote_it() {
             writers,
             [(alice.principal, None), (alice.principal, Some(delegate))]
         );
+        #[cfg(feature = "surface")]
+        {
+            use rtk_api::dto::CopyAttribution;
+            let copies: Vec<_> = held
+                .into_iter()
+                .map(|message| {
+                    let view = member.endpoint.archived_view(message.into()).unwrap();
+                    (view.on_behalf_of, view.copy_attribution)
+                })
+                .collect();
+            assert_eq!(
+                copies,
+                [
+                    (None, Some(CopyAttribution::Unknown)),
+                    (Some(delegate), Some(CopyAttribution::AuthorSigned)),
+                ]
+            );
+        }
     }
     for client in [a, b, c] {
         close_broker_client(client).await;
