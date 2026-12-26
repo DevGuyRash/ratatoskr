@@ -149,6 +149,11 @@ source = "https://raw.githubusercontent.com/sancane/precis/3968d73ac6467ef3cadfc
 packages = ["precis-core@0.2.0", "precis-profiles@0.2.0", "precis-tools@0.1.10"]
 
 [[text]]
+file = "qrcodegen-header.txt"
+source = "https://static.crates.io/crates/qrcodegen/qrcodegen-1.8.0.crate#src/lib.rs"
+packages = ["qrcodegen@1.8.0"]
+
+[[text]]
 file = "r-efi-AUTHORS.txt"
 source = "https://raw.githubusercontent.com/r-efi/r-efi/97b55bed1c2c91dcbf787674849f05337ff80b33/AUTHORS"
 packages = ["r-efi@5.3.0"]

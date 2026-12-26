@@ -1047,6 +1047,11 @@ impl EndpointRuntime {
         if let Some(monitor) = self.monitor.lock().await.take() {
             monitor.shutdown().await;
         }
+    }
+
+    /// Stop background work and retire the remote session when the daemon exits.
+    pub async fn shutdown(&self) {
+        self.stop_monitoring().await;
         // The remote broker survives a daemon restart. Retire the live session
         // before dropping the driver, including on the socketless HTTPS binding.
         let client = self
