@@ -1827,16 +1827,21 @@ answer=$(printf %s "$word" | tr a-z A-Z)
     assert_eq!(answer["author"], bob);
     assert_eq!(answer["content"]["output"]["value"], "ORCHARD");
 
-    let role = json!({
-        "space": space, "role": "quiet", "if_generation": 0, "rights": [],
-        "constraints": [rtk_policy::Constraint::WakeCeiling(rtk_types::WakeLevel::None)],
-        "holders": [owner["principal"]], "parents": [], "expires": null,
-        "reason": "may submit work but may not wake anybody",
+    let about = json!({"space": space, "principal": owner["principal"]}).to_string();
+    let held = machine.done(None, &["authority", "get", "--args", &about]);
+    let restrict = json!({
+        "space": space, "principal": owner["principal"],
+        "if_generation": held["policy_generation"],
+        "authority": {"withheld_rights": ["wake:normal"]},
     });
     assert_eq!(
-        machine.refused(None, &["role", "create", "--args", &role.to_string()]),
+        machine.refused(None, &["authority", "set", "--args", &restrict.to_string()]),
         "durably-queued"
     );
+    machine.eventually("the worker sees the new wake restriction", || {
+        let seen = machine.done(Some("bob"), &["authority", "get", "--args", &about]);
+        (seen["stated"]["withheld_rights"] == json!(["wake:normal"])).then_some(())
+    });
     let denied = assignment(42);
     let receipt = mcp.tool("request_submit", &denied);
     assert_eq!(receipt["result"]["wake"]["granted"], "none", "{receipt}");
