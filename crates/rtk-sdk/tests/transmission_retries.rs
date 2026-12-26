@@ -1320,3 +1320,34 @@ async fn automatic_recovery_cannot_extend_manual_redrive() {
     assert_eq!(broker.send_attempts(), 3);
     client.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_acceptance_is_recovered_without_a_reconnect_or_second_send() {
+    let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 9879, PrincipalKind::Human).await;
+    retry::set_retry_policy(&member, policy(1, DurationMs::from_secs(1)));
+    let ep = &member.endpoint;
+    let space = ep
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let thread = ep.space_position(space).await.unwrap().main_thread;
+    broker.drop_next_acceptance();
+    let id = ep
+        .send_text(space, thread, "lost reply".into())
+        .await
+        .unwrap();
+    let client = BrokerClient::start(ep.clone(), broker.connector());
+    eventually(ep, || async { broker.accepted() == 1 }).await;
+    clock.advance(DurationMs::from_secs(2));
+    client.flush();
+    eventually(ep, || async { ep.sent_ref(id).await.is_ok() }).await;
+    assert_eq!(broker.readers(space), 1);
+    assert_eq!(broker.send_attempts(), 1);
+    client.close().await;
+}

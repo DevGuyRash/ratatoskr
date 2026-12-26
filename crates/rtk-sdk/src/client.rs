@@ -1618,6 +1618,15 @@ struct Inflight {
 }
 
 impl Inflight {
+    // A repair can find an acceptance. It does not renew the budget
+    // of a send admitted on this session, even if it finds nothing.
+    fn repair(&mut self, endpoint: &Endpoint, space: SpaceId, after: Seq) {
+        self.catching_up.entry(space).or_insert(after);
+        endpoint.inner.read_to_end.update(&self.reader, space, None);
+        self.read_after.insert(space, after);
+        self.read_next.insert(space, after);
+    }
+
     /// The broker could not read `space`. Only that read is tried again, each time later: the
     /// session goes on for the others.
     fn unread(&mut self, space: SpaceId, draw: Option<u64>) {
@@ -1831,13 +1840,7 @@ async fn run_session<T: FrameTransport>(
             inflight.push.present(endpoint, &mut session).await?;
             // Items past a long wait were dropped, and nobody sends them again unasked.
             for (space, after) in endpoint.run(|ctx| receive::short(ctx)).await? {
-                inflight.catching_up.entry(space).or_insert(after);
-                endpoint
-                    .inner
-                    .read_to_end
-                    .update(&inflight.reader, space, None);
-                inflight.read_after.insert(space, after);
-                inflight.read_next.insert(space, after);
+                inflight.repair(endpoint, space, after);
             }
             // Spaces joined since the session started are resumed from their cursors too.
             if *sending {
@@ -2205,7 +2208,10 @@ async fn flush<T: FrameTransport>(
         Ok(prepared) => prepared,
         Err(fault) => return sends.failed((fault.space, fault.entry), fault.error),
     };
-    for id in retired {
+    for (space, after) in retired.reread {
+        inflight.repair(endpoint, space, after);
+    }
+    for id in retired.ids {
         inflight.sends.retain(|_, pending| pending.id != id);
         inflight.ids.remove(&id);
         inflight.retry.remove(&id);

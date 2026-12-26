@@ -121,8 +121,23 @@ impl Admission {
         Ok(generation(tx, self.space)? == self.generation)
     }
 
-    pub fn pending(self, ctx: &Ctx<'_>) -> Result<bool> {
-        Ok(ctx.now < self.until && self.latest(ctx.tx)? && ctx.tx.exists(RETRY, &self.id.0)?)
+    pub fn pending(
+        self,
+        ctx: &Ctx<'_>,
+        reread: &mut Vec<(SpaceId, rtk_types::Seq)>,
+    ) -> Result<bool> {
+        if !self.latest(ctx.tx)? || !ctx.tx.exists(RETRY, &self.id.0)? {
+            return Ok(false);
+        }
+        if ctx.now < self.until {
+            return Ok(true);
+        }
+        if let Some(record) = crate::space::find(ctx.tx, self.space)?
+            && (record.is_followed() || record.state == crate::SpaceState::Leaving)
+        {
+            reread.push((self.space, record.cursor));
+        }
+        Ok(false)
     }
 }
 

@@ -1966,6 +1966,12 @@ pub(crate) struct PreparationFault {
     pub error: SdkError,
 }
 
+/// Correlations to forget and spaces to check for a lost acceptance.
+pub(crate) struct Retired {
+    pub ids: Vec<OutboxId>,
+    pub reread: Vec<(SpaceId, Seq)>,
+}
+
 /// What the session has read and applied. A fresh read may reconcile an
 /// earlier uncertain send, but never a send admitted after that read.
 pub(crate) struct Reading {
@@ -2335,10 +2341,10 @@ impl Endpoint {
         limit: usize,
         window: usize,
         pending: Vec<crate::transmission::Admission>,
-        reading: Reading,
+        mut reading: Reading,
     ) -> std::result::Result<
         (
-            Vec<OutboxId>,
+            Retired,
             Vec<(crate::transmission::Admission, SendMessage)>,
             Option<PreparationFault>,
         ),
@@ -2350,24 +2356,30 @@ impl Endpoint {
             let prepared = (|| {
                 // Redrive intent and admission share the fence: no later pass can discard
                 // the acknowledgment of a send this pass admitted (PRD §10.1).
-                let mut retired = crate::transmission::take_redrives(ctx)?;
+                let mut retired = Retired {
+                    ids: crate::transmission::take_redrives(ctx)?,
+                    reread: Vec::new(),
+                };
                 let mut slots = window;
                 for admission in pending {
-                    if retired.contains(&admission.id) {
+                    if retired.ids.contains(&admission.id) {
                         continue;
                     }
-                    if admission.pending(ctx)? {
+                    if admission.pending(ctx, &mut retired.reread)? {
                         slots = slots.saturating_sub(1);
                     } else {
-                        retired.push(admission.id);
+                        retired.ids.push(admission.id);
                     }
                 }
                 if slots == 0 {
                     return Ok((retired, Vec::new()));
                 }
+                for (space, _) in &retired.reread {
+                    reading.applied.remove(space);
+                }
                 let candidates = sendable(ctx, limit, &at, Some(&reading))?
                     .into_iter()
-                    .filter(|(id, _)| !reading.reserved.contains(id) || retired.contains(id))
+                    .filter(|(id, _)| !reading.reserved.contains(id) || retired.ids.contains(id))
                     .take(slots);
                 let mut ready = Vec::new();
                 for (id, message) in candidates {
