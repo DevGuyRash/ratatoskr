@@ -1993,7 +1993,6 @@ where
 {
     fn drop(&mut self) {
         // An actor may still own the session after its request lane has gone away.
-        self.session.closer.close(Outcome::Failed);
         self.server.sessions.end(&self.server.shared, &self.session);
         tracing::trace!(name: "broker.wss_ended", "WSS session deregistered");
     }

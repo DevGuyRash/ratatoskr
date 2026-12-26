@@ -566,7 +566,6 @@ impl Sessions {
             .await
             .map_err(BrokerError::refused)?;
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
-        live.retain(|_, s| s.expires > now && s.closer.reason().is_none());
         live.insert(session.id, session.clone());
         tracing::info!(device = %caller.device, "session established");
         Ok(session)
@@ -731,6 +730,19 @@ impl Sessions {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
+        // Explicit close, expiry and the WSS registration guard can race.
+        // Fence queued commands first. Only the owner of the registration
+        // releases the device claim and tells partners that it ended.
+        session.closer.close(Outcome::Failed);
+        if self
+            .live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session.id)
+            .is_none()
+        {
+            return;
+        }
         if session.cluster_managed {
             let shared_task = shared.clone();
             let device = session.caller.device;
@@ -754,10 +766,6 @@ impl Sessions {
                 }
             });
         }
-        self.live
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&session.id);
         shared.hub.unregister(session.caller.device, session.id);
         if session.origin.is_none()
             && let Some(federation) = &shared.federation
@@ -2861,7 +2869,6 @@ where
         }
         (caps::SIGNATURE_BINDING, core_ops::SESSION_CLOSE) => {
             sessions.end(shared, session);
-            session.closer.close(Outcome::Failed);
             Ok(Vec::new())
         }
         (caps::SIGNATURE_BINDING, crate::retention_policy::READ) => {
