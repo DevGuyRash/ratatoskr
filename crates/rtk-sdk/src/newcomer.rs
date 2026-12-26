@@ -671,11 +671,6 @@ pub(crate) fn accept(
     check_documents(ctx, space, &state)?;
     crate::reporting::verify_held(space, &state.policy, &group.members)?;
     crate::bridge_approval::check_held(&state.policy, &state.bridges, &group.members, commit)?;
-    // One that stopped cannot tell what it was not told. Any other knows whether it may lack a stop.
-    let back = match held {
-        Some(held) => Some(held.state != SpaceState::Active || crate::andon::in_doubt(ctx, space)?),
-        None => None,
-    };
     // Nobody signs that a stop was lifted, and one member says it here. Until another confirms it, or
     // the log shows it, this device goes on keeping to the stops it knew.
     let mut stops = BTreeMap::new();
@@ -706,7 +701,7 @@ pub(crate) fn accept(
         ctx.tx.delete(of, space.as_bytes())?;
     }
     let handed = (&handoff.missed, handoff.hole);
-    missed::replace(ctx, space, commit, handed, back)?;
+    missed::replace(ctx, space, commit, handed, held.is_some())?;
     crate::verification::joined(ctx.tx, space)?;
     put_admissions(ctx, space, &state.admissions)?;
     // What is held now is exactly what was handed over, so the digest to compare is its.

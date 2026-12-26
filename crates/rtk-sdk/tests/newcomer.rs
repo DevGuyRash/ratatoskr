@@ -5246,9 +5246,14 @@ async fn a_harmless_gap_of_the_state_is_closed_and_stops_no_newcomer() {
         let (erin, e) = person(&t, seed + 2, &[&t.alice, &t.bob]).await;
         t.admit(&erin).await;
         t.confirmed(&erin).await;
-        t.caught_up(&[&t.alice, &t.bob, &erin]).await;
+        let (dave, d) = person(&t, seed + 4, &[&t.alice, &t.bob, &erin]).await;
+        t.admit(&dave).await;
+        t.confirmed(&dave).await;
+        t.caught_up(&[&t.alice, &t.bob, &erin, &dave]).await;
         let spare = t.alice_away(seed + 6).await;
         let missing = harmless(&t, &t.bob).await;
+        t.caught_up(&[&dave]).await;
+        d.close().await;
         deliver_altered(&t, &t.alice, &[missing], withhold).await;
         t.alice_back(spare).await;
         if overtaken {
@@ -5265,14 +5270,17 @@ async fn a_harmless_gap_of_the_state_is_closed_and_stops_no_newcomer() {
             let b = t.b.as_ref().unwrap();
             let welcome = returning(&t, &t.alice, (&t.bob, b)).await;
             t.alice.endpoint.accept_welcome(welcome).await.unwrap();
+            // Only Dave could confirm what Bob handed her, and he is away.
+            assert!(!t.is_confirmed(&t.alice).await);
             assert!(!t.held(&t.alice).await);
         }
+        let d = t.connect(&dave).await;
         t.confirmed(&t.alice).await;
         eventually(&t.alice.endpoint, || async {
             t.digest(&t.alice).await == t.digest(&t.bob).await
         })
         .await;
-        let (carol, c) = carol_of(&t, seed + 3).await;
+        let (carol, c) = person(&t, seed + 3, &[&t.alice, &t.bob, &dave]).await;
         t.admit(&carol).await;
         t.confirmed(&carol).await;
         assert!(!t.held(&carol).await);
@@ -5280,7 +5288,7 @@ async fn a_harmless_gap_of_the_state_is_closed_and_stops_no_newcomer() {
         for member in [&t.alice, &t.bob, &carol] {
             assert_eq!(t.state(member).await, SpaceState::Active);
         }
-        t.close(vec![c, e]).await;
+        t.close(vec![c, d, e]).await;
     }
 }
 
@@ -5626,9 +5634,8 @@ async fn ten_claims_of_another_state_do_not_cause_ten_returns() {
     t.close(vec![m]).await;
 }
 
-/// Mallory lacks nothing, asks for forty roles of Alice's, and asks again at once. A few members answer beside
-/// her, and each hands out so many copies within an
-/// hour and no more.
+/// Mallory lacks nothing, asks for forty roles of Alice's, and asks again at once. A few members answer
+/// beside her, and each hands out so many copies within an hour and no more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_question_is_answered_by_few_and_within_bounds() {
     let t = team(11_041).await;

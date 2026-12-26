@@ -1806,6 +1806,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                     ctx.tx
                         .raw()
                         .execute_batch("ROLLBACK TO rtk_item; RELEASE rtk_item")?;
+                    crate::missed::let_in_again(ctx, statement.space)?;
                     space::contradict_with(ctx, statement.space, crate::missed::BEHIND)?;
                     return Ok(Step::Waiting);
                 }

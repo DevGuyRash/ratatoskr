@@ -55,6 +55,9 @@ const BEFORE: &str = "missed-control-before";
 const SEARCH: &str = "missed-control-search";
 /// How often this device was let in again here, and when it last was, by space.
 const RETURNS: &str = "missed-control-returns";
+/// Present from the commit that lets this device in again until its Welcome: whether it may have missed
+/// a stop by then, by space.
+const BACK: &str = "missed-control-back";
 /// When this device last handed a copy to another, by space, position and device.
 const GIVEN: &str = "missed-control-given";
 /// Whether the state this device was handed lacks more than it could be told, by space.
@@ -250,10 +253,10 @@ pub(crate) fn differed(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<()> {
 
 /// Whether this device asks to be let into `record`'s space again: something is left that no copy
 /// closes, or none came in time, and it is a hole or shown to make a difference. It goes on meanwhile,
-/// its people write and read, and its agents stay held if it is a hole. It
-/// stops only when the commit that replaces its leaf is sequenced. So nobody can take a space from its
-/// people with a control nobody can read. One return covers everything up to then, and whoever could
-/// make this device ask over and over gets rarer and rarer answers.
+/// its people write and read, and its agents stay held if it is a hole. It stops only when the commit
+/// that replaces its leaf is sequenced. So nobody can take a space from its people with a control
+/// nobody can read. One return covers everything up to then, and whoever could make this device ask
+/// over and over gets rarer and rarer answers.
 pub(crate) fn asks_to_return(tx: &Tx<'_>, record: &SpaceRecord, now: Timestamp) -> Result<bool> {
     if record.state != SpaceState::Active {
         return Ok(false);
@@ -266,6 +269,11 @@ pub(crate) fn asks_to_return(tx: &Tx<'_>, record: &SpaceRecord, now: Timestamp) 
         true => gap.overtaken || gap.waited(now),
         false => gap.differs && !gap.agreed,
     }))
+}
+/// The commit that lets this device in again is the next item of `space`, and it stops here.
+pub(crate) fn let_in_again(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    let held = crate::andon::in_doubt(ctx, space)?;
+    ctx.tx.put(BACK, space.as_bytes(), &held)
 }
 /// Whether this device's stay in `space` began with such a return, and then whether it may have missed
 /// a stop before that.
@@ -476,19 +484,21 @@ pub(crate) fn stated(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<Missed> 
 }
 /// This device takes the state its committer handed it at `commit`, and what is `handed` as missing in
 /// it, a `hole` among that if the committer had one: its newcomer may lack the same stop. What it went
-/// on without in an earlier stay ends. `back` says that it came back because of that, and whether its
-/// agents were held.
+/// on without in an earlier stay ends. `back` says whether it came back because of that.
 pub(crate) fn replace(
     ctx: &Ctx<'_>,
     space: SpaceId,
     commit: Seq,
     (handed, hole): (&Missed, Option<Seq>),
-    back: Option<bool>,
+    back: bool,
 ) -> Result<()> {
+    // One that stopped before anybody let it in cannot tell what it was not told. Any other knows
+    // whether it may lack a stop.
+    let held = ctx.tx.get(BACK, space.as_bytes())?.unwrap_or(true);
     for of in [MISSED, GIVEN, ASKERS] {
         ctx.tx.delete_prefix(of, space.as_bytes())?;
     }
-    for of in [HOLE, BEFORE, SEARCH] {
+    for of in [HOLE, BEFORE, SEARCH, BACK] {
         ctx.tx.delete(of, space.as_bytes())?;
     }
     match handed.more {
@@ -514,9 +524,9 @@ pub(crate) fn replace(
             ctx.tx.put(HOLE, space.as_bytes(), &seq)?;
         }
     }
-    let Some(held) = back else {
+    if !back {
         return ctx.tx.delete(RETURNS, space.as_bytes());
-    };
+    }
     let before: Option<Returns> = ctx.tx.get(RETURNS, space.as_bytes())?;
     // One that had peace for long starts anew.
     let recent = before.filter(|of| {
