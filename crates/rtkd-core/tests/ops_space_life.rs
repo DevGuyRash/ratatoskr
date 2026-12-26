@@ -82,7 +82,7 @@ impl Life {
         );
         let mut found = None;
         until(async || {
-            found = self.find(from, &request.text).await;
+            found = self.kept(from, &request.text).await;
             found.is_some()
         })
         .await;
@@ -91,6 +91,19 @@ impl Life {
             until(async || self.read(member, message).await.is_ok()).await;
         }
         message
+    }
+    /// The message with `text` in the member's own history. The search index leaves out what may
+    /// be viewed only so often (§8.3).
+    async fn kept(&self, member: usize, text: &str) -> Option<MessageRef> {
+        let endpoint = self.f.members[member].endpoint();
+        for entry in endpoint.history(self.space()).await.unwrap() {
+            if let Ok(body) = endpoint.body(entry.message).await
+                && matches!(&body.payload, rtk_proto::Payload::Text(held) if held.text == text)
+            {
+                return Some(entry.message);
+            }
+        }
+        None
     }
     async fn find(&self, member: usize, text: &str) -> Option<MessageRef> {
         let page = PageRequest {
