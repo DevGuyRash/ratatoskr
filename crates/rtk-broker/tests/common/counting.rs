@@ -268,7 +268,6 @@ pub async fn start(
 }
 
 /// Use the real PostgreSQL stores with an explicitly sized primary pool.
-#[cfg(feature = "postgres")]
 pub async fn start_pg(
     env: &Env,
     options: Start,
