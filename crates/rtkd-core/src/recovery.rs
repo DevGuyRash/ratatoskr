@@ -254,12 +254,23 @@ impl CodeRecipient {
     }
 
     pub(crate) fn create(runtime: &EndpointRuntime, slot: &'static str) -> Result<Self> {
-        let key = X25519Secret::generate(&mut OsRng);
+        let recipient = Self::fresh(slot);
+        recipient.keep(runtime)?;
+        Ok(recipient)
+    }
+
+    fn fresh(slot: &'static str) -> Self {
+        Self {
+            slot,
+            key: X25519Secret::generate(&mut OsRng),
+        }
+    }
+
+    fn keep(&self, runtime: &EndpointRuntime) -> Result<()> {
         runtime
             .identity_keys()?
-            .put_agreement_key(slot, &key)
-            .map_err(domain)?;
-        Ok(Self { slot, key })
+            .put_agreement_key(self.slot, &self.key)
+            .map_err(domain)
     }
 
     pub(crate) fn public_key(&self) -> X25519Public {
@@ -304,8 +315,10 @@ impl CodeRecipient {
 pub async fn save(state: &Path) -> Result<()> {
     let device = crate::secret_confirmation::ConfirmingDevice::open(state).await?;
     let mut input = DeviceInput::stdin();
-    // No proposal can name this key before now, and it is gone when this process ends.
-    let recipient = X25519Secret::generate(&mut OsRng);
+    const SLOT: &str = "recovery-save";
+    let pending = CodeRecipient::load(&device.endpoint, SLOT)?;
+    let fresh = pending.is_none();
+    let recipient = pending.unwrap_or_else(|| CodeRecipient::fresh(SLOT));
     print(&serde_json::json!({
         "recipient": data_encoding::HEXLOWER.encode(&recipient.public_key().to_bytes()),
         "device": device.endpoint.device(),
@@ -328,28 +341,39 @@ pub async fn save(state: &Path) -> Result<()> {
             "the proposal releases the code to another client",
         ));
     }
+    if device
+        .endpoint
+        .endpoint()
+        .recovery_signer()
+        .await
+        .map_err(domain)?
+        != Some(key)
+    {
+        return Err(Error::denied(
+            "the proposed recovery signer is not in force on this device",
+        ));
+    }
     let confirmation = device.confirm(&mut input, &proposal).await?;
+    // Once the confirmation leaves, the only copy may be sealed to this key.
+    if fresh {
+        recipient.keep(&device.endpoint)?;
+    }
     print(&serde_json::json!({ "confirmation": text(&confirmation)? }))?;
     let sealed: HpkeEnvelope = carried(&mut input, "recovery_code", "sealed recovery code").await?;
-    let code = rtk_crypto::hpke_open(
-        &recipient,
-        rtk_sdk::RECOVERY_CODE_CONTEXT,
-        proposal.id.as_bytes(),
-        &sealed,
-    )
-    .map_err(|_| Error::refused(Outcome::DecryptFailed, "sealed recovery code"))?;
-    let code: Zeroizing<[u8; CODE_BYTES]> = Zeroizing::new(
-        code.as_slice()
-            .try_into()
-            .map_err(|_| Error::malformed("recovery code"))?,
-    );
+    let code = recipient.open(proposal.id, &sealed)?;
     if signer(&code)?.verifying_key() != key {
         return Err(Error::refused(
             Outcome::PolicyDenied,
             "this is not the code the principal's devices know",
         ));
     }
-    print(&sheet(proposal.principal, &code))
+    print(&sheet(proposal.principal, &code))?;
+    recipient.finish(&device.endpoint, &mut input, |confirm| {
+        print(&serde_json::json!({
+            "rendered": "Confirm once you have written down the principal and recovery code. Until then you can repeat the same steps on these devices.",
+            "code": confirm,
+        }))
+    }).await
 }
 
 fn signer(code: &[u8; CODE_BYTES]) -> Result<RecoveryCode> {
