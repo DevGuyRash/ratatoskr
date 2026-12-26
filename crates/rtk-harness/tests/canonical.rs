@@ -198,6 +198,8 @@ fn seed_replay_preserves_full_faulted_transcript_and_detects_divergence() {
     let last = changed.trace.last_mut().unwrap();
     last.decision.push(0);
     assert!(check_case_trace(&changed).is_err());
+    changed.trace.pop();
+    assert!(check_case_trace(&changed).is_err());
     assert_eq!(a, run_case(u64::MAX, spec).unwrap());
 }
 #[test]
