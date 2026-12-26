@@ -399,6 +399,33 @@ async fn a_member_that_missed_a_statement_checks_the_ones_it_is_handed() {
                 .contains(&format!("Principal {member} stays out"))
         );
     }
+    // The first plan allowed Carol. New evidence invalidates even that already issued plan.
+    assert_eq!(
+        alice
+            .endpoint
+            .reinitialize(proposed.plan.destination, vec![])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let confirmation = common::confirmed(&alice, next.proposal).await;
+    alice
+        .endpoint
+        .confirm_recovery(next.proposal, confirmation)
+        .await
+        .unwrap();
+    let fresh = alice
+        .endpoint
+        .reinitialize(next.plan.destination, vec![])
+        .await
+        .unwrap();
+    alice.endpoint.publish_space(&a, fresh).await.unwrap();
+    let policy = alice.endpoint.managed_policy(fresh).await.unwrap();
+    assert_eq!(
+        policy.recovery.unwrap().excluded,
+        [bob.principal, carol.principal].into()
+    );
     for client in [a, b] {
         client.close().await;
     }

@@ -230,8 +230,9 @@ fn check(ctx: &mut Ctx<'_>, plan: &ReinitializationPlan) -> Result<Reinitializat
         if !plan.excluded.contains(&principal) || !proven.insert(principal) {
             return Err(Outcome::PolicyDenied.into());
         }
+        crate::verification::keep_conflict(ctx.tx, plan.source, principal, &claims.0, &claims.1)?;
     }
-    let known = crate::verification::conflicts(ctx.tx, plan.source)?;
+    let known = crate::verification::conflicts(ctx.tx, plan.source, found.named)?;
     if known
         .keys()
         .copied()
@@ -331,9 +332,9 @@ fn member_key(space: SpaceId, principal: PrincipalId) -> Vec<u8> {
 
 impl Endpoint {
     /// Propose to go on from a contradicted space. `survivors` are the members to go on with. When
-    /// they are not given it is everybody but the member the evidence names, so where it names
-    /// nobody they have to be. A list with the named member in it is refused. Nothing is created:
-    /// the caller's own decision waits for its ceremony, and each other member gets an invitation to
+    /// omitted, everyone except the members identified by the evidence goes on. Without an
+    /// attribution the caller must choose. A list including any excluded member is refused.
+    /// The caller's own decision waits for its ceremony, and each other member gets an invitation to
     /// answer.
     pub async fn propose_reinitialization(
         &self,
@@ -351,7 +352,7 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             let found = found(ctx, source)?;
-            let conflicts = crate::verification::conflicts(ctx.tx, source)?;
+            let conflicts = crate::verification::conflicts(ctx.tx, source, found.named)?;
             let excluded: BTreeSet<_> = conflicts.keys().copied().chain(found.named).collect();
             let survivors = match survivors {
                 Some(survivors) => survivors,
