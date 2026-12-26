@@ -307,8 +307,14 @@ const THIRD: [u8; 32] = [92; 32];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_both_members_can_move_the_intact_direct_space() {
-    journey(World::new().await).await;
+    journey(World::new().await, false).await;
     // Keep process-wide failure injection serial across both real backends.
+    for lose_quorum in [false, true] {
+        postgres_journey(lose_quorum).await;
+    }
+}
+
+async fn postgres_journey(lose_quorum: bool) {
     let Some(env) = Env::new(Backend::Postgres).await else {
         return;
     };
@@ -324,11 +330,12 @@ async fn only_both_members_can_move_the_intact_direct_space() {
         rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&pg.evidence, 8), &primary)
             .await
             .unwrap();
-    journey(World::with_stores(primary, authority, evidence, env)).await;
+    journey(World::with_stores(primary, authority, evidence, env), lose_quorum).await;
 }
 
 async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static>(
     world: World<P, J>,
+    lose_quorum: bool,
 ) {
     let World {
         env,
@@ -743,6 +750,23 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         let failed = world.start(SECOND, Some(appointment.clone())).await;
         failpoints::remove(point);
         assert!(failed.is_err(), "{point}");
+        if lose_quorum && point == "succession.after_primary" {
+            let pg = env.pg.as_ref().unwrap();
+            // Disposable cluster. A physical slot without synchronous standbys
+            // makes this primary async-only. No replica promotion is simulated.
+            pg.execute(&pg.primary, "SELECT pg_create_physical_replication_slot('succession_async')").await;
+            assert_eq!(primary.primary_durability().await.unwrap(), rtk_store::Durability::AsyncOnly);
+            let before = authority.head(scope).await.unwrap();
+            let retry = world.start(SECOND, Some(appointment.clone())).await;
+            let after = authority.head(scope).await.unwrap();
+            if let Ok(server) = &retry {
+                server.shutdown().await;
+            }
+            assert_eq!(after, before, "advanced the journal while async-only");
+            assert_eq!(retry.err().unwrap().outcome(), Outcome::CapabilityAbsent);
+            // This probe ends with an intentionally unavailable quorum.
+            return;
+        }
         if point != "journal.after_domain_write" {
             let returned = world.start(env.seed, None).await;
             assert_eq!(returned.err().unwrap().outcome(), Outcome::Fenced);
