@@ -214,7 +214,8 @@ pub(crate) fn derive(
     // this device.
     let known: BTreeSet<_> = held.chain.iter().map(device_of).collect();
     let (whole, left) = journaled.go_on(ahead, read.len(), &known, beside, &mut objections)?;
-    for entry in ahead {
+    // A device of the principal itself hears of what it journals before it reads that.
+    for entry in ahead.iter().filter(|_| !own) {
         if let Some(record) = record_in(entry).filter(|record| !whole.has(record))
             && let Some(waits) = Ignored::unread(record)
         {

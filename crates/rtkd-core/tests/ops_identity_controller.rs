@@ -4366,6 +4366,89 @@ async fn a_linked_device_rotates_its_key_and_authenticates_with_it_through_kt() 
     f.close().await;
 }
 
+/// A connector that never reaches a broker.
+struct Unreachable;
+
+impl rtk_sdk::Connector for Unreachable {
+    type Transport = rtk_proto::MemoryTransport;
+
+    async fn connect(&mut self) -> rtk_sdk::Result<(rtk_proto::MemoryTransport, Option<[u8; 32]>)> {
+        Err(rtk_sdk::SdkError::Outcome(Outcome::TargetUnavailable))
+    }
+}
+
+/// §4.3, §4.5, §4.6: a device links a phone and changes the recovery code, and stops before either is
+/// journaled. Then it gets a new key. The old one signed both, so they count only ahead of the new one
+/// in the journal: the owner and the other members have the phone and the code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_device_queued_is_journaled_before_its_next_key() {
+    let f = Fixture::new().await;
+    let principal = f.members[0].principal();
+    let own = f.members[0].endpoint();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let (d_dir, d_runtime, _key) = new_device_with_key(&f).await;
+    let phone = d_runtime.device();
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    let client = f.members[0].sequencer().await.unwrap();
+    own.prepare_recovery_handoff().await.unwrap();
+    own.submit_device_set_changes(&client).await.unwrap();
+
+    // As `approve_link`, up to where the decision is stored and nothing of it was sent.
+    let invite = a.call::<ops::Enroll>(&enroll(EnrollLink::Invite)).await;
+    let invitation = api::completed(invite).invitation.unwrap();
+    let offer = enroll(EnrollLink::Offer {
+        invitation: invitation.clone(),
+    });
+    let offer = api::completed(d.call::<ops::Enroll>(&offer).await)
+        .offer
+        .unwrap();
+    let approve = enroll(EnrollLink::Approve { invitation, offer });
+    let proposal = proposed(
+        a.call::<ops::Enroll>(&approve).await,
+        Outcome::CeremonyRequired,
+    );
+    let word = confirmation(&a, own, &f.devices[0], proposal).await;
+    let confirmed = own.confirm_identity(&client, proposal, word.decode().unwrap());
+    confirmed.await.unwrap();
+    // Whoever is not connected can send nothing.
+    let nobody = rtk_sdk::BrokerClient::start(own.clone(), Unreachable);
+    nobody.close().await;
+    let next = SigningKey::generate(&mut SeededRng::from_u64(84), KeyClass::RecoverySigner);
+    let next = next.verifying_key();
+    let unsent = own.replace_unreleased_code(&nobody, next).await;
+    unsent.unwrap_err();
+
+    let device = f.members[0].device();
+    let proposal = proposed(
+        a.call::<ops::DeviceRotate>(&DeviceRequest { device }).await,
+        Outcome::CeremonyRequired,
+    );
+    let word = confirmation(&a, own, &f.devices[0], proposal).await;
+    a.call::<ops::Confirm>(&ConfirmRequest {
+        secret_grants: vec![],
+        confirmation: Some(word),
+        proposal,
+    })
+    .await;
+    for _ in 0..2 {
+        for member in &f.members[..2] {
+            rtkd_core::identity::maintain(member).await.unwrap();
+        }
+    }
+    for member in &f.members[..2] {
+        let facts = member.endpoint().identity_facts(principal).await.unwrap();
+        let mut chain = facts.chain.iter();
+        assert!(chain.any(|entry| entry.certificate.statement.device == phone));
+        let mut codes = facts.recovery_changes.iter();
+        assert!(codes.any(|held| held.rotation.statement.new_key == next));
+        assert_eq!(facts.rotations.len(), 1);
+    }
+    d.close().await;
+    a.close().await;
+    drop(d_runtime);
+    f.close().await;
+}
+
 /// §4.5: what KT publishes follows the principal's journal. A rotation a member learned in a
 /// space ahead of it (while the device's other spaces still take the new key, the broker must
 /// keep authenticating the old one) is not published by the identity authority until it is
