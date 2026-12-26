@@ -408,18 +408,26 @@ impl Server {
 /// `rtkd device enroll` on `machine`. The page has one port on a computer, and these machines share
 /// one: it is this person's as long as the file is held.
 fn enrolling(machine: &Machine) -> (std::fs::File, Enrolling) {
+    (page_lock(), Enrolling::start(enroll_command(machine)))
+}
+
+fn page_lock() -> std::fs::File {
     let page = std::fs::File::create(
         Path::new(env!("CARGO_TARGET_TMPDIR")).join("first-device-page.lock"),
     )
     .unwrap();
     page.lock().unwrap();
+    page
+}
+
+fn enroll_command(machine: &Machine) -> Command {
     let mut command = machine.command(rtkd());
     command
         .args(["device", "enroll", "--state-dir"])
         .arg(&machine.state)
         .arg("--invitation")
         .arg(machine.invitation());
-    (page, Enrolling::start(command))
+    command
 }
 
 /// How long an introduction takes at most. An entry of the log counts once its witnesses signed it,
@@ -939,6 +947,55 @@ fn a_replaced_root_reaches_the_broker_and_the_connection_file() {
     hears(&bob, "under the new root");
     ada_daemon.stop();
     bob_daemon.stop();
+    running.stop();
+}
+
+/// §4.2, §4.6: the authority admitted this computer but the person never saw the code.
+#[test]
+fn an_installed_first_device_finishes_offline_until_the_code_is_written_down() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let machine = server.join();
+    let invitation = server.invitation(&["--human"]);
+    let principal = rtk_sdk::TicketHandoff::parse(&invitation)
+        .unwrap()
+        .ticket
+        .principal
+        .unwrap()
+        .to_string();
+    std::fs::write(machine.invitation(), invitation).unwrap();
+    let page = page_lock();
+    let mut command = enroll_command(&machine);
+    command.env("RTK_FAILPOINTS", "first-device.installed=error");
+    let mut interrupted = Enrolling::start(command);
+    interrupted.confirm();
+    drop(interrupted.client.stdin.take());
+    assert!(
+        interrupted
+            .said
+            .all(|line| !line.unwrap().contains("Recovery code"))
+    );
+    assert!(!interrupted.client.wait().unwrap().success());
+    assert!(machine.state.join("endpoint-bootstrap.rce").is_file());
+    drop(page);
+    running.stop();
+    std::fs::remove_file(machine.invitation()).unwrap();
+
+    // Closing without acknowledging the sheet must leave the same release available.
+    let mut unread = Enrolling::start(enroll_command(&machine));
+    drop(unread.client.stdin.take());
+    let (_, first) = unread.line_with("Recovery code");
+    assert!(!unread.client.wait().unwrap().success());
+    let written = Enrolling::start(enroll_command(&machine)).finish();
+    assert!(written == first);
+    let done = enroll_command(&machine).output().unwrap();
+    assert!(!done.status.success());
+    assert!(!String::from_utf8_lossy(&done.stdout).contains("Recovery code"));
+    let running = server.run();
+    let new = server.recover(&principal, &written);
+    let (daemon, recovered) = new.up();
+    assert_eq!(recovered, principal);
+    daemon.stop();
     running.stop();
 }
 

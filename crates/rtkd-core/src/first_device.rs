@@ -7,9 +7,10 @@
 //! security key. A browser is the only program that reaches those on every platform, so this
 //! process serves it one page over loopback, from its own signed binary; no host's code takes part.
 //! The organization's authority checks the confirmation and the passkey before it certifies
-//! anybody, and once it did, the recovery code is shown here, once.
+//! anybody, and once it did, the recovery code is shown here until the person confirms writing it down.
 use crate::{
-    Error, Result, endpoint::EndpointRuntime, ops::domain, secret_confirmation::DeviceInput,
+    Error, Result, endpoint::EndpointRuntime, ops::domain, recovery::CodeRecipient,
+    secret_confirmation::DeviceInput,
 };
 use axum::{
     Router,
@@ -18,7 +19,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use rtk_crypto::{KeyStore, OsRng, WebAuthnRelyingParty, X25519Secret};
+use rtk_crypto::{KeyStore, OsRng, WebAuthnRelyingParty};
 use rtk_identity::{EnrollmentAuthentication, EnrollmentTicket, FirstDeviceAuthentication};
 use rtk_proto::{
     CeremonyChannel, CeremonyConfirmation, CeremonyDecision, ControllerSignature, KeyMaterial,
@@ -38,7 +39,7 @@ const PORT: u16 = 47654;
 const NO_PASSKEY: &str = r#"{"unavailable":true}"#;
 const PAGE: &str = include_str!("first_device/passkey.html");
 
-/// The key the recovery code is released to. It stays until the code was shown, so that an answer
+/// The key the recovery code is released to. It stays until the person confirms transcription, so that an answer
 /// that got lost costs the person nothing.
 const RECIPIENT: &str = "first-device-recovery";
 
@@ -46,6 +47,23 @@ const RECIPIENT: &str = "first-device-recovery";
 /// has to be connected to the organization's server (`rtk connect`) and unused otherwise. Run again
 /// after an interruption, it goes on where it stopped.
 pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
+    enroll_with(state, || Ok(zeroize::Zeroizing::new(invitation.to_owned()))).await
+}
+
+/// Read the invitation file only if enrollment still needs it.
+pub async fn enroll_from_file(state: &Path, invitation: &Path) -> Result<()> {
+    enroll_with(state, || {
+        Ok(zeroize::Zeroizing::new(std::fs::read_to_string(
+            invitation,
+        )?))
+    })
+    .await
+}
+
+async fn enroll_with(
+    state: &Path,
+    read: impl FnOnce() -> Result<zeroize::Zeroizing<String>>,
+) -> Result<()> {
     let runtime = EndpointRuntime::open(state).await?;
     let endpoint = runtime.endpoint();
     let keys = runtime.identity_keys()?;
@@ -53,14 +71,19 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
         endpoint,
         WebAuthnRelyingParty::new(RELYING_PARTY.0, RELYING_PARTY.1).map_err(domain)?,
     )?;
-    let held = keys.agreement_key(RECIPIENT).map_err(domain)?;
-    if let Err(enrolled) = runtime.enrollment() {
-        // Everything but showing the code happened before.
-        return match held {
-            Some(recipient) => show_code(&runtime, &recipient, state).await,
-            None => Err(enrolled),
-        };
+    let held = CodeRecipient::load(&runtime, RECIPIENT)?;
+    let mut input = DeviceInput::stdin();
+    match endpoint.identity().await {
+        Ok(_) => {
+            let recipient = held.ok_or_else(|| Error::denied("this device is already enrolled"))?;
+            return show_code(&runtime, &recipient, state, &mut input).await;
+        }
+        Err(error) if error.outcome() == Outcome::NotAdmitted => {}
+        Err(error) => return Err(domain(error)),
     }
+    runtime.enrollment()?;
+    let invitation = read()?;
+    let invitation = invitation.as_str();
     let (invited, ticket) = Invited::read(&runtime, invitation).await?;
     if ticket.mode != rtk_identity::EnrollmentMode::HumanFirstDevice {
         return Err(Error::refused(
@@ -71,15 +94,10 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
     let controllers = crate::identity::controller_set(&keys)?;
     let recipient = match held {
         Some(recipient) => recipient,
-        None => {
-            let recipient = X25519Secret::generate(&mut OsRng);
-            keys.put_agreement_key(RECIPIENT, &recipient)
-                .map_err(domain)?;
-            recipient
-        }
+        None => CodeRecipient::create(&runtime, RECIPIENT)?,
     };
     if invited.resumed(&runtime).await? {
-        return show_code(&runtime, &recipient, state).await;
+        return show_code(&runtime, &recipient, state, &mut input).await;
     }
     let present = async |confirmation, authentication| {
         endpoint
@@ -99,14 +117,14 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
         TicketPresented::Presentation(presentation) => {
             println!("Going on with what you confirmed earlier.");
             invited.admit(&runtime, *presentation).await?;
-            return show_code(&runtime, &recipient, state).await;
+            return show_code(&runtime, &recipient, state, &mut input).await;
         }
     };
     let shown = endpoint.proposal(proposal).await.map_err(domain)?;
     let deadline = crate::secret_confirmation::decision_deadline(&runtime, &shown.proposal);
     // The page shows the same code, so that the person sees it belongs to this decision.
     let mut code = String::new();
-    DeviceInput::stdin()
+    input
         .confirmed_by_human(deadline, |fresh| {
             println!(
                 "{}\n\nDo this only on a computer of your own where no agent runs. To confirm, type: CONFIRM {fresh}",
@@ -157,14 +175,15 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
     };
     println!("Asking the organization to admit you…");
     invited.admit(&runtime, *presentation).await?;
-    show_code(&runtime, &recipient, state).await
+    show_code(&runtime, &recipient, state, &mut input).await
 }
 
-/// Show the recovery code, once this device is enrolled, and forget the key it was released to.
+/// Keep the recipient until the person acknowledges the sheet.
 async fn show_code(
     runtime: &EndpointRuntime,
-    recipient: &X25519Secret,
+    recipient: &CodeRecipient,
     state: &Path,
+    input: &mut DeviceInput,
 ) -> Result<()> {
     let endpoint = runtime.endpoint();
     let identity = endpoint.identity().await.map_err(domain)?;
@@ -173,24 +192,19 @@ async fn show_code(
         .await
         .map_err(domain)?
         .ok_or_else(|| Error::refused(Outcome::NotFound, "first-device recovery code"))?;
-    let secret = rtk_crypto::hpke_open(
-        recipient,
-        rtk_sdk::RECOVERY_CODE_CONTEXT,
-        sealed.proposal.as_bytes(),
-        &sealed.code,
-    )
-    .map_err(|_| Error::refused(Outcome::DecryptFailed, "recovery code"))?;
-    let secret = zeroize::Zeroizing::new(
-        <[u8; 16]>::try_from(secret.as_slice()).map_err(|_| Error::malformed("recovery code"))?,
-    );
+    let secret = recipient.open(sealed.proposal, &sealed.code)?;
     println!(
-        "You are enrolled as {principal}.\n\n  Recovery code   {}\n\nWrite down the code and the principal and keep them apart from this computer. The code is shown only now. Whoever has it can take over your identity, so type it only into `rtkd recovery` on a device of your own. It also opens the backups you make. Without it and without a device, only the organization can give you a new identity.\n\nNext: rtk --state-dir {} daemon run",
+        "You are enrolled as {principal}.\n\n  Recovery code   {}\n\nWrite down the code and the principal and keep them apart from this computer. You can repeat this command until you confirm. Whoever has it can take over your identity, so type it only into `rtkd recovery` on a device of your own. It also opens the backups you make. Without it and without a device, only the organization can give you a new identity.\n\nNext: rtk --state-dir {} daemon run",
         crate::recovery::written(&secret).as_str(),
         state.display(),
         principal = identity.certificate.statement.principal,
     );
-    runtime.identity_keys()?.remove(RECIPIENT).map_err(domain)?;
-    Ok(())
+    recipient
+        .finish(runtime, input, |confirm| {
+            println!("Once you have written it down, type: CONFIRM {confirm}");
+            Ok(())
+        })
+        .await
 }
 
 /// How the person was invited, beside the ticket itself.
@@ -266,7 +280,8 @@ impl Invited {
 
 async fn take_on(runtime: &EndpointRuntime, approval: rtk_identity::LinkApproval) -> Result<()> {
     let identity = crate::identity::install_link(runtime.endpoint(), approval).await?;
-    runtime.save_bootstrap(identity)
+    runtime.save_bootstrap(identity)?;
+    rtk_env::failpoint!("first-device.installed").map_err(domain)
 }
 
 /// What the creator of the link `redeemed` made of this device, once they compared its code.

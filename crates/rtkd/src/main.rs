@@ -933,10 +933,7 @@ fn execute(cli: Cli) -> Result<()> {
                 DeviceStep::Enroll {
                     state_dir,
                     invitation,
-                } => {
-                    let invitation = zeroize::Zeroizing::new(std::fs::read_to_string(invitation)?);
-                    rtkd_core::first_device::enroll(&state_dir, &invitation).await
-                }
+                } => rtkd_core::first_device::enroll_from_file(&state_dir, &invitation).await,
                 DeviceStep::CheckCode { key } => rtkd_core::recovery::check_code(&key).await,
                 DeviceStep::Join { state_dir } => second_device::join(&state_dir).await,
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

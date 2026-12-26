@@ -35,7 +35,7 @@ use crate::{
     second_device,
     secret_confirmation::DeviceInput,
 };
-use rtk_crypto::{HpkeEnvelope, OsRng, VerifyingKey, X25519Public, X25519Secret};
+use rtk_crypto::{HpkeEnvelope, KeyStore, OsRng, VerifyingKey, X25519Public, X25519Secret};
 use rtk_identity::{
     BackupKeyBinding, CodeChangeRequest, ControllerRecovery, DeviceSetRecoveryRemoval,
     LinkApproval, RecoveredControllers, RecoveryAdmission, RecoveryCode, RecoveryKeyRotation,
@@ -235,6 +235,69 @@ pub(crate) fn sheet_of(principal: PrincipalId, code: &[u8]) -> Result<serde_json
             .map_err(|_| Error::malformed("recovery code"))?,
     );
     Ok(sheet(principal, &code))
+}
+
+/// The code stays sealed to this one recipient until the person acknowledges the sheet.
+/// A restart needs only the same device keystore and the sealed release.
+pub(crate) struct CodeRecipient {
+    slot: &'static str,
+    key: X25519Secret,
+}
+
+impl CodeRecipient {
+    pub(crate) fn load(runtime: &EndpointRuntime, slot: &'static str) -> Result<Option<Self>> {
+        Ok(runtime
+            .identity_keys()?
+            .agreement_key(slot)
+            .map_err(domain)?
+            .map(|key| Self { slot, key }))
+    }
+
+    pub(crate) fn create(runtime: &EndpointRuntime, slot: &'static str) -> Result<Self> {
+        let key = X25519Secret::generate(&mut OsRng);
+        runtime
+            .identity_keys()?
+            .put_agreement_key(slot, &key)
+            .map_err(domain)?;
+        Ok(Self { slot, key })
+    }
+
+    pub(crate) fn public_key(&self) -> X25519Public {
+        self.key.public_key()
+    }
+
+    pub(crate) fn open(
+        &self,
+        proposal: rtk_types::ProposalId,
+        sealed: &HpkeEnvelope,
+    ) -> Result<Zeroizing<[u8; CODE_BYTES]>> {
+        let bytes = rtk_crypto::hpke_open(
+            &self.key,
+            rtk_sdk::RECOVERY_CODE_CONTEXT,
+            proposal.as_bytes(),
+            sealed,
+        )
+        .map_err(|_| Error::refused(Outcome::DecryptFailed, "sealed recovery code"))?;
+        Ok(Zeroizing::new(
+            bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::malformed("recovery code"))?,
+        ))
+    }
+
+    pub(crate) async fn finish(
+        &self,
+        runtime: &EndpointRuntime,
+        input: &mut DeviceInput,
+        prompt: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<()> {
+        input
+            .confirmed_by_human(tokio::time::Instant::now() + PERSON, prompt)
+            .await?;
+        runtime.identity_keys()?.remove(self.slot).map_err(domain)?;
+        Ok(())
+    }
 }
 
 /// On the person's second device: receive the recovery code of its principal, once.
