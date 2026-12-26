@@ -4,7 +4,7 @@
 //! The authority journal alone cannot show that. The broker signs what it says of it, and one that
 //! leaves an entry out signs that nothing is missing. So the device that made a secret says in the
 //! space itself which of its secrets stand and which are over: at once when that changes, and
-//! again every [`RENEWED`] while one stands. A holder uses somebody else's secret only on a word
+//! again every [`RENEWED`] while one stands. A holder uses another device's secret only on a word
 //! that names it and is no older than [`SECRET_WORD_LASTS`].
 //!
 //! * **An entry left out of the journal** changes nothing: the word says the same end, sealed.
@@ -24,8 +24,8 @@
 //! nothing happened, and hides from the holders everything the ending device sends, keeps the secret
 //! in use until it expires. So does one that hides a burn by somebody else from everybody.
 //!
-//! A person's own other devices apply the word and need none to go on using a secret, or a lost device
-//! would take the person's own secrets with it.
+//! Only the device that made the secret can proceed without that word. Losing
+//! that device leaves its copies waiting once its last word runs out.
 use crate::endpoint::Ctx;
 use crate::outbox::{self, EntryState};
 use crate::secret_standing::{self, GivenSecret, SecretEnd, SecretGift};

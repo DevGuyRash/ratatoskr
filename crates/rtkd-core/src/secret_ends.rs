@@ -75,7 +75,7 @@ pub(crate) async fn require_standing(endpoint: &EndpointRuntime, gift: SecretGif
                 .await
                 .map_err(domain)?;
             let word = match last {
-                _ if gift.creator == endpoint.principal() => String::new(),
+                _ if gift.device == endpoint.device() => String::new(),
                 Some(at) => format!(
                     " Device {}, which gave it, said last at {} that it stands. That counts for three days: if they are over, that device has to be online again, with its clock right.",
                     gift.device,

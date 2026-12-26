@@ -13,7 +13,7 @@
 //! | [`REVOKED`]: the handle, or its generations up to one, ended | from the authority feed, by who asked, and from the creator's own word in the space ([`crate::secret_word`]). Before a creator sends the next generation it has the one before ended in the journal, so a holder learns of it also where it cannot read the message |
 //! | [`READ`]: up to which time this device knows both the feed and the log | with every complete feed snapshot |
 //!
-//! The feed is only as complete as the broker says. So a secret that somebody else gave also needs
+//! The feed is only as complete as the broker says. So a secret that another device gave also needs
 //! the recent word of the device that made it ([`crate::secret_word::vouched`]).
 //!
 //! [`standing`] decides from them, for every acceptance, use, reveal, listing and clean-up, and its
@@ -371,8 +371,7 @@ pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<SecretStandin
     Ok(match read_at {
         Some(as_of)
             if recent(ctx, as_of)
-                && (gift.creator == ctx.principal()?
-                    || crate::secret_word::vouched(ctx, gift)?) =>
+                && (gift.device == ctx.inner.device || crate::secret_word::vouched(ctx, gift)?) =>
         {
             SecretStanding::Stands { as_of }
         }
