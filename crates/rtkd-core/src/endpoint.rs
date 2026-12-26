@@ -238,7 +238,7 @@ fn maintenance(
             if let Err(error) = client.enforce_links().await {
                 tracing::debug!(outcome = %error.outcome(), "link enforcement deferred");
             }
-            if home && let Err(error) = client.drive_deposits().await {
+            if let Err(error) = client.drive_deposits().await {
                 tracing::debug!(outcome = %error.outcome(), "drop box duties deferred");
             }
             if client.connected(std::time::Duration::ZERO).await.is_ok()

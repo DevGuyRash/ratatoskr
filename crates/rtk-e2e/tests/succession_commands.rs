@@ -5,6 +5,8 @@ mod common;
 #[path = "support/provisioned.rs"]
 mod provisioned;
 mod support;
+#[path = "support/dropbox.rs"]
+mod dropbox;
 
 use common::{Backend, Env};
 use rtk_api::{
@@ -630,6 +632,15 @@ async fn two_of_three_administrators_appoint_and_an_ordinary_member_follows() {
         plan["guidance"].as_str().unwrap().contains("2 of the 3"),
         "{plan}"
     );
+    // Give an outside poster just the original box and its creator's
+    // certificate. Neither the poster nor the URL changes during succession.
+    let certificate = dropbox::creator(&a, &owner).await;
+    let args = serde_json::to_string(&dropbox::plain_box(group)).unwrap();
+    let created = done(&a, &["link", "create", "--args", &args]).await;
+    let url = created["share_url"].as_str().unwrap();
+    let link = serde_json::from_value(created["link"].clone()).unwrap();
+    let opened = rtk_links::urls::OpenUrl::parse(url).unwrap();
+    let poster = dropbox::holder_trusting(env.ca.cert_der().to_vec(), opened.fragment.origin().as_str());
     done(&a, &["send", "--space", space, "--text", "before loss"]).await;
     for member in [&b, &c, &d] {
         receives(member, "before loss").await;
@@ -721,4 +732,9 @@ async fn two_of_three_administrators_appoint_and_an_ordinary_member_follows() {
     done(&d, &["send", "--space", space, "--text", "moved together"]).await;
     receives(&a, "moved together").await;
     receives(&b, "moved together").await;
+    assert_eq!(dropbox::deposit(&poster, &certificate, url, link, b"delivered after takeover").await, Ok(200));
+    let received = dropbox::search(&b, group, "takeover").await;
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].kind, rtk_types::Kind::External);
+    assert_eq!(received[0].text.as_deref(), Some("delivered after takeover"));
 }

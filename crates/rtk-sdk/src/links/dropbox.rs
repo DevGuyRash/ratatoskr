@@ -437,9 +437,11 @@ impl BrokerClient {
     /// after for a day beyond its expiry, because the broker deletes what lapsed when it is asked.
     /// What waits in a space that takes no message of this endpoint now goes on waiting.
     async fn waiting(&self, secret: bool) -> Result<Vec<(Declaration, DepositHead)>> {
+        let only = self.successor_space;
         let boxes: BTreeMap<LinkId, Declaration> = self
             .endpoint
             .run(move |ctx| {
+                let (route, _) = crate::succession::Route::load(ctx, only)?;
                 Ok(ctx
                     .tx
                     .scan::<Saved>(RECORD, &[])?
@@ -447,7 +449,7 @@ impl BrokerClient {
                     .filter(|(_, saved)| saved.committed && saved.ended.is_none())
                     .map(|(_, saved)| saved.draft)
                     .filter(|d| {
-                        d.verb == LinkVerb::Post
+                        route.serves(d.space) && d.verb == LinkVerb::Post
                             && d.receiver.as_ref().is_some_and(|r| r.secret == secret)
                             && d.expiry.saturating_add(DurationMs::from_days(1)) > ctx.now
                     })
@@ -627,11 +629,14 @@ impl BrokerClient {
     }
 
     async fn taking(&self) -> Result<Vec<([u8; 32], Taking)>> {
+        let only = self.successor_space;
         self.endpoint
-            .run(|ctx| {
+            .run(move |ctx| {
+                let (route, _) = crate::succession::Route::load(ctx, only)?;
                 ctx.tx
                     .scan::<Taking>(TAKING, &[])?
                     .into_iter()
+                    .filter(|(_, taking)| route.serves(taking.space))
                     .map(|(key, taking)| {
                         let id = key
                             .as_slice()
@@ -691,7 +696,7 @@ impl BrokerClient {
                 let DepositResult::Redeemed { receipt, .. } = result else {
                     return give_up(ctx, id, &taking).map(|()| None);
                 };
-                let receipt = receipt.verify(&ctx.inner.trust.broker)?;
+                let receipt = receipt.verify(&crate::sequencer::key(ctx, taking.space)?)?;
                 if !matches!(
                     receipt.subject(),
                     rtk_proto::ReceiptSubject::Link { link, .. } if *link == taking.link

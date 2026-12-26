@@ -3911,6 +3911,41 @@ pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
             wire::decode::<SpaceId>(&frame.body).ok()?
         }
         #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::deposits::POLL) => {
+            wire::decode::<Signed<rtk_links::deposits::DepositPoll>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::deposits::FETCH) => {
+            wire::decode::<Signed<rtk_links::deposits::DepositFetch>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::deposits::ACCEPT) => {
+            wire::decode::<Signed<rtk_links::deposits::DepositAccept>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::deposits::REJECT) => {
+            wire::decode::<Signed<rtk_links::deposits::DepositReject>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::deposits::LANDED) => {
+            wire::decode::<Signed<rtk_links::deposits::DepositLanded>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
         ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::endpoint::INVALIDATE) => {
             wire::decode::<Signed<rtk_links::wire::InvalidateLink>>(&frame.body)
                 .ok()?
