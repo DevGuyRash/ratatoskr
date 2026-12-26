@@ -21,6 +21,8 @@ pub(crate) type Body = UnsyncBoxBody<Bytes, Infallible>;
 const MAX_CONNECTIONS: usize = 128;
 const RESPONSE_WAIT: Duration = Duration::from_secs(30);
 const MAX_BODY: usize = 2 * 1024 * 1024;
+const MAX_CURSOR: usize = MAX_BODY / 2;
+const PAGE_SIZE: usize = 128;
 /// What this gateway carries out for a delegate that calls tools (§17.4). Everything else answers
 /// `unsupported-for-reach-class`, so an agent is not offered it.
 const OPERATIONS: [OperationId; 6] = [
@@ -31,6 +33,51 @@ const OPERATIONS: [OperationId; 6] = [
     OperationId::Claim,
     OperationId::Result,
 ];
+
+/// The original decimal scan position, followed by any positions still waiting
+/// for their authors. Positions never stand in for an authorized message reference.
+struct InboxCursor {
+    after: Seq,
+    pending: std::collections::VecDeque<Seq>,
+}
+
+impl InboxCursor {
+    fn parse(cursor: Option<&str>) -> Result<Self> {
+        let cursor = cursor.unwrap_or("0");
+        if cursor.len() > MAX_CURSOR {
+            return Err(Outcome::Overloaded.into());
+        }
+        let mut parts = cursor.split(',');
+        let after = Seq(parts
+            .next()
+            .unwrap_or_default()
+            .parse()
+            .map_err(|_| Outcome::Malformed)?);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut pending = std::collections::VecDeque::new();
+        for part in parts {
+            let seq = Seq(part.parse().map_err(|_| Outcome::Malformed)?);
+            if seq.0 == 0 || seq > after || !seen.insert(seq) {
+                return Err(Outcome::Malformed.into());
+            }
+            pending.push_back(seq);
+        }
+        Ok(Self { after, pending })
+    }
+
+    fn encode(&self) -> Result<String> {
+        use std::fmt::Write;
+        let mut cursor = self.after.0.to_string();
+        for seq in &self.pending {
+            write!(cursor, ",{}", seq.0).map_err(|_| Outcome::Overloaded)?;
+        }
+        // Keep the continuation usable in the next request, including its envelope.
+        if cursor.len() > MAX_CURSOR {
+            return Err(Outcome::Overloaded.into());
+        }
+        Ok(cursor)
+    }
+}
 
 pub struct Gateway {
     pub(crate) endpoint: Endpoint,
@@ -591,46 +638,64 @@ impl Gateway {
         if args.page.space.is_some_and(|s| s != registration.space) {
             return Err(Outcome::NotFound.into());
         }
-        let after = args
-            .page
-            .cursor
-            .as_deref()
-            .map(|c| c.parse::<u64>().map(Seq))
-            .transpose()
-            .map_err(|_| Error::from(Outcome::Malformed))?
-            .unwrap_or(Seq(0));
+        let mut cursor = InboxCursor::parse(args.page.cursor.as_deref())?;
+        let limit = (args.page.limit as usize).min(PAGE_SIZE);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(args.wait.as_millis());
         let mut changes = self.endpoint.changes();
         loop {
             let endpoint = self.endpoint.delegate(auth.context(random_request())?);
-            let (references, mut next) = endpoint
-                .read_page(
-                    registration.space,
-                    registration.threads.clone(),
-                    after,
-                    args.page.limit.min(128) as usize,
-                    args.mentioned,
-                    args.replied_to,
-                )
-                .await?;
+            let after = cursor.after;
+            let page = async |position, count| {
+                endpoint
+                    .read_page(
+                        registration.space,
+                        registration.threads.clone(),
+                        position,
+                        count,
+                        args.mentioned,
+                        args.replied_to,
+                    )
+                    .await
+            };
+            let (references, next) = page(after, limit).await?;
             let mut messages = Vec::new();
-            let mut consumed = after;
-            let mut awaited = None;
-            // Leave room for the response envelope and cursor. A bounded reference page
-            // must also stay within the public API's byte bound after JSON expansion.
-            let mut bytes_left = dto::MAX_JSON_BYTES - 4096;
+            // Each pending position takes at most a comma and 20 decimal digits.
+            let reserve = ((cursor.pending.len() + limit) * 21).min(MAX_CURSOR);
+            let mut bytes_left = dto::MAX_JSON_BYTES - reserve - 4096;
             let recipients = self.disclosure(&registration.services).await?;
-            for reference in references {
-                let mut read = endpoint.prepare_read(reference, recipients.clone()).await;
-                // Its author's `allow` ran out and is renewed when their daemon is back. A cursor past
-                // the message would lose it for good, so the page ends before it.
-                let lapsed =
-                    matches!(&read, Err(e) if e.outcome() == Outcome::PolicyStaleSyncRequired);
-                if lapsed {
-                    if endpoint.awaits_author(reference).await? {
-                        next = consumed;
-                        awaited = Some(reference);
+            // Rotate a bounded batch. Even a backlog of absent authors leaves a
+            // full scan page for new mail. Read-only probes don't wake other polls.
+            let more_batches = cursor.pending.len() > PAGE_SIZE;
+            let retries = cursor.pending.len().min(PAGE_SIZE);
+            let mut fresh = references.into_iter();
+            let mut retry = 0;
+            while messages.len() < limit {
+                let reference = if retry < retries {
+                    retry += 1;
+                    let Some(seq) = cursor.pending.pop_front() else {
                         break;
+                    };
+                    let (held, _) = page(Seq(seq.0 - 1), 1).await?;
+                    let Some(reference) = held.into_iter().find(|r| r.seq == seq) else {
+                        continue;
+                    };
+                    if endpoint.awaits_author(reference).await? {
+                        cursor.pending.push_back(seq);
+                        continue;
+                    }
+                    reference
+                } else if let Some(reference) = fresh.next() {
+                    reference
+                } else {
+                    cursor.after = next;
+                    break;
+                };
+                let mut read = endpoint.prepare_read(reference, recipients.clone()).await;
+                if matches!(&read, Err(e) if e.outcome() == Outcome::PolicyStaleSyncRequired) {
+                    if endpoint.awaits_author(reference).await? {
+                        cursor.pending.push_back(reference.seq);
+                        cursor.after = cursor.after.max(reference.seq);
+                        continue;
                     }
                     // Nobody is waited for, or the renewal came just now.
                     read = endpoint.prepare_read(reference, recipients.clone()).await;
@@ -646,7 +711,9 @@ impl Gateway {
                             if messages.is_empty() {
                                 return Err(Outcome::Overloaded.into());
                             }
-                            next = consumed;
+                            if reference.seq <= after {
+                                cursor.pending.push_front(reference.seq);
+                            }
                             break;
                         }
                         bytes_left -= size;
@@ -662,35 +729,26 @@ impl Gateway {
                         ) => {}
                     Err(e) => return Err(e.into()),
                 }
-                consumed = reference.seq;
+                cursor.after = cursor.after.max(reference.seq);
             }
             if !messages.is_empty()
-                || next > after
+                || cursor.after > after
                 || args.wait == DurationMs::ZERO
                 || tokio::time::Instant::now() >= deadline
             {
                 return Ok(dto::InboxPage {
                     messages,
-                    next_cursor: Some(next.0.to_string()),
+                    next_cursor: Some(cursor.encode()?),
                 });
             }
-            let Some(reference) = awaited else {
-                let _ = tokio::time::timeout_at(deadline, changes.changed()).await;
-                continue;
+            // A new message and a renewal both wake the poll. With more than
+            // one batch, revisit the next batch even without a fresh notification.
+            let wake = if more_batches {
+                deadline.min(tokio::time::Instant::now() + Duration::from_millis(250))
+            } else {
+                deadline
             };
-            // The read above counts as a change itself, and so does another delegate's. Reading again
-            // for each of them would never rest, so this asks without reading.
-            loop {
-                changes.mark_unchanged();
-                if !endpoint.awaits_author(reference).await?
-                    || !matches!(
-                        tokio::time::timeout_at(deadline, changes.changed()).await,
-                        Ok(Ok(()))
-                    )
-                {
-                    break;
-                }
-            }
+            let _ = tokio::time::timeout_at(wake, changes.changed()).await;
         }
     }
     async fn stream(
@@ -939,8 +997,34 @@ pub fn parse_rpc(bytes: &[u8]) -> Result<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::net::retryable_accept;
+    use super::{InboxCursor, net::retryable_accept};
+    use proptest::prelude::*;
     use std::io::ErrorKind;
+
+    proptest! {
+        #[test]
+        fn continuation_positions_are_unique_and_already_scanned(
+            after in 0u64..100,
+            positions in proptest::collection::vec(0u64..100, 0..12),
+        ) {
+            let mut wire = after.to_string();
+            let mut valid = true;
+            for (i, seq) in positions.iter().enumerate() {
+                wire.push_str(&format!(",{seq}"));
+                valid &= *seq != 0 && *seq <= after && !positions[..i].contains(seq);
+            }
+            let parsed = InboxCursor::parse(Some(&wire));
+            prop_assert_eq!(parsed.is_ok(), valid);
+            if let Ok(cursor) = parsed {
+                prop_assert_eq!(cursor.encode().unwrap(), wire);
+            }
+        }
+
+        #[test]
+        fn arbitrary_cursor_text_never_panics(wire in ".*") {
+            let _ = InboxCursor::parse(Some(&wire));
+        }
+    }
 
     #[test]
     fn transient_accept_failures_are_retried() {

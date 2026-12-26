@@ -377,31 +377,38 @@ async fn scenario(mut env: Env) {
     client.wait_accepted(export, WAIT).await.unwrap();
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
     let sender = sdk::Member::enroll(&pki, 816, PrincipalKind::Human).await;
-    let sender_identity = sender.endpoint.identity().await.unwrap();
-    broker
-        .running
-        .kt_append(
-            rtk_kt::LookupIdentifier::Principal(sender.principal),
-            rtk_kt::KtEntry {
-                principal: sender.principal,
-                devices: vec![sender_identity.certificate.statement.clone()],
-                custodian_keys: Vec::new(),
-                credentials: vec![sender_identity.credential.statement.clone()],
-                controller_set: sender_identity.credential.statement.controller_set.clone(),
-                attributes: Vec::new(),
-            },
-        )
-        .await;
-    sdk::introduce(&member, &sender).await;
-    let sender_client = BrokerClient::start_gateway(sender.endpoint.clone(), connector());
-    sender_client.connected(WAIT).await.unwrap();
-    sdk::join(&pki, &member, &client, &sender, space).await;
-    let consent = sender
-        .endpoint
-        .publish_derivative_consent(space, DerivativeValue::Allow)
-        .await
-        .unwrap();
-    sender_client.wait_accepted(consent, WAIT).await.unwrap();
+    let second = sdk::Member::enroll(&pki, 817, PrincipalKind::Human).await;
+    sdk::introduce(&sender, &second).await;
+    let enroll_author = async |author: &sdk::Member| {
+        let identity = author.endpoint.identity().await.unwrap();
+        broker
+            .running
+            .kt_append(
+                rtk_kt::LookupIdentifier::Principal(author.principal),
+                rtk_kt::KtEntry {
+                    principal: author.principal,
+                    devices: vec![identity.certificate.statement.clone()],
+                    custodian_keys: Vec::new(),
+                    credentials: vec![identity.credential.statement.clone()],
+                    controller_set: identity.credential.statement.controller_set.clone(),
+                    attributes: Vec::new(),
+                },
+            )
+            .await;
+        sdk::introduce(&member, author).await;
+        let connection = BrokerClient::start_gateway(author.endpoint.clone(), connector());
+        connection.connected(WAIT).await.unwrap();
+        sdk::join(&pki, &member, &client, author, space).await;
+        let consent = author
+            .endpoint
+            .publish_derivative_consent(space, DerivativeValue::Allow)
+            .await
+            .unwrap();
+        connection.wait_accepted(consent, WAIT).await.unwrap();
+        connection
+    };
+    let second_client = enroll_author(&second).await;
+    let sender_client = enroll_author(&sender).await;
     let mut hidden = Compose::new(
         space,
         thread,
@@ -498,6 +505,26 @@ async fn scenario(mut env: Env) {
     .await;
     assert!(member.endpoint.inbox_entry(hidden).await.unwrap().is_some());
     assert!(member.endpoint.inbox_entry(secret).await.unwrap().is_some());
+    sdk::eventually(&second.endpoint, || async {
+        second.endpoint.inbox_entry(source).await.unwrap().is_some()
+    })
+    .await;
+    let mut update = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "Another author's update".into(),
+            supersedes: None,
+        }),
+    );
+    update.derivative_policy.snapshot = DerivativeValue::Allow;
+    let update = second.endpoint.send(update).await.unwrap();
+    second_client.wait_accepted(update, WAIT).await.unwrap();
+    let update = second.endpoint.sent_ref(update).await.unwrap();
+    sdk::eventually(&member.endpoint, || async {
+        member.endpoint.inbox_entry(update).await.unwrap().is_some()
+    })
+    .await;
     let other_thread = sender
         .endpoint
         .create_thread(space, "outside the registration thread".into())
@@ -527,7 +554,7 @@ async fn scenario(mut env: Env) {
     .await;
     member
         .endpoint
-        .apply_burn_feed(space, Vec::new(), pki.burn_head(space, source.seq))
+        .apply_burn_feed(space, Vec::new(), pki.burn_head(space, update.seq))
         .await
         .unwrap();
     let key = http_signatures::HolderKey::generate(&mut rtk_crypto::OsRng);
@@ -1001,39 +1028,61 @@ async fn scenario(mut env: Env) {
     }
     let child = start(&path("config.json")).await;
     let network = sdk::loopback_network(&env.ca, pki.clock.clone(), &[port]);
-    // §12.9: a delegate is refused what they opened only until they renewed that. The inbox passes
-    // over what no renewal opens, stops before the first message that waits for it, and goes on there.
-    let inbox_from = async |cursor: serde_json::Value, wait: u64| {
-        let page = serde_json::json!({"page":{"space":space,"cursor":cursor,"limit":128},"wait":wait,"mentioned":false,"replied_to":false});
-        let url = format!("{origin}/v1/operations/inbox");
+    // §12.9: both surfaces pass the sleeping author's messages without losing them.
+    let inbox_from = async |watch: bool, cursor: serde_json::Value, wait: u64, limit: u32| {
+        let page = serde_json::json!({"page":{"space":space,"cursor":cursor,"limit":limit},"wait":wait,"mentioned":false,"replied_to":false});
+        let op = if watch { "inbox.watch" } else { "inbox" };
+        let url = format!("{origin}/v1/operations/{op}");
         let answer = http(&network, url, Some(page), Some(&bearer_header), None).await;
-        let mut answer: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
+        let body = std::str::from_utf8(&answer.body).unwrap();
+        let data = if watch {
+            assert!(body.contains("event: end"), "{body}");
+            body.strip_prefix("event: response\ndata: ")
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+        } else {
+            body
+        };
+        let mut answer: serde_json::Value = serde_json::from_str(data).unwrap();
         assert_eq!(answer["reply"]["status"], "completed", "{answer}");
         answer["reply"]["result"].take()
     };
-    let held_up = inbox_from(serde_json::Value::Null, 0).await;
-    assert_eq!(held_up["messages"], serde_json::json!([]), "{held_up}");
-    let cursor = held_up["next_cursor"].clone();
-    let still = inbox_from(cursor.clone(), 200).await;
-    assert_eq!(still, held_up, "it stays there while nobody renews");
+    let mut cursors = Vec::new();
+    for watch in [false, true] {
+        let page = inbox_from(watch, serde_json::Value::Null, 0, 128).await;
+        let messages = page["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1, "{page}");
+        assert_eq!(messages[0]["message"], serde_json::json!(update));
+        let still = inbox_from(
+            watch,
+            page["next_cursor"].clone(),
+            if watch { 0 } else { 200 },
+            1,
+        )
+        .await;
+        assert_eq!(still["next_cursor"], page["next_cursor"]);
+        assert_eq!(still["messages"], serde_json::json!([]), "{still}");
+        cursors.push((watch, still["next_cursor"].clone()));
+    }
     let renewed = sender
         .endpoint
         .publish_derivative_consent(space, DerivativeValue::Allow)
         .await
         .unwrap();
     sender_client.wait_accepted(renewed, WAIT).await.unwrap();
-    let resumed = inbox_from(cursor, 30_000).await;
-    let resumed: Vec<_> = resumed["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|message| message["message"].clone())
-        .collect();
-    assert_eq!(
-        resumed,
-        [asked, source].map(|message| serde_json::to_value(message).unwrap()),
-        "nothing they opened is lost"
-    );
+    for (watch, mut cursor) in cursors {
+        for expected in [asked, source] {
+            let page = inbox_from(watch, cursor, if watch { 0 } else { 30_000 }, 1).await;
+            let messages = page["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 1, "{page}");
+            assert_eq!(messages[0]["message"], serde_json::json!(expected));
+            cursor = page["next_cursor"].clone();
+        }
+        let drained = inbox_from(watch, cursor, 0, 128).await;
+        assert_eq!(drained["messages"], serde_json::json!([]), "{drained}");
+    }
     let address = config.listen;
     for headers in [
         "GET / HTTP/1.1\r\nHost: wrong.example\r\nConnection: close\r\n\r\n".to_owned(),
@@ -1832,6 +1881,7 @@ async fn scenario(mut env: Env) {
         let mut host = host;
         host.kill().await.unwrap();
     }
+    second_client.close().await;
     sender_client.close().await;
     broker.stop().await;
 }
