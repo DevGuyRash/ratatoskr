@@ -328,6 +328,12 @@ async fn scenario() {
             })
             .await,
     );
+    assert!(
+        explained
+            .unknown
+            .iter()
+            .any(|item| item == "delivery history")
+    );
     let trace = explained.registration.expect("a registration trace");
     assert_eq!(trace.kind, Some(RegistrationKind::Bridge));
     assert_eq!(
@@ -1720,11 +1726,31 @@ async fn agent_approver() {
     base.may_approve(&base.bob, true).await;
     // Where two have to approve, he alone is not enough.
     let threshold = async |count| {
-        let change = rtk_sdk::space_management::PolicyChange {
-            approval_threshold: Some(count),
-            ..Default::default()
+        let input = rtk_api::dto::ApprovalThresholdRequest {
+            space: base.space,
+            if_generation: base
+                .alice
+                .endpoint
+                .space_info(base.space)
+                .await
+                .unwrap()
+                .policy_generation,
+            threshold: count,
         };
-        base.change_policy(change).await;
+        let committed = completed(daemon.call::<ops::SpacePolicySetThreshold>(&input).await);
+        for peer in [&base.bob, &base.carol] {
+            sdk_until(&base, || async {
+                (peer
+                    .endpoint
+                    .space_info(base.space)
+                    .await
+                    .unwrap()
+                    .policy_generation
+                    == committed.generation)
+                    .then_some(())
+            })
+            .await;
+        }
     };
     threshold(2).await;
     told(
@@ -1759,6 +1785,16 @@ async fn agent_approver() {
             "did not ask for it",
         );
     }
+    let refused = completed(bobs.call::<ops::ApprovalReject>(&ask).await)
+        .proposal
+        .decode()
+        .unwrap();
+    let rtk_sdk::TypedDecision::HumanApproval(value) =
+        rtk_sdk::proposal_decision(&refused).unwrap()
+    else {
+        panic!("expected human decision")
+    };
+    assert_eq!(value.approval.decision, rtk_proto::ApprovalDecision::Reject);
     completed(bobs.call::<ops::ApprovalPropose>(&ask).await);
 
     // Before he decided he may not any more: to repeat it would not help.

@@ -194,6 +194,19 @@ impl Group {
         }
         Ok(policy)
     }
+    /// Validate the proposed group and creator before creating any MLS state (§6.15).
+    pub fn check_creation(
+        cert: &DeviceCertificate,
+        policy: &GroupPolicy,
+        v: &Validation<'_>,
+    ) -> Result<Ciphersuite, Error> {
+        let cs = v.profiles.require(policy.profile)?;
+        policy.check(v.supported)?;
+        policy.membership.check(cert)?;
+        (v.verify_certificate)(cert)?;
+        Ok(cs)
+    }
+
     pub fn create<K: MlsKv>(
         p: &Provider<'_, K>,
         space: SpaceId,
@@ -202,10 +215,7 @@ impl Group {
         policy: GroupPolicy,
         v: &Validation<'_>,
     ) -> Result<Self, Error> {
-        let cs = v.profiles.require(policy.profile)?;
-        policy.check(v.supported)?;
-        policy.membership.check(cert)?;
-        (v.verify_certificate)(cert)?;
+        let cs = Self::check_creation(cert, &policy, v)?;
         let handle = Self { space };
         if MlsGroup::load(p.storage(), &handle.id())?.is_some()
             || p.storage()

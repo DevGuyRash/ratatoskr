@@ -31,7 +31,7 @@ impl Minted {
         as_agent(&self.0, &words)
     }
     /// Send `text` to `woken` in `space` as a wake.
-    fn wake(&self, space: &Value, woken: &Self, text: &str) {
+    fn wake(&self, space: &Value, woken: &Self, text: &str) -> Value {
         let message = json!({
             "space": space, "thread": null, "text": text,
             "idempotency_key": hex(&common::random16()),
@@ -39,8 +39,10 @@ impl Minted {
             "wake_targets": [woken.principal()], "retention": null, "burn": null,
             "derivative_policy": null,
         });
-        let sent = self.ask(&["send", "--args", &message.to_string()]);
-        refused(&sent, "durably-queued");
+        let sent = result(self.ask(&["send", "--args", &message.to_string()]));
+        assert_eq!(sent["granted"], "normal", "{sent}");
+        assert_eq!(sent["wake_outcome"], Value::Null, "{sent}");
+        sent["message"].clone()
     }
 }
 
@@ -140,7 +142,7 @@ pub fn waking(report: &mut Report) {
     });
 
     // ---- Nothing starts it yet ----
-    alice.wake(&space, &bob, "please deploy");
+    let first = alice.wake(&space, &bob, "please deploy");
     eventually("the wake arrived", || {
         let inbox = bob.ask(&["inbox"]);
         inbox
@@ -183,14 +185,19 @@ pub fn waking(report: &mut Report) {
         &script,
         &format!(
             r#"#!/bin/sh
-echo $$ >> runs
 cat > briefing
 id -u > account
 env > environment
-if [ -e wait ]; then exec sleep 600; fi
+if [ -e wait ]; then
+    echo $$ >> runs
+    exec sleep 600
+fi
+echo $$ >> runs
 ref=$(sed -n 's/^- wake, .* ref \({{.*}}\)$/\1/p' briefing | head -n 1)
+printf '%s' "$ref" > acknowledged
 {rtk} --json ack --args "{{\"message\": $ref}}" > ack
 {rtk} --json config set --args '{{"toml": ""}}' > config
+[ "$?" -eq 3 ]
 "#,
             rtk = program("rtk").display()
         ),
@@ -220,6 +227,7 @@ ref=$(sed -n 's/^- wake, .* ref \({{.*}}\)$/\1/p' briefing | head -n 1)
     assert!(read("briefing").contains("  | please deploy\n"));
     assert!(!read("environment").contains(operator.trim()));
     let answer = |name: &str| serde_json::from_str::<Value>(&read(name)).unwrap();
+    assert_eq!(answer("acknowledged"), first);
     refused(&answer("ack"), "durably-queued");
     refused(&answer("config"), "policy-denied");
     let view = shown(&bob);
@@ -245,7 +253,7 @@ ref=$(sed -n 's/^- wake, .* ref \({{.*}}\)$/\1/p' briefing | head -n 1)
     write(&home.join("agent/wait"), "", 0o600);
     std::thread::sleep(Duration::from_secs(3));
     let before = read("runs").lines().count();
-    alice.wake(&space, &bob, "one more thing");
+    let second = alice.wake(&space, &bob, "one more thing");
     runs_again(before);
     let interrupted = last();
     in_session(&["stop", STARTER_UNIT]);
@@ -253,9 +261,21 @@ ref=$(sed -n 's/^- wake, .* ref \({{.*}}\)$/\1/p' briefing | head -n 1)
     in_session(&["start", STARTER_UNIT]);
     runs_again(before + 1);
     let interrupted = last();
+    let before_restart = read("runs").lines().count();
+    for file in ["briefing", "ack", "acknowledged"] {
+        fs::remove_file(home.join("agent").join(file)).unwrap();
+    }
     fs::remove_file(home.join("agent/wait")).unwrap();
     systemctl(&["restart", "rtkd-run.service"]);
     gone(&interrupted);
+    runs_again(before_restart);
+    eventually("the new agent queues its acknowledgement", || {
+        let raw = fs::read_to_string(home.join("agent/ack")).map_err(|e| e.to_string())?;
+        let reply: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        refused(&reply, "durably-queued");
+        Ok(())
+    });
+    assert_eq!(answer("acknowledged"), second);
     completed("the wake is taken once nothing interrupts it");
     assert!(read("briefing").contains("  | one more thing\n"));
     report.step("an agent ends with the operator's session or with the service, and its wake is tried again when both are there");

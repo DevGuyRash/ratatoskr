@@ -146,7 +146,7 @@ async fn directory_search_validates_before_the_first_direct_fetch() {
         let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(output.status.code(), Some(code), "{response}");
         assert_eq!(response["operation"], "directory.search");
-        assert_eq!(response["schema"], "cli.json.directory.search/3");
+        assert_eq!(response["schema"], "cli.json.directory.search/4");
         assert_eq!(
             String::from_utf8_lossy(&output.stderr)
                 .matches("The host sees the fetch IP.")
@@ -577,4 +577,90 @@ async fn owned_inbox_uses_a_bounded_first_page_and_stops_cleanly() {
         serde_json::from_slice::<serde_json::Value>(&bad.stdout).unwrap()["reply"]["outcome"],
         "malformed"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ask_and_follow_a_held_request_through_the_cli() {
+    use rtk_api::dto::*;
+    use rtk_types::{DurationMs, RequestId, WakeLevel};
+    use support::{Daemon, completed};
+    let mut daemon = Daemon::start().await;
+    let up = daemon.up().await;
+    let space = up.solo.space;
+    let threads = completed(
+        daemon
+            .call::<ops::ThreadList>(&support::page(Some(space), 10))
+            .await,
+    );
+    let target = RequestRef {
+        space,
+        request: RequestId::from_bytes([102; 16]),
+    };
+    completed(
+        daemon
+            .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                independently_reproducible_evidence: false,
+                space,
+                thread: threads.items[0].thread,
+                request: target.request,
+                operation: "send".into(),
+                args: serde_json::json!({"text":"ask first"}),
+                capability_ref: None,
+                parent_request: None,
+                deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+                    .saturating_add(DurationMs::from_mins(5)),
+                wake: WakeLevel::None,
+                targets: vec![],
+                idempotency_key: RequestId::from_bytes([103; 16]),
+            })
+            .await,
+    );
+    let cli = async |verb: &str, args: serde_json::Value| {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
+            .env_clear()
+            .envs(rtkd_core::process::child_environment())
+            .env("RTK_API_TOKEN", daemon.authorization.as_str())
+            .args(["--json", "--state-dir"])
+            .arg(daemon.state.path())
+            .args(["approval", verb, "--args", &args.to_string()])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if matches!(
+                daemon.call::<ops::ApprovalStatus>(&target).await.reply,
+                Reply::Completed { .. }
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let before = cli("status", serde_json::json!(target)).await;
+        let ask = &before["reply"]["result"]["ask"];
+        assert_eq!(
+            ask["audience"]["thread-subscribers"],
+            serde_json::json!([up.principal]),
+            "{before}"
+        );
+        let queued = cli("ask", ask.clone()).await;
+        assert_eq!(queued["reply"]["outcome"], "durably-queued", "{queued}");
+        loop {
+            let status = daemon.call::<ops::ApprovalStatus>(&target).await;
+            if !completed(status).questions.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let after = cli("status", serde_json::json!(target)).await;
+        let result = &after["reply"]["result"];
+        assert_eq!(result["questions"].as_array().unwrap().len(), 1);
+        assert_eq!(result["answers"], serde_json::json!([]));
+    })
+    .await
+    .unwrap();
+    daemon.stop();
 }

@@ -75,12 +75,15 @@ pub enum Step {
     /// Log a change of trust that the signers signed, and have the witnesses it replaces confirm
     /// it. Every later `publish` carries it to the installations.
     ChangeTrust {
-        /// The state directory of the next log.
+        /// The state directory of the next log, or the active log for a repair.
         #[arg(long)]
         state_dir: PathBuf,
         /// Where the `release-lines` of the log given up are, if not there as well.
         #[arg(long)]
         previous_state_dir: Option<PathBuf>,
+        /// Add signatures only to an existing change in this channel's history.
+        #[arg(long, conflicts_with = "previous_state_dir")]
+        active_channel: Option<PathBuf>,
         /// What `sign-trust` printed; once per signer.
         #[arg(long = "signature", required = true)]
         signatures: Vec<PathBuf>,
@@ -268,12 +271,14 @@ pub fn run(step: Step) -> Result<()> {
         Step::ChangeTrust {
             state_dir,
             previous_state_dir,
+            active_channel,
             signatures,
             witness_ca,
             witness_addresses,
         } => crate::runtime()?.block_on(desk::change_trust(
             &state_dir,
             previous_state_dir.as_deref(),
+            active_channel.as_deref(),
             witness_network(&witness_ca, &witness_addresses)?,
             read_all(&signatures)?,
         )),

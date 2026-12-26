@@ -530,16 +530,7 @@ fn approval_check(
     let Ok(args) = receive::verdict(crate::request::args(ctx.tx, space, asked.request_id))? else {
         return Ok(ApprovalRequestCheck::RequestNotHeld);
     };
-    let same = request.op == asked.op
-        && *args == asked.args
-        && asked.request_generation == crate::ceremony::REQUEST_GENERATION
-        && receive::verdict(crate::ceremony::operation_scope(
-            &request.op,
-            &args,
-            request.message(),
-        ))?
-        .is_ok_and(|scope| scope == asked.scope);
-    Ok(if same {
+    Ok(if crate::approval::asks_for(&request, &args, asked)? {
         ApprovalRequestCheck::MatchesRequest
     } else {
         ApprovalRequestCheck::DiffersFromRequest
@@ -941,4 +932,183 @@ fn scoped_mention(
         return Ok(held);
     }
     crate::mention::scoped(ctx, message.space, threads, principal)
+}
+
+/// The same audience calculation serves both preview and queueing (§6.9).
+fn preview(
+    ctx: &mut Ctx<'_>,
+    held: &crate::request::RequestRecord,
+    question: &crate::ApprovalRequest,
+    record: &crate::space::SpaceRecord,
+) -> Result<(dto::ApprovalAskRequest, rtk_proto::Audience)> {
+    let route = crate::approval::asked_of(ctx, held.space, &question.payload())?;
+    let audience = match &route {
+        rtk_proto::Audience::ThreadSubscribers => {
+            let members = crate::space::shown_roster(ctx, held.space)?
+                .into_iter()
+                .map(|member| member.principal)
+                .collect::<std::collections::BTreeSet<_>>();
+            if members.is_empty() {
+                return Err(Outcome::TargetUnavailable.into());
+            }
+            dto::ApprovalAudience::ThreadSubscribers(members.into_iter().collect())
+        }
+        rtk_proto::Audience::Principals(ids) => {
+            dto::ApprovalAudience::Principals(ids.iter().copied().collect())
+        }
+    };
+    Ok((
+        dto::ApprovalAskRequest {
+            target: dto::RequestRef {
+                space: held.space,
+                request: held.request_id(),
+            },
+            original: held.message(),
+            generation: record.policy.generation,
+            audience,
+        },
+        route,
+    ))
+}
+
+impl Endpoint {
+    /// Inspect before asking and poll afterwards. Observations are never execution authority (§6.9).
+    pub async fn approval_status(
+        &self,
+        target: dto::RequestRef,
+    ) -> Result<dto::ApprovalStatusView> {
+        self.run_changed(move |ctx| {
+            let dto::RequestRef { space, request } = target;
+            let held = crate::request::require(ctx.tx, space, request)?;
+            if let Err(outcome) = crate::dispatch::retention_gate(ctx, held.message())? {
+                return Ok(Err(outcome));
+            }
+            let record = crate::space::load(ctx.tx, space)?;
+            let question = crate::ops::held_question(ctx, &held)?;
+            let (ask, _) = preview(ctx, &held, &question, &record)?;
+            let ceremony_required = ctx.inner.registry.resolve(&question.op).ceremony_required;
+            let excluded = [held.requester, ctx.principal()?];
+            let approvers = if ceremony_required {
+                crate::approval::named_people(ctx, &record, &excluded)?
+            } else {
+                crate::approval::named_approvers(&record, &excluded, ctx.now)
+            };
+            let (questions, answers) = observed_answers(ctx, &question, ask.generation)?;
+            Ok(Ok(dto::ApprovalStatusView {
+                ask,
+                operation: question.op,
+                ceremony_required,
+                threshold: u32::try_from(record.policy.approval_threshold.max(1))
+                    .map_err(|_| SdkError::Outcome(Outcome::Failed))?,
+                approvers: approvers.into_iter().collect(),
+                questions,
+                answers,
+            }))
+        })
+        .await?
+        .map_err(SdkError::Outcome)
+    }
+
+    /// Recheck the preview in the outbox transaction. No caller supplies arguments or routing.
+    pub async fn ask_approval(&self, input: dto::ApprovalAskRequest) -> Result<crate::OutboxId> {
+        self.run_changed(move |ctx| {
+            let space = input.target.space;
+            let held = crate::request::require(ctx.tx, space, input.target.request)?;
+            if let Err(outcome) = crate::dispatch::retention_gate(ctx, held.message())? {
+                return Ok(Err(outcome));
+            }
+            if held.history_only || held.result.is_some() || ctx.now >= held.deadline {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let record = crate::space::load(ctx.tx, space)?;
+            let question = crate::ops::held_question(ctx, &held)?;
+            let (current, audience) = preview(ctx, &held, &question, &record)?;
+            if current != input {
+                return Err(Outcome::CasConflict.into());
+            }
+            let asked = question.payload();
+            crate::ops::queue_question(ctx, space, question.thread, asked, audience).map(Ok)
+        })
+        .await?
+        .map_err(SdkError::Outcome)
+    }
+
+    /// Sign only questions that do not require a person (§6.9, §20.1).
+    pub async fn decide_approval(
+        &self,
+        input: dto::ApprovalDecisionRequest,
+    ) -> Result<crate::OutboxId> {
+        let ask = self
+            .run_changed(move |ctx| {
+                let (message, ask) = crate::bridge_approval::read_question(ctx, input.message)?;
+                if message.sender == ctx.principal()?
+                    || ctx.inner.registry.resolve(&ask.op).ceremony_required
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                Ok(ask)
+            })
+            .await?;
+        let decision = match input.decision {
+            dto::ApprovalDecisionView::Approve => rtk_proto::ApprovalDecision::Approve,
+            dto::ApprovalDecisionView::Reject => rtk_proto::ApprovalDecision::Reject,
+        };
+        self.approve(
+            ask,
+            decision,
+            self.now()
+                .saturating_add(rtk_types::DurationMs::from_mins(10)),
+        )
+        .await
+    }
+}
+
+fn observed_answers(
+    ctx: &Ctx<'_>,
+    question: &crate::ApprovalRequest,
+    generation: rtk_types::Generation,
+) -> Result<(Vec<MessageRef>, Vec<dto::ApprovalAnswer>)> {
+    let space = question.space;
+    let request = question.request;
+    let payload = question.payload();
+    let rows: Vec<(Vec<u8>, crate::bridge_approval::Ask)> = ctx.tx.scan(
+        crate::store::kind::APPROVAL_ASK,
+        &crate::request::key(space, request),
+    )?;
+    let mut questions = Vec::new();
+    for (_, row) in rows {
+        if let Ok((_, other)) =
+            receive::verdict(crate::bridge_approval::read_question(ctx, row.message))?
+            && other.payload() == payload
+        {
+            questions.push(row.message);
+        }
+    }
+    let mut answers = Vec::new();
+    let scope = question.scope.digest()?;
+    let operation = rtk_proto::operation_digest(&question.op, &question.args)?;
+    let args = rtk_proto::args_digest(&question.args)?;
+    for (answer, _) in crate::approval::held_for(ctx, space, request, None, |_| true)? {
+        let signed = &answer.approval.statement;
+        if signed.policy_generation == generation
+            && signed.request_generation == question.request_generation
+            && signed.op_id == question.op
+            && signed.op_digest == operation
+            && signed.args_digest == args
+            && signed.scope_digest == scope
+            && let Ok((message, body)) = readable(ctx, answer.message)?
+            && !views_limited(&message)
+            && established(ctx, &message, &body.payload)?
+            && matches!(body.payload,Payload::Approval(ref value) if value==&answer.approval)
+        {
+            answers.push(dto::ApprovalAnswer {
+                message: answer.message,
+                approver: answer.principal,
+                decision: signed.decision.into(),
+                expiry: signed.expiry,
+            });
+        }
+    }
+
+    Ok((questions, answers))
 }

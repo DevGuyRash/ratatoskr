@@ -28,14 +28,31 @@ pub struct EffectDeclaration {
     pub redrive_horizon: DurationMs,
     pub clock_skew: DurationMs,
 }
-/// Validated classification; construct through `classify_operation`.
+/// Validated execution contract (§10.2, §10.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectClassification {
     class: EffectClass,
     stance: E3Stance,
     external_retention: DurationMs,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    checked_deletion: bool,
 }
 impl EffectClassification {
+    /// §10.6 short URL removal checks the destination before deleting. Its
+    /// postcondition can be read directly, even after any receipts expire.
+    pub const fn short_url_deletion() -> Self {
+        Self {
+            class: EffectClass::E2,
+            stance: E3Stance::AtMostOnce,
+            external_retention: DurationMs::ZERO,
+            checked_deletion: true,
+        }
+    }
+
+    fn within_window(self, at: Timestamp, now: Timestamp) -> bool {
+        now >= at && (self.checked_deletion || now.saturating_since(at) < self.external_retention)
+    }
+
     pub const fn class(self) -> EffectClass {
         self.class
     }
@@ -48,6 +65,7 @@ impl EffectClassification {
 pub fn classify_operation(d: Option<EffectDeclaration>) -> Result<EffectClassification> {
     let Some(d) = d else {
         return Ok(EffectClassification {
+            checked_deletion: false,
             class: EffectClass::E3,
             stance: E3Stance::AtMostOnce,
             external_retention: DurationMs::ZERO,
@@ -61,6 +79,7 @@ pub fn classify_operation(d: Option<EffectDeclaration>) -> Result<EffectClassifi
             return Err(Outcome::CapabilityAbsent.into());
         }
         return Ok(EffectClassification {
+            checked_deletion: false,
             class: EffectClass::E1,
             stance: E3Stance::AtMostOnce,
             external_retention: DurationMs::ZERO,
@@ -86,6 +105,7 @@ pub fn classify_operation(d: Option<EffectDeclaration>) -> Result<EffectClassifi
         EffectClass::E3
     };
     Ok(EffectClassification {
+        checked_deletion: false,
         class,
         stance: d.stance,
         external_retention: if class == EffectClass::E2 {
@@ -470,9 +490,9 @@ impl EffectMachine {
         let r = &self.record.as_ref().ok_or(Outcome::Malformed)?.statement;
         checks.check(r.executor, r.claim_generation, now)?;
         if self.contract.class == EffectClass::E2
-            && self.first_attempt_at.is_none_or(|at| {
-                now < at || now.saturating_since(at) >= self.contract.external_retention
-            })
+            && self
+                .first_attempt_at
+                .is_none_or(|at| !self.contract.within_window(at, now))
         {
             // Once the sink may have forgotten its key, another call can duplicate an earlier
             // effect. Expiry proves neither non-delivery nor a retention burn.
@@ -779,9 +799,9 @@ impl EffectMachine {
         }
         if result == LookupResult::NotFound
             && evidence_complete
-            && self.first_attempt_at.is_some_and(|at| {
-                now >= at && now.saturating_since(at) < self.contract.external_retention
-            })
+            && self
+                .first_attempt_at
+                .is_some_and(|at| self.contract.within_window(at, now))
         {
             self.evidence_gap = false;
             self.state = AttemptState::RetryReady;

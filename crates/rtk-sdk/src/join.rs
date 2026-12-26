@@ -755,6 +755,9 @@ fn card_is_genuine(
             return Ok(false);
         }
         rtk_proto::CardSubject::Space(space) => {
+            if value.label.is_none() || value.egress.is_none() {
+                return Ok(false);
+            }
             if let Some(record) = crate::space::find(ctx.tx, space)? {
                 if (record.policy.creator != value.owner
                     && !record.policy.holds_at(value.owner, "list", ctx.now))
@@ -861,7 +864,7 @@ fn verify_card_by_kt(
 /// holds a name (§13.9).
 fn proven_handle(mut card: rtk_proto::Card, held: &[&str]) -> rtk_proto::Card {
     card.handle = card.handle.filter(|handle| held.contains(&handle.as_str()));
-    card
+    crate::directory::displayed(card)
 }
 
 impl Endpoint {
@@ -944,10 +947,10 @@ fn space_card(
         accepted_operations: card.accepted_operations,
         join_mode: Some(record.policy.policy.join_mode),
         admission_key: Some(key.public),
-        label,
+        label: Some(label),
         label_history: inventories.history.render(),
         owner: ctx.principal()?,
-        egress: crate::directory::egress_summary(&inventories),
+        egress: Some(crate::directory::egress_summary(&inventories)),
         availability: None,
         gateway: card.gateway,
         handle: None,

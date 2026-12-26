@@ -6,6 +6,9 @@ use crate::{common, support::Process};
 mod authority;
 #[path = "first_device.rs"]
 mod first_device;
+#[path = "install_parts.rs"]
+mod install_parts;
+pub use install_parts::select;
 #[path = "installed_journey.rs"]
 mod installed_journey;
 #[path = "installed_waking.rs"]
@@ -634,25 +637,6 @@ pub fn guest() {
     }
     report.write(passed);
 }
-
-/// The parts of the proof after [`base`]. Each starts in a guest of its own from what the base
-/// left, so that they can run beside one another and one's failure costs no other.
-pub const PARTS: [&str; 6] = [
-    "custody",
-    "veiled",
-    "upgrades",
-    "organization",
-    "removal",
-    "journey",
-];
-
-/// What does not pass yet: the part that tries it, what it would show, and what is known. They run
-/// only when they are named, and the proof says that it does not cover them.
-pub const OPEN: [(&str, &str, &str); 1] = [(
-    "waking",
-    "a message wakes an agent of the installed service in the operator's session",
-    "nobody has run it yet",
-)];
 
 async fn part(name: &str, report: &mut Report) {
     // Everything in the journey is made by the people in it, from an empty machine on.

@@ -166,6 +166,21 @@ async fn lifecycle(env: Env) {
         assert_eq!(again, made.declaration.link);
     }
 
+    use rtk_retention::audit::{AuditKind, AuditSubject};
+    let created: Vec<_> = broker
+        .audited(space)
+        .await
+        .into_iter()
+        .filter(|event| event.kind == AuditKind::LinkCreated)
+        .map(|event| event.subject)
+        .collect();
+    assert_eq!(
+        created,
+        [
+            AuditSubject::Link(repeatable.declaration.link),
+            AuditSubject::Link(once.declaration.link)
+        ]
+    );
     // A repeatable box is served by GET without consuming anything (§13.4).
     for _ in 0..2 {
         let reply = https

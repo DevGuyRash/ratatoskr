@@ -1171,6 +1171,7 @@ async fn delegate_with(
     secret: SecretHandleId,
 ) -> rtkd_core::delegates::DelegateCredential {
     let thread = ThreadCreateRequest {
+        default_burn: None,
         space,
         title: "handed out".into(),
         retention: None,

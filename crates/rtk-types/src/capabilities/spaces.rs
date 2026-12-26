@@ -7,6 +7,9 @@ use super::CapabilityKind::{Optional, SpaceRequired};
 /// or never does.
 pub const SPACE_TRANSPARENT: &str = "space.transparent";
 
+/// A group locked to a bridge and its recorded parties (§6.11).
+pub const SPACE_BRIDGED_PAIR: &str = "space.bridged-pair";
+
 pub(super) const ENTRIES: &[CapabilityDef] = &[
     CapabilityDef {
         id: "space.direct",
@@ -16,7 +19,7 @@ pub(super) const ENTRIES: &[CapabilityDef] = &[
         withdrawn: false,
     },
     CapabilityDef {
-        id: "space.bridged-pair",
+        id: SPACE_BRIDGED_PAIR,
         kind: SpaceRequired,
         semantics: "A bridged pair space locked to a bridge, the platform user it represents, and one counterpart; never called direct (§6.11).",
         bounds: &[],

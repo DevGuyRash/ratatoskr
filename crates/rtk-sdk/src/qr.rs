@@ -72,7 +72,9 @@ impl Endpoint {
         after: Seq,
         include_outbox: bool,
     ) -> Result<Vec<Vec<Vec<u8>>>> {
-        let data_len = rtk_proto::MAX_QR_PART_LEN.saturating_sub(128);
+        // A printable byte-mode symbol at error correction M fits 2,331 bytes.
+        // Leave room for the RCE envelope, base64url and the scanner prefix.
+        let data_len = 1024;
         let settings = self.operational_defaults().await?;
         let max_parts = usize::try_from(settings.bundle_max_qr_parts)
             .unwrap_or(usize::MAX)

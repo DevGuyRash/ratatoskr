@@ -1172,7 +1172,9 @@ async fn attachment_ranges_are_authenticated_and_a_local_burn_refuses_reading() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserved() {
-    let team = Team::new().await;
+    use rtk_env::Clock;
+    let clock = Arc::new(rtk_env::ManualClock::new(rtk_env::SystemClock.now()));
+    let team = Team::with_pki(Pki::new(clock.clone())).await;
     let id = team
         .alice
         .endpoint
@@ -1206,6 +1208,7 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
         preview.snapshot, repeated.snapshot,
         "identical policy has one snapshot ID"
     );
+    clock.advance(DurationMs::from_secs(1));
     let refreshed = completed(
         b.call::<ops::Preflight>(&PreflightRequest {
             action: PreflightAction::Send(send(team.space, "not submitted")),
@@ -1215,8 +1218,53 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
     );
     assert!(
         !refreshed.cached_only,
-        "a broker authority read is not reported as cache-only"
+        "the receiver covered the position observed at the broker"
     );
+    assert_ne!(
+        preview.snapshot, refreshed.snapshot,
+        "expiry decisions use the captured time"
+    );
+    // The same negotiated session loses E1 when the primary stops waiting for copies.
+    let ServiceBroker::Memory { _broker: broker } = &team._broker else {
+        unreachable!()
+    };
+    let sessions = broker.session_counter();
+    let e1 = |answer: &PreflightResult| {
+        answer
+            .unavailable
+            .iter()
+            .find(|g| g.capability.as_str() == "store.e1")
+            .map(|g| g.outcome.clone())
+    };
+    assert_eq!(e1(&preview), Some(Outcome::Unknown));
+    assert!(
+        preview
+            .unknown
+            .iter()
+            .any(|field| field.contains("store.e1"))
+    );
+    assert_eq!(e1(&refreshed), None);
+    broker.replication_lag(true);
+    let lagging = completed(
+        b.call::<ops::Preflight>(&PreflightRequest {
+            action: PreflightAction::Send(send(team.space, "not submitted")),
+            cached_only: false,
+        })
+        .await,
+    );
+    assert_eq!(e1(&lagging), Some(Outcome::CapabilityAbsent));
+    assert!(!lagging.cached_only);
+    assert_ne!(lagging.snapshot, refreshed.snapshot);
+    broker.replication_lag(false);
+    let restored = completed(
+        b.call::<ops::Preflight>(&PreflightRequest {
+            action: PreflightAction::Send(send(team.space, "not submitted")),
+            cached_only: false,
+        })
+        .await,
+    );
+    assert_eq!(e1(&restored), None);
+    assert_eq!(broker.session_counter(), sessions);
     let device = completed(
         b.call::<ops::Explain>(&ExplainRequest {
             target: ExplainTarget::Device(team.alice.device),
@@ -1353,6 +1401,58 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
         })
         .await,
         Outcome::NotVisible,
+    );
+    a.close().await;
+    b.close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sender_can_explain_a_delayed_wake_before_dispatch() {
+    let team = Team::new().await;
+    let mut compose = Compose::new(
+        team.space,
+        team.thread,
+        Payload::Text(TextPayload {
+            text: "waiting for activation".into(),
+            supersedes: None,
+        }),
+    );
+    compose.wake = WakeLevel::Normal;
+    compose.wake_targets = [team.bob.principal].into();
+    let id = team.alice.endpoint.send(compose).await.unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    team.settle().await;
+    let message = team.alice.endpoint.sent_ref(id).await.unwrap();
+    team.bob
+        .endpoint
+        .report_activation_overload()
+        .await
+        .unwrap();
+    eventually(&team.alice.endpoint, || async {
+        team.alice
+            .endpoint
+            .activation_overload(message)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    let (a, b) = team.sockets().await;
+    let explanation = completed(
+        a.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Wake(message),
+            diagram: false,
+        })
+        .await,
+    );
+    assert!(
+        explanation
+            .denials
+            .iter()
+            .any(|trace| trace.outcome == Outcome::Overloaded
+                && trace.retry_after == Some(DurationMs::from_secs(1)))
     );
     a.close().await;
     b.close().await;
@@ -2041,7 +2141,21 @@ async fn request_explanations_show_journaled_e2_and_uncertain_e3_without_opening
                     }
                 );
                 assert!(explanation.detail.is_some() && explanation.mermaid.is_some());
+                assert!(explanation.role_version.is_none());
+                assert!(
+                    explanation
+                        .unknown
+                        .iter()
+                        .any(|item| item.contains("role version"))
+                );
                 assert!(!explanation.authority.is_empty());
+                assert!(
+                    explanation
+                        .authority
+                        .iter()
+                        .all(|head| Some(head.decode().unwrap().generation)
+                            == explanation.generation)
+                );
                 assert_eq!(explanation.generation, Some(Generation(1)));
                 assert!(
                     !serde_json::to_string(&explanation)
@@ -2358,6 +2472,7 @@ async fn join_request_and_webhook_explanations_show_only_the_authorized_declared
         })
         .await,
     );
+    assert!(webhook.unknown.iter().any(|item| item == "notice history"));
     let trace = webhook.registration.unwrap();
     assert_eq!(
         trace.kind,

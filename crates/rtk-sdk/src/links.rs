@@ -1247,6 +1247,7 @@ impl Endpoint {
             None
         };
         self.run_changed(move |ctx| {
+            crate::withdrawal::require_usable(ctx.tx, [&capability(input.level)?])?;
             if input.messages.len() > 256
                 || input.rights.len() > 64
                 || input

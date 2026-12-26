@@ -41,6 +41,14 @@ fn clap_failures_name_the_requested_catalogue_operation() {
     for (words, expected) in [
         (vec!["secret", "put", "--unknown"], "secret.put"),
         (vec!["role", "edit", "--unknown"], "role.edit"),
+        (vec!["approval", "status", "--unknown"], "approval.status"),
+        (vec!["approval", "ask", "--unknown"], "approval.ask"),
+        (vec!["approval", "reject", "--unknown"], "approval.reject"),
+        (vec!["approval", "decide", "--unknown"], "approval.decide"),
+        (
+            vec!["space", "policy-set-threshold", "--unknown"],
+            "space.policy.set_threshold",
+        ),
         (vec!["directory", "search", "--unknown"], "directory.search"),
         (vec!["thread", "list", "--unknown"], "thread.list"),
         (vec!["request", "submit", "--unknown"], "request.submit"),

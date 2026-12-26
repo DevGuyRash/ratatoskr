@@ -571,6 +571,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
                                         reason: Some(rtk_types::WakeReason::RateLimit)
                                     },
                                     result: Some(SendResult {
+                                        idempotency_key: None,
                                         message,
                                         requested: args.wake,
                                         granted: WakeLevel::None,

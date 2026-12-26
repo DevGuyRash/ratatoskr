@@ -16,6 +16,9 @@ pub struct ExplainRequest {
 /// Authorized trace and optional locally rendered Mermaid source; never a secret value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ExplainResult {
+    /// Observations missing from this answer. Empty histories do not establish absence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown: Vec<String>,
     pub target: ExplainTarget,
     /// Kind-specific, authorized metadata from the explain composer; never sealed content,
     /// unpublished consent, capability tokens, private keys or secret values.
@@ -102,6 +105,10 @@ pub struct DenialTrace {
     #[schemars(with = "Via<Outcome>")]
     pub outcome: Outcome,
     pub published_reason: Option<String>,
+    /// Backoff for further work when the accepted wake had to wait for activation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<DurationMs>>")]
+    pub retry_after: Option<DurationMs>,
     /// Who answers for it, where that is not this device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meaning: Option<String>,
@@ -216,6 +223,9 @@ pub struct PreflightRequest {
 /// Advisory, side-effect-free assessment of a named snapshot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PreflightResult {
+    /// Observations missing from this answer. Empty histories do not establish absence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown: Vec<String>,
     pub snapshot: PolicySnapshotId,
     pub cached_only: bool,
     pub advisory: bool,
@@ -231,13 +241,18 @@ pub struct PreflightResult {
     pub secrets: Vec<SecretPrediction>,
     pub aggregate_rate: Option<u64>,
     #[schemars(with = "Via<EffectClass>")]
+    /// Operation class. Check `unavailable` for store.e1 before relying on E1 durability.
     pub effect: EffectClass,
     pub approval_required: bool,
     pub ceremony_required: bool,
     pub unavailable: Vec<UnavailableGuarantee>,
     /// The andons in force in the action's space (§14.5), which consent does not lift.
     pub andons: Vec<AndonView>,
+    /// Editable creation request with the effective template policy and resolved defaults (§6.15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_creation: Option<SpaceCreateRequest>,
     /// Full resulting template policy, previewed without creating a space.
+    #[serde(serialize_with = "super::messaging::visible_policy")]
     #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]
     pub template_policy: Option<rtk_policy::TemplatePolicy>,
 }
@@ -446,8 +461,8 @@ pub struct DelegationTrace {
     pub request: RequestId,
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
-    #[schemars(with = "Via<Generation>")]
-    pub role_version: Generation,
+    #[schemars(with = "Option<Via<Generation>>")]
+    pub role_version: Option<Generation>,
     #[schemars(with = "Via<Generation>")]
     pub generation: Generation,
 }

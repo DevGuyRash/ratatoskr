@@ -87,6 +87,18 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
         })
         .await,
     );
+    assert!(
+        explanation
+            .unknown
+            .iter()
+            .any(|item| item == "delivery history")
+    );
+    assert!(
+        explanation
+            .unknown
+            .iter()
+            .any(|item| item == "notice history")
+    );
     assert!(!explanation.registration.as_ref().unwrap().revoked);
     assert_eq!(
         explanation.registration.as_ref().unwrap().kind,

@@ -5686,6 +5686,17 @@
               "string",
               "null"
             ]
+          },
+          "retry_after": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DurationMs"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Backoff for further work when the accepted wake had to wait for activation."
           }
         },
         "required": [
@@ -9666,9 +9677,13 @@
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
+          },
+          "target": {
+            "$ref": "#/components/schemas/PrincipalId"
           }
         },
         "required": [
+          "target",
           "space",
           "interrupt"
         ],
@@ -14387,6 +14402,17 @@
           },
           "snapshot": {
             "$ref": "#/components/schemas/PolicySnapshotId"
+          },
+          "space_creation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SpaceCreateRequest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Editable creation request with the effective template policy and resolved defaults (§6.15)."
           },
           "template_policy": {
             "anyOf": [
@@ -32528,6 +32554,17 @@
           "space": {
             "$ref": "#/components/schemas/SpaceId"
           },
+          "template_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TemplatePolicy"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Full applied template policy (§6.15). Older daemons omit it."
+          },
           "verification": {
             "$ref": "#/components/schemas/SpaceVerification"
           }
@@ -32984,7 +33021,7 @@
             ]
           },
           "webhooks_allowed": {
-            "default": false,
+            "default": true,
             "type": "boolean"
           }
         },
@@ -33059,6 +33096,17 @@
         "additionalProperties": false,
         "description": "Create an opaque thread with sealed title and optional retention.",
         "properties": {
+          "default_burn": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BurnChoice"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Replace the space default for this thread. An empty trigger list turns it off."
+          },
           "retention": {
             "anyOf": [
               {
@@ -54955,7 +55003,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response_Committed"
+                      "$ref": "#/components/schemas/Response_SendResult"
                     },
                     {
                       "properties": {
@@ -55027,7 +55075,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.interrupt/2"
+                          "const": "cli.json.interrupt/3"
                         }
                       }
                     }
@@ -55052,7 +55100,7 @@
         },
         "summary": "Request a cooperative interrupt with its deadline.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.interrupt/2",
+        "x-rtk-json-capability": "cli.json.interrupt/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -74350,7 +74398,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.thread.create/2"
+                          "const": "cli.json.thread.create/3"
                         }
                       }
                     }
@@ -74375,9 +74423,10 @@
         },
         "summary": "Create a thread with a sealed title.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.thread.create/2",
+        "x-rtk-json-capability": "cli.json.thread.create/3",
         "x-rtk-outcome-families": [
           "bound-violated",
+          "burn-conflicts-retention-floor",
           "capability-absent",
           "capability-withdrawn",
           "cas-conflict",

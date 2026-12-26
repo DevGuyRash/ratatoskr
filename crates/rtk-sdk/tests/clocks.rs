@@ -12,7 +12,7 @@ use rtk_proto::{ControlPayload, DerivativeValue, Payload, PrincipalKind, Signed}
 use rtk_sdk::{BrokerClient, Compose, RequestSpec, SpaceKind};
 use rtk_types::{
     BurnTrigger, DurationMs, Generation, HasOutcome, MessageRef, Outcome, RequestId, SpaceId,
-    Timestamp, WakeLevel,
+    WakeLevel,
 };
 
 const FOUR: DurationMs = DurationMs::from_mins(4);
@@ -197,23 +197,6 @@ impl Room {
         (sender.sent_ref(sent).await.unwrap(), request)
     }
 
-    /// When `message` burns at the latest, by its header and the server's date.
-    async fn ends(&self, message: MessageRef) -> Option<Timestamp> {
-        let log = self.broker.log(self.space).await;
-        let item = log
-            .iter()
-            .find(|item| item.annotation.statement.seq == message.seq);
-        let item = item.unwrap();
-        let sent = item.annotation.statement.delivered_at;
-        let triggers = &item.header.statement.burn_class.triggers;
-        let ends = triggers.triggers().iter().map(|trigger| match trigger {
-            BurnTrigger::AtTime { at } => *at,
-            BurnTrigger::AfterDuration { after } => sent.saturating_add(*after),
-            other => panic!("{other:?}"),
-        });
-        ends.min()
-    }
-
     async fn close(self) {
         for client in self.clients {
             client.close().await;
@@ -391,6 +374,12 @@ async fn a_newcomer_takes_the_declarations_the_members_took() {
     let client = BrokerClient::start(dave.endpoint.clone(), room.broker.connector());
     client.connected(WAIT).await.unwrap();
     join(&room.pki, &room.alice, &room.clients[0], &dave, room.space).await;
+    for reader in [&room.alice, &dave] {
+        let held = reader.endpoint.space_inventories(room.space).await.unwrap();
+        assert!(held.declarations.iter().any(|(_, d)| {
+            d.statement.device == room.bob.device && d.statement.persists_plaintext_to_disk
+        }));
+    }
     client.close().await;
     room.close().await;
 }
@@ -506,10 +495,9 @@ async fn a_right_that_had_ended_when_the_server_took_the_request_starts_no_work(
     room.close().await;
 }
 
-/// Whatever Bob makes of a message goes out at once though his clock is behind the server's, and
-/// ends when the message does (PRD §3.9, §6.7, §8.8): a reply with a quote, a summary, a
-/// copy for another space. Two minutes is more than two clocks may differ by, but nothing made of a
-/// message is older than the message for it.
+/// A quoted reply and a summary go out and end with their source even when Bob's
+/// clock is behind (§3.9, §6.7, §8.8). He can also prepare a cross-post. The approved
+/// export and its destination deadline are exercised in derivations.rs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_is_made_of_a_message_goes_out_though_the_clock_is_behind() {
     let room = Room::open(9_891).await;
@@ -588,8 +576,12 @@ async fn what_is_made_of_a_message_goes_out_though_the_clock_is_behind() {
             let made = bob.sent_ref(made).await.unwrap();
             room.level().await;
             // It ends with the message, by the server's time, to the millisecond.
-            let ends = room.ends(message).await;
-            assert_eq!(room.ends(made).await, ends, "{behind} ms behind");
+            let ends = room.broker.ends(message).await.unwrap();
+            assert_eq!(
+                room.broker.ends(made).await.unwrap(),
+                ends,
+                "{behind} ms behind"
+            );
         }
 
         let sent = bob.send(words(from, there, "for the others"));

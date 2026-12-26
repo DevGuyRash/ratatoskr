@@ -301,6 +301,51 @@ impl AuditStore {
     }
 }
 
+/// Record observations outside the two replay streams. Stable source identities
+/// deduplicate lost responses without advancing either collection cursor.
+pub(crate) async fn observed<P, J>(
+    shared: &crate::context::Shared<P, J>,
+    space: rtk_types::SpaceId,
+    generation: Generation,
+    observations: Vec<([u8; 32], AuditEvent)>,
+) -> BrokerResult<()> {
+    if observations.is_empty() {
+        return Ok(());
+    }
+    let audit = shared.audit.clone();
+    let keys = shared.keys.clone();
+    let events: Vec<_> = observations
+        .into_iter()
+        .map(|(source, event)| SourceEvent {
+            source,
+            event,
+            generation,
+        })
+        .collect();
+    crate::space::run_compute(shared, move || {
+        audit.append_page(Scope::Space(space), &events, None, keys.signing())
+    })
+    .await
+}
+
+fn wake_denied(
+    target: rtk_types::MessageRef,
+    sender: rtk_types::DeviceId,
+    at: rtk_types::Timestamp,
+    generation: Generation,
+) -> BrokerResult<SourceEvent> {
+    Ok(SourceEvent {
+        source: rtk_proto::tagged_digest("ratatoskr.audit.wake-denied", &target)?,
+        event: AuditEvent {
+            kind: rtk_retention::audit::AuditKind::WakeDenied,
+            subject: rtk_retention::audit::AuditSubject::Message(target),
+            actor: Some(sender),
+            at,
+        },
+        generation,
+    })
+}
+
 async fn commit_page<P, J>(
     shared: &std::sync::Arc<crate::context::Shared<P, J>>,
     scope: Scope,
@@ -385,6 +430,18 @@ where
                                 },
                                 generation: entry.generation(),
                             });
+                            if data
+                                .delivery
+                                .as_ref()
+                                .is_some_and(|history| history.wake_denied)
+                            {
+                                events.push(wake_denied(
+                                    proof.1.statement.message_ref(),
+                                    proof.0.statement.signed_header.statement.sender_device,
+                                    proof.1.statement.delivered_at,
+                                    entry.generation(),
+                                )?);
+                            }
                         }
                         (
                             K::Burned,
@@ -399,7 +456,7 @@ where
                         (K::RoleChanged, S::Space(space))
                     }
                     rtk_proto::AuthorityEvent::PolicyGeneration { space, .. } => {
-                        (K::RoleChanged, S::Space(space))
+                        (K::PolicyChanged, S::Space(space))
                     }
                     rtk_proto::AuthorityEvent::ControllerSetChange(statement)
                     | rtk_proto::AuthorityEvent::ControllerVeto(statement) => (
@@ -508,6 +565,11 @@ where
                     );
                     let message = crate::wire::LogRecord::decode(&item.ciphertext)?;
                     if let Some(sender) = message.sender() {
+                        let target = rtk_types::MessageRef {
+                            space,
+                            seq: item.seq,
+                            header_digest: message.digest()?,
+                        };
                         events.push(SourceEvent {
                             source: rtk_proto::tagged_digest(
                                 "ratatoskr.audit.sent",
@@ -515,16 +577,20 @@ where
                             )?,
                             event: AuditEvent {
                                 kind: K::Sent,
-                                subject: S::Message(rtk_types::MessageRef {
-                                    space,
-                                    seq: item.seq,
-                                    header_digest: message.digest()?,
-                                }),
+                                subject: S::Message(target),
                                 actor: Some(sender),
                                 at: message.accepted_at(),
                             },
                             generation: item.generation,
                         });
+                        if message.wake_denied() {
+                            events.push(wake_denied(
+                                target,
+                                sender,
+                                message.accepted_at(),
+                                item.generation,
+                            )?);
+                        }
                     }
                 }
                 commit_page(shared, scope, events, Stream::Messages, from.0).await?;

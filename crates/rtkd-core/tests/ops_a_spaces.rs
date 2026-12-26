@@ -53,11 +53,67 @@ async fn templates_spaces_and_supported_creation_round_trip_and_survive_restart(
         .into_iter()
         .collect()
     );
-    let second = completed(daemon.call::<SpaceCreate>(&solo()).await);
+    let mut edited = solo();
+    let mut expected = rtk_policy::SpaceTemplate::Solo.policy();
+    expected.notify_allowed = false;
+    expected.history_none = true;
+    edited.policy = Some(expected.clone());
+    // The explicit group history wins over the policy field.
+    edited.history_policy = HistoryPolicy::ReShare;
+    expected.history_none = false;
+    let preview = completed(
+        daemon
+            .call::<Preflight>(&PreflightRequest {
+                action: PreflightAction::Space(edited.clone()),
+                cached_only: true,
+            })
+            .await,
+    );
+    assert_eq!(preview.template_policy.as_ref(), Some(&expected));
+    let mut ready = preview.space_creation.unwrap();
+    assert_eq!(ready.policy.as_ref(), Some(&expected));
+    assert_eq!(
+        ready.retention.unwrap().floor(),
+        rtk_types::DurationMs::ZERO
+    );
+    assert_eq!(
+        ready.kt_max_staleness,
+        Some(rtk_types::defaults::KT_MAX_STALENESS)
+    );
+    assert_eq!(ready.verified_within, Some(VerifiedWithinPolicy::ByLabel));
+    assert_eq!(
+        completed(daemon.call::<SpaceList>(&page(None, 10)).await)
+            .items
+            .len(),
+        1
+    );
+    // Feed the resolved document back through the other preview entry point after editing.
+    ready.policy.as_mut().unwrap().webhooks_allowed = false;
+    expected.webhooks_allowed = false;
+    let revised = completed(
+        daemon
+            .call::<Preflight>(&PreflightRequest {
+                action: PreflightAction::Template(TemplateApplyRequest { create: ready }),
+                cached_only: true,
+            })
+            .await,
+    );
+    assert_eq!(revised.template_policy.as_ref(), Some(&expected));
+    let second = completed(
+        daemon
+            .call::<SpaceCreate>(&revised.space_creation.unwrap())
+            .await,
+    );
+    assert_eq!(second.template_policy, Some(expected));
+    assert_eq!(second.label, revised.label);
     let third = completed(
         daemon
             .call::<TemplateApply>(&TemplateApplyRequest { create: solo() })
             .await,
+    );
+    assert_eq!(
+        third.template_policy,
+        Some(rtk_policy::SpaceTemplate::Solo.policy())
     );
     assert_ne!(up.solo.space, second.space);
     assert_ne!(second.space, third.space);
@@ -181,6 +237,17 @@ async fn bad_cursors_and_unrepresentable_space_options_are_refused_without_mutat
     );
     let mut apply = solo();
     apply.required_capabilities = vec!["rtk.cap.unsupported-space-option/1".parse().unwrap()];
+    outcome(
+        daemon
+            .call::<Preflight>(&PreflightRequest {
+                action: PreflightAction::Space(apply.clone()),
+                cached_only: true,
+            })
+            .await,
+        Outcome::UnsupportedRequirement {
+            id: "rtk.cap.unsupported-space-option/1".parse().unwrap(),
+        },
+    );
     outcome(
         daemon
             .call::<TemplateApply>(&TemplateApplyRequest { create: apply })

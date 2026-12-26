@@ -130,7 +130,7 @@ impl Fixtures {
 }
 #[derive(Default)]
 pub(super) struct External {
-    calls: Vec<ExtKey>,
+    pub(super) calls: Vec<ExtKey>,
     pub(super) effects: Vec<ExtKey>,
 }
 impl External {

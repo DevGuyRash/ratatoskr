@@ -71,6 +71,9 @@ pub struct InboxEntry {
     pub mentioned: bool,
     /// A verified reply to this principal's message (§6.7).
     pub replied_to: bool,
+    /// Bundle transport cannot wake, including after a hold or an explicit read (§5.1).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bundled: bool,
 }
 
 /// A message cleared for injection: the typestate value, framed with its provenance. Text is
@@ -105,20 +108,30 @@ pub(crate) fn inbox_entry(tx: &Tx<'_>, message: MessageRef) -> Result<Option<Inb
     tx.get(kind::INBOX, &seq_key(message.space, message.seq))
 }
 
+pub(crate) const PRIORITY: &str = "inbox-priority";
+
 /// Store an inbox entry; pending entries are indexed, so picking the next dispatch never reads
 /// the settled history.
 pub(crate) fn store_entry(tx: &Tx<'_>, entry: &InboxEntry) -> Result<()> {
+    let priority = entry.state == InboxState::Pending
+        && receive::message(tx, entry.message.space, entry.message.seq)?
+            .is_some_and(|held| held.annotation.statement.wake_granted >= WakeLevel::Urgent);
+    index_entry(tx, entry, priority)
+}
+
+fn index_entry(tx: &Tx<'_>, entry: &InboxEntry, priority: bool) -> Result<()> {
     let key = seq_key(entry.message.space, entry.message.seq);
-    if entry.state == InboxState::Pending {
-        tx.put(kind::INBOX_PENDING, &key, &())?;
-    } else {
-        tx.delete(kind::INBOX_PENDING, &key)?;
+    // A grant orders candidates only. The dispatch gates still decide the actual level.
+    for (index, selected) in [(PRIORITY, priority), (kind::INBOX_PENDING, !priority)] {
+        // A retry or a released view claim can put a readable entry back in
+        // Pending. Only live delivery can put it in the automatic queue.
+        if selected && !entry.bundled && entry.state == InboxState::Pending {
+            tx.put(index, &key, &())?;
+        } else {
+            tx.delete(index, &key)?;
+        }
     }
-    tx.put(
-        kind::INBOX,
-        &seq_key(entry.message.space, entry.message.seq),
-        entry,
-    )
+    tx.put(kind::INBOX, &key, entry)
 }
 
 /// This endpoint's wake limits (§11.5): each sender and this recipient have a wake budget
@@ -159,7 +172,7 @@ pub(crate) struct WakeRuntime {
 impl WakeRuntime {
     pub(crate) fn new(limits: WakeLimits) -> Self {
         WakeRuntime {
-            ceiling: LOCAL_WAKE_CEILING,
+            ceiling: DEFAULT_WAKE_CEILING,
             endpoint: rtk_wake::EndpointWakeState::new(
                 rtk_wake::WakeBudget::new(limits.per_recipient, limits.window),
                 1 << 20,
@@ -208,6 +221,22 @@ fn never_wakes(kind: &Kind) -> bool {
     matches!(kind, Kind::Reaction | Kind::Progress)
 }
 
+/// §6.7. Coalesce one sender's replies to the same target for a minute. Across
+/// spaces, at most eight distinct badges per sender in that rolling minute.
+/// This ledger belongs to the endpoint, independent of wakes and model runs.
+fn reply_flag(ctx: &Ctx<'_>, sender: PrincipalId, target: MessageRef) -> Result<bool> {
+    const FLAGS: &str = "reply-flags";
+    let mut recent: Vec<(rtk_types::Timestamp, MessageRef)> =
+        ctx.tx.get(FLAGS, sender.as_bytes())?.unwrap_or_default();
+    recent.retain(|(at, _)| ctx.now.saturating_since(*at) < rtk_types::DurationMs::from_mins(1));
+    if recent.len() >= 8 || recent.iter().any(|(_, seen)| *seen == target) {
+        return Ok(false);
+    }
+    recent.push((ctx.now, target));
+    ctx.tx.put(FLAGS, sender.as_bytes(), &recent)?;
+    Ok(true)
+}
+
 /// Add a validated message to the inbox with its flags (§11.9): flags are computed here from
 /// the sealed body, spend no wake budget, and never involve the broker.
 ///
@@ -227,8 +256,9 @@ pub(crate) fn enqueue(
     record: &SpaceRecord,
     validated: &ValidatedMessage,
     sender: PrincipalId,
-    history_only: bool,
+    bundle_state: Option<InboxState>,
 ) -> Result<()> {
+    let history_only = bundle_state == Some(InboxState::HistoryOnly);
     let header = validated.header().statement.clone();
     if applied_only(&header.kind) && !announced(&validated.body().payload)
         || crate::reshare::announces(validated.body())?
@@ -256,7 +286,8 @@ pub(crate) fn enqueue(
                     sender,
                     Some(header.thread),
                 )?
-                .is_allow();
+                .is_allow()
+                && reply_flag(ctx, sender, target)?;
             if consented {
                 ctx.tx.put(
                     kind::REPLIED_TO,
@@ -268,7 +299,10 @@ pub(crate) fn enqueue(
         }
         _ => false,
     };
-    let state = if never_wakes(&header.kind) {
+    let bundled = bundle_state.is_some();
+    let state = if let Some(state) = bundle_state {
+        state
+    } else if never_wakes(&header.kind) {
         InboxState::InboxOnly
     } else {
         InboxState::Pending
@@ -284,11 +318,27 @@ pub(crate) fn enqueue(
     let copy = RecipientCopy::new(message, me, validated.annotation().statement.delivered_at);
     ctx.tx
         .put(kind::COPY, &seq_key(message.space, message.seq), &copy)?;
+    // Coalesce the inbox and unread view, preserving each sequenced report's own
+    // retention and receipt state. Late history cannot displace a newer report.
+    if let Payload::Progress(report) = &body.payload {
+        let key = crate::request::key(message.space, report.request);
+        if let Some(previous) = ctx.tx.get::<Seq>("latest-progress", &key)? {
+            if previous >= message.seq {
+                return Ok(());
+            }
+            ctx.tx
+                .delete(kind::INBOX, &seq_key(message.space, previous))?;
+            crate::activation::clear_unread(ctx.tx, message.space, previous)?;
+        }
+        ctx.tx.put("latest-progress", &key, &message.seq)?;
+    }
     if !history_only {
         crate::activation::mark_unread(ctx.tx, message)?;
-        crate::activation::arrived(ctx, &header, &validated.annotation().statement)?;
+        if !bundled {
+            crate::activation::arrived(ctx, &header, &validated.annotation().statement)?;
+        }
     }
-    store_entry(
+    index_entry(
         ctx.tx,
         &InboxEntry {
             message,
@@ -298,7 +348,9 @@ pub(crate) fn enqueue(
             state,
             mentioned,
             replied_to,
+            bundled,
         },
+        validated.annotation().statement.wake_granted >= WakeLevel::Urgent,
     )
 }
 
@@ -428,6 +480,11 @@ pub(crate) fn burn_entry(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> 
     crate::activation::clear_unread(ctx.tx, space, seq)?;
     crate::handling::activation_settled_at(ctx.tx, space, seq)?;
     if let Some(mut entry) = ctx.tx.get::<InboxEntry>(kind::INBOX, &key)? {
+        // A progress badge stands for live work only. Keep its signed history,
+        // not an empty placeholder in the coalesced inbox (§6.9).
+        if entry.kind == Kind::Progress {
+            return ctx.tx.delete(kind::INBOX, &key);
+        }
         if !matches!(entry.state, InboxState::Dispatched(_)) {
             entry.state = InboxState::BurnedBeforeDelivery;
         }
@@ -518,6 +575,12 @@ fn revalidate_at(
     message: MessageRef,
     executing: bool,
 ) -> Result<std::result::Result<ValidatedMessage, Outcome>> {
+    if let Err(outcome) = receive::verdict(crate::withdrawal::require_usable(
+        ctx.tx,
+        &record.group.required,
+    ))? {
+        return Ok(Err(outcome));
+    }
     let Some(held) = receive::message(ctx.tx, message.space, message.seq)? else {
         return Ok(Err(Outcome::NotFound));
     };
@@ -631,6 +694,21 @@ pub(crate) fn retention_gate(
     ctx: &Ctx<'_>,
     message: MessageRef,
 ) -> Result<std::result::Result<(), Outcome>> {
+    check_retention(ctx, message, false)
+}
+
+pub(crate) fn report_gate(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+) -> Result<std::result::Result<(), Outcome>> {
+    check_retention(ctx, message, true)
+}
+
+fn check_retention(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+    reporting: bool,
+) -> Result<std::result::Result<(), Outcome>> {
     let Some(held) = receive::message(ctx.tx, message.space, message.seq)? else {
         return Ok(Err(
             match facts::burn_notice(ctx.tx, message.space, message.seq)? {
@@ -647,7 +725,15 @@ pub(crate) fn retention_gate(
     }
     match held.status {
         MessageStatus::Burned => return Ok(Err(burned(ctx, &held)?)),
+        MessageStatus::Denied(_)
+            if reporting
+                && held.refused_at == Some(3)
+                && ctx.tx.exists(
+                    crate::reporting::EVIDENCE,
+                    &seq_key(message.space, message.seq),
+                )? => {}
         MessageStatus::Denied(_) | MessageStatus::Commit => return Ok(Err(Outcome::NotVisible)),
+        _ if reporting && !held.has_content() => return Ok(Err(Outcome::NotVisible)),
         _ => {}
     }
     if facts::burn_notice(ctx.tx, message.space, message.seq)?.is_some() {
@@ -679,10 +765,9 @@ pub(crate) fn retention_gate(
             rtk_types::BurnTrigger::AfterDuration { after } => {
                 Some(replaced_at.saturating_add(after))
             }
-            rtk_types::BurnTrigger::AfterAck => ctx.tx.get::<rtk_types::Timestamp>(
-                "register-replacement-ack",
-                &seq_key(replacement.space, replacement.seq),
-            )?,
+            rtk_types::BurnTrigger::AfterAck => {
+                crate::acknowledgment::load(ctx.tx, replacement)?.map(|ack| ack.at.min(ctx.now))
+            }
             _ => None,
         };
         if let Some(at) = due {
@@ -750,7 +835,7 @@ fn wake_ceiling(ctx: &Ctx<'_>, record: &SpaceRecord, sender: PrincipalId) -> Res
 }
 
 /// The endpoint's own policy ceiling for wakes.
-const LOCAL_WAKE_CEILING: WakeLevel = WakeLevel::Urgent;
+const DEFAULT_WAKE_CEILING: WakeLevel = WakeLevel::Urgent;
 
 enum Gate {
     Dispatch(Box<Dispatched>),
@@ -770,6 +855,9 @@ fn gate(
     part: u64,
     tier: Option<rtk_types::WakeTier>,
 ) -> Result<Gate> {
+    if entry.bundled && !explicit {
+        return Ok(Gate::Settled(InboxState::InboxOnly));
+    }
     if !explicit {
         if !crate::handling::dispatch_ready(ctx, entry.message)? {
             return Ok(Gate::Settled(InboxState::Pending));
@@ -888,7 +976,26 @@ fn gate(
     let request = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
     let rights = wake_rights(ctx, &record, entry.sender);
     let mut consent_ceiling = wake_ceiling(ctx, &record, entry.sender)?;
-    let local_ceiling = LOCAL_WAKE_CEILING.min(crate::quiet_hours::ceiling(ctx)?);
+    let interrupt = match &validated.body().payload {
+        Payload::Interrupt(payload) => Some(payload),
+        _ => None,
+    };
+    let mut local_ceiling = if entry.bundled {
+        WakeLevel::None
+    } else {
+        crate::quiet_hours::ceiling(ctx)?
+    };
+    // Reopening a settled copy under a looser policy must not start a new interrupt.
+    if interrupt.is_none()
+        || !matches!(
+            entry.state,
+            InboxState::Pending | InboxState::Dispatched(WakeLevel::Interrupt)
+        )
+        || tier == Some(rtk_types::WakeTier::C)
+        || !crate::ops::addressed(ctx.tx, &record, &header, me)?
+    {
+        local_ceiling = local_ceiling.min(WakeLevel::Urgent);
+    }
     // A role or group mention wakes no more than one member without `wake:multicast` (§6.8). The
     // one a sender names is that member; of several, only the one that holds the claim is woken.
     if header.wake_targets.len() > 1
@@ -912,7 +1019,7 @@ fn gate(
             consent_ceiling = WakeLevel::None;
         }
     }
-    let joined = if explicit {
+    let joined = if explicit || header.wake_requested == WakeLevel::Interrupt {
         None
     } else {
         crate::activation::joined(ctx.tx, message, handling_retry)?
@@ -971,7 +1078,7 @@ fn gate(
                 replied_to: entry.replied_to,
             },
             now: ctx.now,
-            interrupt_deadline: ctx.now.saturating_add(rtk_types::DurationMs::from_secs(30)),
+            interrupt_deadline: interrupt.map_or(ctx.now, |payload| payload.deadline),
             // Replays within a day are refused here; older ones find their inbox entry settled.
             expires_at: ctx.now.saturating_add(rtk_types::DurationMs::from_days(1)),
         },
@@ -1144,6 +1251,11 @@ fn gate(
     if header.kind == Kind::Request && !explicit && !crate::handling::begin(ctx, message)? {
         return Ok(Gate::Settled(InboxState::Pending));
     }
+    if level == WakeLevel::Interrupt
+        && let Some(payload) = interrupt
+    {
+        crate::safety::start_interrupt(ctx, message, payload)?;
+    }
     let gates = match &joined {
         Some(covering) => GatesPassed::attest_joined(&validated, level, covering),
         None => GatesPassed::attest(&validated, level),
@@ -1183,8 +1295,8 @@ fn gate(
 }
 
 /// Queue a receipt for the broker.
-pub(crate) fn queue_receipt(ctx: &mut Ctx<'_>, receipt: Signed<rtk_proto::Receipt>) -> Result<()> {
-    let id = ctx.random::<16>();
+pub(crate) fn queue_receipt(ctx: &Ctx<'_>, receipt: Signed<rtk_proto::Receipt>) -> Result<()> {
+    let id = rtk_proto::tagged_digest("ratatoskr.sdk.receipt-out", &receipt)?;
     crate::activation::keep_receipt(ctx.tx, &receipt)?;
     ctx.tx.put(kind::RECEIPT_OUT, &id, &receipt)
 }
@@ -1218,7 +1330,7 @@ pub(crate) enum Pass {
     /// No pending entry is left behind `after`.
     Exhausted,
     /// The pass gated its batch; the next continues behind `after`.
-    More(Vec<u8>),
+    More((&'static str, Vec<u8>)),
 }
 
 /// One bounded pass for the next dispatchable message, settling the pending entries the gates
@@ -1227,18 +1339,24 @@ pub(crate) enum Pass {
 /// the entries of a space whose automation is paused, the whole space at once.
 pub(crate) fn next(
     ctx: &mut Ctx<'_>,
-    mut after: Option<Vec<u8>>,
+    cursor: Option<(&'static str, Vec<u8>)>,
     tier: Option<rtk_types::WakeTier>,
 ) -> Result<Pass> {
     crate::recovery_evidence::require_ready(ctx)?;
     crate::withdrawal::require_mandatory(ctx.tx)?;
     crate::handling::flush_closures(ctx)?;
     let mut gated = 0;
+    let (mut index, mut after) = cursor.map_or((PRIORITY, None), |(lane, key)| (lane, Some(key)));
     loop {
         let page: Vec<(Vec<u8>, ())> =
             ctx.tx
-                .scan_after(kind::INBOX_PENDING, &[], after.as_deref(), DISPATCH_BATCH)?;
+                .scan_after(index, &[], after.as_deref(), DISPATCH_BATCH)?;
         if page.is_empty() {
+            if index == PRIORITY {
+                index = kind::INBOX_PENDING;
+                after = None;
+                continue;
+            }
             return Ok(Pass::Exhausted);
         }
         for (key, ()) in page {
@@ -1248,7 +1366,7 @@ pub(crate) fn next(
             }
             after = Some(key.clone());
             let Some(mut entry) = ctx.tx.get::<InboxEntry>(kind::INBOX, &key)? else {
-                ctx.tx.delete(kind::INBOX_PENDING, &key)?;
+                ctx.tx.delete(index, &key)?;
                 continue;
             };
             if entry.state != InboxState::Pending {
@@ -1303,7 +1421,7 @@ pub(crate) fn next(
             }
             gated += 1;
             if gated >= DISPATCH_BATCH {
-                return Ok(Pass::More(key));
+                return Ok(Pass::More((index, key)));
             }
         }
     }
@@ -1558,7 +1676,6 @@ impl Endpoint {
                     }
                 }
             }
-            ctx.tx.put("register-replacement-ack", &key, &ctx.now)?;
             crate::activation::clear_unread(ctx.tx, message.space, message.seq)?;
             queue_receipt(ctx, receipt)
         })

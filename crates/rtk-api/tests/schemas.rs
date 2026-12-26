@@ -98,12 +98,17 @@ fn every_operation_has_the_same_http_mcp_and_json_contract() {
         api["paths"].as_object().unwrap().len(),
         operations().len() + 1
     );
-    assert_eq!(tools.len(), operations().len());
+    assert_eq!(tools.len() + 1, operations().len());
+    assert!(rtk_api::operation_for_tool("rehearse").is_err());
     let mut names = BTreeSet::new();
-    for (spec, tool) in operations().iter().zip(tools) {
-        assert_eq!(rtk_api::operation_for_tool(&tool.name).unwrap().id, spec.id);
-        assert!(names.insert(tool.name));
-        assert_eq!(tool.input_schema, spec.request_schema());
+    for spec in operations() {
+        if spec.id != rtk_api::OperationId::Rehearse {
+            let tool = tools.iter().find(|t| t.name == spec.mcp_name()).unwrap();
+            assert_eq!(rtk_api::operation_for_tool(&tool.name).unwrap().id, spec.id);
+            assert!(names.insert(tool.name.clone()));
+            assert_eq!(tool.input_schema, spec.request_schema());
+            jsonschema::validator_for(&tool.input_schema).unwrap();
+        }
         let route = &api["paths"][spec.path()]["post"];
         assert_eq!(route["operationId"], spec.id.as_str());
         assert_eq!(route["x-rtk-json-capability"], json!(spec.schema_id()));
@@ -113,7 +118,6 @@ fn every_operation_has_the_same_http_mcp_and_json_contract() {
             "application/json"
         };
         assert!(route["responses"]["200"]["content"].get(mime).is_some());
-        jsonschema::validator_for(&tool.input_schema).unwrap();
         let validator = jsonschema::validator_for(&spec.response_schema()).unwrap();
         // Every documented refusal must be representable on every surface.
         for outcome in rtk_api::outcomes::samples()
@@ -307,9 +311,7 @@ fn schema_names_artifacts_and_hints_are_meaningful() {
     );
     for tool in mcp_tools() {
         let spec = rtk_api::operation_for_tool(&tool.name).unwrap();
-        if spec.allows(&Outcome::ViewConsumedUnconfirmed)
-            || spec.id == rtk_api::OperationId::Rehearse
-        {
+        if spec.allows(&Outcome::ViewConsumedUnconfirmed) {
             assert!(!tool.annotations.read_only_hint, "{}", spec.id);
         }
     }
@@ -359,13 +361,15 @@ fn independent_request_corpus_agrees_with_serde_http_and_mcp() {
         let envelope = serde_json::to_vec(&request).unwrap();
         assert_eq!(rtk_api::Request::from_json(&envelope).unwrap(), request);
         let canonical: Value = serde_json::from_slice(&request.arguments_json().unwrap()).unwrap();
-        let tool = tools.iter().find(|t| t.name == spec.mcp_name()).unwrap();
-        assert!(
-            jsonschema::validator_for(&tool.input_schema)
-                .unwrap()
-                .is_valid(&canonical),
-            "MCP {id}: {canonical}"
-        );
+        if spec.id != rtk_api::OperationId::Rehearse {
+            let tool = tools.iter().find(|t| t.name == spec.mcp_name()).unwrap();
+            assert!(
+                jsonschema::validator_for(&tool.input_schema)
+                    .unwrap()
+                    .is_valid(&canonical),
+                "MCP {id}: {canonical}"
+            );
+        }
         let mut http = api["paths"][spec.path()]["post"]["requestBody"]["content"]["application/json"]["schema"].clone();
         http["components"] = api["components"].clone();
         assert!(

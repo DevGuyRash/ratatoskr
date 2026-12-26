@@ -79,6 +79,25 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
     })
     .await;
 
+    let recipient = bob
+        .endpoint
+        .accept_reports(
+            false,
+            DurationMs::from_mins(30),
+            pki.now().saturating_add(DurationMs::from_hours(1)),
+        )
+        .await
+        .unwrap();
+    let declaration = alice
+        .endpoint
+        .declare_reporting(rtk_sdk::ReportingPolicy {
+            space,
+            recipient: Some(recipient),
+        })
+        .await
+        .unwrap();
+    a.wait_accepted(declaration, WAIT).await.unwrap();
+
     // Header says text; the sealed body is a typed request (T-HON-2).
     let request = RequestId::from_bytes([3; 16]);
     let header = PublicHeader {
@@ -154,6 +173,16 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
         ));
     }
 
+    let lie = message;
+    assert!(matches!(
+        alice.endpoint.body(lie).await,
+        Err(SdkError::Outcome(Outcome::NotVisible))
+    ));
+    assert_eq!(
+        alice.endpoint.preservable(lie).await.unwrap(),
+        Some(bob.principal)
+    );
+
     // T-HON-1: a request whose registry `op_class` is `act` under a header saying `inform`.
     let request = RequestId::from_bytes([4; 16]);
     let header = PublicHeader {
@@ -205,6 +234,11 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
                 .is_none()
         );
     }
+    let class_lie = message;
+    assert_eq!(
+        alice.endpoint.preservable(class_lie).await.unwrap(),
+        Some(bob.principal)
+    );
     // Sender-authenticated source lineage may lower trust or tighten read limits,
     // never erase inherited sources or raise their provenance (§14.8, §8.8).
     let mut compose = Compose::new(
@@ -560,6 +594,86 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
             );
         }
     }
+    // §9.4: the moderator can verify the very mismatch refused at step 3.
+    alice
+        .endpoint
+        .verify_client_release(
+            common::release::trust(),
+            common::release::update(3, pki.now(), &[1, 2]),
+            0,
+        )
+        .await
+        .unwrap();
+    let plan = rtk_sdk::ReportPlan {
+        source: lie,
+        preserve: false,
+    };
+    let system = alice.endpoint.report_system(plan.clone()).await.unwrap();
+    let lifetime = DurationMs::from_mins(10);
+    let capability = alice
+        .endpoint
+        .request_capability(space, rtk_sdk::REPORT_OPERATION.into(), lifetime)
+        .await
+        .unwrap();
+    let (id, request) = alice
+        .endpoint
+        .request(rtk_sdk::RequestSpec {
+            space,
+            thread: info.main_thread,
+            op: rtk_sdk::REPORT_OPERATION.into(),
+            args: rtk_codec::to_vec(&plan).unwrap(),
+            capability,
+            deadline: pki.now().saturating_add(lifetime),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::None,
+            wake_targets: BTreeSet::new(),
+        })
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let runner = rtk_sdk::EffectRunner::new(alice.endpoint.clone());
+    runner
+        .claim(&a, space, request, Generation(1))
+        .await
+        .unwrap();
+    let rtk_sdk::EffectOutcome::Done { response, .. } =
+        runner.run(&a, space, request, &system).await.unwrap()
+    else {
+        panic!("report was refused");
+    };
+    let draft = rtk_sdk::ReportDraft {
+        reason: "request labeled as text".into(),
+        reported: vec![rtk_codec::from_slice(&response.body).unwrap()],
+        context: vec![],
+    };
+    let id = alice
+        .endpoint
+        .send_report_packets(
+            space,
+            bob.principal,
+            draft,
+            RequestId::from_bytes([77; 16]),
+            [78; 32],
+        )
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    let reference = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let report = bob.endpoint.read_report(reference).await.unwrap();
+    let verified = report.items[0].verified.as_ref().unwrap();
+    assert_eq!(verified.entry.message, lie);
+    assert_eq!(verified.sender_device, raw.device);
+    assert_eq!(verified.entry.kind, Kind::Text);
+    assert!(
+        matches!(&verified.body.as_ref().unwrap().payload, Payload::Request(r) if r.op == "send")
+    );
+    alice.endpoint.burn_local(class_lie).await.unwrap();
+    assert_eq!(alice.endpoint.preservable(class_lie).await.unwrap(), None);
     a.close().await;
     b.close().await;
 }

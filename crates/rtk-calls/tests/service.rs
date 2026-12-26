@@ -13,7 +13,7 @@ use rtk_calls::{
     service::Access,
 };
 use rtk_crypto::SeededRng;
-use rtk_types::{HasOutcome, Outcome};
+use rtk_types::{DeviceId, HasOutcome, Outcome};
 use std::{net::SocketAddr, path::Path, time::Duration};
 
 const FORWARDER: &str = env!("CARGO_BIN_EXE_rtk-forwarder");
@@ -102,13 +102,11 @@ async fn participant(
     media
 }
 
-#[tokio::test]
-async fn a_granted_daemon_has_its_call_forwarded_by_somebody_else() {
-    let service = start(None);
-    let access = access(&service, "alice");
-    let mut fixture = CallFixture::new();
-    let mut forwarder = connect(&access).await;
-    let address = bind(&mut forwarder).await.unwrap();
+async fn start_call(
+    fixture: &mut CallFixture,
+    forwarder: &mut Component,
+) -> (Component, Component) {
+    let address = bind(forwarder).await.unwrap();
     assert!(address.ip().is_loopback() && address.port() != 9);
     forwarder
         .control(Control::StartForwarder {
@@ -117,9 +115,12 @@ async fn a_granted_daemon_has_its_call_forwarded_by_somebody_else() {
         })
         .await
         .unwrap();
-    let mut speaker = participant(&mut fixture, &mut forwarder, address, 0).await;
-    let mut listener = participant(&mut fixture, &mut forwarder, address, 1).await;
-    let sender = fixture.devices[0].certificate.device;
+    let speaker = participant(fixture, forwarder, address, 0).await;
+    let listener = participant(fixture, forwarder, address, 1).await;
+    (speaker, listener)
+}
+
+async fn hear_tone(speaker: &mut Component, listener: &mut Component, sender: DeviceId) {
     // 200 Hz, a whole number of cycles in one frame.
     let sample = |i| 10_000.0 * (std::f64::consts::TAU * f64::from(i) / 240.0).sin();
     let tone = (0..SAMPLES_PER_FRAME as u32).map(|i| sample(i) as i16);
@@ -132,10 +133,9 @@ async fn a_granted_daemon_has_its_call_forwarded_by_somebody_else() {
             else {
                 panic!("playback");
             };
-            if frames
-                .iter()
-                .any(|f| f.sender == sender && f.pcm.samples().iter().any(|s| s.abs() > 500))
-            {
+            if frames.iter().any(|f| {
+                f.sender == sender && f.pcm.samples().iter().any(|s| s.unsigned_abs() > 500)
+            }) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -143,6 +143,17 @@ async fn a_granted_daemon_has_its_call_forwarded_by_somebody_else() {
     })
     .await
     .expect("the listener hears the speaker through somebody else's forwarder");
+}
+
+#[tokio::test]
+async fn a_granted_daemon_has_its_call_forwarded_by_somebody_else() {
+    let service = start(None);
+    let access = access(&service, "alice");
+    let mut fixture = CallFixture::new();
+    let mut forwarder = connect(&access).await;
+    let (mut speaker, mut listener) = start_call(&mut fixture, &mut forwarder).await;
+    let sender = fixture.devices[0].certificate.device;
+    hear_tone(&mut speaker, &mut listener, sender).await;
     assert!(stats(&mut forwarder).await.forwarded > 0);
 
     // It neither gets a key nor audio, and it records nothing.
@@ -194,11 +205,28 @@ async fn only_a_grant_in_force_admits_a_daemon() {
     let refused = Component::connect(&Access::parse(&words.join(" ")).unwrap()).await;
     assert_eq!(refused.err().unwrap().outcome(), Outcome::TargetUnavailable);
 
+    let mut fixture = CallFixture::new();
+    let (mut first, mut second) = start_call(&mut fixture, &mut running).await;
+    hear_tone(
+        &mut first,
+        &mut second,
+        fixture.devices[0].certificate.device,
+    )
+    .await;
     service.command("revoke", "alice").unwrap();
     let refused = Component::connect(&alice).await.err().unwrap();
     assert_eq!(refused.outcome(), Outcome::PolicyDenied);
     // Her running call goes on, and Bob's grant is his own.
-    stats(&mut running).await;
+    // Only the first participant sent a tone before revocation. A tone from
+    // the second cannot be leftover audio from before the grant was revoked.
+    hear_tone(
+        &mut second,
+        &mut first,
+        fixture.devices[1].certificate.device,
+    )
+    .await;
+    first.stop().await.unwrap();
+    second.stop().await.unwrap();
     running.stop().await.unwrap();
     connect(&bob).await.stop().await.unwrap();
 }

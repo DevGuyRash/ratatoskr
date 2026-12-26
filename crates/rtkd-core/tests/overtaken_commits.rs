@@ -1004,6 +1004,7 @@ async fn a_change_that_is_finished_later_yields_to_a_newer_one_and_to_a_refusal(
 /// second in, and the recovery succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_device_that_is_out_already_does_not_stop_the_recovery() {
+    let _serial = FAILPOINTS.lock().await;
     let lost = Lost::new().await;
     let (f, alice) = (&lost.f, lost.alice());
     let gone = DeviceRequest {

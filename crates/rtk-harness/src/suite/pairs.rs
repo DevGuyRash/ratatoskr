@@ -460,7 +460,7 @@ pub(super) fn dispatch(
                 violations.insert("PC-70");
                 None
             }
-            "store.postgres.fenced" => {
+            "store.postgres.fenced" | rtk_types::capabilities::STORE_E1 => {
                 facts.e1_claim = true;
                 facts.replicated_store = true;
                 violations.insert("PC-19");

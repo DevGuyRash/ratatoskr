@@ -13,6 +13,7 @@ async fn local_threads_page_follow_unfollow_and_persist() {
     let first = completed(
         daemon
             .call::<ThreadCreate>(&ThreadCreateRequest {
+                default_burn: None,
                 space,
                 title: "plan".into(),
                 retention: None,
@@ -22,6 +23,7 @@ async fn local_threads_page_follow_unfollow_and_persist() {
     let second = completed(
         daemon
             .call::<ThreadCreate>(&ThreadCreateRequest {
+                default_burn: None,
                 space,
                 title: "evidence".into(),
                 retention: None,
@@ -99,6 +101,7 @@ async fn local_threads_page_follow_unfollow_and_persist() {
     let retained = completed(
         daemon
             .call::<ThreadCreate>(&ThreadCreateRequest {
+                default_burn: None,
                 space,
                 title: "override".into(),
                 retention: Some(Default::default()),

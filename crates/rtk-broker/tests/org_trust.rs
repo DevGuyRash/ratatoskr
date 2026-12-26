@@ -35,6 +35,7 @@ on_both! {
     a_busy_authority_ends_no_session => busy_authority;
     who_lost_their_standing_goes_though_a_journal_is_away => standing_apart;
     the_authority_is_handed_every_change_of_a_journal => handed_over;
+    a_failed_expulsion_does_not_block_later_pages_after_restart => later_pages;
     whoever_the_authority_revoked_is_put_out_once => put_out;
 }
 
@@ -469,6 +470,7 @@ struct Beside {
     /// Nobody has standing any more, and what takes a journal gets no answer.
     gone: AtomicBool,
     stuck: AtomicBool,
+    failing: Mutex<Option<(PrincipalId, usize)>>,
     /// How far it read the journals of the principals it enrolled, and what they held.
     journals: Mutex<BTreeMap<PrincipalId, (u64, Vec<AuthorityEvent>)>>,
     /// Whom it revoked, with what it says of them.
@@ -520,6 +522,14 @@ impl rtk_broker::DeviceCodeService for Beside {
         principal: PrincipalId,
         page: rtk_broker::JournalPage,
     ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<Option<rtk_broker::Followed>>> {
+        if let Some((failed, attempts)) = self.failing.lock().unwrap().as_mut()
+            && *failed == principal
+        {
+            *attempts += 1;
+            return Box::pin(async {
+                Err(rtk_broker::BrokerError::refused(Outcome::TargetUnavailable))
+            });
+        }
         let revoked = self.revoked.lock().unwrap().clone();
         let authority = self.authority.lock().unwrap().clone();
         let news = revoked
@@ -555,9 +565,16 @@ impl rtk_broker::DeviceCodeService for Beside {
         if self.stuck.load(Ordering::SeqCst) {
             return Box::pin(std::future::pending());
         }
+        let mut start = 0;
+        if let Some((failed, _)) = *self.failing.lock().unwrap() {
+            if from == 0 {
+                return Box::pin(async move { Ok((128, vec![failed])) });
+            }
+            start = 128;
+        }
         let revoked = self.revoked.lock().unwrap();
         let answer = match &*revoked {
-            Some((entry, _)) if from == 0 => (1, vec![entry.principal]),
+            Some((entry, _)) if from == start => (start + 1, vec![entry.principal]),
             _ => (from, vec![]),
         };
         Box::pin(async move { Ok(answer) })
@@ -894,4 +911,57 @@ async fn put_out(env: Env) {
     assert_eq!(words(&mut other).await, 1);
     drop(other);
     stop.await;
+}
+
+/// §4.7: only the feed names these offline members. A new second page on each
+/// start makes a previously committed expulsion insufficient proof of progress.
+async fn later_pages(env: Env) {
+    let beside = Arc::new(Beside::default());
+    let authority = env.org.anchor.authorities[0].clone();
+    *beside.authority.lock().unwrap() = Some(authority.clone());
+    let failed = principal();
+    let observer = env.org.identity();
+    for _ in 0..2 {
+        *beside.failing.lock().unwrap() = Some((failed, 0));
+        let member = env.org.identity();
+        let principal = member.principal;
+        let record = IdentityRecord::Expulsion {
+            expulsion: env.org.sign_as_authority(rtk_identity::Expulsion {
+                principal,
+                org: env.org.id,
+                at: now(),
+            }),
+            authority: authority.clone(),
+        };
+        let expected = IdentityEvent::Record(record.clone())
+            .to_authority()
+            .unwrap();
+        let entry = kt_entry_of(principal, &member.credential, &[]);
+        *beside.revoked.lock().unwrap() = Some((entry, (member.credential, record)));
+        let (address, stop) = started_beside(&env, &beside).await;
+        let mut other = Client::connect(address, &env.ca, &observer).await;
+        tokio::time::timeout(std::time::Duration::from_secs(45), async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                if beside.failing.lock().unwrap().unwrap().1 < 2 {
+                    continue;
+                }
+                let read = IdentityLogRead {
+                    principal,
+                    after: 0,
+                    authority: Some(env.org.authority_access(principal, now())),
+                    space: None,
+                    org: None,
+                };
+                let log: IdentityLog = open_or_refusal(&other.call(&read).await).unwrap();
+                if log.entries.iter().any(|held| held.event == expected) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("first principal retried and second expulsion journaled");
+        drop(other);
+        stop.await;
+    }
 }

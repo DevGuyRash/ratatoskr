@@ -78,6 +78,17 @@ impl Default for Limits {
     }
 }
 impl Limits {
+    /// Broker SSE (§5) gets five minutes per stream, including setup. Preserve
+    /// the ordinary connection budget and body caps. Apply before dialing so
+    /// the socket and HTTP driver share the same non-renewable deadline.
+    pub fn event_stream(self) -> Self {
+        Self {
+            absolute: DurationMs::from_secs(300),
+            connect_tls: self.connect_tls.min(self.absolute),
+            ..self
+        }
+    }
+
     /// PRD §25 C1: apply deployment time and size choices at the connection boundary.
     pub fn webhook_with_defaults(settings: &OperationalDefaults) -> Result<Self> {
         settings.validate().map_err(|outcome| match outcome {

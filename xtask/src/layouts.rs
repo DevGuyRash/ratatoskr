@@ -7,7 +7,7 @@
 //! that no record of the release can meet is listed with its reason in `xtask/layout-changes.toml`.
 //!
 //! It reads declarations. It does not see encodings written by hand or by a macro, what a type
-//! alias or a foreign type stands for, or SQL tables.
+//! alias or a foreign type stands for, the bodies of default or omission functions, or SQL tables.
 
 use crate::sans_io::test_only;
 use std::collections::BTreeMap;
@@ -52,8 +52,8 @@ struct Field {
     form: String,
     /// It is read when it is absent.
     defaulted: bool,
-    /// It is left out while a condition holds.
-    omitted: bool,
+    /// The declared predicate is known to omit this type's default.
+    omits_default: bool,
 }
 
 /// One way in which an encoding is not the release's.
@@ -61,6 +61,7 @@ struct Field {
 pub struct Change {
     /// The type, variant or field, as `xtask/layout-changes.toml` names it.
     pub at: String,
+    file: String,
     pub what: String,
 }
 
@@ -137,7 +138,15 @@ impl Layouts {
                 Some(new) => old.compare(new, &at, &mut changes),
                 None => changes.push(Change {
                     at,
-                    what: "is gone or has another name; what it wrote may be stored".into(),
+                    file: old.file.replace('\\', "/"),
+                    what: format!(
+                        "removed type {}",
+                        old.parts
+                            .iter()
+                            .map(|(name, part)| join(name, &part.shape()))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
                 }),
             }
         }
@@ -151,11 +160,20 @@ impl Layout {
     }
 
     fn compare(&self, new: &Self, at: &str, changes: &mut Vec<Change>) {
-        let mut push = |at: String, what: String| changes.push(Change { at, what });
+        let mut push = |at: String, what: String| {
+            changes.push(Change {
+                at,
+                file: self.file.replace('\\', "/"),
+                what,
+            })
+        };
         if self.form != new.form || self.is_enum != new.is_enum {
             push(
                 at.into(),
-                format!("is encoded as `{}`, not `{}`", new.form, self.form),
+                format!(
+                    "enum={} {} -> enum={} {}",
+                    self.is_enum, self.form, new.is_enum, new.form
+                ),
             );
         }
         for (variant, old) in &self.parts {
@@ -165,26 +183,19 @@ impl Layout {
                 format!("{at}::{variant}")
             };
             let Some(now) = new.parts.get(variant) else {
-                push(at, "is gone".into());
+                push(at, format!("removed variant {}", old.shape()));
                 continue;
             };
             if old.form != now.form {
-                push(
-                    at.clone(),
-                    format!("holds `{}`, not `{}`", now.form, old.form),
-                );
+                push(at.clone(), format!("{} -> {}", old.shape(), now.shape()));
                 continue;
             }
             for (name, field) in &old.fields {
                 match now.fields.get(name) {
-                    None => push(format!("{at}.{name}"), "is gone".into()),
+                    None => push(format!("{at}.{name}"), format!("removed {}", field.form)),
                     Some(now) if now.form != field.form => push(
                         format!("{at}.{name}"),
-                        format!("is `{}`, not `{}`", now.form, field.form),
-                    ),
-                    Some(now) if now.omitted != field.omitted => push(
-                        format!("{at}.{name}"),
-                        "is left out of the encoding in other cases than before".into(),
+                        format!("{} -> {}", field.form, now.form),
                     ),
                     Some(_) => {}
                 }
@@ -193,13 +204,13 @@ impl Layout {
                 if old.fields.contains_key(name) {
                     continue;
                 }
-                if (new.writes && !field.omitted) || (new.reads && !field.defaulted) {
+                if (new.writes && !field.omits_default) || (new.reads && !field.defaulted) {
                     push(
                         format!("{at}.{name}"),
-                        "joined the type, so records from before it cannot be read; write \
-                         #[serde(default, skip_serializing_if = \"…\")] on it, with a condition \
-                         that holds for its default"
-                            .into(),
+                        format!(
+                            "added {} without a known default and omission pair",
+                            field.form
+                        ),
                     );
                 }
             }
@@ -308,6 +319,18 @@ impl<'ast> Visit<'ast> for Reader<'_> {
 }
 
 impl Part {
+    fn shape(&self) -> String {
+        if self.fields.is_empty() {
+            return self.form.clone();
+        }
+        let fields = self
+            .fields
+            .iter()
+            .map(|(name, field)| format!("{name}: {}", field.form))
+            .collect::<Vec<_>>();
+        format!("{} {{ {} }}", self.form, fields.join(", "))
+    }
+
     fn of(fields: &Fields, defaulted: bool) -> Self {
         let mut part = Self {
             form: "named".into(),
@@ -328,7 +351,8 @@ impl Part {
                             defaulted: defaulted
                                 || serde.defaulted
                                 || (form.starts_with("Option<") && !serde.by_function),
-                            omitted: serde.omitted,
+                            omits_default: serde.omits_default(&form)
+                                && (!defaulted || serde.defaulted),
                             form: join(&form, &serde.form),
                         },
                     );
@@ -355,12 +379,28 @@ impl Part {
 struct Serde {
     form: String,
     defaulted: bool,
-    omitted: bool,
+    predicate: Option<String>,
+    custom_default: bool,
     skipped: bool,
     by_function: bool,
 }
 
 impl Serde {
+    fn omits_default(&self, ty: &str) -> bool {
+        if self.custom_default {
+            return false;
+        }
+        match self.predicate.as_deref() {
+            Some("Option::is_none") => ty.starts_with("Option<"),
+            Some("Vec::is_empty") => ty.starts_with("Vec<"),
+            Some("BTreeMap::is_empty") => ty.starts_with("BTreeMap<"),
+            Some("BTreeSet::is_empty") => ty.starts_with("BTreeSet<"),
+            Some("String::is_empty") => ty == "String",
+            Some("std::ops::Not::not") => ty == "bool",
+            _ => false,
+        }
+    }
+
     fn of(attributes: &[Attribute]) -> Self {
         let mut serde = Self::default();
         for meta in attributes
@@ -378,12 +418,17 @@ impl Serde {
                 .map(ToString::to_string)
                 .unwrap_or_default();
             match name.as_str() {
-                "default" => serde.defaulted = true,
-                "skip_serializing_if" => serde.omitted = true,
                 "skip" => serde.skipped = true,
                 // What is accepted or how it is compiled, not how a value is written.
                 "alias" | "borrow" | "bound" | "crate" | "deny_unknown_fields" | "expecting" => {}
                 _ => {
+                    if name == "default" {
+                        serde.defaulted = true;
+                        serde.custom_default = !matches!(&meta, Meta::Path(_));
+                    }
+                    if let ("skip_serializing_if", Meta::NameValue(pair)) = (name.as_str(), &meta) {
+                        serde.predicate = Some(constant(&pair.value));
+                    }
                     serde.by_function |= matches!(name.as_str(), "with" | "deserialize_with");
                     let value = match &meta {
                         Meta::Path(_) => String::new(),
@@ -466,18 +511,24 @@ fn constant(value: &Expr) -> String {
 /// `changes` as problems, without those `accepted` gives a reason for. A reason for a change that
 /// there is not is a problem too.
 pub fn judge(changes: &[Change], accepted: &BTreeMap<String, String>) -> Vec<String> {
-    let unknown = accepted
-        .iter()
-        .filter(|(at, reason)| reason.trim().is_empty() || !changes.iter().any(|c| c.at == **at))
-        .map(|(at, _)| {
-            format!("xtask/layout-changes.toml: {at} has no reason, or there is no such change")
-        });
-    changes
-        .iter()
-        .filter(|change| !accepted.contains_key(&change.at))
-        .map(|change| format!("{} {}", change.at, change.what))
-        .chain(unknown)
-        .collect()
+    let mut remaining = accepted.clone();
+    let mut problems = Vec::new();
+    for change in changes {
+        let key = format!("{} {}: {}", change.file, change.at, change.what);
+        match remaining.remove(&key) {
+            None => problems.push(key),
+            Some(reason) if reason.trim().is_empty() => {
+                problems.push(format!("xtask/layout-changes.toml: no reason for {key}"))
+            }
+            Some(_) => {}
+        }
+    }
+    problems.extend(
+        remaining
+            .keys()
+            .map(|key| format!("xtask/layout-changes.toml: no such change: {key}")),
+    );
+    problems
 }
 
 /// Compare the working tree `root` with the release it names.

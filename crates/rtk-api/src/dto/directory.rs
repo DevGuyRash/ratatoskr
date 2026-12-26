@@ -5,12 +5,34 @@ use rtk_types::{CapabilityId, Discoverability, PrincipalId, SpaceId, Timestamp, 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// Self-declared confidentiality and outbound paths. No private space inventory is published.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CardDisclosure {
+    #[schemars(with = "Via<rtk_types::ConfidentialityLabel>")]
+    pub label: rtk_types::ConfidentialityLabel,
+    pub history: String,
+    pub bridges: Vec<DeclaredBridge>,
+    pub webhooks: u32,
+    pub notify_registrations: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeclaredBridge {
+    pub platform: String,
+    #[schemars(with = "Via<rtk_proto::BridgeMode>")]
+    pub mode: rtk_proto::BridgeMode,
+}
+
 /// The card fields that are edited. An absent field keeps what the card says; an empty string
 /// removes the gateway or hides the handle. A space's name, join mode, admission key, label and
 /// egress summary follow from the space, and it declares no availability or handle.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct CardEdit {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared_disclosure: Option<CardDisclosure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -26,6 +48,14 @@ pub struct CardEdit {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<WakeTier>>")]
     pub wake_tier: Option<WakeTier>,
+    /// Controller claim only. Does not grant authority or prove confinement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<rtk_types::EnforcementClass>>")]
+    pub declared_enforcement: Option<rtk_types::EnforcementClass>,
+    /// Controller claim about where the endpoint lives.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<rtk_types::ReachClass>>")]
+    pub declared_reach: Option<rtk_types::ReachClass>,
     /// The HTTPS origin of the gateway this principal operates.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gateway: Option<String>,
@@ -64,13 +94,13 @@ pub struct ListingEditRequest {
     pub goes_public: bool,
 }
 
-/// Who could find it: listed means the card is in the directory exactly as shown here.
+/// Listing policy and card. The operator can suppress a listed card.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ListingView {
     #[schemars(with = "Via<Discoverability>")]
     pub visibility: Discoverability,
     #[schemars(
-        description = "Canonical RCE artifact: Card. The public card while listed; otherwise the last one published. A space just listed has none until its members share an admission key."
+        description = "Canonical RCE artifact: Card. The most recent card, including while suppressed or unlisted. A space just listed has none until its members share an admission key."
     )]
     pub card: Option<Rce<rtk_proto::Card>>,
     /// When the declared availability may next change.

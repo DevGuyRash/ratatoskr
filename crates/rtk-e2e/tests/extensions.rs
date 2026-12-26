@@ -2911,6 +2911,25 @@ const KEEPS_KEYS: rtk_testkit::ExternalMode = rtk_testkit::ExternalMode::Conform
     retention: std::time::Duration::from_secs(3600),
 };
 
+/// The first send names the effect even when the system rejected it before acting.
+fn effect_key(requests: &[rtk_testkit::ExternalRequest]) -> &str {
+    let Some(rtk_testkit::ExternalRequest::Send(Some(key))) = requests.first() else {
+        panic!("expected a keyed send: {requests:?}");
+    };
+    assert!(!key.is_empty());
+    key
+}
+
+fn assert_redrive(requests: &[rtk_testkit::ExternalRequest]) {
+    use rtk_testkit::ExternalRequest::{Lookup, Send};
+    let key = effect_key(requests);
+    assert!(
+        matches!(requests, [Send(_), Lookup(found), Send(Some(again)), ..]
+        if found == key && again == key),
+        "{requests:?}"
+    );
+}
+
 /// PRD §10.2, §16.4: an extension's E2 effect whose answer was lost is looked up by its key, and
 /// sent again under the same key only when the system says that it never acted on it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2929,12 +2948,21 @@ async fn an_e2_effect_whose_answer_was_lost_is_looked_up_and_happens_once() {
     let counts = k.fake.counts();
     assert_eq!((counts.requests, counts.performed), (1, 1));
     assert_eq!(counts.lookups, 1);
+    let first = k.fake.requests();
+    assert_eq!(
+        first[1],
+        rtk_testkit::ExternalRequest::Lookup(effect_key(&first).to_owned())
+    );
 
     // The system failed before it acted: the lookup says so, and the second send does it.
     k.fake.queue(Disposition::FailBefore(503));
     completed_invocation(k.call(20).await);
     let counts = k.fake.counts();
     assert_eq!((counts.requests, counts.performed), (3, 2));
+    let all = k.fake.requests();
+    let retry = &all[first.len()..];
+    assert_redrive(retry);
+    assert_ne!(effect_key(retry), effect_key(&first));
     assert_eq!((counts.duplicates, counts.replayed), (0, 0));
     assert!(k.unknown().await.effects.is_empty());
 }
@@ -2958,12 +2986,13 @@ async fn an_e2_effect_whose_second_send_is_refused_stays_unknown() {
 
     // Refused at the first send, it certainly did not happen, and nobody has to look into it.
     k.fake.queue(Disposition::FailBefore(403));
-    let refused = k.call(20).await;
-    assert!(
-        !matches!(&refused, Reply::Reported { outcome, .. }
-            if matches!(outcome, Outcome::OutcomeUnknown { .. })),
-        "{refused:?}"
-    );
+    let prior = k.fake.requests();
+    assert_redrive(&prior);
+    assert_eq!(outcome_of(k.call(20).await), Outcome::Failed);
+    let all = k.fake.requests();
+    let refused = &all[prior.len()..];
+    assert_ne!(effect_key(refused), effect_key(&prior));
+    assert_eq!(refused.len(), 1);
     assert_eq!(k.fake.counts().requests, 3);
     assert_eq!(k.unknown().await.effects.len(), 1);
 }
@@ -2990,12 +3019,22 @@ async fn an_e2_effect_left_open_is_finished_by_invoking_its_request_again() {
     let sends = u64::from(rtk_wasm::E2_SENDS);
     assert_eq!(k.fake.counts().requests, sends);
 
+    let prior = k.fake.requests();
+    assert_redrive(&prior);
     let fresh =
         k.e.network_grants(&k.installation, &k.origin, 20, request)
             .await;
     completed_invocation(k.e.invoke(request, fresh).await);
     let counts = k.fake.counts();
     assert_eq!((counts.requests, counts.performed), (sends + 1, 1));
+    let all = k.fake.requests();
+    let key = effect_key(&prior);
+    use rtk_testkit::ExternalRequest::{Lookup, Send};
+    assert!(
+        matches!(&all[prior.len()..], [Lookup(found), Send(Some(again)), ..]
+        if found == key && again == key),
+        "{all:?}"
+    );
     assert!(k.unknown().await.effects.is_empty());
 }
 fn completed_invocation(reply: Reply<ExtensionInvocation>) {

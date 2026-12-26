@@ -39,10 +39,15 @@ async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_
         accepted_operations: vec![],
         join_mode: None,
         admission_key: None,
-        label: ConfidentialityLabel::Sealed,
-        label_history: String::new(),
-        egress: Default::default(),
-        availability: None,
+        label: Some(ConfidentialityLabel::Sealed),
+        label_history: "sealed since publication".into(),
+        egress: Some(Default::default()),
+        availability: Some(rtk_proto::CardAvailability {
+            accepts_introductions: false,
+            wake_tier: Some(rtk_types::WakeTier::E),
+            declared_enforcement: Some(rtk_types::EnforcementClass::X2),
+            declared_reach: Some(rtk_types::ReachClass::R1),
+        }),
         gateway: None,
         handle: None,
         issued_at: pki.now(),
@@ -170,6 +175,17 @@ async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_
     let cards = completed(api.call::<ops::DirectorySearch>(&search).await).items;
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0].card.decode().unwrap(), card);
+    assert_eq!(cards[0].name, "authenticated card");
+    assert_eq!(cards[0].principal, Some(alice.principal));
+    let disclosure = cards[0].declared_disclosure.as_ref().unwrap();
+    assert_eq!(disclosure.history, "sealed since publication");
+    assert_eq!(disclosure.label, ConfidentialityLabel::Sealed);
+    assert_eq!(cards[0].declared_wake_tier, Some(rtk_types::WakeTier::E));
+    assert_eq!(
+        cards[0].declared_enforcement,
+        Some(rtk_types::EnforcementClass::X2)
+    );
+    assert_eq!(cards[0].declared_reach, Some(rtk_types::ReachClass::R1));
     let listed = bob
         .endpoint
         .create_space(

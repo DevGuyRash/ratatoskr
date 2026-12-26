@@ -52,7 +52,8 @@ macro_rules! byte_id {
                 &self.0
             }
 
-            /// The base32 part alone, for places that already know the type (a URL path).
+            /// The base32 part alone, for places that already know the type: a URL path, or a file
+            /// name, where Windows allows no colon.
             pub fn to_bare_string(&self) -> String {
                 encode_base32(&self.0)
             }

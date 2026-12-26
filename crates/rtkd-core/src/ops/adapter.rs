@@ -96,7 +96,14 @@ async fn hook(
         // A session that starts hears of everything unread; a prompt only of what is new.
         let any = !unread.messages.is_empty() || unread.presented > 0;
         let earlier = input.event == dto::HookEvent::SessionStart && any;
-        if stopping || !(unread.fresh || earlier) {
+        let notices_only = input.event == dto::HookEvent::SessionStart
+            && !any
+            && !endpoint
+                .briefing_notices()
+                .await
+                .map_err(domain)?
+                .is_empty();
+        if stopping || !(unread.fresh || earlier || notices_only) {
             return nothing();
         }
     }

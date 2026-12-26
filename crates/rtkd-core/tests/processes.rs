@@ -44,6 +44,20 @@ fn main() {
         return;
     }
     #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|a| a == "nodev-fixture") {
+        nodev_fixture(std::path::Path::new(&args[1]));
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|a| a == "agent-noexec") {
+        let error = std::process::Command::new("/tools/cat")
+            .arg("/dev/null")
+            .status()
+            .expect_err("a noexec tool ran");
+        assert_eq!(error.raw_os_error(), Some(nix::libc::EACCES));
+        return;
+    }
+    #[cfg(target_os = "linux")]
     if args.first().is_some_and(|a| a == "sandbox-parent") {
         let gate = std::os::unix::net::UnixStream::connect(&args[1]).unwrap();
         let launcher = SandboxLauncher::new(std::env::current_exe().unwrap());
@@ -584,23 +598,85 @@ fn kernel_confinement() {
     child.terminate().unwrap();
     assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
     a_program_gets_all_of_its_input(&launcher, "/usr/bin/cat".into());
-    a_program_starts_from_a_mount_without_devices(&launcher);
+    // The parent owns the empty mountpoint. The fixture's mounts die with the child.
+    let mountpoint = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("nodev-fixture")
+        .arg(mountpoint.path())
+        .status()
+        .unwrap();
+    assert!(status.success(), "nodev fixture: {status}");
     sandbox_lifetime_follows_the_process(&launcher);
     println!(
         "active confined report: {}",
         serde_json::to_string(&report).unwrap()
     );
 }
-/// People keep programs on file systems mounted `nodev`, as `/tmp` and `/home` often are.
+/// Exercise the same file with and without noexec, independently of the host's /dev/shm.
 #[cfg(target_os = "linux")]
-fn a_program_starts_from_a_mount_without_devices(launcher: &SandboxLauncher) {
-    use nix::sys::statvfs::{FsFlags, statvfs};
-    let directory = tempfile::tempdir_in("/dev/shm").unwrap();
-    let mount = statvfs(directory.path()).unwrap().flags();
-    assert!(mount.contains(FsFlags::ST_NODEV), "{mount:?}");
-    let program = directory.path().join("cat");
+fn nodev_fixture(directory: &std::path::Path) {
+    use nix::{
+        mount::{MsFlags, mount},
+        sched::{CloneFlags, unshare},
+        sys::statvfs::{FsFlags, statvfs},
+        unistd::{getgid, getuid},
+    };
+    let (uid, gid) = (getuid().as_raw(), getgid().as_raw());
+    unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNS)
+        .expect("nodev fixture needs private user and mount namespaces");
+    std::fs::write("/proc/self/setgroups", "deny").unwrap();
+    std::fs::write("/proc/self/uid_map", format!("0 {uid} 1\n")).unwrap();
+    std::fs::write("/proc/self/gid_map", format!("0 {gid} 1\n")).unwrap();
+    mount(
+        None::<&str>,
+        "/",
+        None::<&str>,
+        MsFlags::MS_REC | MsFlags::MS_PRIVATE,
+        None::<&str>,
+    )
+    .expect("nodev fixture needs private mount propagation");
+    let flags = MsFlags::MS_NODEV | MsFlags::MS_NOSUID;
+    mount(
+        Some("tmpfs"),
+        directory,
+        Some("tmpfs"),
+        flags,
+        Some("mode=0700,size=8m"),
+    )
+    .expect("nodev fixture needs a writable executable tmpfs");
+    let source = statvfs(directory).unwrap().flags();
+    assert!(
+        source.contains(FsFlags::ST_NODEV)
+            && !source.intersects(FsFlags::ST_RDONLY | FsFlags::ST_NOEXEC),
+        "unavailable nodev fixture: {source:?}"
+    );
+    let program = directory.join("cat");
     std::fs::copy("/usr/bin/cat", &program).unwrap();
-    a_program_gets_all_of_its_input(launcher, program);
+    let executable = std::env::current_exe().unwrap();
+    let launcher = SandboxLauncher::new(&executable);
+    a_program_gets_all_of_its_input(&launcher, program.clone());
+
+    // Setup must still succeed. Check the actual exec error inside the sandbox.
+    mount(
+        None::<&str>,
+        directory,
+        None::<&str>,
+        flags | MsFlags::MS_REMOUNT | MsFlags::MS_BIND | MsFlags::MS_NOEXEC,
+        None::<&str>,
+    )
+    .expect("nodev fixture needs a noexec remount");
+    assert!(
+        statvfs(directory)
+            .unwrap()
+            .flags()
+            .contains(FsFlags::ST_NOEXEC)
+    );
+    let mut request = SandboxRequest::new(executable);
+    request.args = vec!["agent-noexec".into()];
+    request.tools = [("cat".into(), program)].into();
+    let (_gate, inside) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut child = launcher.launch(request, inside).unwrap();
+    assert!(child.wait().unwrap().success(), "noexec was not preserved");
 }
 /// What follows the bootstrap belongs to the program, even where both arrive at once.
 #[cfg(target_os = "linux")]

@@ -263,6 +263,58 @@ async fn known_waveform_crosses_two_media_processes_as_opus() {
         media[0].control(Control::SetMuted(true)).await,
         Response::Ack
     ));
+    // Keep a tone present even once the originally queued waveform would have
+    // run out. Discard queued playback and allow for packets in flight and Opus decay.
+    assert!(matches!(
+        media[0].control(Control::SetVoice(Voice::Speaking)).await,
+        Response::Ack
+    ));
+    media[1].control(Control::ReadAudio).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut last = None;
+        let mut quiet = 0;
+        loop {
+            let Response::Audio(frames) = media[1].control(Control::ReadAudio).await else {
+                panic!("muted playback");
+            };
+            for frame in frames {
+                assert_eq!(frame.sender, sender);
+                let silent = frame.pcm.samples().iter().all(|s| s.unsigned_abs() < 100);
+                if !silent || last.is_some_and(|t| frame.timestamp != t + 960) {
+                    quiet = 0;
+                }
+                last = Some(frame.timestamp);
+                if silent {
+                    quiet += 1;
+                    if quiet == 5 {
+                        return;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("five consecutive silent frames at 20 ms intervals");
+    assert!(matches!(
+        media[0].control(Control::SetMuted(false)).await,
+        Response::Ack
+    ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let Response::Audio(frames) = media[1].control(Control::ReadAudio).await else {
+                panic!("unmuted playback");
+            };
+            if frames.iter().any(|frame| {
+                frame.sender == sender && frame.pcm.samples().iter().any(|s| s.unsigned_abs() > 500)
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the same source is audible again after unmuting");
     let stale = fixture.call.clone();
     let change = fixture
         .call

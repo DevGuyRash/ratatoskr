@@ -26,12 +26,37 @@ pub(crate) async fn relay(
         if !known {
             return Err(Error::malformed("broker request"));
         }
-        let reply = match authority.call_private(request).await {
+        // A role call has its own reply channel. Limit the wait including time
+        // in the supervisor queue. The role may still finish a journal step,
+        // just as when a broker restarts. Enrollment has separate semantics.
+        let bounded = matches!(request.first(), Some(&JOURNAL | &STANDING));
+        let call = authority.call_private(request);
+        let result = if bounded {
+            bounded_call(call).await
+        } else {
+            call.await
+        };
+        let reply = match result {
             Ok(bytes) => bytes,
             Err(error) => protocol::reply_frame(&protocol::Reply::Refused(error.into()), None)?,
         };
         channel.send(&reply).await?;
     }
+}
+
+fn check_budget() -> std::time::Duration {
+    crate::supervisor::RestartPolicy::default().call_timeout
+}
+
+async fn bounded_call(call: impl Future<Output = DaemonResult<Secret>>) -> DaemonResult<Secret> {
+    tokio::time::timeout(check_budget(), call)
+        .await
+        .unwrap_or_else(|_| {
+            Err(Error::refused(
+                Outcome::TargetUnavailable,
+                "authority deadline",
+            ))
+        })
 }
 
 struct Call {
@@ -41,16 +66,67 @@ struct Call {
 
 struct DeviceCodeService {
     queue: tokio::sync::mpsc::Sender<Call>,
-    /// Anybody can make the broker ask for a listing. The questions about devices that are
-    /// connected wait in the same queue, so only this many listings are in it at once.
+    standing: tokio::sync::mpsc::Sender<Call>,
+    /// Public listings must leave room for journal and enrollment requests.
     listings: tokio::sync::Semaphore,
 }
 const LISTINGS: usize = 2;
 
+struct Calls {
+    queue: tokio::sync::mpsc::Receiver<Call>,
+    standing: tokio::sync::mpsc::Receiver<Call>,
+    prefer_standing: bool,
+}
+
+impl Calls {
+    // Both senders live together. Alternate when both queues have work so a
+    // flood of action checks cannot starve the revocation feed either.
+    async fn recv(&mut self) -> Option<Call> {
+        loop {
+            let (first, second) = if self.prefer_standing {
+                (&mut self.standing, &mut self.queue)
+            } else {
+                (&mut self.queue, &mut self.standing)
+            };
+            let call = tokio::select! {
+                biased;
+                call = first.recv() => call,
+                call = second.recv() => call,
+            }?;
+            if !call.response.is_closed() {
+                self.prefer_standing = call.body.first() != Some(&STANDING);
+                return Some(call);
+            }
+        }
+    }
+}
+
 impl DeviceCodeService {
+    fn channel() -> (Self, Calls) {
+        let (queue, requests) = tokio::sync::mpsc::channel(8);
+        let (standing, checks) = tokio::sync::mpsc::channel(8);
+        (
+            Self {
+                queue,
+                standing,
+                listings: tokio::sync::Semaphore::new(LISTINGS),
+            },
+            Calls {
+                queue: requests,
+                standing: checks,
+                prefer_standing: true,
+            },
+        )
+    }
+
     async fn call(&self, body: Secret) -> BrokerResult<Secret> {
         let (response, received) = tokio::sync::oneshot::channel();
-        self.queue
+        let queue = if body.first() == Some(&STANDING) {
+            &self.standing
+        } else {
+            &self.queue
+        };
+        queue
             .try_send(Call { body, response })
             .map_err(|e| match e {
                 tokio::sync::mpsc::error::TrySendError::Full(_) => BrokerError::Overloaded {
@@ -85,24 +161,17 @@ pub async fn enrollment_broker(mut context: crate::supervisor::RoleContext) -> D
         .ok_or_else(|| Error::malformed("broker state"))?;
     let config = rtk_broker::BrokerConfig::load(&state.join("authority/enrollment-broker.toml"))
         .map_err(super::super::domain)?;
-    let (send, mut queue) = tokio::sync::mpsc::channel::<Call>(8);
-    let broker = rtk_broker::launch_with_enrollment(
-        &config,
-        false,
-        Some(std::sync::Arc::new(DeviceCodeService {
-            queue: send,
-            listings: tokio::sync::Semaphore::new(LISTINGS),
-        })),
-    )
-    .await
-    .map_err(super::super::domain)?;
+    let (service, mut queue) = DeviceCodeService::channel();
+    let broker =
+        rtk_broker::launch_with_enrollment(&config, false, Some(std::sync::Arc::new(service)))
+            .await
+            .map_err(super::super::domain)?;
     let cancellation = context.cancellation.clone();
     let serving = async {
         context.ready()?;
         while let Some(call) = queue.recv().await {
-            if call.response.is_closed() {
-                continue;
-            }
+            // Always drain an in-flight reply, even if its caller timed out.
+            // This stream has no request IDs.
             context.channel.send(&call.body).await?;
             let reply = context.channel.recv_secret(protocol::MAX_FRAME).await?;
             let _ = call.response.send(reply);
@@ -127,7 +196,11 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
         Box::pin(async move {
             let mut request = Zeroizing::new(vec![STANDING]);
             request.extend(rtk_codec::to_vec(&(principal, device))?);
-            let body = self.call(request).await?;
+            // Include time behind an outstanding journal exchange in the
+            // supervisor's usual call budget. Silence is not a busy reply.
+            let body = tokio::time::timeout(check_budget(), self.call(request))
+                .await
+                .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??;
             match protocol::decode_reply(&body) {
                 Ok((AuthorityResponse::Done, None)) => Ok(true),
                 Err(e) if matches!(e.outcome, Outcome::NotAdmitted | Outcome::NotFound) => {
@@ -308,11 +381,8 @@ mod tests {
     /// Listings that anybody can cause leave room for the questions about who is connected.
     #[tokio::test]
     async fn listings_do_not_fill_the_queue() {
-        let (send, mut queue) = tokio::sync::mpsc::channel(8);
-        let service = std::sync::Arc::new(DeviceCodeService {
-            queue: send,
-            listings: tokio::sync::Semaphore::new(LISTINGS),
-        });
+        let (service, mut queue) = DeviceCodeService::channel();
+        let service = std::sync::Arc::new(service);
         let device = rtk_types::DeviceId::from_bytes([1; 16]);
         let principal = PrincipalId::from_bytes([2; 16]);
         let asked: Vec<_> = (0..LISTINGS)
@@ -340,5 +410,74 @@ mod tests {
         for listing in asked {
             assert!(!listing.await.unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn standing_has_a_turn_and_a_deadline_behind_a_journal() {
+        let (service, mut calls) = DeviceCodeService::channel();
+        let device = rtk_types::DeviceId::from_bytes([1; 16]);
+        let principal = PrincipalId::from_bytes([2; 16]);
+        let mut journal = service.revoked(0);
+        assert!(futures::poll!(&mut journal).is_pending());
+        let held = calls.recv().await.unwrap();
+        assert_eq!(held.body.first(), Some(&JOURNAL));
+
+        let mut waiting: Vec<_> = (1..=8).map(|from| service.revoked(from)).collect();
+        for request in &mut waiting {
+            assert!(futures::poll!(request).is_pending());
+        }
+        assert!(matches!(
+            service.revoked(9).await,
+            Err(BrokerError::Overloaded { .. })
+        ));
+        // The serial relay has not returned. A full journal queue must not
+        // turn this check into an indefinite series of busy responses.
+        let (silent, result) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            tokio::join!(
+                service.active(principal, device),
+                bounded_call(std::future::pending()),
+            )
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            silent,
+            Err(BrokerError::Refused(Outcome::TargetUnavailable))
+        ));
+        let refusal = protocol::Reply::Refused(result.expect_err("relay deadline").into());
+        assert!(
+            held.response
+                .send(protocol::reply_frame(&refusal, None).unwrap())
+                .is_ok()
+        );
+        assert!(matches!(
+            journal.await,
+            Err(BrokerError::Refused(Outcome::TargetUnavailable))
+        ));
+
+        let mut check = service.active(principal, device);
+        assert!(futures::poll!(&mut check).is_pending());
+        let next = calls.recv().await.unwrap();
+        assert_eq!(next.body.first(), Some(&STANDING));
+        let busy = protocol::Reply::Refused(Error::refused(Outcome::Overloaded, "busy").into());
+        assert!(
+            next.response
+                .send(protocol::reply_frame(&busy, None).unwrap())
+                .is_ok()
+        );
+        assert!(matches!(check.await, Err(BrokerError::Overloaded { .. })));
+
+        let mut again = service.active(principal, device);
+        assert!(futures::poll!(&mut again).is_pending());
+        assert_eq!(calls.recv().await.unwrap().body.first(), Some(&JOURNAL));
+        let next = calls.recv().await.unwrap();
+        assert_eq!(next.body.first(), Some(&STANDING));
+        let done = protocol::Reply::Completed(AuthorityResponse::Done);
+        assert!(
+            next.response
+                .send(protocol::reply_frame(&done, None).unwrap())
+                .is_ok()
+        );
+        assert!(again.await.unwrap());
     }
 }

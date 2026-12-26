@@ -53,6 +53,9 @@ pub enum SdkError {
     /// A wake decision refused.
     #[error("wake: {0}")]
     Wake(rtk_wake::WakeError),
+    /// The reply did not leave. Ask the local controller about this target.
+    #[error("automatic reply requires controller attention")]
+    ReplyStopped(rtk_types::MessageRef),
     /// An encoding failed or stored bytes did not decode.
     #[error("encoding: {0}")]
     Codec(#[from] rtk_codec::Error),
@@ -70,6 +73,9 @@ pub enum SdkError {
     /// `policy-denied`, so that the agent knows before it writes for everyone. The next one goes.
     #[error("policy-denied: the space is public now")]
     SpaceIsPublic,
+    /// No publisher-to-controller binding is available for §6.15.
+    #[error("This build cannot check an organization's template yet.")]
+    OrganizationTemplateUnavailable,
     /// The high-risk rights of this device are withheld (§4.6): `policy-denied`, and why.
     #[error("policy-denied: {0}")]
     Withheld(Withheld),
@@ -189,11 +195,14 @@ impl HasOutcome for SdkError {
             SdkError::Pool(error) => error.outcome(),
             SdkError::Net(error) => error.outcome(),
             SdkError::Wake(error) => error.outcome(),
+            SdkError::ReplyStopped(_) => Outcome::PolicyDenied,
             SdkError::Codec(error) => error.outcome(),
             SdkError::Failpoint(_) => Outcome::Failed,
             SdkError::Invalid(_) => Outcome::Malformed,
             SdkError::CeremonyRequired(_) => Outcome::CeremonyRequired,
-            SdkError::SpaceIsPublic => Outcome::PolicyDenied,
+            SdkError::SpaceIsPublic | SdkError::OrganizationTemplateUnavailable => {
+                Outcome::PolicyDenied
+            }
             SdkError::Withheld(_) => Outcome::PolicyDenied,
             SdkError::ClocksApart | SdkError::DatedAhead => Outcome::PolicyInputStale,
             SdkError::NotifyRefused(_) => Outcome::PolicyDenied,
@@ -209,6 +218,8 @@ impl HasOutcome for SdkError {
 
     fn explanation(&self) -> Option<String> {
         match self {
+            SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
+            SdkError::ReplyStopped(_) => Some("Check reply_review in rtk daemon status with your controller. Return a result without reply_to if only the work needs closing.".into()),
             SdkError::Withheld(why) => Some(why.to_string()),
             SdkError::Store(error) => error.explanation(),
             SdkError::Codec(error) => error.explanation(),

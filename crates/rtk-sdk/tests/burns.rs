@@ -596,6 +596,16 @@ async fn global_burn_uses_one_update_from_its_requester() {
     assert!(p.bob.endpoint.outbox_batch(128).await.unwrap().is_empty());
     let feeds = p.pki.global_burn(&p.broker, &p.alice, target, 2).await;
     p.bob.endpoint.apply_feeds(feeds.clone()).await.unwrap();
+    let claims = p.bob.endpoint.signed_receipts(target).await.unwrap();
+    let claim = claims
+        .iter()
+        .find(|receipt| receipt.statement.kind() == rtk_proto::ReceiptKind::Burned)
+        .unwrap();
+    assert_eq!(
+        claim.statement.issuer(),
+        rtk_proto::Issuer::Device(p.bob.device)
+    );
+    assert!(claim.statement.expiry().is_empty());
     assert_eq!(
         p.bob.endpoint.erasure(target).await.unwrap(),
         Erasure::Burned

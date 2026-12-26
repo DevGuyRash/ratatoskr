@@ -3382,7 +3382,10 @@ async fn a_space_card_is_edited_by_policy_and_survives_a_new_admission_key() {
     assert_eq!(card.capabilities[0].as_str(), "call.sframe");
     assert_eq!(card.gateway.as_deref(), Some("https://gw.example"));
     assert_eq!(card.owner, world.alice.principal);
-    assert_eq!(card.label, endpoint.space_info(space).await.unwrap().label);
+    assert_eq!(
+        card.label,
+        Some(endpoint.space_info(space).await.unwrap().label)
+    );
     assert_eq!(
         card.label_history,
         endpoint
@@ -3650,7 +3653,7 @@ mod shortener {
         policy::{Destination as PolicyDestination, Parameter, UseClause, UseForm},
     };
     use rtk_testkit::shortener::ShortenerFake;
-    use rtk_types::{EffectClass, MraClass, SecretHandleId, Timestamp, UseClass};
+    use rtk_types::{MraClass, SecretHandleId, Timestamp, UseClass};
     use std::collections::BTreeMap;
     use std::sync::Mutex;
     use zeroize::Zeroizing;
@@ -3660,6 +3663,7 @@ mod shortener {
     /// the author's key is placed here (never by the endpoint code under test), and the real
     /// adapter checks the answer before anything is released.
     struct Custody {
+        endpoint: rtk_sdk::Endpoint,
         network: rtk_net::Network,
         origin: String,
         caller: rtk_types::PrincipalId,
@@ -3688,7 +3692,7 @@ mod shortener {
                 },
                 class: UseClass::Mediated(MraClass::Mra3),
                 parameters: BTreeMap::new(),
-                effect: EffectClass::E3,
+                effect: Adapter.manifest().operation(name).unwrap().effect,
                 charged: false,
                 response_alphabet: Charge::bits(1).unwrap(),
                 rate: None,
@@ -3769,9 +3773,9 @@ mod shortener {
         fn declaration(&self) -> ExternalDeclaration {
             ExternalDeclaration {
                 durable_external_keys: false,
-                external_lookup: false,
+                external_lookup: true,
                 external_retention: DurationMs::ZERO,
-                duplicate_tolerant: false,
+                duplicate_tolerant: true,
             }
         }
         fn target(&self) -> &str {
@@ -3866,8 +3870,46 @@ mod shortener {
                 }
             }
         }
-        async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {
-            LookupAnswer::Unknown
+        async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {
+            let call = self
+                .endpoint
+                .open_shortenings()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|call| call.request == permit.request && call.space == permit.space)
+                .unwrap();
+            let short = call.deletes.unwrap();
+            let slug = short.as_str().rsplit('/').next().unwrap();
+            let params = BTreeMap::from([
+                (
+                    "hosting".into(),
+                    Parameter::Text("principal-own-instance".into()),
+                ),
+                ("slug".into(), Parameter::Text(slug.into())),
+                ("long_url".into(), Parameter::Text(call.args.long_url)),
+                (
+                    "expiry_ms".into(),
+                    Parameter::Integer(call.args.expiry.as_millis() as i64),
+                ),
+                (
+                    "max_visits".into(),
+                    Parameter::Integer(i64::from(call.args.max_visits)),
+                ),
+            ]);
+            let Ok(Finish::Output(projection)) =
+                self.run("lookup", params, call.args.expiry, permit).await
+            else {
+                return LookupAnswer::Unknown;
+            };
+            match projection.get("found") {
+                Some(ProjectedValue::Boolean(true)) => LookupAnswer::NotFound,
+                Some(ProjectedValue::Boolean(false)) => LookupAnswer::Found(ExternalResponse {
+                    status: Some(200),
+                    body: Vec::new(),
+                }),
+                _ => LookupAnswer::Unknown,
+            }
         }
     }
 
@@ -3894,6 +3936,7 @@ mod shortener {
         fn custody(&self, wrong_alias: bool, lose_answer: bool) -> Custody {
             let port = common::port_of(&self.fake.url());
             Custody {
+                endpoint: self.world.alice.endpoint.clone(),
                 network: loopback_network(&self.world.ca, self.world.pki.clock.clone(), &[port]),
                 origin: self.fake.url(),
                 caller: self.world.alice.principal,

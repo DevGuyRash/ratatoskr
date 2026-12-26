@@ -219,9 +219,13 @@ pub(crate) fn check_send(ctx: &mut Ctx<'_>, space: SpaceId, payload: &Payload) -
     }
     Ok(())
 }
+pub(crate) fn held(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    ctx.tx.exists(HOLD, space.as_bytes())
+}
+
 /// The proposal whose confirmation releases content held by a growth of declared destinations.
 pub(crate) fn hold(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<rtk_types::ProposalId>> {
-    if ctx.tx.exists(HOLD, space.as_bytes())? {
+    if held(ctx, space)? {
         hold_proposal(ctx, space).map(Some)
     } else {
         Ok(None)

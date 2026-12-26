@@ -240,6 +240,10 @@ pub async fn start_with(
 impl<S: PrimaryStore> PrimaryStore for Counting<S> {
     type Txn = S::Txn;
 
+    async fn primary_durability(&self) -> StoreResult<rtk_store::Durability> {
+        self.inner.primary_durability().await
+    }
+
     fn claims_since(
         &self,
         since: Timestamp,

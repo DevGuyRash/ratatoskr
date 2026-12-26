@@ -79,7 +79,7 @@ Do this for every line, that is, for every name in `packages.json`:
 6. The signers sign the next release, or the current one once more, with the new channel file, and the log operator publishes it from `NEWLOG` ([steps](#release-a-version)). From then on use only the new channel files. Every published package carries the change.
 7. Serve the new `package.rce` at the old address, for as long as installations may still have to follow.
 
-If a signer is replaced later who signed a change of trust, `publish` may refuse the rotation: installations count only the signers in force, for older changes as well. Then a signer who stays signs the same change with `sign-trust`, and the log operator adds it with `change-trust`.
+If a signer is replaced later who signed a change of trust, `publish` may refuse the rotation: installations count only the signers in force, for older changes as well. Then a signer who stays signs the same change with `sign-trust`, and the log operator runs `rtkd release change-trust --state-dir ACTIVELOG --active-channel CURRENT.rce --signature EXTRA.trust`. Use the state directory and channel file you publish with today, even when the signed change was several logs ago. This command only adds signatures to a change already in that history.
 
 ### What an installation has to do
 

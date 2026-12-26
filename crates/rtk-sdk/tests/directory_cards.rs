@@ -29,10 +29,10 @@ async fn listings_require_the_owners_signature_binding_and_monotone_version() {
         accepted_operations: vec![],
         join_mode: None,
         admission_key: None,
-        label: ConfidentialityLabel::Sealed,
-        label_history: String::new(),
+        label: Some(ConfidentialityLabel::Sealed),
+        label_history: "sealed since publication".into(),
         owner: alice.principal,
-        egress: Default::default(),
+        egress: Some(Default::default()),
         availability: None,
         gateway: None,
         handle: None,
@@ -87,8 +87,18 @@ async fn listings_require_the_owners_signature_binding_and_monotone_version() {
     let mut unresolved = card.clone();
     unresolved.subject = CardSubject::Principal(rtk_types::PrincipalId::from_bytes([86; 16]));
     unresolved.owner = rtk_types::PrincipalId::from_bytes([86; 16]);
+    let mut legacy = card.clone();
+    legacy.version = 3;
+    legacy.label_history.clear();
+    let public = bob
+        .endpoint
+        .verify_directory_cards(vec![Signed::sign(legacy, &key).unwrap()])
+        .await
+        .unwrap();
+    assert_eq!(public.len(), 1);
+    assert!(public[0].label.is_none() && public[0].egress.is_none());
     let mut expected_for_batch = card;
-    expected_for_batch.version = 3;
+    expected_for_batch.version = 4;
     let mixed = vec![
         Signed::sign(unresolved.clone(), &key).unwrap(),
         Signed::sign(expected_for_batch.clone(), &key).unwrap(),

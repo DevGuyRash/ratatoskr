@@ -348,6 +348,13 @@ fn render_body(body: SealedBodyView) -> Result<Value, SdkError> {
     };
     Ok(object! {
         "payload" => payload,
+        "shared" => body.shared.map(|shared| rtk_api::dto::SharedFrom {
+            original: shared.original,
+            author: shared.author,
+            sent_at: shared.sent_at,
+            author_verified: shared.author_verified,
+        }),
+        "lineage" => body.lineage,
         "attachments" => body.attachments,
         "reply_to" => body.reply_to,
         "reply" => reply,

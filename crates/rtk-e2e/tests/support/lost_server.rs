@@ -226,6 +226,9 @@ fn a_server_comes_back_after_its_machine_is_lost() {
         &old.directory,
         &["--to", text(&heads)],
     );
+    // Ada must learn of the expulsion from the replacement alone. Dave opened this
+    // conversation, so Ada has no administrative right to remove him herself.
+    ada_daemon.stop();
     old.machine.expel(&dave_id);
     running.lose();
 
@@ -270,6 +273,7 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     let running = new.run();
 
     // Members go on by themselves. What the old server had taken arrives, once.
+    let ada_daemon = ada.daemon();
     let bob_daemon = bob.daemon();
     hears_once(&bob, &waiting);
     say(&ada, &space, "after the loss");
@@ -278,7 +282,17 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     hears_once(&ada, "still the same conversation");
     hears_once(&bob, "before the backup");
     // Whoever was removed stays out, and no invitation of the lost server works.
-    dave.rtk(&["send", "--space", &with_dave, "--text", "let me in"]);
+    let get = json!({"space": with_dave}).to_string();
+    ada.wait_for(&["space", "get", "--args", &get], |view| {
+        view["leaving"]
+            .as_array()?
+            .iter()
+            .find(|member| member["principal"] == dave_id && member["reason"] == "expelled")
+            .map(|_| ())
+    });
+    // A disconnected daemon still queues locally. It cannot report broker acceptance.
+    let sent = dave.rtk(&["send", "--space", &with_dave, "--text", "let me in"]);
+    assert_eq!(sent["reply"]["outcome"], "durably-queued", "{sent}");
     for invitation in [&left_open, &cancelled] {
         let stranger = new.join();
         let refused = stranger.rtk(&["--start-daemon", "enroll", "--ticket", invitation]);

@@ -2,10 +2,11 @@
 //! before bytes leave the sequencer; later burns cannot authorize a retry. This is per device,
 //! unlike the endpoint's principal-wide read/dispatch claims in `RecipientCopy`.
 
-use std::collections::BTreeSet;
+use rtk_proto::{Issuer, Receipt, ReceiptKind, ReceiptSubject, Signed};
+use std::collections::{BTreeMap, BTreeSet};
 
 use rtk_retention::copy::CopyState;
-use rtk_types::{DeviceId, MessageRef, Seq};
+use rtk_types::{DeviceId, MessageRef, PrincipalId, Seq, Timestamp};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,6 +14,15 @@ pub(crate) struct DeliveryHistory {
     pub(crate) target: MessageRef,
     pub(crate) delivered: BTreeSet<DeviceId>,
     pub(crate) burned: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) wake_denied: bool,
+    // Keep transport handoff separate from signed observations (§9.2).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    received: BTreeMap<PrincipalId, Timestamp>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    acknowledged: BTreeMap<PrincipalId, Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claim: Option<(DeviceId, Signed<Receipt>)>,
 }
 
 impl DeliveryHistory {
@@ -21,7 +31,48 @@ impl DeliveryHistory {
             target,
             delivered: BTreeSet::new(),
             burned: false,
+            wake_denied: false,
+            received: BTreeMap::new(),
+            acknowledged: BTreeMap::new(),
+            claim: None,
         }
+    }
+
+    pub(crate) fn sign_burn(
+        &mut self,
+        sender: DeviceId,
+        at: Timestamp,
+        key: &rtk_crypto::SigningKey,
+        ceiling: Option<(Timestamp, BTreeSet<PrincipalId>)>,
+    ) -> crate::BrokerResult<()> {
+        let mut receipt = Receipt::new(
+            ReceiptKind::Burned,
+            ReceiptSubject::Message(self.target),
+            Issuer::Broker(rtk_proto::BrokerId::from_key(&key.verifying_key())),
+            at,
+        )?;
+        if let Some((deadline, audience)) = ceiling {
+            let outcomes = audience
+                .into_iter()
+                .filter_map(|principal| {
+                    let delivered = self
+                        .received
+                        .get(&principal)
+                        .is_some_and(|at| *at < deadline);
+                    let acknowledged = self
+                        .acknowledged
+                        .get(&principal)
+                        .is_some_and(|at| *at < deadline);
+                    rtk_retention::copy::expiry_outcome(delivered, acknowledged)
+                        .map(|outcome| (principal, outcome))
+                })
+                .collect();
+            receipt = receipt.with_expiry(outcomes)?;
+        }
+        self.received.clear();
+        self.acknowledged.clear();
+        self.claim = Some((sender, Signed::sign(receipt, key)?));
+        Ok(())
     }
 
     pub(crate) fn state(&self, device: DeviceId) -> CopyState {
@@ -43,6 +94,10 @@ pub(crate) fn recipient_key(seq: Seq, device: DeviceId) -> rtk_proto::DedupKey {
     let mut bytes = seq.0.to_be_bytes().to_vec();
     bytes.extend_from_slice(device.as_bytes());
     crate::wire::state_key("delivered-recipient", &bytes)
+}
+
+pub(crate) fn audience_key(seq: Seq) -> rtk_proto::DedupKey {
+    crate::wire::state_key("expiry-audience", &seq.0.to_be_bytes())
 }
 
 pub(crate) fn candidates_key(seq: Seq) -> rtk_proto::DedupKey {
@@ -111,4 +166,36 @@ pub(crate) async fn for_burn<T: rtk_store::SequencedTxn>(
     }
     history.burned = true;
     Ok((inputs, history))
+}
+
+/// Only signed reports for the exact live message reach here. Use broker arrival time,
+/// so retries and a backdated device clock cannot rewrite the ceiling snapshot.
+pub(crate) async fn observe<T: rtk_store::SequencedTxn>(
+    tx: &mut T,
+    target: MessageRef,
+    principal: PrincipalId,
+    kind: ReceiptKind,
+    now: Timestamp,
+) -> crate::BrokerResult<()> {
+    use rtk_store::StateTable;
+    let key = key(target.seq);
+    let mut history = tx
+        .get(StateTable::Registers, key)
+        .await?
+        .map(|bytes| crate::wire::decode::<DeliveryHistory>(&bytes))
+        .transpose()?
+        .unwrap_or_else(|| DeliveryHistory::new(target));
+    if history.burned || history.target != target {
+        return Ok(());
+    }
+    let times = match kind {
+        ReceiptKind::DeliveredToEndpoint => &mut history.received,
+        ReceiptKind::AcknowledgedByAgent => &mut history.acknowledged,
+        _ => return Ok(()),
+    };
+    if times.insert(principal, now).is_none() {
+        tx.put(StateTable::Registers, key, crate::wire::encode(&history)?)
+            .await?;
+    }
+    Ok(())
 }

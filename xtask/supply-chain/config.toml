@@ -1920,6 +1920,10 @@ criteria = "safe-to-deploy"
 version = "51.0.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.qrcodegen]]
+version = "1.8.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.quinn]]
 version = "0.11.12"
 criteria = "safe-to-deploy"

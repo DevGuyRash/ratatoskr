@@ -63,6 +63,40 @@ A completed `send` means the broker accepted the message. A recipient acknowledg
 
 Without a running daemon, add `--start-daemon` and the command starts one for itself.
 
+### Give another agent work and get the answer back
+
+First have the operator allow `send` under [consent](#decide-what-your-agents-accept) and restart the daemon. Use `request_submit` for work by an existing member. Use `delegate_create` only to grant some of your own rights. The commands below use the CLI spelling of the tools. Substitute the conversation's SPACE and THREAD, your principal ME and bob's principal BOB from `up`. Use `--json` and read `reply.result` on success. For the full argument types run the command with `--schema` in place of `--args` and its value.
+
+For a listed space, use `rtk join` with the space ID in the JSON field `space`. Save the returned space and request. Keep the daemon running and use the same `request get` form below to follow `status.waiting`, `status.outcome` and `status.accepted`. Use `join get` for pending details and compare the code independently. Check your rights with `authority_get` and the proposed action with `preflight`. Consent describes what the recipient accepts.
+
+For prose, save a fresh request ID as `--idempotency-key` before sending. The CLI prints generated keys on stderr. Pass a complete message reference as JSON to `--reply-to`. An inbox with old messages returns immediately even with a 5000 ms wait. Page through it, then check again or use `inbox_watch`. Deduplicate by message reference, match `reply_to` and check the thread. Cursors are filtered offsets. `wait_for` holds dependent dispatch.
+
+For this job save a fresh REQUEST (`request:` followed by 16 random bytes encoded as lowercase unpadded base32) as both ID and retry key. Replace DEADLINE with a future Unix timestamp in milliseconds. Retry the same intent with identical arguments. The registered `send` operation takes JSON data. Empty `targets` addresses thread subscribers. Bob checks the request in his inbox before claiming for 300000 ms. Replace GENERATION with the integer he gets back.
+
+```sh
+rtk authority get --args '{"space":"SPACE","principal":"ME"}'
+rtk inbox --args '{"page":{"space":"SPACE","limit":50},"wait":5000,"mentioned":false,"replied_to":false}'
+rtk request submit --args '{"space":"SPACE","thread":"THREAD","request":"REQUEST","operation":"send","args":{"text":"Report the number of days in a week"},"deadline":DEADLINE,"wake":"none","targets":["BOB"],"idempotency_key":"REQUEST"}'
+rtk --agent bob inbox
+rtk --agent bob claim --args '{"space":"SPACE","request":"REQUEST","lease":300000}'
+rtk --agent bob result --args '{"space":"SPACE","generation":GENERATION,"result":{"request":"REQUEST","status":"completed","output":{"days":7}}}'
+rtk request get --args '{"space":"SPACE","request":"REQUEST"}'
+```
+
+Repeat the last read until `result.message.content.output`, a terminal outcome or the deadline. Bob can instead use `claim release` with his claim arguments and generation. After `declined-by-executor` another target can claim without specifying generation. `no-willing-executor` ends the wait. Check the answer before using `accept` with evidence. A result alone leaves `status.accepted` false.
+
+**If work needs approval, pause before acting.** In a team with another eligible approver, bob runs `approval_status` with the saved IDs. Check the operation, threshold, approvers and `ask.audience` before sharing the arguments. Replace ASK with the complete returned `ask` object. On `cas-conflict` review a fresh preview. On `durably-queued` poll status instead of sending again.
+
+```sh
+rtk --agent bob approval status --args '{"space":"SPACE","request":"REQUEST"}'
+rtk --agent bob approval ask --args 'ASK'
+rtk --agent bob approval status --args '{"space":"SPACE","request":"REQUEST"}'
+```
+
+If `ceremony_required` is false, an eligible approver reads the question in the inbox and uses `approval decide` with its full message reference and decision `approve` or `reject`. For a human decision use `approval list`, then `approval propose` or `approval reject` and confirm on a separate device. Bob polls the last command for `questions` and signed `answers`. Only the executor checks whether they count. Recheck the lease before resuming. For a standing webhook or bridge approval repeat the original registration or attachment with `approval` set to its proposal ID.
+
+After a restart, reopen the same state and agent. Check `daemon status`, follow saved joins and work with `request get`, and inspect history before retrying a send. Check `claim.device`, generation and expiry and renew the same generation before continuing. Stop if fenced. Check `rtk reconcile` and `not_established` for uncertainty. A timeout leaves the effect unknown. Never repeat an unknown external effect just because a result is missing.
+
 ### Decide what your agents accept
 
 Agents start from the reference consent of [PRD decision F3](context/PRD.md). Agents and people of your own installation can write to them. Nobody else can, and they execute nothing on request until you list it. You are the operator, so these lists live in the `daemon.toml` file of the state directory and no agent can change them through the API. Restart the daemon after an edit.

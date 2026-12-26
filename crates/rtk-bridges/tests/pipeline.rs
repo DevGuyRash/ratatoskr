@@ -1015,6 +1015,16 @@ where
         .await
         .unwrap();
     assert!(matches!(outcome, EffectOutcome::Done { .. }));
+    let claims = bob
+        .endpoint
+        .effect_receipts(space, intent.attempt_id)
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(
+        claims[0].statement.kind(),
+        rtk_proto::ReceiptKind::NoticeSent
+    );
     assert_eq!(seen.lock().await.len(), 1);
     let traffic = received.await.unwrap();
     server.await.unwrap();

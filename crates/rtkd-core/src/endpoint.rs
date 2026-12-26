@@ -1047,6 +1047,18 @@ impl EndpointRuntime {
         if let Some(monitor) = self.monitor.lock().await.take() {
             monitor.shutdown().await;
         }
+        // The remote broker survives a daemon restart. Retire the live session
+        // before dropping the driver, including on the socketless HTTPS binding.
+        let client = self
+            .broker
+            .lock()
+            .await
+            .as_ref()
+            .filter(|session| session.child.is_none())
+            .map(|session| session.client.clone());
+        if let Some(client) = client {
+            let _ = client.stop().await;
+        }
     }
 
     /// This runtime holding `keys`, the daemon's identity keys, for an embedding that opened its
@@ -2091,7 +2103,7 @@ impl EndpointRuntime {
     }
 }
 
-/// Build a pinned outbound WSS connector for a public remote-broker provision. The endpoint,
+/// Build a pinned outbound WSS connector with HTTPS fallback for a public remote-broker provision. The endpoint,
 /// private CA and address allowlist are public trust configuration; no endpoint key material is
 /// accepted. This is the same construction used by [`EndpointRuntime::start_remote_broker`].
 pub fn remote_connector(
@@ -2119,10 +2131,14 @@ fn routed_connector(route: &RemoteRoute) -> Result<rtk_sdk::WssConnector> {
     {
         return Err(Error::malformed("remote broker endpoint"));
     }
-    let network = pinned_network(
-        &destination,
-        route.ca.clone(),
-        route.addresses.clone(),
+    let https = rtk_sdk::WssConnector::https_destination(&destination).map_err(domain)?;
+    let roots = trust_roots(route.ca.clone());
+    let network = provisioned_network(
+        &[
+            (destination.clone(), route.addresses.clone()),
+            (https, route.addresses.clone()),
+        ],
+        roots,
         route.identity.as_deref(),
     )?;
     Ok(rtk_sdk::WssConnector::new(
@@ -2143,12 +2159,19 @@ pub(crate) fn pinned_network(
     addresses: Vec<IpAddr>,
     identity: Option<&rtk_net::tls::TlsIdentity>,
 ) -> Result<rtk_net::Network> {
-    let roots = if ca.is_empty() {
+    provisioned_network(
+        &[(destination.clone(), addresses)],
+        trust_roots(ca),
+        identity,
+    )
+}
+
+fn trust_roots(ca: Vec<u8>) -> rtk_net::tls::TrustRoots {
+    if ca.is_empty() {
         rtk_net::tls::TrustRoots::Public
     } else {
         rtk_net::tls::TrustRoots::Private(vec![ca.into()])
-    };
-    provisioned_network(&[(destination.clone(), addresses)], roots, identity)
+    }
 }
 
 /// A network that reaches exactly these destinations: one with addresses at those alone, wherever

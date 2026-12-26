@@ -226,6 +226,9 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
     let version = |listing: rtk_sdk::Listing| listing.card.unwrap().version;
     let listing = client.list_principal(named("SDK fixture")).await.unwrap();
     assert_eq!(listing.visibility, rtk_types::Discoverability::Listed);
+    let card = listing.card.as_ref().unwrap();
+    assert!(card.label.is_none() && card.egress.is_none());
+    assert_eq!(card.availability.unwrap().wake_tier, None);
     assert_eq!(version(listing), 1);
     let damage = damage::DamagedBody::record_changed(
         &alice,

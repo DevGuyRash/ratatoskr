@@ -204,6 +204,38 @@ fn messages(wakes: &[rtk_sdk::WokenMessage]) -> Vec<MessageRef> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slot_pressure_leaves_a_request_pending_and_never_reports_quiet_mail() {
+    let t = Pair::new(9500).await;
+    let quiet = t.sends(t.text("quiet", WakeLevel::None)).await;
+    let (request, message) = t.asks().await;
+    t.held(message).await;
+    let bob = &t.bob.endpoint;
+    let alice = &t.alice.endpoint;
+    bob.report_activation_overload().await.unwrap();
+    eventually(alice, || async {
+        alice.activation_overload(message).await.unwrap().is_some()
+    })
+    .await;
+    assert_eq!(alice.activation_overload(quiet).await.unwrap(), None);
+    assert_eq!(
+        alice
+            .request_snapshot(t.space, request)
+            .await
+            .unwrap()
+            .unwrap()
+            .outcome,
+        None
+    );
+    assert_eq!(t.state(message).await, InboxState::Pending);
+    let (run, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
+    assert_eq!(messages(&wakes), vec![message]);
+    bob.finish_activation(run, ActivationEnd::NotStarted)
+        .await
+        .unwrap();
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_run_takes_every_due_wake_and_the_sender_learns_the_tier() {
     let t = Pair::new(9100).await;
     let mut sent = Vec::new();
@@ -300,6 +332,7 @@ async fn a_failing_agent_is_retried_with_backoff_and_then_quarantined() {
     );
     let message = t.wakes("work").await;
     let bob = &t.bob.endpoint;
+    t.broker.refuse_two_denials(message);
     for failed in 1..=POISON_AFTER {
         let (run, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
         assert_eq!(messages(&wakes), [message], "attempt {failed}");
@@ -317,13 +350,12 @@ async fn a_failing_agent_is_retried_with_backoff_and_then_quarantined() {
     t.clock.advance(DurationMs::from_mins(30));
     assert!(bob.prepare_activation(16).await.unwrap().is_none());
     // The sender is told, although the broker was busy at first; the message is still there to read.
-    t.broker
-        .refuse_reports(message.space, 2, Outcome::Overloaded);
     t.b.flush();
     eventually(&t.alice.endpoint, || async {
         t.alice.endpoint.denial(message).await.unwrap() == Some(Outcome::Failed)
     })
     .await;
+    assert_eq!(t.broker.denials_refused(message), 2);
     assert_eq!(bob.unread(16).await.unwrap().messages.len(), 1);
     t.close().await;
 }
@@ -783,5 +815,216 @@ async fn a_former_member_answers_only_for_what_was_sent_before_it_left() {
     };
     eventually(alice, || async { acted(before).await }).await;
     assert!(!acted(after).await);
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_urgent_grant_overtakes_ordinary_work_without_losing_it() {
+    let t = Pair::new(9291).await;
+    let sdk = &t.alice.endpoint;
+    let mut rights = sdk
+        .authority_view(t.space, t.alice.principal)
+        .await
+        .unwrap()
+        .rights;
+    rights.insert(rtk_policy::Right::new("wake:urgent").unwrap());
+    let id = sdk
+        .publish_authority(
+            t.space,
+            t.alice.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    t.a.wait_accepted(id, WAIT).await.unwrap();
+    let ordinary = t.wakes("ordinary").await;
+    let bob = &t.bob.endpoint;
+    assert!(!bob.priority_waiting().await.unwrap());
+    let urgent = t.sends(t.text("urgent", WakeLevel::Urgent)).await;
+    assert!(bob.priority_waiting().await.unwrap());
+    let (run, wakes) = bob.prepare_activation(1).await.unwrap().unwrap();
+    assert_eq!(messages(&wakes), [urgent]);
+    assert_eq!(wakes[0].evidence.level(), WakeLevel::Urgent);
+    bob.start_activation(run, vec![]).await.unwrap();
+    bob.finish_activation(run, ActivationEnd::Completed)
+        .await
+        .unwrap();
+    assert!(!bob.priority_waiting().await.unwrap());
+    assert_eq!(messages(&bob.take_wakes(1).await.unwrap()), [ordinary]);
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incoming_pings_spend_local_fetch_budget_even_when_a_read_fails() {
+    use rtk_sdk::{PingDecision, WakeLimits};
+    let mut t = Pair::new(9293).await;
+    t.b.close().await;
+    let window = DurationMs::from_secs(60);
+    t.bob
+        .reopen_with_wake(
+            &t.pki,
+            WakeLimits {
+                per_sender: 1,
+                per_recipient: 1,
+                window,
+            },
+        )
+        .await;
+    t.b = BrokerClient::start(t.bob.endpoint.clone(), t.broker.connector());
+    t.b.connected(WAIT).await.unwrap();
+    let message = t.wakes("still pending").await;
+    t.broker.refuse_reads(t.space, 1);
+    assert_eq!(
+        t.b.receive_push_ping(WAIT).await.unwrap_err().outcome(),
+        Outcome::TargetUnavailable
+    );
+    assert_eq!(
+        t.b.receive_push_ping(WAIT).await.unwrap(),
+        PingDecision::RateLimited
+    );
+    t.clock.advance(window);
+    assert_eq!(
+        t.b.receive_push_ping(WAIT).await.unwrap(),
+        PingDecision::Fetch
+    );
+    assert_eq!(t.state(message).await, InboxState::Pending);
+    t.close().await;
+}
+
+/// A delayed copy of the first dispatch arrives after the second one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_receipt_does_not_replace_a_newer_attempt() {
+    let t = Pair::new(9230).await;
+    let alice = &t.alice.endpoint;
+    let message = t.sends(t.text("twice", WakeLevel::None)).await;
+    let key = rtk_crypto::KeyStore::signing_key(&*t.bob.keystore, rtk_sdk::DEVICE_KEY);
+    let key = key.unwrap().unwrap();
+    let signed = |kind, at, tier| {
+        let receipt = Receipt::new(
+            kind,
+            ReceiptSubject::Message(message),
+            Issuer::Device(t.bob.device),
+            at,
+        )
+        .unwrap();
+        let receipt = match tier {
+            Some(tier) => receipt.delivered_by(tier).unwrap(),
+            None => receipt,
+        };
+        Signed::sign(receipt, &key).unwrap()
+    };
+    let first = t.clock.now();
+    t.clock.advance(DurationMs::from_secs(61));
+    let last = t.clock.now();
+    let dispatch = ReceiptKind::DispatchAttempted;
+    let earlier = signed(dispatch, first, Some(WakeTier::B));
+    let receipts = vec![
+        earlier.clone(),
+        signed(dispatch, last, Some(WakeTier::D)),
+        signed(dispatch, last, Some(WakeTier::B)),
+        earlier,
+        // A different kind at the end confirms the entire batch has been processed.
+        signed(ReceiptKind::ActedUpon, last, None),
+    ];
+    t.broker.hand_receipts(t.alice.device, receipts).await;
+    eventually(alice, || async {
+        alice
+            .receipts(message)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.kind() == ReceiptKind::ActedUpon)
+    })
+    .await;
+    let attempts: Vec<_> = alice
+        .receipts(message)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.kind() == dispatch)
+        .map(|r| (r.observed_at(), r.tier()))
+        .collect();
+    assert_eq!(attempts, [(last, Some(WakeTier::D))]);
+    let report = alice.explain_message(message, false, None).await.unwrap();
+    let times: Vec<_> = report
+        .trace()
+        .lifecycle
+        .iter()
+        .filter(|event| event.stage == rtk_explain::explain::Stage::Dispatched)
+        .map(|event| event.at)
+        .collect();
+    assert_eq!(times, [last]);
+    t.close().await;
+}
+
+/// The broker grants the same addressed request that wakes a live subscriber.
+/// A file keeps the signed grant for validation but never starts a run (§5.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn current_bundle_request_is_readable_without_waking_even_after_restart_and_replay() {
+    let mut t = Pair::new(9640).await;
+    common::stopped(&t.b).await;
+    let (request, message) = t.asks().await;
+    let bytes = t
+        .alice
+        .endpoint
+        .export_bundle_with_options(
+            t.space,
+            rtk_types::Seq(message.seq.0 - 1),
+            rtk_proto::MAX_BUNDLE_LEN,
+            1,
+            false,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    let signed = rtk_proto::UnverifiedBundle::decode(&bytes)
+        .unwrap()
+        .verify(&t.alice.endpoint.device_key())
+        .unwrap();
+    let [rtk_proto::BundleItem::Sequenced(delivery)] = signed.items() else {
+        panic!("expected one request")
+    };
+    assert!(
+        delivery
+            .header
+            .statement
+            .wake_targets
+            .contains(&t.bob.principal)
+    );
+    assert_eq!(
+        delivery.annotation.statement.wake_granted,
+        WakeLevel::Normal
+    );
+    let report = t.bob.endpoint.import_bundle(bytes.clone()).await.unwrap();
+    assert_eq!(report.freshness, None);
+    assert_eq!(report.items[0].outcome, None);
+    let readable_without_wake = async |t: &Pair| {
+        let bob = &t.bob.endpoint;
+        assert!(bob.prepare_activation(16).await.unwrap().is_none());
+        assert!(bob.take_wakes(16).await.unwrap().is_empty());
+        assert!(bob.next_dispatch().await.unwrap().is_none());
+        assert_eq!(t.state(message).await, InboxState::InboxOnly);
+        assert!(
+            bob.open_requests(16)
+                .await
+                .unwrap()
+                .iter()
+                .any(|entry| entry.request == request)
+        );
+        assert!(bob.body(message).await.is_ok());
+    };
+    readable_without_wake(&t).await;
+    t.bob.reopen(&t.pki).await;
+    readable_without_wake(&t).await;
+    let replay = t.bob.endpoint.import_bundle(bytes).await.unwrap();
+    assert_eq!(replay.items, report.items);
+    readable_without_wake(&t).await;
+    assert_eq!(
+        t.bob.endpoint.dispatch(message).await.unwrap().level,
+        WakeLevel::None
+    );
     t.close().await;
 }

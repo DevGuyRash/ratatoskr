@@ -680,9 +680,11 @@ async fn cosign(
 /// `release-lines`: what is taken from it is public, and is checked again.
 ///
 /// Run again it adds signatures to a change that is kept, which a change of signers can require.
+/// With `active_channel`, repair only that line's copy of a previously logged change.
 pub async fn change_trust(
     state: &Path,
     previous_state: Option<&Path>,
+    active_channel: Option<&Path>,
     network: WitnessNetwork,
     parts: Vec<SignedTrustChange>,
 ) -> Result<()> {
@@ -700,9 +702,21 @@ pub async fn change_trust(
     }
     check_trust(&next)?;
     let mut signatures: Vec<_> = parts.into_iter().map(|part| part.signature).collect();
-    let directory = line(state, &next.origin)?;
+    let active = active_channel
+        .map(read::<ReleaseConfiguration>)
+        .transpose()?;
+    let directory = match &active {
+        Some(channel) => line_path(state, &channel.trust.origin),
+        None => line(state, &next.origin)?,
+    };
     let mut history = History::read(&directory)?;
-    if history.trust_changes.is_empty() && history.rotations.is_empty() {
+    if let Some(channel) = &active {
+        if history.trust_changes.last().map(|change| &change.next) != Some(&channel.trust) {
+            return Err(Error::denied(
+                "the selected channel does not match the saved history",
+            ));
+        }
+    } else if history.trust_changes.is_empty() && history.rotations.is_empty() {
         // The line goes on from the log that is given up. Without it, changes that installations
         // still have to follow would be lost.
         let before = line_path(previous_state.unwrap_or(state), &previous.origin);
@@ -726,6 +740,11 @@ pub async fn change_trust(
         TrustChange::verify_signatures(&previous, &next, &change.signatures, &signers)
             .map_err(domain)?;
     } else {
+        if active.is_some() {
+            return Err(Error::denied(
+                "the selected channel has no such change of trust",
+            ));
+        }
         if history
             .trust_changes
             .last()
