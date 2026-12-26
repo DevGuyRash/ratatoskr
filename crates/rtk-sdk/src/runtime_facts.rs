@@ -22,11 +22,12 @@ pub(crate) fn facts(
 ) -> Result<ConfigFacts> {
     let decision = rtk_labels::labels::evaluate(input, ctx.now);
     let identity = ctx.identity()?;
-    let set = if ctx.preview {
+    let set = if ctx.preview.is_some() {
         crate::identity_journal::state_of(ctx, ctx.principal()?)?
     } else {
         crate::identity_journal::settle(ctx)?
-    }.controller_set;
+    }
+    .controller_set;
     let set = set
         .as_ref()
         .or(identity.credential.statement.controller_set.as_ref());

@@ -185,3 +185,24 @@ fn checkpoint_failure_after_commit_is_outcome_unknown_and_preserves_the_write() 
         b"next"
     );
 }
+
+#[test]
+fn inspection_rejects_and_rolls_back_even_a_successful_write() {
+    let store = EndpointStore::in_memory().unwrap();
+    let attempted = store.inspect(|tx| {
+        tx.execute(
+            "INSERT INTO endpoint_kv VALUES (?1,?2)",
+            params![b"outbox", b"frame"],
+        )
+        .map_err(sql)?;
+        Ok(())
+    });
+    assert!(matches!(attempted, Err(StoreError::Invalid(_))));
+    let count: i64 = store
+        .inspect(|tx| {
+            tx.query_row("SELECT count(*) FROM endpoint_kv", [], |row| row.get(0))
+                .map_err(sql)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+}

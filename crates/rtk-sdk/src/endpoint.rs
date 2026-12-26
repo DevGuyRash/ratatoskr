@@ -201,7 +201,7 @@ pub struct Endpoint {
 /// One live endpoint transaction with everything a decision needs.
 pub(crate) struct Ctx<'a> {
     pub inner: &'a Inner,
-    pub preview: bool,
+    pub preview: Option<Preview>,
     pub tx: &'a Tx<'a>,
     /// The time to judge by: this device's own, or an item's while that is judged at the time the
     /// sequencer gave it.
@@ -395,15 +395,34 @@ pub(crate) fn install(
     ctx.tx.put(kind::SINGLETON, IDENTITY, identity)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Preview {
+    Cached,
+    Current(rtk_types::SpaceId, rtk_types::Seq),
+}
+
 tokio::task_local! {
-    static PREVIEW: ();
+    static PREVIEW: Preview;
 }
 
 impl Endpoint {
     /// Scope the endpoint reads of a §21.5 diagnostic, including nested driver lookups.
     /// Only covers SDK transactions awaited here, never spawned tasks or external I/O.
     pub async fn preview_reads<F: std::future::Future>(reads: F) -> F::Output {
-        PREVIEW.scope((), reads).await
+        if PREVIEW.try_with(|_| ()).is_ok() {
+            reads.await
+        } else {
+            PREVIEW.scope(Preview::Cached, reads).await
+        }
+    }
+
+    /// Require the transaction that evaluates the action to cover the observed log head.
+    pub(crate) async fn preview_at<F: std::future::Future>(
+        space: rtk_types::SpaceId,
+        head: rtk_types::Seq,
+        reads: F,
+    ) -> F::Output {
+        PREVIEW.scope(Preview::Current(space, head), reads).await
     }
 
     pub(crate) async fn inspect<T, F>(&self, apply: F) -> Result<T>
@@ -715,7 +734,7 @@ impl Endpoint {
     {
         let inner = self.inner.clone();
         let delegate = self.delegate.clone();
-        let preview = PREVIEW.try_with(|_| ()).is_ok();
+        let preview = PREVIEW.try_with(|head| *head).ok();
         self.pool
             .submit(move || {
                 inner.transaction(preview, |ctx| {
@@ -1083,18 +1102,18 @@ impl Inner {
         let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
         crate::ledger_retention::maintain(self, self.clock.now(), &mut **rng)
     }
-    pub(crate) fn transact<T>(&self, apply: impl FnOnce(&mut Ctx<'_>) -> Result<T>) -> Result<T> {
-        self.transaction(false, apply)
-    }
-
-    fn transaction<T>(&self, preview: bool, apply: impl FnOnce(&mut Ctx<'_>) -> Result<T>) -> Result<T> {
+    fn transaction<T>(
+        &self,
+        preview: Option<Preview>,
+        apply: impl FnOnce(&mut Ctx<'_>) -> Result<T>,
+    ) -> Result<T> {
         let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
         // Read only once it is this transaction's turn: what the one before it stored would
         // otherwise be dated after `now`, and fresh authority would count as stale.
         let now = self.clock.now();
         let durable_generation = std::cell::Cell::new(None);
         let startup_change = std::cell::Cell::new(None);
-        let result = self.db.txn(|tx| {
+        let result = self.db.transaction(preview.is_some(), |tx| {
             if self.is_duplicate(tx)? {
                 return Err(Outcome::DeviceDuplicate.into());
             }
@@ -1110,15 +1129,8 @@ impl Inner {
                 unjudged: std::cell::Cell::new(false),
                 waiting: std::cell::Cell::default(),
             };
-            if preview {
-                // A nested lookup that unexpectedly writes must roll back. Never catch up
-                // the keystore counter or publish startup changes from a diagnostic.
-                let before = tx.raw().total_changes();
-                let value = apply(&mut ctx)?;
-                if before != tx.raw().total_changes() {
-                    return Err(Outcome::PolicyInputStale.into());
-                }
-                return Ok(value);
+            if ctx.preview.is_some() {
+                return apply(&mut ctx);
             }
             // Bounded cleanup participates in ordinary endpoint activity, including reads
             // after an offline interval. No expired backup remains an idempotency response.

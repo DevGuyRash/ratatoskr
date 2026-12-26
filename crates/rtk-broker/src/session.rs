@@ -3885,11 +3885,17 @@ where
         .unwrap_or(usize::MAX)
         .clamp(1, shared.limits.catch_up_page);
     let from = Seq(read.after.0.saturating_add(1)).max(recipient.joined_at);
-    let items = shared
-        .journals
-        .primary
-        .read_space_from(read.space, from, max)
-        .await?;
+    // A zero-item read asks only for the authorized high-water mark (§21.5).
+    // It must never send a delivery into the caller's ordinary receive loop.
+    let items = if read.max == 0 {
+        Vec::new()
+    } else {
+        shared
+            .journals
+            .primary
+            .read_space_from(read.space, from, max)
+            .await?
+    };
     // Fewer than it asked for: there is nothing more to read.
     let mut whole = items.len() < max;
     let recovery_burns = if shared.journals.mode() == crate::journal::ServingMode::FailClosed

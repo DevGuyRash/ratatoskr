@@ -228,7 +228,7 @@ pub struct CursorRead {
     pub space: SpaceId,
     /// Everything after this sequence number.
     pub after: Seq,
-    /// At most this many items.
+    /// At most this many items. Zero requests only the authorized end position.
     pub max: u32,
 }
 
