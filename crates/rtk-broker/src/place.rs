@@ -231,7 +231,7 @@ pub(crate) fn embedded_machine(directory: &Path, bind: bool) -> crate::BrokerRes
     let current = || {
         rtk_crypto::MachineId::detect()
             .map(|id| id.binding())
-            .map_err(crate::BrokerError::from_outcome)
+            .map_err(|error| crate::BrokerError::from_outcome(&error))
     };
     let mut file = match File::open(&path) {
         Ok(file) => file,
