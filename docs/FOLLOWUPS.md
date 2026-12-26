@@ -604,7 +604,7 @@ The daemon creates, lists, opens, revokes and explains handles (L0), snapshots a
   - *An operation that needs an approval is not sent a second time.* The first send spends the approval, so an effect the system never acted on stays unknown until somebody settles it.
   - *A request whose effect the daemon settled later gets no result message.* The space gets the sealed resolution. Invoking the request again before its deadline fetches the result without another call.
   - *`rtk explain` shows such an operation as E3,* which promises less than it does (`rtk-sdk/src/preflight.rs`).
-  - *Catalogs written before this version cannot be read* (`extensions.rce`, `metadata-extension.rce`): the manifest has a new field. Move the file away and run `rtk ext provision` again.
+  - Existing non-E2 operations in `extensions.rce` and `metadata-extension.rce` need no change for this upgrade. Only E2 operations require an `outcome_lookup` URL.
 
 <a id="integration-and-evidence"></a>
 
