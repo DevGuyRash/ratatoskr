@@ -28,6 +28,10 @@ pub struct OperationDescriptor {
     /// E2 external retention window used by reconciliation.
     #[serde(default)]
     pub external_retention_window: Option<DurationMs>,
+    /// The provisioned adapter declares both durable keys and lookup (§10.2).
+    /// A retention interval alone establishes neither.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keyed_lookup: bool,
 }
 
 impl OperationDescriptor {
@@ -64,6 +68,7 @@ impl OperationDescriptor {
             ceremony_required,
             consent_exempt: false,
             external_retention_window: None,
+            keyed_lookup: false,
         })
     }
 
@@ -146,6 +151,7 @@ impl OperationRegistry {
                 ceremony_required: false,
                 consent_exempt: false,
                 external_retention_window: None,
+            keyed_lookup: false,
             })
     }
 
@@ -207,6 +213,7 @@ fn descriptor(
         approval_required: approval,
         ceremony_required: ceremony,
         consent_exempt: matches!(op, "andon" | "cancel" | "revoke" | "remove"),
+        keyed_lookup: false,
         external_retention_window: (effect == EffectClass::E2).then_some(DurationMs::from_days(30)),
     }
 }

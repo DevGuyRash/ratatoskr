@@ -3005,6 +3005,16 @@ async fn an_e2_effect_whose_answer_was_lost_is_looked_up_and_happens_once() {
     use rtk_testkit::Disposition;
     let k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
 
+    let mut request = send_request(k.e.space, k.e.thread, 10);
+    request.operation = "test.net.pinned".into();
+    request.args = serde_json::json!({});
+    let preview = completed(k.e.daemon.call::<ops::Preflight>(&PreflightRequest {
+        action: PreflightAction::Request(request),
+        cached_only: true,
+    }).await);
+    assert_eq!(preview.effect, EffectClass::E2);
+    assert!(k.fake.requests().is_empty());
+
     // The system acted and answered with an error: the lookup finds it, and nothing is sent again.
     k.fake.queue(Disposition::FailAfter(503));
     let found = match k.call(10).await {
