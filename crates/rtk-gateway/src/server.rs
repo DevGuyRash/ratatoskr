@@ -492,6 +492,7 @@ impl Gateway {
                     result: None,
                     outcome: None,
                     accepted: false,
+                    wake: None,
                     waiting: None,
                 })
             }
@@ -548,6 +549,7 @@ impl Gateway {
                     result: Some(self.endpoint.sent_ref(id).await?),
                     outcome: None,
                     accepted: false,
+                    wake: None,
                     waiting: None,
                 })
             }

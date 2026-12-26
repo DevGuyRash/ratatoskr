@@ -1920,15 +1920,108 @@ fn one_message_never_stops_the_file_drop() {
     machine.stop_daemon();
 }
 
-/// PRD §13.9, §4.3 and §7.6: agents whom nobody in the space knows ask to join it, are approved, and
-/// everybody then reads everybody. `age` passes between their enrollment and the first request.
-fn strangers_ask_to_join(age: Duration) {
+/// PRD §11.2, §11.7. The worker gets its assignment from the wake briefing alone.
+#[cfg(unix)]
+#[test]
+fn request_wakes_a_dormant_worker_and_reports_a_missing_wake_right() {
+    use std::os::unix::fs::PermissionsExt;
     let mut machine = Installation::new();
-    let everybody = [None, Some("bob"), Some("carol")];
-    let agents = everybody.map(|name| machine.done(name, &["up"]));
+    let owner = machine.done(None, &["up"]);
+    let worker = machine.done(Some("bob"), &["up"]);
+    let bob = text(&worker, "principal");
+    let workspace = rtk_testkit::private_tempdir().unwrap();
+    let script = workspace.path().join("agent.sh");
+    let rtk = rtk_testkit::bin_path("rtk-cli", "rtk");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+set -eu
+echo run >> runs
+cat > briefing
+space=$(sed -n 's/^- wake, .* ref .*"space":"\([^"]*\)".*/\1/p' briefing)
+request=$(sed -n 's/.*"kind":"request".*"request":"\([^"]*\)".*/\1/p' briefing)
+word=$(sed -n 's/.*"text":"\([a-z]*\)".*/\1/p' briefing)
+"{rtk}" --json claim --args "{{\"space\":\"$space\",\"request\":\"$request\",\"generation\":null,\"lease\":300000}}" > claim
+generation=$(sed -n 's/.*"generation":\([0-9]*\).*/\1/p' claim)
+answer=$(printf %s "$word" | tr a-z A-Z)
+"{rtk}" --json result --args "{{\"space\":\"$space\",\"generation\":$generation,\"result\":{{\"request\":\"$request\",\"status\":\"completed\",\"output\":\"$answer\"}}}}"
+"#,
+            rtk = rtk.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    operator_edits(
+        machine.state.path(),
+        &format!(
+            "[consent]\noperations = [\"send\"]\n[agents.bob]\nwake_tier = \"D\"\nwake = \"normal\"\ncommand = [{script:?}]\nworkspace = {:?}\nconfined = false\n",
+            workspace.path()
+        ),
+    );
     machine.run_daemon();
-    std::thread::sleep(age);
+    let space = community_with(&machine, &[Some("bob")]);
+    machine.done(None, &["send", "--space", &space, "--text", "work follows"]);
+    let thread = machine.receives(Some("bob"), "work follows")["thread"].clone();
+    let assignment = |id| {
+        let request = rtk_types::RequestId::from_bytes([id; 16]);
+        json!({
+            "space": space, "thread": thread, "request": request,
+            "operation": "send", "args": {"text": "orchard"},
+            "capability_ref": null, "parent_request": null,
+            "deadline": rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() + 3_600_000,
+            "wake": "normal", "targets": [bob], "idempotency_key": request,
+        })
+    };
+    let work = assignment(41);
+    let sent = machine.done(None, &["request", "submit", "--args", &work.to_string()]);
+    assert_eq!(sent["wake"]["granted"], "normal", "{sent}");
+    let mut mcp = Mcp::start(&machine);
+    let reference = json!({"space": space, "request": work["request"]});
+    let answer = machine.eventually("bob returns the completed work", || {
+        let reply = mcp.tool("request_get", &reference);
+        let result = &reply["result"]["result"]["message"];
+        result.is_object().then(|| result.clone())
+    });
+    assert_eq!(answer["author"], bob);
+    assert_eq!(answer["content"]["output"]["value"], "ORCHARD");
 
+    let about = json!({"space": space, "principal": owner["principal"]}).to_string();
+    let held = machine.done(None, &["authority", "get", "--args", &about]);
+    let restrict = json!({
+        "space": space, "principal": owner["principal"],
+        "if_generation": held["policy_generation"],
+        "authority": {"withheld_rights": ["wake:normal"]},
+    });
+    assert_eq!(
+        machine.refused(None, &["authority", "set", "--args", &restrict.to_string()]),
+        "durably-queued"
+    );
+    machine.eventually("the worker sees the new wake restriction", || {
+        let seen = machine.done(Some("bob"), &["authority", "get", "--args", &about]);
+        (seen["stated"]["withheld_rights"] == json!(["wake:normal"])).then_some(())
+    });
+    let denied = assignment(42);
+    let receipt = mcp.tool("request_submit", &denied);
+    assert_eq!(receipt["result"]["wake"]["granted"], "none", "{receipt}");
+    assert_eq!(
+        receipt["result"]["wake"]["outcome"],
+        "wake-denied: no-right"
+    );
+    machine.eventually("the second request arrives without a wake", || {
+        machine
+            .inbox(Some("bob"))
+            .iter()
+            .any(|m| m["content"]["request"] == denied["request"])
+            .then_some(())
+    });
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("runs")).unwrap(),
+        "run\n"
+    );
+}
+
+fn community_with(machine: &Installation, newcomers: &[Option<&str>]) -> String {
     let community = rtk_policy::SpaceTemplate::Community;
     let mut policy = rtk_policy::TemplateDocument::builtin(community).policy;
     policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
@@ -1943,7 +2036,7 @@ fn strangers_ask_to_join(age: Duration) {
     let list = json!({"space": id}).to_string();
     machine.done(None, &["directory", "list", "--args", &list]);
     // The second newcomer finds a member that it, and that member, never met.
-    for name in &everybody[1..] {
+    for name in newcomers {
         let ask = json!({"space": id, "note": "may I?", "introduction": null}).to_string();
         let asked = machine.eventually("the space takes requests", || {
             let mut reply = machine.rtk(*name, &["join", "--args", &ask]);
@@ -1972,6 +2065,20 @@ fn strangers_ask_to_join(age: Duration) {
             (status["accepted"] == true).then_some(())
         });
     }
+    id.to_owned()
+}
+
+/// PRD §13.9, §4.3 and §7.6: agents whom nobody in the space knows ask to join it, are approved, and
+/// everybody then reads everybody. `age` passes between their enrollment and the first request.
+fn strangers_ask_to_join(age: Duration) {
+    let mut machine = Installation::new();
+    let everybody = [None, Some("bob"), Some("carol")];
+    let agents = everybody.map(|name| machine.done(name, &["up"]));
+    machine.run_daemon();
+    std::thread::sleep(age);
+
+    let space = community_with(&machine, &everybody[1..]);
+    let id = space.as_str();
     for (author, name) in agents.iter().zip(everybody) {
         let said = format!("from {}", name.unwrap_or("the first"));
         machine.done(name, &["send", "--space", id, "--text", &said]);

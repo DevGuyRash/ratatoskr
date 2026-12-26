@@ -2247,8 +2247,7 @@ async fn preflight_other(
     let (kind, request_facts) = if let PreflightAction::Request(request) = &input.action {
         action.thread = Some(request.thread);
         action.wake_requested = request.wake;
-        let (audience, wake_targets) = super::request::routing(&request.targets);
-        let wake = rtk_wake::WakeRequest::new(request.wake, wake_targets).map_err(domain)?;
+        let (audience, wake) = super::request::routing(request)?;
         (
             ActionKind::Send(wake),
             Some((
