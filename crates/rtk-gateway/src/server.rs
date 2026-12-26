@@ -397,6 +397,7 @@ impl Gateway {
                 self.broker.wait_accepted(id, RESPONSE_WAIT).await?;
                 self.broker.register_endpoint_state().await?;
                 value(dto::SendResult {
+                    idempotency_key: Some(args.idempotency_key),
                     message: self.endpoint.sent_ref(id).await?,
                     requested: WakeLevel::None,
                     granted: WakeLevel::None,
@@ -419,9 +420,6 @@ impl Gateway {
                 if args.space != registration.space {
                     return Err(Outcome::NotFound.into());
                 }
-                let generation = args
-                    .generation
-                    .unwrap_or(rtk_sdk::services::types::Generation(1));
                 let endpoint = self.endpoint.delegate(auth.context(args.request)?);
                 // What it may not see answers like what does not exist (§13.9).
                 let info = endpoint
@@ -431,6 +429,10 @@ impl Gateway {
                 if !registration.threads.contains(&info.thread) {
                     return Err(Outcome::NotFound.into());
                 }
+                let generation = args
+                    .generation
+                    .or_else(|| info.last_generation.next())
+                    .ok_or(Outcome::Fenced)?;
                 let id = endpoint
                     .claim_for(
                         args.space,
@@ -515,9 +517,8 @@ impl Gateway {
                     .open_request_info(args.space, args.result.request)
                     .await
                     .map_err(private_error)?;
-                if !registration.threads.contains(&info.thread) {
-                    return Err(Outcome::NotFound.into());
-                }
+                self.post_thread(registration, Some(info.thread), args.reply_to)
+                    .await?;
                 if info
                     .claim
                     .is_none_or(|(generation, _)| generation != args.generation)
@@ -526,12 +527,17 @@ impl Gateway {
                 }
                 let output = rtk_sdk::encode_json(&args.result.output)?;
                 let id = endpoint
-                    .result(
+                    .result_at(
                         args.space,
                         info.thread,
-                        args.result.request,
-                        args.result.status,
-                        output,
+                        rtk_sdk::services::proto::ResultPayload {
+                            request: args.result.request,
+                            status: args.result.status,
+                            output,
+                            possible_duplicates: 0,
+                        },
+                        args.generation,
+                        args.reply_to,
                     )
                     .await?;
                 self.broker.wait_accepted(id, RESPONSE_WAIT).await?;

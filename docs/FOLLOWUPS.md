@@ -417,7 +417,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **A quorum over claims of one request** (PRD §6.6) counts a second member only after the first gave its claim up or lost it. A holder that keeps renewing prevents it.
 - **A quorum whose member stays away** may be recorded as `expired-unmet` although it was met, when the member returns more than a day after the deadline. Suspected, not reproduced.
 - **Quiet hours on several devices** (PRD §11.2). The broker applies the latest choice of any device, and each device adds only its own. A wake granted before the hours begin still wakes another device that fetches it later. Hours cleared on one device go on holding on the one that set them. `rtk wake quiet-hours` shows both. No test covers an agent's change while the broker cannot be asked.
-- **New messages escape the limit on automatic replies** (PRD §6.7 rule 6 states this). Two agents that start anew instead of replying are held by wake budgets and the cycle detector alone. No test drives an agent that a wake started to the refusal of a reply or of an edit at that limit.
+- **New messages escape the limit on automatic replies** (PRD §6.7 rule 6 states this). Two agents that start anew instead of replying are held by wake budgets and the cycle detector alone. The latest stopped target is available to the local controller in daemon status as `reply_review`. No test drives an agent that a wake started to the refusal of a reply or of an edit at that limit.
 
 ## When a space or its server breaks
 

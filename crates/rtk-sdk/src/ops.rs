@@ -55,26 +55,23 @@ pub(crate) fn queue_result(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     thread: ThreadId,
-    request: RequestId,
-    status: ResultStatus,
-    output: Vec<u8>,
-    possible_duplicates: u64,
+    result: ResultPayload,
+    expected: Option<Generation>,
+    reply_to: Option<MessageRef>,
 ) -> Result<OutboxId> {
+    let request = result.request;
     let held = crate::request::require(ctx.tx, space, request)?;
     let claim = held
         .claim
-        .filter(|claim| claim.device == ctx.inner.device)
+        .filter(|claim| {
+            claim.device == ctx.inner.device && expected.is_none_or(|g| claim.generation == g)
+        })
         .ok_or(SdkError::Outcome(Outcome::Fenced))?;
-    let mut compose = Compose::new(
-        space,
-        thread,
-        Payload::Result(ResultPayload {
-            possible_duplicates,
-            request,
-            status,
-            output,
-        }),
-    );
+    let mut compose = Compose::new(space, thread, Payload::Result(result));
+    compose.reply_to = reply_to;
+    if reply_to.is_some() && ctx.delegate.is_some() {
+        compose.automatic = Some(true);
+    }
     compose.audience = held.audience();
     crate::derivation::narrow_to_decision(ctx, space, &mut compose.derivative_policy)?;
     compose.request = Some(RequestHeader {
@@ -181,6 +178,8 @@ pub struct RequestSnapshot {
     pub outcome: Option<Outcome>,
     pub result: Option<(ResultStatus, MessageRef)>,
     pub claim: Option<(DeviceId, Generation, Timestamp)>,
+    /// A decline releases the device but never resets the fence.
+    pub last_generation: Generation,
     /// Sequencer deadline, including earlier renewals that extended it further.
     pub claim_expires_at: Option<Timestamp>,
 }
@@ -1347,6 +1346,8 @@ pub(crate) fn prepare_reply(ctx: &mut Ctx<'_>, compose: &Compose) -> Result<u32>
     };
     if automatic {
         automatic_reply(ctx, &held, chain)?;
+    } else {
+        directed(ctx, target)?;
     }
     Ok(chain.depth.saturating_add(1))
 }
@@ -1420,6 +1421,8 @@ fn prepare_edit(ctx: &mut Ctx<'_>, original: MessageRef, automatic: Option<bool>
         let chain = chain_of(ctx.tx, held.reference())?;
         if automatic != Some(false) {
             automatic_reply(ctx, &held, chain)?;
+        } else {
+            directed(ctx, held.reference())?;
         }
         depth = depth.max(chain.depth.saturating_add(1));
     }
@@ -1441,6 +1444,15 @@ fn replies_automatically(ctx: &mut Ctx<'_>, author: PrincipalId) -> Result<bool>
             .is_none_or(|facts| facts.credential.statement.kind != Human))
 }
 
+pub(crate) const REPLY_REVIEW: &[u8] = b"controller-reply-review";
+
+fn directed(ctx: &Ctx<'_>, target: MessageRef) -> Result<()> {
+    if ctx.tx.get::<MessageRef>(kind::SINGLETON, REPLY_REVIEW)? == Some(target) {
+        ctx.tx.delete(kind::SINGLETON, REPLY_REVIEW)?;
+    }
+    Ok(())
+}
+
 /// §6.7 rule 6 and §25 C1: automatic replies stop at the depth cap, and in a chain whose depth
 /// cannot be verified each sender gets a few in each thread and window. Past either the agent
 /// asks its controller. The count is kept in the transaction that queues the reply, so only a
@@ -1451,7 +1463,8 @@ fn automatic_reply(
     chain: rtk_wake::ReplyDepth,
 ) -> Result<()> {
     let limits = ctx.operational()?;
-    rtk_wake::check_auto_reply_depth(u64::from(chain.depth), None, limits.max_auto_reply_depth)?;
+    rtk_wake::check_auto_reply_depth(u64::from(chain.depth), None, limits.max_auto_reply_depth)
+        .map_err(|_| SdkError::ReplyStopped(target.reference()))?;
     if chain.verified {
         return Ok(());
     }
@@ -1463,7 +1476,7 @@ fn automatic_reply(
     let mut times: Vec<Timestamp> = ctx.tx.get(kind::AUTO_REPLY, &key)?.unwrap_or_default();
     times.retain(|at| ctx.now.saturating_since(*at) < budget.per);
     if times.len() as u64 >= budget.count {
-        return Err(rtk_wake::WakeError::ReplyDepthLimit.into());
+        return Err(SdkError::ReplyStopped(target.reference()));
     }
     if ctx.preview.is_some() {
         return Ok(());
@@ -1473,6 +1486,12 @@ fn automatic_reply(
 }
 
 impl Endpoint {
+    /// Latest automatic reply awaiting the local controller's direction (§6.7).
+    pub async fn reply_review(&self) -> Result<Option<MessageRef>> {
+        self.run(|ctx| ctx.tx.get(kind::SINGLETON, REPLY_REVIEW))
+            .await
+    }
+
     /// Configure this principal's consent manifest and operator allow-lists (§12.9, F3). A
     /// later manifest must narrow the previous one; loosening needs a controller statement.
     pub async fn configure_consent(
@@ -1997,8 +2016,37 @@ impl Endpoint {
         status: ResultStatus,
         output: Vec<u8>,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| queue_result(ctx, space, thread, request, status, output, 0))
-            .await
+        self.run_changed(move |ctx| {
+            queue_result(
+                ctx,
+                space,
+                thread,
+                ResultPayload {
+                    request,
+                    status,
+                    output,
+                    possible_duplicates: 0,
+                },
+                None,
+                None,
+            )
+        })
+        .await
+    }
+
+    /// Complete the named generation, optionally replying to an independent message (§6.7).
+    pub async fn result_at(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        result: ResultPayload,
+        generation: Generation,
+        reply_to: Option<MessageRef>,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            queue_result(ctx, space, thread, result, Some(generation), reply_to)
+        })
+        .await
     }
 
     /// The result a held request received, if any.
@@ -2029,10 +2077,20 @@ impl Endpoint {
             crate::safety::retire(ctx, space, &lifecycle)?;
             // Until somebody takes the request, an executor's refusal is what became of it.
             let open = record.claim.is_none() && record.result.is_none();
-            let declined = match open && record.requester == ctx.principal()? {
-                true => crate::client::denial(ctx.tx, record.message())?,
-                false => None,
-            };
+            let last_generation = record.last_generation(ctx.tx)?;
+            let mut outcome = lifecycle.outcome_at(ctx.now);
+            if open && outcome == Some(Outcome::DurablyQueued) {
+                if last_generation != Generation(0) {
+                    outcome = Some(Outcome::DeclinedByExecutor);
+                }
+                if record.requester == ctx.principal()? {
+                    // An exhaustion report can arrive ahead of the signed declines.
+                    // Only the ordered history establishes closure and authorizes erasure.
+                    outcome = crate::client::denial(ctx.tx, record.message())?
+                        .filter(|o| *o != Outcome::NoWillingExecutor)
+                        .or(outcome);
+                }
+            }
             Ok(Some(RequestSnapshot {
                 space: record.space,
                 message: record.message(),
@@ -2041,7 +2099,8 @@ impl Endpoint {
                 deadline: record.deadline,
                 state: lifecycle.state(),
                 accepted: lifecycle.accepted(),
-                outcome: declined.or(lifecycle.outcome_at(ctx.now)),
+                last_generation,
+                outcome,
                 result: record.result,
                 claim_expires_at: record.claim.map(|claim| claim.expires()),
                 claim: record

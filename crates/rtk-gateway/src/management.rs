@@ -224,6 +224,7 @@ async fn join(gateway: &Gateway, input: dto::JoinRequest) -> Result<serde_json::
     let progress = gateway.endpoint.queue_join_submission(sealed).await?;
     let view = join_view(progress);
     serde_json::to_value(dto::JoinView {
+        next_step: dto::JoinView::next_step(&view.state),
         space: view.space,
         request: view.request,
         state: view.state,
@@ -244,6 +245,7 @@ async fn joining(gateway: &Gateway, input: dto::RequestRef) -> Result<serde_json
         .filter(|progress| progress.space == input.space)
         .ok_or(Outcome::NotFound)?;
     serde_json::to_value(dto::RequestDetail {
+        claim: None,
         status: join_view(progress),
         request: None,
         result: None,

@@ -3215,10 +3215,14 @@ impl<S: ExternalSystem> Run<'_, S> {
                             ctx,
                             log.space,
                             log.thread,
-                            log.request,
-                            status,
-                            posted.body,
-                            log.duplicates,
+                            rtk_proto::ResultPayload {
+                                request: log.request,
+                                status,
+                                output: posted.body,
+                                possible_duplicates: log.duplicates,
+                            },
+                            Some(log.claim_generation),
+                            None,
                         )?;
                         log.result = Some(id);
                         persist_log(ctx, &mut log)?;

@@ -216,6 +216,22 @@ fn never_wakes(kind: &Kind) -> bool {
     matches!(kind, Kind::Reaction | Kind::Progress)
 }
 
+/// §6.7. Coalesce one sender's replies to the same target for a minute. Across
+/// spaces, at most eight distinct badges per sender in that rolling minute.
+/// This ledger belongs to the endpoint, independent of wakes and model runs.
+fn reply_flag(ctx: &Ctx<'_>, sender: PrincipalId, target: MessageRef) -> Result<bool> {
+    const FLAGS: &str = "reply-flags";
+    let mut recent: Vec<(rtk_types::Timestamp, MessageRef)> =
+        ctx.tx.get(FLAGS, sender.as_bytes())?.unwrap_or_default();
+    recent.retain(|(at, _)| ctx.now.saturating_since(*at) < rtk_types::DurationMs::from_mins(1));
+    if recent.len() >= 8 || recent.iter().any(|(_, seen)| *seen == target) {
+        return Ok(false);
+    }
+    recent.push((ctx.now, target));
+    ctx.tx.put(FLAGS, sender.as_bytes(), &recent)?;
+    Ok(true)
+}
+
 /// Add a validated message to the inbox with its flags (§11.9): flags are computed here from
 /// the sealed body, spend no wake budget, and never involve the broker.
 ///
@@ -264,7 +280,8 @@ pub(crate) fn enqueue(
                     sender,
                     Some(header.thread),
                 )?
-                .is_allow();
+                .is_allow()
+                && reply_flag(ctx, sender, target)?;
             if consented {
                 ctx.tx.put(
                     kind::REPLIED_TO,
@@ -451,6 +468,11 @@ pub(crate) fn burn_entry(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> 
     crate::activation::clear_unread(ctx.tx, space, seq)?;
     crate::handling::activation_settled_at(ctx.tx, space, seq)?;
     if let Some(mut entry) = ctx.tx.get::<InboxEntry>(kind::INBOX, &key)? {
+        // A progress badge stands for live work only. Keep its signed history,
+        // not an empty placeholder in the coalesced inbox (§6.9).
+        if entry.kind == Kind::Progress {
+            return ctx.tx.delete(kind::INBOX, &key);
+        }
         if !matches!(entry.state, InboxState::Dispatched(_)) {
             entry.state = InboxState::BurnedBeforeDelivery;
         }

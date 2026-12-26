@@ -1154,6 +1154,7 @@ fn join_view(
         .unzip();
     let request = exchange_view(progress);
     rtk_api::dto::JoinView {
+        next_step: rtk_api::dto::JoinView::next_step(&request.state),
         space: request.space,
         request: request.request,
         state: request.state,
@@ -1259,6 +1260,7 @@ pub async fn join_read(
     Ok(Some(crate::api::completed(
         OperationId::RequestGet,
         rtk_api::dto::RequestDetail {
+            claim: None,
             status: exchange_view(progress),
             request: None,
             result: None,
