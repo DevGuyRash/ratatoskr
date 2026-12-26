@@ -39,8 +39,9 @@ impl Minted {
             "wake_targets": [woken.principal()], "retention": null, "burn": null,
             "derivative_policy": null,
         });
-        let sent = self.ask(&["send", "--args", &message.to_string()]);
-        refused(&sent, "durably-queued");
+        let sent = result(self.ask(&["send", "--args", &message.to_string()]));
+        assert_eq!(sent["granted"], "normal", "{sent}");
+        assert_eq!(sent["wake_outcome"], Value::Null, "{sent}");
     }
 }
 
@@ -183,14 +184,18 @@ pub fn waking(report: &mut Report) {
         &script,
         &format!(
             r#"#!/bin/sh
-echo $$ >> runs
 cat > briefing
 id -u > account
 env > environment
-if [ -e wait ]; then exec sleep 600; fi
+if [ -e wait ]; then
+    echo $$ >> runs
+    exec sleep 600
+fi
+echo $$ >> runs
 ref=$(sed -n 's/^- wake, .* ref \({{.*}}\)$/\1/p' briefing | head -n 1)
 {rtk} --json ack --args "{{\"message\": $ref}}" > ack
 {rtk} --json config set --args '{{"toml": ""}}' > config
+[ "$?" -eq 3 ]
 "#,
             rtk = program("rtk").display()
         ),
@@ -253,9 +258,12 @@ ref=$(sed -n 's/^- wake, .* ref \({{.*}}\)$/\1/p' briefing | head -n 1)
     in_session(&["start", STARTER_UNIT]);
     runs_again(before + 1);
     let interrupted = last();
+    let before_restart = read("runs").lines().count();
+    fs::remove_file(home.join("agent/briefing")).unwrap();
     fs::remove_file(home.join("agent/wait")).unwrap();
     systemctl(&["restart", "rtkd-run.service"]);
     gone(&interrupted);
+    runs_again(before_restart);
     completed("the wake is taken once nothing interrupts it");
     assert!(read("briefing").contains("  | one more thing\n"));
     report.step("an agent ends with the operator's session or with the service, and its wake is tried again when both are there");
