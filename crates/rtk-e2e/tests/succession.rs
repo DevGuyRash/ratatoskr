@@ -183,7 +183,12 @@ impl Seat {
             connector(&world.env, &world.pki, addr),
             space,
         );
-        self.client.connected(sdk::WAIT).await.unwrap();
+        if let Err(error) = self.client.connected(sdk::WAIT).await {
+            panic!(
+                "successor connection failed: {error}, status {:?}",
+                *self.client.status().borrow()
+            );
+        }
     }
 }
 
@@ -973,7 +978,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     );
     // Verification of one inspection does not extend to a confirmation
     // after it expired, or to the ordering-only proposal for another server.
-    let other = world.propose(space, THIRD).await.unwrap();
+    let third_proposal = world.propose(space, THIRD).await.unwrap();
     let at = pki
         .now()
         .checked_sub(rtk_types::DurationMs::from_mins(4))
@@ -982,13 +987,14 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         checked_at: at,
         epoch: 1,
         generations: Default::default(),
-        proposal: other.clone(),
+        proposal: third_proposal.clone(),
     };
     owner
         .inspect_succession(rtk_proto::Signed::sign(report, &signer(&THIRD)).unwrap())
         .await
         .unwrap();
-    let Err(SdkError::CeremonyRequired(review)) = owner.approve_succession(other, None).await
+    let Err(SdkError::CeremonyRequired(review)) =
+        owner.approve_succession(third_proposal, None).await
     else {
         panic!("review required")
     };
@@ -1360,7 +1366,12 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     b.client.stop().await.unwrap();
     let mut wake = rtk_sdk::Compose::new(
         space,
-        owner.space_info(space).await.unwrap().main_thread,
+        a.member
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .main_thread,
         rtk_proto::Payload::Text(rtk_proto::TextPayload {
             text: "three".into(),
             supersedes: None,
@@ -1368,7 +1379,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     );
     wake.wake = rtk_types::WakeLevel::Normal;
     wake.wake_targets.insert(b.member.principal);
-    let sent = owner.send(wake).await.unwrap();
+    let sent = a.member.endpoint.send(wake).await.unwrap();
     let next = a.client.wait_accepted(sent, sdk::WAIT).await.unwrap();
     tokio::time::timeout(sdk::WAIT, async {
         while !push.pings().iter().any(|ping| {
