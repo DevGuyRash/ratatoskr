@@ -45,6 +45,7 @@ impl crate::BrokerClient {
             if statement.space != space || statement.nonce != nonce {
                 return Err(Outcome::SignatureInvalid.into());
             }
+            self.endpoint.inner.observe_clock(&sequencer, statement.at);
             let head = self.endpoint.replay_evidence(space, page.entries).await?;
             if head.position == statement.head.position {
                 return self.endpoint.finish_evidence_replay(proof, None).await;

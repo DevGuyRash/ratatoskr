@@ -128,9 +128,8 @@ pub(crate) struct Inner {
     pub startup: Mutex<StartupState>,
     /// Set when a broker's record was found behind this endpoint's state.
     pub regressed: std::sync::atomic::AtomicBool,
-    /// How far this machine's clock was ahead of the broker's when the last session began, in
-    /// milliseconds.
-    pub clock_ahead: std::sync::atomic::AtomicI64,
+    /// Last measured offset from the home broker in milliseconds, for diagnostics only.
+    clock_ahead: std::sync::atomic::AtomicI64,
     /// The spaces that the session under way has read to where they stood when it resumed them.
     pub read_to_end: std::sync::Mutex<BTreeSet<SpaceId>>,
     duplicate: std::sync::atomic::AtomicBool,
@@ -165,6 +164,19 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
+    /// Only after verifying a dated answer to this device's nonce. A partner's time
+    /// must not replace the home broker's. Keep the observation even on refusal.
+    pub(crate) fn observe_clock(&self, signer: &VerifyingKey, at: Timestamp) {
+        if signer == &self.trust.broker {
+            let own = self.clock.now().as_millis();
+            let by = i64::try_from(own.abs_diff(at.as_millis())).unwrap_or(i64::MAX);
+            self.clock_ahead.store(
+                if own >= at.as_millis() { by } else { -by },
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
     /// The adopted WebAuthn verifier, when the deployment supplied one: passkey assertions are
     /// verified with it, and without it a passkey's statements and bindings are refused (§4.11).
     pub(crate) fn webauthn(&self) -> Option<&dyn rtk_identity::WebAuthnVerifier> {
