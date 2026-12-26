@@ -1239,7 +1239,8 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
 
 /// The op class a non-request message carries in its header. A control that takes something away says
 /// that it is one ([`crate::state_control::takes_away`]), and the sequencer orders commits against
-/// those of whoever may change authority ([`commit_rests_on`]). What members tell each other to keep the space going informs.
+/// those of whoever may change authority ([`commit_rests_on`]). What members tell each other to keep
+/// the space going informs.
 fn default_op_class(payload: &Payload) -> OpClass {
     match (payload.kind(), payload) {
         (Kind::Control, Payload::Control(rtk_proto::ControlPayload::Domain { .. }))
