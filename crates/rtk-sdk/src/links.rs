@@ -826,6 +826,9 @@ fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
         let bytes = crate::receive::message_body(ctx.tx, input.space, reference.seq)?
             .ok_or(Outcome::TargetBurned)?;
         let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
+        if body.has_timed_attachments() {
+            return Err(Outcome::PolicyDenied.into());
+        }
         let allowed = match source_consent(ctx, *reference, held.sender, &body) {
             Ok(()) => true,
             Err(error)

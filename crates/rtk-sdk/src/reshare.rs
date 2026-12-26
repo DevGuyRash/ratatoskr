@@ -92,7 +92,8 @@ fn shareable(
         .check_reshare(header)
         .map_err(|error| SdkError::Outcome(rtk_types::HasOutcome::outcome(&error)))?;
     let copy = matches!(&body.payload, Payload::External(value) if value.source == RESHARE_SOURCE);
-    if !can_follow(header)
+    if body.has_timed_attachments()
+        || !can_follow(header)
         || copy
         || !(matches!(
             header.kind,
@@ -286,7 +287,8 @@ fn follows(
         let blobs = body.attachments.iter();
         blobs.map(|a| a.sealed.ciphertext_hash).collect()
     };
-    if copied.thread != source.thread
+    if body.has_timed_attachments()
+        || copied.thread != source.thread
         || matches!(copied.audience, Audience::ThreadSubscribers)
         || body.derivative_policy != inner.derivative_policy
         || copied.burn_class.hide_until_floor != source.burn_class.hide_until_floor

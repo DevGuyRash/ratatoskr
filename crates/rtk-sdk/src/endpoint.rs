@@ -1145,6 +1145,7 @@ impl Inner {
             if ctx.preview.is_some() {
                 return apply(&mut ctx);
             }
+            crate::attachment::expire(tx, now)?;
             // Bounded cleanup participates in ordinary endpoint activity, including reads
             // after an offline interval. No expired backup remains an idempotency response.
             crate::backup::purge_expired(&mut ctx)?;

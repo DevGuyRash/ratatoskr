@@ -305,7 +305,7 @@ pub(crate) fn wake_outcome(tx: &Tx<'_>, id: OutboxId) -> Result<Option<Outcome>>
     tx.get(WAKE_OUTCOME, &id.0)
 }
 
-fn entry_key(space: SpaceId, order: u64) -> Vec<u8> {
+pub(crate) fn entry_key(space: SpaceId, order: u64) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(&order.to_be_bytes());
     key
@@ -874,6 +874,12 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         if prepared.space != compose.space {
             return Err(Outcome::HeaderMismatch.into());
         }
+        if let Some(at) = prepared.attachment.expires_at {
+            if crate::transparent::travels(&record, &kind)? {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            crate::attachment::check_deadline(&record, &envelope, at, ctx.now)?;
+        }
         body.attachments.push(prepared.attachment);
     }
     body.reply_to = compose.reply_to;
@@ -885,6 +891,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     body.effect_key = effect_key;
     crate::derivation::track_summary_draft(ctx, id, &body)?;
     crate::burn::track_pending(ctx.tx, id, &mut body)?;
+    crate::attachment::schedule(ctx.tx, crate::attachment::CopyOf::Draft(id), &body)?;
     let (_, plaintext) = body.to_plaintext(&[])?;
     let (
         request_id,

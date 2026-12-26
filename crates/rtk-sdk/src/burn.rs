@@ -147,6 +147,7 @@ pub(crate) fn derived(
         tx.delete(kind::QUOTE, &quote_key(target, message))?;
     }
     tx.delete(kind::REDACTION, &key)?;
+    tx.delete(crate::attachment::ERASED, &key)?;
     Ok(())
 }
 

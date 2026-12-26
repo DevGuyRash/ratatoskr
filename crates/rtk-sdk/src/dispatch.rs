@@ -611,6 +611,11 @@ fn revalidate_at(
     // Where the message it quotes burned, this endpoint took the excerpt out of its own copy.
     let open = if crate::burn::redacted(ctx.tx, message)? {
         UnvalidatedMessage::open_redacted
+    } else if ctx.tx.exists(
+        crate::attachment::ERASED,
+        &crate::store::seq_key(message.space, message.seq),
+    )? {
+        UnvalidatedMessage::open_after_attachment_erasure
     } else {
         UnvalidatedMessage::open
     };

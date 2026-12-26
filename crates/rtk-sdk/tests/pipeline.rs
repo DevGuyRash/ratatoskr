@@ -534,6 +534,8 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
             _ => {
                 manifest.attachments = vec![
                     rtk_sdk::AttachmentInfo {
+                        expires_at: None,
+                        erased: false,
                         name: "file".into(),
                         media_type: "text/plain".into(),
                         size: 1,

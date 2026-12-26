@@ -21,6 +21,8 @@ pub struct EndpointPreview {
 }
 
 pub struct SendPreviewInput {
+    /// Independent at-time triggers for attachments on this send (§8.2).
+    pub attachment_deadlines: Vec<rtk_types::Timestamp>,
     pub space: SpaceId,
     pub thread: Option<ThreadId>,
     pub wake: WakeLevel,
@@ -85,6 +87,9 @@ impl Endpoint {
                     continue;
                 }
                 let body = crate::receive::held_body(ctx.tx, &held)?;
+                if body.has_timed_attachments() {
+                    return Err(Outcome::PolicyDenied.into());
+                }
                 // The author's consent is a verdict; a fault of this endpoint's own storage in
                 // reading it is not the author's refusal.
                 input.author_allows &= crate::receive::verdict(crate::derivation::author_consent(
@@ -217,6 +222,7 @@ fn send_in(
     facts: TextFacts,
 ) -> Result<(SendPreview, Delivery)> {
     let SendPreviewInput {
+        attachment_deadlines,
         space,
         thread,
         wake,
@@ -279,6 +285,17 @@ fn send_in(
         ..Default::default()
     };
     let mut conflicts = Vec::new();
+    for at in attachment_deadlines {
+        if crate::transparent::travels(&record, &kind)? {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if let Err(error) = crate::attachment::check_deadline(&record, &envelope, at, ctx.now) {
+            let outcome = rtk_types::HasOutcome::outcome(&error);
+            if !conflicts.contains(&outcome) {
+                conflicts.push(outcome);
+            }
+        }
+    }
     if let Err(error) = rtk_retention::policy::check_send(&envelope, &class, ctx.now) {
         conflicts.push(rtk_types::HasOutcome::outcome(&error));
     }

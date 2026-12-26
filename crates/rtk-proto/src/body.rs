@@ -74,6 +74,11 @@ pub struct SealedBody {
 }
 
 impl SealedBody {
+    /// Whole-body copies cannot independently erase an embedded attachment key (§7.9).
+    pub fn has_timed_attachments(&self) -> bool {
+        self.attachments.iter().any(|a| a.expires_at.is_some())
+    }
+
     /// A body carrying `payload` and nothing else, with a fresh franking key the caller drew.
     pub fn new(payload: Payload, franking_key: FrankingKey) -> Self {
         SealedBody {
@@ -722,8 +727,17 @@ pub struct Locator {
     pub sealed: Vec<u8>,
 }
 
+impl Attachment {
+    /// Timed attachments retain their slot and metadata after local key erasure.
+    pub fn erased(&self) -> bool {
+        self.expires_at.is_some() && self.sealed.key.expose_secret() == &[0; 32]
+    }
+}
+
 /// An attachment (§7.9): its key and ciphertext hash, and the sealed metadata to show it.
 pub struct Attachment {
+    /// Optional earlier at-time burn (§8.2), covered by the body commitment.
+    pub expires_at: Option<rtk_types::Timestamp>,
     /// The per-attachment key and the SHA-256 of its ciphertext chunks.
     pub sealed: SealedAttachment,
     /// Plaintext size in bytes.
@@ -770,6 +784,8 @@ impl<'de> Deserialize<'de> for KeyBytes {
 
 #[derive(Serialize)]
 struct WireAttachmentRef<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at: Option<rtk_types::Timestamp>,
     key: KeyRef<'a>,
     ciphertext_hash: &'a [u8; 32],
     size: u64,
@@ -779,6 +795,8 @@ struct WireAttachmentRef<'a> {
 
 #[derive(Serialize, Deserialize)]
 struct WireAttachment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<rtk_types::Timestamp>,
     key: KeyBytes,
     ciphertext_hash: [u8; 32],
     size: u64,
@@ -845,6 +863,7 @@ impl<'a> WireBodyRef<'a> {
                 .attachments
                 .iter()
                 .map(|a| WireAttachmentRef {
+                    expires_at: a.expires_at,
                     key: KeyRef(a.sealed.key.expose_secret()),
                     ciphertext_hash: &a.sealed.ciphertext_hash,
                     size: a.size,
@@ -934,6 +953,7 @@ impl WireBody {
                 .attachments
                 .into_iter()
                 .map(|a| Attachment {
+                    expires_at: a.expires_at,
                     sealed: SealedAttachment {
                         key: AttachmentKey::from_bytes(a.key.take()),
                         ciphertext_hash: a.ciphertext_hash,

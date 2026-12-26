@@ -75,7 +75,14 @@ pub(super) async fn dispatch(
                                 .await
                         }
                     };
-                    compose.attachments.push(prepared.map_err(domain)?);
+                    let prepared = prepared.map_err(domain)?;
+                    compose.attachments.push(match attachment.expires_at {
+                        Some(at) => prepared
+                            .expire_at(at, blobs.as_ref())
+                            .await
+                            .map_err(domain)?,
+                        None => prepared,
+                    });
                 }
             }
             compose.mentions = mentions(input.mentions, input.role_mentions);
