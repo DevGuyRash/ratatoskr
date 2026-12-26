@@ -3473,10 +3473,11 @@ async fn a_full_identity_still_takes_what_protects_a_person() {
     let next = device_key(150);
     let desk = Device::new(103);
     let recovered = Device::new(104);
+    // The journal records it below. A recovery dated after its receipt would not count.
     let certificate = recovered.recovered(
         journal.met.alice.principal,
         &journal.code,
-        journal.at(9_000),
+        journal.met.pki.now(),
     );
     records.extend([
         set(journal.rekeyed(first, &journal.key, 150, 8_000)),
