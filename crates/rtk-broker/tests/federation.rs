@@ -4811,8 +4811,18 @@ async fn revocation_propagation(env: Env) {
     assert!(!ack.deduplicated);
     assert_eq!(principal_events(&env, &a_site.stores, &laptop_id).await, 1);
 
+    // The operator's saved pin is days old. Reconnect from that pin,
+    // with a fresh witnessed head available only at B's configured source.
+    let mut pin = b_site.as_peer(&ca);
+    let log = pin.kt.get_mut(&b_org.id).unwrap();
+    let current = log.checkpoint.clone();
+    let then = rtk_types::Timestamp::from_millis(
+        now().as_millis() - rtk_types::DurationMs::from_days(3).as_millis(),
+    );
+    log.checkpoint = refresh_peer_note(&current, then);
+    log.source = Some(served_log(&env, current).await);
     let a = a_site
-        .start(&env, vec![b_site.as_peer(&ca)], Pair::options(&env, &b_org))
+        .start(&env, vec![pin], Pair::options(&env, &b_org))
         .await;
     wait_peered(&a, b_site.id()).await;
     await_events(&env, &a_site.stores, &laptop_id, 2).await;
