@@ -2070,6 +2070,7 @@ where
     let query = matches!(
         inner,
         Command::Member { .. }
+            | Command::MemberTransport { operation: crate::member_hook::Operation::Cursor(_), .. }
             | Command::Rights { .. }
             | Command::Reading { .. }
             | Command::Readmitters { .. }

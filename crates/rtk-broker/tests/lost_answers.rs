@@ -210,3 +210,72 @@ async fn a_lost_creation_reply_is_unknown_and_the_space_exists() {
     client.close().await;
     broker.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_view_grant_is_unknown_and_retry_recovers_the_same_view() {
+    use rtk_broker::read_claim::{READ_CLAIM, ReadClaimGrant, ReadClaimRequest};
+    use rtk_proto::{Issuer, Receipt, ReceiptKind, ReceiptSubject, Signed};
+    use rtk_types::{BurnClass, BurnTrigger};
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut reader = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut reader]).await;
+    let header = altered_header(&owner.id, space, &Spec::text(), b"one view", |header| {
+        header.burn_class = rtk_proto::HeaderBurnClass {
+            triggers: BurnClass::new(vec![BurnTrigger::ViewOnce]),
+            hide_until_floor: false,
+        };
+    });
+    let sent: SendAccepted = open_or_refusal(&owner.call(&message_with(header, space, 1, b"one view")).await).unwrap();
+    let target = sent.annotation.statement.message_ref();
+    items_through(&mut reader, target.seq.0, WAIT).await;
+    let receipt = Signed::sign(Receipt::new(ReceiptKind::DispatchAttempted,
+        ReceiptSubject::Message(target), Issuer::Device(reader.id.device), now()).unwrap(), &reader.id.key).unwrap();
+    let request = Signed::sign(ReadClaimRequest { principal: reader.id.principal, receipt: receipt.clone() }, &reader.id.key).unwrap();
+    let frame = Frame { cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(), op: READ_CLAIM.into(), corr: 0, body: rtk_codec::to_vec(&request).unwrap() };
+    let first = reader.corr_frame(frame.clone());
+    let point = "broker.before_read_claim_reply";
+    failpoints::set(point, Action::Error);
+    let answer = reader.call_frame(first).await;
+    failpoints::remove(point);
+    assert_eq!(refused(&answer), UNKNOWN);
+    let retry = reader.corr_frame(frame);
+    let grant: Signed<ReadClaimGrant> = rtk_codec::from_slice(&reader.call_frame(retry).await.body).unwrap();
+    assert_eq!(grant.verify(&broker.key).unwrap().receipt, receipt);
+    assert_eq!(grant.statement.prior.attempts(), 0);
+    reader.close().await;
+    owner.close().await;
+    broker.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_hook_declaration_is_unknown_and_the_registration_exists() {
+    use rtk_broker::wire::{MemberHook, MemberHookAction, MemberHookStatus};
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let sink = rtk_testkit::WebhookSink::start(&env.ca).await;
+    let network = rtk_net::Network::https(
+        &[sink.url()], &[env.ca.cert_der().to_vec()],
+        &[(sink.url().trim_end_matches("/hook").to_owned(), vec!["127.0.0.1".parse().unwrap()])],
+        Arc::new(rtk_env::SystemClock),
+    ).unwrap();
+    let broker = env.start(Start { member_network: Some(network), ..Start::default() }).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut reader = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut reader]).await;
+    let request = |action| MemberHook { space, action };
+    let point = "broker.before_member_transport_reply";
+    failpoints::set(point, Action::Error);
+    let answer = reader.call(&request(MemberHookAction::Declare {
+        sink_url: sink.url(), expires: now().saturating_add(rtk_types::DurationMs::from_hours(1)),
+    })).await;
+    failpoints::remove(point);
+    assert_eq!(refused(&answer), UNKNOWN);
+    let stored: MemberHookStatus = open_or_refusal(&reader.call(&request(MemberHookAction::Inspect)).await).unwrap();
+    assert_eq!(stored.sink_url, sink.url());
+    reader.close().await;
+    owner.close().await;
+    broker.stop().await;
+}
