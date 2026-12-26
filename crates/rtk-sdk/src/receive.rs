@@ -51,7 +51,7 @@ pub struct DeliveryReport {
 pub(crate) enum MessageStatus {
     /// Passed steps 1–5.
     Validated,
-    /// Refused at a step; kept as a metadata row only.
+    /// Refused at a step. Only a separate report may use retained evidence.
     Denied(Outcome),
     /// This device's own message.
     Own,
@@ -177,7 +177,15 @@ pub(crate) fn held_opened(
     tx: &Tx<'_>,
     held: &MessageRecord,
 ) -> Result<(Zeroizing<Vec<u8>>, SealedBody)> {
-    let bytes = held_plaintext(tx, held)?;
+    check_opening(tx, held, held_plaintext(tx, held)?)
+}
+
+/// Only the reporting path may supply quarantined evidence instead of a held body.
+pub(crate) fn check_opening(
+    tx: &Tx<'_>,
+    held: &MessageRecord,
+    bytes: Zeroizing<Vec<u8>>,
+) -> Result<(Zeroizing<Vec<u8>>, SealedBody)> {
     if crate::burn::redacted(tx, held.reference())? {
         return Err(Outcome::TargetBurned.into());
     }
@@ -2593,6 +2601,27 @@ fn foreign_delivery(
             return Ok(Processed::Wait);
         }
         Err(Rejection::Step(step, outcome)) => {
+            // Step 1 already verified the opening. Keep evidence away from all normal
+            // body readers, including those that read the raw message column.
+            if step == 3
+                && matches!(
+                    outcome,
+                    Outcome::HeaderMismatch
+                        | Outcome::QuoteWeakensClass
+                        | Outcome::QuoteNotInTarget
+                        | Outcome::TargetMismatch
+                )
+                && !matches!(record.policy.reporting(), crate::Reporting::Off)
+            {
+                let body = crate::store::stored_body(&plaintext)?;
+                ctx.tx.put_with_secret(
+                    crate::reporting::EVIDENCE,
+                    &seq_key(message.space, message.seq),
+                    &body.reply_to,
+                    Some(&plaintext),
+                )?;
+                crate::burn::track_quote(ctx.tx, message, &body)?;
+            }
             return Ok(Processed::Done(deny(
                 ctx,
                 &annotation,

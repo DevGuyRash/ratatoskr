@@ -136,8 +136,11 @@ pub(crate) fn derived(
         crate::outbox::forget_body(tx, header.idempotency_key)?;
     }
     // A burning quoting reply takes its own quote entry with it.
-    if let Some(body) = body
-        && let Some(target) = body.reply_to
+    let evidence = tx.get::<Option<MessageRef>>(crate::reporting::EVIDENCE, &key)?;
+    if evidence.is_some() {
+        tx.delete(crate::reporting::EVIDENCE, &key)?;
+    }
+    if let Some(target) = body.and_then(|b| b.reply_to).or(evidence.flatten())
         && target.space == message.space
     {
         tx.delete(kind::QUOTE, &quote_key(target, message))?;
@@ -209,6 +212,8 @@ pub(crate) fn redact_quotes_of(tx: &Tx<'_>, target: MessageRef) -> Result<()> {
 /// record the redaction marker.
 fn redact(tx: &Tx<'_>, reply: MessageRef, target: MessageRef, digest: [u8; 32]) -> Result<()> {
     let key = seq_key(reply.space, reply.seq);
+    // A redacted opening cannot be reported. Discard the entire quarantined copy.
+    tx.delete(crate::reporting::EVIDENCE, &key)?;
     if let Some(record) = tx.get::<MessageRecord>(kind::MESSAGE, &key)?
         && let Some(plaintext) = tx.get_secret(kind::MESSAGE, &key)?
     {
@@ -257,6 +262,7 @@ pub(crate) fn remaining(tx: &Tx<'_>, record: &MessageRecord) -> Result<bool> {
         && crate::outbox::holds_body(tx, header.idempotency_key)?;
     Ok(crate::archive::remaining(tx, message)?
         || tx.get_secret(kind::MESSAGE, &key)?.is_some()
+        || tx.exists(crate::reporting::EVIDENCE, &key)?
         || !record.mls.is_empty()
         || request_left
         || outbox_left
