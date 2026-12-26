@@ -1296,3 +1296,48 @@ async fn attachments_are_listed_and_adopted_past_a_page_of_older_announcements()
     // And the bridge adopts it from behind the same crowd.
     s.adopted().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_post_never_carries_a_timed_file() {
+    let _serial = SERIAL.lock().await;
+    let clock = OffsetClock::default();
+    let s = Scenario::with_clock(Arc::new(clock.clone())).await;
+    let registration = s.adopted().await;
+    s.bob_opts_in().await;
+    let bob = &s.bob.endpoint;
+    let text = "the caption stays";
+    let bytes = "the file must disappear";
+    let mut compose = rtk_sdk::Compose::new(s.space,
+        bob.space_info(s.space).await.unwrap().main_thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {text: text.into(), supersedes: None}));
+    compose.derivative_policy = DerivativePolicy {
+        cross_post: DerivativeValue::Allow,
+        bridge_platforms: [s.platform.name().to_owned()].into(),
+        ..Default::default()
+    };
+    let file = bob.prepare_attachment(s.space, std::io::Cursor::new(bytes.as_bytes().to_vec()),
+        "timed.txt".into(), "text/plain".into(), 1024, s.b.as_ref()).await.unwrap();
+    let until = bob.now().saturating_add(DurationMs::from_mins(2));
+    compose.attachments.push(file.expire_at(until, &s.b).await.unwrap());
+    let sent = bob.send(compose).await.unwrap();
+    s.b.wait_accepted(sent, sdk::WAIT).await.unwrap();
+    let message = bob.sent_ref(sent).await.unwrap();
+    let endpoint = &s.member.endpoint;
+    sdk::eventually(endpoint, || async { endpoint.message_facts(message).await.is_ok() }).await;
+    assert_eq!(endpoint.read_attachment(message, 0, 1024, s.m.as_ref()).await.unwrap().as_slice(), bytes.as_bytes());
+    rtk_env::failpoints::set("executor.pb2", rtk_env::failpoints::Action::Error);
+    let first = s.bridge.mirror_pass(&registration).await;
+    rtk_env::failpoints::remove("executor.pb2");
+    assert!(first.unwrap().deferred.is_some());
+    assert_eq!(carried(&s, text).await, 1);
+    assert_eq!(carried(&s, bytes).await, 0);
+    assert_eq!(carried(&s, "timed.txt").await, 0);
+    s.pass_time(&clock, DurationMs::from_mins(3)).await;
+    assert_eq!(endpoint.read_attachment(message, 0, 1024, s.m.as_ref()).await.unwrap_err().outcome(), rtk_types::Outcome::TargetBurned);
+    assert!(endpoint.bridge_message(message).await.is_ok());
+    assert_eq!(s.bridge.mirror_pass(&registration).await.unwrap().posted, 1);
+    let posts = s.texts();
+    assert_eq!(posts.len(), 1);
+    assert!(posts[0].starts_with(text));
+    assert!(posts[0].contains(rtk_bridges::outbound::WITHHELD_PLACEHOLDER));
+}

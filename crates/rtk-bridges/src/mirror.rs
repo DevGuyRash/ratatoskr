@@ -517,7 +517,9 @@ impl<T: PlatformTransport> Bridge<T> {
 
     /// One attachment's bytes, or the unnamed marker file when it cannot be carried.
     async fn carry(&self, message: MessageRef, index: u32, info: &rtk_sdk::AttachmentInfo) -> File {
-        if info.size > MAX_FILE {
+        // Neither the carrier request nor a hosted copy can enforce an independent
+        // file deadline (§7.9, §8.2). Leave the bytes and name at the endpoint.
+        if info.expires_at.is_some() || info.erased || info.size > MAX_FILE {
             return uncarried();
         }
         match self
