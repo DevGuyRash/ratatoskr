@@ -595,12 +595,12 @@ impl SpacePolicy {
             && self.permitted(principal, right)
     }
 
-    /// When `principal` stops holding `right`, which it holds at `now`, if nothing changes: the
+    /// When the last effective spelling of a right held at `now` expires: the
     /// role or grant that confers it runs out and none that lasts longer does.
     pub(crate) fn runs_out(
         &self,
         principal: PrincipalId,
-        right: &str,
+        names: &[&str],
         now: Timestamp,
     ) -> Option<Timestamp> {
         let roles = self
@@ -615,8 +615,11 @@ impl SpacePolicy {
             .collect();
         ends.sort_unstable();
         ends.dedup();
-        ends.into_iter()
-            .find(|end| !self.holds_at(principal, right, *end))
+        ends.into_iter().find(|end| {
+            !names
+                .iter()
+                .any(|name| self.holds_at(principal, name, *end))
+        })
     }
 
     pub(crate) fn permitted(&self, principal: PrincipalId, right: &str) -> bool {

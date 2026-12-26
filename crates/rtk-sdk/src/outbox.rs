@@ -1271,7 +1271,7 @@ pub(crate) fn commit_rests_on(
     until: Option<Timestamp>,
 ) -> Result<()> {
     let me = ctx.principal()?;
-    let runs_out = right.and_then(|right| record.policy.runs_out(me, right, ctx.now));
+    let runs_out = right.and_then(|right| record.policy.runs_out(me, &[right], ctx.now));
     let basis = rtk_broker::wire::CommitBasis {
         after: record.cursor,
         until: runs_out.into_iter().chain(until).min(),

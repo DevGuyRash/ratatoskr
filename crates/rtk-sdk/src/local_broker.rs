@@ -468,7 +468,7 @@ pub(crate) fn project_rights(
             if may
                 && (matches!(name, rights::BURN | rights::ADMIN | rights::SEND)
                     || level != rtk_types::WakeLevel::None)
-                && let Some(end) = record.policy.runs_out(*principal, name, ctx.now)
+                && let Some(end) = record.policy.runs_out(*principal, names, ctx.now)
             {
                 expires
                     .entry(*principal)
