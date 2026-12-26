@@ -727,6 +727,12 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         {
             HeaderBurnClass::default()
         }
+        None if matches!(compose.payload, Payload::Progress(_)) => {
+            rtk_retention::policy::tighten(&default_burn, &HeaderBurnClass {
+                triggers: rtk_delivery::progress_burn(),
+                hide_until_floor: false,
+            })
+        }
         None => default_burn,
     };
     // The space says which triggers its members may choose. What a message inherits from its

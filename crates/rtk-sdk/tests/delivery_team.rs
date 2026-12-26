@@ -3231,8 +3231,19 @@ async fn what_comes_of_a_request_goes_to_nobody_it_was_not_made_to() {
     let said = bob
         .endpoint
         .progress_for_request(team.space, request, "half of it".into());
-    let said = team.b.wait_accepted(said.await.unwrap(), WAIT).await;
-    said.unwrap();
+    let said = said.await.unwrap();
+    team.through(team.b.wait_accepted(said, WAIT).await.unwrap()).await;
+    let latest = bob.endpoint.sent_ref(said).await.unwrap();
+    let reports: Vec<_> = team.broker.log(team.space).await.into_iter()
+        .filter(|delivery| delivery.header.statement.kind == rtk_types::Kind::Progress)
+        .map(|delivery| {
+            assert_eq!(delivery.header.statement.audience, Audience::Principals([alice.principal, bob.principal].into()));
+            delivery.annotation.statement.message_ref()
+        }).collect();
+    assert_eq!(reports.len(), 2);
+    assert!(alice.endpoint.inbox_entry(reports[0]).await.unwrap().is_none());
+    assert!(alice.endpoint.inbox_entry(latest).await.unwrap().is_some());
+    assert!(alice.endpoint.body(latest).await.is_ok());
     let ran = runner.run(&team.b, team.space, request, &Answers).await;
     ran.unwrap();
     let last = bob.endpoint.space_info(team.space).await.unwrap().cursor;
@@ -3275,8 +3286,12 @@ async fn what_comes_of_a_request_goes_to_nobody_it_was_not_made_to() {
         assert_eq!(row.status, rtk_sdk::HistoryStatus::NotAddressed);
         assert!(carol.body(message).await.is_err());
     }
-    // The claim is a progress report too.
-    assert_eq!((progress, details, results, disputes), (2, 1, 1, 1));
+    for report in reports {
+        assert_eq!(alice.endpoint.body(report).await.unwrap_err().outcome(), Outcome::TargetBurned);
+        assert_eq!(theirs.iter().find(|row| row.message == report).unwrap().status, rtk_sdk::HistoryStatus::NotAddressed);
+        assert!(carol.body(report).await.is_err());
+    }
+    assert_eq!((progress, details, results, disputes), (0, 1, 1, 1));
     team.close().await;
 }
 

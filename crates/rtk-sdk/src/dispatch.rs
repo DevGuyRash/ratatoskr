@@ -284,6 +284,19 @@ pub(crate) fn enqueue(
     let copy = RecipientCopy::new(message, me, validated.annotation().statement.delivered_at);
     ctx.tx
         .put(kind::COPY, &seq_key(message.space, message.seq), &copy)?;
+    // Coalesce the inbox and unread view, preserving each sequenced report's own
+    // retention and receipt state. Late history cannot displace a newer report.
+    if let Payload::Progress(report) = &body.payload {
+        let key = crate::request::key(message.space, report.request);
+        if let Some(previous) = ctx.tx.get::<Seq>("latest-progress", &key)? {
+            if previous >= message.seq {
+                return Ok(());
+            }
+            ctx.tx.delete(kind::INBOX, &seq_key(message.space, previous))?;
+            crate::activation::clear_unread(ctx.tx, message.space, previous)?;
+        }
+        ctx.tx.put("latest-progress", &key, &message.seq)?;
+    }
     if !history_only {
         crate::activation::mark_unread(ctx.tx, message)?;
         crate::activation::arrived(ctx, &header, &validated.annotation().statement)?;
