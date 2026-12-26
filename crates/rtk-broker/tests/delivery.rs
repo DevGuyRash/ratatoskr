@@ -42,17 +42,7 @@ on_both! {
     a_burst_past_the_fan_out_limit_gets_overloaded => fan_out_limit;
 }
 
-async fn sender_upgrade(env: Env) {
-    let broker = env.start(Start::default()).await;
-    let id = env.org.identity();
-    let mut alice = Client::connect(broker.addr, &env.ca, &id).await;
-    let space = create_space(&mut alice).await;
-    add_members(&mut alice, space, 0, &[&env.org.identity()]).await;
-    let sent = send_text(&mut alice, space, 1, b"temporary").await;
-    open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&id, space, &sent)).await).unwrap();
-    alice.close().await;
-    broker.stop().await;
-
+async fn remove_sender_registers(env: &Env, space: rtk_types::SpaceId, id: &Identity) {
     // A pre-upgrade store has the commit and burn notice but no chain registers.
     for (label, suffix) in [
         ("sender-head", id.device.as_bytes().as_slice()),
@@ -81,6 +71,20 @@ async fn sender_upgrade(env: Env) {
         )
         .await;
     }
+}
+
+async fn sender_upgrade(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut alice).await;
+    add_members(&mut alice, space, 0, &[&env.org.identity()]).await;
+    let sent = send_text(&mut alice, space, 1, b"temporary").await;
+    open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&id, space, &sent)).await).unwrap();
+    alice.close().await;
+    broker.stop().await;
+
+    remove_sender_registers(&env, space, &id).await;
 
     let broker = env.start(Start::default()).await;
     let mut alice = Client::connect(broker.addr, &env.ca, &id).await;
@@ -2260,6 +2264,7 @@ async fn legacy_burn_page(env: Env) {
     .unwrap();
     owner.close().await;
     broker.stop().await;
+    remove_sender_registers(&env, space, &owner_id).await;
     let previous = env.journal_head(Db::Authority, event.scope()).await;
     let guessed_body = rtk_codec::to_vec(&LegacyRecord {
         event: event.clone(),
@@ -2464,6 +2469,10 @@ async fn legacy_burn_page(env: Env) {
             .tombstones
             .is_empty()
     );
+    // Only this old development layout lacks the signed header. It still
+    // serves the feed, but cannot safely resume a chain from a digest alone.
+    let next = message(&owner_id, space, 0, &Spec::text(), b"after legacy burn");
+    assert_eq!(refused(&owner.call(&next).await), Outcome::Failed);
     owner.close().await;
     broker.stop().await;
     assert_eq!(
