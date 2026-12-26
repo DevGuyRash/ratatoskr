@@ -252,6 +252,9 @@ pub struct GrowthDecision {
 /// Joining a space whose invitation waits in the airlock.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AirlockDecision {
+    /// Pinned from the signed invitation, absent for home and older proposals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign_sequencer: Option<rtk_proto::BrokerId>,
     /// The space.
     pub space: SpaceId,
     /// Who invited.
@@ -266,6 +269,9 @@ pub struct AirlockDecision {
 /// proposes a direct space.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntroductionDecision {
+    /// Pinned from the signed invitation, absent for home and older proposals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign_sequencer: Option<rtk_proto::BrokerId>,
     /// The introducing principal.
     pub sender: crate::Who,
     pub invitation_digest: [u8; 32],
@@ -503,6 +509,10 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             }
         }
         TypedDecision::AirlockAsk(airlock) => {
+            if let Some(id) = airlock.foreign_sequencer {
+                text.push_str(&crate::operator_labels::exposure(true, id));
+                text.push('\n');
+            }
             if let crate::SpaceKind::BridgedPair {
                 bridge,
                 platform,
@@ -546,6 +556,10 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             text.push_str(&format!("Invitation digest: {}\nConfidentiality: {:?}; visibility: {:?}; minimum label: {:?}. Retention floor: {} milliseconds; ceiling: {:?}; auditor: {:?}.\n", hex(&airlock.invitation_digest), airlock.policy.policy.confidentiality, airlock.policy.policy.discoverability, airlock.policy.policy.min_label, airlock.policy.retention_floor.as_millis(), airlock.policy.retention_ceiling, airlock.policy.auditor));
         }
         TypedDecision::IntroductionAccept(intro) => {
+            if let Some(id) = intro.foreign_sequencer {
+                text.push_str(&crate::operator_labels::exposure(true, id));
+                text.push('\n');
+            }
             text.push_str(&format!(
                 "Who asks: {}.\nThey share no space with you, and propose a direct space {} with \
                  you, locked to you and them.\nAccept the introduction?\n",

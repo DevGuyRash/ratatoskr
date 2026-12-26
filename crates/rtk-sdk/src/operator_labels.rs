@@ -1,8 +1,13 @@
 //! Authenticated broker operator effects for confidentiality labels (PRD §3.5 input 3, §3.8).
 //! The operator statement can only lower claims. Release-log inclusion is verified by rtk-kt;
 //! an unlogged signed statement remains explicitly flagged and still opens its declared paths.
+use crate::endpoint::Ctx;
 use crate::{Endpoint, ReleaseTrust, Result};
+use rtk_crypto::VerifyingKey;
+use rtk_labels::labels::OperatorStatementEffects;
+use rtk_proto::{BrokerId, DeviceCertificate};
 use rtk_types::{Outcome, SpaceId};
+use std::collections::BTreeSet;
 impl Endpoint {
     /// The service assembler records whether this endpoint's sequencer is its own broker
     /// process (PRD §3.5, §7.6). This deployment fact grants no witness independence.
@@ -50,22 +55,192 @@ impl Endpoint {
             .await
     }
 }
-/// PRD §3.5/§3.8: preserve broker-authenticated operator observations across admission.
+/// §18.7. Peering is direct. A listed partner is on this route only while it
+/// sequences the space or has a member in the current MLS roster.
+pub(crate) struct Route {
+    home: VerifyingKey,
+    sequencer: VerifyingKey,
+    others: Vec<(VerifyingKey, String)>,
+}
+
+impl Route {
+    pub(crate) fn current(
+        ctx: &Ctx<'_>,
+        space: SpaceId,
+        roster: Option<&[DeviceCertificate]>,
+    ) -> Result<Self> {
+        let home = ctx.inner.trust.broker;
+        let sequencer = crate::sequencer::key(ctx, space)?;
+        let mut others = Vec::new();
+        if ctx
+            .tx
+            .any_with_prefix(crate::store::kind::PARTNER_ORG, &[])?
+        {
+            // Label evaluation already has the roster. Other readers use the
+            // membership index maintained at the same epoch boundary.
+            let mut people = BTreeSet::new();
+            if let Some(roster) = roster {
+                people.extend(roster.iter().map(|cert| cert.principal));
+            } else if let Some(devices) = ctx
+                .tx
+                .get::<BTreeSet<rtk_types::DeviceId>>("label-current-devices", space.as_bytes())?
+            {
+                for device in devices {
+                    people.extend(crate::facts::principal_of(ctx.tx, device)?);
+                }
+            }
+            let mut orgs = BTreeSet::new();
+            for person in people {
+                if let Some(facts) = crate::facts::load(ctx.tx, person)? {
+                    orgs.insert(facts.credential.statement.org);
+                }
+            }
+            if let Some(partner) = crate::sequencer::partner(ctx.tx, space)? {
+                // A replacement key does not inherit the old space.
+                orgs.remove(&partner.org);
+                if crate::sequencer::listed(ctx.tx, &partner)? {
+                    orgs.insert(partner.org);
+                }
+            }
+            for org in orgs {
+                if let Some(connection) = crate::partner::find(ctx.tx, org)? {
+                    let key = connection.broker.broker;
+                    if key != home && !others.iter().any(|(known, _)| *known == key) {
+                        others.push((key, connection.broker.origin()));
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            home,
+            sequencer,
+            others,
+        })
+    }
+
+    fn keys(&self) -> impl Iterator<Item = VerifyingKey> + '_ {
+        std::iter::once(self.home)
+            .chain((self.sequencer != self.home).then_some(self.sequencer))
+            .chain(
+                self.others
+                    .iter()
+                    .map(|(key, _)| *key)
+                    .filter(|key| *key != self.sequencer),
+            )
+    }
+
+    fn statements(
+        &self,
+        ctx: &Ctx<'_>,
+        space: SpaceId,
+    ) -> Result<Vec<(VerifyingKey, rtk_kt::SignedOperatorStatement, bool)>> {
+        let mut active = Vec::new();
+        for (index, signed) in ctx
+            .tx
+            .scan::<rtk_kt::SignedOperatorStatement>("label-operator-statement", space.as_bytes())?
+        {
+            if index.len() == b"broker".len() + 32 {
+                continue;
+            }
+            // Earlier stores kept the signed bytes but no signer index.
+            let known = ctx
+                .tx
+                .get::<(VerifyingKey, bool)>("label-operator-signer", &index)?;
+            if let Some(key) = self.keys().find(|key| match known {
+                Some((signer, _)) => signer == *key,
+                None => signed.verify(key).is_ok(),
+            }) {
+                active.push((key, signed, known.is_some_and(|(_, logged)| logged)));
+            }
+        }
+        Ok(active)
+    }
+    pub(crate) fn effects(
+        &self,
+        ctx: &Ctx<'_>,
+        space: SpaceId,
+    ) -> Result<(
+        OperatorStatementEffects,
+        BTreeSet<rtk_types::OperatingParty>,
+    )> {
+        let mut effects = OperatorStatementEffects::default();
+        let mut parties = BTreeSet::new();
+        for (key, signed, logged) in self.statements(ctx, space)? {
+            let mut observed = describe(&signed.statement, key, logged, &mut parties)?;
+            effects.statements.append(&mut observed.statements);
+            merge(&mut effects, observed);
+        }
+        Ok((effects, parties))
+    }
+
+    pub(crate) fn disclosure(&self) -> Vec<String> {
+        if self.home == self.sequencer && self.others.is_empty() {
+            return Vec::new();
+        }
+        let mut lines = vec![exposure(
+            self.home != self.sequencer,
+            BrokerId::from_key(&self.sequencer),
+        )];
+        lines.push(format!(
+            "Your home broker {:?} — operator statement /v1/operator-statement",
+            BrokerId::from_key(&self.home)
+        ));
+        for (key, origin) in &self.others {
+            let role = if *key == self.sequencer {
+                "Sequencer"
+            } else {
+                "Member home broker"
+            };
+            lines.push(format!(
+                "{role} {:?} — operator statement {origin}/v1/operator-statement",
+                BrokerId::from_key(key)
+            ));
+        }
+        lines
+    }
+}
+
 pub(crate) fn observations(
-    ctx: &crate::endpoint::Ctx<'_>,
+    ctx: &Ctx<'_>,
     space: SpaceId,
 ) -> Result<Vec<rtk_kt::SignedOperatorStatement>> {
     let mut statements = std::collections::BTreeMap::new();
-    for storage in [space.as_bytes().as_slice(), b"broker".as_slice()] {
-        for (_, signed) in ctx
-            .tx
-            .scan::<rtk_kt::SignedOperatorStatement>("label-operator-statement", storage)?
-        {
-            statements.insert(signed.statement.digest()?, signed);
+    for (key, signed, _) in Route::current(ctx, space, None)?.statements(ctx, space)? {
+        statements.insert(
+            (BrokerId::from_key(&key), signed.statement.digest()?),
+            signed,
+        );
+    }
+    for (index, signed) in ctx
+        .tx
+        .scan::<rtk_kt::SignedOperatorStatement>("label-operator-statement", b"broker")?
+    {
+        // A space ID can itself start with the home record prefix.
+        if index.len() != b"broker".len() + 32 {
+            continue;
         }
+        statements.insert(
+            (
+                BrokerId::from_key(&ctx.inner.trust.broker),
+                signed.statement.digest()?,
+            ),
+            signed,
+        );
     }
     Ok(statements.into_values().collect())
 }
+
+pub(crate) fn exposure(foreign: bool, id: BrokerId) -> String {
+    let who = if foreign {
+        "Another organization's broker"
+    } else {
+        "Your home broker"
+    };
+    format!(
+        "{who} runs this space as sequencer {id:?}. It sees metadata for the entire space, including membership, who writes and when. Each member's home broker and any forwarding broker see the headers of traffic they handle, including sealed control messages."
+    )
+}
+
 pub(crate) fn record(
     ctx: &crate::endpoint::Ctx<'_>,
     space: Option<SpaceId>,
@@ -76,10 +251,38 @@ pub(crate) fn record(
     if let Some(space) = space {
         crate::space::load(ctx.tx, space)?;
     }
+    let signer = signer(ctx, space, &signed)?;
+    save(ctx, space, signer, signed, inclusion, release)
+}
+
+/// Older invitations can include observations from a broker the recipient
+/// does not pin. They are no evidence here and cannot veto admission.
+pub(crate) fn import(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    members: &[DeviceCertificate],
+    statements: &[rtk_kt::SignedOperatorStatement],
+) -> Result<()> {
+    let route = Route::current(ctx, space, Some(members))?;
+    for signed in statements {
+        if let Some(key) = route.keys().find(|key| signed.verify(key).is_ok()) {
+            save(ctx, Some(space), key, signed.clone(), None, None)?;
+        }
+    }
+    Ok(())
+}
+
+fn save(
+    ctx: &Ctx<'_>,
+    space: Option<SpaceId>,
+    signer: VerifyingKey,
+    signed: rtk_kt::SignedOperatorStatement,
+    inclusion: Option<rtk_broker::OperatorInclusion>,
+    release: Option<ReleaseTrust>,
+) -> Result<()> {
     let storage = space
         .as_ref()
         .map_or(b"broker".as_slice(), |s| s.as_bytes());
-    let signer = signer(ctx, space, &signed)?;
     let logged = match (inclusion, release) {
         (Some(inclusion), Some(trust)) => {
             if inclusion.origin != trust.origin {
@@ -111,10 +314,58 @@ pub(crate) fn record(
         _ => return Err(Outcome::PolicyInputStale.into()),
     };
     let statement = &signed.statement;
+    let digest = statement.digest()?;
+    let mut parties = if space.is_none() {
+        ctx.tx
+            .get("label-operator-parties", storage)?
+            .unwrap_or_default()
+    } else {
+        BTreeSet::new()
+    };
+    let mut effects = describe(statement, signer, logged, &mut parties)?;
+    // Equal declarations by two brokers have the same digest but different signatures.
+    let index = if space.is_some() {
+        [storage, &signer.to_bytes(), &digest].concat()
+    } else {
+        [storage, &digest].concat()
+    };
+    ctx.tx.put("label-operator-statement", &index, &signed)?;
+    if space.is_some() {
+        ctx.tx
+            .put("label-operator-signer", &index, &(signer, logged))?;
+        return Ok(());
+    }
+    remember_storage(ctx, statement)?;
+    if let Some(previous) = ctx.tx.get("label-operator-effects", storage)? {
+        merge(&mut effects, previous);
+    }
+    ctx.tx.put("label-operator-parties", storage, &parties)?;
+    ctx.tx.put("label-operator-effects", storage, &effects)
+}
+
+pub(crate) fn merge(effects: &mut OperatorStatementEffects, previous: OperatorStatementEffects) {
+    // A new self-description cannot retract an already declared host path. Actual
+    // removal needs independent policy/service evidence, not the host's omission.
+    effects.declares_release_signer |= previous.declares_release_signer;
+    effects.declares_enrollment_service |= previous.declares_enrollment_service;
+    effects
+        .declares_plaintext_services
+        .extend(previous.declares_plaintext_services);
+    effects.declares_plaintext_services.sort();
+    effects.declares_plaintext_services.dedup();
+}
+
+fn describe(
+    statement: &rtk_kt::OperatorStatement,
+    signer: VerifyingKey,
+    logged: bool,
+    parties: &mut BTreeSet<rtk_types::OperatingParty>,
+) -> Result<OperatorStatementEffects> {
     use rtk_kt::OperatorRole;
-    let mut effects = rtk_labels::labels::OperatorStatementEffects {
+    let effects = rtk_labels::labels::OperatorStatementEffects {
         statements: vec![format!(
-            "{} operator statement {} ({})",
+            "{:?} {} operator statement {} ({})",
+            BrokerId::from_key(&signer),
             statement.operator,
             statement
                 .digest()?
@@ -139,24 +390,6 @@ pub(crate) fn record(
             .map(str::to_owned)
             .collect(),
     };
-    if let Some(previous) = ctx
-        .tx
-        .get::<rtk_labels::labels::OperatorStatementEffects>("label-operator-effects", storage)?
-    {
-        // A new self-description cannot retract an already declared host path. Actual
-        // removal needs independent policy/service evidence, not the host's omission.
-        effects.declares_release_signer |= previous.declares_release_signer;
-        effects.declares_enrollment_service |= previous.declares_enrollment_service;
-        effects
-            .declares_plaintext_services
-            .extend(previous.declares_plaintext_services);
-        effects.declares_plaintext_services.sort();
-        effects.declares_plaintext_services.dedup();
-    }
-    let mut parties: std::collections::BTreeSet<rtk_types::OperatingParty> = ctx
-        .tx
-        .get("label-operator-parties", storage)?
-        .unwrap_or_default();
     for party in std::iter::once(&statement.operator)
         .chain(std::iter::once(&statement.independence.controlling_entity))
         .chain(std::iter::once(&statement.independence.hosting_account))
@@ -171,19 +404,7 @@ pub(crate) fn record(
                 .map_err(|_| crate::SdkError::from(Outcome::Malformed))?,
         );
     }
-    let digest = statement.digest()?;
-    ctx.tx.put(
-        "label-operator-statement",
-        &[storage, &digest].concat(),
-        &signed,
-    )?;
-    if space.is_none() {
-        // Admission carries a set of historical statements in digest order. Only a direct
-        // observation from the pinned broker can update what we last heard from it.
-        remember_storage(ctx, statement)?;
-    }
-    ctx.tx.put("label-operator-parties", storage, &parties)?;
-    ctx.tx.put("label-operator-effects", storage, &effects)
+    Ok(effects)
 }
 
 /// Which broker made `signed`: this endpoint's own or, in a space, also the one that sequences it or
@@ -193,7 +414,7 @@ fn signer(
     ctx: &crate::endpoint::Ctx<'_>,
     space: Option<SpaceId>,
     signed: &rtk_kt::SignedOperatorStatement,
-) -> Result<rtk_crypto::VerifyingKey> {
+) -> Result<VerifyingKey> {
     let mut keys = vec![ctx.inner.trust.broker];
     if let Some(space) = space {
         keys.push(crate::sequencer::key(ctx, space)?);

@@ -320,6 +320,18 @@ async fn together(world: &World, group: bool) -> (Seat, Seat, SpaceId) {
     let space = opened(world, &alice, template, kind).await;
     bob.client.flush();
     joins(&alice, &bob, space).await;
+    let label = bob
+        .member
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .label_text;
+    assert_eq!(
+        label.contains("Another organization's broker runs this space"),
+        world.b.is_some(),
+        "{label}"
+    );
     (alice, bob, space)
 }
 
@@ -477,6 +489,34 @@ async fn a_member_across_brokers_restarts_and_is_removed() {
         has(seat, space, &all).await;
     }
 
+    let home = &alice.member.endpoint;
+    let mut partner = operator();
+    partner.operator = "Operator of B".into();
+    home.record_operator_statement(
+        space,
+        rtk_kt::sign_operator_statement(partner, &world.b_pki.broker).unwrap(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let label = home.space_info(space).await.unwrap().label_text;
+    assert!(
+        label.contains("Your home broker runs this space"),
+        "{label}"
+    );
+    assert!(label.contains("Member home broker"), "{label}");
+    let inventory = home
+        .space_inventories(space)
+        .await
+        .unwrap()
+        .operator_statements
+        .join(" ");
+    assert!(
+        inventory.contains("Operator of A") && inventory.contains("Operator of B"),
+        "{inventory}"
+    );
+
     let removal = alice
         .member
         .endpoint
@@ -495,6 +535,25 @@ async fn a_member_across_brokers_restarts_and_is_removed() {
     })
     .await;
     assert_eq!(texts(&bob.member, space).await, all);
+    // Still a trusted partner, but no longer on this route.
+    let inventory = home
+        .space_inventories(space)
+        .await
+        .unwrap()
+        .operator_statements
+        .join(" ");
+    assert!(
+        inventory.contains("Operator of A") && !inventory.contains("Operator of B"),
+        "{inventory}"
+    );
+    assert!(
+        !home
+            .space_info(space)
+            .await
+            .unwrap()
+            .label_text
+            .contains("Member home broker")
+    );
     world.close([alice, bob]).await;
 }
 

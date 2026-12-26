@@ -2816,6 +2816,10 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         "{label_text}\n{}",
         crate::reporting::label_line(&record.policy)
     );
+    for line in crate::operator_labels::Route::current(ctx, space, Some(&roster))?.disclosure() {
+        label_text.push('\n');
+        label_text.push_str(&line);
+    }
     if record.policy.kind == SpaceKind::Group && record.policy.policy.floor.without_separation() {
         label_text = format!("{label_text}\n{WITHOUT_SEPARATION}");
     }
@@ -3669,9 +3673,12 @@ fn consider_by(
             let statement = &invitation.statement;
             let direct = matches!(statement.group.membership, MembershipLock::Pair(..));
             let who = crate::Who::of(ctx, statement.inviter)?;
+            let foreign_sequencer = crate::sequencer::named(ctx, statement.sequencer)?
+                .map(|partner| rtk_proto::BrokerId::from_key(&partner.key));
             let decision = if introduction && direct {
                 crate::ceremony::TypedDecision::IntroductionAccept(
                     crate::ceremony::IntroductionDecision {
+                        foreign_sequencer,
                         sender: who.clone(),
                         invitation_digest: invitation_digest(&invitation)?,
                         space: statement.space,
@@ -3680,6 +3687,7 @@ fn consider_by(
             } else {
                 crate::ceremony::TypedDecision::AirlockAsk(Box::new(
                     crate::ceremony::AirlockDecision {
+                        foreign_sequencer,
                         space: statement.space,
                         inviter: who.clone(),
                         direct,
@@ -5189,10 +5197,10 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         // Whether its right went and came back meanwhile, the state it was handed does not say.
         crate::links::left(ctx, space)?;
     }
-    crate::label_state::accept_snapshot(ctx, space, labels, commit.delivered_at)?;
     let members = crate::endpoint::with_mls_read(ctx, |p, v| {
         Ok(Group::from_space(space).info(p, v)?.members)
     })?;
+    crate::label_state::accept_snapshot(ctx, space, labels, commit.delivered_at, &members)?;
     if right == AdmissionRight::StandIn
         && !admission_policy(&record, &members, commit.delivered_at).stands_in(statement.invitee)
     {
