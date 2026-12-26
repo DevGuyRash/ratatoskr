@@ -2938,6 +2938,21 @@ impl<S: ExternalSystem> Run<'_, S> {
             .await;
         rtk_env::failpoint!("executor.pb3")?;
         match result {
+            // An extension cannot carry its invocation grant into a later run.
+            // Only the first holder's sole attempt proves that nothing left.
+            CallResult::NotSent
+                if log.extension.is_some()
+                    && log.claim_generation == Generation(1)
+                    && log.attempts == [attempt] =>
+            {
+                self.record(
+                    log,
+                    machine,
+                    rtk_delivery::ExternalResult::FailedDefinite,
+                    ExternalResponse::none(),
+                )
+                .await
+            }
             CallResult::NotSent => {
                 // Provably before the call: not ambiguous. The next run makes a new attempt
                 // under the same key.
