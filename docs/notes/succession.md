@@ -1,6 +1,22 @@
 # Changing the sequencer of a space
 
-Design for PRD §§7.7, 18.2–5, 19 and C3. This protocol is unreviewed. The first recovery case is loss of the server process and its signing key. The operator can still give a different server in the same organization the live storage for the space. A backup missing acknowledged writes is a different case.
+Design for PRD §§7.7, 18.2–5, 19 and C3. The first step covers loss of the server process and its signing key. The operator can still give a different server in the same organization exclusive use of the live storage for one direct space.
+
+## First step
+
+The direct space has one original, unrotated device per principal. The creator names up to eight eligible broker IDs through `PolicyChange::successors`, commits the change and publishes the broker policy before the loss. The broker and both endpoints must have every position from their respective starts through the same tip. The implementation bounds the proposal at 4,096 positions and refuses gaps, including burns. The storage contains just this space and its dependencies. Use the single coordinator with the former service stopped.
+
+An operator calls `rtk_broker::succession::propose` on the surviving stores. The members exchange the proposal and votes outside the failed service. Each uses `Endpoint::approve_succession` with separate confirmation. Start the replacement with `BrokerBuilder::succeed`. Each endpoint checks both votes and the signed `Broker::installed` reply in `adopt_succession`, then connects with `BrokerClient::start_successor` for this space. A repeated appointment needs no new vote. Neither the transport address nor a member's request sets the trusted key.
+
+These are broker and SDK entry points. The replacement has no new authority over identity, account recovery, key transparency or the other spaces of a member. A restarted endpoint retains its pin and still needs its normal startup comparison before acting. The appointment cannot substitute for that comparison.
+
+## Separate work
+
+- Independent destination storage, migration of unrelated spaces, remote coordination and cross-server partnerships need an independently established source and completeness proof.
+- Discarded history, gaps, effects after the last common point and restoration from an older backup need the reconstruction below.
+- Two servers claiming the same space on independent copies need retirement and reconciliation. The shared fence only controls writers using that storage.
+- Full §18.4 includes group and bridged electorates, changes of voting device and progress when a designated device is lost. Their rules below are design requirements.
+- §7.7 and recovery from conflicting histories need a new MLS group. An endpoint holding the contradiction stays stopped.
 
 ## What a candidate can trust
 
