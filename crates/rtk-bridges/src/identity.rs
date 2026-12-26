@@ -157,6 +157,9 @@ impl Identities {
             linked_at: now,
         };
         let output = link.clone();
+        let proof = confirmation
+            .ok_or(Error(Outcome::CeremonyRequired))?
+            .clone();
         self.store
             .transaction(move |tx| {
                 let k = key("link-code", &id)?;
@@ -166,6 +169,13 @@ impl Identities {
                 }
                 challenge.used = true;
                 put(tx, &k, &challenge)?;
+                // Keep the signed, separated decision with the current link. A second
+                // ceremony, even for the same device, has a different proposal ID.
+                put(
+                    tx,
+                    &key("account-proof", &link.account)?,
+                    &(challenge.proposal, proof),
+                )?;
                 put(tx, &key("account", &link.account)?, &link)
             })
             .await?;

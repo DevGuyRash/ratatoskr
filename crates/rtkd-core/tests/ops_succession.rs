@@ -61,6 +61,16 @@ async fn a_pair_cannot_transfer_the_bridge_private_notebook() {
             );
             assert!(reason.contains("private delivery records"), "{reason}");
             assert!(reason.contains("The bridge cannot vote."), "{reason}");
+            assert!(
+                reason.contains("original bridge records are unavailable"),
+                "{reason}"
+            );
+            assert!(
+                reason.contains("separately approved home server"),
+                "{reason}"
+            );
+            assert!(reason.contains("original attachment"), "{reason}");
+            assert!(reason.contains("separate connection"), "{reason}");
             assert!(!reason.contains("direct"), "{reason}");
             assert!(endpoint.succession_vote(space).await.unwrap().is_none());
             assert!(

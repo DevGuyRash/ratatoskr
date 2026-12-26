@@ -92,6 +92,13 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
     })
     .await;
     assert_eq!(joined, [pair]);
+    assert_eq!(
+        reopened(&s)
+            .pair_voters(&s.member.endpoint, pair)
+            .await
+            .unwrap(),
+        [s.bob.principal].into()
+    );
     // What the pair is, as its parties see it.
     let info = s.bob.endpoint.space_info(pair).await.unwrap();
     assert!(matches!(
@@ -921,4 +928,89 @@ async fn a_linked_user_with_an_enrolled_device_is_offered_a_direct_space_first()
         info.kind,
         rtk_sdk::SpaceKind::BridgedPair { linked_principal: Some(p), .. } if p == s.bob.principal
     ));
+}
+
+fn reopened(s: &Scenario) -> rtk_bridges::store::BridgeStore {
+    rtk_bridges::store::BridgeStore::new(
+        rtk_store::EndpointStore::open(s._dir.path().join("bridge-role/bridge.db")).unwrap(),
+        s.world.pki.pool.clone(),
+    )
+}
+
+#[test]
+fn a_linked_person_votes_even_outside_the_group_and_a_new_link_stops_the_decision() {
+    world::on_large_stack(linked_electorate);
+}
+
+async fn linked_electorate() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    world::link_bob(&s).await;
+    let started = s
+        .bridge
+        .start_talking(
+            &registration,
+            account_of("U-bob"),
+            s.alice.principal,
+            s.world.pki.template(SpaceTemplate::Team),
+            true,
+        )
+        .await
+        .unwrap();
+    let pair = started.space.unwrap();
+    let bridge = s.member.principal;
+    assert_eq!(
+        reopened(&s)
+            .pair_voters(&s.member.endpoint, pair)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    let (id, _, invitation) = until(&s.alice.endpoint, || async {
+        principal::pair_invitations(&s.alice.endpoint, s.space, bridge)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(_, space, _)| *space == pair)
+    })
+    .await;
+    let answer = principal::answer_pair(&s.alice.endpoint, &s.a, s.space, id, invitation)
+        .await
+        .unwrap();
+    assert!(matches!(answer, PairAnswer::Offered(_)));
+    until(&s.member.endpoint, || async {
+        let report = s.bridge.serve_dialogue(&registration).await.unwrap();
+        (report.handled > 0 && report.waiting.is_empty()).then_some(())
+    })
+    .await;
+    until(&s.alice.endpoint, || async {
+        let joined = principal::accept_pair_welcomes(&s.alice.endpoint, s.space, bridge)
+            .await
+            .unwrap();
+        joined.contains(&pair).then_some(())
+    })
+    .await;
+    let members = s.member.endpoint.space_info(pair).await.unwrap().members;
+    assert_eq!(members, [bridge, s.alice.principal].into());
+    assert_eq!(
+        reopened(&s)
+            .pair_voters(&s.member.endpoint, pair)
+            .await
+            .unwrap(),
+        [s.alice.principal, s.bob.principal].into()
+    );
+    assert!(!s.bob.endpoint.spaces().await.unwrap().contains(&pair));
+    // Discard the first code at the platform so the second ceremony uses its own.
+    s.fake.seen.lock().unwrap().clear();
+    world::link_bob(&s).await;
+    assert_eq!(
+        reopened(&s)
+            .pair_voters(&s.member.endpoint, pair)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
 }

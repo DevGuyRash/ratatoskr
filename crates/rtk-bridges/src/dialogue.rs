@@ -279,7 +279,7 @@ use crate::identity::EnrolledDevice;
 use crate::mirror::fresh_request;
 use crate::outbound::{Delivery, PlatformTransport};
 use crate::registration::Registration;
-use crate::store::key;
+use crate::store::{BridgeStore, get, key, put};
 use rtk_sdk::{EffectOutcome, EffectRunner};
 use rtk_types::RequestId;
 
@@ -973,6 +973,117 @@ fn pair_start(account: &Account, counterpart: PrincipalId) -> Result<Vec<u8>> {
     )
 }
 
+/// Private evidence of the first invitation. Invitations can be renewed later.
+/// Neither an attachment registration nor a link ceremony belongs in the pair.
+#[derive(Serialize, Deserialize)]
+struct PairOrigin {
+    account: Account,
+    pair: RegistrationId,
+    attachment: RegistrationId,
+    invitation: Signed<rtk_sdk::Invitation>,
+    link: Option<ProposalId>,
+}
+
+type LinkProof = (Proposal, Signed<CeremonyConfirmation>);
+
+impl BridgeStore {
+    /// Inspect the bridge's own records before a possible §18.4 vote. This neither
+    /// certifies home service nor gives the bridge a vote. Only the voters' IDs
+    /// leave the check, never the link evidence or the other space's registration.
+    pub async fn pair_voters(
+        &self,
+        endpoint: &Endpoint,
+        space: SpaceId,
+    ) -> Result<BTreeSet<PrincipalId>> {
+        let (origin, link, proof) = self
+            .transaction(move |tx| {
+                let origin: PairOrigin = get(tx, &key("pair-origin", &space)?)?
+                    .ok_or(Error(Outcome::DependencyMissing))?;
+                let counterpart = origin.invitation.statement.invitee;
+                let active: Option<(SpaceId, RegistrationId)> =
+                    get(tx, &pair_start(&origin.account, counterpart)?)?;
+                if active != Some((space, origin.pair))
+                    || get::<bool>(tx, &key("pair-admitted", &origin.pair)?)? != Some(true)
+                {
+                    return Err(Outcome::NotAdmitted.into());
+                }
+                let link: Option<crate::identity::LinkedAccount> =
+                    get(tx, &key("account", &origin.account)?)?;
+                let proof: Option<LinkProof> = get(tx, &key("account-proof", &origin.account)?)?;
+                Ok((origin, link, proof))
+            })
+            .await?;
+        let certificate = endpoint
+            .identity()
+            .await
+            .map_err(mapped)?
+            .certificate
+            .statement;
+        let counterpart = origin.invitation.statement.invitee;
+        let represented = match (origin.link, link, proof) {
+            (None, None, None) => None,
+            (Some(id), Some(link), Some((proposal, signature)))
+                if proposal.id == id
+                    && proposal.class == rtk_proto::CeremonyClass::PlatformAccountLink
+                    && link.account == origin.account
+                    && proposal.decision
+                        == rtk_codec::to_vec(&origin.account).map_err(malformed)? =>
+            {
+                // A missing device is not proof of zero enrollment. In particular
+                // never reduce a linked pair to a one-person vote on that basis.
+                let (key, valid_until) = endpoint
+                    .confirming_device(link.principal, link.device)
+                    .await
+                    .map_err(mapped)?;
+                let enrolled = EnrolledDevice {
+                    principal: link.principal,
+                    device: link.device,
+                    key,
+                    valid_until,
+                };
+                crate::identity::confirm(&proposal, Some(&signature), &enrolled, link.linked_at)?;
+                Some(link.principal)
+            }
+            _ => return Err(Outcome::PolicyInputStale.into()),
+        };
+        if origin.invitation.statement.space != space
+            || origin.invitation.statement.policy.kind
+                != origin
+                    .account
+                    .pair_kind(&certificate, represented, counterpart)?
+        {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        endpoint
+            .check_bridged_origin(origin.invitation)
+            .await
+            .map_err(mapped)?;
+        let pair = Registration::open(self.clone(), origin.pair).await?;
+        let attachment = Registration::open(self.clone(), origin.attachment).await?;
+        let config = pair.config();
+        if !pair.is_pair().await?
+            || attachment.is_pair().await?
+            || config.space != space
+            || attachment.config().space == space
+            || config.registrant != certificate.principal
+            || config.device != certificate.device
+            || config.platform != origin.account.platform
+            || config.namespace != origin.account.workspace
+            || config.target != origin.account.direct_target()
+            || !pair.is_live(endpoint.now()).await
+            || !attachment.is_live(endpoint.now()).await
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let quorum = rtk_delivery::SuccessionQuorum::Bridged {
+            bridge: certificate.principal,
+            counterpart,
+            represented,
+        };
+        Ok(quorum.required().map_err(mapped)?.0)
+    }
+}
+
 /// Where the name is kept by which the platform user reached at `target` asked for `counterpart` and
 /// was told that they are not in yet. `config` is of the attachment or of the pair: both are on the
 /// user's platform.
@@ -1041,7 +1152,7 @@ impl<T: PlatformTransport> Bridge<T> {
         let (space, id) = match self.pair_of(&account, counterpart).await? {
             Some((space, id)) if self.is_inside(space).await => (space, id),
             _ => {
-                let linked = link.map(|link| link.principal);
+                let linked = link.as_ref().map(|link| link.principal);
                 let (space, invitation) = crate::identity::start_bridged(
                     &self.endpoint,
                     &account,
@@ -1057,10 +1168,31 @@ impl<T: PlatformTransport> Bridge<T> {
                 });
                 // Kept before anything is published: whatever stops this from here on, the next try
                 // goes on with this pair and this invitation.
-                let invited = key("pair-invitation", &id)?;
-                self.store.put(invited, invitation).await?;
-                let start = pair_start(&account, counterpart)?;
-                self.store.put(start, (space, id)).await?;
+                let account = account.clone();
+                let attachment = config.id;
+                self.store
+                    .transaction(move |tx| {
+                        let current: Option<crate::identity::LinkedAccount> =
+                            get(tx, &key("account", &account)?)?;
+                        if current != link {
+                            return Err(Outcome::PolicyInputStale.into());
+                        }
+                        let proof: Option<LinkProof> = get(tx, &key("account-proof", &account)?)?;
+                        put(tx, &key("pair-invitation", &id)?, &invitation)?;
+                        put(tx, &pair_start(&account, counterpart)?, &(space, id))?;
+                        put(
+                            tx,
+                            &key("pair-origin", &space)?,
+                            &PairOrigin {
+                                account,
+                                pair: id,
+                                attachment,
+                                invitation,
+                                link: proof.map(|(proposal, _)| proposal.id),
+                            },
+                        )
+                    })
+                    .await?;
                 (space, id)
             }
         };
