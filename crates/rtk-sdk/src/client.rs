@@ -2316,10 +2316,7 @@ async fn handle_frame(
         } else if let Some((space, taken)) = inflight.kept_reads.remove(&frame.corr) {
             // A space this device is no member of any more has nothing left for it, and an older
             // broker keeps nothing.
-            if matches!(
-                outcome,
-                Outcome::Overloaded | Outcome::TargetUnavailable | Outcome::Fenced
-            ) {
+            if report_waits(&outcome) {
                 let due = tokio::time::Instant::now() + KEPT_RETRY;
                 inflight.kept_later.insert(space, (due, taken));
             }
