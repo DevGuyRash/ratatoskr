@@ -629,6 +629,26 @@ pub(crate) fn applied_here(ctx: &Ctx<'_>, record: &StatementRecord) -> Result<bo
         == Some(None))
 }
 
+/// Last reset still in force, and last installed reset since undone.
+/// Overtaking is a property of today's replay, never a terminal effect.
+pub(crate) fn resets(ctx: &Ctx<'_>, state: &IdentityState) -> Result<(u64, u64)> {
+    let (mut standing, mut undone) = (0, 0);
+    for record in &state.statements {
+        if matches!(
+            record.statement.statement.body.opened(),
+            ControllerStatementBody::ConsentReset { .. }
+        ) && applied_here(ctx, record)?
+        {
+            match record.state {
+                StatementState::Applied { .. } => standing = standing.max(record.position),
+                StatementState::Suspect => undone = undone.max(record.position),
+                _ => {}
+            }
+        }
+    }
+    Ok((standing, undone))
+}
+
 /// Put in force here what the consent statements in effect say (§12.9), each once.
 ///
 /// A sealed one whose opening is not here holds up every later one that changes the manifest: what
@@ -637,7 +657,8 @@ pub(crate) fn applied_here(ctx: &Ctx<'_>, record: &StatementRecord) -> Result<bo
 /// same answer whichever openings it holds.
 fn settle_consent(ctx: &Ctx<'_>, principal: PrincipalId, state: &IdentityState) -> Result<()> {
     let order = consent_in_effect(state);
-    let (mut void_through, mut waits) = (0, false);
+    let (mut void_through, undone) = resets(ctx, state)?;
+    let mut waits = false;
     for (index, (at, record)) in order.iter().enumerate() {
         let body = record.statement.statement.body.opened();
         let effect: Option<Option<Outcome>> = ctx.tx.get(kind::IDENTITY_EFFECT, &record.digest)?;
@@ -648,10 +669,9 @@ fn settle_consent(ctx: &Ctx<'_>, principal: PrincipalId, state: &IdentityState) 
                 | ControllerStatementBody::DerivativeLoosen { .. }
         );
         if effect == Some(None) || effect.is_some() && !apart {
-            if effect == Some(None) && matches!(body, ControllerStatementBody::ConsentReset { .. })
-            {
-                void_through = void_through.max(record.position);
-            }
+            continue;
+        }
+        if !apart && record.position < void_through {
             continue;
         }
         // Anybody who reads the journal can repeat a statement with its signatures in another order,
@@ -673,7 +693,7 @@ fn settle_consent(ctx: &Ctx<'_>, principal: PrincipalId, state: &IdentityState) 
                     )
                     && same(other)
             });
-        let refused = if repeated || !apart && record.position < void_through {
+        let refused = if repeated {
             Some(Outcome::CasConflict)
         } else {
             match body {
@@ -705,21 +725,24 @@ fn settle_consent(ctx: &Ctx<'_>, principal: PrincipalId, state: &IdentityState) 
                         if started.is_none() {
                             void_through = record.position;
                             waits = false;
-                            for (_, earlier) in earlier {
-                                if !ctx.tx.exists(kind::IDENTITY_EFFECT, &earlier.digest)? {
-                                    ctx.tx.put(
-                                        kind::IDENTITY_EFFECT,
-                                        &earlier.digest,
-                                        &Some(Outcome::CasConflict),
-                                    )?;
-                                }
-                            }
                         }
                         started
                     }
                 }
                 _ if waits && !apart => continue,
-                _ => refused(crate::governance::apply_effect(ctx, &record.statement)),
+                _ => {
+                    let result = refused(crate::governance::apply_effect(ctx, &record.statement));
+                    // Undo advances the version. Never restore stale permissions,
+                    // but a newly readable refusal still narrows the floor.
+                    if result == Some(Outcome::CasConflict)
+                        && record.position < undone
+                        && let Some(next) = body.next_manifest()
+                        && next.principal == principal
+                    {
+                        crate::governance::restore_refusals(ctx, next)?;
+                    }
+                    result
+                }
             }
         };
         if awaits_input(&refused) {
@@ -777,11 +800,14 @@ pub(crate) fn last_consent(
 /// Whether a consent statement in effect cannot be read on this device yet, so that the version it
 /// holds is not the one in force.
 pub(crate) fn unread(ctx: &Ctx<'_>, state: &IdentityState) -> Result<bool> {
+    let (standing, _) = resets(ctx, state)?;
     for (_, record) in consent_in_effect(state) {
-        if matches!(
-            record.statement.statement.body.opened(),
-            ControllerStatementBody::ConsentSealed(_)
-        ) && !ctx.tx.exists(kind::IDENTITY_EFFECT, &record.digest)?
+        if record.position > standing
+            && matches!(
+                record.statement.statement.body.opened(),
+                ControllerStatementBody::ConsentSealed(_)
+            )
+            && !ctx.tx.exists(kind::IDENTITY_EFFECT, &record.digest)?
         {
             return Ok(true);
         }
@@ -1972,8 +1998,21 @@ impl Endpoint {
         }
         let effect = async || {
             self.run(move |ctx| {
-                ctx.tx
-                    .get::<Option<Outcome>>(kind::IDENTITY_EFFECT, &digest)
+                let effect = ctx
+                    .tx
+                    .get::<Option<Outcome>>(kind::IDENTITY_EFFECT, &digest)?;
+                if effect.is_none() {
+                    let state = state_of(ctx, ctx.principal()?)?;
+                    let (standing, _) = resets(ctx, &state)?;
+                    if state
+                        .statements
+                        .iter()
+                        .any(|r| r.digest == digest && r.position < standing)
+                    {
+                        return Ok(Some(Some(Outcome::CasConflict)));
+                    }
+                }
+                Ok(effect)
             })
             .await
         };

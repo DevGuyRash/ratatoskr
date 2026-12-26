@@ -2101,6 +2101,25 @@ fn put_in_force(
     crate::consent_review::reviewed(ctx, &next, statement.statement.signed_at)
 }
 
+/// A late opening after rollback can only add restrictions (§4.11).
+pub(crate) fn restore_refusals(ctx: &Ctx<'_>, signed: &ConsentManifest) -> Result<()> {
+    let held = in_force(ctx)?;
+    let mut next = held.clone();
+    for rule in &signed.rules {
+        if rule.decision() == rtk_proto::ConsentDecision::Deny && !next.rules.contains(rule) {
+            next.rules.push(rule.clone());
+        }
+    }
+    if next.rules != held.rules {
+        next.base_version = Some(held.version);
+        next.version = held.version.saturating_add(1);
+        next.issued_at = ctx.now;
+        crate::identity_bindings::retain_manifest(ctx, &held)?;
+        ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)?;
+    }
+    Ok(())
+}
+
 /// How many versions fit between two that start anew.
 const VERSIONS_AFTER: u32 = 20;
 

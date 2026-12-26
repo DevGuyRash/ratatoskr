@@ -88,11 +88,13 @@ pub(crate) fn learn(ctx: &mut Ctx<'_>, statement: &SignedControllerStatement) ->
 /// read.
 pub(crate) fn missing(ctx: &Ctx<'_>, state: &IdentityState) -> Result<Vec<[u8; 32]>> {
     let mut missing = Vec::new();
+    let (standing, _) = crate::identity_journal::resets(ctx, state)?;
     for record in &state.statements {
         let counts = match &record.state {
             StatementState::Pending(_) => true,
             StatementState::Applied { .. } => {
-                !ctx.tx.exists(kind::IDENTITY_EFFECT, &record.digest)?
+                record.position > standing
+                    && !ctx.tx.exists(kind::IDENTITY_EFFECT, &record.digest)?
             }
             _ => false,
         };
