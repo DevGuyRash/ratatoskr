@@ -8,6 +8,7 @@ async fn embedded_progress_distinguishes_failures_from_rollback() {
     // The failpoint is process-wide. Exercise both writers in order.
     failed_writes_never_look_like_a_restore().await;
     an_older_local_journal_is_detected_on_its_own().await;
+    crash_after_primary_commit().await;
 }
 
 async fn failed_writes_never_look_like_a_restore() {
@@ -38,21 +39,35 @@ async fn failed_writes_never_look_like_a_restore() {
         .await
         .unwrap();
 
-    // A full disk during replacement must leave the old observation intact. No
+    drop(store);
+    let backup = disk.path().join("backup");
+    std::fs::copy(&path, &backup).unwrap();
+    let (store, restored) = open();
+    assert!(!restored);
+    // A full disk during the observation commit must leave the old observation intact. No
     // acknowledgment, even on an otherwise identical retry, until it can be recorded.
-    let previous = std::fs::read(&record).unwrap();
     rtk_env::failpoints::set("sqlite.progress_sync", rtk_env::failpoints::Action::Error);
     for _ in 0..2 {
         let result = store.advance_generation(space, Generation(2), holder).await;
         assert!(matches!(result, Err(rtk_store::StoreError::CommitUnknown)));
-        assert_eq!(std::fs::read(&record).unwrap(), previous);
     }
     rtk_env::failpoints::remove("sqlite.progress_sync");
     drop(store);
+    // The record still matches the backup. Opening the newer database catches
+    // the lagging record up, after which the same backup must be recognized.
+    assert!(
+        !SqlitePrimaryStore::open_observed(&backup, &record)
+            .unwrap()
+            .1
+    );
     let (store, restored) = open();
     assert!(!restored);
-    assert_ne!(std::fs::read(&record).unwrap(), previous);
     drop(store);
+    assert!(
+        SqlitePrimaryStore::open_observed(&backup, &record)
+            .unwrap()
+            .1
+    );
     assert!(!open().1);
 }
 
@@ -79,4 +94,66 @@ async fn an_older_local_journal_is_detected_on_its_own() {
     drop(journal);
     std::fs::write(&path, old).unwrap();
     assert!(open().1);
+}
+
+#[tokio::test]
+async fn progress_crash_child() {
+    let Some(root) = std::env::var_os("RTK_PROGRESS_CRASH_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(root);
+    let (store, restored) =
+        SqlitePrimaryStore::open_observed(&dir.join("primary.db"), &dir.join("primary.record"))
+            .unwrap();
+    assert!(!restored);
+    rtk_env::failpoints::set("sqlite.progress_sync", rtk_env::failpoints::Action::Crash);
+    store
+        .advance_generation(
+            SpaceId::from_bytes([2; 16]),
+            Generation(2),
+            BrokerId::from_bytes([1; 32]),
+        )
+        .await
+        .unwrap();
+    panic!("writer replied before recording the commit");
+}
+
+async fn crash_after_primary_commit() {
+    let disk = rtk_testkit::private_tempdir().unwrap();
+    let path = disk.path().join("primary.db");
+    let record = disk.path().join("primary.record");
+    let space = SpaceId::from_bytes([2; 16]);
+    let holder = BrokerId::from_bytes([1; 32]);
+    let (store, _) = SqlitePrimaryStore::open_observed(&path, &record).unwrap();
+    store
+        .advance_generation(space, Generation(1), holder)
+        .await
+        .unwrap();
+    drop(store);
+    let backup = disk.path().join("backup");
+    std::fs::copy(&path, &backup).unwrap();
+
+    let mut command =
+        tokio::process::Command::from(rtk_testkit::crash_command(std::env::current_exe().unwrap()));
+    let output = command
+        .args(["--exact", "progress_crash_child", "--nocapture"])
+        .env("RTK_PROGRESS_CRASH_DIR", disk.path())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("sqlite.progress_sync"));
+    let (store, restored) = SqlitePrimaryStore::open_observed(&path, &record).unwrap();
+    assert!(!restored);
+    assert!(matches!(
+        store.advance_generation(space, Generation(1), holder).await,
+        Err(rtk_store::StoreError::Fenced)
+    ));
+    drop(store);
+    assert!(
+        SqlitePrimaryStore::open_observed(&backup, &record)
+            .unwrap()
+            .1
+    );
 }

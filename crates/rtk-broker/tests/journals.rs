@@ -2710,3 +2710,94 @@ async fn a_personal_installation_notices_older_files_but_can_move() {
         process.stop().await;
     }
 }
+
+/// §5.1, §19. Measure the incremental cost on an ordinary send. Both brokers run in
+/// embedded mode, with the same clients and workload. Only observation differs.
+/// Report timings, never gate correctness on the speed of the test machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_personal_broker_acknowledges_and_delivers_every_measured_message() {
+    use rtk_store::{SqliteJournalStore, SqlitePrimaryStore};
+    use std::time::Instant;
+
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let sender = env.org.identity();
+    let receiver = env.org.identity();
+    let mut samples = [Vec::<u128>::new(), Vec::new()];
+    for round in 0_usize..6 {
+        for index in [round % 2, 1 - round % 2] {
+            let label = format!("round-{round}-{index}");
+            let dir = env.path(&label);
+            broker_directory(&dir);
+            let primary = dir.join("primary.db");
+            let journal = |name: &str| {
+                let path = dir.join(name);
+                if index == 0 {
+                    SqliteJournalStore::open(path).unwrap()
+                } else {
+                    SqliteJournalStore::open_observed(&path, &path.with_extension("record"))
+                        .unwrap()
+                        .0
+                }
+            };
+            let primary = if index == 0 {
+                SqlitePrimaryStore::open(primary).unwrap()
+            } else {
+                SqlitePrimaryStore::open_observed(&primary, &dir.join("primary.record"))
+                    .unwrap()
+                    .0
+            };
+            let broker = env
+                .run(
+                    primary,
+                    journal("authority.db"),
+                    journal("evidence.db"),
+                    Start {
+                        embedded: true,
+                        ..Start::default()
+                    },
+                    false,
+                    env.seed,
+                    &label,
+                    None,
+                )
+                .await
+                .unwrap();
+            let mut alice = Client::connect(broker.addr, &env.ca, &sender).await;
+            let mut bob = Client::connect(broker.addr, &env.ca, &receiver).await;
+            let (space, joined) = space_with(&mut alice, &mut [&mut bob]).await;
+            let mut batch = Vec::new();
+            for n in 1..=20 {
+                let body = format!("ordinary message {n}");
+                let start = Instant::now();
+                let accepted = send_text(&mut alice, space, 1, body.as_bytes()).await;
+                let elapsed = start.elapsed().as_micros();
+                assert_eq!(accepted.annotation.statement.seq, Seq(joined + n));
+                let got = items(&mut bob, 1, WAIT).await;
+                assert_seqs(&got, &broker.key, &[joined + n]);
+                assert_eq!(got[0].body(), Some(body.into_bytes()));
+                if n > 4 {
+                    batch.push(elapsed);
+                }
+            }
+            batch.sort_unstable();
+            eprintln!(
+                "ordinary send round={round} observed={} microseconds={batch:?}",
+                index == 1
+            );
+            samples[index].extend(batch);
+            alice.close().await;
+            bob.close().await;
+            broker.stop().await;
+        }
+    }
+    for (index, mut times) in samples.into_iter().enumerate() {
+        times.sort_unstable();
+        assert_eq!(times.len(), 96);
+        eprintln!(
+            "ordinary send observed={} n=96 median_us={} p95_us={}",
+            index == 1,
+            times[47].midpoint(times[48]),
+            times[91]
+        );
+    }
+}

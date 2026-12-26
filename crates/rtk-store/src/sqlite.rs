@@ -1,7 +1,7 @@
 //! Bounded shard writer and WAL readers. Only this thread runs SQLite writes.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -93,27 +93,11 @@ impl Database {
         record: &Path,
     ) -> StoreResult<(Self, bool)> {
         let connection = Connection::open(path).map_err(error)?;
-        let progress = Progress::load(record).map_err(progress_error)?;
-        let current = if connection
-            .table_exists(None, "rtk_local_progress")
-            .map_err(error)?
-        {
-            connection
-                .query_row(
-                    "SELECT version FROM rtk_local_progress WHERE id=1",
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map_err(error)?
-        } else {
-            connection.execute_batch("BEGIN IMMEDIATE;
-                CREATE TABLE rtk_local_progress(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL);
-                INSERT INTO rtk_local_progress VALUES(1,0); COMMIT;").map_err(error)?;
-            0
-        };
+        let progress = Progress::load(record)?;
+        let current = version(&connection)?;
         let older = current < progress.seen;
         if current > progress.seen {
-            progress.publish(current).map_err(progress_error)?;
+            progress.publish(current)?;
         }
         let database = Self::from_connection(Some(path), connection, migrate, Some(progress))?;
         Ok((database, older))
@@ -125,14 +109,7 @@ impl Database {
         migrate: fn(&Connection) -> StoreResult<()>,
         progress: Option<Progress>,
     ) -> StoreResult<Self> {
-        connection
-            .execute_batch(
-                "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;",
-            )
-            .map_err(error)?;
-        connection
-            .busy_timeout(Duration::from_secs(5))
-            .map_err(error)?;
+        configure(&connection)?;
         migrate(&connection)?;
         let mut owner = Owner {
             sender: None,
@@ -432,52 +409,68 @@ impl Session {
     }
 }
 
-/// Each file has one writer under the embedded broker's exclusive place lock. Publish the
-/// counter only *after* SQLite has made the corresponding changes durable. Atomic replacement
-/// leaves the previous observation intact on a short write or a full disk.
+fn configure(connection: &Connection) -> StoreResult<()> {
+    connection
+        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;")
+        .map_err(error)?;
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(error)
+}
+
+fn version(db: &Connection) -> StoreResult<i64> {
+    if !db.table_exists(None, "rtk_local_progress").map_err(error)? {
+        db.execute_batch("BEGIN IMMEDIATE;
+            CREATE TABLE rtk_local_progress(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL);
+            INSERT INTO rtk_local_progress VALUES(1,0); COMMIT;").map_err(error)?;
+    }
+    db.query_row(
+        "SELECT version FROM rtk_local_progress WHERE id=1",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(error)
+}
+
+/// §5.1. The separate record has one row and one writer. A WAL commit normally
+/// needs one extra sync per changed group, without replacing a directory entry.
+/// Never attach this database to the data transaction. A power cut between commits
+/// can leave the observation behind (caught up on open), never ahead of durable data.
 struct Progress {
-    record: PathBuf,
+    record: Connection,
     seen: i64,
 }
 
-fn progress_error(e: std::io::Error) -> StoreError {
-    StoreError::Backend(format!("embedded broker progress: {e}"))
-}
-
 impl Progress {
-    fn load(record: &Path) -> std::io::Result<Self> {
-        use std::io::{ErrorKind, Read};
-        let seen = match rtk_crypto::private_fs::open(record) {
-            Ok(mut file) => {
-                let mut bytes = [0; 8];
-                file.read_exact(&mut bytes)?;
-                let seen = i64::from_be_bytes(bytes);
-                if seen < 0 || file.metadata()?.len() != 8 {
-                    return Err(ErrorKind::InvalidData.into());
-                }
-                seen
+    fn load(path: &Path) -> StoreResult<Self> {
+        let file = match rtk_crypto::private_fs::open(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                rtk_crypto::private_fs::create(path)
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => 0,
-            Err(e) => return Err(e),
-        };
-        Ok(Self {
-            record: record.to_owned(),
-            seen,
-        })
+            result => result,
+        }
+        .map_err(|e| StoreError::Backend(format!("embedded broker progress: {e}")))?;
+        drop(file);
+        let record = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(error)?;
+        configure(&record)?;
+        let seen = version(&record)?;
+        Ok(Self { record, seen })
     }
 
-    fn publish(&self, version: i64) -> std::io::Result<()> {
-        use std::io::Write;
-        let parent = self
-            .record
-            .parent()
-            .ok_or(std::io::ErrorKind::InvalidInput)?;
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        file.write_all(&version.to_be_bytes())?;
-        rtk_env::failpoint!("sqlite.progress_sync").map_err(|_| std::io::ErrorKind::StorageFull)?;
-        file.as_file().sync_all()?;
-        file.persist(&self.record).map_err(|e| e.error)?;
-        rtk_crypto::private_fs::sync_directory(parent)
+    fn publish(&self, version: i64) -> StoreResult<()> {
+        rtk_env::failpoint!("sqlite.progress_sync")
+            .map_err(|_| StoreError::Backend(std::io::ErrorKind::StorageFull.to_string()))?;
+        self.record
+            .execute(
+                "UPDATE rtk_local_progress SET version=max(version,?1) WHERE id=1",
+                [version],
+            )
+            .map_err(error)?;
+        Ok(())
     }
 }
 
