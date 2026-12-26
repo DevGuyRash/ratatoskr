@@ -445,7 +445,6 @@ async fn source<T: ApplyTxn>(tx: &mut T) -> BrokerResult<Source> {
     )?;
     if state.policy_generation != policy.generation
         || state.epoch != roster.epoch
-        || !roster.departed.is_empty()
         || roster.members.is_empty()
         || !roster.members.values().any(|e| e.joined_at == Seq(0))
     {
@@ -572,6 +571,36 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
     if count > MAX_ITEMS as u64 {
         return Err(BrokerError::refused(Outcome::CapabilityAbsent));
     }
+    // Departures are read limits, not admissions. A group may lose ordinary
+    // members, but a voter must not have had another device that could have
+    // voted separately. The roster caches only recent departures. Check
+    // admissions in the whole log as well, including evicted stays. The
+    // founding device must still be present (source).
+    let voters = if source.roster.departed.is_empty() {
+        None
+    } else {
+        let group = source
+            .policy
+            .succession
+            .as_ref()
+            .and_then(|plan| plan.group.as_ref())
+            .ok_or_else(fenced)?;
+        if source
+            .roster
+            .departed
+            .values()
+            .any(|left| group.principals.contains(&left.entry.principal))
+        {
+            return Err(fenced());
+        }
+        let devices = source
+            .devices
+            .iter()
+            .filter(|(_, (principal, _))| group.principals.contains(principal))
+            .map(|(device, (principal, key))| (*principal, (*device, *key)))
+            .collect::<BTreeMap<_, _>>();
+        Some(std::sync::Arc::new(devices))
+    };
     let mut history = Vec::with_capacity(count as usize);
     for n in 1..=count {
         let seq = Seq(n);
@@ -580,13 +609,26 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
             .pop()
             .filter(|row| row.space == space && row.seq == seq && row.generation <= auth.generation)
             .ok_or(HistoryGap::Unverified { position: n })?;
+        let voters = voters.clone();
         history.push(
             compute
                 .submit(move || -> BrokerResult<_> {
                     let record = LogRecord::decode(&row.ciphertext)?;
                     let epoch = match &record {
                         LogRecord::Message(m) => m.epoch,
-                        LogRecord::Commit(c) => c.epoch,
+                        LogRecord::Commit(c) => {
+                            if let Some(voters) = voters {
+                                for cert in &c.adds {
+                                    let cert = &cert.statement;
+                                    if voters.get(&cert.principal).is_some_and(|&device| {
+                                        device != (cert.device, cert.device_key)
+                                    }) {
+                                        return Err(fenced());
+                                    }
+                                }
+                            }
+                            c.epoch
+                        }
                         LogRecord::Notice(n) => n.epoch,
                     };
                     item(

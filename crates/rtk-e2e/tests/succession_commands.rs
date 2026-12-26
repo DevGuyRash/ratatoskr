@@ -470,19 +470,21 @@ async fn join_group(owner: &Daemon, who: &Daemon, space: rtk_types::SpaceId) {
 async fn two_of_three_administrators_appoint_and_an_ordinary_member_follows() {
     use rtk_api::dto::AuthorityRequest;
     let env = Env::new(Backend::Sqlite).await.unwrap();
-    let (people, mut old, remote) = provisioned::moderated_team(&env, &["", "", "", ""], 0).await;
-    let [mut a, mut b, mut c, mut d]: [Daemon; 4] =
-        people.try_into().unwrap_or_else(|_| panic!("four people"));
+    let (people, mut old, remote) =
+        provisioned::moderated_team(&env, &["", "", "", "", ""], 0).await;
+    let [mut a, mut b, mut c, mut d, former]: [Daemon; 5] =
+        people.try_into().unwrap_or_else(|_| panic!("five people"));
     let ka = provisioned::device_key(&mut a).await;
     let kb = provisioned::device_key(&mut b).await;
     let owner = up(&a, &remote).await;
     let deputy = up(&b, &remote).await;
     let absent = up(&c, &remote).await;
     let ordinary = up(&d, &remote).await;
+    let departed = up(&former, &remote).await;
     let group = group(&a).await;
     let name = group.to_string();
     let space = name.as_str();
-    for member in [&b, &c, &d] {
+    for member in [&b, &c, &d, &former] {
         join_group(&a, member, group).await;
     }
     let role = json!({
@@ -540,6 +542,26 @@ async fn two_of_three_administrators_appoint_and_an_ordinary_member_follows() {
         plan["guidance"].as_str().unwrap().contains("2 of the 3"),
         "{plan}"
     );
+    // A departure after publication changes the MLS epoch, not the electorate.
+    // Both voters must know the removal before they lose the old server.
+    let still_inside = async |member: &Daemon| {
+        let question = rtk_api::dto::SecurityQuestion::Readers { space: group };
+        let answer = completed(member.call::<ops::SecurityAnswer>(&question).await);
+        let rtk_labels::TypedAnswer::Confidentiality(read) = answer.answer() else {
+            panic!("readers of the group");
+        };
+        read.roster.iter().any(|m| m.device == departed.device)
+    };
+    until("both voters see the fifth member", async || {
+        still_inside(&a).await && still_inside(&b).await
+    })
+    .await;
+    let (_, left) = former.cli(&["space", "leave", space], None).await;
+    assert_eq!(left["reply"]["outcome"], "leave-pending", "{left}");
+    until("both voters see the departure", async || {
+        !still_inside(&a).await && !still_inside(&b).await
+    })
+    .await;
     // Give an outside poster just the original box and its creator's
     // certificate. Neither the poster nor the URL changes during succession.
     let certificate = dropbox::creator(&a, &owner).await;
@@ -691,6 +713,9 @@ async fn two_of_three_administrators_appoint_and_an_ordinary_member_follows() {
         "--vote",
         two,
     ];
+    let (_, outside) = former.cli(&follow, None).await;
+    assert_eq!(outside["reply"]["status"], "reported", "{outside}");
+    assert_ne!(outside["reply"]["result"]["current"], id);
     let (_, behind) = d.cli(&follow, None).await;
     assert_eq!(behind["reply"]["outcome"], "fenced", "{behind}");
     let reason = behind["reply"]["reason"].as_str().unwrap();
@@ -722,6 +747,12 @@ async fn two_of_three_administrators_appoint_and_an_ordinary_member_follows() {
     done(&d, &["send", "--space", space, "--text", "moved together"]).await;
     receives(&a, "moved together").await;
     receives(&b, "moved together").await;
+    assert!(!still_inside(&a).await && !still_inside(&b).await);
+    let (_, denied) = former
+        .cli(&["send", "--space", space, "--text", "after leaving"], None)
+        .await;
+    assert_ne!(denied["reply"]["status"], "completed", "{denied}");
+    assert_ne!(denied["reply"]["outcome"], "durably-queued", "{denied}");
     assert_eq!(
         dropbox::deposit(
             &poster,
