@@ -42,6 +42,7 @@ pub(crate) fn record(
     annotation: &SignedAnnotation,
     header: &SignedHeader,
     sender: PrincipalId,
+    retired_progress: bool,
 ) -> Result<()> {
     let statement = &header.statement;
     let (space, request) = (statement.space, statement.subject_request());
@@ -85,6 +86,17 @@ pub(crate) fn record(
     if !parties.take(change, author, statement.claim_generation, at) {
         tracing::warn!(target: "rtk_sdk", %space, position = annotated.seq.0, "a change of a request by somebody who may not make it counts for nothing");
         return Ok(());
+    }
+    // On catch-up the claim and renewals can already be tombstones (§6.9).
+    // Only project a transition that passed the same signer, authority, lease
+    // and generation checks as the closure evidence. Never recreate the note.
+    if retired_progress
+        && policy.posts(sender, &statement.kind, statement.thread, at)
+        && crate::space::roster(ctx, space)?
+            .iter()
+            .any(|member| member.device == author.device && member.principal == sender)
+    {
+        crate::request::apply_claim(ctx.tx, statement, sender, at)?;
     }
     ctx.tx.put(PARTIES, &key, &parties)?;
     let before = ctx

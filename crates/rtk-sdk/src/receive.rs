@@ -1098,6 +1098,9 @@ enum Step {
 /// What processing one delivery produced.
 enum Processed {
     Done(DeliveryReport),
+    /// An addressed progress header with evidence of erasure. Its fence can
+    /// still be checked in log order, before the result that triggered the burn.
+    RetiredProgress(DeliveryReport),
     Wait,
 }
 
@@ -1652,8 +1655,11 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             let history_only = freshness == Some(Outcome::BundleStale);
             ctx.tx.raw().execute_batch("SAVEPOINT rtk_item")?;
             ctx.unjudged.set(false);
-            let report = match process_delivery(ctx, *deliver, history_only) {
-                Ok(Processed::Done(report)) => {
+            let processed = process_delivery(ctx, *deliver, history_only);
+            let retired_progress =
+                !history_only && matches!(&processed, Ok(Processed::RetiredProgress(_)));
+            let report = match processed {
+                Ok(Processed::Done(report) | Processed::RetiredProgress(report)) => {
                     ctx.tx.raw().execute_batch("RELEASE rtk_item")?;
                     // The delivery's MLS state, history and cursor commit together or not at all.
                     rtk_env::failpoint!("endpoint.apply_delivery")?;
@@ -1713,7 +1719,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                 && sender_signed(ctx, &header, sender, device, before)?
             {
                 crate::space_close::apply(ctx, &annotation, &header, sender)?;
-                crate::request_close::record(ctx, &annotation, &header, sender)?;
+                crate::request_close::record(ctx, &annotation, &header, sender, retired_progress)?;
             }
         }
         Sequenced::Accepted { id, annotation } => {
@@ -1917,9 +1923,10 @@ fn header_only(
         return Err(Outcome::SignatureInvalid.into());
     }
     let me = ctx.principal()?;
+    let addressed = crate::ops::addressed(ctx.tx, record, &header.statement, me)?;
     let status = if burned {
         MessageStatus::Burned
-    } else if !crate::ops::addressed(ctx.tx, record, &header.statement, me)? {
+    } else if !addressed {
         MessageStatus::NotAddressed
     } else {
         if !proven {
@@ -1951,11 +1958,22 @@ fn header_only(
         }
         crate::safety::record_header(ctx, header, annotation, sender)?;
     }
-    Ok(Processed::Done(DeliveryReport {
+    let report = DeliveryReport {
         message,
         receipts: Vec::new(),
         denial: None,
-    }))
+    };
+    Ok(
+        if (burned || proven)
+            && addressed
+            && header.statement.kind == rtk_types::Kind::Progress
+            && header.statement.parent_request.is_none()
+        {
+            Processed::RetiredProgress(report)
+        } else {
+            Processed::Done(report)
+        },
+    )
 }
 
 /// This device's own message came back (a redelivery after a lost acceptance, or catch-up):
@@ -2236,6 +2254,7 @@ pub(crate) fn accept_entry(
         &annotation,
         &header,
         identity.certificate.statement.principal,
+        false,
     )?;
     let mut record = space::load(ctx.tx, entry.space)?;
     record.cursor = record.cursor.max(statement.seq);
