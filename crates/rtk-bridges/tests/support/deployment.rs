@@ -273,7 +273,7 @@ where
     }
 }
 
-impl Deployment {
+impl<P, J> Deployment<P, J> {
     /// Admit `joiner` into `space` created by `owner`, over the broker's native membership
     /// commit path.
     pub async fn join(
@@ -314,7 +314,7 @@ impl Deployment {
     }
 }
 
-impl Deployment {
+impl<P, J> Deployment<P, J> {
     /// A team space of `owner` with `members`, each of whom took note of everybody in it: content is
     /// sent only to a membership its sender knows.
     pub async fn team(
