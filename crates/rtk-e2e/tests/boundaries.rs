@@ -4460,3 +4460,63 @@ async fn a_swarm_keeps_secrets_from_unconfined_agents_until_its_creator_allows_t
     assert_eq!((fixture.api.authorized(), fixture.api.refused()), (1, 0));
     fixture.stop().await;
 }
+
+/// §§7.11, 8.5, 20.1. The put, the other device and the installed handle agree
+/// even when the requested lifetime exceeds the space's ceiling.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secret_put_and_confirmation_show_the_spaces_earlier_deadline() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let space = fixture.up.solo.space;
+    let (runtime, client) = fixture.offline().await;
+    let ceiling = rtk_types::DurationMs::from_days(7);
+    client.refresh_authority().await.unwrap();
+    let base = runtime
+        .endpoint()
+        .space_info(space)
+        .await
+        .unwrap()
+        .policy_generation;
+    let (outbox, _) = runtime
+        .endpoint()
+        .change_space_policy(
+            space,
+            base,
+            rtk_sdk::space_management::PolicyChange {
+                retention: Some(
+                    rtk_types::RetentionClass::new(rtk_types::DurationMs::ZERO, Some(ceiling))
+                        .unwrap(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(outbox, support::WAIT).await.unwrap();
+    fixture.online(runtime, client).await;
+
+    let (_, response) = fixture.submit(canary.value(), |_| {}).await;
+    let (handle, proposal) = fixture.proposal(&response).await;
+    let deadline = proposal.created_at.saturating_add(ceiling);
+    let (policy, _) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
+    assert_eq!(policy.expires, deadline);
+    let (rendered, _) = rtkd_core::ops::secret::render_activation(&proposal, &[]).unwrap();
+    for shown in [
+        response["reply"]["reason"].as_str().unwrap(),
+        rendered.as_str(),
+    ] {
+        assert!(shown.contains(&deadline.rfc3339()));
+        assert!(shown.contains("retention"));
+    }
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let view = completed(
+        fixture
+            .daemon
+            .call::<ops::SecretGet>(&SecretRequest { handle })
+            .await,
+    );
+    assert_eq!(view.handle.decode().unwrap().expiry(), deadline);
+    fixture.stop().await;
+}

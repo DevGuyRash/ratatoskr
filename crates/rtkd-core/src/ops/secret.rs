@@ -679,7 +679,10 @@ async fn prepare_put(
             OperationId::SecretPut,
             Outcome::CeremonyRequired,
             Some(proposal.id),
-            Some("confirm the secret's activation; the custodian then generates its value"),
+            Some(&format!(
+                "Confirm activation to generate the secret. It expires by {} including the space's retention limit.",
+                policy.expires.rfc3339()
+            )),
         );
     }
     drop(_write);
@@ -858,15 +861,28 @@ async fn plan_record(
     {
         tracing::warn!(target: "rtk_service", %reason, "refused a secret with a veiled use");
     }
+    // The message burns at the retention ceiling (§8.5). Its sequencing time
+    // is not known yet, so sign the conservative deadline from proposal time.
+    let ceiling = endpoint
+        .endpoint()
+        .managed_policy(metadata.space)
+        .await
+        .map_err(domain)?
+        .retention_ceiling;
+    let created_at = endpoint.endpoint().now();
     let mut policy = policy_from_input(
         metadata,
         principal,
         recipients,
-        endpoint.endpoint().now(),
+        created_at,
         slot,
         // Whether another host builds the cell is for its custodian to say at the use.
         !local || !matches!(info.t_cell, rtk_custodian::TCellStatus::Unavailable { .. }),
     )?;
+    if let Some(limit) = ceiling {
+        policy.expires = policy.expires.min(created_at.saturating_add(limit));
+        policy.validate(created_at).map_err(domain)?;
+    }
     if !others.is_empty() {
         let client = endpoint.sequencer().await?;
         recipients::admit(&client, metadata.space, &policy, slot.nonce, others).await?;
@@ -971,10 +987,10 @@ async fn plan_record(
         class: rtk_proto::CeremonyClass::SecretActivation,
         principal,
         decision,
-        created_at: endpoint.endpoint().now(),
+        created_at,
         expiry: policy
             .expires
-            .min(endpoint.endpoint().now().saturating_add(proposal_lifetime)),
+            .min(created_at.saturating_add(proposal_lifetime)),
     };
     let record = crate::secret_state::Record {
         space: request.space,
@@ -1782,7 +1798,7 @@ pub fn render_activation(
         ));
     }
     text.push_str("If it is for another of your devices, compare the key with what `rtk custodian get` shows there.\n");
-    text.push_str("The uses below need no further confirmation until then. Revoking the secret ends them sooner.\n");
+    text.push_str("This deadline includes the space's retention ceiling at creation. A burn, revocation or shorter retention policy can end use sooner.\n");
     use std::fmt::Write;
     if shared(&policy) {
         let _ = writeln!(
