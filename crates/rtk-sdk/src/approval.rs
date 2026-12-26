@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 
 use rtk_delivery::{ApprovalBook, ApprovalCandidate, ApprovalContext};
 use rtk_proto::{
-    Approval, ApprovalDigest, CeremonyChannel, CeremonyConfirmation, Proposal, Signed,
+    Approval, ApprovalDigest, Audience, CeremonyChannel, CeremonyConfirmation, Proposal, Signed,
 };
 use rtk_types::{
     ControllerSeparation, DeviceId, EffectClass, MessageRef, Outcome, PrincipalId, RequestId,
@@ -156,17 +156,17 @@ impl crate::Endpoint {
                     ctx.inner.keys().signing(),
                 )?;
                 let body = rtk_codec::to_vec(&revocation)?;
-                let id = crate::outbox::queue(
-                    ctx,
-                    crate::Compose::new(
-                        message.space,
-                        held.header.statement.thread,
-                        rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                            name: REVOKE_CONTROL.into(),
-                            body,
-                        }),
-                    ),
-                )?;
+                let mut compose = crate::Compose::new(
+                    message.space,
+                    held.header.statement.thread,
+                    rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                        name: REVOKE_CONTROL.into(),
+                        body,
+                    }),
+                );
+                // It repeats the approval, so it goes to whoever got that.
+                compose.audience = held.header.statement.audience.clone();
+                let id = crate::outbox::queue(ctx, compose)?;
                 ctx.tx.put(kind::APPROVAL_REVOKED, &digest.0, &revocation)?;
                 ctx.tx.put("approval-revoke-outbox", &digest.0, &id)?;
                 Ok(Some(id))
@@ -266,6 +266,59 @@ pub(crate) fn record(
             message,
         },
     )
+}
+
+/// Who reads whether `request` may go ahead (§6.3, §6.9): whoever it was made to, whoever made it, and
+/// the approvers the space's policy names. The question holds the request's arguments. One about
+/// something else than a request this endpoint holds, as attaching a bridge, is for the whole space.
+pub(crate) fn asked_of(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Audience> {
+    match crate::request::load(ctx.tx, space, request)? {
+        Some(held) => with_approvers(ctx, space, held.audience()),
+        None => Ok(Audience::ThreadSubscribers),
+    }
+}
+
+/// Who reads the answer `approval`. An approver the request was not made to holds only the question,
+/// and answers whoever was asked it. A question about other contents says nothing about who may read
+/// this answer: any member can write one.
+pub(crate) fn answered_to(ctx: &Ctx<'_>, approval: &Approval) -> Result<Audience> {
+    let (space, request) = (approval.space_id, approval.request_id);
+    if crate::request::load(ctx.tx, space, request)?.is_some() {
+        return asked_of(ctx, space, request);
+    }
+    let mut asks = 0;
+    let mut told = BTreeSet::new();
+    for asked in crate::bridge_approval::questions(ctx, space, request)? {
+        asks += 1;
+        let Some((header, question)) = asked else {
+            continue;
+        };
+        if rtk_proto::operation_digest(&question.op, &question.args)? != approval.op_digest
+            || question.scope.digest()? != approval.scope_digest
+        {
+            continue;
+        }
+        match header.statement.audience {
+            Audience::ThreadSubscribers => return Ok(Audience::ThreadSubscribers),
+            Audience::Principals(named) => told.extend(named),
+        }
+    }
+    if asks == 0 {
+        return Ok(Audience::ThreadSubscribers);
+    }
+    if told.is_empty() {
+        return Err(Outcome::NotFound.into());
+    }
+    with_approvers(ctx, space, Audience::Principals(told))
+}
+
+fn with_approvers(ctx: &Ctx<'_>, space: SpaceId, audience: Audience) -> Result<Audience> {
+    let Audience::Principals(mut told) = audience else {
+        return Ok(audience);
+    };
+    let record = crate::space::load(ctx.tx, space)?;
+    told.extend(named_approvers(&record, &[], ctx.now));
+    Ok(Audience::Principals(told))
 }
 
 /// Where the last of `approvals` of `request` was sequenced first. `None` without one, or while this

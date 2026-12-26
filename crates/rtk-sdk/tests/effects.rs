@@ -2547,6 +2547,167 @@ async fn a_human_approval_needs_a_ceremony_from_a_verified_client_on_a_separated
     t.c.close().await;
 }
 
+/// The approval `approver`'s person gives to the question `asked`, as its client completes it.
+async fn answer(
+    approver: &Member,
+    client: &BrokerClient,
+    asked: rtk_types::MessageRef,
+) -> rtk_types::Seq {
+    let endpoint = &approver.endpoint;
+    let question = endpoint.approval_ask(asked).await.unwrap();
+    let until = endpoint.now().saturating_add(DurationMs::from_mins(20));
+    let proposed = endpoint.approve(question, ApprovalDecision::Approve, until);
+    let SdkError::CeremonyRequired(proposal) = proposed.await.unwrap_err() else {
+        panic!("a human decision needs a ceremony");
+    };
+    let rendered = endpoint.proposal(proposal).await.unwrap();
+    assert!(rendered.text.contains("Unsigned argument: 5"));
+    let confirmed = endpoint.confirm_proposal(
+        rendered.proposal,
+        CeremonyDecision::Confirm,
+        CeremonyChannel::SeparateDevice,
+    );
+    let confirmed = confirmed.await.unwrap();
+    let sent = endpoint.approve_with_ceremony(proposal, confirmed).await;
+    client.wait_accepted(sent.unwrap(), WAIT).await.unwrap()
+}
+
+/// Alice asks Bob alone for something a person has to approve. Carol, whom the policy names, reads
+/// the question and decides, though the request was not made to her. Dave, a member like any other,
+/// gets of the question, the answers and a revocation only the headers, also after he asked
+/// everybody a question of his own under the same request (§6.3, §6.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_of_a_private_request_is_between_its_parties_and_the_approvers() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(371, PrincipalKind::Human).await;
+    let dave = Member::enroll(&t.pki, 374, PrincipalKind::Human).await;
+    for member in [&t.alice, &t.bob, &t.carol] {
+        introduce(member, &dave).await;
+    }
+    let d = BrokerClient::start(dave.endpoint.clone(), t.broker.connector());
+    d.connected(WAIT).await.unwrap();
+    common::join(&t.pki, &t.alice, &t.a, &dave, t.space).await;
+    let through = async |seq: rtk_types::Seq| {
+        for member in [&t.alice, &t.bob, &t.carol, &dave] {
+            eventually(&member.endpoint, || async {
+                member.endpoint.space_info(t.space).await.unwrap().cursor >= seq
+            })
+            .await;
+        }
+    };
+    let rights = ["read", "send"].map(|right| Right::new(right).unwrap());
+    let rules = rtk_sdk::AuthorityRules {
+        rights: Some(rights.into()),
+        ..Default::default()
+    };
+    let alice = &t.alice.endpoint;
+    let ruled = alice.publish_authority(t.space, dave.principal, rules);
+    let ruled = t.a.wait_accepted(ruled.await.unwrap(), WAIT).await;
+    through(ruled.unwrap()).await;
+    common::confirm_growth(&t.carol, t.space).await;
+    let agent = &t.bob.endpoint;
+    agent.acknowledge_membership(t.space, None).await.ok();
+
+    let ca = TestCa::new();
+    let mode = ExternalMode::Conforming {
+        retention: Duration::from_secs(30 * 24 * 3600),
+    };
+    let fake = ExternalFake::start(&ca, mode).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e2_target(&fake));
+    let hour = DurationMs::from_hours(1);
+    let payout = [Right::new(PAYOUT_E2).unwrap()].into();
+    let capability = alice.grant_capability(t.space, alice.device_key(), payout, hour);
+    let asked = alice.request(RequestSpec {
+        space: t.space,
+        thread: alice.space_info(t.space).await.unwrap().main_thread,
+        op: PAYOUT_E2.into(),
+        args: rtk_codec::to_vec(&5_u32).unwrap(),
+        capability: capability.await.unwrap(),
+        deadline: alice.now().saturating_add(hour),
+        parent: None,
+        audience: Audience::Principals([t.bob.principal].into()),
+        wake: WakeLevel::None,
+        wake_targets: BTreeSet::new(),
+    });
+    let (asked, request) = asked.await.unwrap();
+    let asked = t.a.wait_accepted(asked, WAIT).await.unwrap();
+    through(asked).await;
+    let runner = EffectRunner::new(t.bob.endpoint.clone());
+    let claimed = runner.claim(&t.b, t.space, request, Generation(1)).await;
+    claimed.unwrap();
+
+    let question = alice.approval_request(t.space, request).await.unwrap();
+    let sent = alice.request_approval(question.clone()).await.unwrap();
+    let sent = t.a.wait_accepted(sent, WAIT).await.unwrap();
+    // Dave sees that there is a request. What he asks about it goes to everybody.
+    let guess = rtk_sdk::ApprovalRequest {
+        args: rtk_codec::to_vec(&6_u32).unwrap(),
+        ..question
+    };
+    let guessed = dave.endpoint.request_approval(guess).await.unwrap();
+    let guessed = d.wait_accepted(guessed, WAIT).await.unwrap();
+    through(guessed).await;
+    let asks = t.carol.endpoint.approval_asks(t.space).await.unwrap();
+    let ask = asks.iter().find(|ask| ask.message.seq == sent).unwrap();
+    assert_eq!(ask.requester, t.alice.principal);
+
+    let now = t.carol.endpoint.now();
+    let release = common::release::update(3, now, &[1, 2]);
+    let carol = &t.carol.endpoint;
+    let verified = carol.verify_client_release(common::release::trust(), release, 0);
+    verified.await.unwrap();
+    // The first answer is taken back, so it counts for nothing.
+    let answered = answer(&t.carol, &t.c, ask.message).await;
+    through(answered).await;
+    let log = t.broker.log(t.space).await;
+    let given = log
+        .iter()
+        .map(|item| item.annotation.statement.message_ref())
+        .find(|message| message.seq == answered);
+    let revoked = t.carol.endpoint.revoke_approval(given.unwrap(), &t.c).await;
+    assert!(revoked.unwrap());
+    through(t.carol.endpoint.space_info(t.space).await.unwrap().cursor).await;
+    t.bob.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+    let refused = runner.run(&t.b, t.space, request, &system).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::PolicyDenied);
+    t.clock.advance(DurationMs::from_secs(1));
+    through(answer(&t.carol, &t.c, ask.message).await).await;
+    let ran = runner.run(&t.b, t.space, request, &system).await.unwrap();
+    assert!(matches!(ran, EffectOutcome::Done { .. }), "{ran:?}");
+    assert_eq!(fake.counts().performed, 1);
+
+    let three = [t.alice.principal, t.bob.principal, t.carol.principal];
+    let three = Audience::Principals(three.into());
+    let theirs = dave.endpoint.history(t.space).await.unwrap();
+    let (mut questions, mut answers, mut said_with_them) = (0, 0, 0);
+    for item in t.broker.log(t.space).await {
+        let message = item.annotation.statement.message_ref();
+        let from_carol = item.header.statement.sender_device == t.carol.device;
+        if message.seq < sent || message.seq == guessed {
+            continue;
+        }
+        let Ok(body) = t.carol.endpoint.body(message).await else {
+            continue;
+        };
+        match body.payload {
+            rtk_proto::Payload::ApprovalRequest(_) => questions += 1,
+            rtk_proto::Payload::Approval(_) => answers += 1,
+            rtk_proto::Payload::Control(_) if from_carol => said_with_them += 1,
+            _ => continue,
+        }
+        assert_eq!(item.header.statement.audience, three);
+        let row = theirs.iter().find(|row| row.message == message).unwrap();
+        assert_eq!(row.status, rtk_sdk::HistoryStatus::NotAddressed);
+        assert!(dave.endpoint.body(message).await.is_err());
+    }
+    // With each answer goes the proof of the person's decision; the revocation is a control too.
+    assert_eq!((questions, answers, said_with_them), (1, 2, 3));
+    for client in [t.a, t.b, t.c, d] {
+        client.close().await;
+    }
+}
+
 async fn uncertain_append<P, J>(p: Pair<P, J>)
 where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
