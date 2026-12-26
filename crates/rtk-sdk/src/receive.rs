@@ -2469,6 +2469,17 @@ fn foreign_delivery(
                 sender,
             ))));
         }
+        if !labeled_commit
+            && let Some(opening) = ctx.opening.take()
+            && let Some(app) = opening.apply(tx, &deliver)?
+        {
+            is_commit = Some(false);
+            return Ok(Decrypted::Application(Box::new((
+                app.plaintext,
+                app.aad,
+                app.sender,
+            ))));
+        }
         with_mls(ctx, |p, v| {
             let group = Group::from_space(space_id);
             match group.process(p, &mls, &header, v)? {
@@ -3162,7 +3173,17 @@ impl Endpoint {
     /// return the reports of everything it let this endpoint apply, in sequence order: an item
     /// past a gap is held until the gap closes.
     pub async fn process_delivery(&self, deliver: Deliver) -> Result<Vec<DeliveryReport>> {
+        let opening = self.prepare_opening(&deliver).await;
+        self.apply_delivery(deliver, opening).await
+    }
+
+    pub(crate) async fn apply_delivery(
+        &self,
+        deliver: Deliver,
+        opening: Option<crate::opening::Opening>,
+    ) -> Result<Vec<DeliveryReport>> {
         self.run_changed(move |ctx| {
+            ctx.opening = opening;
             Ok(
                 match take(
                     ctx,

@@ -54,6 +54,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::{StreamExt, stream::FuturesOrdered};
 use rtk_crypto::{KeyClass, SigningKey};
 use rtk_proto::{
     AttemptAck, AttemptAppend, BrokerChallenge, BurnRequest, CapabilityOffer, ClientHello, Cursor,
@@ -1737,15 +1738,34 @@ async fn run_session<T: FrameTransport>(
     let mut due = true;
     let mut last_pass = tokio::time::Instant::now();
     let mut maintenance_timer = Box::pin(tokio::time::sleep(MAINTENANCE_TICK));
+    // A bounded window lets a second group enter the compute pool while
+    // the first is opening. Commit in wire order, including notices and
+    // page ends. No task is detached, and speculative jobs never write.
+    const WINDOW: usize = 4;
+    let mut incoming = FuturesOrdered::new();
+    let mut preparing = BTreeSet::new();
+    let mut admitted = 0;
     for frame in early {
-        if let Some(end) =
-            handle_frame(endpoint, &mut inflight, status, attempts, sends, frame).await?
+        if let Some(end) = handle_frame(
+            endpoint,
+            &mut inflight,
+            status,
+            attempts,
+            sends,
+            frame,
+            None,
+        )
+        .await?
         {
             return Ok(end);
         }
     }
     loop {
-        if std::mem::take(&mut due) {
+        if incoming.is_empty() {
+            preparing.clear();
+            admitted = 0;
+        }
+        if incoming.is_empty() && std::mem::take(&mut due) {
             last_pass = tokio::time::Instant::now();
             changes.mark_unchanged();
             inflight.push.present(endpoint, &mut session).await?;
@@ -1820,7 +1840,28 @@ async fn run_session<T: FrameTransport>(
             session.send(reads).await?;
         }
         tokio::select! {
-            frame = session.transport.recv() => {
+            frame = session.transport.recv(), if admitted < WINDOW => {
+                admitted += 1;
+                // Stage at most one item per group. Its successors require
+                // the ratchet written at its commit point.
+                let candidate = match &frame {
+                    Ok(item) if item.is::<Deliver>() => item.open::<Deliver>().ok()
+                        .filter(|d| preparing.insert(d.annotation.statement.space)),
+                    Err(_) => {
+                        admitted = WINDOW;
+                        None
+                    }
+                    _ => None,
+                };
+                incoming.push_back(async move {
+                    let opening = match candidate {
+                        Some(delivery) => endpoint.prepare_opening(&delivery).await,
+                        None => None,
+                    };
+                    (frame, opening)
+                });
+            }
+            Some((frame, opening)) = incoming.next(), if !incoming.is_empty() => {
                 let frame = match frame {
                     Ok(frame) => frame,
                     Err(error) => {
@@ -1830,7 +1871,7 @@ async fn run_session<T: FrameTransport>(
                 };
                 due |= !inflight.answers(&frame);
                 if let Some(end) =
-                    handle_frame(endpoint, &mut inflight, status, attempts, sends, frame).await?
+                    handle_frame(endpoint, &mut inflight, status, attempts, sends, frame, opening).await?
                 {
                     fail_evidence(&mut inflight);
                     return Ok(end);
@@ -2265,6 +2306,7 @@ async fn handle_frame(
     attempts: &mut ApplyAttempts,
     sends: &mut SendAttempts,
     frame: Frame,
+    opening: Option<crate::opening::Opening>,
 ) -> Result<Option<SessionEnd>> {
     // The broker correlates every item of a cursor page. Apply the
     // deliveries here and return only the final answer to the requester.
@@ -2349,7 +2391,7 @@ async fn handle_frame(
             deliver.annotation.statement.seq,
         );
         // Receipts and denials were queued with the item; the session sends them.
-        match endpoint.process_delivery(deliver).await {
+        match endpoint.apply_delivery(deliver, opening).await {
             Ok(_) => {
                 attempts.applied(at);
                 inflight.came(at);

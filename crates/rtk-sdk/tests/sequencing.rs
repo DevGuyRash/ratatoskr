@@ -1023,3 +1023,101 @@ async fn a_refused_send_leaves_no_gap_in_its_senders_chain_on_postgresql() {
     };
     a_refused_send_leaves_no_gap_in_its_senders_chain_case(&pki, &broker).await;
 }
+
+/// PRD §15.1. Hold both real openings before either can return its
+/// ratchet update. The test's timeout bounds failure, not success.
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn independent_groups_open_together_and_commit_in_order() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 575, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 576, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let mut spaces = Vec::new();
+    for _ in 0..2 {
+        let space = alice
+            .endpoint
+            .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+            .unwrap();
+        common::join(&pki, &alice, &a, &bob, space).await;
+        b.read_through(space, WAIT).await.unwrap();
+        spaces.push(space);
+    }
+    let (entered, mut openings) = tokio::sync::mpsc::channel(2);
+    let (release, wait) = std::sync::mpsc::sync_channel(2);
+    let wait = std::sync::Mutex::new(wait);
+    bob.endpoint.on_opening(move |space| {
+        entered.try_send(space).unwrap();
+        wait.lock().unwrap().recv_timeout(WAIT).unwrap();
+    });
+    let mut messages = Vec::new();
+    for space in &spaces {
+        let thread = alice
+            .endpoint
+            .space_position(*space)
+            .await
+            .unwrap()
+            .main_thread;
+        let id = alice
+            .endpoint
+            .send_text(*space, thread, "parallel".into())
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        messages.push(alice.endpoint.sent_ref(id).await.unwrap());
+    }
+    let mut active = BTreeSet::new();
+    for _ in 0..2 {
+        active.insert(
+            tokio::time::timeout(WAIT, openings.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    assert_eq!(active, spaces.iter().copied().collect());
+    // Advance one group's own sending ratchet while its snapshot is
+    // outstanding. The receive must reload instead of overwriting it.
+    let space = spaces[0];
+    let thread = bob
+        .endpoint
+        .space_position(space)
+        .await
+        .unwrap()
+        .main_thread;
+    let local = bob
+        .endpoint
+        .send_text(space, thread, "racing write".into())
+        .await
+        .unwrap();
+    let _ = bob.endpoint.outbox_batch(1).await.unwrap();
+    for _ in 0..2 {
+        release.send(()).unwrap();
+    }
+    for message in messages {
+        eventually(&bob.endpoint, || async {
+            status(&bob, message.space, message).await == Some(HistoryStatus::Validated)
+        })
+        .await;
+    }
+    b.wait_accepted(local, WAIT).await.unwrap();
+    let next = bob
+        .endpoint
+        .send_text(space, thread, "after the race".into())
+        .await
+        .unwrap();
+    b.wait_accepted(next, WAIT).await.unwrap();
+    let after = bob.endpoint.sent_ref(next).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        status(&alice, space, after).await == Some(HistoryStatus::Validated)
+    })
+    .await;
+    a.close().await;
+    b.close().await;
+}

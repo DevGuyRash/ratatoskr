@@ -23,7 +23,9 @@
 //! read/decide/write sequence runs as one `BEGIN IMMEDIATE` transaction on the bounded
 //! [`rtk_crypto::ComputePool`], never on the I/O executor; OpenMLS state lives in the same
 //! transaction ([`rtk_mls::MlsKv`] over it), so MLS state commits atomically with the outbox and
-//! history rows it belongs to and rolls back with them. Decisions come from the tier-1 crates:
+//! history rows it belongs to and rolls back with them. Application openings across spaces
+//! can be prepared on the pool before this transaction, which rechecks their inputs (§15.1).
+//! Decisions come from the tier-1 crates:
 //! admission from `rtk-identity`, authority and consent from `rtk-policy`, burn from
 //! `rtk-retention`, wake from `rtk-wake`, sequencing and effects from `rtk-delivery`.
 //!
@@ -230,6 +232,7 @@ mod posts;
 mod posture;
 mod preflight;
 pub use preflight::{EndpointPreview, SendPreview, SendPreviewInput};
+mod opening;
 mod qr;
 mod read_claim;
 mod receive;
