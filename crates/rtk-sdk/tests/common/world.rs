@@ -11,22 +11,22 @@ use rtk_net::{Destination, Limits};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::PrincipalKind;
 use rtk_sdk::{BrokerClient, SpaceKind, WssConnector};
-use rtk_store::{SqliteJournalStore, SqlitePrimaryStore};
+use rtk_store::{JournalApplier, PrimaryStore, SqliteJournalStore, SqlitePrimaryStore};
 use rtk_testkit::TestCa;
 use rtk_types::SpaceId;
 
-pub struct World {
-    pub primary: SqlitePrimaryStore,
+pub struct World<P = SqlitePrimaryStore> {
+    pub primary: P,
     pub pki: crate::common::Pki,
     pub alice: Member,
     pub client: BrokerClient,
-    pub broker: rtk_broker::Broker<SqlitePrimaryStore, SqliteJournalStore>,
+    pub broker: rtk_broker::Broker<P, SqliteJournalStore>,
     pub ca: TestCa,
     pub port: u16,
     pub _dir: tempfile::TempDir,
 }
 
-impl World {
+impl<P> World<P> {
     pub fn origin(&self) -> String {
         format!("https://127.0.0.1:{}", self.port)
     }
@@ -87,17 +87,27 @@ pub fn broker_pki_at(clock: Arc<dyn rtk_env::Clock>) -> crate::common::Pki {
 
 pub async fn connect_world(pki: crate::common::Pki, alice: Member) -> World {
     let dir = tempfile::tempdir().unwrap();
-    let ca = TestCa::new();
+    let primary = SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap();
+    let clock = pki.clock.clone();
+    with_primary(pki, alice, dir, primary, clock).await
+}
+
+pub async fn start<P: PrimaryStore + JournalApplier + Clone + 'static>(
+    pki: &crate::common::Pki,
+    dir: &tempfile::TempDir,
+    primary: P,
+    ca: &TestCa,
+    clock: Arc<dyn rtk_env::Clock>,
+) -> rtk_broker::Broker<P, SqliteJournalStore> {
     let keys = BrokerKeys::from_seed(&[31; 32], "sdk-links-test").unwrap();
     let leases = Leases::single(keys.broker_id());
-    let primary = SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap();
-    let broker = BrokerBuilder::new(
-        primary.clone(),
+    BrokerBuilder::new(
+        primary,
         SqliteJournalStore::open(dir.path().join("authority.db")).unwrap(),
         SqliteJournalStore::open(dir.path().join("evidence.db")).unwrap(),
         keys,
         leases,
-        pki.clock.clone(),
+        clock,
         Arc::new(ca.issue_localhost().server_config()),
         "127.0.0.1:0".parse().unwrap(),
         rtk_broker::operator_statement(&OperatorConfig {
@@ -134,7 +144,18 @@ pub async fn connect_world(pki: crate::common::Pki, alice: Member) -> World {
     }])
     .start()
     .await
-    .unwrap();
+    .unwrap()
+}
+
+pub async fn with_primary<P: PrimaryStore + JournalApplier + Clone + 'static>(
+    pki: crate::common::Pki,
+    alice: Member,
+    dir: tempfile::TempDir,
+    primary: P,
+    clock: Arc<dyn rtk_env::Clock>,
+) -> World<P> {
+    let ca = TestCa::new();
+    let broker = start(&pki, &dir, primary.clone(), &ca, clock).await;
     let identity = alice.endpoint.identity().await.unwrap();
     broker
         .kt_append(
@@ -174,11 +195,11 @@ pub async fn connect_world(pki: crate::common::Pki, alice: Member) -> World {
     }
 }
 
-pub async fn bare_space(world: &World) -> SpaceId {
+pub async fn bare_space<P>(world: &World<P>) -> SpaceId {
     bare_space_of(world, SpaceTemplate::Team).await
 }
 
-pub async fn bare_space_of(world: &World, template: SpaceTemplate) -> SpaceId {
+pub async fn bare_space_of<P>(world: &World<P>, template: SpaceTemplate) -> SpaceId {
     let endpoint = &world.alice.endpoint;
     let space = endpoint
         .create_space(world.pki.template(template), SpaceKind::Group)
@@ -190,13 +211,16 @@ pub async fn bare_space_of(world: &World, template: SpaceTemplate) -> SpaceId {
     space
 }
 
-pub async fn shutdown(world: World) {
+pub async fn shutdown<P: PrimaryStore + JournalApplier + Clone + 'static>(world: World<P>) {
     world.client.stop().await.ok();
     world.broker.shutdown().await;
 }
 
 /// A session of `member` with the world's broker, which its KT log vouches for.
-pub async fn session(world: &World, member: &Member) -> BrokerClient {
+pub async fn session<P: PrimaryStore + JournalApplier + Clone + 'static>(
+    world: &World<P>,
+    member: &Member,
+) -> BrokerClient {
     let identity = member.endpoint.identity().await.unwrap();
     world
         .broker
@@ -220,7 +244,7 @@ pub async fn session(world: &World, member: &Member) -> BrokerClient {
 }
 
 /// A client of the world's broker for `member`, whose KT entry it holds already.
-pub fn connect(world: &World, member: &Member) -> BrokerClient {
+pub fn connect<P>(world: &World<P>, member: &Member) -> BrokerClient {
     let port = world.port;
     let client = BrokerClient::start_bootstrap(
         member.endpoint.clone(),
@@ -236,7 +260,11 @@ pub fn connect(world: &World, member: &Member) -> BrokerClient {
 }
 
 /// Another principal, a member of `space`, with its own session.
-pub async fn second_member(world: &World, space: SpaceId, seed: u64) -> (Member, BrokerClient) {
+pub async fn second_member<P: PrimaryStore + JournalApplier + Clone + 'static>(
+    world: &World<P>,
+    space: SpaceId,
+    seed: u64,
+) -> (Member, BrokerClient) {
     let bob = Member::enroll(&world.pki, seed, PrincipalKind::Agent).await;
     let client = session(world, &bob).await;
     crate::common::introduce(&world.alice, &bob).await;
