@@ -79,6 +79,15 @@ pub struct ExternalCounts {
     pub lookups: u64,
 }
 
+/// A request as received, including sends rejected before performing the effect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExternalRequest {
+    /// The supplied idempotency key, if any.
+    Send(Option<String>),
+    /// The key requested in the outcome URL.
+    Lookup(String),
+}
+
 /// A running fake external system; dropping it stops the server.
 pub struct ExternalFake {
     server: HttpsServer,
@@ -132,6 +141,11 @@ impl ExternalFake {
         lock(&self.state).queued.push_back(disposition);
     }
 
+    /// Sends and lookups in the order the fake handled them.
+    pub fn requests(&self) -> Vec<ExternalRequest> {
+        lock(&self.state).requests.clone()
+    }
+
     /// Counters for assertions.
     pub fn counts(&self) -> ExternalCounts {
         lock(&self.state).counts
@@ -167,6 +181,7 @@ struct Shared {
 #[derive(Default)]
 struct Ledger {
     counts: ExternalCounts,
+    requests: Vec<ExternalRequest>,
     performed_by_key: HashMap<String, u64>,
     /// Conforming mode only: key → (outcome, when it was recorded).
     retained: HashMap<String, (u64, Instant)>,
@@ -210,6 +225,7 @@ async fn effect(
         .map(str::to_owned);
     let (response, disposition) = {
         let mut ledger = lock(&shared.ledger);
+        ledger.requests.push(ExternalRequest::Send(key.clone()));
         ledger.counts.requests += 1;
         let disposition = ledger.queued.pop_front();
         if let Some(Disposition::FailBefore(status)) = disposition {
@@ -254,6 +270,7 @@ fn handle(ledger: &mut Ledger, mode: ExternalMode, key: Option<String>) -> Respo
 
 async fn lookup(State(shared): State<Shared>, Path(key): Path<String>) -> Response {
     let mut ledger = lock(&shared.ledger);
+    ledger.requests.push(ExternalRequest::Lookup(key.clone()));
     ledger.counts.lookups += 1;
     let found = match shared.mode {
         ExternalMode::Conforming { retention } => ledger.retained(&key, retention),
