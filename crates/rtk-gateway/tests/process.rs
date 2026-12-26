@@ -808,6 +808,7 @@ async fn scenario(mut env: Env) {
         links: Vec::new(),
         delegates: vec![DelegateFile {
             registration: DelegateRegistration {
+                gifts: Vec::new(),
                 principal: delegate,
                 holder,
                 signature_key: Some(holder.to_bytes()),
@@ -846,6 +847,7 @@ async fn scenario(mut env: Env) {
     let expires = pki.now().saturating_add(DurationMs::from_mins(15));
     config.delegates.push(DelegateFile {
         registration: DelegateRegistration {
+            gifts: Vec::new(),
             expires: Some(expires),
             ..config.delegates[0].registration.clone()
         },
@@ -854,6 +856,7 @@ async fn scenario(mut env: Env) {
     let bearer_principal = rtk_types::PrincipalId::from_bytes([84; 16]);
     config.delegates.push(DelegateFile {
         registration: DelegateRegistration {
+            gifts: Vec::new(),
             principal: bearer_principal,
             holder: member.endpoint.device_key(),
             signature_key: None,
@@ -1992,6 +1995,24 @@ async fn scenario(mut env: Env) {
     let mut input = managed.stdin.take().unwrap();
     let mut output = managed.stdout.take().unwrap();
     let created_principal = rtk_types::PrincipalId::from_bytes([128; 16]);
+    let refused = managed_call(
+        &mut input,
+        &mut output,
+        ManagementRequest::DelegateCreate(dto::DelegateCreateRequest {
+            principal: Some(created_principal),
+            class: Some(rtk_types::DelegateClass::Gd),
+            space,
+            threads: Vec::new(),
+            secrets: vec![rtk_types::SecretHandleId::from_bytes([87; 16])],
+            program: None,
+            services: Vec::new(),
+            assistant: None,
+            rights: vec![rtk_policy::Right::new("read").unwrap()],
+            expiry: pki.now().saturating_add(DurationMs::from_mins(5)),
+        }),
+    )
+    .await;
+    assert_eq!(refused["reply"]["outcome"], "unsupported-for-reach-class");
     let created = managed_call(
         &mut input,
         &mut output,

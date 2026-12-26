@@ -56,6 +56,9 @@ pub struct DelegateRegistration {
     /// What its capability was made with, for the operator to read. The capability decides.
     #[serde(default)]
     pub rights: BTreeSet<Right>,
+    /// Exact accepted generations. A replacement never inherits an earlier grant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gifts: Vec<rtk_sdk::SecretGift>,
     pub assistant: Option<Assistant>,
     pub services: Vec<DelegateService>,
     /// The credential expiry when the trusted provisioner knows it. File-configured
@@ -63,6 +66,18 @@ pub struct DelegateRegistration {
     #[serde(default)]
     pub expires: Option<Timestamp>,
 }
+impl DelegateRegistration {
+    pub(crate) fn secret_scope(&self) -> Result<rtk_sdk::DelegateScope> {
+        Ok(rtk_sdk::DelegateScope {
+            space: self.space,
+            threads: self.threads.clone(),
+            rights: self.rights.clone(),
+            expires: self.expires.ok_or(Outcome::PolicyDenied)?,
+            secrets: self.gifts.iter().map(|gift| gift.handle).collect(),
+        })
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
     registration: DelegateRegistration,
@@ -419,6 +434,24 @@ impl AuthStore {
                 return Err(Outcome::PolicyDenied.into());
             }
             Ed25519VerifyingKey::from_bytes(&key).map_err(|e| Error::from(e.outcome()))?;
+        }
+        if !registration.gifts.is_empty() {
+            let scope = registration.secret_scope()?;
+            if scope.secrets.len() != registration.gifts.len() {
+                return Err(Outcome::Malformed.into());
+            }
+            self.endpoint.check_delegate_scope(scope).await?;
+            for gift in &registration.gifts {
+                if self
+                    .endpoint
+                    .gateway_secret(registration.space, gift.handle)
+                    .await?
+                    .gift
+                    != *gift
+                {
+                    return Err(Outcome::NotFound.into());
+                }
+            }
         }
         let context = DelegateContext::new(
             registration.principal,

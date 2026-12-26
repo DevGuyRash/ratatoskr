@@ -18,7 +18,8 @@ impl Endpoint {
         handle: SecretHandleId,
     ) -> Result<CapabilityIssuer> {
         self.run(move |ctx| {
-            let keys = ctx.inner.keystore.as_ref();
+            let store = ctx.inner.keystore.clone();
+            let keys = store.as_ref();
             let bytes = match ctx.tx.get::<SealedLocal>(ISSUER, handle.as_bytes())? {
                 Some(sealed) => crate::keys::open_local(keys, &sealed, WRAP, handle.as_bytes())?,
                 None => {
