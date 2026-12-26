@@ -62,10 +62,11 @@ pub(crate) fn id(ctx: &Ctx<'_>, space: SpaceId) -> Result<BrokerId> {
 /// Historical items remain attributable after multiple changes of sequencer.
 pub(crate) fn key_at(ctx: &Ctx<'_>, space: SpaceId, seq: rtk_types::Seq) -> Result<VerifyingKey> {
     let moves = crate::succession::moves(ctx.tx, space)?;
-    let current = moves.last().map_or(
-        partner(ctx.tx, space)?.map_or(ctx.inner.trust.broker, |p| p.key),
-        |m| m.successor,
-    );
+    let current = match moves.last() {
+        Some(m) => m.successor,
+        None => crate::pair_service::original(ctx.tx, space)?
+            .unwrap_or(partner(ctx.tx, space)?.map_or(ctx.inner.trust.broker, |p| p.key)),
+    };
     Ok(rtk_retention::integrity::annotation_key(
         seq,
         current,

@@ -2323,7 +2323,9 @@ pub(crate) fn accept_entry(
     observe_generation(ctx.tx, statement.space, statement.generation)?;
     // The broker records it with everything it accepts (§4.6). A partner's does so for itself, and
     // the own one hears nothing of it (§18.1).
-    if crate::sequencer::partner(ctx.tx, statement.space)?.is_none() {
+    if crate::pair_service::space(ctx.tx)? == Some(statement.space) {
+        crate::pair_service::record(ctx.tx, statement.space, generation)?;
+    } else if crate::sequencer::partner(ctx.tx, statement.space)?.is_none() {
         crate::recovery_evidence::confirmed(ctx.tx, generation)?;
     }
     let message = statement.message_ref();

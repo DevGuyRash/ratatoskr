@@ -32,7 +32,10 @@ pub(crate) fn moves(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<Move>> {
 }
 
 pub(crate) fn current(tx: &Tx<'_>, space: SpaceId) -> Result<Option<VerifyingKey>> {
-    Ok(moves(tx, space)?.last().map(|entry| entry.successor))
+    match moves(tx, space)?.last() {
+        Some(entry) => Ok(Some(entry.successor)),
+        None => crate::pair_service::original(tx, space),
+    }
 }
 
 fn refused(error: rtk_broker::BrokerError) -> SdkError {
@@ -226,18 +229,26 @@ impl Endpoint {
 
     /// An approved vote alone does not move traffic.
     pub async fn has_successor(&self, space: SpaceId) -> Result<bool> {
+        self.run(move |ctx| Ok(!moves(ctx.tx, space)?.is_empty()))
+            .await
+    }
+
+    /// A dedicated original pair and its successors use the same scoped transport.
+    pub async fn uses_space_session(&self, space: SpaceId) -> Result<bool> {
         self.run(move |ctx| Ok(current(ctx.tx, space)?.is_some()))
             .await
     }
     /// A connection made for one of these spaces waits for the installed proof.
     pub async fn succession_routes(&self) -> Result<Vec<SpaceId>> {
         self.run(|ctx| {
-            Ok(ctx
+            let mut routes: std::collections::BTreeSet<_> = ctx
                 .tx
                 .scan::<Proposal>(APPROVED, &[])?
                 .into_iter()
                 .map(|(_, p)| p.space)
-                .collect())
+                .collect();
+            routes.extend(crate::pair_service::space(ctx.tx)?);
+            Ok(routes.into_iter().collect())
         })
         .await
     }
@@ -393,6 +404,7 @@ pub(crate) struct Route {
 impl Route {
     pub fn load(ctx: &Ctx<'_>, space: Option<SpaceId>) -> Result<(Self, VerifyingKey)> {
         let mut moved = std::collections::BTreeSet::new();
+        moved.extend(crate::pair_service::space(ctx.tx)?);
         for (id, _) in ctx.tx.scan::<Vec<Move>>(MOVES, &[])? {
             moved.insert(SpaceId::from_bytes(crate::store::exact(
                 &id,
@@ -423,6 +435,13 @@ impl Route {
     pub fn permits(&self, frame: &rtk_proto::Frame) -> bool {
         if self.space.is_none() && self.moved.is_empty() {
             return true;
+        }
+        // Creation is local at the explicitly selected service. It must never
+        // participate in the broker's partnership forwarding or appointed dispatch.
+        if frame.is::<rtk_broker::wire::SpaceCreate>() {
+            return frame
+                .open::<rtk_broker::wire::SpaceCreate>()
+                .is_ok_and(|request| self.serves(request.space));
         }
         match rtk_broker::spaces_of(frame) {
             Some(spaces) if !spaces.is_empty() => {
@@ -484,7 +503,7 @@ fn compare_state(
     if device_key != ctx.inner.keys().signing().verifying_key() {
         return Err(Outcome::NotAdmitted.into());
     }
-    let [(_, held)] = local.epochs.as_slice() else {
+    let [(space, held)] = local.epochs.as_slice() else {
         return Err(Outcome::Fenced.into());
     };
     let decision = rtk_identity::safe_rejoin_decision(rtk_identity::SafeRejoinInput {
@@ -497,7 +516,11 @@ fn compare_state(
         checkpoint_generation: None,
         key_status: rtk_identity::KeyAdmissionStatus::Active,
     })?;
-    let confirmed = crate::recovery_evidence::confirmed_generation(ctx.tx)?;
+    let confirmed = if crate::pair_service::space(ctx.tx)? == Some(*space) {
+        Some(crate::pair_service::confirmed(ctx.tx, *space)?)
+    } else {
+        crate::recovery_evidence::confirmed_generation(ctx.tx)?
+    };
     if *held != epoch
         || !matches!(
             decision,

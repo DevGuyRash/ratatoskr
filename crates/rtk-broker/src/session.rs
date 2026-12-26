@@ -62,6 +62,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | "endpoint.startup"
                 | crate::succession::INSTALLED
                 | "endpoint.feeds"
+                | crate::endpoint_feeds::SPACE_FEEDS
                 | "burn.sync"
                 | crate::read_claim::READ_CLAIM
                 | crate::retention_policy::READ
@@ -174,6 +175,7 @@ pub(crate) fn only_asks(cap: &str, op: &str) -> bool {
                 | wire::ops::READMITTERS_READ
                 | wire::ops::BRIDGE_HANDOFF_READ
                 | "endpoint.feeds"
+                | crate::endpoint_feeds::SPACE_FEEDS
                 | "endpoint.evidence"
                 | "burn.sync"
         ),
@@ -2396,9 +2398,11 @@ where
         (caps::SIGNATURE_BINDING, crate::endpoint_evidence::EVIDENCE_GAP) => Ok(vec![
             crate::endpoint_evidence::gap(shared, &caller, &frame).await?,
         ]),
-        (caps::SIGNATURE_BINDING, "endpoint.feeds") => Ok(vec![
-            crate::endpoint_feeds::handle(shared, &caller, &frame).await?,
-        ]),
+        (caps::SIGNATURE_BINDING, "endpoint.feeds" | crate::endpoint_feeds::SPACE_FEEDS) => {
+            Ok(vec![
+                crate::endpoint_feeds::handle(shared, &caller, &frame).await?,
+            ])
+        }
         (caps::SIGNATURE_BINDING, "burn.sync") => Ok(vec![
             crate::burn_feed::handle(shared, &caller, &frame).await?,
         ]),
@@ -4066,7 +4070,7 @@ pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
             let spaces: Vec<_> = epochs.iter().map(|(space, _)| *space).collect();
             return Some(spaces);
         }
-        (caps::SIGNATURE_BINDING, "endpoint.feeds") => {
+        (caps::SIGNATURE_BINDING, "endpoint.feeds" | crate::endpoint_feeds::SPACE_FEEDS) => {
             let query: Signed<crate::endpoint_feeds::FeedQuery> = wire::decode(&frame.body).ok()?;
             return Some(query.statement.spaces);
         }

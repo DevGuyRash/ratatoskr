@@ -441,8 +441,12 @@ pub(crate) async fn ask_feeds(
             let cap = rtk_proto::caps::SIGNATURE_BINDING
                 .parse()
                 .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
-            let frame =
-                crate::client::domain_frame(ctx, cap, "endpoint.feeds".into(), query.clone())?;
+            let op = if only.is_some() {
+                rtk_broker::endpoint_feeds::SPACE_FEEDS
+            } else {
+                "endpoint.feeds"
+            };
+            let frame = crate::client::domain_frame(ctx, cap, op.into(), query.clone())?;
             Ok((query, frame))
         })
         .await

@@ -2259,7 +2259,10 @@ where
             // ever been sealed. An old space cannot infer this from a listing.
             if matches!(
                 policy.lock,
-                rtk_identity::MembershipLock::Pair { .. } | rtk_identity::MembershipLock::None
+                rtk_identity::MembershipLock::Pair { .. }
+                    | rtk_identity::MembershipLock::BridgedPair { .. }
+                    | rtk_identity::MembershipLock::UnlinkedBridgedPair { .. }
+                    | rtk_identity::MembershipLock::None
             ) {
                 txn.put(
                     StateTable::Registers,

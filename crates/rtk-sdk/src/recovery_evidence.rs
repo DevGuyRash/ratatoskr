@@ -144,6 +144,7 @@ fn local_state(ctx: &mut Ctx<'_>, at: Option<&Partner>) -> Result<DeviceState> {
     let mut epochs = Vec::new();
     for space in crate::space::all(ctx.tx)? {
         if space.state == crate::SpaceState::Active
+            && crate::pair_service::space(ctx.tx)? != Some(space.space)
             && crate::sequencer::partner(ctx.tx, space.space)?.as_ref() == at
         {
             let epoch = with_mls_read(ctx, |p, v| {

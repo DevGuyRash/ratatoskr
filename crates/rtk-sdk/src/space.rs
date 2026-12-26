@@ -2720,6 +2720,7 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
     let cert = identity.certificate.statement.clone();
     let group_policy = planned.group.clone();
     let space = planned.space;
+    crate::pair_service::bind(ctx, space, &planned.policy.kind)?;
     with_mls(ctx, |p, v| {
         Group::create(p, space, signer, &cert, group_policy, v)?;
         Ok(())
@@ -3270,7 +3271,7 @@ fn verify_invitation_signature(
     let statement = &invitation.statement;
     // Said before anything of the invitation is taken up, so that nobody consents to a space whose
     // broker this endpoint could not check (§18.1).
-    crate::sequencer::named(ctx, statement.sequencer)?;
+    crate::pair_service::invited(ctx, statement)?;
     let key = facts::device_key(
         ctx.tx,
         ctx.now,
@@ -3696,7 +3697,7 @@ fn consider_by(
             let statement = &invitation.statement;
             let direct = matches!(statement.group.membership, MembershipLock::Pair(..));
             let who = crate::Who::of(ctx, statement.inviter)?;
-            let foreign_sequencer = crate::sequencer::named(ctx, statement.sequencer)?
+            let foreign_sequencer = crate::pair_service::invited(ctx, statement)?
                 .map(|partner| rtk_proto::BrokerId::from_key(&partner.key));
             let decision = if introduction && direct {
                 crate::ceremony::TypedDecision::IntroductionAccept(
@@ -4944,7 +4945,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     let added_at = welcome.commit.statement.delivered_at;
     let right = verify_invitation_signature(ctx, &invitation, added_at)?;
     let statement = invitation.statement.clone();
-    let sequencer = crate::sequencer::named(ctx, statement.sequencer)?;
+    let sequencer = crate::pair_service::invited(ctx, &statement)?;
     let known = find(ctx.tx, statement.space)?;
     // Who sequences a space this device has been in stays the same.
     if known.is_some() && crate::sequencer::partner(ctx.tx, statement.space)? != sequencer {
@@ -4958,6 +4959,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     }
     // The position the invitee's history starts after: the Add commit's broker-signed
     // annotation over the inviting device's signed membership header (§4.3, §6.3).
+    crate::pair_service::bind(ctx, statement.space, &statement.policy.kind)?;
     crate::sequencer::joined(ctx, statement.space, sequencer)?;
     let commit = crate::sequencer::verify_item(ctx, &welcome.commit)?.clone();
     crate::receive::dated(ctx.tx, &welcome.commit)?;
