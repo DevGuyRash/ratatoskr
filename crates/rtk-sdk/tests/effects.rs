@@ -687,6 +687,24 @@ async fn an_e3_at_most_once_effect_is_never_retried_silently_after_a_crash() {
                 EffectOutcome::OutcomeUnknown { reason: None }
             );
         }
+        let attempts = runner.attempt_records(space, request).await.unwrap();
+        let attempt = &attempts.last().unwrap().statement;
+        let claims = bob
+            .endpoint
+            .effect_receipts(space, attempt.attempt_id)
+            .await
+            .unwrap();
+        assert_eq!(claims.len(), usize::from(!done), "{boundary}");
+        if !done {
+            assert_eq!(
+                claims[0].statement.kind(),
+                rtk_proto::ReceiptKind::OutcomeUnknown
+            );
+            assert_eq!(
+                claims[0].statement.issuer(),
+                rtk_proto::Issuer::Device(bob.device)
+            );
+        }
         assert_eq!(fake.counts().requests - before, calls, "{boundary}");
     }
     assert_eq!(fake.counts().duplicates, 0);

@@ -633,6 +633,60 @@ pub(crate) fn local_attempt_event(
     ))
 }
 
+const EFFECT_RECEIPT: &str = "effect-receipt";
+
+/// Keep the first observation per attempt and kind, including an earlier unknown
+/// when reconciliation subsequently settles the same effect (§9.2).
+fn keep_effect_receipt(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    attempt: AttemptId,
+    effect: EffectId,
+    kind: rtk_proto::ReceiptKind,
+) -> Result<()> {
+    let mut key = crate::evidence::outcome_key(space, attempt);
+    key.extend(rtk_codec::to_vec(&kind)?);
+    if !ctx.tx.exists(EFFECT_RECEIPT, &key)? {
+        let receipt = rtk_proto::Receipt::new(
+            kind,
+            rtk_proto::ReceiptSubject::Effect {
+                effect_id: effect,
+                attempt_id: attempt,
+            },
+            rtk_proto::Issuer::Device(ctx.inner.device),
+            ctx.now,
+        )?;
+        ctx.tx.put(
+            EFFECT_RECEIPT,
+            &key,
+            &Signed::sign(receipt, ctx.inner.keys().signing())?,
+        )?;
+    }
+    Ok(())
+}
+
+impl Endpoint {
+    /// This executor's signed observations of an attempt, independent of its final disposition.
+    pub async fn effect_receipts(
+        &self,
+        space: SpaceId,
+        attempt: AttemptId,
+    ) -> Result<Vec<Signed<rtk_proto::Receipt>>> {
+        self.run(move |ctx| {
+            Ok(ctx
+                .tx
+                .scan::<Signed<rtk_proto::Receipt>>(
+                    EFFECT_RECEIPT,
+                    &crate::evidence::outcome_key(space, attempt),
+                )?
+                .into_iter()
+                .map(|(_, receipt)| receipt)
+                .collect())
+        })
+        .await
+    }
+}
+
 fn persist_log(ctx: &Ctx<'_>, log: &mut AttemptLog) -> Result<()> {
     let tx = ctx.tx;
     let key = log_key(log.space, log.request);
@@ -691,6 +745,37 @@ fn persist_log(ctx: &Ctx<'_>, log: &mut AttemptLog) -> Result<()> {
         && let Some(outcome) = &log.outcome
     {
         crate::label_state::record_event(ctx, log.space, &EvidenceEvent::Outcome(outcome.clone()))?;
+        let observed = &outcome.statement;
+        if observed.executor == ctx.inner.device
+            && observed.status == OutcomeStatus::Done
+            && let Some(intent) = &log.disclosure
+            && intent.statement.attempt_id == observed.attempt_id
+        {
+            use rtk_proto::ReceiptKind;
+            let kind = match &intent.statement.path {
+                DisclosurePath::Bridge(_) => Some(ReceiptKind::BridgePosted),
+                DisclosurePath::Notify(_) => Some(ReceiptKind::NoticeSent),
+                DisclosurePath::Webhook
+                    if log
+                        .response
+                        .as_ref()
+                        .and_then(|r| r.status)
+                        .is_some_and(|s| (200..300).contains(&s)) =>
+                {
+                    Some(ReceiptKind::WebhookDelivered)
+                }
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                keep_effect_receipt(
+                    ctx,
+                    log.space,
+                    observed.attempt_id,
+                    observed.effect_id,
+                    kind,
+                )?;
+            }
+        }
     }
     ctx.next_generation()?;
     Ok(())
@@ -1364,7 +1449,28 @@ impl EffectRunner {
             run.attempt(log, machine).await
         }
         .await?;
-        run.drive(step).await
+        let outcome = run.drive(step).await?;
+        if matches!(outcome, EffectOutcome::OutcomeUnknown { .. }) {
+            // A gap with no known attempt cannot honestly name one. A transient
+            // unknown resolved by lookup within drive is not the final observation.
+            self.endpoint
+                .run(move |ctx| {
+                    if let Some(record) =
+                        read_log(ctx, &log_key(space, request))?.and_then(|log| log.record)
+                    {
+                        keep_effect_receipt(
+                            ctx,
+                            space,
+                            record.statement.attempt_id,
+                            record.statement.effect_id,
+                            rtk_proto::ReceiptKind::OutcomeUnknown,
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
+        Ok(outcome)
     }
 
     /// Bring reconciliations received from the space into the log.
