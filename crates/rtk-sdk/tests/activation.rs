@@ -951,6 +951,21 @@ async fn incoming_pings_spend_local_fetch_budget_even_when_a_read_fails() {
     );
     assert_eq!(t.broker.take_cursor_reads(device).await, expected_reads);
     assert_eq!(t.state(second).await, InboxState::Pending);
+
+    // The first eligible space never answers. The same admitted ping must
+    // still fetch the later space's mail before returning the timeout.
+    t.clock.advance(window);
+    let third = send("while another space is silent").await;
+    t.broker.silence_reads(unavailable);
+    assert_eq!(
+        t.b.receive_push_ping(std::time::Duration::from_secs(6))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TimedOut
+    );
+    assert_eq!(t.broker.take_cursor_reads(device).await, expected_reads);
+    assert_eq!(t.state(third).await, InboxState::Pending);
     t.close().await;
 }
 
