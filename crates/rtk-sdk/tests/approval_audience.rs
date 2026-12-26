@@ -399,17 +399,15 @@ async fn joins(w: &World, seed: u64) -> (Member, BrokerClient) {
     (erin, e)
 }
 
-/// Bob starts nothing after a header that nobody signed, until the members have compared what they
-/// hold. They do that when somebody joins.
-async fn goes_on(w: &World, seed: u64) -> (Member, BrokerClient) {
+/// Bob starts nothing after a header that nobody signed. It may stand where a stop was, and nobody can
+/// show him what it was. That the members hold the same, which they compare when somebody joins, frees
+/// nothing (§12.1, §14.5).
+async fn stays_held(w: &World, seed: u64) {
     let bob = &w.bob.endpoint;
     assert!(bob.space_info(w.space).await.unwrap().agents_held);
-    let joined = joins(w, seed).await;
-    eventually(bob, || async {
-        !bob.space_info(w.space).await.unwrap().agents_held
-    })
-    .await;
-    joined
+    let (_, client) = joins(w, seed).await;
+    assert!(bob.space_info(w.space).await.unwrap().agents_held);
+    client.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -531,13 +529,9 @@ async fn an_approver_who_came_later_answers_whoever_that_question_was_put_to() {
         cannot_read(&w.robot, message).await;
     }
     w.through(*answers.last().unwrap()).await;
-    let (_, f) = goes_on(&w, 8220).await;
-    for n in 1..=5 {
-        done(w.runs(id(n), &w.system).await);
-    }
-    assert_eq!(w.fake.counts().performed, 5);
+    stays_held(&w, 8220).await;
+    assert_eq!(w.fake.counts().performed, 0);
     e.close().await;
-    f.close().await;
     w.close().await;
 }
 
@@ -613,14 +607,11 @@ async fn a_private_cross_post_is_asked_about_as_privately() {
             assert_eq!(audience, three, "{what}, forged first: {forged}");
             cannot_read(&w.dave, message).await;
         }
-        let newcomer = match forged {
-            true => Some(goes_on(&w, 8310).await),
-            false => None,
-        };
-        let system = bob.export_system(plan).await.unwrap();
-        done(w.runs(request, &system).await);
-        if let Some((_, client)) = newcomer {
-            client.close().await;
+        if forged {
+            stays_held(&w, 8310).await;
+        } else {
+            let system = bob.export_system(plan).await.unwrap();
+            done(w.runs(request, &system).await);
         }
     }
     w.close().await;
