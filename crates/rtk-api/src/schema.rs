@@ -771,6 +771,7 @@ enum ResultTargetSchema {
         second_class: String,
     },
     Group(String),
+    ExtensionRuntime(String),
 }
 impl WireSchema for rtk_labels::evidence::ResultTarget {
     const NAME: &'static str = "ResultTarget";

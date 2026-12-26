@@ -1061,12 +1061,40 @@ impl ConfigStore {
         )
     }
     pub async fn evidence(&self, state_dir: &Path) -> Result<rtk_labels::EvidenceManifest> {
+        Ok(self.evidence_for(state_dir, Vec::new()).await?.manifest)
+    }
+
+    pub(crate) async fn evidence_for(
+        &self,
+        state_dir: &Path,
+        engines: Vec<(&'static str, rtk_wasm::Runtime)>,
+    ) -> Result<rtk_api::dto::EvidenceResult> {
         let active = self.active.clone();
         let configuration = self.evidence_configuration();
         let pool = self.pool.clone();
         let artifact = state_dir.join("evidence-manifest.json");
         pool.submit(move || {
             use std::io::Read;
+            let project = |manifest, verified: Option<&rtk_labels::evidence::VerifiedManifest>| {
+                let extension_runtimes = engines
+                    .iter()
+                    .map(|(capability, engine)| {
+                        let runtime = engine.name();
+                        let label = rtk_labels::evidence::results::extension_runtime_label(
+                            verified, runtime,
+                        );
+                        rtk_api::dto::ExtensionRuntimeEvidence {
+                            capability: (*capability).into(),
+                            runtime: runtime.into(),
+                            evidence: label.into(),
+                        }
+                    })
+                    .collect();
+                rtk_api::dto::EvidenceResult {
+                    manifest,
+                    extension_runtimes,
+                }
+            };
             #[cfg(target_os = "linux")]
             let executable = PathBuf::from("/proc/self/exe");
             #[cfg(not(target_os = "linux"))]
@@ -1084,7 +1112,10 @@ impl ConfigStore {
             let file = match std::fs::File::open(artifact) {
                 Ok(file) => file,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(rtk_labels::EvidenceManifest::new(build, configuration));
+                    return Ok(project(
+                        rtk_labels::EvidenceManifest::new(build, configuration),
+                        None,
+                    ));
                 }
                 Err(e) => return Err(e.into()),
             };
@@ -1109,18 +1140,17 @@ impl ConfigStore {
                     "evidence build or active configuration mismatch",
                 ));
             }
-            if !active.release_signers().iter().any(|key| {
-                published
-                    .manifest
-                    .verify(key, &build, &configuration)
-                    .is_ok()
-            }) {
-                return Err(Error::refused(
-                    rtk_types::Outcome::SignatureInvalid,
-                    "evidence release signer",
-                ));
-            }
-            Ok(published.manifest)
+            let verified = active
+                .release_signers()
+                .iter()
+                .find_map(|key| published.manifest.verify(key, &build, &configuration).ok())
+                .ok_or_else(|| {
+                    Error::refused(
+                        rtk_types::Outcome::SignatureInvalid,
+                        "evidence release signer",
+                    )
+                })?;
+            Ok(project(published.manifest, Some(&verified)))
         })
         .map_err(|e| Error::refused(rtk_types::HasOutcome::outcome(&e), "evidence queue"))?
         .await

@@ -31,8 +31,14 @@ pub struct BrokerProvision {
     pub policy: BrokerPolicy,
 }
 
+/// §16.7 reserves the optional JIT for heavy endpoint workloads.
+pub(crate) const BROKER_RUNTIME: Runtime = Runtime::Wasmi;
+
 impl BrokerProvision {
     fn compile(&self) -> rtk_wasm::Result<rtk_wasm::CompiledExtension> {
+        if self.runtime != BROKER_RUNTIME {
+            return Err(rtk_wasm::Error::Refused(Outcome::CapabilityAbsent));
+        }
         self.runtime
             .host()?
             .compile(&self.package, &self.signer, self.pin, Placement::Broker)
@@ -54,7 +60,7 @@ pub fn provision_broker_policy(
         package,
         pin,
         budgets: Budgets::default(),
-        runtime: Runtime::Wasmi,
+        runtime: BROKER_RUNTIME,
         policy,
     };
     let bytes = encoded(&provision)?;

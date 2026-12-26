@@ -100,7 +100,7 @@ Column meanings: **owning crate** holds the feature's logic and typed outcomes; 
 | SEC-16.5-HOT-SWAP | Generation-numbered hot swap | rtk-wasm | rtk-delivery, rtkd-core, rtkd, rtk-cli | Integration and broker CLI tests cover live replacement. A mid-call swap waits for quiescence, migrates state, rejects stale-generation handles, rolls back under a fresh generation on failure, and reports in-flight effects. |
 | SEC-16.6-PROCESS-ISOLATION | Out-of-process high-risk extensions | rtk-wasm | rtkd-core, rtk-ipc | e2e: a module with plaintext plus network capability runs in a separate sandboxed process over authenticated IPC, or reports `capability-absent` where the sandbox cannot be built. |
 | SEC-16.7-EXTENSION-HOST | ExtensionHost runtime interface | rtk-wasm | — | integration: one extension conformance suite passes on the wasmi host and, with the feature enabled, on the Wasmtime host. |
-| SEC-16.7-RUNTIME-CHANGE-GATE | Runtime change requires evidence rerun | rtk-labels | rtk-wasm | integration: a build using the Wasmtime host without its own extension evidence reports extension capabilities "unproven in this build". |
+| SEC-16.7-RUNTIME-CHANGE-GATE | Runtime change requires evidence rerun | rtk-labels | rtk-wasm, rtkd-core, rtk-api | The evidence operation reports “unproven in this build” without signed suite and differential results for the selected runtime. The child must use the daemon’s selection. |
 | SEC-16.8-INTERPRETER-GATE | Homemade interpreter swap gate | rtk-labels | rtk-wasm | integration: an ExtensionHost lacking the four §16.8 gate records is labeled unproven and refused as the default runtime; the default build ships wasmi only. |
 
 ## 13 adapters-webhooks-gateway (38)

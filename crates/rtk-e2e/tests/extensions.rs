@@ -566,6 +566,20 @@ async fn installing_grants_nothing_and_each_capability_needs_its_own_bound_grant
     let e = endpoint(vec![package(state_and_output(), ECHO)], unhurried()).await;
     e.authorize(&ALL_RIGHTS).await;
     let installation = e.install().await;
+    // A file staged after startup cannot relabel the running host.
+    provision_runtime(
+        e.daemon.state.path(),
+        Runtime::Wasmtime,
+        vec![package(state_and_output(), ECHO)],
+        unhurried(),
+        Default::default(),
+    );
+    assert_unproven_runtime(&e.daemon, "wasmi").await;
+    provision(
+        e.daemon.state.path(),
+        vec![package(state_and_output(), ECHO)],
+        unhurried(),
+    );
     assert!(installation.plaintext_recipient);
     assert!(
         installation
@@ -2325,6 +2339,18 @@ async fn a_runtime_this_build_lacks_is_capability_absent_not_a_weaker_one() {
         })
         .await;
     assert_eq!(outcome_of(installed.reply), Outcome::CapabilityAbsent);
+    assert_unproven_runtime(&e.daemon, "wasmtime").await;
+}
+
+async fn assert_unproven_runtime(daemon: &Daemon, runtime: &str) {
+    let evidence = completed(daemon.call::<ops::Evidence>(&Empty {}).await);
+    let host = evidence
+        .extension_runtimes
+        .iter()
+        .find(|host| host.capability == "extension.endpoint")
+        .unwrap();
+    assert_eq!(host.runtime, runtime);
+    assert_eq!(host.evidence, "unproven in this build");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

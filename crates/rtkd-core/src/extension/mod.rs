@@ -11,7 +11,7 @@ mod child;
 mod defects;
 mod effect;
 mod service;
-pub(crate) use broker::FILE as METADATA_FILE;
+pub(crate) use broker::{BROKER_RUNTIME, FILE as METADATA_FILE};
 pub use broker::{
     BrokerProvision, LivePolicy, load_broker_policy, provision_broker_policy, stage_broker_swap,
 };
