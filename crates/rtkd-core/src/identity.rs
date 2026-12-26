@@ -92,7 +92,7 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     let client = runtime.sequencer().await?;
     let before = runtime.endpoint().device_state().await.map_err(domain)?;
     // First, because everything below is checked under the org's root as it is now.
-    if let Err(error) = runtime.endpoint().sync_org_roots(&client).await {
+    if let Err(error) = runtime.sync_roots(&client).await {
         tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "the org's root was not read");
     }
     let authority = authority_key(runtime)?;

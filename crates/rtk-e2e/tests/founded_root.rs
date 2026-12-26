@@ -157,6 +157,10 @@ impl Member {
         ] {
             std::fs::write(state.path().join(file), bytes.unwrap()).unwrap();
         }
+        Self::enroll_at(operator, state, endpoint).await
+    }
+
+    async fn enroll_at(operator: &Daemon, state: tempfile::TempDir, endpoint: String) -> Self {
         let mut daemon = Daemon::resume(state).await;
         let ticket = done(operator, &["enroll", "--issue-ticket"]).await;
         let presented = done(&daemon, &["enroll", "--ticket", text(&ticket["handoff"])]).await;
@@ -452,7 +456,7 @@ impl Signers {
         Self { keys }
     }
 
-    fn rotate(&self, rtkd: &Path, state: &str) -> Value {
+    fn rotate(&self, rtkd: &Path, state: &str) -> (Value, Value) {
         let proposal = step(rtkd, &["rotate", "--state-dir", state], None, true, None).unwrap();
         let mut rotation = proposal[0].clone();
         assert_eq!(rotation["signatures_missing"], 2);
@@ -477,8 +481,8 @@ impl Signers {
             if i == 0 {
                 assert!(installed.is_err());
             } else {
-                installed.unwrap();
-                return signed[1].clone();
+                let receipt = installed.unwrap();
+                return (signed[1].clone(), receipt[0].clone());
             }
         }
         unreachable!()
@@ -581,6 +585,14 @@ impl Site {
         process
     }
 
+    async fn member(&self, operator: &Daemon) -> Member {
+        let state = tempfile::tempdir().unwrap();
+        for file in ["remote-broker.rce", "kt-trust.rce"] {
+            std::fs::copy(operator.state.path().join(file), state.path().join(file)).unwrap();
+        }
+        Member::enroll_at(operator, state, self.endpoint.clone()).await
+    }
+
     async fn attach(&self, operator: &mut Daemon) {
         operator.restart().await;
         done(operator, &["up", "--broker", &self.endpoint]).await;
@@ -589,6 +601,8 @@ impl Site {
 
 on_both! {
     an_authority_objection_survives_an_interrupted_replacement => objection;
+    a_sleeping_member_checks_every_step_of_the_founders_rotation => late_member;
+    a_broker_pinned_ahead_keeps_the_steps_for_sleeping_members => ahead;
 }
 
 /// §12.9. The single controller proposes and the identity authority objects.
@@ -704,4 +718,80 @@ async fn objection(env: common::Env) {
     let after = done(&operator, &get).await;
     assert_eq!(after["pending"], json!([]));
     assert_eq!(after["controller_set"], pending["controller_set"]);
+}
+
+async fn late_member(env: common::Env) {
+    catch_up(env, false).await;
+}
+
+async fn ahead(env: common::Env) {
+    catch_up(env, true).await;
+}
+
+/// A valid second rotation by itself does not authorize a jump from generation zero.
+/// Only a restarted broker remains to supply the two journal entries (§18.6, §19).
+async fn catch_up(env: common::Env, pinned_ahead: bool) {
+    let mut operator = Daemon::start_person().await;
+    let rtkd = operator.executable().to_owned();
+    let state = operator.state.path().to_str().unwrap().to_owned();
+    drop(operator.process.take());
+    let signers = Signers::certify(&rtkd, &state);
+    operator.restart().await;
+    drop(operator.process.take());
+    let site = Site::new(&env, &operator);
+    let broker = site.start().await;
+    site.attach(&mut operator).await;
+    let mut late = site.member(&operator).await;
+    let before = late.root().await;
+    assert_eq!(before["generation"], 0);
+    assert_eq!(before["signer_threshold"], 2);
+    drop(operator.process.take());
+    signers.rotate(&rtkd, &state);
+    let (second, install) = signers.rotate(&rtkd, &state);
+    let skipped = reply(
+        &late.daemon,
+        &["org-root", "apply", "--args", &second.to_string()],
+    )
+    .await;
+    assert_eq!(skipped["outcome"], "policy-denied", "{skipped}");
+    assert_eq!(late.root().await["root"], before["root"]);
+    drop(late.daemon.process.take());
+    let broker = if pinned_ahead {
+        drop(broker);
+        step(
+            &rtkd,
+            &[
+                "install",
+                "--anchor",
+                site.directory.join("org.rce").to_str().unwrap(),
+            ],
+            Some(&install.to_string()),
+            true,
+            None,
+        )
+        .unwrap();
+        site.start().await
+    } else {
+        broker
+    };
+    site.attach(&mut operator).await;
+    let after = done(&operator, &["org-root", "get"]).await;
+    assert_eq!(after["generation"], 2);
+    assert_ne!(after["root"], before["root"]);
+    drop(operator.process.take());
+    drop(broker);
+    let _restarted = site.start().await;
+    late.daemon.restart().await;
+    let up = late.up().await;
+    assert_eq!(up["status"], "completed", "{up}");
+    tokio::time::timeout(Duration::from_secs(150), async {
+        while late.root().await["generation"] != 2 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the journal supplies both signed steps with the founder away");
+    assert_eq!(late.root().await["root"], after["root"]);
+    late.daemon.restart().await;
+    assert_eq!(late.root().await["root"], after["root"]);
 }

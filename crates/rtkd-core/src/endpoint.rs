@@ -1884,7 +1884,35 @@ impl EndpointRuntime {
         Ok(())
     }
 
+    /// Give members a path from their pinned root even if the operator
+    /// installed several generations while the broker was stopped (§18.6).
+    pub(crate) async fn sync_roots(&self, client: &rtk_sdk::BrokerClient) -> Result<()> {
+        let installed = self
+            .replaced
+            .as_ref()
+            .map_or(&[][..], |pin| pin.rotations.as_slice());
+        let unserved = self
+            .endpoint
+            .sync_org_roots_with(client, installed)
+            .await
+            .map_err(domain)?;
+        if installed.iter().any(|step| unserved.contains(&step.org())) {
+            return Err(Error::refused(
+                Outcome::NotAdmitted,
+                "this broker does not serve the founder's organization",
+            ));
+        }
+        Ok(())
+    }
+
     async fn prepare_broker_spaces(&self, client: &rtk_sdk::BrokerClient) -> Result<()> {
+        if self
+            .replaced
+            .as_ref()
+            .is_some_and(|pin| !pin.rotations.is_empty())
+        {
+            self.sync_roots(client).await?;
+        }
         if self.endpoint.startup_state() == rtk_sdk::StartupState::Synchronizing {
             // Publication is idempotent and does not advance a ratchet. The comparison needs
             // the broker roster even for a locally created space whose first publication failed.

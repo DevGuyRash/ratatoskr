@@ -481,6 +481,18 @@ impl Endpoint {
     /// one that does not apply to a root as it is pinned here is passed over. Returns the orgs the
     /// broker says it does not serve: nothing was learned about their roots.
     pub async fn sync_org_roots(&self, client: &BrokerClient) -> Result<Vec<OrgId>> {
+        self.sync_org_roots_with(client, &[]).await
+    }
+
+    /// A founder also supplies the approved rotations it installed offline.
+    /// A running broker needs successors in order. One already pinned ahead
+    /// needs its predecessors in reverse order, each ending at a known root.
+    /// The broker's claimed generation only chooses the delivery order.
+    pub async fn sync_org_roots_with(
+        &self,
+        client: &BrokerClient,
+        installed: &[OrgRootStatement],
+    ) -> Result<Vec<OrgId>> {
         let mut unserved = Vec::new();
         let orgs: Vec<OrgId> = self
             .inner
@@ -490,15 +502,41 @@ impl Endpoint {
             .map(OrgRoot::org)
             .collect();
         for org in orgs {
-            let held: OrgRoots = match client.request(&OrgRootRead { org }, REQUEST_TIMEOUT).await {
-                Ok(held) => held,
-                // Another broker's org.
-                Err(SdkError::Outcome(Outcome::NotAdmitted)) => {
-                    unserved.push(org);
-                    continue;
+            let mut held: OrgRoots =
+                match client.request(&OrgRootRead { org }, REQUEST_TIMEOUT).await {
+                    Ok(held) => held,
+                    // Another broker's org.
+                    Err(SdkError::Outcome(Outcome::NotAdmitted)) => {
+                        unserved.push(org);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+            if !installed.is_empty() {
+                let mut earlier = Vec::new();
+                let mut later = Vec::new();
+                for statement in installed {
+                    let OrgRootStatement::Rotation { rotation } = statement else {
+                        continue;
+                    };
+                    if rotation.rotation.org != org || held.statements.contains(statement) {
+                        continue;
+                    }
+                    if rotation.rotation.generation <= held.generation {
+                        earlier.push(statement);
+                    } else {
+                        later.push(statement);
+                    }
                 }
-                Err(error) => return Err(error),
-            };
+                if !earlier.is_empty() || !later.is_empty() {
+                    for step in earlier.into_iter().rev().chain(later) {
+                        self.publish_org_root(client, step.clone()).await?;
+                    }
+                    held = client
+                        .request(&OrgRootRead { org }, REQUEST_TIMEOUT)
+                        .await?;
+                }
+            }
             for statement in held.statements {
                 if statement.org() != org {
                     continue;

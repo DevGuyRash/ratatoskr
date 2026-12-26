@@ -276,9 +276,12 @@ pub(crate) async fn install(state: &Path, input: &mut DeviceInput) -> Result<()>
         commit(state, &pin)?;
         keys.remove(PROPOSED).map_err(domain)?;
     }
-    org_root::print(
-        &serde_json::json!({"org":pin.anchor.org,"root":org_root::fingerprint(&pin.anchor.root),"generation":pin.anchor.generation}),
-    )
+    let broker = org_root::anchor_pin(&pin.anchor);
+    org_root::print(&serde_json::json!({
+        "org":pin.anchor.org, "root":org_root::fingerprint(&pin.anchor.root),
+        "generation":pin.anchor.generation, "pin":org_root::text(&broker)?,
+        "fingerprint":broker.fingerprint()?,
+    }))
 }
 
 /// Declare the root of the org this stopped daemon founded compromised since `since`.
