@@ -142,6 +142,95 @@ where
         !bob.endpoint.spaces().await.unwrap().contains(&new),
         "ordinary consent is still required"
     );
+    // A reply from Alice's linked account remains readable, but cannot
+    // raise a flag Bob refused. Other platform replies still notify him.
+    bob.narrow_consent(
+        pki,
+        [
+            rtk_proto::ConsentAction::ReplyNotification,
+            rtk_proto::ConsentAction::Contact,
+        ]
+        .into_iter()
+        .map(|action| {
+            rtk_proto::ConsentRule::new(
+                rtk_proto::ConsentSubject::Principal(alice.principal),
+                action,
+                rtk_proto::ConsentDecision::Deny,
+                None,
+                rtk_proto::ConsentScope::Global,
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap()
+        })
+        .collect(),
+        &[],
+    )
+    .await;
+    for linked in [false, true] {
+        let question = rtk_sdk::Compose::new(
+            space,
+            info.main_thread,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: "question".into(),
+                supersedes: None,
+            }),
+        );
+        let sent = bob.endpoint.send(question).await.unwrap();
+        b.wait_accepted(sent, WAIT).await.unwrap();
+        let target = bob.endpoint.sent_ref(sent).await.unwrap();
+        common::eventually(&bridge.endpoint, || async {
+            bridge.endpoint.inbox_entry(target).await.unwrap().is_some()
+        })
+        .await;
+        let trust = if linked {
+            serde_json::json!({"Linked":{"principal":alice.principal,"via":"bridge","on_behalf_of":alice.principal}})
+        } else {
+            serde_json::json!("BridgeAsserted")
+        };
+        let mut answer = rtk_sdk::Compose::new(
+            space,
+            info.main_thread,
+            rtk_proto::Payload::External(rtk_proto::ExternalPayload {
+                source: "Example Chat".into(),
+                event_id: format!("reply-{linked}"),
+                received_at: pki.now(),
+                content: serde_json::to_vec(
+                    &serde_json::json!({"account":{"user":"user-42"},"text":"reply","trust":trust}),
+                )
+                .unwrap(),
+            }),
+        );
+        answer.reply_to = Some(target);
+        let id = bridge.endpoint.send(answer).await.unwrap();
+        c.wait_accepted(id, WAIT).await.unwrap();
+        let reply = bridge.endpoint.sent_ref(id).await.unwrap();
+        common::eventually(&bob.endpoint, || async {
+            bob.endpoint.inbox_entry(reply).await.unwrap().is_some()
+        })
+        .await;
+        assert_eq!(
+            bob.endpoint
+                .inbox_entry(reply)
+                .await
+                .unwrap()
+                .unwrap()
+                .replied_to,
+            !linked
+        );
+    }
+    let next = bridge
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), kind)
+        .await
+        .unwrap();
+    let invitation = bridge.endpoint.invite(next, bob.principal).await.unwrap();
+    assert!(matches!(
+        bob.endpoint.consider_invitation(invitation).await.unwrap(),
+        rtk_sdk::JoinDecision::Declined
+    ));
     c.close().await;
     a.close().await;
     b.close().await;

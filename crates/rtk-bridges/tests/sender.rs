@@ -564,6 +564,7 @@ async fn only_an_unsent_expired_notice_is_planned_again() {
     let _serial = SERIAL.lock().await;
     for boundary in [
         "bridge.outbound.planned",
+        "outbound.queued",
         "outbound.accepted",
         "bridge.outbound.submitted",
         "executor.pb2",
@@ -577,6 +578,12 @@ async fn delayed_notice(boundary: &'static str) {
     let time = Arc::new(rtk_env::ManualClock::new(clock().now()));
     let s = Scenario::with_clock(Platform::Slack, immediate(), true, time.clone()).await;
     s.peer_says("first batch").await;
+    if boundary == "outbound.queued" {
+        s.world.held.send_replace(deployment::Held {
+            spaces: vec![s.carrier],
+            from_commit: false,
+        });
+    }
     rtk_env::failpoints::set(boundary, rtk_env::failpoints::Action::Error);
     let first = s
         .sender(time.clone())
@@ -587,6 +594,26 @@ async fn delayed_notice(boundary: &'static str) {
     let called = matches!(boundary, "executor.pb3" | "executor.pb4");
     assert_eq!(s.fake.count(), usize::from(called));
     let old = s.registration.flight().await.unwrap().unwrap();
+    if boundary == "outbound.queued" {
+        let due = s.registration.retry().await.unwrap().until;
+        let worker = s.sender(Arc::new(rtk_env::ManualClock::new(due)));
+        let waiting = worker.pass(&s.registration, &s.aliases).await;
+        s.world.held.send_replace(Default::default());
+        assert_eq!(
+            waiting.unwrap().deferred,
+            Some(rtk_types::Outcome::DurablyQueued)
+        );
+        assert_eq!(s.registration.flight().await.unwrap().as_ref(), Some(&old));
+        assert_eq!(s.fake.count(), 0);
+        sdk::eventually(&s.bob.endpoint, || async {
+            s.bob
+                .endpoint
+                .request_message(s.carrier, old.request)
+                .await
+                .is_ok()
+        })
+        .await;
+    }
     time.advance(DurationMs::from_mins(61));
     for client in [&s.a, &s.b] {
         sdk::eventually(&s.bob.endpoint, || async {

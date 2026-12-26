@@ -1202,6 +1202,8 @@ async fn drive<C: Connector>(
     let mut attempts = ApplyAttempts::default();
     let mut sends = SendAttempts::default();
     let mut steps = StepAttempts::default();
+    let mut report_later = BTreeMap::new();
+    let mut kept_later = BTreeMap::new();
     // Whether the broker just refused a session authenticated with a journaled rotation's new
     // key: KT does not list it yet, so the next session uses the current key.
     let mut rotated_refused = false;
@@ -1238,12 +1240,20 @@ async fn drive<C: Connector>(
             Ok((transport, exporter)) => {
                 let rotated =
                     !rotated_refused && endpoint.rotation_journaled().await.unwrap_or(false);
+                // A new transport gets new correlations and cursors. The broker's
+                // minimum waits still apply to the same reports (§15.2).
+                let mut inflight = Inflight {
+                    report_later,
+                    kept_later,
+                    ..Default::default()
+                };
                 let end = run_session(
                     &endpoint,
                     transport,
                     exporter,
                     &mut commands,
                     &status,
+                    &mut inflight,
                     SessionMode {
                         proof: BrokerProof {
                             required: &required_proven,
@@ -1259,6 +1269,8 @@ async fn drive<C: Connector>(
                     },
                 )
                 .await;
+                report_later = inflight.report_later;
+                kept_later = inflight.kept_later;
                 rotated_refused = false;
                 match end {
                     Ok(end) => end,
@@ -1659,6 +1671,32 @@ impl AppliedReads {
     }
 }
 
+/// Keep the longest outstanding wait, even when multiple answers for one
+/// space arrive together. Never add a wire duration to a bounded instant.
+struct ReportPause {
+    start: tokio::time::Instant,
+    wait: Duration,
+}
+
+impl ReportPause {
+    fn new() -> Self {
+        Self {
+            start: tokio::time::Instant::now(),
+            wait: Duration::ZERO,
+        }
+    }
+
+    fn extend(&mut self, delay: Duration) {
+        let now = tokio::time::Instant::now();
+        self.wait = delay.max(self.wait.saturating_sub(now.duration_since(self.start)));
+        self.start = now;
+    }
+
+    fn waiting(&self) -> bool {
+        self.start.elapsed() < self.wait
+    }
+}
+
 #[derive(Default)]
 struct Inflight {
     reader: Arc<()>,
@@ -1706,22 +1744,25 @@ struct Inflight {
     reports: Window<(Option<SpaceId>, Vec<ReportKey>)>,
     /// Spaces whose reports the broker did not take for now: when to send them again, and the delays
     /// between the tries.
-    report_later: BTreeMap<Option<SpaceId>, (tokio::time::Instant, Backoff)>,
+    report_later: BTreeMap<Option<SpaceId>, (ReportPause, Backoff)>,
     /// Spaces whose kept reports are to be read next, and the last of them this device has.
     kept: BTreeMap<SpaceId, u64>,
     /// The space, and the last report this device had, of each such read under way.
     kept_reads: Window<(SpaceId, u64)>,
     /// Those the broker could not answer now, and when they are asked for again.
-    kept_later: BTreeMap<SpaceId, (tokio::time::Instant, u64)>,
+    kept_later: BTreeMap<SpaceId, ReportPause>,
     push: crate::push::Presented,
     /// The spaces this device is leaving, and when it last told their sequencer so.
     leaving: BTreeMap<SpaceId, tokio::time::Instant>,
 }
 
 impl Inflight {
-    fn defer_kept(&mut self, space: SpaceId, taken: u64) {
-        let due = tokio::time::Instant::now() + KEPT_RETRY;
-        self.kept_later.insert(space, (due, taken));
+    fn defer_kept(&mut self, space: SpaceId, taken: u64, minimum: Duration) {
+        self.kept_later
+            .entry(space)
+            .or_insert_with(ReportPause::new)
+            .extend(KEPT_RETRY.max(minimum));
+        self.kept.insert(space, taken);
     }
 
     // A repair can find an acceptance. It does not renew the budget
@@ -1770,19 +1811,18 @@ impl Inflight {
     }
 
     /// The broker did not take the reports about `space` for now.
-    fn not_reported(&mut self, space: Option<SpaceId>, draw: Option<u64>) {
-        let (due, delays) = self
+    fn not_reported(&mut self, space: Option<SpaceId>, draw: Option<u64>, minimum: Duration) {
+        let (pause, delays) = self
             .report_later
             .entry(space)
-            .or_insert_with(|| (tokio::time::Instant::now(), Backoff::new()));
-        *due = tokio::time::Instant::now() + delays.wait(draw);
+            .or_insert_with(|| (ReportPause::new(), Backoff::new()));
+        pause.extend(delays.wait(draw).max(minimum));
     }
 
     /// The spaces that no report is sent for now: earlier ones are not answered yet, or wait.
     fn unreported(&self) -> BTreeSet<Option<SpaceId>> {
-        let now = tokio::time::Instant::now();
         let later = self.report_later.iter();
-        let later = later.filter(|(_, (due, _))| *due > now);
+        let later = later.filter(|(_, (pause, _))| pause.waiting());
         let sent = self.reports.values().map(|(space, _)| *space);
         later.map(|(space, _)| *space).chain(sent).collect()
     }
@@ -1847,6 +1887,7 @@ async fn run_session<T: FrameTransport>(
     exporter: Option<[u8; 32]>,
     commands: &mut Commands,
     status: &watch::Sender<ClientStatus>,
+    inflight: &mut Inflight,
     mode: SessionMode<'_>,
 ) -> Result<SessionEnd> {
     let SessionMode {
@@ -1914,10 +1955,7 @@ async fn run_session<T: FrameTransport>(
             sends.settled(id);
         }
     }
-    let mut inflight = Inflight {
-        initial_spaces,
-        ..Default::default()
-    };
+    inflight.initial_spaces = initial_spaces;
     let mut changes = endpoint.changes();
     // Whether this endpoint's state may hold something the session has not resumed, sent or
     // reported yet. Each pass over it costs several endpoint transactions, so an answer to a
@@ -1933,16 +1971,8 @@ async fn run_session<T: FrameTransport>(
     let mut preparing = BTreeSet::new();
     let mut admitted = 0;
     for frame in early {
-        if let Some(end) = handle_frame(
-            endpoint,
-            &mut inflight,
-            status,
-            attempts,
-            sends,
-            frame,
-            None,
-        )
-        .await?
+        if let Some(end) =
+            handle_frame(endpoint, inflight, status, attempts, sends, frame, None).await?
         {
             return Ok(end);
         }
@@ -1964,22 +1994,21 @@ async fn run_session<T: FrameTransport>(
             if *sending {
                 steps
                     .take(SessionStep::Resume, async {
-                        resume(endpoint, &mut session, &mut inflight, native).await?;
-                        ask_to_leave(endpoint, &mut session, &mut inflight).await
+                        resume(endpoint, &mut session, inflight, native).await?;
+                        ask_to_leave(endpoint, &mut session, inflight).await
                     })
                     .await?;
             }
             if *sending
-                && let Some(end) =
-                    flush(endpoint, &mut session, &mut inflight, native, sends).await?
+                && let Some(end) = flush(endpoint, &mut session, inflight, native, sends).await?
             {
-                fail_evidence(&mut inflight);
+                fail_evidence(inflight);
                 return Ok(end);
             }
             due = steps
                 .take(SessionStep::Reports, async {
-                    let more = flush_reports(endpoint, &mut session, &mut inflight).await?;
-                    read_quorums(endpoint, &mut session, &mut inflight).await?;
+                    let more = flush_reports(endpoint, &mut session, inflight).await?;
+                    read_quorums(endpoint, &mut session, inflight).await?;
                     Ok(more)
                 })
                 .await?;
@@ -2022,8 +2051,14 @@ async fn run_session<T: FrameTransport>(
         }
         // What recipients reported while this device was away (§6.4, §9.2). The broker keeps it
         // until the next read says that it is stored here.
-        while inflight.kept_reads.0.len() < SEND_WINDOW
-            && let Some((space, taken)) = inflight.kept.pop_first()
+        // A completed cursor or burn can queue a space again during a
+        // pause. Check at submission so no source can bypass the delay.
+        let later = &inflight.kept_later;
+        let available = SEND_WINDOW.saturating_sub(inflight.kept_reads.0.len());
+        for (space, taken) in inflight
+            .kept
+            .extract_if(.., |space, _| !later.contains_key(space))
+            .take(available)
         {
             let corr = session.corr();
             inflight
@@ -2061,27 +2096,27 @@ async fn run_session<T: FrameTransport>(
                 let frame = match frame {
                     Ok(frame) => frame,
                     Err(error) => {
-                        fail_evidence(&mut inflight);
+                        fail_evidence(inflight);
                         return Ok(SessionEnd::Lost(Some(error.outcome())));
                     }
                 };
                 due |= !inflight.answers(&frame);
                 if let Some(end) =
-                    handle_frame(endpoint, &mut inflight, status, attempts, sends, frame, opening).await?
+                    handle_frame(endpoint, inflight, status, attempts, sends, frame, opening).await?
                 {
-                    fail_evidence(&mut inflight);
+                    fail_evidence(inflight);
                     return Ok(end);
                 }
             }
             command = commands.recv() => match command {
                 None => {
                     let _ = session.send(vec![Frame::wrap(0, &SessionClose { reason: None })?]).await;
-                    fail_evidence(&mut inflight);
+                    fail_evidence(inflight);
                     return Ok(SessionEnd::Closed);
                 }
                 Some(Command::Reconnect) => {
                     let _ = session.send(vec![Frame::wrap(0, &SessionClose { reason: None })?]).await;
-                    fail_evidence(&mut inflight);
+                    fail_evidence(inflight);
                     return Ok(SessionEnd::Lost(None));
                 }
                 Some(Command::Control { mut frame, reply }) => {
@@ -2142,25 +2177,17 @@ async fn run_session<T: FrameTransport>(
                 }
                 for (space, _) in inflight.reports.expired(now) {
                     // The signed receipts and denials remain in durable storage.
-                    inflight.not_reported(space, jitter(endpoint).await);
+                    inflight.not_reported(space, jitter(endpoint).await, Duration::ZERO);
                 }
                 for (space, taken) in inflight.kept_reads.expired(now) {
-                    inflight.defer_kept(space, taken);
+                    inflight.defer_kept(space, taken, Duration::ZERO);
                 }
                 for space in inflight.reads.expired(now) {
                     inflight.resubscribe.insert(space);
                     inflight.unread(space, jitter(endpoint).await);
                 }
                 inflight.read_again();
-                let now = tokio::time::Instant::now();
-                let kept = &mut inflight.kept;
-                inflight.kept_later.retain(|space, (due, taken)| {
-                    let wait = *due > now;
-                    if !wait {
-                        kept.insert(*space, *taken);
-                    }
-                    wait
-                });
+                inflight.kept_later.retain(|_, pause| pause.waiting());
                 inflight.evidence.retain(|_, waiting| !waiting.is_closed());
                 inflight.control.retain(|_, waiting| !waiting.reply.is_closed());
                 inflight.domains.retain(|_, waiting| !waiting.is_closed());
@@ -2508,7 +2535,7 @@ async fn flush_reports<T: FrameTransport>(
     Ok(more)
 }
 
-/// The broker's minimum pause on a resume or cursor read (§15.2).
+/// The broker's minimum pause on a resume, report or cursor read (§15.2).
 fn retry_minimum(frame: &Frame) -> Result<Duration> {
     if frame.is::<Overloaded>() {
         let delay = frame.open::<Overloaded>()?.retry_after;
@@ -2774,7 +2801,7 @@ async fn handle_frame(
             if report_waits(&outcome) {
                 tracing::info!(target: "rtk_sdk", %outcome, "receipts are sent again later");
                 let draw = jitter(endpoint).await;
-                inflight.not_reported(space, draw);
+                inflight.not_reported(space, draw, retry_minimum(&frame)?);
             } else {
                 reported(endpoint, keys).await?;
             }
@@ -2782,7 +2809,7 @@ async fn handle_frame(
             // A space this device is no member of any more has nothing left for it, and an older
             // broker keeps nothing.
             if report_waits(&outcome) {
-                inflight.defer_kept(space, taken);
+                inflight.defer_kept(space, taken, retry_minimum(&frame)?);
             }
         } else if let Some(id) = inflight.quorums.remove(&frame.corr) {
             endpoint
@@ -2794,7 +2821,14 @@ async fn handle_frame(
             inflight.resume_later.remove(&space);
         }
         if let Some((space, keys)) = inflight.reports.remove(&frame.corr) {
-            inflight.report_later.remove(&space);
+            // A sibling denial can be accepted while the receipts still wait.
+            if inflight
+                .report_later
+                .get(&space)
+                .is_some_and(|(pause, _)| !pause.waiting())
+            {
+                inflight.report_later.remove(&space);
+            }
             reported(endpoint, keys).await?;
         }
     } else if frame.is::<AttemptAck>() {
@@ -2866,7 +2900,7 @@ async fn handle_frame(
             return Ok(None);
         }
         // By now this device holds every message of its own that a report can be about.
-        inflight.kept.insert(space, 0);
+        inflight.kept.entry(space).or_insert(0);
         let again = inflight.again.remove(&space).unwrap_or_default();
         if end.through < held {
             report_regression(endpoint, status, space, held, end.through).await?;

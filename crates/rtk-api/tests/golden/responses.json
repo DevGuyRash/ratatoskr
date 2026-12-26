@@ -10286,14 +10286,16 @@
               "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
             }
           ],
-          "excluded": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "excluded": [
+            "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
           "source": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.recovery/1"
+    "schema": "cli.json.space.recovery/2"
   },
   "space.remove": {
     "operation": "space.remove",

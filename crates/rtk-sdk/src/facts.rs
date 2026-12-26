@@ -168,6 +168,43 @@ pub(crate) struct DeviceHistory {
     rotations: Vec<KeyRotationRecord>,
 }
 
+impl DeviceHistory {
+    /// Rebuild only against the credential and first device the reader already knows.
+    pub(crate) fn with_identity(
+        &self,
+        held: &PrincipalFacts,
+        principal: PrincipalId,
+    ) -> Result<PrincipalFacts> {
+        let shown = self;
+        if shown.chain.first() != held.chain.first()
+            || [
+                shown.chain.len(),
+                shown.recovery_changes.len(),
+                shown.removals.len(),
+                shown.rotations.len(),
+            ]
+            .iter()
+            .any(|steps| *steps > 4096)
+            || shown
+                .chain
+                .iter()
+                .any(|entry| entry.certificate.statement.principal != principal)
+        {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        let facts = PrincipalFacts {
+            chain: shown.chain.clone(),
+            recovery_key: shown.recovery_key,
+            recovery_binding: shown.recovery_binding.clone(),
+            recovery_changes: shown.recovery_changes.clone(),
+            removals: shown.removals.clone(),
+            rotations: shown.rotations.clone(),
+            ..held.clone()
+        };
+        Ok(facts)
+    }
+}
+
 /// The devices of `principal` as `shown` has them at the sequenced time `at`, alike at every member, or
 /// `None` where it is no human. What a member holds of `principal` itself is only its kind and its
 /// first device, which never change and which nobody can put a member of the group in without. The
@@ -190,31 +227,7 @@ pub(crate) fn human_devices_shown(
     if held.credential.statement.kind != rtk_proto::PrincipalKind::Human {
         return Ok(None);
     }
-    if shown.chain.first() != held.chain.first()
-        || [
-            shown.chain.len(),
-            shown.recovery_changes.len(),
-            shown.removals.len(),
-            shown.rotations.len(),
-        ]
-        .iter()
-        .any(|steps| *steps > 4096)
-        || shown
-            .chain
-            .iter()
-            .any(|entry| entry.certificate.statement.principal != principal)
-    {
-        return Err(Outcome::NotAdmitted.into());
-    }
-    let facts = PrincipalFacts {
-        chain: shown.chain.clone(),
-        recovery_key: shown.recovery_key,
-        recovery_binding: shown.recovery_binding.clone(),
-        recovery_changes: shown.recovery_changes.clone(),
-        removals: shown.removals.clone(),
-        rotations: shown.rotations.clone(),
-        ..held.clone()
-    };
+    let facts = shown.with_identity(&held, principal)?;
     match facts.device_set_with_trust(ctx.tx, at, trust) {
         Ok(devices) => Ok(Some(devices)),
         Err(error) => {

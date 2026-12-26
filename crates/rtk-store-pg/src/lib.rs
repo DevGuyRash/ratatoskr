@@ -999,6 +999,7 @@ impl JournalStore for PostgresJournalStore {
             client.commit().await.map_err(journal_failure)?;
             return Ok(());
         }
+        rtk_env::failpoint!("journal.advance_generation").map_err(|_| StoreError::Unavailable)?;
         client.execute("UPDATE journal_heads SET generation=$2,holder_id=$3 WHERE scope=$1 AND generation <= $2", &[&key,&u64_i64(generation.0, "storage integer")?,&holder.as_bytes().as_slice()]).await.map_err(journal_error)?;
         client.commit().await.map_err(journal_failure)
     }

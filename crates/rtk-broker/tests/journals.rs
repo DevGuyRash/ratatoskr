@@ -1789,6 +1789,15 @@ async fn expelled(env: Env) {
         .call(&expel(member.principal, member.principal).revocation)
         .await;
     assert_eq!(refused(&reply), Outcome::PolicyDenied);
+    // The principal about to be expelled is the only administrator.
+    let mut owner = Client::connect(broker.addr, &env.ca, &member).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut session]).await;
+    let removal = commit(&operator, space, 1, Generation(1), &[], &[member.device]);
+    assert_eq!(
+        refused(&session.call(&removal).await),
+        Outcome::PolicyDenied
+    );
+    owner.close().await;
     let still = Client::connect(broker.addr, &env.ca, &member).await;
     still.close().await;
 
@@ -1796,6 +1805,7 @@ async fn expelled(env: Env) {
         .call(&expel(member.principal, member.principal))
         .await;
     open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    open_or_refusal::<rtk_proto::SendAccepted>(&session.call(&removal).await).unwrap();
     // The members of its spaces read the authority's word in its journal. The authority of another
     // access puts none there.
     let word = |access: PrincipalId| {

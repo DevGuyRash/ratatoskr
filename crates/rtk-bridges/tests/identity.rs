@@ -760,6 +760,14 @@ async fn direct_post_recovery() {
     assert_eq!(stopped.unwrap().deferred, Some(Outcome::JournalUnavailable));
     assert_eq!(s.fake.count(), 1);
     s.pass_time(&clock, DurationMs::from_mins(31)).await;
+    let cut = "bridge.link.prompted";
+    rtk_env::failpoints::set(cut, rtk_env::failpoints::Action::Error);
+    let prompted = s.bridge.serve_dialogue(&registration).await;
+    rtk_env::failpoints::remove(cut);
+    assert_eq!(
+        prompted.unwrap().deferred,
+        Some(Outcome::JournalUnavailable)
+    );
     let resumed = s.bridge.serve_dialogue(&registration).await.unwrap();
     assert!(resumed.refused.is_empty());
     assert!(resumed.deferred.is_none());
@@ -769,5 +777,13 @@ async fn direct_post_recovery() {
             .unwrap()
     })
     .await;
+    let replies = world::bridge_replies(&s, &s.bob.endpoint, asked).await;
+    let prompts = replies.iter().filter(|reply| {
+        matches!(
+            reply,
+            rtk_bridges::dialogue::Dialogue::LinkChallenge { request, .. } if *request == asked
+        )
+    });
+    assert_eq!(prompts.count(), 1);
     assert_eq!(s.fake.count(), 1);
 }

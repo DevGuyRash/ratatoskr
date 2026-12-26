@@ -488,6 +488,7 @@ pub fn extra_reader(path: &Path, enable: bool) {
 /// Options for one broker start.
 #[derive(Clone)]
 pub struct Start {
+    pub lease_pool: Option<(deadpool_postgres::Pool, rtk_types::DurationMs)>,
     pub metadata: Option<Arc<dyn rtk_broker::MetadataExtension>>,
     pub member_network: Option<rtk_net::Network>,
     pub secret_revocations: Option<Arc<dyn rtk_broker::SecretRevocations>>,
@@ -523,6 +524,7 @@ pub struct Start {
 impl Default for Start {
     fn default() -> Self {
         Self {
+            lease_pool: None,
             metadata: None,
             member_network: None,
             secret_revocations: None,
@@ -929,7 +931,13 @@ impl Env {
         J: JournalStore + Clone + 'static,
     {
         let keys = BrokerKeys::from_seed(&seed, "rtk.broker.kt").unwrap();
-        let leases = Leases::single(keys.broker_id());
+        let leases = match options.lease_pool {
+            Some((pool, ttl)) => {
+                Leases::postgres(keys.broker_id(), options.clock.clone().unwrap(), pool, ttl)
+                    .await?
+            }
+            None => Leases::single(keys.broker_id()),
+        };
         let push: Arc<dyn PushDispatcher> = match &options.push {
             Some(push) => push.clone(),
             None => Arc::new(rtk_broker::ProviderPush::new(None, None)),

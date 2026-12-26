@@ -238,6 +238,44 @@ fn reply_flag(ctx: &Ctx<'_>, sender: PrincipalId, target: MessageRef) -> Result<
     Ok(true)
 }
 
+/// A bridge cannot confer a linked user's rights. It can identify a
+/// second principal whose notification restrictions also apply (§17.6).
+fn notification_consent(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    sender: PrincipalId,
+    message: &ValidatedMessage,
+    action: rtk_proto::ConsentAction,
+) -> Result<rtk_policy::ConsentResult> {
+    let thread = Some(message.header().statement.thread);
+    let direct = crate::consent::decide(ctx, action, record, sender, thread)?;
+    let Payload::External(payload) = &message.body().payload else {
+        return Ok(direct);
+    };
+    let at = &message.annotation().statement;
+    use crate::external::Voucher;
+    let linked =
+        match crate::external::read(ctx, at.message_ref(), sender, at.delivered_at, payload)?
+            .voucher
+        {
+            Voucher::LinkedAccount { principal, .. }
+            | Voucher::MemberSignature { principal, .. } => principal,
+            Voucher::Bridge { .. } => sender,
+            _ => return Ok(direct),
+        };
+    let mut world = crate::consent::world(ctx, record, linked, thread)?;
+    world.via_bridge = true;
+    use rtk_policy::ConsentResult::Allow;
+    let via = crate::consent::evaluate(ctx, action, &world)?;
+    Ok(match (direct, via) {
+        (Allow { ceiling: a }, Allow { ceiling: b }) => Allow {
+            ceiling: a.into_iter().chain(b).min(),
+        },
+        (Allow { .. }, other) => other,
+        (other, _) => other,
+    })
+}
+
 /// Add a validated message to the inbox with its flags (§11.9): flags are computed here from
 /// the sealed body, spend no wake budget, and never involve the broker.
 ///
@@ -269,8 +307,7 @@ pub(crate) fn enqueue(
     let me = ctx.principal()?;
     let message = validated.annotation().statement.message_ref();
     let body = validated.body();
-    let mentioned =
-        !history_only && mention_flag(ctx, record, &header, sender, message, &body.mentions)?;
+    let mentioned = !history_only && mention_flag(ctx, record, sender, validated)?;
     let replied_to = match body.reply_to {
         Some(target) if target.space == record.space && !history_only => {
             let mine = receive::message(ctx.tx, target.space, target.seq)?
@@ -280,12 +317,12 @@ pub(crate) fn enqueue(
                 ctx.tx.put(kind::ANSWERED, &key, &message)?;
             }
             let consented = mine
-                && crate::consent::decide(
+                && notification_consent(
                     ctx,
-                    rtk_proto::ConsentAction::ReplyNotification,
                     record,
                     sender,
-                    Some(header.thread),
+                    validated,
+                    rtk_proto::ConsentAction::ReplyNotification,
                 )?
                 .is_allow()
                 && reply_flag(ctx, sender, target)?;
@@ -373,11 +410,12 @@ fn other_own_devices(ctx: &mut Ctx<'_>, space: SpaceId, me: PrincipalId) -> Resu
 fn mention_flag(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
-    header: &rtk_proto::PublicHeader,
     sender: PrincipalId,
-    message: MessageRef,
-    mentions: &[rtk_proto::Mention],
+    validated: &ValidatedMessage,
 ) -> Result<bool> {
+    let message = validated.annotation().statement.message_ref();
+    let header = &validated.header().statement;
+    let mentions = &validated.body().mentions;
     let me = ctx.principal()?;
     let mut mine = Vec::new();
     for mention in mentions {
@@ -388,12 +426,12 @@ fn mention_flag(
     if mine.is_empty() {
         return Ok(false);
     }
-    let consent = crate::consent::decide(
+    let consent = notification_consent(
         ctx,
-        rtk_proto::ConsentAction::Mention,
         record,
         sender,
-        Some(header.thread),
+        validated,
+        rtk_proto::ConsentAction::Mention,
     )?;
     let max_level = match consent {
         rtk_policy::ConsentResult::Allow {
@@ -938,19 +976,14 @@ pub(crate) fn wake_rights(ctx: &Ctx<'_>, record: &SpaceRecord, sender: Principal
 }
 
 /// The recipient's wake consent ceiling (§12.9).
-fn wake_ceiling(ctx: &Ctx<'_>, record: &SpaceRecord, sender: PrincipalId) -> Result<WakeLevel> {
-    let identity = ctx.identity()?;
-    let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
-    let world = crate::consent::world(ctx, record, sender, None)?;
+fn wake_ceiling(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    sender: PrincipalId,
+    message: &ValidatedMessage,
+) -> Result<WakeLevel> {
     Ok(
-        match rtk_policy::evaluate_private_consent(
-            ctx.now,
-            manifest.as_ref(),
-            rtk_proto::ConsentAction::Wake,
-            &world,
-            identity.credential.statement.kind,
-            policy.as_ref(),
-        ) {
+        match notification_consent(ctx, record, sender, message, rtk_proto::ConsentAction::Wake)? {
             rtk_policy::ConsentResult::Allow { ceiling } => ceiling.unwrap_or(WakeLevel::Interrupt),
             _ => WakeLevel::None,
         },
@@ -1105,7 +1138,7 @@ fn gate(
     // the wake-cycle detector and the per-sender and per-recipient wake budgets.
     let request = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
     let rights = wake_rights(ctx, &record, entry.sender);
-    let mut consent_ceiling = wake_ceiling(ctx, &record, entry.sender)?;
+    let mut consent_ceiling = wake_ceiling(ctx, &record, entry.sender, &validated)?;
     let interrupt = match &validated.body().payload {
         Payload::Interrupt(payload) => Some(payload),
         _ => None,

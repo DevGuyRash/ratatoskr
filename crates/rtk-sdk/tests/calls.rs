@@ -493,6 +493,61 @@ async fn epoch_rotation_removes_future_media_keys_through_the_public_endpoint() 
 }
 
 #[tokio::test]
+async fn recording_and_other_pending_edits_reach_the_call_peer_together() {
+    use rtk_labels::inventory::DestinationKind;
+    let t = Team::new().await;
+    let message = t.start().await;
+    t.command(&t.a, &t.ac, t.join_command(&t.a, message).await)
+        .await;
+    t.gate.hold();
+    let class = rtk_types::DelegateClass::D2;
+    let delegate =
+        t.a.endpoint
+            .publish_delegate_class(t.space, class)
+            .await
+            .unwrap()
+            .unwrap();
+    let recording = fixture::confirm_recording(&t.a, message).await;
+    let backup = t.a.endpoint.declare_backup(t.space, false).await.unwrap();
+    t.gate.release();
+    t.ac.wait_accepted(delegate, WAIT).await.unwrap();
+    t.ac.wait_accepted(recording, WAIT).await.unwrap();
+    let seq = t.ac.wait_accepted(backup, WAIT).await.unwrap();
+    eventually(&t.b.endpoint, || async {
+        t.b.endpoint.space_info(t.space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let seen = t.b.endpoint.space_inventories(t.space).await.unwrap();
+    let (at, signed) = seen
+        .declarations
+        .iter()
+        .find(|(_, d)| d.statement.device == t.a.device)
+        .unwrap();
+    assert_eq!(*at, seq);
+    let d = &signed.statement;
+    assert!(d.user_backup && d.persists_plaintext_to_disk);
+    assert!(
+        d.destinations
+            .iter()
+            .any(|item| item.kind == DestinationKind::Delegate { class })
+    );
+    assert!(
+        d.destinations
+            .iter()
+            .any(|item| item.kind == DestinationKind::Archive)
+    );
+    assert!(
+        t.b.endpoint
+            .call_session(message)
+            .await
+            .unwrap()
+            .recordings
+            .contains_key(&t.a.device)
+    );
+    t.close().await;
+}
+
+#[tokio::test]
 async fn confirming_the_ceremony_declares_ledgers_and_announces_the_recording() {
     use rtk_crypto::KeyStore;
     use rtk_proto::*;

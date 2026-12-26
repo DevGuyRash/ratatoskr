@@ -660,5 +660,23 @@ async fn a_restored_message_names_the_delegate_that_wrote_it() {
         writers,
         [(alice.principal, None), (alice.principal, Some(delegate))]
     );
+    #[cfg(feature = "surface")]
+    {
+        use rtk_api::dto::CopyAttribution;
+        let copies: Vec<_> = held
+            .into_iter()
+            .map(|message| {
+                let view = second.endpoint.archived_view(message.into()).unwrap();
+                (view.on_behalf_of, view.copy_attribution)
+            })
+            .collect();
+        assert_eq!(
+            copies,
+            [
+                (None, Some(CopyAttribution::Unknown)),
+                (Some(delegate), Some(CopyAttribution::AuthorSigned)),
+            ]
+        );
+    }
     a.close().await;
 }
