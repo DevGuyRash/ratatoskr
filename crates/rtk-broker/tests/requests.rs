@@ -850,13 +850,8 @@ async fn wakes(env: Env) {
     let reader_id = env.org.identity();
     let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
     let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
-    let mut reader = Client::connect_offering(
-        broker.addr,
-        &env.ca,
-        &reader_id,
-        &[rtk_types::capabilities::WAKE_JOIN.parse().unwrap()],
-    )
-    .await;
+    let extra = [rtk_types::capabilities::WAKE_JOIN.parse().unwrap()];
+    let mut reader = Client::connect_offering(broker.addr, &env.ca, &reader_id, &extra).await;
     let policy = with_reader(owner_id.principal, reader_id.principal);
     let (space, _) = space_with_policy(&mut owner, policy, &mut [&mut member, &mut reader]).await;
 
@@ -952,9 +947,19 @@ async fn wakes(env: Env) {
         Seq(last)
     );
     reader.close().await;
+    // A resumed page goes through the held queue and its final permission
+    // check. Neither that path nor an explicit cursor may change negotiation.
+    let mut reader = Client::connect_offering(broker.addr, &env.ca, &reader_id, &extra).await;
+    resume(&mut reader, space, last - 1).await;
+    let page: rtk_proto::JoinedDelivery = reader.next(WAIT).await.unwrap().open().unwrap();
+    assert_eq!(page, replay);
+    reader.close().await;
     let mut reader = Client::connect(broker.addr, &env.ca, &reader_id).await;
     let legacy: rtk_proto::Deliver = reader.call(&read).await.open().unwrap();
     assert_eq!(legacy, replay.delivery);
+    resume(&mut reader, space, last - 1).await;
+    let page: rtk_proto::Deliver = reader.next(WAIT).await.unwrap().open().unwrap();
+    assert_eq!(page, legacy);
 
     for client in [owner, member, reader] {
         client.close().await;
