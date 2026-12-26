@@ -1088,9 +1088,41 @@ impl ConfigStore {
     /// Without a published artifact return only the running identity and obligations.
     /// Empty status sets and no signature mean no evidence, including for implementation.
     pub async fn evidence(&self, state_dir: &Path) -> Result<rtk_labels::EvidenceManifest> {
-        if let Some(verified) = self.verified_evidence(state_dir).await? {
-            return Ok(verified.manifest().clone());
-        }
+        Ok(self.evidence_for(state_dir, Vec::new()).await?.manifest)
+    }
+
+    pub(crate) async fn evidence_for(
+        &self,
+        state_dir: &Path,
+        engines: Vec<(&'static str, rtk_wasm::Runtime)>,
+    ) -> Result<rtk_api::dto::EvidenceResult> {
+        let verified = self.verified_evidence(state_dir).await?;
+        let manifest = match &verified {
+            Some(verified) => verified.manifest().clone(),
+            None => self.missing_evidence().await?,
+        };
+        let extension_runtimes = engines
+            .into_iter()
+            .map(|(capability, engine)| {
+                let runtime = engine.name();
+                let label = rtk_labels::evidence::results::extension_runtime_label(
+                    verified.as_ref(),
+                    runtime,
+                );
+                rtk_api::dto::ExtensionRuntimeEvidence {
+                    capability: capability.into(),
+                    runtime: runtime.into(),
+                    evidence: label.into(),
+                }
+            })
+            .collect();
+        Ok(rtk_api::dto::EvidenceResult {
+            manifest,
+            extension_runtimes,
+        })
+    }
+
+    async fn missing_evidence(&self) -> Result<rtk_labels::EvidenceManifest> {
         let build = self
             .pool
             .submit(Self::running_hash)

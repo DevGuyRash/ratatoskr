@@ -453,12 +453,17 @@ impl WasmtimeHost {
 }
 
 impl Runtime {
-    /// The host for this runtime; an unbuilt Wasmtime is `capability-absent`.
-    pub fn host(self) -> Result<Box<dyn ExtensionHost>> {
-        select_runtime(match self {
+    /// Stable spelling used by the selector and signed runtime evidence.
+    pub const fn name(self) -> &'static str {
+        match self {
             Self::Wasmi => "wasmi",
             Self::Wasmtime => "wasmtime",
-        })
+        }
+    }
+
+    /// The host for this runtime; an unbuilt Wasmtime is `capability-absent`.
+    pub fn host(self) -> Result<Box<dyn ExtensionHost>> {
+        select_runtime(self.name())
     }
 }
 

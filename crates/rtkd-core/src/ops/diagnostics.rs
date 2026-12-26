@@ -17,8 +17,22 @@ pub(super) async fn dispatch(
             Some("no-vetting-record:cpace"),
         ),
         (OperationId::Evidence, Request::Evidence(_)) => {
-            let manifest = context.config.evidence(&context.state_dir).await?;
-            crate::api::completed(operation, rtk_api::dto::EvidenceResult { manifest })
+            // Use the active selection. A newly staged catalog has no
+            // bearing on the host of an already running instance.
+            let mut engines = Vec::new();
+            if let Some(endpoint) = &context.endpoint
+                && let Ok(service) = endpoint.extensions()
+            {
+                engines.push(("extension.endpoint", service.runtime()));
+            }
+            if context.embedded_broker {
+                engines.push(("extension.broker", crate::extension::BROKER_RUNTIME));
+            }
+            let evidence = context
+                .config
+                .evidence_for(&context.state_dir, engines)
+                .await?;
+            crate::api::completed(operation, evidence)
         }
         (OperationId::Explain, Request::Explain(input)) => {
             explain(operation, input, &context).await

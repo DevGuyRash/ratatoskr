@@ -146,6 +146,7 @@ fn provision_broker_policy(
         budgets,
         runtime: Runtime::Wasmi,
         policy: BrokerPolicy {
+            options: None,
             operation,
             principal: PrincipalId::from_bytes([77; 16]),
             spaces: spaces.iter().copied().collect(),
@@ -224,6 +225,7 @@ async fn broker_applies_a_header_policy_to_exactly_the_provisioned_spaces() {
     let rules = file(
         "policy.json",
         serde_json::to_vec(&BrokerPolicy {
+            options: None,
             operation: policy.manifest.operations[0].name.clone(),
             principal: PrincipalId::from_bytes([77; 16]),
             spaces: [space].into(),
@@ -564,6 +566,20 @@ async fn installing_grants_nothing_and_each_capability_needs_its_own_bound_grant
     let e = endpoint(vec![package(state_and_output(), ECHO)], unhurried()).await;
     e.authorize(&ALL_RIGHTS).await;
     let installation = e.install().await;
+    // A file staged after startup cannot relabel the running host.
+    provision_runtime(
+        e.daemon.state.path(),
+        Runtime::Wasmtime,
+        vec![package(state_and_output(), ECHO)],
+        unhurried(),
+        Default::default(),
+    );
+    assert_unproven_runtime(&e.daemon, "wasmi").await;
+    provision(
+        e.daemon.state.path(),
+        vec![package(state_and_output(), ECHO)],
+        unhurried(),
+    );
     assert!(installation.plaintext_recipient);
     assert!(
         installation
@@ -2323,6 +2339,18 @@ async fn a_runtime_this_build_lacks_is_capability_absent_not_a_weaker_one() {
         })
         .await;
     assert_eq!(outcome_of(installed.reply), Outcome::CapabilityAbsent);
+    assert_unproven_runtime(&e.daemon, "wasmtime").await;
+}
+
+async fn assert_unproven_runtime(daemon: &Daemon, runtime: &str) {
+    let evidence = completed(daemon.call::<ops::Evidence>(&Empty {}).await);
+    let host = evidence
+        .extension_runtimes
+        .iter()
+        .find(|host| host.capability == "extension.endpoint")
+        .unwrap();
+    assert_eq!(host.runtime, runtime);
+    assert_eq!(host.evidence, "unproven in this build");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3306,4 +3334,111 @@ fn an_e2_operation_whose_system_forgets_its_keys_too_soon_is_not_provisioned() {
         }
     );
     provision(30).unwrap();
+}
+
+/// §16.5. The CLI only stages code. Wait for the live broker's own report,
+/// then observe the decision through the endpoint and after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broker_swaps_live_and_keeps_only_a_healthy_candidate() {
+    let daemon = Daemon::start().await;
+    let up = up(&daemon).await;
+    let space = up.solo.space;
+    let thread = main_thread(&daemon, space).await;
+    let manifest = manifest(
+        Side::Broker,
+        [Capability::Metadata],
+        vec![operation("test.ext.admit", &[])],
+    );
+    let module = |verdict: u8, health: u8| {
+        format!(
+            r#"(module
+        (func (export "run") (result i32) i32.const {verdict})
+        (func (export "health_check") (result i32) i32.const {health}))"#
+        )
+    };
+    completed_status(broker(&daemon, false).await);
+    provision_broker_policy(
+        &daemon,
+        package(manifest.clone(), &module(0, 0)),
+        &[space],
+        unhurried(),
+    );
+    completed_status(broker(&daemon, true).await);
+    completed(
+        daemon
+            .call::<ops::RequestSubmit>(&send_request(space, thread, 50))
+            .await,
+    );
+    let files = tempfile::tempdir().unwrap();
+    let wasm = files.path().join("candidate.wasm");
+    let description = files.path().join("manifest.json");
+    std::fs::write(&description, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let report = daemon
+        .state
+        .path()
+        .join("broker/metadata-extension.report.json");
+    for (health, generation) in [(1, 3), (0, 4)] {
+        std::fs::write(&wasm, wat::parse_str(module(1, health)).unwrap()).unwrap();
+        let (status, staged) = daemon
+            .cli(
+                &[
+                    "--state-dir",
+                    daemon.state.path().to_str().unwrap(),
+                    "ext",
+                    "provision",
+                    "--module",
+                    wasm.to_str().unwrap(),
+                    "--manifest",
+                    description.to_str().unwrap(),
+                    "--swap-broker-policy",
+                ],
+                None,
+            )
+            .await;
+        assert!(status.success(), "{staged}");
+        assert_eq!(staged["staged"], true);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                if let Ok(bytes) = std::fs::read(&report) {
+                    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    if value["request"] == staged["request"] {
+                        break serde_json::from_value::<Result<rtk_wasm::SwapReport, Outcome>>(
+                            value["result"].clone(),
+                        )
+                        .unwrap()
+                        .unwrap();
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.generation, Generation(generation));
+        assert!(result.effects.is_empty());
+        let sent = daemon
+            .call::<ops::RequestSubmit>(&send_request(space, thread, 60 + health))
+            .await;
+        if health == 1 {
+            assert!(matches!(
+                result.status,
+                rtk_wasm::SwapStatus::RolledBack { .. }
+            ));
+            completed(sent);
+        } else {
+            assert!(matches!(result.status, rtk_wasm::SwapStatus::Activated));
+            assert_eq!(outcome_of(sent.reply), Outcome::PolicyDenied);
+        }
+    }
+    completed_status(broker(&daemon, false).await);
+    completed_status(broker(&daemon, true).await);
+    assert_eq!(
+        outcome_of(
+            daemon
+                .call::<ops::RequestSubmit>(&send_request(space, thread, 70))
+                .await
+                .reply
+        ),
+        Outcome::PolicyDenied
+    );
 }

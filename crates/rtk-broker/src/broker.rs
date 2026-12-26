@@ -492,7 +492,10 @@ where
             enrollment: self.enrollment,
             enrollment_relay: Default::default(),
             secret_revocations: self.secret_revocations,
-            metadata: self.metadata,
+            metadata: self
+                .metadata
+                .map(crate::metadata::Policies::new)
+                .transpose()?,
             moderators: self.moderators,
             journals,
             keys: Arc::new(self.keys),

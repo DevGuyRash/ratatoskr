@@ -488,6 +488,7 @@ pub fn extra_reader(path: &Path, enable: bool) {
 /// Options for one broker start.
 #[derive(Clone)]
 pub struct Start {
+    pub metadata: Option<Arc<dyn rtk_broker::MetadataExtension>>,
     pub member_network: Option<rtk_net::Network>,
     pub secret_revocations: Option<Arc<dyn rtk_broker::SecretRevocations>>,
     pub limits: Limits,
@@ -522,6 +523,7 @@ pub struct Start {
 impl Default for Start {
     fn default() -> Self {
         Self {
+            metadata: None,
             member_network: None,
             secret_revocations: None,
             limits: Limits {
@@ -963,6 +965,10 @@ impl Env {
         .restored(options.restored)
         .embedded(options.embedded)
         .postgres(postgres);
+        let broker = match options.metadata {
+            Some(policy) => broker.metadata_extension(policy),
+            None => broker,
+        };
         let broker = match options.member_network {
             Some(network) => broker.member_network(network),
             None => broker,

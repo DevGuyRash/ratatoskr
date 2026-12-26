@@ -1462,7 +1462,8 @@ fn execute(cli: Cli) -> Result<()> {
                             "--announce-lan needs server.client_ca",
                         ));
                     }
-                    let policy = rtkd_core::extension::load_broker_policy(&config.state.dir)?;
+                    let live = rtkd_core::extension::LivePolicy::load(&config.state.dir)?;
+                    let policy = live.as_ref().map(|policy| policy.extension());
                     let broker = rtk_broker::launch_with_metadata(&config, restored, policy)
                         .await
                         .map_err(|error| {
@@ -1484,12 +1485,18 @@ fn execute(cli: Cli) -> Result<()> {
                     } else {
                         None
                     };
-                    #[cfg(target_os = "linux")]
-                    let stopped = shutdown_signal().await;
-                    #[cfg(not(target_os = "linux"))]
-                    let stopped = tokio::select! {
-                        signal = shutdown_signal() => signal,
-                        closed = rtk_broker::parent_closed(), if parent_stdin => closed,
+                    let stop = async {
+                        #[cfg(target_os = "linux")]
+                        { shutdown_signal().await }
+                        #[cfg(not(target_os = "linux"))]
+                        tokio::select! {
+                            signal = shutdown_signal() => signal,
+                            closed = rtk_broker::parent_closed(), if parent_stdin => closed,
+                        }
+                    };
+                    let stopped = match live {
+                        Some(policy) => policy.serve_until(stop).await,
+                        None => stop.await,
                     };
                     #[cfg(feature = "lan")]
                     if let Some(announced) = announced

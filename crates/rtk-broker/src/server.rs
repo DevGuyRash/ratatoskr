@@ -739,7 +739,7 @@ where
     let retry_after = rtk_types::DurationMs::from_millis(server.shared.limits.retry_after_ms);
     let mut size = 0usize;
     // A signed opt-in preserves synchronous answers for request-only clients.
-    let lanes = (server.shared.federation.is_some()
+    let lanes = ((server.shared.federation.is_some() || server.shared.metadata.is_some())
         && query_value(&parts.uri, "live") == Some("1"))
     .then(|| {
         session
@@ -1004,7 +1004,7 @@ where
     }
 }
 
-fn directory<P, J>(
+async fn directory<P, J>(
     server: Arc<Server<P, J>>,
     request: Request<Incoming>,
     ip: IpAddr,
@@ -1042,7 +1042,10 @@ where
         return not_found();
     }
     let query = percent_decode(query);
-    let cards = shared.directory.search(&query);
+    let mut cards = shared.directory.search(&query);
+    if let Some(policy) = &shared.metadata {
+        policy.rank(&mut cards).await;
+    }
     match rtk_codec::to_vec(&cards) {
         Ok(bytes) => respond(
             StatusCode::OK,
@@ -1102,7 +1105,7 @@ where
             ),
             None => not_found(),
         },
-        (Method::GET, "/v1/directory") => directory(server, request, ip, relayed),
+        (Method::GET, "/v1/directory") => directory(server, request, ip, relayed).await,
         (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request, ip, relayed).await,
         (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
         (Method::GET, "/v1/kt/consistency") => kt_consistency(server, request).await,
