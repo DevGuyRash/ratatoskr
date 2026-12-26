@@ -3588,3 +3588,54 @@ fn device_lists_allow_one_extra_key_per_device() {
     assert!(DeviceLists::too_long(1024, 4096, 4096, 5121));
     assert!(DeviceLists::too_long(1025, 0, 0, 0));
 }
+
+/// §4.6: before anybody objected, the recovered device let in another one, and that one put the next
+/// code in force. The deciding phone ends the recovery, and this code with it: the thief cannot remove
+/// the phone with it and the person's computer.
+#[test]
+fn a_code_that_a_contested_device_let_others_put_in_force_ends_with_it() {
+    let c = Contested::new(false);
+    let change = |change| IdentityEvent::Record(IdentityRecord::DeviceSet(change));
+    let accomplice = SigningKey::generate(&mut SeededRng::from_u64(4631), KeyClass::Device);
+    let certificate = DeviceCertificate {
+        device: DeviceId::from_bytes([65; 16]),
+        device_key: accomplice.verifying_key(),
+        admitted_by: Admitter::Device(c.new.device),
+        issued_at: at(11 * HOUR),
+        ..c.new.certificate.statement.clone()
+    };
+    let linked = DeviceSetChange::Admitted {
+        certificate: Signed::sign(certificate, &c.new.key).unwrap(),
+        signer: c.new.key.verifying_key(),
+    };
+    let (rotation, device_signature) =
+        next_code(&c.p, &c.codes[0], &c.codes[1], &accomplice, 12 * HOUR);
+    let changed = DeviceSetChange::RecoveryRotated {
+        rotation,
+        device_signature,
+        signer: accomplice.verifying_key(),
+    };
+    let ended = DeviceSetChange::Removed {
+        removal: c.removal(c.new.device, &c.phone_key),
+        signer: c.phone_key.verifying_key(),
+    };
+    let last = SigningKey::generate(&mut SeededRng::from_u64(4632), KeyClass::RecoverySigner);
+    let mut settlement = c.settlement(&c.p.device, &c.codes[1]);
+    (settlement.rotation, settlement.device_signature) =
+        next_code(&c.p, &c.codes[1], &last, &c.p.device, 31 * HOUR);
+    let objected = c.entries.len() - 1;
+    let mut entries = c.entries.clone();
+    entries.splice(
+        objected..objected,
+        [(11 * HOUR, change(linked)), (12 * HOUR, change(changed))],
+    );
+    entries.push((30 * HOUR, change(ended)));
+    entries.push((
+        31 * HOUR,
+        IdentityEvent::Record(IdentityRecord::Settlement(Box::new(settlement))),
+    ));
+    let (set, contested) = followed(&c.p, &c.p.devices, &c.set, &entries);
+    assert!(contested);
+    assert!(set.device(c.phone).unwrap().is_active());
+    assert_eq!(set.recovery_key(), Some(c.codes[1].verifying_key()));
+}
