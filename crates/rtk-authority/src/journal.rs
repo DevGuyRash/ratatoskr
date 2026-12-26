@@ -113,6 +113,7 @@ fn walk(
     record: &PrincipalRecord,
     entries: &[JournaledIdentity],
     others: &BTreeSet<DeviceId>,
+    root: &rtk_identity::OrgRoot,
     now: rtk_types::Timestamp,
 ) -> Result<Walk> {
     use rtk_identity::history::{ChainEntry, History};
@@ -177,8 +178,17 @@ fn walk(
         certificate: first.clone(),
     };
     let mut contested = rtk_identity::ContestedDevices::default();
-    let mut history =
-        History::new(initial, base, now, false, &index).follow(&journal, &mut contested)?;
+    let mut history = History::new(initial, base, now, false, &index).follow(
+        &journal,
+        &mut contested,
+        record
+            .enrollment
+            .credential
+            .statement
+            .controller_set
+            .as_ref(),
+        Some(root),
+    )?;
     // A device linked directly at the authority may not have reached this journal yet.
     for certificate in &record.devices {
         let c = &certificate.statement;
@@ -305,7 +315,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         });
         let window = rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW;
         let others = self.devices_of_others(principal, entries).await?;
-        let walked = walk(initial, &held, entries, &others, now)?;
+        let walked = walk(initial, &held, entries, &others, &self.root, now)?;
         let mut custody = rtk_identity::replay_custody(
             entries,
             principal,

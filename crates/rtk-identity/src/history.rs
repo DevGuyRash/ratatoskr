@@ -411,6 +411,7 @@ pub struct History<'a> {
     /// Applied changes in replay order, including their source journal positions.
     pub applied: Vec<(u64, DeviceSetChange)>,
     position: u64,
+    ignored: BTreeSet<u64>,
     pub facts: DeviceLists,
     /// Where `facts` have what.
     known: Known,
@@ -459,6 +460,7 @@ impl<'a> History<'a> {
             came: Vec::new(),
             applied: Vec::new(),
             position: 0,
+            ignored: BTreeSet::new(),
         }
     }
 
@@ -467,12 +469,18 @@ impl<'a> History<'a> {
         &self,
         read: &[JournaledIdentity],
         contested: &mut ContestedDevices,
+        initial: Option<&rtk_proto::ControllerSet>,
+        root: Option<&crate::OrgRoot>,
     ) -> Result<Self> {
+        let mut start = self.clone();
+        let check = read
+            .iter()
+            .any(|e| matches!(record_in(e), Some(IdentityRecord::Settlement(_))));
         // An objection can turn out to count only later, as where the entry that let its signer in
         // stands behind it. What was taken on without it in between counts for nothing then, so all of
         // it is taken again with the objection known.
         'again: loop {
-            let mut history = self.clone();
+            let mut history = start.clone();
             let mut waiting = Waiting::default();
             for (index, entry) in read.iter().enumerate() {
                 let changed = history.tries(index, entry, &mut waiting, contested);
@@ -484,6 +492,31 @@ impl<'a> History<'a> {
                     }
                 }
                 if history.met(index, changed, contested)? {
+                    continue 'again;
+                }
+            }
+            if check && let Some(initial_set) = initial {
+                let now = read
+                    .iter()
+                    .map(|e| e.sequenced_at)
+                    .fold(self.now, Timestamp::max);
+                let cx = crate::IdentityContext {
+                    owner: history.set.principal(),
+                    device_set: &history.set,
+                    initial_set,
+                    root,
+                    bindings: &[],
+                    kt_head_at: now,
+                    kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+                    window: rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+                    suspect: &[],
+                    recorded: &[],
+                    verifier: None,
+                };
+                let before = start.ignored.len();
+                crate::journal::replay_checking(read, &cx, now, &mut start.ignored)?;
+                if start.ignored.len() != before {
+                    *contested = ContestedDevices::default();
                     continue 'again;
                 }
             }
@@ -545,11 +578,12 @@ impl<'a> History<'a> {
         contested: &mut ContestedDevices,
     ) -> Result<(Self, usize)> {
         let waits = |entry: &JournaledIdentity| {
-            matches!(
-                record_in(entry),
-                Some(IdentityRecord::Recovery { certificate: Some(certificate), .. })
-                    if !known.contains(&certificate.statement.device)
-            )
+            matches!(record_in(entry), Some(IdentityRecord::Settlement(_)))
+                || matches!(
+                    record_in(entry),
+                    Some(IdentityRecord::Recovery { certificate: Some(certificate), .. })
+                        if !known.contains(&certificate.statement.device)
+                )
         };
         let (read, ahead) = journal
             .split_at_checked(from)
@@ -700,15 +734,17 @@ impl<'a> History<'a> {
                 }
                 tried
             }
-            Some(IdentityRecord::Settlement(settlement)) => self.settle(settlement),
+            Some(IdentityRecord::Settlement(settlement))
+                if !self.ignored.contains(&entry.position) =>
+            {
+                self.settle(settlement)
+            }
             Some(record @ IdentityRecord::Recovery { .. }) => self.recover(record),
             _ => Tried::Never,
         }
     }
 
-    /// Try whether `settlement` counts behind all this. Each half alone would be an ordinary change:
-    /// only both signatures together count. Then each half counts as far as it can, and where neither
-    /// changes anything the settlement did not count either.
+    /// Consent covers both operations. A missing dependency defers both.
     fn settle(&mut self, settlement: &RecoverySettlement) -> Tried {
         // Nobody who came in through a recovery settles anything.
         let by = self.set.active_with(&settlement.signer);
@@ -727,20 +763,15 @@ impl<'a> History<'a> {
         if settlement.check(&self.set, &code).is_err() {
             return Tried::Awaits(Awaits::Code);
         }
-        let mut awaits = None;
-        let mut counts = false;
+        let before = self.clone();
         for change in settlement.changes() {
-            match self.change(&change, None) {
-                Tried::Counts => counts = true,
-                Tried::Awaits(other) => awaits = awaits.or(Some(other)),
-                Tried::Never => {}
+            let tried = self.change(&change, None);
+            if !matches!(tried, Tried::Counts) {
+                *self = before;
+                return tried;
             }
         }
-        match awaits {
-            _ if counts => Tried::Counts,
-            Some(awaits) => Tried::Awaits(awaits),
-            None => Tried::Never,
-        }
+        Tried::Counts
     }
 
     /// Let in the device that the recovery `record` brings, and put the next code in force with it.

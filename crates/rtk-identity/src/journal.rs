@@ -2223,6 +2223,17 @@ pub fn replay_identity(
     cx: &IdentityContext<'_>,
     now: Timestamp,
 ) -> Result<IdentityState, IdentityError> {
+    replay_checking(entries, cx, now, &mut BTreeSet::new())
+}
+
+/// Report settlements whose code was already void at their journal position.
+/// Their device changes have to come out of the tentative device set too.
+pub(crate) fn replay_checking(
+    entries: &[JournaledIdentity],
+    cx: &IdentityContext<'_>,
+    now: Timestamp,
+    ignored: &mut BTreeSet<u64>,
+) -> Result<IdentityState, IdentityError> {
     if cx.device_set.principal() != cx.owner {
         return Err(IdentityError::NotAdmitted);
     }
@@ -2313,7 +2324,18 @@ pub fn replay_identity(
                 }
             }
             IdentityEvent::Record(IdentityRecord::Settlement(settlement)) => {
-                if settlement.check_at(cx.device_set, entry.point()).is_ok() {
+                if cx
+                    .device_set
+                    .recovery_key_at(entry.point())
+                    .is_some_and(|code| replay.void_codes.contains(&code))
+                {
+                    ignored.insert(entry.position);
+                    if let Some((_, next)) = code_changes.get(&entry.position) {
+                        replay.void_codes.push(*next);
+                    }
+                } else if settlement.check_at(cx.device_set, entry.point()).is_ok()
+                    && code_changes.contains_key(&entry.position)
+                {
                     replay.settle(entry.point());
                 }
             }

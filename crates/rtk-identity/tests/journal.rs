@@ -3401,3 +3401,58 @@ fn a_recovery_reads_with_and_without_controllers() {
         );
     }
 }
+
+/// §4.6. After the deciding phone ended the contested recovery, the spent
+/// authority of that recovery cannot be used to remove the phone in turn.
+#[test]
+fn a_void_code_can_neither_remove_the_decider_nor_hand_over() {
+    use rtk_identity::history::{ChainEntry, History};
+    let c = Contested::new(false);
+    let mut entries = c.entries.clone();
+    entries.push((
+        30 * HOUR,
+        IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+            removal: c.removal(c.new.device, &c.phone_key),
+            signer: c.phone_key.verifying_key(),
+        })),
+    ));
+    let mut late = c.settlement(&c.p.device, &c.codes[0]);
+    (late.rotation, late.device_signature) =
+        next_code(&c.p, &c.codes[0], &c.codes[1], &c.p.device, 31 * HOUR);
+    entries.push((
+        32 * HOUR,
+        IdentityEvent::Record(IdentityRecord::Settlement(Box::new(late))),
+    ));
+    let entries: Vec<_> = (1..)
+        .zip(entries)
+        .map(|(position, (when, event))| JournaledIdentity {
+            position,
+            sequenced_at: at(when),
+            event,
+        })
+        .collect();
+    let DeviceSetEntryKind::Certificate(first) = &c.p.devices.entries()[0].kind else {
+        panic!()
+    };
+    let index = JournalIndex::of(&entries);
+    let history = History::new(
+        c.p.devices.clone(),
+        ChainEntry {
+            certificate: first.clone(),
+            signer: c.p.device.verifying_key(),
+        },
+        at(33 * HOUR),
+        false,
+        &index,
+    )
+    .follow(
+        &entries,
+        &mut ContestedDevices::default(),
+        Some(&c.set),
+        Some(&c.p.root),
+    )
+    .unwrap();
+    assert!(!history.set.device(c.new.device).unwrap().is_active());
+    assert!(history.set.device(c.phone).unwrap().is_active());
+    assert_eq!(history.set.recovery_key(), Some(c.codes[0].verifying_key()));
+}

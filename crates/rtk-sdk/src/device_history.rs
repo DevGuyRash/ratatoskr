@@ -176,7 +176,13 @@ pub(crate) fn derive(
     let own = is_own(ctx, principal)?;
     let mut journal = entries(ctx.tx, principal, own)?;
     let first = crate::first_code::in_force(ctx, &held, &journal)?;
-    journal.retain(|entry| decides(&entry.event));
+    // Settlements also depend on controller holdings at earlier positions.
+    let settles = journal
+        .iter()
+        .any(|e| matches!(record_in(e), Some(IdentityRecord::Settlement(_))));
+    if !settles {
+        journal.retain(|entry| decides(&entry.event));
+    }
     let start = PrincipalFacts {
         chain: held.chain.iter().take(1).cloned().collect(),
         recovery_key: first.binding.as_ref().map(|binding| binding.statement.key),
@@ -202,7 +208,14 @@ pub(crate) fn derive(
 
     let read = journal.partition_point(|entry| entry.position <= through);
     let mut contested = ContestedDevices::default();
-    let journaled = start_history.follow(&journal[..read], &mut contested)?;
+    let root =
+        crate::receive::verdict(crate::trust::root(ctx, held.credential.statement.org))?.ok();
+    let journaled = start_history.follow(
+        &journal[..read],
+        &mut contested,
+        held.credential.statement.controller_set.as_ref(),
+        root.as_ref(),
+    )?;
     for record in journal[..read].iter().filter_map(record_in) {
         if matches!(record, IdentityRecord::Recovery { .. })
             && !journaled.has(record)
