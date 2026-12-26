@@ -6020,6 +6020,18 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
                 "a restored pending child must not regain its original count slice"
             );
             assert_eq!(resource.seen().len(), 1);
+            // The restored pending artifact is quarantined while its issuer-side
+            // authority can still be live, even though it cannot be accepted.
+            assert!(possibly_live(restored.clone()).await);
+            assert_eq!(restored.discard_closed_issuance().await.unwrap(), 0);
+            env.clock.advance(rtk_types::DurationMs::from_secs(3601));
+            assert_eq!(restored.discard_closed_issuance().await.unwrap(), 1);
+            assert!(!possibly_live(restored.clone()).await);
+            drop(restored);
+            let reopened = Custodian::open(env.config()).await.unwrap();
+            assert_eq!(reopened.discard_closed_issuance().await.unwrap(), 0);
+            assert!(reopened.explain(child.handle).await.is_err());
+            assert_eq!(issuer.seen().len(), 1);
         }
     }
 }

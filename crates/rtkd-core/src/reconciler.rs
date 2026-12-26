@@ -133,7 +133,7 @@ pub(crate) fn answered(response: Option<rtk_sdk::ExternalResponse>) -> Shown {
     Shown {
         resolution: Resolution::ConfirmedDone,
         response,
-        note: "the custodian made this call and holds its answer".into(),
+        note: "the custodian recorded a completed call".into(),
     }
 }
 
@@ -149,15 +149,8 @@ async fn in_custody(
         .unknown_effects(None)
         .await
         .map_err(domain)?;
-    // The activation owner alone can tell whether a sealed answer still belongs
-    // to a live handle. Never settle its pending exchange by the answer alone.
-    let pending = crate::secret_state::all_exchanging(&context.state_dir)?;
     for effect in inbox.effects {
         if !IN_CUSTODY.contains(&effect.operation.as_str())
-            || (effect.operation == "secret.create"
-                && pending
-                    .iter()
-                    .any(|(_, request)| *request == effect.request))
             || effect.executor != Some(endpoint.device())
             || effect.evidence_gap
             || !effect.may_reconcile
@@ -166,6 +159,19 @@ async fn in_custody(
             continue;
         }
         let settled = async {
+            // Only the activation owner can decide whether to install a sealed
+            // answer or revoke it. An outstanding acknowledgement alone is fine.
+            if effect.operation == "secret.create"
+                && crate::secret_state::find(&context.state_dir, |record| {
+                    record
+                        .exchanging
+                        .as_ref()
+                        .is_some_and(|exchange| exchange.request == effect.request)
+                })?
+                .is_some()
+            {
+                return Ok(Pass::Open);
+            }
             let runner = EffectRunner::new(endpoint.endpoint().clone());
             let client = endpoint.sequencer().await?;
             let Some(permit) = runner

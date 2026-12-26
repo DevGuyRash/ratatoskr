@@ -88,6 +88,9 @@ pub(crate) struct Record {
     /// to have created none (§10.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchanging: Option<Exchanging>,
+    /// Installed exchanges whose sealed recovery copies still need acknowledgement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retire_exchanges: Vec<rtk_types::RequestId>,
 }
 
 /// An activated exchange: its journaled request, and what the person confirmed, which finishes the
@@ -277,8 +280,17 @@ pub(crate) async fn remove_unactivated(state: &Path, handle: SecretHandleId) -> 
         Err(error) => Err(error.into()),
     }
 }
-/// Drop a rotation once its generation is the active record.
+/// An end forbids activation but cannot discard the only route back to the
+/// issuer. Every cleanup of an ended handle observes the same rule.
 pub(crate) fn remove_rotation(state: &Path, handle: SecretHandleId) -> Result<()> {
+    if load_rotation(state, handle)?.is_some_and(|rotation| rotation.exchanging.is_some()) {
+        return Ok(());
+    }
+    finish_rotation(state, handle)
+}
+
+/// The activated generation is durable, or the exchange has been settled.
+pub(crate) fn finish_rotation(state: &Path, handle: SecretHandleId) -> Result<()> {
     let directory = state.join(ROTATIONS);
     match std::fs::remove_file(directory.join(format!("{}.rce", handle.to_bare_string()))) {
         Ok(()) => Ok(rtk_crypto::private_fs::sync_directory(directory)?),
@@ -318,11 +330,15 @@ pub(crate) fn all_exchanging(state: &Path) -> Result<Vec<(SecretHandleId, rtk_ty
     let mut all = Vec::new();
     for directory in [RECORDS, ROTATIONS] {
         for handle in handles(state, directory)? {
-            all.extend(
-                load_from::<Record>(state, directory, handle)?
-                    .and_then(|record| record.exchanging)
-                    .map(|exchanging| (handle, exchanging.request)),
-            );
+            if let Some(record) = load_from::<Record>(state, directory, handle)? {
+                all.extend(record.exchanging.map(|exchange| (handle, exchange.request)));
+                all.extend(
+                    record
+                        .retire_exchanges
+                        .into_iter()
+                        .map(|request| (handle, request)),
+                );
+            }
         }
     }
     Ok(all)
@@ -335,10 +351,11 @@ pub(crate) fn load_exchanging(
 ) -> Result<Option<Record>> {
     for directory in [RECORDS, ROTATIONS] {
         if let Some(record) = load_from::<Record>(state, directory, handle)?
-            && record
-                .exchanging
-                .as_ref()
-                .is_some_and(|exchanging| exchanging.request == request)
+            && (record.retire_exchanges.contains(&request)
+                || record
+                    .exchanging
+                    .as_ref()
+                    .is_some_and(|exchanging| exchanging.request == request))
         {
             return Ok(Some(record));
         }

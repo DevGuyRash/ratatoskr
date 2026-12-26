@@ -133,6 +133,7 @@ impl Custodian {
                         .then(|| rtk_codec::from_slice(output).ok().map(Box::new))
                         .flatten(),
                 },
+                AttemptStage::ExchangeRetired if exchange => AttemptReport::Done { created: None },
                 AttemptStage::ExchangeRevoked if exchange => AttemptReport::ExchangeRevoked,
                 AttemptStage::UseRefused { outcome } if !exchange => {
                     AttemptReport::Refused(outcome.clone())
@@ -142,6 +143,33 @@ impl Custodian {
                 }
                 _ => AttemptReport::Unknown,
             })
+        })
+        .await
+    }
+
+    /// Once the endpoint owns the answer, or has ended its handle, keep only a
+    /// receipt. A lost acknowledgement can be repeated but never redeems the code.
+    pub(crate) async fn retire_exchange(
+        &self,
+        principal: PrincipalId,
+        handle: rtk_types::SecretHandleId,
+        ext_key: ExtKey,
+    ) -> Result<()> {
+        self.transact(|txn, _| {
+            let binding = txn
+                .attempt(&ext_key.0)
+                .filter(|b| b.caller == principal && b.handle == handle && b.use_name == EXCHANGE)
+                .ok_or_else(|| Error::denied("unknown exchange"))?;
+            match binding.stage {
+                AttemptStage::Done { .. } => {
+                    if let Some(binding) = txn.attempt_mut(&ext_key.0) {
+                        binding.stage = AttemptStage::ExchangeRetired;
+                    }
+                }
+                AttemptStage::ExchangeRetired | AttemptStage::ExchangeRevoked => {}
+                _ => return Err(Error::denied("exchange has no sealed result")),
+            }
+            Ok(())
         })
         .await
     }
@@ -181,7 +209,7 @@ impl Custodian {
                 Ok(match binding.stage {
                     AttemptStage::Calling | AttemptStage::OutcomeUnknown => Some(Closure::Unknown),
                     AttemptStage::ExchangeRevoked => Some(Closure::Revoked),
-                    AttemptStage::Done { .. }
+                    AttemptStage::Done { .. } | AttemptStage::ExchangeRetired
                         if state.registry.slot_terminated(binding.handle)
                             || state
                                 .handles

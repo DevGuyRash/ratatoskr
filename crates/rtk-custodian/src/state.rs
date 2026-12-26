@@ -194,6 +194,8 @@ pub(crate) enum AttemptStage {
         output: Vec<u8>,
         echo_detected: bool,
     },
+    /// A sealed answer no longer needed for recovery. Its key remains spent.
+    ExchangeRetired,
     /// A sealed exchange whose issuer confirmed revocation after its handle ended.
     ExchangeRevoked,
     /// A refusal that proves no effect, distinguished from legacy failures.

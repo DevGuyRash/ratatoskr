@@ -444,6 +444,14 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .ledger(handle, after)
             .await
             .map_or_else(refused, GateAnswer::Ledger),
+        GateCall::RetireExchange {
+            principal,
+            handle,
+            ext_key,
+        } => custodian
+            .retire_exchange(principal, handle, ext_key)
+            .await
+            .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::Attempted { principal, ext_key } => custodian
             .attempt_report(principal, ext_key)
             .await

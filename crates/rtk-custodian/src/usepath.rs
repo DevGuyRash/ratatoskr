@@ -1040,7 +1040,9 @@ impl Custodian {
                     }),
                     AttemptStage::FailedDefinite { outcome }
                     | AttemptStage::UseRefused { outcome } => Some(refused(outcome.clone(), None)),
-                    AttemptStage::ExchangeRevoked | AttemptStage::OutcomeUnknown => {
+                    AttemptStage::ExchangeRetired
+                    | AttemptStage::ExchangeRevoked
+                    | AttemptStage::OutcomeUnknown => {
                         Some(refused(Outcome::OutcomeUnknown { reason: None }, None))
                     }
                     AttemptStage::Calling if binding.class == ExternalClass::E3 => {

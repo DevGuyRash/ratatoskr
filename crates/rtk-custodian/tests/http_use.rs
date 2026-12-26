@@ -2996,10 +2996,57 @@ async fn an_exchange_is_bound_before_the_issuer_is_called_and_never_redeemed_twi
         IngestAnswer::Refused(Outcome::Malformed)
     );
     assert_eq!(tokens(), 0);
+    let issued = random32();
     let answer = custodian
-        .exchange(&creator.context(), request, spec(random32()))
+        .exchange(&creator.context(), request.clone(), spec(issued))
         .await;
-    assert!(matches!(answer, IngestAnswer::Sealed { .. }), "{answer:?}");
+    assert!(matches!(answer, IngestAnswer::Sealed { .. }));
+    drop(custodian);
+    let custodian = open().await;
+    let owner = creator.context().principal;
+    let acknowledge = async |principal| {
+        rtk_custodian::serve::answer_gate(
+            &custodian,
+            rtk_custodian::protocol::GateCall::RetireExchange {
+                principal,
+                handle: policy.handle,
+                ext_key: ExtKey(issued),
+            },
+        )
+        .await
+    };
+    assert!(matches!(
+        acknowledge(principal(7)).await,
+        rtk_custodian::protocol::GateAnswer::Refused(_)
+    ));
+    assert!(matches!(
+        custodian
+            .attempt_report(owner, ExtKey(issued))
+            .await
+            .unwrap(),
+        AttemptReport::Done { created: Some(_) }
+    ));
+    for _ in 0..2 {
+        assert!(matches!(
+            acknowledge(owner).await,
+            rtk_custodian::protocol::GateAnswer::Done
+        ));
+    }
+    drop(custodian);
+    let custodian = open().await;
+    assert!(matches!(
+        custodian
+            .attempt_report(owner, ExtKey(issued))
+            .await
+            .unwrap(),
+        AttemptReport::Done { created: None }
+    ));
+    assert!(matches!(
+        custodian
+            .exchange(&creator.context(), request, spec(issued))
+            .await,
+        IngestAnswer::Refused(_)
+    ));
     assert_eq!(tokens(), 1);
 }
 

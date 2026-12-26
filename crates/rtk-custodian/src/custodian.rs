@@ -369,6 +369,28 @@ impl Custodian {
         Ok(())
     }
 
+    /// Remove abandoned sealed issuer results once the issuance book proves their
+    /// closures terminal (§7.11). Keep the book and every charge. Returns the count removed.
+    pub async fn discard_closed_issuance(&self) -> Result<usize> {
+        let now = self.now();
+        self.transact(|txn, durable| {
+            let state = &durable.state.issuance;
+            let mut removed = 0;
+            for (handle, issued) in &state.pending {
+                if issued.aborted
+                    && state
+                        .book
+                        .closure_closed_for(issued_authority(handle)?, now)
+                {
+                    txn.issuance_mut().pending.remove(handle);
+                    removed += 1;
+                }
+            }
+            Ok(removed)
+        })
+        .await
+    }
+
     /// Finish local acceptance of a sealed issuer result after a crash. The issuance book
     /// and envelope were committed together; quarantined/revoked results remain sealed.
     pub(crate) async fn recover_issued(&self) -> Result<()> {
@@ -432,6 +454,7 @@ impl Custodian {
             })
             .await?;
         }
+        self.discard_closed_issuance().await?;
         Ok(())
     }
 
@@ -902,4 +925,14 @@ fn advance_counter(store: &dyn KeyStore, target: u64) -> Result<()> {
         store.advance_state_counter()?;
     }
     Ok(())
+}
+
+/// The authority named by a sealed child in the issuance book (§7.11).
+pub(crate) fn issued_authority(
+    handle: &rtk_types::SecretHandleId,
+) -> Result<rtk_secrets::AuthorityHandleId> {
+    Ok(rtk_secrets::AuthorityHandleId(rtk_proto::tagged_digest(
+        "ratatoskr.secret.issued-authority",
+        handle,
+    )?))
 }

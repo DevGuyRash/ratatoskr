@@ -2334,6 +2334,10 @@ async fn an_exchange_whose_answer_was_lost_is_finished_from_custody_after_a_rest
         crashed.map(|response| response.reply)
     );
     assert_eq!(fixture.api.redeemed(), 1);
+    fixture.restart(Some("secret.exchange.recover=error")).await;
+    let open = unknown_effects(&fixture.daemon).await;
+    assert_eq!(open.len(), 1);
+    let (space, request) = (open[0].space, open[0].request);
     fixture.restart(None).await;
     settled(&fixture.daemon).await;
     // Installing follows the settlement in the same pass.
@@ -2350,6 +2354,22 @@ async fn an_exchange_whose_answer_was_lost_is_finished_from_custody_after_a_rest
     .expect("the secret works without another activation");
     assert!(ran(&response));
     assert_eq!(fixture.api.redeemed(), 1, "and nothing was redeemed again");
+    let (runtime, client) = fixture.offline().await;
+    let runner = rtk_sdk::EffectRunner::new(runtime.endpoint().clone());
+    assert_eq!(
+        runner.standing(space, request).await.unwrap(),
+        rtk_sdk::EffectStanding::Done
+    );
+    assert!(
+        runner
+            .done_response(space, request)
+            .await
+            .unwrap()
+            .is_none_or(|r| r.body.is_empty())
+    );
+    drop(runner);
+    fixture.online(runtime, client).await;
+    assert!(ran(&use_once(&fixture, handle).await));
     fixture.stop().await;
 }
 

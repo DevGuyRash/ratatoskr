@@ -716,6 +716,16 @@ pub enum GateCall {
     },
     /// The custodian's signed conformance statement (§25 F2).
     Conformance,
+    /// The endpoint has installed the credential or ended the handle. Drop the recovery
+    /// envelopes, retaining the attempt and its binding (§10.6).
+    RetireExchange {
+        /// The principal that requested the exchange.
+        principal: PrincipalId,
+        /// The original secret.
+        handle: SecretHandleId,
+        /// The key of the exchange.
+        ext_key: rtk_proto::ExtKey,
+    },
     /// How the call a principal made under this external key ended (§10.2). It calls nobody.
     Attempted {
         /// Who made the call.
@@ -740,6 +750,7 @@ impl GateCall {
                 | Self::AdapterClasses { .. }
                 | Self::Conformance
                 | Self::Attempted { .. }
+                | Self::RetireExchange { .. }
                 | Self::ReserveStatus { .. }
                 | Self::Revoke { .. }
                 | Self::Burn { .. }

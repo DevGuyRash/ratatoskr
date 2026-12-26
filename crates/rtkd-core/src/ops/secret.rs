@@ -1005,6 +1005,7 @@ async fn plan_record(
         outbox: None,
         held: false,
         exchanging: None,
+        retire_exchanges: Vec::new(),
     };
     Ok((record, request))
 }
@@ -2156,6 +2157,7 @@ async fn install(
         }
         _ => return Err(Error::malformed("secret activation reply")),
     };
+    creation::prepare_receipts(&context.state_dir, &mut record)?;
     record.exchanging = None;
     record.grants = Vec::new();
     let publishes_grants = activation.as_ref().is_some_and(|a| !a.verified.is_empty());
@@ -2202,7 +2204,14 @@ async fn install(
     record.payload = Some(payload);
     // An activated rotation becomes the active record (§7.11 "rotate").
     crate::secret_state::save(&context.state_dir, &record)?;
-    crate::secret_state::remove_rotation(&context.state_dir, record.policy.handle)?;
+    crate::secret_state::finish_rotation(&context.state_dir, record.policy.handle)?;
+    if !record.retire_exchanges.is_empty() {
+        // The installed record owns the envelopes now. A lost acknowledgement
+        // leaves its request there for the reconciler.
+        if let Err(error) = creation::retire_installed(context, endpoint, &mut record).await {
+            tracing::debug!(outcome = %error.outcome(), "exchange receipt deferred");
+        }
+    }
     if publishes_grants {
         // Ordered before the secret's send in the same outbox. The regular
         // reception loop also drains this duty on restart and reconnect.

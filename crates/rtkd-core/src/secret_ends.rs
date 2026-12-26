@@ -119,11 +119,7 @@ pub(crate) async fn end(
     });
     end.burned |= burned;
     secret_state::save_end(state, handle, &end)?;
-    // The waiting rotation may be the only durable route to an issuer's key.
-    // The end forbids activation. Recovery drops the rotation after closing that key.
-    if secret_state::load_rotation(state, handle)?.is_none_or(|r| r.exchanging.is_none()) {
-        secret_state::remove_rotation(state, handle)?;
-    }
+    secret_state::remove_rotation(state, handle)?;
     failpoint("secret.end.written")?;
     let withdrawn = match context.endpoint() {
         Ok(endpoint) => endpoint
