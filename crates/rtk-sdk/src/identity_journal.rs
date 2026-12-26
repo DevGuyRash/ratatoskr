@@ -657,9 +657,22 @@ fn settle_consent(ctx: &Ctx<'_>, principal: PrincipalId, state: &IdentityState) 
         // Anybody who reads the journal can repeat a statement with its signatures in another order,
         // or without one of them, and it has another digest then.
         let earlier = &order[..index];
-        let repeated = earlier.iter().any(|(_, earlier)| {
-            earlier.statement.statement.closed() == record.statement.statement.closed()
-        });
+        let same = |other: &StatementRecord| {
+            other.statement.statement.closed() == record.statement.statement.closed()
+        };
+        // A veto or loss of standing answers the signed content too. A
+        // malformed copy never got a decision and cannot preempt the real one.
+        let repeated = earlier.iter().any(|(_, other)| same(other))
+            || state.statements.iter().any(|other| {
+                other.position < record.position
+                    && matches!(
+                        other.state,
+                        StatementState::Vetoed
+                            | StatementState::Deadlocked
+                            | StatementState::Suspect
+                    )
+                    && same(other)
+            });
         let refused = if repeated || !apart && record.position < void_through {
             Some(Outcome::CasConflict)
         } else {

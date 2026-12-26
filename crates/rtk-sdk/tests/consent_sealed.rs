@@ -754,3 +754,76 @@ async fn a_refusal_in_a_start_anew_outlasts_an_earlier_lift() {
 async fn a_refusal_in_a_replacement_outlasts_an_earlier_lift() {
     a_later_refusal_stands(8_811, false).await;
 }
+
+/// A loosening that a device vetoed does not come back when a server repeats it with an
+/// entry added to its signatures.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vetoed_loosening_does_not_return_repeated() {
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let pki = Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    broker.serve_journal_pages(JournalPage::Kept);
+    let desk = Member::enroll(&pki, 8_821, PrincipalKind::Human).await;
+    let d = online(&broker, &desk).await;
+    let opt_in = ControllerStatementBody::BridgeOptIn {
+        target: BridgeTarget::Attachment(RegistrationId::from_bytes([93; 16])),
+        space: None,
+        expiry: pki.now().saturating_add(DurationMs::from_days(20)),
+    };
+    let bridged = async || {
+        let held = desk.endpoint.consent_manifest(desk.principal).await;
+        let held = held.unwrap();
+        held.is_some_and(|held| {
+            held.statement
+                .rules
+                .iter()
+                .any(|rule| rule.bridge().is_some())
+        })
+    };
+    let mut lift = decided(&desk, opt_in);
+    lift.signatures.truncate(1);
+    let written = desk.endpoint.submit_controller_statement(&d, lift.clone());
+    let Ok(ControllerWrite::Pending(change)) = written.await else {
+        panic!("not pending");
+    };
+    let proposal = rtk_sdk::proposal_id(&change.digest);
+    desk.endpoint.veto_as_device(&d, proposal).await.unwrap();
+    // The key that signed it is held up until its time to object is over; a server can wait.
+    clock.advance(DurationMs::from_hours(73));
+    desk.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    let state = desk.endpoint.sync_identity(&d).await.unwrap();
+    assert!(state.pending().next().is_none());
+    let mut again = lift.clone();
+    let key = SigningKey::generate(&mut SeededRng::from_u64(8_822), KeyClass::Controller);
+    let junk = SignedControllerStatement::sign_ed25519(lift.statement.clone(), &[&key]).unwrap();
+    again.signatures.extend(junk.signatures);
+    journals(&broker, &again);
+    desk.endpoint.sync_identity(&d).await.unwrap();
+    assert!(!bridged().await);
+    clock.advance(DurationMs::from_hours(73));
+    desk.endpoint.apply_feeds(pki.feeds(3)).await.unwrap();
+    d.close().await;
+    let d = online(&broker, &desk).await;
+    desk.endpoint.sync_identity(&d).await.unwrap();
+    assert!(!bridged().await, "the vetoed loosening took effect");
+    d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_damaged_copy_cannot_preempt_a_valid_signed_manifest() {
+    let two = Two::new(8_831).await;
+    let bob = person(94);
+    let signed = decided(&two.desk, based(&two.desk, &denies(bob)).await);
+    let mut damaged = signed.clone();
+    damaged.signatures.clear();
+    journals(&two.broker, &damaged);
+    journals(&two.broker, &signed);
+    two.desk.endpoint.sync_identity(&two.d).await.unwrap();
+    two.desk
+        .endpoint
+        .take_consent_openings(vec![opening(&signed)])
+        .await
+        .unwrap();
+    assert!(refuses(&two.desk, bob).await);
+    two.close().await;
+}
