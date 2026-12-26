@@ -150,6 +150,7 @@ pub(super) async fn dispatch(
                 use rtk_api::dto::ReputationObservation as Observation;
                 items.push(rtk_api::dto::ReputationInput {
                     subject: view.signal.subject,
+                    observer_principal: view.observer_principal,
                     observer: view.signal.observer,
                     evidence: view.signal.evidence,
                     observation: match view.signal.kind {
@@ -163,6 +164,7 @@ pub(super) async fn dispatch(
                         .checked_shr(u32::try_from(view.half_lives).unwrap_or(u32::MAX))
                         .unwrap_or(0),
                     evidence_available: !view.evidence_unavailable,
+                    answered: view.answered,
                     response: endpoint
                         .reputation_response_ref(view.signal.evidence)
                         .await

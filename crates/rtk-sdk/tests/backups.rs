@@ -301,6 +301,7 @@ async fn backups<P, J>(
         let before = alice.snapshot();
         lookup_endpoint
             .preflight_send(rtk_sdk::SendPreviewInput {
+                attachment_deadlines: vec![],
                 space,
                 thread: Some(thread),
                 wake: rtk_types::WakeLevel::None,

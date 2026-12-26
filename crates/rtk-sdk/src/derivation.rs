@@ -1253,7 +1253,7 @@ fn prepare(
             return Err(Outcome::PolicyDenied.into());
         }
         // Blob adapters re-key attachments before composition; never copy their space keys.
-        if !with_attachments && !body.attachments.is_empty() {
+        if body.has_timed_attachments() || (!with_attachments && !body.attachments.is_empty()) {
             return Err(Outcome::CapabilityAbsent.into());
         }
         attachment_count += body.attachments.len();
@@ -1634,13 +1634,8 @@ impl Endpoint {
                         )?
                         .unwrap_or((0, ctx.now, ctx.now, reason.clone()));
                     let attempts = attempts.saturating_add(1);
-                    let retry = rtk_delivery::retry_after(
-                        crate::handling::policy(ctx)?,
-                        attempts,
-                        ctx.now,
-                        started,
-                        ctx.rng,
-                    )?;
+                    let retry =
+                        ctx.retry_after(crate::handling::policy(ctx)?, attempts, started)?;
                     match retry {
                         rtk_delivery::RetryDecision::RetryAt(due) => ctx.tx.put(
                             "fork-copy-retry",

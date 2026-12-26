@@ -207,7 +207,7 @@ impl WakeRequest {
 }
 
 /// The set of principals a role proof permits a sender to wake.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WakeTargetScope {
     /// The role may wake any principal in the message audience.
     Any,
@@ -234,7 +234,7 @@ impl WakeTargetScope {
 /// both the broker and endpoint; this crate never interprets role or capability tokens. Validity
 /// intervals must come from the caller's authenticated, sequenced role history, including every
 /// tightening through the message sequence; an obsolete proof alone cannot establish its end.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeRights {
     /// The highest ordinary wake level; capped at `urgent` when evaluated.
     pub ceiling: WakeLevel,

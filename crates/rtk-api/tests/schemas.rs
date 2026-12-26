@@ -448,6 +448,7 @@ fn evidence_result_records_agree_with_serde_and_response_schemas() {
             second_class: "postgres".into(),
         },
         ResultTarget::Group("storage-recovery".into()),
+        ResultTarget::ExtensionRuntime("wasmi".into()),
     ];
     let kinds = [
         EvidenceKind::Implementation,
@@ -479,6 +480,9 @@ fn evidence_result_records_agree_with_serde_and_response_schemas() {
                 .unwrap();
         let mut value = corpus::responses().remove("evidence").unwrap();
         value["reply"]["result"]["manifest"]["results"] = json!([record]);
+        value["reply"]["result"]["extension_runtimes"] = json!([{
+            "capability":"extension.endpoint", "runtime":"wasmtime", "evidence":"unproven in this build"
+        }]);
         spec.validate_response(&serde_json::to_vec(&value).unwrap())
             .unwrap();
         for validator in &validators {

@@ -186,7 +186,12 @@ pub(crate) fn check_opening(
     held: &MessageRecord,
     bytes: Zeroizing<Vec<u8>>,
 ) -> Result<(Zeroizing<Vec<u8>>, SealedBody)> {
-    if crate::burn::redacted(tx, held.reference())? {
+    if crate::burn::redacted(tx, held.reference())?
+        || tx.exists(
+            crate::attachment::ERASED,
+            &seq_key(held.reference().space, held.reference().seq),
+        )?
+    {
         return Err(Outcome::TargetBurned.into());
     }
     let body = crate::store::stored_body(&bytes)?;
@@ -2186,6 +2191,10 @@ pub(crate) fn accept_entry(
     if statement.header_digest != header.digest()? || statement.space != entry.space {
         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
     }
+    rtk_retention::policy::check_attachment_floor(
+        header.statement.retention_class,
+        statement.delivered_at,
+    )?;
     observe_generation(ctx.tx, statement.space, statement.generation)?;
     // The broker records it with everything it accepts (§4.6). A partner's does so for itself, and
     // the own one hears nothing of it (§18.1).
@@ -2636,6 +2645,17 @@ fn foreign_delivery(
             if name == space::ADMISSION_CONTROL);
     let at = annotation.statement.delivered_at;
     let judged = at_time(ctx, at, |ctx| {
+        let retention = header.statement.retention_class;
+        if opened.body().attachment_deadline() != retention.attachment_deadline() {
+            return Err(Rejection::Step(3, Outcome::HeaderMismatch));
+        }
+        if let Some(deadline) = retention.attachment_deadline() {
+            if clear {
+                return Err(Rejection::Step(3, Outcome::PolicyDenied));
+            }
+            crate::attachment::check_deadline(record, retention, deadline, at)
+                .map_err(at_step(3))?;
+        }
         judge_item(ctx, record, opened, &sender, Boundary::Dispatch)
     });
     let validated = match judged.and_then(|judged| apply_consent(ctx, record, &sender, judged)) {

@@ -215,7 +215,7 @@ pub(crate) fn settle(ctx: &Ctx<'_>, state: Option<&IdentityState>) -> Result<()>
 
 /// Whether `record` is a note-to-self that another device of this principal is in as well. A paste is
 /// a solo space too, and only its author's one device is in it.
-fn is_shared(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
+pub(crate) fn is_shared(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
     if record.policy.kind != SpaceKind::Solo || !record.is_operational() {
         return Ok(false);
     }

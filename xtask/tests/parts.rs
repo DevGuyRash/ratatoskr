@@ -18,6 +18,16 @@ fn program(package: &str, kind: &str, name: &str, features: Features) -> Program
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn an_empty_system_install_cannot_pass_the_installed_part() {
+    let results = tempfile::tempdir().unwrap();
+    let runner = std::env::current_exe().unwrap();
+    let error = ci::run_tests(Part::Installed, results.path(), &runner).unwrap_err();
+    assert!(error.contains("requires Linux"), "{error}");
+    assert!(results.path().read_dir().unwrap().next().is_none());
+}
+
 /// Every program of this very workspace is in one share, whatever the number of machines.
 #[test]
 fn the_shares_run_every_test_program_of_the_workspace_exactly_once() {

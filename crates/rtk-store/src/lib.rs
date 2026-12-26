@@ -16,6 +16,7 @@ use rtk_types::{DeviceId, Generation, HasOutcome, Outcome, Param, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod audit;
 mod endpoint;
 mod journal_sqlite;
 mod label_records;

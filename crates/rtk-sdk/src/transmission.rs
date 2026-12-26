@@ -76,12 +76,10 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
     retry.attempts += 1;
     let refused = refusals(ctx.tx, id)?;
     policy.max_attempts = u32::MAX;
-    retry.due = match rtk_delivery::retry_after(
+    retry.due = match ctx.retry_after(
         policy,
         retry.attempts.saturating_add(refused),
-        ctx.now,
         retry.started,
-        ctx.rng,
     )? {
         RetryDecision::RetryAt(at) => at,
         RetryDecision::DeadLetter | RetryDecision::Quarantine => ctx.now,

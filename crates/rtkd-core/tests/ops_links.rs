@@ -285,6 +285,7 @@ async fn a_paste_is_a_declared_ledgered_link_of_a_note_and_burns_after_one_read(
     let request = PasteRequest {
         passphrase_transfer: None,
         content: AttachmentInput {
+            expires_at: None,
             name: "note.bin".into(),
             media_type: "application/octet-stream".into(),
             source: AttachmentSource::Inline {
@@ -340,6 +341,7 @@ async fn a_paste_is_a_declared_ledgered_link_of_a_note_and_burns_after_one_read(
         api.call::<ops::Paste>(&PasteRequest {
             passphrase_transfer: Some(pass),
             content: AttachmentInput {
+                expires_at: None,
                 name: "secret.txt".into(),
                 media_type: "text/plain".into(),
                 source: AttachmentSource::Inline {
@@ -709,6 +711,7 @@ async fn an_l3_link_is_handed_to_its_gateway_through_the_local_api() {
         confidentiality: policy.confidentiality,
         discoverability: policy.discoverability,
         required_capabilities: vec![],
+        required_proven: Vec::new(),
         retention: None,
         policy: Some(policy),
         profile: Default::default(),

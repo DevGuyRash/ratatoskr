@@ -91,6 +91,35 @@ impl crate::BrokerClient {
 /// The replay that last showed an attempt, by its challenge. Rows of [`ATTEMPT`] stay when a later
 /// journal leaves the attempt out, so a row alone does not say that the present one holds it.
 const SHOWN: &str = "attempt-shown";
+// Keep the last journaled decision separate from sealed copies. A replacement
+// may recover a response only against this replay's authenticated decision.
+const SETTLED: &str = "extension-settled";
+fn remember_settlement(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    attempt: rtk_types::AttemptId,
+    decision: rtk_proto::Resolution,
+) -> Result<()> {
+    let nonce: [u8; 32] = ctx.tx.get(NONCE, space.as_bytes())?.ok_or_else(gap)?;
+    ctx.tx
+        .put(SETTLED, &outcome_key(space, attempt), &(nonce, decision))
+}
+
+pub(crate) fn settlement(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    attempt: rtk_types::AttemptId,
+) -> Result<Option<rtk_proto::Resolution>> {
+    let Some(head) = ctx.tx.get::<EvidenceHead>(COMPLETE, space.as_bytes())? else {
+        return Ok(None);
+    };
+    Ok(ctx
+        .tx
+        .get::<([u8; 32], rtk_proto::Resolution)>(SETTLED, &outcome_key(space, attempt))?
+        .filter(|(nonce, _)| *nonce == head.nonce)
+        .map(|(_, decision)| decision))
+}
+
 /// Whether the last completed replay holds the attempt.
 pub(crate) fn holds(ctx: &Ctx<'_>, space: SpaceId, attempt: rtk_types::AttemptId) -> Result<bool> {
     let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
@@ -418,6 +447,14 @@ fn apply_event(
                 return Err(gap());
             }
             crate::label_state::record_event(ctx, space, &EvidenceEvent::Outcome(outcome.clone()))?;
+            if outcome.statement.status == rtk_proto::OutcomeStatus::Done {
+                remember_settlement(
+                    ctx,
+                    space,
+                    outcome.statement.attempt_id,
+                    rtk_proto::Resolution::ConfirmedDone,
+                )?;
+            }
             ctx.tx.put(
                 OUTCOME,
                 &outcome_key(space, outcome.statement.attempt_id),
@@ -445,6 +482,13 @@ fn apply_event(
                     }
                     _ => return Err(error),
                 }
+            } else {
+                remember_settlement(
+                    ctx,
+                    space,
+                    record.statement.attempt_id,
+                    record.statement.resolution,
+                )?;
             }
         }
         EvidenceEvent::ApprovalConsumption(consumption) => {

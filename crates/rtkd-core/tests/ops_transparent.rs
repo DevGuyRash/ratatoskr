@@ -106,6 +106,7 @@ async fn a_stranger_joins_a_forum_knowing_who_reads_it_and_a_moderator_moderates
             confidentiality: Confidentiality::Transparent,
             discoverability: Discoverability::Listed,
             required_capabilities: vec![],
+            required_proven: Vec::new(),
             retention: None,
             policy: None,
             profile: CryptoProfile::Standard,

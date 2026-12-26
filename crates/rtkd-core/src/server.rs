@@ -78,6 +78,9 @@ pub struct Setup {
     /// whose journals are not to be lost with its disk (§19). Chosen here for good: journals do not
     /// move between stores.
     pub journals: Option<PathBuf>,
+    /// Storage practices the operator declares to members (§19).
+    pub at_rest_encryption: Option<String>,
+    pub backup_retention_days: Option<u64>,
     /// Who runs this server, under which law and on whose infrastructure: the statement every
     /// member can read (§3.8).
     pub operator: String,
@@ -145,15 +148,34 @@ pub async fn initialize(setup: &Setup) -> Result<Connection> {
     layout.require_short()?;
     let endpoint = format!("wss://{}/v1/ws", setup.address);
     let destination = rtk_net::Destination::parse(&endpoint).map_err(domain)?;
-    for value in [&setup.operator, &setup.jurisdiction, &setup.infrastructure] {
+    for value in [&setup.operator, &setup.jurisdiction, &setup.infrastructure]
+        .into_iter()
+        .chain(setup.at_rest_encryption.as_ref())
+    {
         if value.trim().is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
             return Err(Error::malformed(
-                "operator, jurisdiction and infrastructure",
+                "operator, jurisdiction, infrastructure or at-rest encryption",
             ));
         }
     }
     // Before anything is made, because what is wrong with it is easily put right now.
     let journals = journals::Journals::read(setup.journals.as_deref())?;
+    if setup
+        .backup_retention_days
+        .is_some_and(|days| days.checked_mul(86_400_000).is_none())
+    {
+        return Err(Error::malformed("backup retention in days"));
+    }
+    if let Some(limit) = journals.backup_limit()
+        && setup.backup_retention_days.is_none_or(|days| days > limit)
+    {
+        return Err(Error::Explained {
+            outcome: Outcome::Malformed,
+            reason: format!(
+                "With --journals, declare --backup-retention-days (at most {limit} for this lock)."
+            ),
+        });
+    }
     for directory in [&layout.root, &layout.broker()] {
         rtk_ipc::ensure_secure_socket_dir(directory)?;
     }
@@ -470,7 +492,11 @@ fn configuration(
     journals: &journals::Journals,
 ) -> Result<String> {
     let undeclared = UNDECLARED;
-    let (journals, backups) = journals.configuration()?;
+    let journals = journals.configuration()?;
+    let backups = setup.backup_retention_days.map_or_else(
+        || "# backup_retention_days = ...  # unknown until declared\n".to_owned(),
+        |days| format!("backup_retention_days = {days}\n"),
+    );
     let text = format!(
         "# The broker of this server. `rtkd server init` wrote it; edit it freely, then run\n\
          # `rtkd server check` and restart. It never holds a secret, only the files that do.\n\
@@ -487,7 +513,7 @@ fn configuration(
          client_ip_retention = \"{undeclared}\"\nsession_log_retention = \"{undeclared}\"\n\
          audit_log_retention = \"{undeclared}\"\ndelivery_record_retention = \"{undeclared}\"\n\
          link_webhook_log_retention = \"{undeclared}\"\njoin_request_retention = \"{undeclared}\"\n\
-         call_metadata_retention = \"{undeclared}\"\nat_rest_encryption = \"{undeclared}\"\n\
+         call_metadata_retention = \"{undeclared}\"\nat_rest_encryption = {encryption}\n\
          legal_demand_policy = \"{undeclared}\"\ntransparency_report_cadence = \"{undeclared}\"\n\
          roles = [\"enrollment-service\"]\n{backups}\
          \n[operator.independence]\ncontrolling_entity = {operator}\nadministrators = [{operator}]\n\
@@ -496,6 +522,7 @@ fn configuration(
         chain = path_text(&tls.chain)?,
         key = path_text(&tls.key)?,
         state = path_text(broker)?,
+        encryption = quoted(setup.at_rest_encryption.as_deref().unwrap_or(undeclared)),
         operator = quoted(&setup.operator),
         jurisdiction = quoted(&setup.jurisdiction),
         infrastructure = quoted(&setup.infrastructure),

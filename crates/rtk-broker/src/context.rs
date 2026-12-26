@@ -49,6 +49,7 @@ pub(crate) type Consents = HashMap<PrincipalId, (Vec<u8>, Arc<BrokerConsentFilte
 /// Broker-wide state.
 pub(crate) struct Shared<P, J> {
     pub(crate) appointed: Option<rtk_types::SpaceId>,
+    pub trace: std::sync::OnceLock<Arc<dyn rtk_env::TraceSink>>,
     pub(crate) enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
     /// Requests of devices without an identity, for their org's authority to take (§4.2).
     pub(crate) enrollment_relay: crate::enrollment_relay::Relay,
@@ -91,7 +92,7 @@ pub(crate) struct Shared<P, J> {
     pub(crate) offer: rtk_proto::CapabilityOffer,
     pub(crate) secret_revocations: Option<Arc<dyn crate::router::SecretRevocations>>,
     /// An operator-installed policy over message headers (§16.1).
-    pub(crate) metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
+    pub(crate) metadata: Option<crate::metadata::Policies>,
     /// Who moderates transparent spaces for the operator (§13.1).
     pub(crate) moderators: std::collections::BTreeSet<PrincipalId>,
 }

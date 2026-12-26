@@ -122,6 +122,17 @@ async fn a_withdrawn_mechanism_is_refused_by_every_member_it_reaches() {
             .outcome(),
         withdrawn
     );
+    let mut strict = options(&[]);
+    strict.group.required_proven.insert(locator.clone());
+    assert_eq!(
+        alice
+            .endpoint
+            .create_named_space(pki.template(SpaceTemplate::Team), SpaceKind::Group, strict)
+            .await
+            .unwrap_err()
+            .outcome(),
+        withdrawn
+    );
     assert_eq!(
         alice
             .endpoint

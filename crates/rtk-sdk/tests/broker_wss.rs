@@ -283,14 +283,33 @@ async fn authenticated_control_requests_correlate_concurrent_replies_and_preserv
         .await
         .unwrap();
     let port = broker.local_addr().port();
-    let client = BrokerClient::start(
-        endpoint,
+    let connect = || {
         WssConnector::new(
             common::loopback_network(&ca, pki.clock.clone(), &[port]),
             Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
             Limits::default(),
-        ),
+        )
+    };
+    // Even a mandatory capability selected under the pinned broker key lacks
+    // independent evidence for the executable behind this TLS connection.
+    let id = rtk_proto::mandatory().next().unwrap().capability_id();
+    let strict = BrokerClient::start(endpoint.clone(), connect().require_proven(id.clone()));
+    assert_eq!(
+        strict.connected(WAIT).await.unwrap_err().outcome(),
+        Outcome::UnsupportedRequirement { id }
     );
+    strict.close().await;
+    let withdrawn: rtk_types::CapabilityId = "secret.s2".parse().unwrap();
+    let strict = BrokerClient::start(
+        endpoint.clone(),
+        connect().require_proven(withdrawn.clone()),
+    );
+    assert_eq!(
+        strict.connected(WAIT).await.unwrap_err().outcome(),
+        Outcome::CapabilityWithdrawn { id: withdrawn }
+    );
+    strict.close().await;
+    let client = BrokerClient::start(endpoint, connect());
     client.connected(WAIT).await.unwrap();
     let left = SpaceCreate {
         space: SpaceId::from_bytes([50; 16]),

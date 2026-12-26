@@ -619,7 +619,9 @@ impl BrokerClient {
                         ..
                     } => return Err(Outcome::DeviceDuplicate.into()),
                     ClientStatus::SessionHeld {
-                        outcome: outcome @ Outcome::UnsupportedRequirement { .. },
+                        outcome:
+                            outcome @ (Outcome::UnsupportedRequirement { .. }
+                            | Outcome::CapabilityWithdrawn { .. }),
                         ..
                     } => return Err(outcome.clone().into()),
                     _ => {}
@@ -1499,6 +1501,18 @@ async fn handshake<T: FrameTransport>(
     let evidence = proof
         .evidence
         .and_then(|(key, manifest)| (key == broker_key).then_some(manifest));
+    if !proof.required.is_empty()
+        && let Err(error) = endpoint.require_mechanisms(proof.required.to_vec()).await
+    {
+        let outcome = error.outcome();
+        if !matches!(outcome, Outcome::CapabilityWithdrawn { .. }) {
+            return Err(error);
+        }
+        return Ok(Err(SessionEnd::StepHeld {
+            step: SessionStep::Start,
+            outcome,
+        }));
+    }
     for id in proof.required {
         if !statement.selection.contains(id)
             || rtk_labels::require_capability(id.as_str(), evidence).is_err()

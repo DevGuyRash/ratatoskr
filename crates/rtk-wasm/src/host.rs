@@ -57,23 +57,33 @@ impl HostContext {
             .module
             .manifest()
             .clone();
-        let (header, plaintext) = match input {
-            InvocationInput::Empty => (None, Zeroizing::new(Vec::new())),
-            InvocationInput::Broker(h) => (Some(h), Zeroizing::new(Vec::new())),
-            InvocationInput::Endpoint { header, plaintext } => (header, plaintext),
-        };
-        meter.charge(MeterAxis::HostAllocation, plaintext.len() as u64)?;
-        let metadata = if let Some(h) = header {
-            h.validate().map_err(|_| Error::Invalid(Invalid::Wire))?;
+        let empty = || Zeroizing::new(Vec::new());
+        fn metadata(
+            meter: &mut Meter,
+            value: &impl serde::Serialize,
+        ) -> Result<Zeroizing<Vec<u8>>> {
             meter.charge(MeterAxis::HostAllocation, 64 * 1024)?;
-            let data = rtk_codec::to_vec(&h).map_err(|_| Error::Invalid(Invalid::Wire))?;
+            let data = rtk_codec::to_vec(value).map_err(|_| Error::Invalid(Invalid::Wire))?;
             if data.len() > 64 * 1024 {
                 return Err(Error::budget(MeterAxis::HostAllocation));
             }
             meter.refund(MeterAxis::HostAllocation, 64 * 1024 - data.len() as u64);
-            Zeroizing::new(data)
+            Ok(Zeroizing::new(data))
+        }
+        let (header, card, plaintext) = match input {
+            InvocationInput::Empty => (None, None, empty()),
+            InvocationInput::Broker(h) => (Some(h), None, empty()),
+            InvocationInput::Listed(card) => (None, Some(card), empty()),
+            InvocationInput::Endpoint { header, plaintext } => (header, None, plaintext),
+        };
+        meter.charge(MeterAxis::HostAllocation, plaintext.len() as u64)?;
+        let metadata = if let Some(h) = header {
+            h.validate().map_err(|_| Error::Invalid(Invalid::Wire))?;
+            metadata(&mut meter, &h)?
+        } else if let Some(card) = card {
+            metadata(&mut meter, card.as_ref())?
         } else {
-            Zeroizing::new(Vec::new())
+            empty()
         };
         let handles = HandleTable::new(inner.id, generation, meter.budgets.invocation.handles);
         Ok(Self {

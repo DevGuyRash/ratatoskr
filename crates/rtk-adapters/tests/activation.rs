@@ -9,7 +9,7 @@ use rtk_adapters::activation::*;
 use rtk_adapters::briefing::Rendered;
 use rtk_types::{EnforcementClass, HasOutcome, Outcome, PrincipalId, WakeLevel};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -105,7 +105,8 @@ fn ended(run: &mut Run) -> RunEnd {
     })
 }
 
-fn read(path: &Path) -> String {
+#[cfg(target_os = "linux")]
+fn read(path: &std::path::Path) -> String {
     until("a file of the agent", || {
         fs::read_to_string(path)
             .ok()
@@ -114,6 +115,7 @@ fn read(path: &Path) -> String {
 }
 
 /// Whether `pid` runs: a zombie does not.
+#[cfg(target_os = "linux")]
 fn runs(pid: &str) -> bool {
     fs::read_to_string(format!("/proc/{}/stat", pid.trim())).is_ok_and(|stat| {
         stat.rsplit_once(')')

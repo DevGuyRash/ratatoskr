@@ -34,7 +34,7 @@ credentials = ["journal-writer-role"]
 - **Choose before the first start.** Journals are not moved from one store to another.
 - **Cost:** a journaled event takes about twelve requests, each over its own TLS connection. A start reads both journals from the beginning, one entry at a time.
 
-For the embedded broker, put the same `[journal…]` tables in `broker/journal.toml` under the daemon's state directory before the first `rtk up`. It declares `retention_days` − 7 as its backup retention.
+For the embedded broker, put the same `[journal…]` tables in `broker/journal.toml` under the daemon's state directory before the first `rtk up`. Set `backup_retention_days` in `broker/storage.toml` to the actual upper bound after deletion. An object store requires it. You can also set `at_rest_encryption` there to the storage method or "none". Both are top-level TOML settings. Omitted facts are unknown. The journal lock alone says nothing about how long copies survive.
 
 ## Restoring from a backup
 

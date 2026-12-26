@@ -1,6 +1,6 @@
 # The check of the repository, `cargo xtask ci`, in parts that GitHub's own machines run side by side (xtask/README.md).
 # It starts by hand, or by a push to a branch named here; never for a pull request, and never on a machine of ours: the repository is public.
-# It holds no secret and may only read. Each part comes from xtask/src/ci.rs; the verdict fails when a part or a test program did not run.
+# It holds no secret and may only read. Linux parts come from xtask/src/ci.rs; the verdict also requires native macOS and Windows checks.
 # JSON flow syntax is valid YAML and lets xtask test the workflow without adding a YAML parser.
 # Action pins: actions/checkout v7.0.1; taiki-e/install-action v2.91.7; actions/upload-artifact v7.0.2; actions/download-artifact v8.0.2.
 {
@@ -152,8 +152,59 @@
       ],
       "if": "${{ (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux && !inputs.macos && !inputs.windows_install }}"
     },
+    "macos": {
+      "name": "Workspace on macos-15",
+      "if": "${{ (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux && !inputs.macos && !inputs.windows_install }}",
+      "runs-on": "macos-15",
+      "timeout-minutes": 45,
+      "steps": [
+        {
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "persist-credentials": false
+          }
+        },
+        {
+          "run": "rustup toolchain install"
+        },
+        {
+          "run": "cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings"
+        }
+      ]
+    },
+    "windows": {
+      "name": "Workspace on windows-2025",
+      "if": "${{ (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux && !inputs.macos && !inputs.windows_install }}",
+      "runs-on": "windows-2025",
+      "timeout-minutes": 45,
+      "env": {
+        "AWS_LC_SYS_PREBUILT_NASM": "1"
+      },
+      "steps": [
+        {
+          "name": "Keep line endings and long paths",
+          "run": "git config --global core.autocrlf false\ngit config --global core.longpaths true\n"
+        },
+        {
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "persist-credentials": false
+          }
+        },
+        {
+          "run": "rustup toolchain install"
+        },
+        {
+          "run": "cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings"
+        }
+      ]
+    },
     "verdict": {
-      "needs": "part",
+      "needs": [
+        "part",
+        "macos",
+        "windows"
+      ],
       "if": "${{ !cancelled() && (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux && !inputs.macos && !inputs.windows_install }}",
       "runs-on": "ubuntu-24.04",
       "timeout-minutes": 30,
@@ -197,6 +248,11 @@
             "if-no-files-found": "error",
             "retention-days": 30
           }
+        },
+        {
+          "name": "Require both native workspace checks",
+          "if": "${{ !cancelled() && (needs.macos.result != 'success' || needs.windows.result != 'success') }}",
+          "run": "exit 1"
         }
       ]
     },

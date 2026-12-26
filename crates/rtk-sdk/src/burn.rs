@@ -147,6 +147,7 @@ pub(crate) fn derived(
         tx.delete(kind::QUOTE, &quote_key(target, message))?;
     }
     tx.delete(kind::REDACTION, &key)?;
+    tx.delete(crate::attachment::ERASED, &key)?;
     Ok(())
 }
 
@@ -169,6 +170,14 @@ pub(crate) fn track_quote(tx: &Tx<'_>, reply: MessageRef, body: &SealedBody) -> 
         redact(tx, reply, target, quote.excerpt_digest)?;
     }
     Ok(())
+}
+
+/// A reply once carried an excerpt of this message, even if already redacted here.
+pub(crate) fn quoted(tx: &Tx<'_>, target: MessageRef) -> Result<bool> {
+    Ok(tx
+        .scan_after::<QuoteEntry>(kind::QUOTE, &seq_key(target.space, target.seq), None, 1)?
+        .iter()
+        .any(|(_, (_, quoted, _))| *quoted == target))
 }
 
 /// The target burned: every quoting reply held here loses its excerpt.

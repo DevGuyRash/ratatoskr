@@ -226,6 +226,7 @@ fn all_items() -> Vec<Item> {
             final_outcome: None,
         }),
         Item::Message(MessageReport {
+            disclosures: rtk_labels::ux::DisclosureAnswer::new(&[], vec![]),
             message: message(),
             kind: Kind::Text,
             burn: HeaderBurnClass {
@@ -1168,6 +1169,7 @@ fn disclosure_inspection_never_grants_other_object_or_consent_access() {
 #[test]
 fn recipient_denials_hide_the_cause_unless_the_rule_allows_reveal() {
     let item = Item::Message(MessageReport {
+        disclosures: rtk_labels::ux::DisclosureAnswer::new(&[], vec![]),
         message: message(),
         kind: Kind::Text,
         burn: HeaderBurnClass {

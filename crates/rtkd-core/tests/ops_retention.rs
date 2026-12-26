@@ -23,6 +23,7 @@ async fn native_attachment_retention_and_burn_survive_restart() {
         role_mentions: Vec::new(),
         refs: vec![],
         attachments: vec![AttachmentInput {
+            expires_at: None,
             name: "proof.txt".into(),
             media_type: "text/plain".into(),
             source: AttachmentSource::Inline {

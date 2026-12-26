@@ -1691,6 +1691,17 @@ async fn join_cap(env: Env) {
         .expect("expired entries release live slots");
     requester.close().await;
     broker.stop().await;
+    env.before_first_audit();
+    let broker = env.start(Start::default()).await;
+    let recovered = broker.audited(space).await;
+    assert_eq!(
+        recovered
+            .iter()
+            .filter(|e| e.kind == AuditKind::JoinRequestDecided)
+            .collect::<Vec<_>>(),
+        decisions
+    );
+    broker.stop().await;
 }
 
 /// A request lapses after 14 days (§13.9). Whoever was let in before that and was away finds the

@@ -211,6 +211,10 @@ impl Extensions {
         })
     }
 
+    pub(crate) fn runtime(&self) -> rtk_wasm::Runtime {
+        self.catalog.provision().runtime
+    }
+
     pub(crate) fn conferrable_rights(&self) -> std::collections::BTreeSet<Right> {
         self.catalog.conferrable_rights()
     }
@@ -426,9 +430,7 @@ impl Extensions {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             return Err(Error::absent("extension process isolation"));
         }
-        self.catalog
-            .provision()
-            .runtime
+        self.runtime()
             .host()
             .map_err(|error| Error::refused(error.outcome(), "extension runtime"))?;
         require_install_right(endpoint, space, principal).await?;
@@ -501,6 +503,7 @@ impl Extensions {
         };
         let declaration = match instance
             .exchange(Command::Install {
+                runtime: Some(self.runtime()),
                 instance: instance.id,
                 package: pinned.package.clone(),
                 pin: pinned.pin,
@@ -1506,8 +1509,9 @@ impl Extensions {
         &self,
         operation: &rtk_wasm::OperationDescriptor,
         permit: &rtk_sdk::EffectPermit,
+        never_started: bool,
     ) -> Option<rtk_sdk::Shown> {
-        looked_up(&self.network, operation, permit).await
+        looked_up(&self.network, operation, permit, never_started).await
     }
 
     /// Stop every instance and retire what it declared. A declaration that cannot be retired

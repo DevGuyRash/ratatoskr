@@ -1010,6 +1010,7 @@ impl Endpoint {
                 }
                 ctx.tx.put(kind::SINGLETON, STATUS, &status)?;
             }
+            crate::operator_labels::remember_storage(ctx, &observation.statement.statement)?;
             ctx.tx.put(OPERATORS, &id, &observation)
         })
         .await

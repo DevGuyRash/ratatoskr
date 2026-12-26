@@ -212,7 +212,8 @@ pub(crate) fn eligible(
         custodians: Default::default(),
         retention,
     };
-    history.archive_allowed(header)
+    !body.has_timed_attachments()
+        && history.archive_allowed(header)
         && body.derivative_policy.snapshot != rtk_proto::DerivativeValue::Deny
 }
 

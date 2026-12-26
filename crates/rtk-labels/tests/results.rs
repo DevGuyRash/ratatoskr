@@ -366,3 +366,82 @@ fn ordinary_test_failures_block_stronger_runtime_claims() {
             .records(EvidenceStatus::ImplementationTested)
     );
 }
+
+#[test]
+fn runtime_evidence_requires_the_selected_engines_full_suites_and_both_comparisons() {
+    use rtk_labels::evidence::results::extension_runtime_label;
+    let key = SigningKey::generate(&mut SeededRng::from_u64(808), KeyClass::ReleaseSigner);
+    let record = |case: &str, engine: &str, outcome| {
+        let kind = if case.starts_with("differential_") {
+            EvidenceKind::Interoperability {
+                implementations: ["wasmi".into(), "wasmtime".into()].into(),
+                required_implementations: ["wasmi".into(), "wasmtime".into()].into(),
+            }
+        } else {
+            EvidenceKind::Implementation
+        };
+        artifact(
+            "active",
+            case,
+            ResultTarget::ExtensionRuntime(engine.into()),
+            kind,
+            outcome,
+        )
+    };
+    let verify = |runs: Vec<ResultRecord>| {
+        let mut m = EvidenceManifest::from_results([1; 32], "active", runs).unwrap();
+        sign(&mut m, &key);
+        m.verify(&key.verifying_key(), &[1; 32], "active").unwrap()
+    };
+    let mut runs = Vec::new();
+    for case in [
+        "rtk-wasm",
+        "rtk-e2e/extensions",
+        "differential_numeric_results_and_traps",
+        "differential_structural_and_resource_corpus",
+    ] {
+        let incomplete = verify(runs.clone());
+        assert_eq!(
+            extension_runtime_label(Some(&incomplete), "wasmtime"),
+            "unproven in this build"
+        );
+        runs.push(record(case, "wasmtime", RunOutcome::Passed));
+    }
+    let complete = verify(runs.clone());
+    assert_eq!(
+        extension_runtime_label(Some(&complete), "wasmtime"),
+        "extension suite passed"
+    );
+    assert_eq!(
+        extension_runtime_label(Some(&complete), "wasmi"),
+        "unproven in this build"
+    );
+    assert_eq!(
+        extension_runtime_label(None, "wasmtime"),
+        "unproven in this build"
+    );
+    for outcome in [RunOutcome::Skipped, RunOutcome::Failed] {
+        let mut partial = runs.clone();
+        partial.push(record("additional case", "wasmtime", outcome));
+        assert_eq!(
+            extension_runtime_label(Some(&verify(partial)), "wasmtime"),
+            "unproven in this build"
+        );
+    }
+    let mut single = runs;
+    single.pop();
+    single.push(artifact(
+        "active",
+        "differential_structural_and_resource_corpus",
+        ResultTarget::ExtensionRuntime("wasmtime".into()),
+        EvidenceKind::Interoperability {
+            implementations: ["wasmtime".into()].into(),
+            required_implementations: ["wasmtime".into()].into(),
+        },
+        RunOutcome::Passed,
+    ));
+    assert_eq!(
+        extension_runtime_label(Some(&verify(single)), "wasmtime"),
+        "unproven in this build"
+    );
+}

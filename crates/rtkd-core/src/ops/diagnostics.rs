@@ -17,8 +17,22 @@ pub(super) async fn dispatch(
             Some("no-vetting-record:cpace"),
         ),
         (OperationId::Evidence, Request::Evidence(_)) => {
-            let manifest = context.config.evidence(&context.state_dir).await?;
-            crate::api::completed(operation, rtk_api::dto::EvidenceResult { manifest })
+            // Use the active selection. A newly staged catalog has no
+            // bearing on the host of an already running instance.
+            let mut engines = Vec::new();
+            if let Some(endpoint) = &context.endpoint
+                && let Ok(service) = endpoint.extensions()
+            {
+                engines.push(("extension.endpoint", service.runtime()));
+            }
+            if context.embedded_broker {
+                engines.push(("extension.broker", crate::extension::BROKER_RUNTIME));
+            }
+            let evidence = context
+                .config
+                .evidence_for(&context.state_dir, engines)
+                .await?;
+            crate::api::completed(operation, evidence)
         }
         (OperationId::Explain, Request::Explain(input)) => {
             explain(operation, input, &context).await
@@ -175,6 +189,11 @@ async fn preflight_endpoint(
     let (preview, evaluated) = endpoint
         .preview_message(
             rtk_sdk::SendPreviewInput {
+                attachment_deadlines: send
+                    .attachments
+                    .iter()
+                    .filter_map(|a| a.expires_at)
+                    .collect(),
                 space: send.space,
                 thread: send.thread,
                 wake: send.wake,
@@ -223,6 +242,12 @@ async fn explain(
         Some(read_execution_evidence(&runtime, message.space, *request).await?)
     } else {
         None
+    };
+    let missing = if let rtk_api::dto::ExplainTarget::Message(message) = &target {
+        endpoint.message_trace(*message).await.map_err(domain)?;
+        super::security::synchronize(&runtime, &[message.space]).await
+    } else {
+        Vec::new()
     };
     let mut value = match &target {
         rtk_api::dto::ExplainTarget::Key(id) => {
@@ -578,6 +603,9 @@ async fn explain(
         }
         .await;
         let result = &mut value["reply"]["result"];
+        if let Some(unknown) = result["unknown"].as_array_mut() {
+            unknown.extend(missing.into_iter().map(Value::String));
+        }
         match entries {
             Ok(entries) => {
                 let generation: Option<rtk_types::Generation> =

@@ -2816,8 +2816,18 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         "{label_text}\n{}",
         crate::reporting::label_line(&record.policy)
     );
+    for line in crate::operator_labels::Route::current(ctx, space, Some(&roster))?.disclosure() {
+        label_text.push('\n');
+        label_text.push_str(&line);
+    }
     if record.policy.kind == SpaceKind::Group && record.policy.policy.floor.without_separation() {
         label_text = format!("{label_text}\n{WITHOUT_SEPARATION}");
+    }
+    if roster
+        .iter()
+        .any(|member| member.device != ctx.inner.device)
+    {
+        label_text.push_str("\nEach device signs its own claim of capability support. The running builds of other devices are unverified.");
     }
     let verified_within = crate::verification::required(ctx.tx, &record)?;
     let content_held = crate::verification::hold(ctx, &record)?.is_some();
@@ -3264,8 +3274,9 @@ fn verify_invitation_signature(
     // What the invitee is told of the space, in the airlock and in a ceremony, is read from these:
     // they have to be what a space can be, and agree with each other (§20.1).
     if statement.policy.kind == SpaceKind::Group {
-        crate::space_management::policy_shape(&statement.policy, &statement.group)?;
+        crate::space_management::policy_shape(ctx, &statement.policy, &statement.group)?;
     } else {
+        rtk_proto::check_unattested(&statement.group.required_proven)?;
         crate::transparent::check_agreement(&statement.policy, &statement.group)?;
     }
     check_note(statement.note.as_deref())?;
@@ -3664,9 +3675,12 @@ fn consider_by(
             let statement = &invitation.statement;
             let direct = matches!(statement.group.membership, MembershipLock::Pair(..));
             let who = crate::Who::of(ctx, statement.inviter)?;
+            let foreign_sequencer = crate::sequencer::named(ctx, statement.sequencer)?
+                .map(|partner| rtk_proto::BrokerId::from_key(&partner.key));
             let decision = if introduction && direct {
                 crate::ceremony::TypedDecision::IntroductionAccept(
                     crate::ceremony::IntroductionDecision {
+                        foreign_sequencer,
                         sender: who.clone(),
                         invitation_digest: invitation_digest(&invitation)?,
                         space: statement.space,
@@ -3675,6 +3689,7 @@ fn consider_by(
             } else {
                 crate::ceremony::TypedDecision::AirlockAsk(Box::new(
                     crate::ceremony::AirlockDecision {
+                        foreign_sequencer,
                         space: statement.space,
                         inviter: who.clone(),
                         direct,
@@ -5173,10 +5188,10 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         // Whether its right went and came back meanwhile, the state it was handed does not say.
         crate::links::left(ctx, space)?;
     }
-    crate::label_state::accept_snapshot(ctx, space, &labels, commit.delivered_at)?;
     let members = crate::endpoint::with_mls_read(ctx, |p, v| {
         Ok(Group::from_space(space).info(p, v)?.members)
     })?;
+    crate::label_state::accept_snapshot(ctx, space, &labels, commit.delivered_at, &members)?;
     if right == AdmissionRight::StandIn
         && !admission_policy(&record, &members, commit.delivered_at).stands_in(statement.invitee)
     {
@@ -5200,6 +5215,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     // The newcomer passes on the withdrawals it holds, which may not have reached the space.
     crate::withdrawal::republish(ctx, space)?;
     crate::blocks::pass_on(ctx, space)?;
+    crate::reputation::pass_on(ctx, space)?;
     crate::availability::announce(ctx, space)?;
     // The broker sequenced the commit this Welcome follows, so the space is published there
     // whichever device of this principal created it.
@@ -5379,6 +5395,7 @@ pub(crate) fn commit_accepted(
         crate::withdrawal::republish(ctx, space)?;
         // As with this person's blocks, where a device of theirs came into their note-to-self.
         crate::blocks::pass_on(ctx, space)?;
+        crate::reputation::pass_on(ctx, space)?;
         crate::availability::pass_on(ctx, space)?;
     }
     Ok(())
@@ -5601,6 +5618,9 @@ pub(crate) fn record_commit(
         let at = (seq, admitted_at);
         let removes = &summary.removes;
         crate::newcomer::epoch_started(ctx, space, at, &summary.committer, None, &adds, removes)?;
+        if !adds.is_empty() && record.policy.kind == SpaceKind::Solo {
+            crate::reputation::pass_on(ctx, space)?;
+        }
     }
     Ok(())
 }

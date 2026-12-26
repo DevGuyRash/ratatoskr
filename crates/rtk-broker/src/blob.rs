@@ -355,11 +355,16 @@ impl BlobStore {
 
     /// Note when the blob of `device` ends.
     pub(crate) async fn expire(&self, device: DeviceId, expire: &BlobExpire) -> BrokerResult<()> {
+        // Concurrent retries may shorten a deadline, never extend one already acknowledged.
+        // The caller holds the same mutation guard as seal, deletion and the sweep.
         if self.owner(expire.space, &expire.blob).await? != Some(device) {
             return Err(BrokerError::not_found());
         }
         let until = expire.until.as_millis().to_be_bytes();
         let blob = self.path(expire.space, &expire.blob);
+        if ended(&blob, expire.until).await? {
+            return Ok(());
+        }
         write_atomic(&blob.join(UNTIL), &until).await
     }
 

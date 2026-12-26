@@ -1,5 +1,5 @@
 //! Bounded TLS REST, long-poll/SSE, MCP and A2A surfaces over the public SDK.
-use crate::cursor::{InboxCursor, PAGE_SIZE};
+use crate::cursor::PAGE_SIZE;
 use crate::{AuthStore, Authenticated, Declaration, Error, Result};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
@@ -10,9 +10,7 @@ use rtk_sdk::services::{
     api::{self, OperationId, dto},
     env::Clock,
     net,
-    types::{
-        DurationMs, HasOutcome, Outcome, PrincipalId, RequestId, Seq, SpaceId, ThreadId, WakeLevel,
-    },
+    types::{DurationMs, HasOutcome, Outcome, PrincipalId, RequestId, Seq, ThreadId, WakeLevel},
 };
 use rtk_sdk::{BrokerClient, Endpoint};
 use std::{convert::Infallible, sync::Arc, time::Duration};
@@ -55,8 +53,6 @@ pub struct Gateway {
     /// What this gateway is telling the members of each space about itself. Held while a delegate
     /// is announced and registered, so that no list without it goes out in between.
     pub(crate) declarations: crate::inventory::Declarations,
-    /// Operator diagnostics only. No reader depends on this state to resume.
-    pub(crate) cursor_stops: tokio::sync::Mutex<std::collections::BTreeSet<SpaceId>>,
     /// Wakes the upkeep when the members have something new to be told.
     pub(crate) changed: tokio::sync::Notify,
 }
@@ -98,7 +94,6 @@ impl Gateway {
             pool,
             observer,
             declarations: Default::default(),
-            cursor_stops: Default::default(),
             changed: Default::default(),
             links: Default::default(),
         };
@@ -231,7 +226,7 @@ impl Gateway {
             }
             .render();
             let mut text = String::from_utf8_lossy(page.body()).into_owned();
-            text.push_str("\nGateway API: POST /v1/operations/message.read with {\"message\": <MessageRef>}; POST /v1/operations/message.send with space, thread, text and idempotency_key. Claim and return work with /v1/operations/claim and /v1/operations/result. Poll /v1/operations/inbox, stream /v1/operations/inbox.watch, or use MCP at /mcp. Obtain a scoped credential from the operator; put it only in Authorization: Bearer. See /openapi.json for exact JSON schemas. R0 receives no content. No gateway delegate is woken. External tools remain X0.\n");
+            text.push_str("\nGateway API: POST /v1/operations/message.read with {\"message\": <MessageRef>}; POST /v1/operations/message.send with space, thread, text and idempotency_key. Claim and return work with /v1/operations/claim and /v1/operations/result. Poll /v1/operations/inbox, stream /v1/operations/inbox.watch, or use MCP at /mcp. Pass next_cursor back unchanged with the same filters, even on empty pages. A `withheld.` prefix means some mail awaits permission. Renewed mail can arrive after newer mail. Obtain a scoped credential from the operator; put it only in Authorization: Bearer. See /openapi.json for exact JSON schemas. R0 receives no content. No gateway delegate is woken. External tools remain X0.\n");
             text.push_str(&format!("\nOperator: {}. Infrastructure: {}. The gateway operator, your fetch/model services and their logs can read responses. These services are outside Ratatoskr's control.\n",self.declaration.operator,self.declaration.infrastructure));
             return Ok(response(
                 200,
@@ -604,13 +599,18 @@ impl Gateway {
         if args.page.space.is_some_and(|s| s != registration.space) {
             return Err(Outcome::NotFound.into());
         }
-        let mut cursor = InboxCursor::parse(args.page.cursor.as_deref())?;
+        let mut cursor = self.auth.resume_inbox(auth, &args).await?;
         let limit = (args.page.limit as usize).min(PAGE_SIZE);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(args.wait.as_millis());
         let mut changes = self.endpoint.changes();
-        let mut blocked = None;
+        let mut restarted = false;
         loop {
             let endpoint = self.endpoint.delegate(auth.context(random_request())?);
+            // Only a decision we actually passed can invalidate the retry order.
+            if cursor.changed(&self.endpoint, registration.space).await? {
+                cursor.restart();
+            }
+            let before = cursor.clone();
             let after = cursor.after;
             let page = async |position, count| {
                 endpoint
@@ -634,6 +634,7 @@ impl Gateway {
             let mut retries = batch.into_iter();
             let mut fresh = references.into_iter();
             while messages.len() < limit {
+                let prior_retry = cursor.tried;
                 let reference = if let Some(seq) = retries.next() {
                     cursor.tried = seq;
                     let (held, _) = page(Seq(seq.0 - 1), 1).await?;
@@ -648,23 +649,19 @@ impl Gateway {
                     cursor.after = next;
                     break;
                 };
-                // A failed prepare_read also wakes long polls. Probe known
-                // waits first so a full cursor can sleep until something changes.
-                if (reference.seq <= after || blocked == Some(reference.seq))
-                    && endpoint.awaits_author(reference).await?
+                // Probing waits without a write lets long polls sleep.
+                if reference.seq <= after
+                    && let Some(wait) = self.endpoint.waiting_consent(reference).await?
                 {
-                    if reference.seq > after && !cursor.hold(reference.seq) {
-                        break;
-                    }
+                    cursor.skip(wait);
                     continue;
                 }
                 let mut read = endpoint.prepare_read(reference, recipients.clone()).await;
                 if matches!(&read, Err(e) if e.outcome() == Outcome::PolicyStaleSyncRequired) {
-                    if endpoint.awaits_author(reference).await? {
-                        if reference.seq > after && !cursor.hold(reference.seq) {
-                            self.cursor_stops.lock().await.insert(registration.space);
-                            blocked = Some(reference.seq);
-                            break;
+                    if let Some(wait) = self.endpoint.waiting_consent(reference).await? {
+                        cursor.skip(wait);
+                        if reference.seq > after {
+                            cursor.hold(reference.seq);
                         }
                         continue;
                     }
@@ -679,6 +676,7 @@ impl Gateway {
                             .len()
                             + 1;
                         if size > bytes_left {
+                            cursor.tried = prior_retry;
                             if messages.is_empty() {
                                 return Err(Outcome::Overloaded.into());
                             }
@@ -700,6 +698,17 @@ impl Gateway {
                 cursor.remove(reference.seq);
                 cursor.after = cursor.after.max(reference.seq);
             }
+            // A renewal between two probes can otherwise release the tail of
+            // a batch before its head. No part of this page has gone on the wire.
+            if cursor.changed(&self.endpoint, registration.space).await? {
+                if restarted {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                restarted = true;
+                cursor = before;
+                cursor.restart();
+                continue;
+            }
             if !messages.is_empty()
                 || cursor.after > after
                 || args.wait == DurationMs::ZERO
@@ -707,7 +716,7 @@ impl Gateway {
             {
                 return Ok(dto::InboxPage {
                     messages,
-                    next_cursor: Some(cursor.encode()),
+                    next_cursor: Some(self.auth.save_inbox(auth, &args, cursor).await?),
                 });
             }
             // A new message and a renewal both wake the poll. With more than

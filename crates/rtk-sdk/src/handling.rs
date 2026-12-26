@@ -143,13 +143,7 @@ fn count_failure(
         });
     entry.failures = entry.failures.saturating_add(1);
     entry.reason = reason;
-    let decision = rtk_delivery::retry_after(
-        policy(ctx)?,
-        entry.failures,
-        ctx.now,
-        entry.started,
-        ctx.rng,
-    )?;
+    let decision = ctx.retry_after(policy(ctx)?, entry.failures, entry.started)?;
     match decision {
         RetryDecision::RetryAt(at) => {
             entry.due = at.max(ctx.now.saturating_add(DurationMs::from_millis(1)));

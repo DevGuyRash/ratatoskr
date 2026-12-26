@@ -9,6 +9,7 @@ fn fixtures() -> (GroupPolicy, ProfileRegistry, ReplacementLink) {
     (
         GroupPolicy {
             profile: Profile::Standard,
+            required_proven: BTreeSet::new(),
             membership: MembershipLock::Pair(
                 PrincipalId::from_bytes([1; 16]),
                 PrincipalId::from_bytes([2; 16]),

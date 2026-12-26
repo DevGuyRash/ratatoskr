@@ -110,6 +110,7 @@ async fn transport_pair(
         confidentiality: Confidentiality::Sealed,
         discoverability: Discoverability::Unlisted,
         required_capabilities: vec!["call.sframe".parse().unwrap()],
+        required_proven: Vec::new(),
         retention: None,
         policy: Some(policy),
         profile: CryptoProfile::Standard,
@@ -581,6 +582,7 @@ async fn content_waits_for_a_recent_verification_and_leaves_with_it() {
         discoverability: None,
         retention: None,
         required_capabilities: None,
+        required_proven: Vec::new(),
         policy: None,
         profile: None,
         history_policy: None,
@@ -591,6 +593,28 @@ async fn content_waits_for_a_recent_verification_and_leaves_with_it() {
         goes_public: false,
         register_writers: None,
     };
+    let other = pair.view(&pair.bob).await;
+    assert!(
+        other
+            .label_text
+            .contains("its own claim of capability support")
+    );
+    assert!(
+        other
+            .required_capabilities
+            .iter()
+            .any(|id| id.as_str() == "call.sframe")
+    );
+    let mut strict = update.clone();
+    strict.required_proven.push("call.sframe".parse().unwrap());
+    let response = pair.alice.call::<ops::SpaceUpdate>(&strict).await;
+    assert!(matches!(response.reply, Reply::Reported {
+        outcome: Outcome::UnsupportedRequirement { id }, ..
+    } if id.as_str() == "call.sframe"));
+    assert_eq!(
+        pair.view(&pair.alice).await.policy_generation,
+        update.if_generation
+    );
     completed(pair.alice.call::<ops::SpaceUpdate>(&update).await);
     // The daemons compare by themselves, and what waited for that leaves.
     pair.alice_says("while bob answers", 1).await;

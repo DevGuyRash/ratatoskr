@@ -766,6 +766,16 @@ async fn never_held_quote_burn(native: Option<bool>) {
         ReplyState::TargetUnavailable(Some(Quoted::Unverified("quick brown".into())))
     );
 
+    let quoted = |answer: rtk_labels::ux::DisclosureAnswer| {
+        answer
+            .limits
+            .iter()
+            .any(|line| line.contains("Quoted excerpts"))
+    };
+    assert!(quoted(
+        alice.endpoint.message_disclosures(target).await.unwrap()
+    ));
+
     // The author burns the target; the feed carries it to Carol, who never held it.
     let feeds = pki.global_burn(&broker, &bob, target, 2).await;
     if let Some(native) = native {
@@ -850,6 +860,9 @@ async fn never_held_quote_burn(native: Option<bool>) {
     // Where the target was held, it burns and the reply's excerpt goes with it.
     alice.endpoint.apply_feeds(feeds).await.unwrap();
     assert_eq!(status(&alice, target).await, HistoryStatus::Burned);
+    assert!(quoted(
+        alice.endpoint.message_disclosures(target).await.unwrap()
+    ));
     assert_eq!(
         alice.endpoint.reply_state(reply).await.unwrap(),
         ReplyState::TargetBurned

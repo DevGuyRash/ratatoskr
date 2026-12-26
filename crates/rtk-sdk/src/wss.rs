@@ -85,9 +85,19 @@ pub struct WssConnector {
     destination: Destination,
     limits: Limits,
     previous: Option<Previous>,
+    required_proven: Vec<rtk_types::CapabilityId>,
 }
 
 impl WssConnector {
+    /// Require broker build evidence before BrokerClient authenticates, on WSS
+    /// and HTTPS fallback alike. Neither transport provides attestation today,
+    /// so a nonempty requirement refuses the session (§23.2).
+    #[must_use]
+    pub fn require_proven(mut self, id: rtk_types::CapabilityId) -> Self {
+        self.required_proven.push(id);
+        self
+    }
+
     /// The HTTPS listener to authorize alongside a broker WSS destination. Both must
     /// independently pass the supplied network policy.
     pub fn https_destination(ws: &Destination) -> Result<Destination> {
@@ -105,6 +115,7 @@ impl WssConnector {
     pub fn new(network: Network, destination: Destination, limits: Limits) -> Self {
         WssConnector {
             previous: None,
+            required_proven: Vec::new(),
             network,
             destination,
             limits: Limits {
@@ -118,6 +129,10 @@ impl WssConnector {
 
 impl Connector for WssConnector {
     type Transport = WssTransport;
+
+    fn required_proven(&self) -> &[rtk_types::CapabilityId] {
+        &self.required_proven
+    }
 
     async fn connect(&mut self) -> Result<(WssTransport, Option<[u8; 32]>)> {
         if let Some(previous) = &self.previous {

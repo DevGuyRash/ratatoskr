@@ -195,6 +195,7 @@ async fn reports_while_away(env: Env) {
     open_or_refusal::<Accepted>(&bob.call(&denial).await).unwrap();
     bob.close().await;
     broker.stop().await;
+    env.before_first_audit();
 
     let broker = env.start(Start::default()).await;
     let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
@@ -1610,6 +1611,9 @@ async fn attachments(env: Env) {
     };
     open_or_refusal::<BlobChunk>(&alice.call(&read(blobs[0])).await).unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    // A delayed retry cannot revive the expired ciphertext before the sweep.
+    let later = ends(blobs[0], now.saturating_add(DurationMs::from_hours(1)));
+    open_or_refusal::<Accepted>(&alice.call(&later).await).unwrap();
     assert_eq!(
         refused(&alice.call(&read(blobs[0])).await),
         Outcome::NotFound,

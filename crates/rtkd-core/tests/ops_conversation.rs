@@ -424,6 +424,7 @@ async fn only_the_named_writers_write_a_restricted_register() {
                 discoverability: None,
                 retention: None,
                 required_capabilities: None,
+                required_proven: Vec::new(),
                 policy: None,
                 profile: None,
                 history_policy: None,
