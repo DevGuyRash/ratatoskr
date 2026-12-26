@@ -349,7 +349,12 @@ impl Db {
             // Derived label inputs are disposable across builds; never migrate a cache layout.
             tx.delete_prefix(LABEL_INPUT_CACHE, &[])?;
             tx.delete_prefix(kind::DEVICE_PRINCIPAL, &[])?;
-            crate::burn::discard_timed_evidence(tx)
+            // Before the first device commits, only the layout marker may exist.
+            // Even the completion marker of a migration would prevent creation.
+            if tx.exists(kind::SINGLETON, crate::endpoint::LOCAL)? {
+                crate::burn::discard_timed_evidence(tx)?;
+            }
+            Ok(())
         })?;
         Ok(db)
     }
