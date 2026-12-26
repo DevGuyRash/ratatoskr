@@ -25,6 +25,7 @@ use rtk_types::{Discoverability, DurationMs, Generation, Outcome, Seq, SpaceId, 
 
 on_both! {
     the_directory_lists_only_what_a_right_holder_listed => directory;
+    operator_suppression_survives_edits_and_replay => moderation;
     principals_list_themselves_with_declared_availability => availability;
     principal_cards_are_rebuilt_from_journals_without_the_primary => card_restore;
     enrollment_links_restrict_a_principal_in_a_trusted_org => principal_probation;
@@ -368,10 +369,44 @@ async fn directory(env: Env) {
     broker.stop().await;
 }
 
-/// A principal lists itself by publishing its own card (DISC-13.1-AVAILABILITY): the entry
-/// carries only the wake tier class; a second availability change inside an hour is refused
-/// and succeeds after it (T-DIR-4); starting and stopping the agent changes nothing published
-/// (T-DIR-5); unlisting removes the card.
+async fn moderation(env: Env) {
+    let id = env.org.identity();
+    let other = env.org.identity();
+    let suppressed_cards = vec![CardSubject::Principal(id.principal)];
+    for version in 1..=2 {
+        let broker = env
+            .start(Start {
+                suppressed_cards: suppressed_cards.clone(),
+                ..Start::default()
+            })
+            .await;
+        let https = Https::new(broker.addr, &env.ca);
+        assert!(search(&https, "hidden").await.is_empty());
+        for (identity, name) in [(&id, "hidden"), (&other, "visible")] {
+            let mut client = Client::connect(broker.addr, &env.ca, identity).await;
+            open_or_refusal::<CardAck>(
+                &client
+                    .call(&CardPublish {
+                        card: principal_card(identity, version, WakeTier::D, name),
+                    })
+                    .await,
+            )
+            .unwrap();
+            client.close().await;
+        }
+        assert_eq!(
+            names(&search(&https, "").await),
+            BTreeSet::from(["visible".to_owned()])
+        );
+        broker.stop().await;
+    }
+    let broker = env.start(Start::default()).await;
+    let restored = search(&Https::new(broker.addr, &env.ca), "hidden").await;
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].statement.version, 2);
+    broker.stop().await;
+}
+
 async fn card_restore(env: Env) {
     let broker = env.start(Start::default()).await;
     let id = env.org.identity();
@@ -586,6 +621,10 @@ async fn principal_probation(env: Env) {
     broker.stop().await;
 }
 
+/// A principal lists itself by publishing its own card (DISC-13.1-AVAILABILITY): the entry
+/// carries only the wake tier class; a second availability change inside an hour is refused
+/// and succeeds after it (T-DIR-4); starting and stopping the agent changes nothing published
+/// (T-DIR-5); unlisting removes the card.
 async fn availability(env: Env) {
     let clock = Arc::new(rtk_env::ManualClock::new(now()));
     let broker = env

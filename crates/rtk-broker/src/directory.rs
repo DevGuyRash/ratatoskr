@@ -30,10 +30,18 @@ fn order(subject: CardSubject) -> Order {
 /// Listed cards, by subject.
 #[derive(Default)]
 pub struct Directory {
+    suppressed: std::collections::BTreeSet<Order>,
     cards: RwLock<BTreeMap<Order, Signed<Card>>>,
 }
 
 impl Directory {
+    pub(crate) fn new(suppressed: Vec<CardSubject>) -> Self {
+        Self {
+            suppressed: suppressed.into_iter().map(order).collect(),
+            ..Self::default()
+        }
+    }
+
     /// §13.9. Project a persisted card into the public directory only while listed.
     pub fn project(
         &self,
@@ -52,6 +60,11 @@ impl Directory {
 
     /// Record a subject's current card: present when Listed, absent otherwise.
     pub fn set(&self, subject: CardSubject, card: Option<Signed<Card>>) {
+        // Apply the same operator policy to journal replay and live publication. The
+        // owner's signed state stays intact and can be projected again after reinstatement.
+        if self.suppressed.contains(&order(subject)) {
+            return;
+        }
         let mut cards = self.cards.write().unwrap_or_else(|e| e.into_inner());
         match card {
             Some(card) => {

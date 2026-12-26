@@ -521,3 +521,7 @@ Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest
 - **People on the servers of two organizations cannot share a space.**
 - **The root key cannot be renewed in good order,** only replaced after a theft, and then every member pins the new one by hand.
 - **Nobody tells you that somebody asks to join a space.** You have to look: `rtk join list`.
+
+### Moderate directory cards
+
+To hide a listing on this broker, add a top-level `suppressed_cards = [{ principal = "PRINCIPAL_ID" }, { space = "SPACE_ID" }]` before the first table in the broker TOML. Substitute the IDs to suppress and omit any unwanted entries. Restart the broker. Suppression follows the subject through edits, relisting and journal replay. Remove the entry and restart to show the latest card if still listed. This affects directory results only. Owners still see their listing policy and signed card. Exact handles, membership, feeds and previously obtained copies are unaffected.

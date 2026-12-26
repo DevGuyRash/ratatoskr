@@ -16,6 +16,9 @@ use crate::error::{BrokerError, BrokerResult};
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrokerConfig {
+    /// Directory subjects suppressed by this operator (§13.3), including later revisions.
+    #[serde(default)]
+    pub suppressed_cards: Vec<rtk_proto::CardSubject>,
     /// Network listener and TLS.
     pub server: ServerConfig,
     /// Where the broker keeps its key seed and local databases.
@@ -802,6 +805,15 @@ transparency_report_cadence = "yearly"
     #[test]
     fn parses_the_operators_moderators() {
         let principal = rtk_types::PrincipalId::from_bytes([7; 16]);
+        let config = BrokerConfig::parse(&format!(
+            r#"suppressed_cards = [{{ principal = "{principal}" }}]
+{BASE}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            config.suppressed_cards,
+            [rtk_proto::CardSubject::Principal(principal)]
+        );
         let named = format!("[operator]\nmoderators = [\"{principal}\"]");
         let config = BrokerConfig::parse(&BASE.replace("[operator]", &named)).unwrap();
         assert_eq!(config.operator.moderators, vec![principal]);
