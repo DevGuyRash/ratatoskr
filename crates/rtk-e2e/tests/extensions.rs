@@ -3008,10 +3008,14 @@ async fn an_e2_effect_whose_answer_was_lost_is_looked_up_and_happens_once() {
     let mut request = send_request(k.e.space, k.e.thread, 10);
     request.operation = "test.net.pinned".into();
     request.args = serde_json::json!({});
-    let preview = completed(k.e.daemon.call::<ops::Preflight>(&PreflightRequest {
-        action: PreflightAction::Request(request),
-        cached_only: true,
-    }).await);
+    let preview = completed(
+        k.e.daemon
+            .call::<ops::Preflight>(&PreflightRequest {
+                action: PreflightAction::Request(request),
+                cached_only: true,
+            })
+            .await,
+    );
     assert_eq!(preview.effect, EffectClass::E2);
     assert!(k.fake.requests().is_empty());
 

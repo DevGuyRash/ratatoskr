@@ -89,11 +89,21 @@ pub(crate) struct MessageRecord {
     pub roles: Option<Vec<(String, rtk_types::Generation)>>,
 }
 
-fn sender_roles(policy: &crate::SpacePolicy, sender: PrincipalId, at: rtk_types::Timestamp) -> Vec<(String, rtk_types::Generation)> {
-    if !policy.rights.contains_key(&sender) || policy.is_guest(sender) || policy.rules(sender).is_some_and(|rules| rules.revoked) {
+fn sender_roles(
+    policy: &crate::SpacePolicy,
+    sender: PrincipalId,
+    at: rtk_types::Timestamp,
+) -> Vec<(String, rtk_types::Generation)> {
+    if !policy.rights.contains_key(&sender)
+        || policy.is_guest(sender)
+        || policy.rules(sender).is_some_and(|rules| rules.revoked)
+    {
         return vec![];
     }
-    policy.roles_of(sender, Some(at)).map(|role| (role.role.clone(), role.version)).collect()
+    policy
+        .roles_of(sender, Some(at))
+        .map(|role| (role.role.clone(), role.version))
+        .collect()
 }
 
 impl MessageRecord {
@@ -2256,7 +2266,11 @@ pub(crate) fn accept_entry(
                     received_at: ctx.now,
                     superseded_by: None,
                     refused_at: None,
-                    roles: Some(sender_roles(&record.policy, identity.certificate.statement.principal, statement.delivered_at)),
+                    roles: Some(sender_roles(
+                        &record.policy,
+                        identity.certificate.statement.principal,
+                        statement.delivered_at,
+                    )),
                 },
                 body.as_deref().map(|b| b.as_slice()),
             )?;
@@ -2737,7 +2751,13 @@ fn foreign_delivery(
             received_at: ctx.now,
             superseded_by: None,
             refused_at: None,
-            roles: (!history_only).then(|| sender_roles(&record.policy, sender.principal, annotation.statement.delivered_at)),
+            roles: (!history_only).then(|| {
+                sender_roles(
+                    &record.policy,
+                    sender.principal,
+                    annotation.statement.delivered_at,
+                )
+            }),
         },
         Some(&plaintext),
     )?;

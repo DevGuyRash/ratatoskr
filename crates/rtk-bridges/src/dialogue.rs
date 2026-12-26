@@ -131,7 +131,11 @@ pub async fn send(
     endpoint.sent_ref(outbox).await.map_err(mapped)
 }
 
-pub(crate) async fn queue(endpoint: &Endpoint, space: SpaceId, dialogue: &Dialogue) -> Result<rtk_sdk::OutboxId> {
+pub(crate) async fn queue(
+    endpoint: &Endpoint,
+    space: SpaceId,
+    dialogue: &Dialogue,
+) -> Result<rtk_sdk::OutboxId> {
     let info = endpoint.space_info(space).await.map_err(mapped)?;
     let mut compose = Compose::new(
         space,

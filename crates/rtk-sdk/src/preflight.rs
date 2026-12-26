@@ -703,7 +703,11 @@ fn evaluate_in(
             me,
             &marks,
             &descriptor,
-            (effect.retry_horizon, effect.redrive_horizon, effect.clock_skew),
+            (
+                effect.retry_horizon,
+                effect.redrive_horizon,
+                effect.clock_skew,
+            ),
             capability_id,
             e1_available,
         ),

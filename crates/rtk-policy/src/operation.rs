@@ -151,7 +151,7 @@ impl OperationRegistry {
                 ceremony_required: false,
                 consent_exempt: false,
                 external_retention_window: None,
-            keyed_lookup: false,
+                keyed_lookup: false,
             })
     }
 

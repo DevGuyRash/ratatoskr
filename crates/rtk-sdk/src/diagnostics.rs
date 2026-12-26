@@ -415,13 +415,27 @@ impl Endpoint {
         self.run(move |ctx| {
             let held = readable_message(ctx, reference)?;
             let own = held.header.statement.sender_device == ctx.inner.device;
-            let roles = held.roles.as_ref().map(|roles| roles.iter().map(|(name, version)| {
-                Ok(RoleObservation {
-                    name: name.clone(),
-                    version: *version,
-                    binding_seq: crate::governance::binding_seq(ctx.tx, reference.space, name, *version)?,
+            let roles = held
+                .roles
+                .as_ref()
+                .map(|roles| {
+                    roles
+                        .iter()
+                        .map(|(name, version)| {
+                            Ok(RoleObservation {
+                                name: name.clone(),
+                                version: *version,
+                                binding_seq: crate::governance::binding_seq(
+                                    ctx.tx,
+                                    reference.space,
+                                    name,
+                                    *version,
+                                )?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()
                 })
-            }).collect::<Result<Vec<_>>>()).transpose()?;
+                .transpose()?;
             let trace = MessageTrace {
                 roles,
                 wake_outcome: if own {

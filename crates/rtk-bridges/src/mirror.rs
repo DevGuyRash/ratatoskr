@@ -231,7 +231,9 @@ impl<T: PlatformTransport> Bridge<T> {
         let previous = self.store.get::<(Timestamp, Outcome)>(key.clone()).await?;
         if previous.as_ref().map(|(_, reason)| reason) != stopped {
             if let Some(reason) = stopped {
-                self.store.put(key, (self.clock.now(), reason.clone())).await?;
+                self.store
+                    .put(key, (self.clock.now(), reason.clone()))
+                    .await?;
             } else {
                 self.store.delete(key).await?;
             }
@@ -582,9 +584,13 @@ impl<T: PlatformTransport> Bridge<T> {
                 } else {
                     // A failed notice must never turn an accepted post into another attempt.
                     let notice = crate::dialogue::Dialogue::Mirrored {
-                        registration: id, message, placeholder: placeholder == Some(true),
+                        registration: id,
+                        message,
+                        placeholder: placeholder == Some(true),
                     };
-                    if let Err(error) = crate::dialogue::queue(&self.endpoint, message.space, &notice).await {
+                    if let Err(error) =
+                        crate::dialogue::queue(&self.endpoint, message.space, &notice).await
+                    {
                         report.deferred = Some(error.0);
                     }
                     if placeholder == Some(true) {

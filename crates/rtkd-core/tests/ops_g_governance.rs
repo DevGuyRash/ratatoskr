@@ -2584,7 +2584,10 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
                 .is_some()
         })
         .await;
-        (f.members[0].endpoint().dispatch(sent).await.unwrap().level, sent)
+        (
+            f.members[0].endpoint().dispatch(sent).await.unwrap().level,
+            sent,
+        )
     };
     assert_eq!(wakes_alice().await.0, WakeLevel::Normal);
     let on_call =
@@ -2646,10 +2649,13 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
     assert_eq!(wakes_alice().await.0, WakeLevel::Normal);
     // Both ends explain the original wake after three further edits.
     for api in [&a, &b] {
-        let trace = api::completed(api.call::<ops::Explain>(&ExplainRequest {
-            target: ExplainTarget::Wake(urgent),
-            diagram: false,
-        }).await);
+        let trace = api::completed(
+            api.call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Wake(urgent),
+                diagram: false,
+            })
+            .await,
+        );
         assert_eq!(trace.role_version, Some(Generation(1)));
         let roles = &trace.detail.unwrap()["sender_roles"];
         assert_eq!(roles[0]["name"], "on-call");

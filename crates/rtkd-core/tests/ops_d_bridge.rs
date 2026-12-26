@@ -391,7 +391,8 @@ async fn scenario() {
     })
     .await;
     base.says(&base.alice, &base.a, "hello from alice").await;
-    let withheld = base.says(&base.bob, &base.b, "bob never published an opt-in")
+    let withheld = base
+        .says(&base.bob, &base.b, "bob never published an opt-in")
         .await;
     let report = base.bridge.mirror_pass(&registration).await.unwrap();
     assert_eq!((report.posted, report.withheld), (1, 1), "{report:?}");
@@ -405,11 +406,17 @@ async fn scenario() {
     );
 
     let trace = sdk_until(&base, || async {
-        let trace = completed(daemon.call::<ops::Explain>(&ExplainRequest {
-            target: ExplainTarget::Bridge(id), diagram: false,
-        }).await);
+        let trace = completed(
+            daemon
+                .call::<ops::Explain>(&ExplainRequest {
+                    target: ExplainTarget::Bridge(id),
+                    diagram: false,
+                })
+                .await,
+        );
         (trace.registration.as_ref()?.deliveries.len() == 2).then_some(trace)
-    }).await;
+    })
+    .await;
     assert_eq!(trace.registration.unwrap().notices.len(), 1);
     let detail = trace.detail.unwrap();
     assert_eq!(detail["posts"][0]["placeholder"], false);
