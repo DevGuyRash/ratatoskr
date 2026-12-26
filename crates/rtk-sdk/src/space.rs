@@ -1718,6 +1718,55 @@ impl Endpoint {
             .await
     }
 
+    /// Begin a bridged conversation and sign its first invitation in one
+    /// transaction. After interruption, the dedicated service can only resume
+    /// the unpublished creation it already holds (§6.11, §17.6).
+    pub async fn begin_bridged_pair(
+        &self,
+        template: TemplateDocument,
+        pair: SpaceKind,
+    ) -> Result<(SpaceId, Signed<Invitation>)> {
+        const FIRST: &[u8] = b"pair-first-invitation";
+        self.run_changed(move |ctx| {
+            let SpaceKind::BridgedPair {
+                bridge,
+                counterpart,
+                ..
+            } = &pair
+            else {
+                return Err(Outcome::PolicyDenied.into());
+            };
+            if *bridge != ctx.principal()? || ctx.delegate.is_some() {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if let Some(id) = crate::pair_service::space(ctx.tx)?
+                && load(ctx.tx, id)?.policy.kind == pair
+            {
+                if ctx
+                    .tx
+                    .exists(crate::native_broker::PUBLISHED_SPACE, id.as_bytes())?
+                {
+                    return Err(Outcome::Fenced.into());
+                }
+                let invitation = ctx
+                    .tx
+                    .get(kind::SINGLETON, FIRST)?
+                    .ok_or(Outcome::DependencyMissing)?;
+                return Ok((id, invitation));
+            }
+            let who = *counterpart;
+            let id = create_space(ctx, template, pair, None)?;
+            let first = load(ctx.tx, id)?.policy.generation;
+            begin_broker_generation(ctx.tx, id, first, first)?;
+            let invitation = invite(ctx, id, who, None)?;
+            if crate::pair_service::space(ctx.tx)? == Some(id) {
+                ctx.tx.put(kind::SINGLETON, FIRST, &invitation)?;
+            }
+            Ok((id, invitation))
+        })
+        .await
+    }
+
     /// Create a general space that declares `auditor` as its auditor member (§8.9), as the
     /// `incident` template requires: everyone sees the declaration before joining, and the
     /// auditor's duty is outside consent (§12.9).
@@ -2686,7 +2735,8 @@ pub(crate) fn plan_edited_space(
         space.as_bytes(),
         &seed,
     )?;
-    let (policy, group) = initial_policy(template, kind, me, capability_root, auditor)?;
+    let (mut policy, group) = initial_policy(template, kind, me, capability_root, auditor)?;
+    policy.succession = crate::pair_service::initial(ctx, space, &policy.kind)?;
     let statement = Signed::sign(
         PolicyStatement {
             generation: Generation(1),

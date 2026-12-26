@@ -118,6 +118,9 @@ impl Endpoint {
                 || record.policy.creator != me
                 || record.policy.kind != original.policy.kind
                 || record.main_thread != original.main_thread
+                || record.policy.succession != original.policy.succession
+                || record.policy.succession
+                    != crate::pair_service::initial(ctx, space, &record.policy.kind)?
                 || published.lock != crate::space::admission_lock(&record.group)
                 || published.succession != record.policy.succession
             {

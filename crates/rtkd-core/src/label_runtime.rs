@@ -30,7 +30,12 @@ pub async fn wait_for_label_maintenance_tick<S: Future>(
 impl EndpointRuntime {
     pub async fn refresh_operator_labels(&self, space: SpaceId) -> Result<()> {
         self.endpoint().space_info(space).await.map_err(domain)?;
-        if self.endpoint().uses_space_session(space).await.map_err(domain)? {
+        if self
+            .endpoint()
+            .uses_space_session(space)
+            .await
+            .map_err(domain)?
+        {
             self.observe_operator(Some(space)).await
         } else {
             self.refresh_broker_operator_labels().await
@@ -52,7 +57,12 @@ impl EndpointRuntime {
                 }
                 continue;
             }
-            if self.endpoint().uses_space_session(space).await.map_err(domain)? {
+            if self
+                .endpoint()
+                .uses_space_session(space)
+                .await
+                .map_err(domain)?
+            {
                 // The replacement now occupies this provisioned address. Its
                 // statement can only describe this conversation.
                 return self.observe_operator(Some(space)).await;

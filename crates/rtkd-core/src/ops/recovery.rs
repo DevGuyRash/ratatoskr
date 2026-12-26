@@ -17,14 +17,14 @@ const SPACE_LOST: &str = "If whoever runs the server says that it was restored f
 /// who goes on; a welcome carries the group's whole roster.
 const MAX_TEXT: usize = 768 * 1024;
 
-fn text<T: Serialize>(value: &T) -> Result<String> {
+pub(super) fn text<T: Serialize>(value: &T) -> Result<String> {
     let text = data_encoding::BASE64.encode(&rtk_codec::to_vec(value).map_err(domain)?);
     if text.len() > MAX_TEXT {
         return Err(Error::refused(Outcome::Overloaded, "recovery text size"));
     }
     Ok(text)
 }
-fn parse<T: DeserializeOwned + Serialize>(text: &str, what: &'static str) -> Result<T> {
+pub(super) fn parse<T: DeserializeOwned + Serialize>(text: &str, what: &'static str) -> Result<T> {
     if text.len() > MAX_TEXT * 2 {
         return Err(Error::malformed(what));
     }
@@ -353,15 +353,24 @@ pub(super) async fn confirm(
                     };
                     Error::refused(error.outcome(), reason)
                 })?;
-            let info = endpoint.space_info(statement.space).await.map_err(domain)?;
-            return crate::api::completed(
-                operation,
+            let committed = if endpoint
+                .spaces()
+                .await
+                .map_err(domain)?
+                .contains(&statement.space)
+            {
+                let info = endpoint.space_info(statement.space).await.map_err(domain)?;
                 rtk_api::dto::Committed {
                     generation: info.policy_generation,
                     seq: info.cursor,
-                },
-            )
-            .map(Some);
+                }
+            } else {
+                rtk_api::dto::Committed {
+                    generation: statement.generation,
+                    seq: statement.anchor.seq,
+                }
+            };
+            return crate::api::completed(operation, committed).map(Some);
         }
         _ => return Ok(None),
     };
@@ -471,6 +480,21 @@ async fn succession(
     use rtk_proto::{BrokerId, Signed};
     let space = input.space;
     let endpoint = runtime.endpoint();
+    let pin = endpoint.pair_service(space).await.map_err(domain)?;
+    if pin.is_some()
+        || (!endpoint.spaces().await.map_err(domain)?.contains(&space)
+            && (!input.offers.is_empty()
+                || endpoint
+                    .succession_vote(space)
+                    .await
+                    .map_err(domain)?
+                    .is_some()))
+    {
+        return Box::pin(super::pair_succession::dispatch(
+            operation, context, runtime, input, pin,
+        ))
+        .await;
+    }
     let info = endpoint.space_info(space).await.map_err(domain)?;
     match info.kind {
         rtk_sdk::SpaceKind::Direct { .. } | rtk_sdk::SpaceKind::Group => {}
@@ -719,6 +743,7 @@ async fn succession(
             space,
             current: HEXLOWER.encode(current.as_bytes()),
             successors,
+            offer: None,
             vote: own.as_ref().map(text).transpose()?,
             guidance: format!("{rule} {guidance}").trim().into(),
         },

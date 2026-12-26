@@ -92,6 +92,7 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
     })
     .await;
     assert_eq!(joined, [pair]);
+    confirm_join(&s, &s.bob, pair).await;
     assert_eq!(
         reopened(&s)
             .pair_voters(&s.member.endpoint, pair)
@@ -992,6 +993,7 @@ async fn linked_electorate() {
         joined.contains(&pair).then_some(())
     })
     .await;
+    confirm_join(&s, &s.alice, pair).await;
     let members = s.member.endpoint.space_info(pair).await.unwrap().members;
     assert_eq!(members, [bridge, s.alice.principal].into());
     assert_eq!(
@@ -1048,6 +1050,8 @@ async fn dedicated() {
         .certificate
         .statement;
     let pin = PairService {
+        enrollment: None,
+        successors: [rtk_proto::BrokerId::from_bytes([68; 32])].into(),
         home: home.broker,
         service: destination,
         pair: dan()
@@ -1070,6 +1074,34 @@ async fn dedicated() {
         .provision_pair(home.clone(), pin.clone())
         .await
         .unwrap();
+    let attachment = s.adopted().await;
+    let mut reserved = None;
+    for boundary in [
+        "bridge.pair.before_creation",
+        "bridge.pair.before_registration",
+        "bridge.pair.after_registration",
+    ] {
+        rtk_env::failpoints::set(boundary, rtk_env::failpoints::Action::Error);
+        let interrupted = s
+            .bridge
+            .start_talking(
+                &attachment,
+                dan(),
+                s.bob.principal,
+                s.world.pki.template(SpaceTemplate::Team),
+                false,
+            )
+            .await;
+        rtk_env::failpoints::remove(boundary);
+        assert_eq!(interrupted.unwrap_err().outcome(), Outcome::Failed);
+        let routes = s.member.endpoint.succession_routes().await.unwrap();
+        if boundary == "bridge.pair.before_creation" {
+            assert!(routes.is_empty());
+        } else {
+            assert_eq!(routes.len(), 1);
+            assert_eq!(*reserved.get_or_insert(routes[0]), routes[0]);
+        }
+    }
     let connect = async {
         let pair = until(&s.member.endpoint, || async {
             s.member
@@ -1090,6 +1122,7 @@ async fn dedicated() {
         client
     };
     let ((id, pair, invitation), server) = tokio::join!(started(&s, dan()), connect);
+    assert_eq!(Some(pair), reserved);
     assert_eq!(
         invitation.statement.sequencer,
         Some(rtk_proto::BrokerId::from_key(&pin.service.broker))
@@ -1168,4 +1201,31 @@ async fn dedicated() {
     counterpart.close().await;
     s.pair_sessions.lock().await.remove(&pair);
     let _ = server.stop().await;
+}
+
+async fn confirm_join(s: &Scenario, member: &sdk::Member, pair: rtk_types::SpaceId) {
+    // A sequenced Welcome alone gives the bridge no evidence of its consumption.
+    assert_eq!(
+        reopened(s)
+            .pair_voters(&s.member.endpoint, pair)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    principal::serve_pairs(
+        &member.endpoint,
+        s.client_of(member),
+        &s.attacher_store,
+        s.space,
+        s.member.principal,
+    )
+    .await
+    .unwrap();
+    let registration = s.bridge.registration(s.id).await.unwrap();
+    until(&s.member.endpoint, || async {
+        s.bridge.serve_dialogue(&registration).await.unwrap();
+        s.store.pair_voters(&s.member.endpoint, pair).await.ok()
+    })
+    .await;
 }

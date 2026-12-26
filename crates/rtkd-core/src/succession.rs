@@ -78,6 +78,7 @@ pub async fn operator(
             )
         }
         (None, files) if !files.is_empty() && files.len() <= MAX_VOTES => {
+            let mut continuity = None;
             let decode = |value: &String| -> Result<rtk_delivery::SuccessionVote> {
                 let invalid = || {
                     Error::malformed(
@@ -85,6 +86,21 @@ pub async fn operator(
                     )
                 };
                 let bytes = BASE64.decode(value.as_bytes()).map_err(|_| invalid())?;
+                if let Ok(ballot) =
+                    rtk_codec::from_slice::<rtk_broker::succession::PairBallot>(&bytes)
+                {
+                    if continuity
+                        .as_ref()
+                        .is_some_and(|old| old != &ballot.continuity)
+                    {
+                        return Err(Error::refused(
+                            Outcome::PolicyInputStale,
+                            "Collect the pair votes with the same signed bridge report.",
+                        ));
+                    }
+                    continuity = Some(ballot.continuity);
+                    return Ok(ballot.vote);
+                }
                 rtk_codec::from_slice(&bytes).map_err(|_| invalid())
             };
             let votes = files.iter().map(decode).collect::<Result<Vec<_>>>()?;
@@ -101,9 +117,16 @@ pub async fn operator(
                 ));
             }
             let space = statement.space;
-            rtk_broker::take_over(&config, Appointment { statement, votes })
-                .await
-                .map_err(refusal)?;
+            rtk_broker::take_over(
+                &config,
+                Appointment {
+                    statement,
+                    votes,
+                    continuity,
+                },
+            )
+            .await
+            .map_err(refusal)?;
             Ok(
                 serde_json::json!({"broker":broker,"space":space,"installed":true,"guidance":"The former server is retired. Start rtk-broker with this configuration at the original address. Voting daemons verify the installation on connection. Give the offer and votes to the other members for rtk space successors --follow. Verify that messages arrive in both directions."}),
             )

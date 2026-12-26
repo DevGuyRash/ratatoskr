@@ -487,6 +487,7 @@ async fn interrupted_posts() {
     let proposal = world.propose(space, SECOND).await.unwrap();
     let vote = a.vote(&proposal).await;
     let decision = Appointment {
+        continuity: None,
         statement: vote.statement.statement.clone(),
         votes: vec![vote],
     };
@@ -581,6 +582,7 @@ async fn temporary_administrator(expire_before_transfer: bool) {
     let proposal = world.propose(space, SECOND).await.unwrap();
     let votes = vec![a.vote(&proposal).await, b.vote(&proposal).await];
     let decision = Appointment {
+        continuity: None,
         statement: votes[0].statement.statement.clone(),
         votes,
     };
@@ -1025,6 +1027,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     );
     let new = SequencerLease::new(vote.statement.statement.generation, successors[0]);
     let mut appointment = Appointment {
+        continuity: None,
         statement: vote.statement.statement.clone(),
         votes: vec![vote.clone()],
     };
@@ -1427,6 +1430,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     assert_eq!(proposal.previous, second.broker_id());
     let votes = vec![a.vote(&proposal).await, b.vote(&proposal).await];
     let later = Appointment {
+        continuity: None,
         statement: votes[0].statement.statement.clone(),
         votes,
     };

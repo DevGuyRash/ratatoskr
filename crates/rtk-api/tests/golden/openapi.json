@@ -33684,6 +33684,12 @@
           "guidance": {
             "type": "string"
           },
+          "offer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
           },

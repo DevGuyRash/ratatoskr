@@ -14,8 +14,8 @@ use crate::store::{Tx, kind};
 use crate::{Endpoint, Result, SdkError, TypedDecision, ceremony, receive, sequencer, space};
 
 const INSPECTION_LIFETIME: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(5);
-const INSPECTED: &str = "succession-inspected";
-const VOTE: &str = "succession-vote";
+pub(crate) const INSPECTED: &str = "succession-inspected";
+pub(crate) const VOTE: &str = "succession-vote";
 const OFFER: &str = "succession-review";
 const APPROVED: &str = "succession-approved";
 const MOVES: &str = "succession-moves";
@@ -96,6 +96,12 @@ fn check(
     {
         return Err(Outcome::PolicyInputStale.into());
     }
+    if policy.succession.as_ref().is_some_and(|p| p.pair.is_some())
+        && (crate::pair_service::space(ctx.tx)? != Some(space)
+            || crate::pair_service::initial(ctx, space, &record.policy.kind)? != policy.succession)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     let devices: Devices = space::shown_roster(ctx, space)?
         .into_iter()
         .map(|cert| (cert.device, (cert.principal, cert.device_key)))
@@ -168,7 +174,15 @@ impl Endpoint {
         self.run(move |ctx| {
             let (policy, devices, statement) = check(ctx, &proposal, None)?;
             proposal
-                .verify(&policy, &devices, &Appointment { statement, votes })
+                .verify(
+                    &policy,
+                    &devices,
+                    &Appointment {
+                        continuity: crate::pair_service::held(ctx.tx, &statement)?,
+                        statement,
+                        votes,
+                    },
+                )
                 .map_err(refused)
         })
         .await
@@ -191,7 +205,15 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             proposal
-                .verify(&policy, &devices, &Appointment { statement, votes })
+                .verify(
+                    &policy,
+                    &devices,
+                    &Appointment {
+                        continuity: crate::pair_service::held(ctx.tx, &statement)?,
+                        statement,
+                        votes,
+                    },
+                )
                 .map_err(refused)?;
             ctx.tx.put(APPROVED, proposal.space.as_bytes(), proposal)?;
             ctx.inner.route_change.send_replace(());
@@ -206,6 +228,9 @@ impl Endpoint {
         id: rtk_types::ProposalId,
         confirmation: Signed<CeremonyConfirmation>,
     ) -> Result<SuccessionVote> {
+        if let Some(proof) = self.represented_review(id).await? {
+            return self.approve_represented(proof, Some(confirmation)).await;
+        }
         let proposal = self
             .run(move |ctx| {
                 ctx.tx
@@ -272,6 +297,9 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             let space = statement.space;
+            if plan.pair.is_some() {
+                crate::pair_service::require(ctx, &statement)?;
+            }
             if let Some(old) = ctx.tx.get::<SuccessionVote>(VOTE, space.as_bytes())?
                 && old.statement.statement.generation >= statement.generation
             {
@@ -293,6 +321,9 @@ impl Endpoint {
                 ballot_ready(ctx, inspection)?;
             } else {
                 require_ready(ctx, space)?;
+            }
+            if plan.pair.is_some() && report.is_none() {
+                return Err(Outcome::DependencyMissing.into());
             }
             let inspected_at = report.as_ref().map(|r| r.statement.checked_at);
             let typed = TypedDecision::Succession {

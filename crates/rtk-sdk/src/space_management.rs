@@ -609,6 +609,7 @@ impl Endpoint {
                     origin: crate::sequencer::key(ctx, space)?,
                     brokers,
                     group,
+                    pair: None,
                 });
             }
             if let Some(buckets) = options.size_buckets {

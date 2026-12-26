@@ -21,6 +21,56 @@ pub struct PairService {
     pub home: VerifyingKey,
     pub service: RemoteBrokerProvision,
     pub pair: SpaceKind,
+    pub successors: std::collections::BTreeSet<BrokerId>,
+    pub enrollment: Option<(rtk_types::DeviceId, VerifyingKey)>,
+}
+
+impl PairService {
+    /// The public lock loses the distinction between the two humans. Keep
+    /// their original roles in both policies and bind the labelled account.
+    pub fn plan(&self) -> Result<rtk_broker::succession::Plan> {
+        let SpaceKind::BridgedPair {
+            bridge,
+            counterpart,
+            linked_principal,
+            ..
+        } = &self.pair
+        else {
+            return Err(Outcome::PolicyDenied.into());
+        };
+        let represented = match (linked_principal, self.enrollment) {
+            (None, None) => None,
+            (Some(person), Some((device, key))) => Some((*person, device, key)),
+            _ => return Err(Outcome::NotAdmitted.into()),
+        };
+        let (group, _) = self.pair.initial_group(*bridge, false)?;
+        let plan = rtk_broker::succession::Plan {
+            origin: self.service.broker,
+            brokers: self.successors.clone(),
+            group: None,
+            pair: Some(rtk_broker::succession::PairRule {
+                bridge: *bridge,
+                counterpart: *counterpart,
+                home: BrokerId::from_key(&self.home),
+                binding: rtk_proto::tagged_digest("ratatoskr.pair.account", &self.pair)?,
+                represented,
+            }),
+        };
+        plan.validate(&crate::space::admission_lock(&group))
+            .map_err(|_| Outcome::PolicyDenied)?;
+        Ok(plan)
+    }
+}
+
+pub(crate) fn initial(
+    ctx: &Ctx<'_>,
+    id: SpaceId,
+    kind: &SpaceKind,
+) -> Result<Option<rtk_broker::succession::Plan>> {
+    if configured(ctx, id, kind)?.is_some() {
+        return Ok(Some(service(ctx.tx)?.ok_or(Outcome::Fenced)?.plan()?));
+    }
+    Ok(None)
 }
 
 impl Endpoint {
@@ -40,8 +90,11 @@ impl Endpoint {
         else {
             return Err(Outcome::PolicyDenied.into());
         };
-        pin.pair.initial_group(*bridge, false)?;
-        let parties = [*bridge, *counterpart];
+        let plan = pin.plan()?;
+        let mut parties = vec![*bridge, *counterpart];
+        if let Some((person, _, _)) = plan.pair.and_then(|rule| rule.represented) {
+            parties.push(person);
+        }
         self.run(move |ctx| {
             if ctx.delegate.is_some()
                 || !parties.contains(&ctx.principal()?)
@@ -105,8 +158,20 @@ fn configured(ctx: &Ctx<'_>, id: SpaceId, kind: &SpaceKind) -> Result<Option<Bro
     };
     if &pin.pair != kind {
         if let (
-            SpaceKind::BridgedPair { bridge, platform, platform_user, counterpart, .. },
-            SpaceKind::BridgedPair { bridge: b, platform: p, platform_user: u, counterpart: q, .. },
+            SpaceKind::BridgedPair {
+                bridge,
+                platform,
+                platform_user,
+                counterpart,
+                ..
+            },
+            SpaceKind::BridgedPair {
+                bridge: b,
+                platform: p,
+                platform_user: u,
+                counterpart: q,
+                ..
+            },
         ) = (kind, &pin.pair)
             && (bridge, platform, platform_user, counterpart) == (b, p, u, q)
         {
@@ -138,7 +203,10 @@ pub(crate) fn invited(
     invitation: &Invitation,
 ) -> Result<Option<crate::sequencer::Partner>> {
     if let Some(id) = configured(ctx, invitation.space, &invitation.policy.kind)? {
-        if invitation.sequencer != Some(id) {
+        if invitation.sequencer != Some(id)
+            || invitation.policy.succession
+                != initial(ctx, invitation.space, &invitation.policy.kind)?
+        {
             return Err(Outcome::NotAdmitted.into());
         }
         return Ok(None);
@@ -158,6 +226,195 @@ pub(crate) fn confirmed(tx: &Tx<'_>, id: SpaceId) -> Result<u64> {
 pub(crate) fn record(tx: &Tx<'_>, id: SpaceId, generation: u64) -> Result<()> {
     if confirmed(tx, id)? < generation {
         tx.put(CONFIRMED, id.as_bytes(), &generation)?;
+    }
+    Ok(())
+}
+
+use crate::{SdkError, TypedDecision, ceremony};
+use rtk_broker::succession::{CONTINUITY_WINDOW, Continuity, Offer, PairBallot};
+use rtk_delivery::{SuccessionStatement, SuccessionVote};
+use rtk_proto::{CeremonyConfirmation, Signed};
+
+const READY: &str = "pair-continuity";
+const REVIEW: &str = "represented-review";
+
+pub(crate) fn held(
+    tx: &Tx<'_>,
+    statement: &SuccessionStatement,
+) -> Result<Option<Signed<Continuity>>> {
+    tx.get(READY, &statement.anchor.hash)
+}
+
+fn verify(ctx: &Ctx<'_>, proof: &Signed<Continuity>) -> Result<PairService> {
+    let pin = service(ctx.tx)?.ok_or(Outcome::NotAdmitted)?;
+    let plan = pin.plan()?;
+    let rule = plan.pair.as_ref().ok_or(Outcome::PolicyDenied)?;
+    let key = crate::facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        rule.bridge,
+        proof.statement.device,
+    )?;
+    let ready = proof.verify(&key)?;
+    if ctx.delegate.is_some()
+        || pin.home != ctx.inner.trust.broker
+        || ready.plan != plan
+        || !plan.brokers.contains(&ready.statement.new_broker)
+        || !ready.checked_at.is_fresh(ctx.now, CONTINUITY_WINDOW)
+    {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    crate::recovery_evidence::require_ready(ctx)?;
+    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    Ok(pin)
+}
+
+pub(crate) fn require(ctx: &Ctx<'_>, statement: &SuccessionStatement) -> Result<()> {
+    let proof = held(ctx.tx, statement)?.ok_or(Outcome::DependencyMissing)?;
+    verify(ctx, &proof)?;
+    if proof.statement.statement != *statement {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    Ok(())
+}
+
+impl Endpoint {
+    /// Issued by the bridge after checking the independent carrier, attachment,
+    /// completed join and current link. This is never a succession vote.
+    pub async fn attest_pair(&self, offer: Signed<Offer>) -> Result<Signed<Continuity>> {
+        let statement = self.inspect_succession(offer.clone()).await?;
+        self.run(move |ctx| {
+            let space = statement.space;
+            let pin = bound(ctx.tx, space)?.ok_or(Outcome::NotAdmitted)?;
+            let plan = pin.plan()?;
+            let rule = plan.pair.as_ref().ok_or(Outcome::PolicyDenied)?;
+            if rule.bridge != ctx.principal()? || ctx.delegate.is_some() {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            crate::recovery_evidence::require_ready(ctx)?;
+            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            let proof = Signed::sign(
+                Continuity {
+                    device: ctx.inner.device,
+                    checked_at: offer.statement.checked_at,
+                    plan,
+                    statement,
+                },
+                ctx.inner.keys().signing(),
+            )?;
+            ctx.tx
+                .put(READY, &proof.statement.statement.anchor.hash, &proof)?;
+            Ok(proof)
+        })
+        .await
+    }
+
+    /// A member must already have checked the operator's matching report.
+    /// The represented principal outside MLS receives only the signed digest.
+    pub async fn review_pair(&self, proof: Signed<Continuity>) -> Result<Option<Signed<Offer>>> {
+        self.run(move |ctx| {
+            let pin = verify(ctx, &proof)?;
+            let statement = &proof.statement.statement;
+            let hash = &statement.anchor.hash;
+            let report = if bound(ctx.tx, statement.space)?.is_some() {
+                let report: Signed<Offer> = ctx
+                    .tx
+                    .get(crate::succession::INSPECTED, hash)?
+                    .ok_or(Outcome::DependencyMissing)?;
+                if report.statement.proposal.space != statement.space {
+                    return Err(Outcome::HeaderMismatch.into());
+                }
+                Some(report)
+            } else {
+                represented(ctx, &pin, statement)?;
+                None
+            };
+            ctx.tx.put(READY, hash, &proof)?;
+            Ok(report)
+        })
+        .await
+    }
+
+    /// The represented voter has no group, history or authority to follow this route.
+    pub async fn approve_represented(
+        &self,
+        proof: Signed<Continuity>,
+        confirmation: Option<Signed<CeremonyConfirmation>>,
+    ) -> Result<SuccessionVote> {
+        self.run_changed(move |ctx| {
+            let pin = verify(ctx, &proof)?;
+            let statement = proof.statement.statement.clone();
+            represented(ctx, &pin, &statement)?;
+            let space = statement.space;
+            if let Some(old) = ctx.tx.get::<SuccessionVote>(crate::succession::VOTE, space.as_bytes())? {
+                return if old.statement.statement == statement {
+                    ctx.tx.put(READY, &statement.anchor.hash, &proof)?;
+                    Ok(Ok(old))
+                } else {
+                    Err(Outcome::CasConflict.into())
+                };
+            }
+            let at = proof.statement.checked_at;
+            let typed = TypedDecision::Succession {
+                previous: BrokerId::from_key(&pin.service.broker),
+                inspected_at: Some(at),
+                rule: format!("{} You are the represented person outside the group. The bridge checked this checkpoint. You have no message history and will not join. {}",
+                    pin.pair.bridged_label(proof.statement.plan.pair.as_ref().ok_or(Outcome::PolicyDenied)?.bridge)?
+                        .ok_or(Outcome::PolicyDenied)?.1, proof.statement.plan.rule()),
+                statement: statement.clone(),
+            };
+            let Some(confirmation) = confirmation else {
+                let window = at.saturating_add(CONTINUITY_WINDOW).saturating_since(ctx.now);
+                let (id, _) = ceremony::require_once(ctx, typed, window)?;
+                ctx.tx.put(REVIEW, id.as_bytes(), &proof)?;
+                return Ok(Err(SdkError::CeremonyRequired(id)));
+            };
+            let id = ceremony::proposal(ctx.principal()?, &typed, ctx.now, ctx.now)?.id;
+            let pending = ceremony::pending(ctx.tx, id)?.ok_or(Outcome::CeremonyRequired)?;
+            ceremony::complete_own(ctx, &pending, &confirmation, ceremony::Separation::Required)?;
+            let vote = SuccessionVote { device: ctx.inner.device, statement: Signed::sign(statement.clone(), ctx.inner.keys().signing())? };
+            ctx.tx.put(READY, &statement.anchor.hash, &proof)?;
+            ctx.tx.put(crate::succession::VOTE, space.as_bytes(), &vote)?;
+            ctx.tx.delete(REVIEW, id.as_bytes())?;
+            ctx.next_generation()?;
+            Ok(Ok(vote))
+        }).await?
+    }
+
+    pub(crate) async fn represented_review(
+        &self,
+        id: rtk_types::ProposalId,
+    ) -> Result<Option<Signed<Continuity>>> {
+        self.run(move |ctx| ctx.tx.get(REVIEW, id.as_bytes())).await
+    }
+
+    pub async fn pair_ballot(&self, space: SpaceId) -> Result<Option<PairBallot>> {
+        let Some(vote) = self.succession_vote(space).await? else {
+            return Ok(None);
+        };
+        self.run(move |ctx| {
+            let continuity =
+                held(ctx.tx, &vote.statement.statement)?.ok_or(Outcome::DependencyMissing)?;
+            Ok(Some(PairBallot { vote, continuity }))
+        })
+        .await
+    }
+}
+
+fn represented(ctx: &Ctx<'_>, pin: &PairService, statement: &SuccessionStatement) -> Result<()> {
+    let (principal, device, key) = pin
+        .plan()?
+        .pair
+        .and_then(|rule| rule.represented)
+        .ok_or(Outcome::NotAdmitted)?;
+    if crate::space::find(ctx.tx, statement.space)?.is_some()
+        || principal != ctx.principal()?
+        || device != ctx.inner.device
+        || key != ctx.inner.keys().signing().verifying_key()
+        || crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, principal, device)? != key
+    {
+        return Err(Outcome::NotAdmitted.into());
     }
     Ok(())
 }

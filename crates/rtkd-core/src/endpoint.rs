@@ -1369,7 +1369,12 @@ impl EndpointRuntime {
         &self,
         space: rtk_types::SpaceId,
     ) -> Result<Arc<rtk_sdk::BrokerClient>> {
-        if self.endpoint.uses_space_session(space).await.map_err(domain)? {
+        if self
+            .endpoint
+            .uses_space_session(space)
+            .await
+            .map_err(domain)?
+        {
             let clients = self.successors.lock().await;
             return clients.get(&space).cloned().ok_or_else(|| {
                 Error::refused(Outcome::TargetUnavailable,"The replacement has not connected yet. Ask the operator to start it at the original address.")
@@ -2083,7 +2088,12 @@ impl EndpointRuntime {
 
     async fn publish_broker_spaces(&self, client: &rtk_sdk::BrokerClient) -> Result<()> {
         for space in self.endpoint.spaces().await.map_err(domain)? {
-            if self.endpoint.uses_space_session(space).await.map_err(domain)? {
+            if self
+                .endpoint
+                .uses_space_session(space)
+                .await
+                .map_err(domain)?
+            {
                 continue;
             }
             match self.endpoint.publish_space(client, space).await {

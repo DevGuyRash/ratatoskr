@@ -644,6 +644,8 @@ impl<T: PlatformTransport> Bridge<T> {
         if !info.members.contains(&record.sender) {
             return Err(Outcome::NotAdmitted.into());
         }
+        // Only the counterpart can say its device has consumed the Welcome.
+        self.store.put(key("pair-joined", &pair)?, true).await?;
         let config = held.config();
         let awaited = pair_awaited(config, &config.target, record.sender)?;
         let Some(asked) = self.store.get::<String>(awaited).await? else {
@@ -982,6 +984,7 @@ struct PairOrigin {
     account: Account,
     pair: RegistrationId,
     attachment: RegistrationId,
+    carrier: SpaceId,
     invitation: Signed<rtk_sdk::Invitation>,
     link: Option<ProposalId>,
 }
@@ -989,6 +992,46 @@ struct PairOrigin {
 type LinkProof = (Proposal, Signed<CeremonyConfirmation>);
 
 impl BridgeStore {
+    /// Before reporting continuity, prove that the independent home still
+    /// serves the original carrier and the registration that introduced Q.
+    pub async fn continuing_pair(
+        &self,
+        endpoint: &Endpoint,
+        home: &BrokerClient,
+        space: SpaceId,
+        carrier: SpaceId,
+    ) -> Result<()> {
+        let origin: PairOrigin = self
+            .get(key("pair-origin", &space)?)
+            .await?
+            .ok_or(Error(Outcome::DependencyMissing))?;
+        let attachment = Registration::open(self.clone(), origin.attachment).await?;
+        let via = attachment.config().space;
+        let pin = endpoint
+            .pair_service(space)
+            .await
+            .map_err(mapped)?
+            .ok_or(Error(Outcome::PolicyDenied))?;
+        if carrier != origin.carrier
+            || carrier == space
+            || carrier == via
+            || endpoint.sequencer_key(carrier).await.map_err(mapped)? != pin.home
+            || endpoint.sequencer_key(via).await.map_err(mapped)? != pin.home
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        home.refresh_authority().await.map_err(mapped)?;
+        let notebook = endpoint.space_info(carrier).await.map_err(mapped)?;
+        if notebook.state != rtk_sdk::SpaceState::Active
+            || notebook.members != [origin.invitation.statement.inviter].into()
+            || !crate::bridge::stands(endpoint, home, &attachment).await?
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        self.pair_voters(endpoint, space).await?;
+        Ok(())
+    }
+
     /// Inspect the bridge's own records before a possible §18.4 vote. This neither
     /// certifies home service nor gives the bridge a vote. Only the voters' IDs
     /// leave the check, never the link evidence or the other space's registration.
@@ -1006,6 +1049,7 @@ impl BridgeStore {
                     get(tx, &pair_start(&origin.account, counterpart)?)?;
                 if active != Some((space, origin.pair))
                     || get::<bool>(tx, &key("pair-admitted", &origin.pair)?)? != Some(true)
+                    || get::<bool>(tx, &key("pair-joined", &origin.pair)?)? != Some(true)
                 {
                     return Err(Outcome::NotAdmitted.into());
                 }
@@ -1044,6 +1088,11 @@ impl BridgeStore {
                     valid_until,
                 };
                 crate::identity::confirm(&proposal, Some(&signature), &enrolled, link.linked_at)?;
+                if let Some(pin) = endpoint.pair_service(space).await.map_err(mapped)?
+                    && pin.enrollment != Some((link.device, key))
+                {
+                    return Err(Outcome::NotAdmitted.into());
+                }
                 Some(link.principal)
             }
             _ => return Err(Outcome::PolicyInputStale.into()),
@@ -1155,6 +1204,7 @@ impl<T: PlatformTransport> Bridge<T> {
             Some((space, id)) if self.is_inside(space).await => (space, id),
             _ => {
                 let linked = link.as_ref().map(|link| link.principal);
+                crate::bridge::boundary("bridge.pair.before_creation")?;
                 let (space, invitation) = crate::identity::start_bridged(
                     &self.endpoint,
                     &account,
@@ -1163,6 +1213,7 @@ impl<T: PlatformTransport> Bridge<T> {
                     template,
                 )
                 .await?;
+                crate::bridge::boundary("bridge.pair.before_registration")?;
                 let id = RegistrationId::from_bytes({
                     let mut bytes = [0u8; 16];
                     rtk_crypto::rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, &mut bytes);
@@ -1172,8 +1223,19 @@ impl<T: PlatformTransport> Bridge<T> {
                 // goes on with this pair and this invitation.
                 let account = account.clone();
                 let attachment = config.id;
-                self.store
+                let carrier = self.carrier;
+                let id = self
+                    .store
                     .transaction(move |tx| {
+                        if let Some(origin) = get::<PairOrigin>(tx, &key("pair-origin", &space)?)? {
+                            if origin.invitation == invitation
+                                && origin.attachment == attachment
+                                && origin.carrier == carrier
+                            {
+                                return Ok(origin.pair);
+                            }
+                            return Err(Outcome::CasConflict.into());
+                        }
                         let current: Option<crate::identity::LinkedAccount> =
                             get(tx, &key("account", &account)?)?;
                         if current != link {
@@ -1189,12 +1251,15 @@ impl<T: PlatformTransport> Bridge<T> {
                                 account,
                                 pair: id,
                                 attachment,
+                                carrier,
                                 invitation,
                                 link: proof.map(|(proposal, _)| proposal.id),
                             },
-                        )
+                        )?;
+                        Ok(id)
                     })
                     .await?;
+                crate::bridge::boundary("bridge.pair.after_registration")?;
                 (space, id)
             }
         };

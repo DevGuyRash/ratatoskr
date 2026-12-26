@@ -533,15 +533,10 @@ pub async fn start_bridged(
 ) -> Result<(rtk_types::SpaceId, Signed<rtk_sdk::Invitation>)> {
     let identity = endpoint.identity().await.map_err(mapped)?;
     let kind = account.pair_kind(&identity.certificate.statement, linked, counterpart)?;
-    let space = endpoint
-        .create_space(template, kind)
+    endpoint
+        .begin_bridged_pair(template, kind)
         .await
-        .map_err(mapped)?;
-    let invitation = endpoint
-        .invite_before_publishing(space, counterpart)
-        .await
-        .map_err(mapped)?;
-    Ok((space, invitation))
+        .map_err(mapped)
 }
 /// Approval buttons are navigation only; a platform account cannot answer a decision.
 pub fn approve_on_platform() -> Result<()> {
