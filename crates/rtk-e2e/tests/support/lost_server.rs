@@ -386,8 +386,6 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     let said = refuses(&old.machine, rtkd(), &run);
     assert!(said.contains("went on without it"), "{said}");
     let running = new.run();
-    // No session or identity card from this post-backup member at the replacement.
-    new.machine.expel(&absent_id);
     say(&ada, &space, "the old one came and went");
     hears_once(&bob, "the old one came and went");
 
