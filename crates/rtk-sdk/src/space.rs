@@ -5195,6 +5195,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     // The newcomer passes on the withdrawals it holds, which may not have reached the space.
     crate::withdrawal::republish(ctx, space)?;
     crate::blocks::pass_on(ctx, space)?;
+    crate::reputation::pass_on(ctx, space)?;
     crate::availability::announce(ctx, space)?;
     // The broker sequenced the commit this Welcome follows, so the space is published there
     // whichever device of this principal created it.
@@ -5374,6 +5375,7 @@ pub(crate) fn commit_accepted(
         crate::withdrawal::republish(ctx, space)?;
         // As with this person's blocks, where a device of theirs came into their note-to-self.
         crate::blocks::pass_on(ctx, space)?;
+        crate::reputation::pass_on(ctx, space)?;
         crate::availability::pass_on(ctx, space)?;
     }
     Ok(())
@@ -5596,6 +5598,9 @@ pub(crate) fn record_commit(
         let at = (seq, admitted_at);
         let removes = &summary.removes;
         crate::newcomer::epoch_started(ctx, space, at, &summary.committer, None, &adds, removes)?;
+        if !adds.is_empty() && record.policy.kind == SpaceKind::Solo {
+            crate::reputation::pass_on(ctx, space)?;
+        }
     }
     Ok(())
 }
