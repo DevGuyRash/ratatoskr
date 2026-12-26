@@ -730,7 +730,7 @@ async fn long_tail() {
     let world = World::new().await;
     let broker = world.start(world.env.seed, None).await.unwrap();
     let a = Seat::new(&world.env, &world.pki, &broker, 9290).await;
-    let b = Seat::new(&world.env, &world.pki, &broker, 9291).await;
+    let mut b = Seat::new(&world.env, &world.pki, &broker, 9291).await;
     sdk::introduce(&a.member, &b.member).await;
     let owner = &a.member.endpoint;
     let space = owner
@@ -758,7 +758,7 @@ async fn long_tail() {
             owner.space_info(space).await.unwrap().cursor == seq
         })
         .await;
-        // Inspection is read-only. Do not vote at either length.
+        // Compare at both lengths. Commit the decision only at the final tip.
         let proposal = world.propose(space, SECOND).await.unwrap();
         let offer = rtk_proto::Signed::sign(
             rtk_broker::succession::Offer {
@@ -786,12 +786,83 @@ async fn long_tail() {
         let (right, _) = b
             .member
             .endpoint
-            .appoint_fresh(offer, reports, None)
+            .appoint_fresh(offer.clone(), reports.clone(), None)
             .await
             .unwrap();
         assert_eq!(left, right);
         assert_eq!(left.statement.anchor.seq, agreed);
         assert_eq!(left.end, seq);
+        if count == 256 {
+            use rtk_broker::succession::fresh::Certificate;
+            let people = [owner, &b.member.endpoint];
+            let mut ballots = vec![];
+            for e in people {
+                let id = e
+                    .appoint_fresh(offer.clone(), reports.clone(), None)
+                    .await
+                    .unwrap()
+                    .1
+                    .unwrap_err();
+                let pending = e.proposal(id).await.unwrap();
+                let yes = e
+                    .confirm_proposal(
+                        pending.proposal,
+                        CeremonyDecision::Confirm,
+                        CeremonyChannel::SeparateDevice,
+                    )
+                    .await
+                    .unwrap();
+                e.confirm_fresh(id, yes).await.unwrap();
+                ballots.push(
+                    e.appoint_fresh(offer.clone(), reports.clone(), None)
+                        .await
+                        .unwrap()
+                        .1
+                        .unwrap(),
+                );
+            }
+            let mut certificate = Certificate { offer, ballots };
+            for late in [false, true] {
+                if late {
+                    b.member.reopen(&world.pki).await;
+                    world.clock.set(61 * 60 * 1000);
+                    let mut inspection = certificate.offer.statement.clone();
+                    inspection.checked_at = world.pki.now();
+                    certificate.offer =
+                        rtk_proto::Signed::sign(inspection, &signer(&SECOND)).unwrap();
+                }
+                let people = [owner, &b.member.endpoint];
+                let mut approvals = Vec::new();
+                for e in people {
+                    let id = e
+                        .agree_fresh(certificate.clone())
+                        .await
+                        .unwrap()
+                        .1
+                        .unwrap_err();
+                    let pending = e.proposal(id).await.unwrap();
+                    let yes = e
+                        .confirm_proposal(
+                            pending.proposal,
+                            CeremonyDecision::Confirm,
+                            CeremonyChannel::SeparateDevice,
+                        )
+                        .await
+                        .unwrap();
+                    e.confirm_membership(id, yes).await.unwrap();
+                    approvals.push(e.agree_fresh(certificate.clone()).await.unwrap().1.unwrap());
+                }
+                // Bob's process stops before assembly. When he resumes,
+                // both sides can use renewed agreements to the same plan.
+                for e in people.into_iter().take(if late { 2 } else { 1 }) {
+                    let prepared = e
+                        .assemble_fresh(certificate.clone(), approvals.clone())
+                        .await
+                        .unwrap();
+                    assert_eq!(prepared, left);
+                }
+            }
+        }
     }
     a.client.stop().await.unwrap();
     broker.shutdown().await;
@@ -1839,11 +1910,53 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     let second = world.start(SECOND, Some(appointment)).await.unwrap();
     assert_eq!(authority.head(scope).await.unwrap().position, head.position);
     assert_eq!(second.installed(space).await.unwrap(), installed);
-    for seat in [&mut a, &mut b] {
-        seat.connect(&world, space, second.local_addr()).await;
-    }
+    a.connect(&world, space, second.local_addr()).await;
     let again = a.say(space, "five").await;
     assert_eq!(again, Seq(fourth.0 + 1));
+    sdk::eventually(&a.member.endpoint, || async {
+        a.member.endpoint.space_info(space).await.unwrap().cursor == again
+    })
+    .await;
+    // If the second broker stopped now, a and b still know exactly
+    // which records the first and second servers signed. Inspect only.
+    let replacement = world.propose(space, THIRD).await.unwrap();
+    let inspection = rtk_proto::Signed::sign(
+        rtk_broker::succession::Offer {
+            checked_at: world.pki.now(),
+            epoch: a.member.endpoint.space_info(space).await.unwrap().epoch,
+            generations: Default::default(),
+            proposal: replacement,
+        },
+        &signer(&THIRD),
+    )
+    .unwrap();
+    let reports = vec![
+        a.member
+            .endpoint
+            .succession_history(inspection.clone())
+            .await
+            .unwrap(),
+        b.member
+            .endpoint
+            .succession_history(inspection.clone())
+            .await
+            .unwrap(),
+    ];
+    for e in [&a.member.endpoint, &b.member.endpoint] {
+        let (plan, pending) = e
+            .appoint_fresh(inspection.clone(), reports.clone(), None)
+            .await
+            .unwrap();
+        assert!(pending.is_err());
+        assert_eq!(plan.statement.anchor.seq, fourth);
+        assert_eq!(plan.previous, second.broker_id());
+        assert_eq!(
+            plan.statement.generation.0,
+            installed.statement.0.generation.0 + 1
+        );
+    }
+    // The intact transfer still works after inspection and catch-up.
+    b.connect(&world, space, second.local_addr()).await;
     b.sees(space, again, &["one", "two", "three", "four", "five"])
         .await;
     a.client.stop().await.unwrap();

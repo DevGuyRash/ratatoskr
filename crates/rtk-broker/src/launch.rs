@@ -705,7 +705,7 @@ where
     }
     match job {
         Job::Inspect(space, certificate) => {
-            let (offer, policy, devices) = crate::succession::inspect(
+            let (offer, policy, devices, signers) = crate::succession::inspect(
                 &journals,
                 space,
                 &keys,
@@ -723,7 +723,7 @@ where
                 }
                 let plan = journals
                     .compute()
-                    .submit(move || certificate.verify(&policy, &devices))?
+                    .submit(move || certificate.verify(&policy, &devices, &signers))?
                     .await??;
                 let work = crate::succession::fresh::original_work(
                     &journals.evidence,

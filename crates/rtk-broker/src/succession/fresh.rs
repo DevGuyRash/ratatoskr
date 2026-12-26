@@ -4,7 +4,7 @@
 
 use super::{Appointment, Devices, MAX_ITEMS, Proposal, denied, fenced};
 use crate::{BrokerResult, SpacePolicy};
-use rtk_crypto::{KeyClass, StatementClass};
+use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
 use rtk_delivery::{SuccessionStatement, SuccessionVote};
 use rtk_proto::{BrokerId, Signed, SignedAnnotation, Statement, tagged_digest};
 use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId};
@@ -17,6 +17,20 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Admission {
     pub checkpoint: Signed<rtk_proto::Checkpoint>,
     pub header: rtk_proto::SignedHeader,
+}
+
+/// Independently held succession history, reconstructed locally on each
+/// participant and at the operator. Never taken from a handover.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Signers {
+    pub current: VerifyingKey,
+    pub previous: Vec<(Seq, VerifyingKey)>,
+}
+
+impl Signers {
+    fn key(&self, seq: Seq) -> VerifyingKey {
+        rtk_retention::integrity::annotation_key(seq, self.current, self.previous.iter().copied())
+    }
 }
 
 /// Everything the signer has checked since admission. Only metadata travels.
@@ -40,6 +54,7 @@ impl Statement for History {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Comparison {
     pub reports: BTreeMap<DeviceId, Signed<History>>,
+    pub intervals: [u8; 32],
     pub through: Seq,
     pub end: Seq,
     pub fork: Option<Seq>,
@@ -82,6 +97,7 @@ impl Proposal {
         &self,
         policy: &SpacePolicy,
         devices: &Devices,
+        signers: &Signers,
         reports: Vec<Signed<History>>,
     ) -> BrokerResult<Comparison> {
         let inspected = self.statement(policy, devices)?;
@@ -90,9 +106,22 @@ impl Proposal {
         if reports.len() != required {
             return Err(denied());
         }
-        // A second move needs the independently held earlier signer intervals.
-        if BrokerId::from_key(&rule.origin) != self.previous {
-            return Err(crate::BrokerError::refused(Outcome::CapabilityAbsent));
+        if BrokerId::from_key(&signers.current) != self.previous
+            || signers
+                .previous
+                .first()
+                .map_or(signers.current, |(_, key)| *key)
+                != rule.origin
+            || signers
+                .previous
+                .iter()
+                .any(|(_, key)| *key == self.successor)
+            || !signers
+                .previous
+                .windows(2)
+                .all(|pair| pair[0].0 <= pair[1].0)
+        {
+            return Err(fenced());
         }
         let mut voters = BTreeSet::new();
         let mut ordered = BTreeMap::new();
@@ -101,7 +130,7 @@ impl Proposal {
         let mut settings = None;
         let mut through = Seq(MAX_ITEMS as u64);
         let mut end = inspected.anchor.seq;
-        let mut start = Seq(1);
+        let mut start = signers.previous.last().map_or(Seq(1), |(end, _)| *end);
         let mut fork = None;
         let mut different = None;
         for signed in reports {
@@ -154,7 +183,7 @@ impl Proposal {
                 }
             }
             for annotation in &history.records {
-                let at = annotation.verify(&rule.origin)?;
+                let at = annotation.verify(&signers.key(annotation.statement.seq))?;
                 if at.space != self.space
                     || at.seq != expected
                     || at.seq.0 == 0
@@ -177,8 +206,8 @@ impl Proposal {
             through = through.min(last);
             end = end.max(last);
             if let Some((first, second)) = &history.conflict {
-                let a = first.verify(&rule.origin)?;
-                let b = second.verify(&rule.origin)?;
+                let a = first.verify(&signers.key(first.statement.seq))?;
+                let b = second.verify(&signers.key(second.statement.seq))?;
                 if a.space != self.space
                     || b.space != self.space
                     || a.seq.0 == 0
@@ -225,6 +254,7 @@ impl Proposal {
             return Err(crate::BrokerError::refused(Outcome::CasConflict));
         }
         Ok(Comparison {
+            intervals: tagged_digest("ratatoskr.succession.intervals/1", signers)?,
             reports: ordered,
             through,
             end,
@@ -240,6 +270,7 @@ impl Proposal {
         &self,
         policy: &SpacePolicy,
         devices: &Devices,
+        signers: &Signers,
         ballots: &[Ballot],
     ) -> BrokerResult<Plan> {
         let first = ballots.first().ok_or_else(denied)?;
@@ -252,7 +283,7 @@ impl Proposal {
             return Err(denied());
         }
         let reports = ballots.iter().map(|b| b.report.clone()).collect();
-        let comparison = self.compare_histories(policy, devices, reports)?;
+        let comparison = self.compare_histories(policy, devices, signers, reports)?;
         let plan = comparison.plan(
             self,
             policy,
@@ -324,11 +355,18 @@ pub struct Certificate {
 }
 
 impl Certificate {
-    pub fn verify(&self, policy: &SpacePolicy, devices: &Devices) -> BrokerResult<Plan> {
+    pub fn verify(
+        &self,
+        policy: &SpacePolicy,
+        devices: &Devices,
+        signers: &Signers,
+    ) -> BrokerResult<Plan> {
         let offer = self
             .offer
             .verify(&self.offer.statement.proposal.successor)?;
-        offer.proposal.verify_fresh(policy, devices, &self.ballots)
+        offer
+            .proposal
+            .verify_fresh(policy, devices, signers, &self.ballots)
     }
 }
 

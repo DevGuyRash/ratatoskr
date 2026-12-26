@@ -775,7 +775,7 @@ pub(crate) async fn inspect<
     audit: &mut crate::audit::AuditStore,
     blobs: &crate::blob::BlobStore,
     certificate: Option<&fresh::Certificate>,
-) -> BrokerResult<(Offer, SpacePolicy, Devices)> {
+) -> BrokerResult<(Offer, SpacePolicy, Devices, fresh::Signers)> {
     check_companions(journals, space).await?;
     check_projection(&journals.primary, space, keys).await?;
     let key = keys.verifying_key();
@@ -817,6 +817,16 @@ pub(crate) async fn inspect<
         )?;
     let past = files(journals, space).await?;
     check_files(journals, space, &source, &past, audit, blobs).await?;
+    let signers = fresh::Signers {
+        current: past
+            .current
+            .unwrap_or(source.policy.succession.as_ref().ok_or_else(denied)?.origin),
+        previous: past
+            .past
+            .iter()
+            .map(|tenure| (tenure.through, tenure.key))
+            .collect(),
+    };
     let mut generations = BTreeMap::new();
     for (&device, &(principal, _)) in &source.devices {
         let mut tx = journals
@@ -836,6 +846,7 @@ pub(crate) async fn inspect<
         },
         source.policy,
         source.devices,
+        signers,
     ))
 }
 

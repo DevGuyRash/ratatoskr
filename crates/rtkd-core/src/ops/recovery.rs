@@ -660,7 +660,7 @@ fn fresh_error(error: rtk_sdk::SdkError) -> Error {
             "Approve on your own separate device. A shared shell cannot approve a takeover."
         }
         Outcome::CapabilityAbsent => {
-            "A previous move needs its earlier signing records. This recovery supports the original sequencer only."
+            "Ask the operator and the members for the original signed records of every previous move."
         }
         _ => return succession_error(error),
     };

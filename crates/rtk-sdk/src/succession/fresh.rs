@@ -9,7 +9,7 @@ use crate::{
 };
 use rtk_broker::succession::{
     Devices, HistoryGap, Offer,
-    fresh::{Ballot, Certificate, History, Plan},
+    fresh::{Ballot, Certificate, History, Plan, Signers},
 };
 use rtk_delivery::SuccessionVote;
 use rtk_proto::{CeremonyConfirmation, Signed, tagged_digest};
@@ -48,6 +48,7 @@ struct Local {
     policy: rtk_broker::SpacePolicy,
     devices: Devices,
     history: History,
+    signers: Signers,
 }
 
 fn local(ctx: &mut Ctx<'_>, signed: &Signed<Offer>) -> Result<Local> {
@@ -108,7 +109,12 @@ fn local(ctx: &mut Ctx<'_>, signed: &Signed<Offer>) -> Result<Local> {
         admission: crate::chain::admission(ctx.tx, source)?,
         conflict: proof,
     };
+    let signers = Signers {
+        current: sequencer::key(ctx, source)?,
+        previous: sequencer::intervals(&super::moves(ctx.tx, source)?).collect(),
+    };
     Ok(Local {
+        signers,
         policy,
         devices,
         history,
@@ -194,7 +200,12 @@ fn examine(ctx: &mut Ctx<'_>, review: &Review) -> Result<(Plan, Signed<History>)
     let here = local(ctx, &review.offer)?;
     let proposal = &review.offer.statement.proposal;
     let comparison = proposal
-        .compare_histories(&here.policy, &here.devices, review.reports.clone())
+        .compare_histories(
+            &here.policy,
+            &here.devices,
+            &here.signers,
+            review.reports.clone(),
+        )
         .map_err(refused)?;
     let own = comparison
         .reports
@@ -224,7 +235,7 @@ fn examine(ctx: &mut Ctx<'_>, review: &Review) -> Result<(Plan, Signed<History>)
 fn checked(ctx: &mut Ctx<'_>, certificate: &Certificate) -> Result<Plan> {
     let here = local(ctx, &certificate.offer)?;
     let plan = certificate
-        .verify(&here.policy, &here.devices)
+        .verify(&here.policy, &here.devices, &here.signers)
         .map_err(refused)?;
     let source = plan.statement.space;
     let at = plan.statement.anchor.seq;
@@ -571,10 +582,15 @@ impl Endpoint {
             agreements.sort_by_key(|a| a.statement.principal);
             let key = plan.destination.as_bytes();
             if let Some(prior) = ctx.tx.get::<Archive>(ARCHIVE, key)? {
-                if prior.agreements != agreements || checked(ctx, &prior.certificate)? != plan {
+                if checked(ctx, &prior.certificate)? != plan {
                     return Err(Outcome::CasConflict.into());
                 }
-                return Ok(plan);
+                if prior.agreements == agreements {
+                    return Ok(plan);
+                }
+                // The group and checkpoint cannot change. A participant
+                // delayed past expiry can bring a renewed set of consents.
+                // Check every signature again before replacing the set.
             }
             verify_agreements(ctx, &plan, &agreements)?;
             ctx.tx.put(
