@@ -178,6 +178,13 @@ pub enum AuthorityEvent {
         #[serde(with = "serde_bytes")]
         record: Vec<u8>,
     },
+    /// A recipient's signed deletion claim (§8.1, §9.2). The burn feed
+    /// projects only a chain position for this sender-specific report.
+    DeletionClaim {
+        space: SpaceId,
+        sender: DeviceId,
+        receipt: Box<crate::Signed<crate::Receipt>>,
+    },
     /// A burn: the burn-feed entry.
     Burn(BurnNotice),
     /// Principal-local consumption before a counted dispatch (§8.4).
@@ -320,6 +327,7 @@ impl AuthorityEvent {
             | AuthorityEvent::ControllerVeto(_)
             | AuthorityEvent::IdentityRecord { .. } => AuthorityCategory::ControllerSet,
             AuthorityEvent::Burn(_)
+            | AuthorityEvent::DeletionClaim { .. }
             | AuthorityEvent::ViewConsumed { .. }
             | AuthorityEvent::SpaceClosed { .. } => AuthorityCategory::Burn,
             AuthorityEvent::DeviceRemoval { .. }
@@ -343,7 +351,8 @@ impl AuthorityEvent {
     /// The journal scope whose sequencer owns the event.
     pub fn scope(&self) -> Scope {
         match self {
-            AuthorityEvent::ViewConsumed { space, .. }
+            AuthorityEvent::DeletionClaim { space, .. }
+            | AuthorityEvent::ViewConsumed { space, .. }
             | AuthorityEvent::SpaceClosed { space, .. }
             | AuthorityEvent::RequestForceClose { space, .. } => Scope::Space(*space),
             AuthorityEvent::Revocation { target, .. } => match target {

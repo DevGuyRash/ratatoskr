@@ -35254,6 +35254,16 @@
             ],
             "description": "The ping registrant's latest broker-signed sink acceptance (§9.2)."
           },
+          "last_ping_possible_duplicates": {
+            "description": "Earlier attempts that may also have reached the sink, from this receipt.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "registration": {
             "$ref": "#/components/schemas/RegistrationId"
           },

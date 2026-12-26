@@ -1449,6 +1449,7 @@ async fn silent_report_reads_release_the_window_for_another_space() {
     a.wait_accepted(id, WAIT).await.unwrap();
     let message = ep.sent_ref(id).await.unwrap();
     assert!(broker.kept_reads(space).is_empty());
+    broker.lose_reports(space, 7);
     broker.keep_denial(rtk_proto::Denial {
         message,
         outcome: Outcome::PolicyDenied,
@@ -1458,8 +1459,15 @@ async fn silent_report_reads_release_the_window_for_another_space() {
         ep.denial(message).await.unwrap() == Some(Outcome::PolicyDenied)
     })
     .await;
-    eventually(ep, || async { broker.kept_reads(space) == [0, 1] }).await;
+    eventually(ep, || async { broker.kept_reads(space) == [0, 8] }).await;
     assert_eq!(broker.readers(space), 1);
+    assert_eq!(
+        ep.message_trace(message)
+            .await
+            .unwrap()
+            .reports_missing_through,
+        Some(7)
+    );
     a.close().await;
 }
 

@@ -4851,10 +4851,41 @@ where
         if receipts.iter().any(|signed| matches!(signed.statement.subject(), ReceiptSubject::Message(reference) if reference.seq >= state.next_seq)) {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
+        // The signature and message binding have to survive primary loss.
+        // Resolve the original sender before relinquishing the writer, then
+        // apply each deletion claim only via the journal (also on retry).
+        let mut claims = Vec::new();
+        for signed in &receipts {
+            if signed.statement.kind() == ReceiptKind::Burned
+                && let ReceiptSubject::Message(target) = signed.statement.subject()
+                && let Some(sender) = crate::reports::sender(&mut txn, target, true).await?
+            {
+                claims.push((sender, signed.clone()));
+            }
+        }
+        if !claims.is_empty() {
+            drop(txn);
+            for (sender, signed) in &claims {
+                let event = rtk_proto::AuthorityEvent::DeletionClaim {
+                    space,
+                    sender: *sender,
+                    receipt: Box::new(signed.clone()),
+                };
+                self.shared
+                    .journals
+                    .commit_authority(lease, &event, |_| Box::pin(async { Ok(()) }))
+                    .await?;
+            }
+            txn = self.begin(lease).await?;
+            state = self.sync(&mut txn).await?;
+        }
         let mut delivered_through: Option<Seq> = None;
         let mut acknowledged = false;
         let mut reported: BTreeMap<DeviceId, Vec<Report>> = BTreeMap::new();
         for signed in &receipts {
+            if signed.statement.kind() == ReceiptKind::Burned {
+                continue;
+            }
             if let ReceiptSubject::Message(reference) = signed.statement.subject()
                 && let Some(sender) = crate::reports::sender(&mut txn, reference, true).await?
             {
@@ -4962,6 +4993,9 @@ where
             self.state = state;
             self.retention_next = Some(now);
         }
+        for (sender, receipt) in claims {
+            reported.entry(sender).or_default().push(receipt.into());
+        }
         for (sender, reports) in reported {
             for report in reports {
                 if let Report::Receipt(receipt) = report {
@@ -5006,9 +5040,11 @@ where
         let lease = self.writable().await?;
         let mut txn = self.begin(lease).await?;
         self.sync(&mut txn).await?;
-        let (reports, through) = crate::reports::read(&mut txn, caller.device, taken).await?;
+        let (reports, through, lost_through) =
+            crate::reports::read(&mut txn, caller.device, taken).await?;
         txn.commit().await?;
         Ok(crate::wire::KeptReports {
+            lost_through,
             space: self.space,
             reports,
             through,

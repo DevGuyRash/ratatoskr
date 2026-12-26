@@ -15,6 +15,7 @@ use rtk_proto::{BurnRequest, Cursor, Frame, SendAccepted, SessionResume, Signed}
 use rtk_types::{DurationMs, Generation, MessageRef, Outcome, Seq};
 
 on_both! {
+    a_sender_learns_when_the_report_limit_was_exceeded => report_limit;
     ceiling_reports_survive_restart_and_distinguish_signed_observations => expiry_reports;
     a_floor_in_force_before_publication_survives_restart => pending_floor;
     sender_heads_recover_after_upgrade => sender_upgrade;
@@ -605,6 +606,60 @@ async fn removed_before_many(env: Env) {
     broker.stop().await;
 }
 
+/// A sender still gets every retained report. A gap is distinct from an ACK.
+async fn report_limit(env: Env) {
+    use rtk_broker::wire::{KeptReports, ReportsRead};
+    use rtk_proto::{Issuer, Receipt, ReceiptKind, ReceiptSubject, Receipts};
+    let broker = env.start(Start::default()).await;
+    let (author, reader) = (env.org.identity(), env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &author).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &reader).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let message = send_text(&mut alice, space, 1, b"reported")
+        .await
+        .annotation
+        .statement
+        .message_ref();
+    alice.close().await;
+    let start = now();
+    for offset in (0..8193_u64).step_by(128) {
+        let receipts = (offset..(offset + 128).min(8193))
+            .map(|i| {
+                Signed::sign(
+                    Receipt::new(
+                        ReceiptKind::Validated,
+                        ReceiptSubject::Message(message),
+                        Issuer::Device(reader.device),
+                        start.saturating_add(DurationMs::from_millis(i)),
+                    )
+                    .unwrap(),
+                    &reader.key,
+                )
+                .unwrap()
+            })
+            .collect();
+        open_or_refusal::<Accepted>(&bob.call(&Receipts { receipts }).await).unwrap();
+    }
+    let mut alice = Client::connect(broker.addr, &env.ca, &author).await;
+    let mut taken = 0;
+    let mut count = 0;
+    loop {
+        let page: KeptReports =
+            open_or_refusal(&alice.call(&ReportsRead { space, taken }).await).unwrap();
+        assert_eq!(page.lost_through, Some(1));
+        if page.reports.is_empty() {
+            break;
+        }
+        count += page.reports.len();
+        assert_eq!(page.through, count as u64 + 1);
+        taken = page.through;
+    }
+    assert_eq!(count, 8192);
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+}
+
 /// Alice sends and goes away. Bob acknowledges one message and refuses the other. The broker
 /// restarts, and Alice reads both reports when she is back, again until she says that she has them.
 async fn reports_while_away(env: Env) {
@@ -662,6 +717,7 @@ async fn reports_while_away(env: Env) {
     for _ in 0..2 {
         let page = alice.call(&ReportsRead { space, taken: 0 }).await;
         let page: KeptReports = open_or_refusal(&page).unwrap();
+        assert_eq!(page.lost_through, None);
         assert_eq!(page.reports, kept);
         through = page.through;
     }
@@ -4068,6 +4124,37 @@ async fn expiry_reports(env: Env) {
             ),
             (messages[2].seq, vec![]),
         ])
+    );
+    // Drain the primary copy, then rebuild from the authority journal.
+    let empty: KeptReports = open_or_refusal(
+        &alice
+            .call(&ReportsRead {
+                space,
+                taken: page.through,
+            })
+            .await,
+    )
+    .unwrap();
+    assert!(empty.reports.is_empty());
+    alice.close().await;
+    broker.stop().await;
+    let scope = SqlParam::Bytes(rtk_codec::to_vec(&rtk_proto::Scope::Space(space)).unwrap());
+    for sql in [
+        "DELETE FROM journal_state WHERE kind='authority' AND scope=$1",
+        "DELETE FROM journal_progress WHERE kind='authority' AND scope=$1",
+    ] {
+        env.execute(Db::Primary, sql, std::slice::from_ref(&scope))
+            .await;
+    }
+    let broker = env.start(options()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &author).await;
+    let replay: KeptReports =
+        open_or_refusal(&alice.call(&ReportsRead { space, taken: 0 }).await).unwrap();
+    assert_eq!(replay.reports.len(), 4);
+    assert!(
+        replay
+            .reports
+            .contains(&Report::Receipt(signed(1, ReceiptKind::Burned)))
     );
     alice.close().await;
     broker.stop().await;

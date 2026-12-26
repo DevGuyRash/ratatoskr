@@ -913,13 +913,9 @@ async fn ping() {
         r.view(view.registration).await.last_ping_delivery.is_some()
     })
     .await;
-    let claim = r
-        .view(view.registration)
-        .await
-        .last_ping_delivery
-        .unwrap()
-        .decode()
-        .unwrap();
+    let inspected = r.view(view.registration).await;
+    assert_eq!(inspected.last_ping_possible_duplicates, Some(1));
+    let claim = inspected.last_ping_delivery.unwrap().decode().unwrap();
     let receipt = claim
         .verify(&r.base.world.pki.broker.verifying_key())
         .unwrap();
@@ -931,6 +927,7 @@ async fn ping() {
     assert_eq!(
         receipt.subject(),
         &rtk_proto::ReceiptSubject::Ping {
+            possible_duplicates: Some(1),
             registration: view.registration,
             event: header(&seen[1], "webhook-id").to_owned()
         }

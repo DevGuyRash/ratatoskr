@@ -30,6 +30,8 @@ What encrypts the server’s metadata on disk? Add `--at-rest-encryption 'LUKS2'
 
 The signed audit records a device’s first publication under the transparency log’s scope and a recovery by code under the principal’s scope when the identity service accepts the recovery record. A recovery can still be contested. A sender reports grant issuance and declassification on the authenticated submission of the signed grant control or the weaker destination copy. The broker records this report on acceptance with the message reference, device and time. It learns neither the granted rights nor the selected sources from that report. Members verify the sealed decision. A broker cannot independently verify the contents of a sealed message or detect a sender that omits a report.
 
+Each space keeps the latest 8,192 unacknowledged receipts and denials for each sending device. The device reads pages of 128 and acknowledges each page after storing it. If older reports were evicted, `rtk explain message` warns the sender about the gap for that space. It cannot identify which messages lost reports. Both signed deletion claims survive replay of the complete authority journal. Ping inspection gives the latest signed acceptance and `last_ping_possible_duplicates`, the number of earlier attempts of that event which may also have reached the sink. A missing count means the receipt predates counting or there is no receipt.
+
 `init` makes everything and starts nothing. It prints the fingerprint of the connection file, which you need below. Then let systemd run the server. Put this in `/etc/systemd/system/ratatoskr.service`:
 
 ```ini

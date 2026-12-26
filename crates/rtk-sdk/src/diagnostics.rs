@@ -10,6 +10,8 @@ pub struct RoleObservation {
 }
 
 pub struct MessageTrace {
+    /// This sender's space-wide report history has a gap through this position.
+    pub reports_missing_through: Option<u64>,
     pub roles: Option<Vec<RoleObservation>>,
     pub entry: HistoryEntry,
     pub generation: Generation,
@@ -437,6 +439,12 @@ impl Endpoint {
                 })
                 .transpose()?;
             let trace = MessageTrace {
+                reports_missing_through: if own {
+                    ctx.tx
+                        .get(crate::client::REPORT_GAP, reference.space.as_bytes())?
+                } else {
+                    None
+                },
                 roles,
                 wake_outcome: if own {
                     crate::outbox::wake_outcome(

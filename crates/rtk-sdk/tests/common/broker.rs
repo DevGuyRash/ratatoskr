@@ -94,7 +94,8 @@ struct Told {
     kept_reads: Vec<u64>,
     kept_probe: Option<OverloadProbe<u64>>,
     silent_kept: bool,
-    kept_denial: Option<Denial>,
+    lost_through: Option<u64>,
+    kept_denials: Vec<Denial>,
     silent_reads: bool,
     report_probe: Option<(DeviceId, Seq, OverloadProbe<()>)>,
     read_probe: Option<OverloadProbe<rtk_proto::CursorRead>>,
@@ -1074,6 +1075,16 @@ where
             .silent_kept = true;
     }
 
+    pub fn lose_reports(&self, space: SpaceId, through: u64) {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .lost_through = Some(through);
+    }
+
     pub fn keep_denial(&self, denial: Denial) {
         let space = denial.message.space;
         self.inner
@@ -1082,7 +1093,8 @@ where
             .unwrap()
             .entry(space)
             .or_default()
-            .kept_denial = Some(denial);
+            .kept_denials
+            .push(denial);
     }
 
     pub fn kept_reads(&self, space: SpaceId) -> Vec<u64> {
@@ -1881,17 +1893,18 @@ where
                 return None;
             }
             let reports: Vec<_> = state
-                .kept_denial
-                .clone()
+                .kept_denials
+                .iter()
                 .filter(|_| taken == 0)
+                .cloned()
                 .map(Report::Denial)
-                .into_iter()
                 .collect();
-            let through = taken + reports.len() as u64;
+            let through = taken.max(state.lost_through.unwrap_or_default()) + reports.len() as u64;
             return Some(vec![
                 Frame::wrap(
                     frame.corr,
                     &KeptReports {
+                        lost_through: state.lost_through,
                         space,
                         reports,
                         through,

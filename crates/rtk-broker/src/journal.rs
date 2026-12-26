@@ -1823,6 +1823,28 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 let (_, key) = revocation_state(target);
                 tx.put(key, store_encode(at)?).await
             }
+            AuthorityEvent::DeletionClaim {
+                sender,
+                receipt,
+                space,
+            } => {
+                if entry.scope() != Scope::Space(*space)
+                    || receipt.statement.kind() != rtk_proto::ReceiptKind::Burned
+                    || !matches!(receipt.statement.issuer(), rtk_proto::Issuer::Device(_))
+                    || !matches!(receipt.statement.subject(), rtk_proto::ReceiptSubject::Message(r) if r.space == *space)
+                {
+                    return Err(StoreError::Refused(Outcome::Malformed));
+                }
+                let digest = rtk_proto::tagged_digest("ratatoskr.broker.receipt", receipt.as_ref())
+                    .map_err(store_invalid)?;
+                tx.put_sequenced(
+                    StateTable::Receipts,
+                    rtk_proto::DedupKey(digest),
+                    store_encode(receipt.as_ref())?,
+                )
+                .await?;
+                crate::reports::keep_burn(tx, *sender, receipt).await
+            }
             AuthorityEvent::ViewConsumed { space, counter } => {
                 crate::read_claim::apply(tx, *space, counter).await
             }
