@@ -565,13 +565,20 @@ impl EndpointRuntime {
             (None, None) => None,
         };
         if let Some(reissued) = &reissued
-            && endpoint.identity().await.is_ok()
+            && let Ok(held) = endpoint.identity().await
         {
+            let who_principal = held.credential.statement.principal_id;
             match crate::founded_root::take_on(&endpoint, reissued).await {
                 Ok(()) => crate::org_root::taken_on(state_dir)?,
-                Err(error) => {
+                Err(error)
+                    if error.outcome() == Outcome::NotAdmitted
+                        && !reissued.credentials.iter().any(|credential| {
+                            credential.statement.principal_id == who_principal
+                        }) =>
+                {
                     tracing::warn!(target: "rtk_service", %error, "the org's replaced root names no credential for this device");
                 }
+                Err(error) => return Err(error),
             }
         }
         let partners = crate::partners::installed(state_dir);

@@ -149,7 +149,17 @@ pub async fn certify(state: &Path, keys: Vec<VerifyingKey>, threshold: Option<u8
 }
 
 fn commit(state: &Path, pin: &Reissue) -> Result<()> {
-    org_root::write(&state.join(FILE), &rtk_codec::to_vec(pin).map_err(domain)?)
+    pin.check()?;
+    let bytes = rtk_codec::to_vec(pin).map_err(domain)?;
+    // Never publish a replacement that the next start or the repin command cannot read.
+    let _: Reissue = rtk_codec::from_slice(&bytes).map_err(domain)?;
+    if org_root::text(pin)?.len() + 1 > org_root::MAX_TEXT {
+        return Err(Error::refused(
+            Outcome::Overloaded,
+            "the complete organization pin exceeds the input limit",
+        ));
+    }
+    org_root::write(&state.join(FILE), &bytes)
 }
 
 // A proposed key must survive reopening the current installation to collect signatures.
@@ -461,7 +471,32 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
     let namespace = named
         .map(|held| sign_domain(present.org, generation, &held.statement.domain, &root))
         .transpose()?;
+    let old = endpoint.org_root(present.org).await.map_err(domain)?;
+    let decisions: Vec<_> = records
+        .decisions
+        .iter()
+        .map(|decision| {
+            let kind = match &decision.record {
+                rtk_identity::IdentityRecord::AuthorityVeto { .. } => "authority-veto",
+                rtk_identity::IdentityRecord::Recovery { announcement, .. }
+                    if announcement.statement.kind
+                        == rtk_identity::RecoveryEventKind::IdentityReissued =>
+                {
+                    "identity-reissued"
+                }
+                _ => "controller-set-reestablished",
+            };
+            serde_json::json!({"principal": decision.at.principal, "position":decision.at.position,
+            "kind":kind, "sequenced_at":decision.at.sequenced_at.rfc3339(),
+            "in_compromise_window":old.statement_is_suspect(decision.at.sequenced_at)})
+        })
+        .collect();
     let reissue = Reissue {
+        decisions: records
+            .decisions
+            .into_iter()
+            .map(|decision| decision.reissue(&authority, &certificate).map_err(domain))
+            .collect::<Result<_>>()?,
         anchor: TrustAnchor {
             org: present.org,
             root: root.verifying_key(),
@@ -482,6 +517,9 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
     };
     org_root::print(&serde_json::json!({
         "members": members,
+        "decisions": decisions,
+        "unverified_decisions": records.unverified,
+        "device_removals": reissue.expulsions.iter().filter(|word|word.statement.device.is_some()).collect::<Vec<_>>(),
         "left_out": outside,
         "expelled": expelled,
         "check": "Read the list. Everyone under `members` stays in the org. If you do not know one of them, stop here and run this again with `--without <principal>`: a thief who used your daemon can have enrolled somebody. Everyone under `left_out` is out, and so is anybody else the key transparency log names. Whoever you named with `--without` also leaves every space for good and would need a new identity to come back. Everyone under `expelled` was expelled before and stays out. If you did not expel one of them, a thief did: that cannot be taken back, so enroll them again as somebody new.",
@@ -490,16 +528,26 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
     org_root::confirmed(
         &mut input,
         format!(
-            "Give org {} a new root and a new authority key.\nOld root: {}\nNew root: {}\n{} members stay, {} are left out, {} stay expelled.{leaving}\nNobody else follows this by themselves: each member and broker pins it by hand, and is cut off until then.",
+            "Give org {} a new root and a new authority key.\nOld root: {}\nNew root: {}\n{} members stay, {} are left out, {} stay expelled.{leaving}\nRetain {} journal decisions at their original positions. Exclude {} unverifiable decisions listed above. Check them and the listed removals before confirming. Unredeemed tickets expire.\nNobody else follows this by themselves: each member and broker pins it by hand, and is cut off until then.",
             present.org,
             org_root::fingerprint(&present.root),
             org_root::fingerprint(&reissue.anchor.root),
             reissue.credentials.len(),
             outside.len(),
             expelled.len(),
+            decisions.len(),
+            records.unverified.len(),
         ),
     )
     .await?;
+    let suspect = records.unverified.len()
+        + decisions
+            .iter()
+            .filter(|value| value["in_compromise_window"] == true)
+            .count();
+    if suspect > 0 {
+        org_root::confirmed(&mut input, format!("Review the {suspect} flagged decisions. Keep signed decisions in the declared compromise window and leave unverifiable ones out. This can affect objections and controller rights. Stop if this is not the history you recognize.")).await?;
+    }
     let keys = runtime.identity_keys()?;
     for (name, key) in [(NEXT_ROOT, &root), (NEXT_AUTHORITY, &authority)] {
         keys.put_signing_key(name, key).map_err(domain)?;
@@ -507,8 +555,28 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
     rtk_env::failpoint!("org-root.replace.before_commit")
         .map_err(|_| Error::refused(Outcome::Failed, "stopped before the new root was named"))?;
     commit(state, &reissue)?;
+    rtk_env::failpoint!("org-root.replace.after_commit").map_err(|_| {
+        Error::refused(
+            Outcome::Failed,
+            "replacement committed, use --resume for the pin",
+        )
+    })?;
+    result(&reissue)
+}
+
+/// Finish key installation and return the exact committed pin, even after a restart.
+pub async fn resume(state: &Path) -> Result<()> {
+    let (_runtime, _, _) = founder(state).await?;
+    let pin = replacement(state)?
+        .filter(|pin| !pin.credentials.is_empty())
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "no committed root replacement"))?;
+    pin.check()?;
+    result(&pin)
+}
+
+fn result(reissue: &Reissue) -> Result<()> {
     org_root::print(&serde_json::json!({
-        "pin": org_root::text(&reissue)?,
+        "pin": org_root::text(reissue)?,
         "fingerprint": reissue.fingerprint()?,
         "member_steps": MEMBER_STEPS,
         "steps": "1. Start this daemon: it takes the new keys into use. 2. Give every member the `pin` text by any channel, and the fingerprint in person or by phone. 3. If your broker is not this daemon's own, its operator runs `rtkd org-root install --anchor <file>` with this text and restarts it. 4. The thief also has this device's own keys: run `rtk device rotate` and `rtk custodian rotate` here, and replace every credential for another service that this machine held.",
@@ -543,10 +611,11 @@ pub(crate) async fn take_on(endpoint: &rtk_sdk::Endpoint, reissue: &Reissue) -> 
         return Ok(());
     }
     endpoint
-        .take_on_reissued(
+        .take_on_reissued_with_decisions(
             reissue.authority()?.clone(),
             reissue.credentials.clone(),
             reissue.expulsions.clone(),
+            reissue.decisions.clone(),
         )
         .await
         .map_err(domain)

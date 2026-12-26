@@ -2,6 +2,8 @@
 //! (PRD §18.6, §4.1), with the shipped programs alone: `rtkd org-root` on the operator's stopped
 //! daemon, `rtk org-root` on the running one, and `rtkd org-root repin` at each member.
 #![cfg(unix)]
+#[path = "../../rtk-broker/tests/common/mod.rs"]
+mod common;
 mod support;
 
 use rtk_api::{dto::UpRequest, ops};
@@ -500,4 +502,206 @@ async fn the_founder_needs_the_pinned_signers_to_rotate() {
     assert_ne!(after["root"], before["root"]);
     assert_eq!(after["signer_threshold"], 2);
     drop(founder);
+}
+
+/// The shipped broker with independent primary and journal stores. Bootstrap
+/// the founder only once. Every restart has to read the same journals.
+struct Site {
+    config: std::path::PathBuf,
+    directory: std::path::PathBuf,
+    endpoint: String,
+}
+impl Site {
+    fn new(env: &common::Env, operator: &Daemon) -> Self {
+        let directory = env.path("broker");
+        let key = rtk_sdk::local_broker::key(&directory).unwrap();
+        let bootstrap = operator.public_bootstrap();
+        let identity = bootstrap.identity;
+        let entry = rtk_kt::KtEntry {
+            principal: identity.credential.statement.principal_id,
+            devices: vec![identity.certificate.statement],
+            custodian_keys: vec![],
+            controller_set: identity.credential.statement.controller_set.clone(),
+            credentials: vec![identity.credential.statement],
+            attributes: vec![],
+        };
+        std::fs::write(
+            directory.join("kt-bootstrap-founder.rce"),
+            rtk_codec::to_vec(&entry).unwrap(),
+        )
+        .unwrap();
+        let config = common::write_config_for(
+            env,
+            &directory,
+            &common::Stores::main(env),
+            &[&bootstrap.anchor],
+            "",
+        );
+        let address = format!("127.0.0.1:{}", rtk_testkit::free_port());
+        let endpoint = format!("wss://{address}/v1/ws");
+        let mut settings: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        settings["server"]["listen"] = address.into();
+        settings["state"]
+            .as_table_mut()
+            .unwrap()
+            .insert("member_operated_log".into(), true.into());
+        std::fs::write(&config, toml::to_string(&settings).unwrap()).unwrap();
+        operator.provision_remote(&rtkd_core::endpoint::RemoteBrokerProvision {
+            endpoint: endpoint.clone(),
+            broker: key,
+            anchor: bootstrap.anchor,
+            ca: env.ca.cert_der().to_vec(),
+            addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        });
+        std::fs::write(
+            operator.state.path().join("kt-trust.rce"),
+            rtk_codec::to_vec(&rtk_sdk::local_broker::kt_trust(&directory).unwrap()).unwrap(),
+        )
+        .unwrap();
+        Self {
+            config,
+            directory,
+            endpoint,
+        }
+    }
+
+    async fn start(&self) -> support::Process {
+        let (process, _, mode) =
+            support::Process::broker(&self.config, &self.directory.join("captures"), None, false)
+                .await;
+        assert_eq!(mode, "Serving");
+        let mut settings: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&self.config).unwrap()).unwrap();
+        settings["state"]
+            .as_table_mut()
+            .unwrap()
+            .remove("bootstrap_kt");
+        std::fs::write(&self.config, toml::to_string(&settings).unwrap()).unwrap();
+        process
+    }
+
+    async fn attach(&self, operator: &mut Daemon) {
+        operator.restart().await;
+        done(operator, &["up", "--broker", &self.endpoint]).await;
+    }
+}
+
+on_both! {
+    an_authority_objection_survives_an_interrupted_replacement => objection;
+}
+
+/// §12.9. The single controller proposes and the identity authority objects.
+/// Replaying after a change of both keys must still show no pending change.
+async fn objection(env: common::Env) {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::{ControllerSetChange as Change, KeyMaterial};
+    let mut operator = Daemon::start_person().await;
+    let principal = operator
+        .public_bootstrap()
+        .identity
+        .credential
+        .statement
+        .principal_id;
+    let rtkd = operator.executable().to_owned();
+    let state = operator.state.path().to_str().unwrap().to_owned();
+    drop(operator.process.take());
+    // Sign the three CLI inputs with the two keys of this disposable test founder.
+    let [working, recovery] = {
+        let directory = operator.state.path().join("endpoint");
+        let machine = rtk_crypto::MachineId::detect().unwrap();
+        let unlock =
+            rtk_crypto::MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
+        let keys = rtk_crypto::FileKeyStore::open(
+            &directory.join("keys.rce"),
+            rtk_crypto::Unlock::MachineKey(&unlock),
+            &machine,
+        )
+        .unwrap();
+        ["daemon-working-controller", "daemon-recovery-controller"]
+            .map(|name| keys.signing_key(name).unwrap().unwrap())
+    };
+    let site = Site::new(&env, &operator);
+    let broker = site.start().await;
+    site.attach(&mut operator).await;
+    let removed = KeyMaterial::Ed25519(recovery.verifying_key()).id().unwrap();
+    let other =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Controller);
+    for (base_version, change) in [
+        (
+            1,
+            Change::SetThresholds {
+                use_threshold: 1,
+                change_threshold: 1,
+            },
+        ),
+        (2, Change::RemoveKey(removed)),
+        (
+            3,
+            Change::AddKey(KeyMaterial::Ed25519(other.verifying_key())),
+        ),
+    ] {
+        let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+        let keys = [&working, &recovery];
+        let signed = rtk_proto::SignedControllerStatement::sign_ed25519(
+            rtk_proto::ControllerStatement {
+                principal,
+                signed_at: now,
+                body: rtk_proto::ControllerStatementBody::ControllerChange {
+                    base_version,
+                    change,
+                    proposed_at: now,
+                },
+            },
+            &keys[..if base_version == 3 { 1 } else { 2 }],
+        )
+        .unwrap();
+        let args = json!({"statement":rtk_api::dto::Rce::new(&signed).unwrap()}).to_string();
+        let result = reply(&operator, &["controller", "change", "--args", &args]).await;
+        assert_eq!(result["outcome"], "durably-queued", "{result}");
+    }
+    let args = json!({"principal":principal}).to_string();
+    let get = ["controller", "get", "--args", &args];
+    let pending = done(&operator, &get).await;
+    assert_eq!(pending["pending"].as_array().unwrap().len(), 1);
+    let veto = json!({"new_device":false,"display_name":"","link":{
+        "step":"authority-veto","principal":principal,"proposal":pending["pending"][0]
+    }})
+    .to_string();
+    done(&operator, &["enroll", "--args", &veto]).await;
+    assert_eq!(done(&operator, &get).await["pending"], json!([]));
+    drop(operator.process.take());
+    drop(broker);
+    let args = ["replace", "--state-dir", &state];
+    let (printed, failed) = watched(
+        &rtkd,
+        &args,
+        None,
+        true,
+        Some("org-root.replace.after_commit=crash"),
+    );
+    assert!(failed.is_some());
+    assert_eq!(printed[0]["decisions"][0]["kind"], "authority-veto");
+    let resume = ["replace", "--state-dir", &state, "--resume"];
+    let pin = step(&rtkd, &resume, None, false, None).unwrap();
+    assert_eq!(step(&rtkd, &resume, None, false, None).unwrap(), pin);
+    step(
+        &rtkd,
+        &[
+            "install",
+            "--anchor",
+            site.directory.join("org.rce").to_str().unwrap(),
+        ],
+        Some(&pin[0].to_string()),
+        true,
+        None,
+    )
+    .unwrap();
+    let _broker = site.start().await;
+    site.attach(&mut operator).await;
+    let root = done(&operator, &["org-root", "get"]).await;
+    assert_eq!(root["generation"], 1);
+    let after = done(&operator, &get).await;
+    assert_eq!(after["pending"], json!([]));
+    assert_eq!(after["controller_set"], pending["controller_set"]);
 }

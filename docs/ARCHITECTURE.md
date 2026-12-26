@@ -147,6 +147,8 @@ After founding with `rtk up` or `rtkd server init`, stop the founder. Use its st
 
 Run `rtkd org-root rotate --state-dir STATE` on the stopped founder. The same signer and threshold flags can select the next set. Pass the rotation line through `rtkd org-root sign --key-dir KEYS` on each required signer's machine. Feed the completed rotation line to `rtkd org-root install --state-dir STATE` and restart the founder. The current threshold governs this change. A compromised root always requires replacement and independent fingerprint comparison.
 
+For a compromised installation, `rtkd org-root replace --state-dir STATE` lists members, exclusions, removals and earlier authority decisions for review. The replacement signs the same objections, reissuances and controller reestablishments again. They count only with the original journal receipts, at the original times and positions. The fingerprint covers the whole replacement inventory. Members must compare it independently before repinning. If interrupted after commit, `rtkd org-root replace --state-dir STATE --resume` returns the committed pin again. Before commit the old installation remains in force.
+
 ### Separately hosted identity authority (§4.2, §4.7, §13.9)
 
 For this deployment, create an operator key with `rtkd org-root operator-key --key-dir KEYS`. Include its public `key` in `operators` when certifying the organization. Keep the operator directory separate from the offline root. The local commands below use the authority daemon's default socket and require it to run with `--share-token`. The service checks the signed operator command as well.

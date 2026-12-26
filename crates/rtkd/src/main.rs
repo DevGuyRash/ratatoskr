@@ -318,6 +318,9 @@ enum OrgRootStep {
         /// every space for good, and would need a new identity to come back.
         #[arg(long, requires = "state_dir")]
         without: Vec<rtk_types::PrincipalId>,
+        /// Recover the committed replacement pin without making another root.
+        #[arg(long, requires = "state_dir", conflicts_with = "without")]
+        resume: bool,
         #[command(flatten)]
         signers: NextSigners,
     },
@@ -1125,7 +1128,9 @@ fn execute(cli: Cli) -> Result<()> {
                     state_dir,
                     without,
                     signers,
+                    resume,
                 } => match (new_key_dir, state_dir) {
+                    (_, Some(state)) if resume => rtkd_core::founded_root::resume(&state).await,
                     (Some(keys), _) => {
                         org_root::replace(&keys, signers.keys()?, signers.threshold).await
                     }

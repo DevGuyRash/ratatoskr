@@ -42,7 +42,7 @@ use std::path::Path;
 
 const ROOT: &str = "org-root";
 const SIGNER: &str = "org-signer";
-const MAX_TEXT: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_TEXT: usize = 2 * 1024 * 1024;
 /// How long an online authority certificate lasts. [`renew`] extends it under the same root, and a
 /// rotation or replacement of the root does as well.
 const AUTHORITY_LIFETIME: DurationMs = DurationMs::from_days(365);
@@ -89,22 +89,24 @@ pub struct Reissue {
     /// Rotations for members still on an earlier pin since the last replacement.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rotations: Vec<OrgRootStatement>,
+    /// New signatures for decisions whose original broker receipts remain authoritative.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<rtk_sdk::CarriedDecision>,
     /// The expulsions the org signed before, signed with the new key as well (§4.7): the members
     /// have no other word on which they keep whoever was expelled out.
     pub expulsions: Vec<Signed<rtk_identity::Expulsion>>,
 }
 
 impl Reissue {
-    /// What a person compares: all of the anchor, so that nothing of it can be changed on its way.
-    /// The credentials are signed by the authority the anchor certifies.
+    /// Bind the entire inventory so a pin cannot silently lose a veto or removal.
     pub(crate) fn fingerprint(&self) -> Result<String> {
-        let digest = rtk_proto::tagged_digest("ratatoskr.daemon.org-anchor", &self.anchor)
-            .map_err(domain)?;
+        let digest =
+            rtk_proto::tagged_digest("ratatoskr.daemon.org-reissue", self).map_err(domain)?;
         Ok(grouped(&digest))
     }
 
     /// Refuse a text whose parts do not belong together.
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         let refused = |_| Error::refused(Outcome::SignatureInvalid, "replaced org root");
         let root = self.anchor.org_root().map_err(refused)?;
         let authority = self.authority()?;
@@ -115,7 +117,17 @@ impl Reissue {
             credential.verify(&authority.key).map_err(domain)?;
         }
         for expulsion in &self.expulsions {
-            expulsion.verify(&authority.key).map_err(domain)?;
+            rtk_identity::Expulsion::verify(expulsion, authority, &root, authority.issued_at)
+                .map_err(domain)?;
+        }
+        let mut positions = std::collections::BTreeSet::new();
+        for decision in &self.decisions {
+            let certificate = decision.verify(&authority.key).map_err(domain)?;
+            root.vouched(certificate, decision.at.sequenced_at)
+                .map_err(domain)?;
+            if !positions.insert((decision.at.principal, decision.at.position)) {
+                return Err(Error::malformed("repeated decision in root pin"));
+            }
         }
         Ok(())
     }
@@ -748,6 +760,7 @@ pub(crate) fn anchor_pin(anchor: &TrustAnchor) -> Reissue {
     Reissue {
         anchor: anchor.clone(),
         rotations: Vec::new(),
+        decisions: Vec::new(),
         credentials: Vec::new(),
         expulsions: Vec::new(),
     }

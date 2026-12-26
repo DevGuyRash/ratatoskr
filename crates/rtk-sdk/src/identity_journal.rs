@@ -198,7 +198,7 @@ fn page_through(
     Ok(progress.through)
 }
 
-fn position_key(principal: PrincipalId, position: u64) -> Vec<u8> {
+pub(crate) fn position_key(principal: PrincipalId, position: u64) -> Vec<u8> {
     [principal.as_bytes().as_slice(), &position.to_be_bytes()].concat()
 }
 
@@ -292,6 +292,7 @@ pub(crate) fn entries(
         let Ok(Some(event)) = IdentityEvent::from_authority(&notice.event) else {
             continue;
         };
+        let event = crate::org_reissue::carried(tx, &notice.receipt.statement, event)?;
         entries.push(JournaledIdentity {
             position: notice.receipt.statement.position,
             sequenced_at: notice.receipt.statement.sequenced_at,
@@ -652,7 +653,7 @@ pub(crate) fn set_in_force(
 }
 
 /// Keep the set in force of `principal` where its journal changed or an objection window ended.
-fn keep_in_force(ctx: &Ctx<'_>, principal: PrincipalId, changed: bool) -> Result<()> {
+pub(crate) fn keep_in_force(ctx: &Ctx<'_>, principal: PrincipalId, changed: bool) -> Result<()> {
     let held = ctx.tx.get::<InForce>(IN_FORCE, principal.as_bytes())?;
     if !changed
         && !held

@@ -23,7 +23,7 @@ use rtk_crypto::VerifyingKey;
 use rtk_identity::{Expulsion, IdentityAuthorityKeyCertificate, IdentityEvent, IdentityRecord};
 use rtk_proto::{DeviceCertificate, Signed};
 use rtk_types::{DeviceId, DurationMs, HasOutcome, PrincipalId, SpaceId, Timestamp};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// When this device first knew that a device has to leave a space, by `space ‖ device`.
@@ -65,8 +65,9 @@ type Word = (Signed<Expulsion>, IdentityAuthorityKeyCertificate);
 /// its root was replaced, and those in its journal.
 fn words(tx: &Tx<'_>, principal: PrincipalId) -> Result<Vec<Word>> {
     let mut words: Vec<Word> = tx
-        .get(REISSUED, principal.as_bytes())?
+        .scan::<Word>(REISSUED, principal.as_bytes())?
         .into_iter()
+        .map(|(_, word)| word)
         .collect();
     for own in [true, false] {
         for entry in crate::identity_journal::journal_entries(tx, principal, own)? {
@@ -141,26 +142,17 @@ fn expulsion(
     Ok(None)
 }
 
-/// Every expulsion held here that `authority`, this endpoint's own authority key, signed: what has
-/// to be signed again when the key is replaced.
+/// Decisions carried through a previous replacement. Keep them even for
+/// principals whose cards this machine no longer has.
 pub(crate) fn signed_with(
     tx: &Tx<'_>,
     authority: &VerifyingKey,
-) -> Result<BTreeMap<PrincipalId, Expulsion>> {
-    let peers = tx.scan::<crate::PrincipalFacts>(kind::PEER, &[])?;
-    let again = tx.scan::<Word>(REISSUED, &[])?;
-    let principals: BTreeSet<_> = peers
-        .iter()
-        .map(|(_, facts)| facts.principal())
-        .chain(again.iter().map(|(_, word)| word.0.statement.principal))
-        .collect();
+) -> Result<BTreeMap<(PrincipalId, Option<DeviceId>), Expulsion>> {
     let mut signed = BTreeMap::new();
-    for principal in principals {
-        let word = words(tx, principal)?.into_iter().find(|(expulsion, _)| {
-            expulsion.statement.device.is_none() && expulsion.verify(authority).is_ok()
-        });
-        if let Some((expulsion, _)) = word {
-            signed.insert(principal, expulsion.statement);
+    for (_, (expulsion, _)) in tx.scan::<Word>(REISSUED, &[])? {
+        if expulsion.verify(authority).is_ok() {
+            let word = expulsion.statement;
+            signed.insert((word.principal, word.device), word);
         }
     }
     Ok(signed)
@@ -178,12 +170,11 @@ pub(crate) fn take_on_reissued(
     // asked again whenever it is read.
     let last = crate::trust::last_valid(authority);
     Expulsion::verify(&expulsion, authority, &root, last)?;
-    let principal = expulsion.statement.principal;
-    ctx.tx.put(
-        REISSUED,
-        principal.as_bytes(),
-        &(expulsion, authority.clone()),
-    )
+    let mut key = expulsion.statement.principal.as_bytes().to_vec();
+    if let Some(device) = expulsion.statement.device {
+        key.extend_from_slice(device.as_bytes());
+    }
+    ctx.tx.put(REISSUED, &key, &(expulsion, authority.clone()))
 }
 
 /// Why `member` of `space` has to leave it, if it has to.
