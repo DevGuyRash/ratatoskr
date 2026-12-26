@@ -7,6 +7,8 @@ use crate::{
 use std::future::Future;
 use std::pin::Pin;
 
+mod suffix;
+
 /// Authority and evidence have independent counters even when their scopes coincide.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum JournalKind {
@@ -27,6 +29,25 @@ pub type ApplyFuture<'a> = Pin<Box<dyn Future<Output = StoreResult<()>> + Send +
 
 /// Cancelling an in-flight operation invalidates this transaction.
 pub trait ApplyTxn: Send {
+    /// Before journal I/O, release a shard-wide writer while retaining the scope
+    /// fence. Called only before any domain writes. A row lock stays in place.
+    fn release_writer(&mut self) -> impl Future<Output = StoreResult<()>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Resume under the same fence and applied head. SQLite first stages the remote
+    /// suffix so even a multi-page replay needs only one local apply transaction.
+    fn reacquire_writer(&mut self) -> impl Future<Output = StoreResult<()>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Shard writers fetch the suffix before reacquisition. Spill long replays on
+    /// the primary volume, where the operator's metadata protection applies (§19).
+    /// Row-locked transactions can stream directly from the journal.
+    fn staging_directory(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// Verify the primary again when a new E1 settlement reacquires the fence
     /// for approval consumption. Replaying committed evidence never invokes this.
     fn require_e1(&mut self) -> impl Future<Output = StoreResult<()>> + Send {
@@ -193,11 +214,24 @@ where
     if tx.head().scope != head.scope || tx.head().position > head.position {
         return Err(StoreError::Invalid("primary is ahead of journal".into()));
     }
+    let mut staged = if tx.head().position < head.position
+        && let Some(directory) = tx.staging_directory()
+    {
+        Some(suffix::fetch(journal, tx.head(), head, directory).await?)
+    } else {
+        None
+    };
+    tx.reacquire_writer().await?;
     while tx.head().position < head.position {
         let start = tx.head();
-        let entries = journal
-            .read_from(head.scope, start.position + 1, 128)
-            .await?;
+        let entries = match &mut staged {
+            Some(suffix) => suffix.next().await?,
+            None => {
+                journal
+                    .read_from(head.scope, start.position + 1, 128)
+                    .await?
+            }
+        };
         if entries.is_empty() {
             return Err(StoreError::Invalid("journal suffix missing".into()));
         }
@@ -216,7 +250,11 @@ where
             return Err(StoreError::Invalid("journal page made no progress".into()));
         }
     }
-    if tx.head().hash != head.hash || tx.head().generation > head.generation {
+    check_head(tx.head(), head)
+}
+
+fn check_head(applied: JournalHead, head: JournalHead) -> StoreResult<()> {
+    if applied.hash != head.hash || applied.generation > head.generation {
         return Err(StoreError::Invalid("journal head mismatch".into()));
     }
     Ok(())
@@ -235,12 +273,13 @@ where
     F: for<'a> Fn(&'a mut P::ApplyTxn, &'a JournalEntry) -> ApplyFuture<'a> + Sync,
 {
     let mut tx = primary.begin_apply(kind, scope, None).await?;
+    tx.release_writer().await?;
     let head = journal.head(scope).await?;
     apply_to_head(&mut tx, journal, head, apply).await?;
     tx.commit().await
 }
 
-/// Validate recorded primary state under the fence, append durably, then apply the domain
+/// Validate recorded primary state (read-only) under the fence, append durably, then apply the domain
 /// mutation and progress atomically. Neither handler can be replaced by a caller boolean.
 pub async fn commit_journal_first<P, J, V, F>(
     primary: &P,
@@ -262,6 +301,7 @@ where
     // new request, whose refusal/cancellation must not roll that recovery back.
     let (mut tx, head, prior) = loop {
         let mut tx = primary.begin_apply(kind, scope, Some(lease)).await?;
+        tx.release_writer().await?;
         let head = journal.head(scope).await?;
         let prior = journal.find_dedup(scope, key).await?;
         let behind = tx.head().position < head.position;
@@ -283,6 +323,9 @@ where
     };
     if let Some(entry) = prior {
         if entry.position() > tx.head().position {
+            tx.release_writer()
+                .await
+                .map_err(|_| StoreError::CommitUnknown)?;
             apply_to_head(&mut tx, journal, entry.head(), apply)
                 .await
                 .map_err(|_| StoreError::CommitUnknown)?;
@@ -291,6 +334,7 @@ where
         return Ok(AppendOutcome::Deduplicated(entry));
     }
     validate(&mut tx).await?;
+    tx.release_writer().await?;
     rtk_env::failpoint!("journal.before_append").map_err(|_| StoreError::Unavailable)?;
     let position = head
         .position
@@ -306,6 +350,10 @@ where
     };
     if committed_head.position > tx.head().position {
         apply_to_head(&mut tx, journal, committed_head, apply)
+            .await
+            .map_err(|_| StoreError::CommitUnknown)?;
+    } else {
+        tx.reacquire_writer()
             .await
             .map_err(|_| StoreError::CommitUnknown)?;
     }
