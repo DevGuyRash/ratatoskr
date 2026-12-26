@@ -493,7 +493,7 @@ impl Custodian {
             })),
             // An earlier call of this attempt may have reached the destination.
             Admitted::Resume(bound, binding) => self
-                .resume_attempt(&record, &request, prepared, cell_id, bound, binding, now)
+                .resume_attempt(&record, &request, prepared, cell_id, bound, *binding, now)
                 .await
                 .map(Some)
                 .map_err(|error| Error::unknown(error.reason)),
