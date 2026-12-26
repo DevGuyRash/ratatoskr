@@ -195,6 +195,15 @@ async fn preparing_a_result_at_its_first_notification_includes_the_final_effect_
         })
         .expect("the public transport sees the final result");
     let registered_generation = send.device_generation;
+    // Compare at the preparation boundary. Processing the result can itself
+    // burn progress and start a fresh epoch, each advancing local state.
+    let committed_generation = bob
+        .endpoint
+        .device_state()
+        .await
+        .unwrap()
+        .statement
+        .generation;
     release.try_send(()).unwrap();
     let accepted: rtk_proto::SendAccepted = broker
         .sequence_raw(bob.device, send.clone())
@@ -220,13 +229,6 @@ async fn preparing_a_result_at_its_first_notification_includes_the_final_effect_
         1,
         "resuming never repeats the effect"
     );
-    let committed_generation = bob
-        .endpoint
-        .device_state()
-        .await
-        .unwrap()
-        .statement
-        .generation;
     a.close().await;
     drop(broker);
     assert_eq!(
