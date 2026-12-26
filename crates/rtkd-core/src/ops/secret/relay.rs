@@ -147,6 +147,7 @@ fn child(
     let mut child = parent.clone();
     child.depth = parent.depth.saturating_add(1);
     child.recipients = vec![Recipient {
+        device: Some(recipient.device),
         principal: recipient.principal,
         agent: recipient.agent,
         custodian: recipient.custodian_key.into(),

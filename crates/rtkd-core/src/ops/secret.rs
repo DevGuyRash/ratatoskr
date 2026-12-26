@@ -835,6 +835,7 @@ async fn plan_record(
             };
             Some((
                 Recipient {
+                    device: Some(device),
                     principal: *recipient,
                     agent,
                     custodian: custodian_key.into(),
@@ -1794,13 +1795,16 @@ pub fn render_activation(
     };
     for recipient in &policy.recipients {
         text.push_str(&format!(
-            "Sealed to {} {}, custodian key {}.\n",
+            "Sealed to {} {}, device {}, custodian key {}.\n",
             if recipient.agent {
                 "agent"
             } else {
                 "principal"
             },
             recipient.principal,
+            recipient
+                .device
+                .ok_or_else(|| Error::malformed("secret activation recipient device"))?,
             data_encoding::HEXLOWER.encode(&recipient.custodian.0)
         ));
     }

@@ -1364,6 +1364,7 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
     child.depth = 1;
     child.relay = None;
     child.recipients = vec![Recipient {
+        device: None,
         principal: principal(3),
         agent: true,
         custodian: b_id,

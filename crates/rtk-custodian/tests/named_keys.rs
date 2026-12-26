@@ -529,7 +529,8 @@ async fn an_import_is_sealed_to_another_custodian_only_by_name() {
     let mut org = Org::new();
     org.publish(me, &[&laptop, &desktop, &phone], &controller, now);
 
-    let policy = own_policy(&creator, target, now);
+    let mut policy = own_policy(&creator, target, now);
+    policy.recipients[0].device = Some(desktop.id);
     let value = token();
     let request = |origin, len| {
         let mut request = creator.request(&policy, origin, target, len, now);
@@ -595,6 +596,13 @@ async fn an_import_is_sealed_to_another_custodian_only_by_name() {
         now,
     );
     let both = [by_phone.clone(), to_desktop.clone()];
+    let mut different = policy.clone();
+    different.recipients[0].device = Some(laptop.id);
+    let other = creator.confirm_with_grants(&phone.key, &different, &[], now);
+    assert_eq!(
+        activate(&other, &both).await,
+        IngestAnswer::Refused(Outcome::CeremonyRequired)
+    );
     // The bare confirmation does not show whom it goes to.
     let bare = creator.confirm(&phone.key, policy.handle, policy.generation, now);
     assert_eq!(

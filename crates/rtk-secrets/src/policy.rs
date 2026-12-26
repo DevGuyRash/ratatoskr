@@ -214,6 +214,10 @@ pub struct Acknowledgments {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recipient {
+    /// The device shown in the signed activation (§20.1). An older policy
+    /// without it can still name a held key, but cannot authorize a new share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<rtk_types::DeviceId>,
     pub principal: PrincipalId,
     pub agent: bool,
     pub custodian: CustodianId,

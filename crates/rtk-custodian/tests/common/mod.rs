@@ -422,6 +422,7 @@ pub fn policy(
         generation: Generation(1),
         evidence: evidence(kind),
         recipients: vec![Recipient {
+            device: None,
             principal: principal(AGENT),
             agent: true,
             custodian,

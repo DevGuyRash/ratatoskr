@@ -303,6 +303,7 @@ impl Custody {
                 production: false,
             },
             recipients: vec![Recipient {
+                device: None,
                 principal: owner.principal,
                 agent: owner
                     .endpoint

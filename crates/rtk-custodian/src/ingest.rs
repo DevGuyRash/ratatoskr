@@ -574,6 +574,7 @@ impl Custodian {
                 // The person confirmed the policy: whom it names, not whom the request did.
                 if !pending.bundle.policy.recipients.iter().any(|named| {
                     named.principal == recipient.principal
+                        && named.device == Some(recipient.device)
                         && named.custodian == recipient.custodian_key.into()
                 }) {
                     return Err(Error::policy(
@@ -845,12 +846,16 @@ impl Custodian {
                 "declared kind contradicts a recognizable key format",
             ));
         }
-        let recipients: Vec<_> = policy.recipients.iter().map(|r| r.custodian).collect();
+        let recipients = &policy.recipients;
         if request.recipients.len() != recipients.len()
-            || request
-                .recipients
-                .iter()
-                .any(|r| !recipients.contains(&rtk_secrets::CustodianId::from(r.custodian_key)))
+            || request.recipients.iter().any(|r| {
+                !recipients.iter().any(|named| {
+                    named.custodian == r.custodian_key.into()
+                        && named.device.is_none_or(|device| {
+                            device == r.device && named.principal == r.principal
+                        })
+                })
+            })
         {
             return Err(Error::policy(
                 "recipients differ from the policy's custodians",
@@ -1144,6 +1149,10 @@ pub(crate) fn activates(
         && confirmed.channel != rtk_proto::CeremonyChannel::SharedShell
         && (confirmed.rendered == activation_grant_digest(policy, grants)
             || !pass_through
+                && policy
+                    .recipients
+                    .iter()
+                    .all(|recipient| recipient.device.is_none())
                 && confirmed.rendered
                     == activation_digest(
                         policy.handle,

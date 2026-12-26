@@ -208,25 +208,24 @@ pub(super) async fn activation_evidence(
         return Ok(Vec::new());
     }
     let mut found = vec![evidence(endpoint, policy.creator, device).await?];
-    let source = endpoint.kt_reader().await.ok();
     for recipient in others {
-        let entry = endpoint
-            .endpoint()
-            .proven_kt_entry(recipient.principal, source.as_ref())
-            .await
-            .map_err(|error| Error::refused(error.outcome(), "secret recipient custodian"))?;
-        let device = entry
-            .custodian_keys
-            .iter()
-            .find(|certificate| recipient.custodian == certificate.custodian_key.into())
-            .map(|certificate| certificate.device)
-            .ok_or_else(|| {
-                Error::refused(
-                    Outcome::DecryptFailed,
-                    "the recipient's custodian has another key now: put the secret again",
-                )
-            })?;
-        found.push(evidence(endpoint, recipient.principal, device).await?);
+        let device = recipient.device.ok_or_else(|| {
+            Error::refused(Outcome::CeremonyRequired, "confirm the recipient device")
+        })?;
+        let proof = evidence(endpoint, recipient.principal, device).await?;
+        if proof
+            .named
+            .statement
+            .custodian
+            .as_ref()
+            .is_none_or(|cert| recipient.custodian != cert.statement.custodian_key.into())
+        {
+            return Err(Error::refused(
+                Outcome::DecryptFailed,
+                "the recipient's custodian has another key now: put the secret again",
+            ));
+        }
+        found.push(proof);
     }
     Ok(found)
 }

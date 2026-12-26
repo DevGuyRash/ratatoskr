@@ -100,6 +100,7 @@ impl Party {
     }
     fn recipient(&self) -> Recipient {
         Recipient {
+            device: None,
             principal: self.principal,
             agent: true,
             custodian: self.id(),

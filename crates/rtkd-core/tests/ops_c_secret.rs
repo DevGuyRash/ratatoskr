@@ -368,6 +368,7 @@ async fn seed(
             production: false,
         },
         recipients: vec![Recipient {
+            device: None,
             principal,
             agent: false,
             custodian: key.into(),
@@ -2035,6 +2036,7 @@ async fn remote_secret(
             production: false,
         },
         recipients: vec![Recipient {
+            device: None,
             principal,
             agent: false,
             custodian: key.into(),
