@@ -480,8 +480,21 @@ async fn expired_content_leaves_no_gap_before_the_next_live_message() {
         a.wait_accepted(id, WAIT).await.unwrap();
         alice.endpoint.sent_ref(id).await.unwrap()
     };
-    let old = send("expired").await;
-    clock.advance(ceiling);
+    let space_limited = send("expires at the space ceiling").await;
+    clock.advance(DurationMs::from_secs(15));
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        info.main_thread,
+        Payload::Text(rtk_proto::TextPayload {
+            text: "expires before the space".into(),
+            supersedes: None,
+        }),
+    );
+    compose.retention =
+        rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(10)));
+    let id = alice.endpoint.send(compose).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let old = alice.endpoint.sent_ref(id).await.unwrap();
     let live = send("current").await;
     a.close().await;
     let file = alice
@@ -490,12 +503,36 @@ async fn expired_content_leaves_no_gap_before_the_next_live_message() {
         .await
         .unwrap()
         .remove(0);
+    let verified = UnverifiedBundle::decode(&file)
+        .unwrap()
+        .verify(&alice.endpoint.device_key())
+        .unwrap();
+    let space_index = verified
+        .items()
+        .iter()
+        .position(|item| {
+            matches!(item, BundleItem::Sequenced(d)
+            if d.annotation.statement.message_ref() == space_limited && !d.mls.is_empty())
+        })
+        .unwrap();
+    let index = verified
+        .items()
+        .iter()
+        .position(|item| {
+            matches!(item, BundleItem::Sequenced(d)
+            if d.annotation.statement.message_ref() == old && !d.mls.is_empty()
+            && d.header.statement.retention_class.ceiling() == Some(DurationMs::from_secs(10)))
+        })
+        .unwrap();
+    clock.advance(DurationMs::from_secs(15));
     let report = bob.endpoint.import_bundle(file.clone()).await.unwrap();
-    assert!(
-        report
-            .items
-            .iter()
-            .any(|item| item.outcome == Some(Outcome::ExpiredUndelivered))
+    assert_eq!(
+        report.items[space_index].outcome,
+        Some(Outcome::ExpiredUndelivered)
+    );
+    assert_eq!(
+        report.items[index].outcome,
+        Some(Outcome::ExpiredUndelivered)
     );
     assert!(bob.endpoint.body(old).await.is_err());
     assert!(bob.endpoint.inbox_entry(old).await.unwrap().is_none());

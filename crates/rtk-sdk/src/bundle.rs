@@ -290,6 +290,28 @@ fn open(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<(Bundle, [u8; 32], Option<Outcome
     Ok((bundle, id, freshness))
 }
 
+/// Check the ceiling at import and again if the item waited behind a gap.
+/// Membership commits are controls required to reach the next epoch.
+pub(crate) fn expired(
+    ctx: &Ctx<'_>,
+    record: &space::SpaceRecord,
+    delivery: &Deliver,
+) -> Result<bool> {
+    let header = &delivery.header.statement;
+    if header.op_class == rtk_types::OpClass::Membership {
+        return Ok(false);
+    }
+    let envelope = crate::space_management::message_envelope(ctx.tx, record, header)?;
+    Ok(envelope.retention.ceiling().is_some_and(|ceiling| {
+        delivery
+            .annotation
+            .statement
+            .delivered_at
+            .saturating_add(ceiling)
+            <= ctx.now
+    }))
+}
+
 fn apply_item(
     ctx: &mut Ctx<'_>,
     item: &BundleItem,
@@ -366,13 +388,13 @@ fn apply_item(
     let Some(record) = space::find(ctx.tx, annotation.space)? else {
         return Ok(Some(Outcome::NotAdmitted));
     };
-    // Discard expired content unread, but take its authenticated header in order.
-    // An MLS commit is a control, required to reach the next epoch.
-    let expired = deliver.header.statement.op_class != rtk_types::OpClass::Membership
-        && record
-            .policy
-            .retention_ceiling
-            .is_some_and(|ceiling| annotation.delivered_at.saturating_add(ceiling) <= ctx.now);
+    // Only a header bound to the verified annotation can supply the ceiling.
+    if deliver.header.statement.space != bundle_space
+        || deliver.header.digest()? != annotation.header_digest
+    {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    let expired = expired(ctx, &record, &deliver)?;
     if expired {
         deliver.mls.clear();
     }
