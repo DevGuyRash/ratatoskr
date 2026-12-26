@@ -1993,14 +1993,25 @@ async fn transparent_copy(moderator: bool) {
             .await
             .unwrap();
         assert_eq!(team.b.burn_copies().await.unwrap(), 0);
+        // The projector's own daemon would burn the copy too. Without it only the moderator's can.
+        a.close().await;
+        let request = team
+            .alice
+            .endpoint
+            .request_burn(input.sources[0])
+            .await
+            .unwrap();
+        team.a.burn(request).await.unwrap();
+    } else {
+        completed(
+            a.call::<ops::Burn>(&BurnRequest {
+                message: input.sources[0],
+                preserve_for_report: None,
+            })
+            .await,
+        );
+        a.close().await;
     }
-    completed(
-        a.call::<ops::Burn>(&BurnRequest {
-            message: input.sources[0],
-            preserve_for_report: None,
-        })
-        .await,
-    );
     // The running daemon asks the copy's broker as well: it would go on showing the words, and
     // members who are not in the source's space would keep them.
     let member = if moderator { &team.bob } else { &team.alice };
@@ -2037,7 +2048,6 @@ async fn transparent_copy(moderator: bool) {
             info.label_text
         );
     }
-    a.close().await;
     b.close().await;
     close_broker_client(team.a).await;
     close_broker_client(team.b).await;
@@ -2193,8 +2203,11 @@ async fn request_explanations_show_journaled_e2_and_uncertain_e3_without_opening
                 );
                 assert!(explanation.detail.is_some() && explanation.mermaid.is_some());
                 assert!(explanation.role_version.is_none());
+                // The requester holds no named role, and that is known (§12.2).
+                let detail = explanation.detail.as_ref().unwrap();
+                assert_eq!(detail["sender_roles"], serde_json::json!([]));
                 assert!(
-                    explanation
+                    !explanation
                         .unknown
                         .iter()
                         .any(|item| item.contains("role version"))
