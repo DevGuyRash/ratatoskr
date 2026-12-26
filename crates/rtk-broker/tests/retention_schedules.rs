@@ -1122,7 +1122,13 @@ where
         clock: Some(clock.clone()),
         ..Start::default()
     };
-    let seed = env.start(options()).await;
+    // The scanner takes a later generation. The other holder and its restart
+    // must not inherit the setup broker's earlier tenure marker.
+    let setup = Stores {
+        state: "seed".into(),
+        ..Stores::main(env)
+    };
+    let seed = env.start_with(&setup, env.seed, options(), None).await;
     let id = env.org.identity();
     let mut owner = Client::connect(seed.addr, &env.ca, &id).await;
     let space = create_space(&mut owner).await;
