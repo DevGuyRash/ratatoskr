@@ -1001,7 +1001,8 @@ async fn an_import_from_another_device_needs_the_creator_activation_and_keeps_it
     let agent = agent_env.open().await;
     let creator = Creator::new(1);
     let target = agent.identity().custodian_key;
-    let policy = policy_for_token(&creator, target, device_env.now());
+    let mut policy = policy_for_token(&creator, target, device_env.now());
+    policy.q_l = Some(16);
     let value = bearer();
     let request = creator.request(
         &policy,
@@ -1051,6 +1052,21 @@ async fn an_import_from_another_device_needs_the_creator_activation_and_keeps_it
         .await
         .unwrap_err();
     assert_eq!(refused.outcome, Outcome::CeremonyRequired);
+    assert!(agent.explain(policy.handle).await.is_err());
+    // Registration survived the missing activation. Reopen before supplying it.
+    drop(agent);
+    let agent = agent_env.open().await;
+    assert_eq!(
+        agent
+            .accept(
+                payload.clone(),
+                creator.facts(IngestOrigin::ImportFromDevice)
+            )
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::CeremonyRequired
+    );
 
     let device = device_key();
     let mut facts = creator.facts(IngestOrigin::ImportFromDevice);
@@ -1061,6 +1077,8 @@ async fn an_import_from_another_device_needs_the_creator_activation_and_keeps_it
     let handle = agent.accept(payload, facts).await.unwrap();
     assert_eq!(handle.id(), policy.handle);
     let explanation = agent.explain(policy.handle).await.unwrap();
+    assert_eq!(explanation.cap, 16);
+    assert_eq!(explanation.remaining_bits, 16.0);
     assert!(
         explanation
             .handle
