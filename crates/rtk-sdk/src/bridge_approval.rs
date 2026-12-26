@@ -370,6 +370,8 @@ struct Carried {
     /// How the approver came to the device that confirmed: a second device is often one that no
     /// other member has met.
     devices: crate::facts::DeviceHistory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    posture: Option<Signed<crate::MemberPosture>>,
 }
 
 impl StandingApproval {
@@ -932,15 +934,21 @@ fn verify_standing<S: Standing>(
             )
         })
         .collect();
+    for carried in &standing.approvals {
+        verify_posture(
+            ctx,
+            carried,
+            carried.approval.statement.approver_principal,
+            at,
+        )?;
+    }
     let mut judged = decision(ctx, &record, attachment, &args, &schema)?;
-    // The approvals are judged where they were signed and when the attachment was
-    // sequenced. The revocation feed cannot vouch for that past moment, and this member
-    // never held the approvers' device postures: the attacher's commit point checked both.
+    // The approval carries its own signed posture as of sequencing.
+    // The bridge can additionally check the current keys it holds.
     judged.named = standing.approvers();
     judged.threshold = judged.named.len().max(1);
     judged.generation = standing.generation;
     judged.at = at;
-    judged.standing_fresh = true;
     judged.posture = false;
     let counted = approval::judge(ctx, &judged, held)?;
     if counted.len() != standing.approvals.len() {
@@ -1244,6 +1252,7 @@ fn judge_in_space(
         else {
             continue;
         };
+        verify_posture(ctx, carried, signer.principal, ctx.now)?;
         let confirmed = match &carried.ceremony {
             Some(evidence) => approval::confirmed_by(
                 evidence,
@@ -1351,6 +1360,32 @@ pub(crate) fn is_bridge(
     Ok(false)
 }
 
+fn verify_posture(
+    ctx: &crate::endpoint::Ctx<'_>,
+    carried: &Carried,
+    principal: PrincipalId,
+    at: Timestamp,
+) -> Result<()> {
+    let evidence = carried.ceremony.as_ref().ok_or(Outcome::CeremonyRequired)?;
+    let device = evidence.confirmation.statement.device;
+    let signed = carried
+        .posture
+        .as_ref()
+        .ok_or(Outcome::SeparationRequired)?;
+    let posture = crate::posture::presented(ctx, signed, (principal, device), at)?;
+    // A chain supplied by the attacher cannot override a removal or
+    // rotation already known to this member.
+    if let Some(facts) = crate::facts::load(ctx.tx, principal)? {
+        let local = facts.device_set_with_trust(ctx.tx, at, &ctx.inner.trust)?;
+        if let Some(known) = local.device(device)
+            && (!known.is_active() || evidence.confirmation.verify(&known.current_key()).is_err())
+        {
+            return Err(Outcome::SeparationRequired.into());
+        }
+    }
+    crate::ceremony::check_separation(ctx, &posture)
+}
+
 fn carry(
     ctx: &crate::endpoint::Ctx<'_>,
     generation: Generation,
@@ -1367,6 +1402,15 @@ fn carry(
         approvals.push(Carried {
             approval: approval.approval,
             device: approval.device,
+            posture: match &ceremony {
+                Some(evidence) => crate::posture::signed(
+                    ctx.tx,
+                    &ctx.inner.trust,
+                    evidence.confirmation.statement.device,
+                    ctx.now,
+                )?,
+                None => None,
+            },
             ceremony,
             devices: approver.device_history(),
         });
