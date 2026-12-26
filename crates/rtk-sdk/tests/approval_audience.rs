@@ -1140,3 +1140,69 @@ async fn delivery_review_answer_without_evidence_is_still_open() {
     assert!(shown(&w.carol, w.space).await.is_empty());
     w.close().await;
 }
+
+/// Somebody offline sends by writing a bundle (§5.1): what they decided and what they wrote after it
+/// all travel in that one file, the proof before the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_given_offline_leaves_with_its_proof_in_one_bundle() {
+    let mut w = world(9100).await;
+    w.asks_for_payout(id(1), 5).await;
+    let question = w.bob_asks(id(1)).await;
+    let question = w.at(question).await;
+    let carol = &w.carol.endpoint;
+    let ask = carol.approval_ask(question).await.unwrap();
+    let proposal = propose(&w.carol, ask).await.unwrap();
+    let signed = common::confirmed(&w.carol, proposal).await;
+    w.c.close().await;
+    let answer = carol.approve_with_ceremony(proposal, signed).await.unwrap();
+    carol
+        .send_text(w.space, w.thread, "written after it".into())
+        .await
+        .unwrap();
+
+    let files = carol
+        .export_bundle(w.space, Seq(u64::MAX), 4 * 1024 * 1024, 128)
+        .await
+        .unwrap();
+    let mut left = Vec::new();
+    for file in files {
+        let bundle = rtk_proto::UnverifiedBundle::decode(&file).unwrap();
+        let bundle = bundle.verify(&carol.device_key()).unwrap();
+        for item in bundle.items() {
+            if let rtk_proto::BundleItem::SignedOutbound(send) = item {
+                left.push(send.statement.header.statement.kind.clone());
+            }
+        }
+    }
+    use rtk_types::Kind;
+    assert_eq!(left, [Kind::Control, Kind::Approval, Kind::Text]);
+
+    w.c = BrokerClient::start(carol.clone(), w.broker.connector());
+    let answered = w.c.wait_accepted(answer, WAIT).await.unwrap();
+    w.through(answered).await;
+    done(w.runs(id(1), &w.system).await);
+    w.close().await;
+}
+
+/// Carol is no party to the request and holds only the question. Once the operation has run, the
+/// question asks for nothing, also after her answer has expired. The second one is still open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_whose_request_closed_does_not_come_back_when_the_answer_expires() {
+    let w = world(9200).await;
+    w.asks_for_payout(id(1), 5).await;
+    w.asks_for_payout(id(2), 6).await;
+    let first = w.bob_asks(id(1)).await;
+    let second = w.bob_asks(id(2)).await;
+    assert_eq!(shown(&w.carol, w.space).await, [first, second]);
+    let answered = answer(&w.carol, &w.c, w.at(first).await).await;
+    w.through(answered).await;
+    done(w.runs(id(1), &w.system).await);
+    let ran = w.bob.endpoint.space_info(w.space).await.unwrap().cursor;
+    w.through(ran).await;
+    assert_eq!(shown(&w.carol, w.space).await, [second]);
+
+    // `propose` lets an answer stand for twenty minutes, and the requests for an hour.
+    w.clock.advance(DurationMs::from_mins(21));
+    assert_eq!(shown(&w.carol, w.space).await, [second]);
+    w.close().await;
+}

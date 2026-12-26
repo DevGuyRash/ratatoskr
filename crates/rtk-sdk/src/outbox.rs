@@ -1703,8 +1703,10 @@ fn prepare_in_order(
         }
         return Ok(true);
     }
-    // Even an offline export must wait for proof acceptance before sealing
-    // the answer into the sender chain (§6.9).
+    // The answer is sealed behind its proof (§6.9), so the sequencer does not take it without the
+    // proof: it refuses a link to a message it did not sequence. A proof that is refused after
+    // both were sealed puts the answer back in the queue, where it fails here. Somebody offline
+    // therefore sends both in one bundle (§5.1).
     if entry.meta.kind == Kind::Approval
         && let Some(proof) = ctx
             .tx
@@ -1714,8 +1716,8 @@ fn prepare_in_order(
             .ok_or_else(|| crate::store::missing("approval proof"))?
             .state
         {
-            EntryState::Accepted { .. } => {}
-            EntryState::Queued | EntryState::Prepared { .. } => return Ok(false),
+            EntryState::Accepted { .. } | EntryState::Prepared { .. } => {}
+            EntryState::Queued => return Ok(false),
             EntryState::Failed(reason) => {
                 entry.state = EntryState::Failed(reason);
                 store(ctx.tx, &entry)?;
