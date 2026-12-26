@@ -496,6 +496,8 @@ pub struct Start {
     pub restored: bool,
     /// Inside a member's own daemon, and not a server for others.
     pub embedded: bool,
+    /// The operator dates checkpoints for a log without independent witnesses.
+    pub member_operated_log: bool,
     pub push: Option<Arc<dyn PushDispatcher>>,
     pub trust: Option<Vec<TrustAnchor>>,
     /// The broker's clock (the system clock when `None`).
@@ -533,6 +535,7 @@ impl Default for Start {
             rates: RateLimits::default(),
             restored: false,
             embedded: false,
+            member_operated_log: false,
             push: None,
             trust: None,
             clock: None,
@@ -928,7 +931,7 @@ impl Env {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        let keys = BrokerKeys::from_seed(&seed, "rtk.broker.kt").unwrap();
+        let keys = BrokerKeys::from_seed(&seed, rtk_broker::KT_KEY_NAME).unwrap();
         let leases = Leases::single(keys.broker_id());
         let push: Arc<dyn PushDispatcher> = match &options.push {
             Some(push) => push.clone(),
@@ -965,6 +968,13 @@ impl Env {
         .restored(options.restored)
         .embedded(options.embedded)
         .postgres(postgres);
+        let broker = if options.member_operated_log {
+            broker
+                .member_operated_log(true)
+                .kt_origin(rtk_broker::KT_ORIGIN)
+        } else {
+            broker
+        };
         let broker = match options.metadata {
             Some(policy) => broker.metadata_extension(policy),
             None => broker,
