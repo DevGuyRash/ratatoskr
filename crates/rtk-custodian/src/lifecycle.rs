@@ -334,15 +334,25 @@ impl Custodian {
                 labels.push(crate::scrub::comparison_bound_label());
             }
             labels.push(crate::scrub::SCRUBBING_IS_ADVISORY.to_owned());
+            // A fresh use machine starts at the policy maximum, including after a
+            // custody restore. Only a verified prefix can substantiate that balance.
+            let sequenced = observed_policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced;
+            let mut remaining = panel.handle.budget_remaining();
+            if sequenced && let Some(log) = &record.spend {
+                remaining = remaining.map(|count| count.min(log.remaining()));
+            }
             panel.handle = SecretHandle::new(
                 panel.handle.id(),
                 panel.handle.display_name().to_owned(),
                 panel.handle.kind(),
                 panel.handle.uses().to_vec(),
-                panel.handle.budget_remaining(),
+                remaining,
                 panel.handle.expiry(),
                 labels,
             );
+            if sequenced && (record.spend.is_none() || restored && remaining != Some(0)) {
+                panel.handle = panel.handle.without_budget_evidence();
+            }
             panel.handle = record.bundle.with_grant_labels(panel.handle);
             Ok(panel)
         })

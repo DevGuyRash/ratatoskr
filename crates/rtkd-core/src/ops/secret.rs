@@ -1608,7 +1608,7 @@ async fn explain(
                         .iter()
                         .any(|recipient| recipient.principal == endpoint.principal())
                 {
-                    payload.handle.clone()
+                    payload.handle.clone().without_budget_evidence()
                 } else {
                     given_away(&payload.handle)
                 };
@@ -1624,7 +1624,12 @@ async fn explain(
             {
                 return crate::api::completed(
                     operation,
-                    noted_view(&context, &endpoint, &payload.handle).await?,
+                    noted_view(
+                        &context,
+                        &endpoint,
+                        &payload.handle.clone().without_budget_evidence(),
+                    )
+                    .await?,
                 );
             }
             return crate::api::reported(operation, Outcome::NotFound, None, None);
@@ -1648,7 +1653,9 @@ async fn explain(
                     if record.creator.principal == endpoint.principal()
                         && record.policy.generation > explanation.policy.generation =>
                 {
-                    record.payload.map(|payload| payload.handle)
+                    record
+                        .payload
+                        .map(|payload| payload.handle.without_budget_evidence())
                 }
                 _ => None,
             };
