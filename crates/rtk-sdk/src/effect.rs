@@ -1959,9 +1959,9 @@ impl EffectRunner {
 }
 
 /// The latest of a request's attempts. The claim's generation orders those of different devices.
-/// Under one claim the journal does, where it was read here, and an attempt not read there is
-/// later. Only among those does the executor's clock count, which may have been set back; of the
-/// same moment, the one a reconciler settled came before the re-run it allowed.
+/// Under one claim only journal positions establish order. For unordered
+/// copies prefer unresolved work, breaking ties by ID, never executor time.
+/// The inbox considers every unordered copy separately.
 fn latest_of<'a>(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -1983,8 +1983,8 @@ fn latest_of<'a>(
             attempt.claim_generation,
             position.is_none(),
             position,
-            attempt.time,
             !settled.contains(&attempt.attempt_id),
+            attempt.attempt_id,
         );
         ordered.push((order, record));
     }
@@ -2015,6 +2015,28 @@ fn gap_decision(
     Ok(decided)
 }
 
+/// The current journal must account for all known attempts, including
+/// earlier ones that a later successful replay might otherwise obscure.
+fn missing_attempt(ctx: &Ctx<'_>, space: SpaceId, request: RequestId, effect: EffectId) -> Result<bool> {
+    for source in [kind::ATTEMPT_COPY, crate::evidence::ATTEMPT] {
+        for (_, record) in ctx.tx.scan::<Signed<AttemptRecord>>(source, effect.as_bytes())? {
+            if record.statement.request_id == request && record.statement.effect_id == effect
+                && !crate::evidence::holds(ctx, space, record.statement.attempt_id)? {
+                verify_stored_attempt(ctx, &record)?;
+                return Ok(true);
+            }
+        }
+    }
+    if let Some(log) = read_log(ctx, &log_key(space, request))? {
+        for id in log.attempts {
+            if !crate::evidence::holds(ctx, space, id)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether a person has to decide about `attempt` although the journal was just replayed and the
 /// broker marks no gap: what this device holds leaves a gap possible, or the effect was decided
 /// about or ended before.
@@ -2034,7 +2056,8 @@ fn needs_person(
     }
     // A sealed copy is not the journal, nor is what an earlier replay showed: an attempt that the
     // journal just replayed does not hold shows that it lost some or was replaced.
-    if !crate::evidence::holds(ctx, space, attempt)? {
+    let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
+    if !crate::evidence::holds(ctx, space, attempt)? || missing_attempt(ctx, space, request, effect)? {
         return Ok(true);
     }
     let definite =
@@ -3355,6 +3378,7 @@ impl Endpoint {
                 let may_reconcile = record.policy.holds_at(me, "reconcile", ctx.now);
                 // The attempt each local log speaks for. A log says nothing about a later attempt
                 // of another executor, which took the request over (§10.4).
+                let replayed = crate::evidence::complete(ctx, id)?;
                 let mut own = BTreeSet::new();
                 for (_, log) in ctx.tx.scan::<AttemptLog>(kind::ATTEMPT, id.as_bytes())? {
                     own.extend(
@@ -3389,6 +3413,7 @@ impl Endpoint {
                         executor: attempt.map(|attempt| attempt.executor),
                         attempted_at: attempt.map(|attempt| attempt.time),
                         evidence_gap: gap
+                            || (replayed && missing_attempt(ctx, id, log.request, log.effect)?)
                             || match attempt {
                                 Some(attempt) => {
                                     crate::evidence::omits(ctx, id, attempt.attempt_id)?
@@ -3404,46 +3429,42 @@ impl Endpoint {
                 if !record.policy.holds_at(me, "read", ctx.now) {
                     continue;
                 }
-                let replayed = crate::evidence::complete(ctx, id)?;
                 for (request, records) in &known {
                     let Some(held) = crate::request::load(ctx.tx, id, *request)? else {
                         continue;
                     };
                     let effect = crate::outbound::effect_id(ctx.tx, id, *request)?;
-                    let of_effect = records
-                        .iter()
-                        .filter(|record| record.statement.effect_id == effect);
-                    let Some(latest) = latest_of(ctx, id, *request, of_effect)? else {
-                        continue;
-                    };
-                    if own.contains(&latest.statement.attempt_id) {
+                    let of_effect = records.iter().filter(|record| record.statement.effect_id == effect);
+                    let gap = replayed && missing_attempt(ctx, id, *request, effect)?;
+                    let mut ordered = Vec::new();
+                    let mut candidates = Vec::new();
+                    for record in of_effect {
+                        let key = crate::evidence::outcome_key(id, record.statement.attempt_id);
+                        if ctx.tx.exists("attempt-position", &key)? && (!replayed || crate::evidence::holds(ctx, id, record.statement.attempt_id)?) {
+                            ordered.push(record);
+                        } else {
+                            candidates.push(record);
+                        }
+                    }
+                    candidates.extend(latest_of(ctx, id, *request, ordered)?);
+                    let settled = resolutions(ctx, id, *request)?;
+                    for candidate in candidates {
+                    let attempt = &candidate.statement;
+                    if own.contains(&attempt.attempt_id) {
                         continue;
                     }
-                    verify_stored_attempt(ctx, latest)?;
-                    let attempt = &latest.statement;
+                    verify_stored_attempt(ctx, candidate)?;
                     let outcome: Option<Signed<OutcomeRecord>> = ctx.tx.get(
                         crate::evidence::OUTCOME,
                         &crate::evidence::outcome_key(id, attempt.attempt_id),
                     )?;
-                    let journaled = ctx.tx.exists(
-                        crate::evidence::ATTEMPT,
-                        &[effect.as_bytes().as_slice(), attempt.attempt_id.as_bytes()].concat(),
-                    )?;
-                    // A result says what its executor claims, not how the effect ended: only an
-                    // outcome or a resolution does. An outcome reaches this device with the
-                    // journal alone, so one it never read there proves nothing yet about work
-                    // that was reported finished; the answer names each journal it could not read.
-                    if (held.result.is_some() && !replayed && !journaled)
-                        || outcome
-                            .as_ref()
-                            .is_some_and(|o| o.statement.status != OutcomeStatus::Unknown)
-                        || resolutions(ctx, id, *request)?
-                            .iter()
-                            .any(|resolution| resolution.attempt_id == attempt.attempt_id)
-                    {
+                    // An executor's result and the time on a sealed copy cannot
+                    // resolve an attempt. Only its outcome or resolution can.
+                    if outcome.as_ref().is_some_and(|o| o.statement.status != OutcomeStatus::Unknown)
+                        || settled.iter().any(|resolution| resolution.attempt_id == attempt.attempt_id) {
                         continue;
                     }
-                    if outcome.is_none()
+                    if !gap && outcome.is_none()
                         && held.claim.as_ref().is_some_and(|claim| {
                             claim.generation == attempt.claim_generation
                                 && claim.expires() > ctx.now
@@ -3455,17 +3476,16 @@ impl Endpoint {
                     inbox.effects.push(rtk_labels::ux::UnknownEffect {
                         space: id,
                         request: *request,
-                        operation: held.op,
+                        operation: held.op.clone(),
                         attempt: Some(attempt.attempt_id),
                         effect_class: Some(attempt.effect_class),
                         executor: Some(attempt.executor),
                         attempted_at: Some(attempt.time),
-                        // One the replayed journal does not hold shows that it lost some.
-                        evidence_gap: replayed
-                            && !crate::evidence::holds(ctx, id, attempt.attempt_id)?,
+                        evidence_gap: gap,
                         call_started: None,
                         may_reconcile,
                     });
+                    }
                 }
             }
             // Nothing says which space an unplaced one belongs to, so only an answer about all
