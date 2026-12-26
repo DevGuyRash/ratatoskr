@@ -88,6 +88,7 @@ on_both! {
     a_broker_in_trouble_does_not_deny_a_device => trouble_is_no_denial;
     an_upgraded_membership_is_judged_when_the_partner_has_answered => upgrade_after_the_answer;
     the_time_of_a_resume_tells_no_space_at_a_peer => resumes_distance;
+    a_mixed_resume_requires_confirmation_from_each_partner => mixed_resume;
     the_time_tells_no_space_while_a_peer_says_nothing => silences_distance;
     a_partner_in_doubt_about_somebody_tells_them_of_no_private_space => partner_in_doubt;
     a_silent_partner_delays_no_space_at_another => silent_beside_another;
@@ -781,8 +782,80 @@ async fn refuse_from_afar(fake: &mut FakePeer, away: Duration, there: &[SpaceId]
     }
 }
 
-/// A device that resumes a space of its own hears `accepted`, whatever it names beside it. When it hears
-/// that must not tell whether the others are private at a peer, private here or missing (§13.9).
+/// A peer can answer the outer request without confirming its cursor.
+async fn mixed_resume(env: Env) {
+    let org = Org::new(false);
+    let (_, broker, mut fake) = with_fake_peer(&env, &org, None).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let home = create_space(&mut owner).await;
+    let away = Cursor {
+        space: SpaceId::from_bytes(random16()),
+        after: Seq(0),
+    };
+    let delay = rtk_types::DurationMs::from_millis(3123);
+    let story = async {
+        let both = SessionResume {
+            cursors: vec![
+                Cursor {
+                    space: home,
+                    after: Seq(0),
+                },
+                away,
+            ],
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                refused(&owner.call(&both).await),
+                Outcome::TargetUnavailable
+            );
+        }
+        assert_eq!(retry_after(&owner.call(&both).await), Some(delay));
+        resume(&mut owner, away.space, 0).await;
+    };
+    let replies = async {
+        let mut attempt = 0;
+        loop {
+            match fake.recv(WAIT).await.expect("partner link stays open") {
+                PeerMessage::Locate { id, space, .. } => {
+                    fake.send(&PeerMessage::Located {
+                        id,
+                        relays: (space == away.space).then_some(0),
+                    })
+                    .await;
+                }
+                PeerMessage::Request { id, frame, .. } => {
+                    assert_eq!(frame.open::<SessionResume>().unwrap().cursors, [away]);
+                    let accepted = Accepted {
+                        seq: None,
+                        data: None,
+                    };
+                    let frames = match attempt {
+                        0 => vec![],
+                        1 => vec![Frame::wrap(frame.corr + 1, &accepted).unwrap()],
+                        2 => vec![
+                            Frame::wrap(frame.corr, &Overloaded { retry_after: delay }).unwrap(),
+                        ],
+                        3 => vec![Frame::wrap(frame.corr, &accepted).unwrap()],
+                        _ => panic!("unexpected extra request"),
+                    };
+                    attempt += 1;
+                    fake.send(&PeerMessage::Response { id, frames }).await;
+                }
+                _ => {}
+            }
+        }
+    };
+    tokio::select! {
+        () = story => {}
+        () = replies => unreachable!(),
+    }
+    owner.close().await;
+    drop(fake);
+    broker.stop().await;
+}
+
+/// A partially successful resume must be retried individually. Neither the
+/// response nor its timing distinguishes private and missing spaces (§13.9).
 async fn resumes_distance(env: Env) {
     const AWAY: Duration = Duration::from_millis(120);
     let f_org = Org::new(false);
@@ -811,7 +884,7 @@ async fn resumes_distance(env: Env) {
                         .collect();
                     let began = std::time::Instant::now();
                     let answer = bob.call(&SessionResume { cursors }).await;
-                    assert!(answer.is::<rtk_broker::wire::Accepted>(), "{answer:?}");
+                    assert_eq!(refused(&answer), Outcome::TargetUnavailable);
                     took.push(began.elapsed());
                 }
             }
@@ -979,9 +1052,9 @@ async fn silent_beside_another(env: Env) {
     // allowance with distinct spaces, all actually forwarded before the probe.
     let seen = tokio::sync::watch::Sender::new(0);
     let saturated = async {
-        ask_about(&mut bob, 64).await;
+        occupy(&mut bob, 64).await;
         reaches(&seen, 64).await;
-        let excess = ask_about(&mut bob, 1).await[0];
+        let excess = occupy(&mut bob, 1).await[0];
         let published =
             tokio::time::timeout(PROMPT, send_text(&mut bob, space, 1, b"another peer"))
                 .await
@@ -1654,10 +1727,16 @@ async fn answer_no_request(
     }
 }
 
-/// Send `count` reads, each of another space, and wait for none.
-async fn ask_about(client: &mut Client, count: usize) -> Vec<u64> {
+/// Hold partner permits with writes. Reads expire at the lookup deadline,
+/// which is also the earliest release of a hidden refusal.
+fn waiting_send(client: &mut Client, space: SpaceId) -> Frame {
+    let send = message(&client.id, space, 0, &Spec::text(), b"waiting");
+    client.frame(&send)
+}
+
+async fn occupy(client: &mut Client, count: usize) -> Vec<u64> {
     let frames = (0..count)
-        .map(|_| client.corr_frame(Frame::wrap(0, &read(SpaceId::from_bytes(random16()))).unwrap()))
+        .map(|_| waiting_send(client, SpaceId::from_bytes(random16())))
         .collect();
     client.send_frames(frames).await
 }
@@ -1672,9 +1751,9 @@ async fn reaches(seen: &tokio::sync::watch::Sender<usize>, count: usize) {
     );
 }
 
-/// Both links answer discovery but hold every forwarded read. The client
+/// Both links answer discovery but hold every forwarded send. The client
 /// offers 48 different spaces to each partner, then publishes at home on
-/// that same socket, without waiting for the excess reads to be refused.
+/// that same socket, without waiting for the excess sends to be refused.
 async fn two_silent_partners(env: Env) {
     let ca = PeerCa::new();
     let site = Site::main(&env, &ca, "r.peers.test", env.org.id, "r.example");
@@ -1734,7 +1813,7 @@ async fn two_silent_partners(env: Env) {
             .map(|_| {
                 let mut id = random16();
                 id[0] = prefix;
-                owner.frame(&read(SpaceId::from_bytes(id)))
+                waiting_send(owner, SpaceId::from_bytes(id))
             })
             .collect::<Vec<_>>()
     };
@@ -1764,6 +1843,34 @@ async fn two_silent_partners(env: Env) {
                 Start::default().limits.retry_after_ms
             );
         }
+        assert_eq!((*seen_a.borrow(), *seen_b.borrow()), (48, 32));
+
+        // A successful subscription cannot hide another that never got
+        // a partner permit. Check both orders and retry the home cursor.
+        let mut remote = random16();
+        remote[0] = 2;
+        let local = Cursor {
+            space: home,
+            after: Seq(added + 1),
+        };
+        let away = Cursor {
+            space: SpaceId::from_bytes(remote),
+            after: Seq(0),
+        };
+        for cursors in [vec![local, away], vec![away, local]] {
+            let answer = owner.call(&SessionResume { cursors }).await;
+            assert_eq!(
+                retry_after(&answer).expect("incomplete resume").as_millis(),
+                Start::default().limits.retry_after_ms
+            );
+        }
+        resume(&mut owner, home, added + 1).await;
+        let next = send_text(&mut reader, home, 1, b"still subscribed").await;
+        let got = items_through(&mut owner, added + 2, WAIT).await;
+        assert_eq!(
+            got.last().unwrap().annotation().statement.message_ref(),
+            next.annotation.statement.message_ref()
+        );
         assert_eq!((*seen_a.borrow(), *seen_b.borrow()), (48, 32));
     };
     tokio::select! {
@@ -1795,7 +1902,7 @@ async fn silent_peer(env: Env) {
             if asked.len() == 64 {
                 reaches(&seen, 64).await;
             }
-            asked.extend(ask_about(&mut bob, open).await);
+            asked.extend(occupy(&mut bob, open).await);
             let began = std::time::Instant::now();
             send_text(&mut bob, home, 1, b"to a space at home").await;
             assert!(
@@ -2354,22 +2461,6 @@ async fn room_beside_the_silent(env: Env) {
     let (_, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
     let missing = SpaceId::from_bytes(random16());
     let seen = tokio::sync::watch::Sender::new(0);
-    // Keep the peer's permits occupied across the entire lookup window.
-    // Reads now expire in that window. Writes can be awaiting a commit.
-    async fn occupy(client: &mut Client, count: usize) {
-        let mut frames = Vec::new();
-        for _ in 0..count {
-            let send = message(
-                &client.id,
-                SpaceId::from_bytes(random16()),
-                0,
-                &Spec::text(),
-                b"waiting",
-            );
-            frames.push(client.corr_frame(Frame::wrap(0, &send).unwrap()));
-        }
-        client.send_frames(frames).await;
-    }
     let story = async {
         let mut crowd = Vec::new();
         for _ in 0..3 {

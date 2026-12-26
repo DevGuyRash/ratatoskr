@@ -114,7 +114,7 @@ Canonical and self-delimiting: unsigned/signed varints in minimal form; byte str
 `Frame { cap: CapabilityId, op: String, corr: u64, body: Vec<u8> }` — `body` is the RCE encoding of an operation-specific type defined by the crate that owns the capability. Core frames (session, send, deliver, receipts, attempts, cursor) are defined in `rtk-proto`; domain frames (links, webhooks, directory, KT, federation) in their crates. The broker routes by `(cap, op)` to registered handlers, so no single enum is edited by every crate.
 
 ### 4.4 Bindings
-WSS (primary), HTTPS (request/response, blobs, SSE and long-poll fallback), local IPC, member delivery webhooks, bundles, and call media (separate component). TLS 1.3 only via `rtk-net`. Endpoints only dial out. Every frame and request is signed with the session key (PoP); TLS early data is off. Sessions resume from a cursor; sends carry idempotency keys scoped per sender device, per space, per request.
+WSS (primary), HTTPS (request/response, blobs, SSE and long-poll fallback), local IPC, member delivery webhooks, bundles, and call media (separate component). TLS 1.3 only via `rtk-net`. Endpoints only dial out. Every frame and request is signed with the session key (PoP); TLS early data is off. A resume is accepted only when every cursor is subscribed. Successful subscriptions remain live on a partial refusal and the SDK retries the group one space at a time. Sessions resume from a cursor; sends carry idempotency keys scoped per sender device, per space, per request.
 
 ## 5. Storage (§19, C3)
 
