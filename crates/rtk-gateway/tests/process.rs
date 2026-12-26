@@ -590,6 +590,9 @@ async fn scenario(mut env: Env) {
         .apply_burn_feed(space, Vec::new(), pki.burn_head(space, monday.seq))
         .await
         .unwrap();
+    // A receipt by the member does not consume a delegate's pending read.
+    member.endpoint.dispatch(source).await.unwrap();
+    member.endpoint.acknowledge(source).await.unwrap();
     let key = http_signatures::HolderKey::generate(&mut rtk_crypto::OsRng);
     let holder = rtk_crypto::VerifyingKey::from_bytes(&key.public_key().to_bytes()).unwrap();
     let token = member
@@ -1101,15 +1104,69 @@ async fn scenario(mut env: Env) {
         assert_eq!(visible, [update, monday].map(|m| serde_json::json!(m)));
         let still = inbox_from(watch, cursor, if watch { 0 } else { 200 }, 1).await;
         assert_eq!(still["messages"], serde_json::json!([]), "{still}");
+        let waiting = still["next_cursor"].as_str().unwrap();
+        assert!(
+            waiting
+                .strip_prefix("withheld.")
+                .unwrap()
+                .parse::<rtk_types::RequestId>()
+                .is_ok()
+        );
         cursors.push((watch, still["next_cursor"].clone()));
     }
+    let signed_page = |cursor: serde_json::Value| {
+        serde_json::json!({
+            "page":{"space":space,"cursor":cursor,"limit":128},"wait":0,"mentioned":false,"replied_to":false
+        })
+    };
+    let signed_inbox = format!("{origin}/v1/operations/inbox");
+    let foreign = http(
+        &network,
+        signed_inbox.clone(),
+        Some(signed_page(cursors[0].1.clone())),
+        Some(&authorization),
+        Some((&key, &key_id, "foreign-inbox")),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&foreign.body).unwrap()["reply"]["outcome"],
+        "not-found"
+    );
+    let mut filtered = signed_page(cursors[0].1.clone());
+    filtered["mentioned"] = serde_json::json!(true);
+    let changed = http(
+        &network,
+        signed_inbox.clone(),
+        Some(filtered),
+        Some(&bearer_header),
+        None,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&changed.body).unwrap()["reply"]["outcome"],
+        "not-found"
+    );
+    let signed = http(
+        &network,
+        signed_inbox.clone(),
+        Some(signed_page(serde_json::Value::Null)),
+        Some(&authorization),
+        Some((&key, &key_id, "signed-inbox")),
+    )
+    .await;
+    let signed = serde_json::from_slice::<serde_json::Value>(&signed.body).unwrap();
+    let signed_cursor = signed["reply"]["result"]["next_cursor"].clone();
+    assert!(signed_cursor.as_str().unwrap().starts_with("withheld."));
+    // Both readers stopped partway through retrying a backlog larger than two pages.
+    stop(child).await;
+    let child = start(&path("config.json")).await;
     let renewed = sender
         .endpoint
         .publish_derivative_consent(space, DerivativeValue::Allow)
         .await
         .unwrap();
     sender_client.wait_accepted(renewed, WAIT).await.unwrap();
-    withheld.sort_by_key(|m| m.seq);
+    assert!(withheld.windows(2).all(|pair| pair[0].seq < pair[1].seq));
     for (watch, mut cursor) in cursors {
         let mut recovered = Vec::<rtk_types::MessageRef>::new();
         for limit in [1, 128, 128, 128] {
@@ -1125,8 +1182,8 @@ async fn scenario(mut env: Env) {
             cursor = page["next_cursor"].clone();
             assert!(cursor.as_str().unwrap().len() <= 128, "{cursor}");
         }
-        recovered.sort_by_key(|m| m.seq);
         assert_eq!(recovered, withheld);
+        assert!(!cursor.as_str().unwrap().starts_with("withheld."));
         let drained = inbox_from(watch, cursor, 0, 128).await;
         assert_eq!(drained["messages"], serde_json::json!([]), "{drained}");
     }
@@ -1736,7 +1793,18 @@ async fn scenario(mut env: Env) {
     )
     .unwrap();
     let (reader, _) = sdk::process::open(&inventory_reader).await;
-    let disclosures = reader.gateway_disclosures(space, 128).await.unwrap();
+    // Ledger IDs are random. A single page can miss either service or a forbidden read.
+    let mut disclosures = reader.gateway_disclosures(space, 128).await.unwrap();
+    while let Some(last) = disclosures.last() {
+        let page = reader
+            .gateway_disclosures_after(space, Some(last.intent.statement.ledger_id), 128)
+            .await
+            .unwrap();
+        if page.is_empty() {
+            break;
+        }
+        disclosures.extend(page);
+    }
     assert!(
         !disclosures
             .iter()
@@ -1877,6 +1945,18 @@ async fn scenario(mut env: Env) {
         .unwrap();
     let revoked: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(revoked["reply"]["result"]["state"], "revoked", "{revoked}");
+    let denied = http(
+        &network,
+        signed_inbox,
+        Some(signed_page(signed_cursor)),
+        Some(&authorization),
+        Some((&key, &key_id, "revoked-inbox")),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&denied.body).unwrap()["outcome"],
+        "policy-denied"
+    );
     let read = http(
         &network,
         format!("{origin}/v1/operations/message.read"),

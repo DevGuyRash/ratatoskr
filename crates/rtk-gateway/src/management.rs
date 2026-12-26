@@ -303,8 +303,7 @@ pub(crate) async fn view(gateway: &Gateway) -> Result<serde_json::Value> {
     .map_err(|_| Error::from(Outcome::Malformed))
 }
 
-/// The members of `space` whose messages no delegate can read now (§12.9). The delegate cannot be
-/// told, because the answer would say that the message exists; the operator can.
+/// The members of `space` whose messages no delegate can read now (§12.9). Only the operator gets names.
 async fn closed_authors(
     gateway: &Gateway,
     space: SpaceId,
@@ -327,20 +326,13 @@ async fn closed_authors(
             .is_none_or(|decision| decision.value != DerivativeValue::Allow)
     });
     if authors.is_empty() {
-        gateway.cursor_stops.lock().await.remove(&space);
         return Ok(None);
     }
-    let mut explanation = String::from(
+    let explanation = String::from(
         "These members have no current permission for disclosure. Delegates get `not-found`. \
          A returning daemon renews an expired allow. Members can opt in with `rtk consent \
          publish-derivatives`, or `rtk consent widen` if they once allowed less.",
     );
-    if gateway.cursor_stops.lock().await.contains(&space) {
-        explanation.push_str(
-            " A delegate's inbox reached its cursor limit and stopped before the next withheld \
-             message. Later messages can wait until permissions renew or the backlog clears.",
-        );
-    }
     Ok(Some(dto::GatewayClosedAuthors {
         space,
         authors: authors.into_iter().collect(),

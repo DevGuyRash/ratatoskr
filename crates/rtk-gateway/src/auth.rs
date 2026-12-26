@@ -1,5 +1,6 @@
 //! GD authentication. Bearer values never enter the durable registry; only hashes do.
 //! Signed requests use the adopted RFC 9421 verifier and a transactionally persisted replay cache.
+use crate::cursor::{Continuation, InboxCursor};
 use crate::{
     Error, Result,
     classification::{Assistant, Classification},
@@ -85,6 +86,27 @@ fn get_record(
         .optional()
         .map_err(store_error)?;
     bytes.map(|bytes| decode_record(&bytes)).transpose()
+}
+fn active_record(
+    tx: &rusqlite::Transaction<'_>,
+    key: &[u8],
+    now: Timestamp,
+) -> std::result::Result<Record, StoreError> {
+    let record = get_record(tx, key)?.ok_or(StoreError::Refused(Outcome::PolicyDenied))?;
+    if record.revoked
+        || record
+            .registration
+            .expires
+            .is_some_and(|expiry| expiry <= now)
+    {
+        return Err(StoreError::Refused(Outcome::PolicyDenied));
+    }
+    if let Some(assistant) = &record.registration.assistant
+        && !classification(tx, assistant)?.permits_delegate(now)
+    {
+        return Err(StoreError::Refused(Outcome::UnsupportedForReachClass));
+    }
+    Ok(record)
 }
 #[derive(Clone)]
 pub struct AuthStore {
@@ -187,6 +209,108 @@ fn credential_key(bytes: &[u8]) -> Vec<u8> {
         rtk_sdk::services::crypto::sha256(bytes).as_slice(),
     ]
     .concat()
+}
+// Renewing a credential preserves the reader's place. Revoking the delegate
+// removes every checkpoint, including those made through older credentials.
+fn cursor_prefix(registration: &DelegateRegistration) -> Vec<u8> {
+    [
+        b"inbox/".as_slice(),
+        registration.principal.as_bytes(),
+        registration.space.as_bytes(),
+    ]
+    .concat()
+}
+
+fn forget_cursors(
+    tx: &rusqlite::Transaction<'_>,
+    registration: &DelegateRegistration,
+) -> std::result::Result<(), StoreError> {
+    let prefix = cursor_prefix(registration);
+    let end = [prefix.as_slice(), &[2]].concat();
+    tx.execute(
+        "DELETE FROM endpoint_kv WHERE key>=?1 AND key<?2",
+        rusqlite::params![prefix, end],
+    )
+    .map_err(store_error)?;
+    Ok(())
+}
+
+fn cursor_scope(auth: &Authenticated, args: &rtk_sdk::services::api::dto::InboxRequest) -> Vec<u8> {
+    let registration = &auth.registration;
+    let mut prefix = cursor_prefix(registration);
+    prefix.extend([u8::from(args.mentioned), u8::from(args.replied_to)]);
+    prefix.push(registration.threads.len() as u8);
+    for thread in &registration.threads {
+        prefix.extend(thread.as_bytes());
+    }
+    prefix
+}
+
+impl AuthStore {
+    pub(crate) async fn resume_inbox(
+        &self,
+        auth: &Authenticated,
+        args: &rtk_sdk::services::api::dto::InboxRequest,
+    ) -> Result<InboxCursor> {
+        let id = match Continuation::parse(args.page.cursor.as_deref())? {
+            Continuation::After(after) => return Ok(InboxCursor::start(after)),
+            Continuation::Waiting(id) => id,
+        };
+        let mut key = cursor_scope(auth, args);
+        key.extend(id.as_bytes());
+        let private = self.private.clone();
+        Ok(self
+            .compute
+            .submit(move || {
+                private.with_txn(|tx| get(tx, &key)?.ok_or(StoreError::Refused(Outcome::NotFound)))
+            })?
+            .await??)
+    }
+
+    pub(crate) async fn save_inbox(
+        &self,
+        auth: &Authenticated,
+        args: &rtk_sdk::services::api::dto::InboxRequest,
+        cursor: InboxCursor,
+    ) -> Result<String> {
+        let credential = credential_key(&auth.token.to_bytes());
+        let mut key = cursor_scope(auth, args);
+        let private = self.private.clone();
+        let clock = self.endpoint.clock();
+        Ok(self
+            .compute
+            .submit(move || {
+                private.with_txn(|tx| {
+                    active_record(tx, &credential, clock.now())?;
+                    if !cursor.pending() {
+                        return Ok(Continuation::After(cursor.after.0).encode());
+                    }
+                    // Deduplicate identical checkpoints (in particular, repeated empty polls).
+                    // Never expose a digest that could be used to guess the waiting positions.
+                    let encoded = codec::to_vec(&cursor)
+                        .map_err(|_| StoreError::Refused(Outcome::Overloaded))?;
+                    if encoded.len() > codec::Limits::DEFAULT.max_size
+                        || cursor.block_count() > codec::Limits::DEFAULT.max_seq_len
+                    {
+                        return Err(StoreError::Refused(Outcome::Overloaded));
+                    }
+                    let mut index = key.clone();
+                    index.extend(rtk_sdk::services::crypto::sha256(&encoded));
+                    let id = match get::<RequestId>(tx, &index)? {
+                        Some(id) => id,
+                        None => {
+                            let id = crate::server::random_request();
+                            key.extend(id.as_bytes());
+                            put(tx, &key, &cursor)?;
+                            put(tx, &index, &id)?;
+                            id
+                        }
+                    };
+                    Ok(Continuation::Waiting(id).encode())
+                })
+            })?
+            .await??)
+    }
 }
 fn class_key(assistant: &Assistant) -> Vec<u8> {
     format!("assistant/{assistant:?}").into_bytes()
@@ -523,6 +647,7 @@ impl AuthStore {
                         let (key, bytes) = row.map_err(store_error)?;
                         let mut record = decode_record(&bytes)?;
                         if record.registration.principal == principal {
+                            forget_cursors(tx, &record.registration)?;
                             record.revoked = true;
                             record.revoked_at = Some(now);
                             if let Some(assistant) = &record.registration.assistant {
@@ -555,21 +680,7 @@ impl AuthStore {
             .submit(move || {
                 private.with_txn(|tx| {
                     let now = clock.now();
-                    let record =
-                        get_record(tx, &key)?.ok_or(StoreError::Refused(Outcome::PolicyDenied))?;
-                    if record.revoked
-                        || record
-                            .registration
-                            .expires
-                            .is_some_and(|expiry| expiry <= now)
-                    {
-                        return Err(StoreError::Refused(Outcome::PolicyDenied));
-                    }
-                    if let Some(assistant) = &record.registration.assistant
-                        && !classification(tx, assistant)?.permits_delegate(now)
-                    {
-                        return Err(StoreError::Refused(Outcome::UnsupportedForReachClass));
-                    }
+                    let record = active_record(tx, &key, now)?;
                     Ok(record.registration.principal)
                 })
             })?
@@ -609,23 +720,7 @@ impl AuthStore {
             .submit(move || {
                 private.with_txn(|tx| {
                     let now = clock.now();
-                    let record =
-                        get_record(tx, &key)?.ok_or(StoreError::Refused(Outcome::PolicyDenied))?;
-                    if record.revoked {
-                        return Err(StoreError::Refused(Outcome::PolicyDenied));
-                    }
-                    if record
-                        .registration
-                        .expires
-                        .is_some_and(|expires| expires <= now)
-                    {
-                        return Err(StoreError::Refused(Outcome::PolicyDenied));
-                    }
-                    if let Some(assistant) = &record.registration.assistant
-                        && !classification(tx, assistant)?.permits_delegate(now)
-                    {
-                        return Err(StoreError::Refused(Outcome::UnsupportedForReachClass));
-                    }
+                    let record = active_record(tx, &key, now)?;
                     if let Some(key) = record.registration.signature_key {
                         let nonce_key = [
                             b"nonce/".as_slice(),
@@ -747,6 +842,7 @@ impl AuthStore {
                     for (key, bytes) in records {
                         let mut record = decode_record(&bytes)?;
                         if ended(&record.registration) {
+                            forget_cursors(tx, &record.registration)?;
                             record.revoked = true;
                             record.operator_revoked = true;
                             record.revoked_at = Some(now);

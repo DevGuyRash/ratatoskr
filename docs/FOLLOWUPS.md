@@ -628,7 +628,7 @@ The daemon creates, lists, opens, revokes and explains handles (L0), snapshots a
 
 ## Gateway and delegates
 
-- **An inbox with many scattered waits can pause** (§17.4). The gateway keeps each reader’s cursor within 2,000 characters, reserving room for partial renewals. If the next withheld position would exceed that budget, polling and SSE stop before it. Keep the returned cursor and retry. The operator’s `closed` explanation reports observed stops for the space. A restart clears that diagnostic, while readers retain their positions.
+- **A delegate's outstanding inbox checkpoints use gateway storage** (§17.4). The gateway keeps distinct snapshots with pending positions so separate readers and interrupted streams can resume after a restart. Repeated identical snapshots share storage. Revoking the delegate clears them. A long backlog with many different page boundaries can grow `gateway.db`.
 
 - **A header-only assistant may claim a request** (reading of PRD §13.5 against §17.4). §13.5 closes every right to act, and §17.4 has such an agent claim and return a result. A gateway's credential may carry `claim` and no other (`gateway_bearer_allowed` in `rtk-policy`).
 - **A gateway's credential lasts an hour at most** (PRD §3.9). The operator creates the next one. The PRD has no renewal.
