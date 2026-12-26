@@ -63,6 +63,7 @@ impl Device {
 
 /// An org with its identity authority and its log, which the log's operator dates.
 struct Org {
+    second: SigningKey,
     root: SigningKey,
     id: OrgId,
     authority: SigningKey,
@@ -73,6 +74,7 @@ struct Org {
 impl Org {
     fn new() -> Self {
         Self {
+            second: key(KeyClass::Controller),
             root: key(KeyClass::OrgRoot),
             id: OrgId::from_bytes([7; 16]),
             authority: key(KeyClass::IdentityAuthority),
@@ -153,8 +155,11 @@ impl Org {
             controller_set: Some(
                 ControllerSet::new(
                     1,
-                    vec![KeyMaterial::Ed25519(controller.verifying_key())],
-                    1,
+                    vec![
+                        KeyMaterial::Ed25519(controller.verifying_key()),
+                        KeyMaterial::Ed25519(self.second.verifying_key()),
+                    ],
+                    2,
                     1,
                 )
                 .unwrap(),
@@ -190,6 +195,7 @@ impl Org {
             panic!("the principal is not in the log");
         };
         KeyEvidence {
+            acceptance: None,
             authority: IdentityAuthorityKeyCertificate::sign(
                 self.id,
                 self.authority.verifying_key(),
@@ -201,6 +207,7 @@ impl Org {
             named: Signed::sign(
                 NamedDevice {
                     kind: Some(rtk_proto::PrincipalKind::Human),
+                    controller_set: lookup.entry.controller_set.clone(),
                     principal,
                     device: device.id,
                     key: device.key.verifying_key(),
@@ -484,10 +491,26 @@ async fn a_reveal_goes_only_to_the_device_its_person_decides_with() {
         Outcome::PolicyInputStale
     );
 
-    let (sealed, _) = custodian
-        .reveal(on_phone(Some(newer.clone())))
-        .await
-        .unwrap();
+    assert_eq!(
+        refused(&custodian, on_phone(Some(newer.clone()))).await,
+        Outcome::CeremonyRequired
+    );
+    let newer = org.names(me, &phone, &[&controller, &org.second], now);
+    let mut quorum = on_phone(Some(newer.clone()));
+    let mut second = quorum.grants[0].clone();
+    second.key = org.second.verifying_key();
+    second.grant = Signed::sign(second.grant.statement, &org.second).unwrap();
+    quorum.grants.push(second);
+    let mut confirmation = quorum.confirmation.statement;
+    let signed: Vec<_> = quorum
+        .grants
+        .iter()
+        .map(|facts| facts.grant.clone())
+        .collect();
+    confirmation.rendered =
+        rtk_custodian::reveal::reveal_digest(&policy, me, phone.id, &shown.public_key(), &signed);
+    quorum.confirmation = Signed::sign(confirmation, &phone.key).unwrap();
+    let (sealed, _) = custodian.reveal(quorum).await.unwrap();
     let opened = rtk_crypto::hpke_open(
         &shown,
         rtk_custodian::reveal::REVEAL_INFO,
@@ -712,4 +735,93 @@ async fn a_custodian_confirmed_as_ones_own_is_not_somebody_elses() {
         )
         .await;
     assert_eq!(answer, IngestAnswer::Refused(Outcome::PolicyDenied));
+}
+
+/// A share needs the named recipient's own answer to this offer (§7.11, §12.9).
+#[tokio::test]
+async fn import_to_another_principal_requires_its_devices_signed_consent() {
+    let env = Env::new();
+    let now = env.now();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let other = principal(66);
+    let phone = Device::new(3, None);
+    let controller = key(KeyClass::Controller);
+    let target = X25519Secret::generate(&mut OsRng).public_key();
+    let desk = Device::new(67, Some(target));
+    let mut org = Org::new();
+    org.publish(creator.principal, &[&phone], &controller, now);
+    org.publish(other, &[&desk], &key(KeyClass::Controller), now);
+    custodian.pin_keys(org.pins());
+    let mut policy = own_policy(&creator, target, now);
+    policy.recipients[0].principal = other;
+    policy.recipients[0].device = Some(desk.id);
+    let value = token();
+    let mut request = creator.request(
+        &policy,
+        IngestOrigin::ImportFromDevice,
+        target,
+        value.len(),
+        now,
+    );
+    request.recipients = vec![CustodianRecipient {
+        principal: other,
+        device: desk.id,
+        custodian_key: target,
+    }];
+    let consent = rtk_proto::SecretAcceptance {
+        creator: creator.principal,
+        recipient: other,
+        device: desk.id,
+        space: request.space,
+        handle: policy.handle,
+        generation: policy.generation,
+        uses: policy
+            .uses
+            .iter()
+            .map(|u| (u.name.clone(), u.class))
+            .collect(),
+        at: now,
+    };
+    assert!(matches!(
+        custodian
+            .put(&creator.context(), request, Zeroizing::new(value))
+            .await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+    let signed = creator.confirm_with_grants(&phone.key, &policy, &[], now);
+    let activate = async |acceptance| {
+        let mut recipient = org.names(other, &desk, &[], now);
+        recipient.acceptance = acceptance;
+        custodian
+            .activate_named(
+                &creator.context(),
+                policy.handle,
+                &signed,
+                &phone.key.verifying_key(),
+                &[],
+                &[
+                    org.names(creator.principal, &phone, &[&controller], now),
+                    recipient,
+                ],
+            )
+            .await
+    };
+    assert_eq!(
+        activate(None).await,
+        IngestAnswer::Refused(Outcome::PolicyInputStale)
+    );
+    let mut different = consent.clone();
+    different.uses.clear();
+    for proof in [
+        Signed::sign(different, &desk.key).unwrap(),
+        Signed::sign(consent.clone(), &phone.key).unwrap(),
+    ] {
+        assert_eq!(
+            activate(Some(proof)).await,
+            IngestAnswer::Refused(Outcome::DeclinedByRecipientPolicy)
+        );
+    }
+    let payload = sealed(activate(Some(Signed::sign(consent, &desk.key).unwrap())).await);
+    assert_eq!(payload.envelopes[0].device, desk.id);
 }

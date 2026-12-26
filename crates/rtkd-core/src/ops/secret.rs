@@ -2152,7 +2152,7 @@ async fn ceremony_inner(
             let evidence = recipients::activation_evidence(
                 &endpoint,
                 custodian,
-                &record.policy,
+                &record,
                 confirmation.statement.device,
             )
             .await?;

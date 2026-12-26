@@ -233,7 +233,9 @@ impl MemberPosture {
                         && match (&held.named, keys) {
                             // It counts only while the certificate that came with it does.
                             (Some(named), Some(keys)) => {
-                                keys.said_in(&named.statement) && held.authority == issued.authority
+                                keys.said_in(&named.statement)
+                                    && named.statement.controller_set.as_ref() == Some(set)
+                                    && held.authority == issued.authority
                             }
                             (None, None) => true,
                             _ => false,
@@ -267,6 +269,7 @@ impl MemberPosture {
         issued.named = Some(Signed::sign(
             NamedDevice {
                 kind: Some(keys.kind),
+                controller_set: Some(issued.controller_set.clone()),
                 principal: self.principal,
                 device: self.device,
                 key: keys.key,

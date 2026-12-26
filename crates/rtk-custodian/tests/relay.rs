@@ -745,13 +745,19 @@ async fn a_custodian_apart_from_its_endpoint_seals_to_no_other_on_its_word() {
         if stands_apart {
             installed.custodian.stand_apart();
         }
-        releases_nothing(&creator, &installed, &other).await;
+        releases_nothing(&creator, &installed, &other, stands_apart).await;
     }
 }
-async fn releases_nothing(creator: &Creator, installed: &Party, other: &Party) {
+async fn releases_nothing(
+    creator: &Creator,
+    installed: &Party,
+    other: &Party,
+    installed_service: bool,
+) {
     let policy = policy_for(creator, &[(installed, 2)], &[other], 1);
     let relay = installed.relay(&policy, &child_of(&policy, other, 1), other);
-    let generate = async |recipient: &Party| {
+    let owner = Creator::new(3);
+    let generate = async |creator: &Creator, recipient: &Party| {
         let policy = policy_for(creator, &[(recipient, 2)], &[], 0);
         let mut request = creator.request(
             &policy,
@@ -787,11 +793,18 @@ async fn releases_nothing(creator: &Creator, installed: &Party, other: &Party) {
             Outcome::CapabilityAbsent
         );
         assert!(matches!(
-            generate(other).await,
+            generate(creator, other).await,
             IngestAnswer::Refused(Outcome::CapabilityAbsent)
         ));
+        if installed_service {
+            // Sharing the custodian does not prove the other principal consented.
+            assert!(matches!(
+                generate(creator, installed).await,
+                IngestAnswer::Refused(Outcome::CapabilityAbsent)
+            ));
+        }
         assert!(matches!(
-            generate(installed).await,
+            generate(&owner, installed).await,
             IngestAnswer::Sealed { .. }
         ));
     }

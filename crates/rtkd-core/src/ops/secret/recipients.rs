@@ -128,6 +128,18 @@ pub(super) async fn admit(
         .iter()
         .map(|recipient| (recipient.principal, recipient.device))
         .collect();
+    consents(client, space, policy, nonce, devices)
+        .await
+        .map(drop)
+}
+
+async fn consents(
+    client: &rtk_sdk::BrokerClient,
+    space: SpaceId,
+    policy: &UsePolicy,
+    nonce: [u8; 32],
+    devices: Vec<(PrincipalId, rtk_types::DeviceId)>,
+) -> Result<Vec<rtk_sdk::SecretConsent>> {
     let offered = rtk_sdk::OfferedSecret {
         handle: policy.handle,
         nonce,
@@ -143,9 +155,9 @@ pub(super) async fn admit(
         .secret_consents(space, devices, offered, ANSWER)
         .await
         .map_err(|error| Error::refused(error.outcome(), "secret recipient consent"))?;
-    match consents.into_iter().find_map(|consent| consent.refusal) {
+    match consents.iter().find_map(|consent| consent.refusal.clone()) {
         Some(outcome) => Err(Error::refused(outcome, "secret recipient consent")),
-        None => Ok(()),
+        None => Ok(consents),
     }
 }
 
@@ -184,6 +196,7 @@ pub(super) async fn evidence(
         .await
         .map_err(|error| Error::refused(error.outcome(), "evidence of whose key it is"))?;
     Ok(rtk_custodian::KeyEvidence {
+        acceptance: None,
         authority: named.authority,
         named: named.named,
         checkpoint: named.proof.checkpoint,
@@ -197,33 +210,68 @@ pub(super) async fn evidence(
 pub(super) async fn activation_evidence(
     endpoint: &crate::endpoint::EndpointRuntime,
     custodian: &crate::custody::CustodianPeer,
-    policy: &UsePolicy,
+    record: &crate::secret_state::Record,
     device: rtk_types::DeviceId,
 ) -> Result<Vec<rtk_custodian::KeyEvidence>> {
     if !custodian.stands_apart() {
         return Ok(Vec::new());
     }
+    let policy = &record.policy;
     let own = custodian.describe().await?.identity;
     let others: Vec<_> = policy
         .recipients
         .iter()
         .filter(|recipient| {
-            recipient.custodian != own.custodian_key.into()
-                && !own
-                    .earlier
-                    .iter()
-                    .any(|key| recipient.custodian == (*key).into())
+            recipient.principal != policy.creator
+                || recipient.custodian != own.custodian_key.into()
+                    && !own
+                        .earlier
+                        .iter()
+                        .any(|key| recipient.custodian == (*key).into())
         })
         .collect();
     if others.is_empty() {
         return Ok(Vec::new());
+    }
+    // Refresh an offer that expired while the person was deciding. The
+    // recipient's device signature, not a status from this endpoint, travels.
+    let devices = others
+        .iter()
+        .filter(|r| r.principal != policy.creator)
+        .map(|r| {
+            r.device.map(|id| (r.principal, id)).ok_or_else(|| {
+                Error::refused(Outcome::CeremonyRequired, "confirm the recipient device")
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut agreed = BTreeMap::new();
+    if !devices.is_empty() {
+        let authority = record
+            .authority
+            .as_ref()
+            .ok_or_else(|| Error::refused(Outcome::PolicyInputStale, "missing secret authority"))?;
+        let client = endpoint.sequencer().await?;
+        for consent in consents(
+            &client,
+            record.space,
+            policy,
+            authority.statement.nonce,
+            devices,
+        )
+        .await?
+        {
+            if let Some(proof) = consent.acceptance {
+                agreed.insert((proof.statement.recipient, proof.statement.device), proof);
+            }
+        }
     }
     let mut found = vec![evidence(endpoint, policy.creator, device).await?];
     for recipient in others {
         let device = recipient.device.ok_or_else(|| {
             Error::refused(Outcome::CeremonyRequired, "confirm the recipient device")
         })?;
-        let proof = evidence(endpoint, recipient.principal, device).await?;
+        let mut proof = evidence(endpoint, recipient.principal, device).await?;
+        proof.acceptance = agreed.remove(&(recipient.principal, device));
         if proof
             .named
             .statement

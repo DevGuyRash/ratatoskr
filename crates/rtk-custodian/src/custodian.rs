@@ -516,7 +516,7 @@ impl Custodian {
             return true;
         }
         self.inner.conformance.facts.claimed == rtk_types::CustodianClass::Sc3
-            && !self.inner.apart.load(std::sync::atomic::Ordering::Acquire)
+            && !self.stands_apart()
     }
 
     /// Refuse what rests on a key nobody showed evidence for: everything where [`crate::named`]
@@ -529,6 +529,10 @@ impl Custodian {
             Outcome::CapabilityAbsent,
             "a custodian apart from its endpoint cannot verify whose key it was named",
         ))
+    }
+
+    pub(crate) fn stands_apart(&self) -> bool {
+        self.inner.apart.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// This custodian is installed to stand apart from its endpoint, whatever class it can state:

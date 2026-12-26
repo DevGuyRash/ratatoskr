@@ -28,7 +28,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 pub(crate) const OFFER_CONTROL: &str = "rtk.secret.offer/1";
-pub(crate) const ANSWER_CONTROL: &str = "rtk.secret.offer-answer/1";
+pub(crate) const ANSWER_CONTROL: &str = "rtk.secret.offer-answer/2";
 const CONSENT: &str = "secret-consent";
 const ANSWERED: &str = "secret-consent-answered";
 /// Secrets sealed to this device's custodian that its driver has not handed over yet.
@@ -80,6 +80,7 @@ struct Answer {
     secret: [u8; 32],
     /// Why such a secret would be refused, or nothing.
     refusal: Option<Outcome>,
+    acceptance: Option<Signed<rtk_proto::SecretAcceptance>>,
 }
 
 /// A recipient's standing answer to an offer.
@@ -87,6 +88,9 @@ struct Answer {
 pub struct SecretConsent {
     /// Why it would refuse such a secret, or nothing.
     pub refusal: Option<Outcome>,
+    /// The signed affirmative answer for the sealing custodian.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<Signed<rtk_proto::SecretAcceptance>>,
     /// When the space's sequencer delivered the answer.
     pub at: Timestamp,
 }
@@ -250,7 +254,25 @@ pub(crate) fn answer(
         )?
         .err()
     };
+    let acceptance = if refusal.is_none() {
+        Some(Signed::sign(
+            rtk_proto::SecretAcceptance {
+                creator,
+                recipient: ctx.principal()?,
+                device: ctx.inner.device,
+                space: record.space,
+                handle: offer.secret.handle,
+                generation: offer.secret.generation,
+                uses: offer.secret.uses,
+                at: ctx.now,
+            },
+            ctx.inner.keys().signing(),
+        )?)
+    } else {
+        None
+    };
     let answer = Answer {
+        acceptance,
         sender,
         secret,
         refusal,
@@ -274,13 +296,15 @@ pub(crate) fn answered(
     let Ok(answer) = rtk_codec::from_slice::<Answer>(bytes) else {
         return Ok(());
     };
-    if answer.sender != ctx.principal()? {
+    if answer.sender != ctx.principal()? || answer.acceptance.is_some() == answer.refusal.is_some()
+    {
         return Ok(());
     }
     ctx.tx.put(
         CONSENT,
         &consent_key(space, device, &answer.secret),
         &SecretConsent {
+            acceptance: answer.acceptance,
             refusal: answer.refusal,
             at: annotation.statement.delivered_at,
         },
@@ -303,11 +327,37 @@ fn standing(
     space: SpaceId,
     device: DeviceId,
     secret: &[u8; 32],
+    recipient: PrincipalId,
+    offered: &OfferedSecret,
 ) -> Result<Option<SecretConsent>> {
-    Ok(ctx
+    let Some(held) = ctx
         .tx
         .get::<SecretConsent>(CONSENT, &consent_key(space, device, secret))?
-        .filter(|held| held.at.is_fresh(ctx.now, defaults::CONSENT_FRESHNESS)))
+        .filter(|held| held.at.is_fresh(ctx.now, defaults::CONSENT_FRESHNESS))
+    else {
+        return Ok(None);
+    };
+    if held.refusal.is_none() {
+        let Some(signed) = &held.acceptance else {
+            return Ok(None);
+        };
+        let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, recipient, device)?;
+        let Ok(proof) = signed.verify(&key) else {
+            return Ok(None);
+        };
+        if proof.device != device
+            || proof.recipient != recipient
+            || proof.creator != offered.creator
+            || proof.space != space
+            || proof.handle != offered.handle
+            || proof.generation != offered.generation
+            || proof.uses != offered.uses
+            || !proof.at.is_fresh(ctx.now, defaults::CONSENT_FRESHNESS)
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(held))
 }
 
 /// The custodians `entry` publishes with their statement keys, strongest class first and then the
@@ -627,12 +677,16 @@ impl BrokerClient {
         let mut asked = false;
         loop {
             let devices = recipients.clone();
+            let intent = secret.clone();
             let held = endpoint
                 .run(move |ctx| {
                     devices
                         .into_iter()
                         .map(|(principal, device)| {
-                            Ok((principal, standing(ctx, space, device, &offered)?))
+                            Ok((
+                                principal,
+                                standing(ctx, space, device, &offered, principal, &intent)?,
+                            ))
                         })
                         .collect::<Result<Vec<_>>>()
                 })

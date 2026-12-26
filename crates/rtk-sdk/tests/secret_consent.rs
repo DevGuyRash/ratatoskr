@@ -104,6 +104,21 @@ async fn an_answer_stands_only_for_the_offer_it_was_given_to() {
         .await
         .unwrap();
     assert_eq!(given.refusal, None);
+    let proof = given
+        .acceptance
+        .as_ref()
+        .unwrap()
+        .verify(&agent.endpoint.device_key())
+        .unwrap();
+    assert_eq!(
+        (proof.recipient, proof.device, proof.space),
+        (agent.principal, agent.device, space)
+    );
+    assert_eq!(
+        (proof.creator, proof.handle, proof.generation),
+        (creator.principal, offered.handle, offered.generation)
+    );
+    assert_eq!(proof.uses, offered.uses);
 
     // The recipient answers nothing from here on.
     agents.close().await;

@@ -552,7 +552,7 @@ impl Custodian {
             .map_err(|_| Error::new(Outcome::CeremonyRequired, "confirmation signature"))?;
         let ceremony = activates(statement, &pending.bundle.policy, grants)
             && pending.principal == creator.principal;
-        if !self.takes_named_keys() && self.names_others(&pending.recipients) {
+        if !self.takes_named_keys() && self.names_others(creator.principal, &pending.recipients) {
             if !ceremony
                 || statement.channel != rtk_proto::CeremonyChannel::SeparateDevice
                 || statement.rendered != activation_grant_digest(&pending.bundle.policy, grants)
@@ -568,7 +568,7 @@ impl Custodian {
             self.deciding_device(creator.principal, statement.device, device_key, confirming)
                 .await?;
             for recipient in &pending.recipients {
-                if !self.names_others(std::slice::from_ref(recipient)) {
+                if !self.names_others(creator.principal, std::slice::from_ref(recipient)) {
                     continue;
                 }
                 // The person confirmed the policy: whom it names, not whom the request did.
@@ -581,7 +581,8 @@ impl Custodian {
                         "the confirmed policy names another recipient for this custodian",
                     ));
                 }
-                self.named_recipient(recipient, evidence).await?;
+                self.named_recipient(recipient, &pending.bundle.policy, pending.space, evidence)
+                    .await?;
             }
         }
         let activation = rtk_proto::tagged_digest(
@@ -851,9 +852,10 @@ impl Custodian {
             || request.recipients.iter().any(|r| {
                 !recipients.iter().any(|named| {
                     named.custodian == r.custodian_key.into()
-                        && named.device.is_none_or(|device| {
-                            device == r.device && named.principal == r.principal
-                        })
+                        && match named.device {
+                            Some(device) => device == r.device && named.principal == r.principal,
+                            None => !self.stands_apart() || named.principal == r.principal,
+                        }
                 })
             })
         {
@@ -864,14 +866,19 @@ impl Custodian {
         Ok(())
     }
 
-    /// Whether `recipients` name a custodian other than this one. A policy may name this one by a
-    /// key it has rotated since.
-    fn names_others(&self, recipients: &[CustodianRecipient]) -> bool {
+    /// A different principal still owes consent when it shares this installation's
+    /// custodian. A policy may name this custodian by an earlier key.
+    fn names_others(
+        &self,
+        creator: rtk_types::PrincipalId,
+        recipients: &[CustodianRecipient],
+    ) -> bool {
         let mut own = self.inner.keys.earlier_keys();
         own.push(self.inner.keys.custodian_key());
-        recipients
-            .iter()
-            .any(|recipient| !own.contains(&recipient.custodian_key))
+        recipients.iter().any(|recipient| {
+            !own.contains(&recipient.custodian_key)
+                || self.stands_apart() && recipient.principal != creator
+        })
     }
 
     /// Validate, register and seal one value (all creation paths).
@@ -897,7 +904,7 @@ impl Custodian {
         };
         let value = value.with_entropy(entropy);
         self.check_creation(creator, &request, &bundle, &value)?;
-        if self.names_others(&request.recipients) {
+        if self.names_others(creator.principal, &request.recipients) {
             // An import waits here, sealed to this custodian, for the ceremony that shows whose the
             // keys are. A value made here leaves at once.
             match request.origin {
