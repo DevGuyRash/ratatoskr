@@ -166,7 +166,13 @@ where
             .unwrap()
         })
         .collect(),
-        &[],
+        // Of the rest nothing changes: to leave an allowance out would not narrow it.
+        &[
+            rtk_proto::ConsentAction::Contact,
+            rtk_proto::ConsentAction::Admission,
+            rtk_proto::ConsentAction::Dispatch,
+            rtk_proto::ConsentAction::Wake,
+        ],
     )
     .await;
     for linked in [false, true] {
