@@ -26,7 +26,7 @@ mod error;
 mod federation;
 mod handling;
 mod monetary;
-pub use monetary::{BudgetCommand, BudgetView, ModelCostBinding};
+pub use monetary::{BudgetCommand, BudgetView, GenerationEnded, ModelCostBinding};
 mod outbound;
 mod patterns;
 mod register;

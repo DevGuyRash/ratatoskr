@@ -13,6 +13,7 @@ const BINDING: &str = "monetary-binding";
 const RESERVATION: &str = "monetary-reservation";
 const RETIRED: &str = "monetary-reservation-retired";
 const STARTED: &str = "monetary-provider-started";
+const ENDED: &str = "monetary-generation-ended";
 const IN_FLIGHT: &str = "monetary-subtree-in-flight";
 
 // Older ledgers have no counter. Reconstruct it on first admission from the durable
@@ -27,9 +28,11 @@ fn outstanding(ctx: &Ctx<'_>, root: BudgetId) -> Result<u64> {
         }
         let ledger = load(ctx, id)?;
         pending.extend(ledger.children());
-        count = count
-            .checked_add(ledger.reservations().count() as u64)
-            .ok_or(Outcome::BudgetDenied)?;
+        for row in ledger.reservations() {
+            if !ctx.tx.exists(ENDED, &reservation_key(id, row.id))? {
+                count = count.checked_add(1).ok_or(Outcome::BudgetDenied)?;
+            }
+        }
     }
     Ok(count)
 }
@@ -143,6 +146,7 @@ fn view(ledger: &BudgetLedger) -> Result<BudgetView> {
         finite_overshoot_bound: if ledger.advisory() { None } else { Some(0) },
         bound_requires_correct_prices_and_provider_output_limit: !ledger.advisory(),
         reservations: ledger.reservations().cloned().collect(),
+        generation_ended: None,
     })
 }
 impl Endpoint {
@@ -369,6 +373,48 @@ impl Endpoint {
                     store(ctx, &mut ledger)?;
                     id
                 }
+                Command::ConfirmGenerationEnded { ledger, request } => {
+                    if ctx.delegate.is_some()
+                        || ctx.identity()?.credential.statement.kind
+                            != rtk_proto::PrincipalKind::Human
+                    {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    let state = load(ctx, ledger)?;
+                    let key = binding_key(ledger, request);
+                    let mut result = view(&state)?;
+                    if let Some(receipt) = ctx.tx.get(ENDED, &key)? {
+                        result.generation_ended = Some(receipt);
+                        return Ok(result);
+                    }
+                    let attempt = AttemptId::from_bytes(*request.as_bytes());
+                    let row = state.reservation(attempt).ok_or(Outcome::NotFound)?;
+                    if row.state != rtk_delivery::ReservationState::Disputed
+                        || !ctx.tx.exists(STARTED, &key)?
+                    {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    let binding: ModelCostBinding =
+                        ctx.tx.get(BINDING, &key)?.ok_or(Outcome::NotFound)?;
+                    let receipt = rtk_proto::Signed::sign(
+                        rtk_delivery::GenerationEnded {
+                            ledger,
+                            request,
+                            space: binding.space,
+                            operator: ctx.principal()?,
+                            device: ctx.inner.device,
+                            at: ctx.now,
+                            disputed_maximum: row.disputed,
+                        },
+                        ctx.inner.keys().signing(),
+                    )?;
+                    ctx.next_generation()?;
+                    // Rebuild any missing counter before recording the release.
+                    release_slot(ctx, ledger)?;
+                    ctx.tx.put(ENDED, &key, &receipt)?;
+                    result.generation_ended = Some(receipt);
+                    return Ok(result);
+                }
                 Command::SelfReport {
                     ledger: id,
                     report,
@@ -488,7 +534,9 @@ impl Endpoint {
                 }
                 _ => return Err(Outcome::CasConflict.into()),
             }
-            release_slot(ctx, ledger)?;
+            if !ctx.tx.exists(ENDED, &binding_key(ledger, request))? {
+                release_slot(ctx, ledger)?;
+            }
             store(ctx, &mut ledger_state)?;
             view(&ledger_state)
         })

@@ -75,6 +75,7 @@ pub fn responses() -> BTreeMap<String, Value> {
         finite_overshoot_bound: Some(0),
         bound_requires_correct_prices_and_provider_output_limit: true,
         reservations: vec![],
+        generation_ended: None,
     };
     let binding = rtk_delivery::ModelCostBinding {
         ledger: budget.ledger,
