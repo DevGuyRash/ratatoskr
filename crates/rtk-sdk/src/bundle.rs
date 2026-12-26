@@ -334,6 +334,7 @@ fn apply_item(
         receive::Sequenced::Delivery {
             deliver: Box::new(deliver),
             freshness: freshness.cloned(),
+            join: None,
         },
     )? {
         receive::Taken::Applied(reports) => Ok(reports

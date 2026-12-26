@@ -63,7 +63,7 @@ pub(crate) fn recipients(record: &LogRecord, seq: Seq, roster: &Roster) -> BTree
                             until: None,
                         }
                     ),
-                    ViewClass::Message(_)
+                    ViewClass::Message(_) | ViewClass::Joined(_)
                 )
         })
         .map(|(device, _)| *device)

@@ -168,6 +168,9 @@ pub(crate) fn broker_offer(
         .map(|def| def.capability_id())
         .chain(services)
         .collect();
+    if let Some(def) = rtk_types::capabilities::lookup(rtk_types::capabilities::WAKE_JOIN) {
+        ids.push(def.capability_id());
+    }
     if postgres && let Ok(id) = "store.postgres.fenced".parse() {
         ids.push(id);
     }
@@ -490,7 +493,10 @@ impl Sessions {
             expires,
             batch: AtomicU64::new(0),
             nonces: Mutex::new((BTreeSet::new(), HashSet::new())),
-            outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone())),
+            outbox: tokio::sync::Mutex::new(Outbox::new(
+                tx.clone(),
+                &pending.challenge.statement.selection,
+            )),
             live: tokio::sync::Mutex::new(rx),
             delivery_changed: tokio::sync::watch::channel(()).0,
             subscribed: Mutex::new(BTreeSet::new()),
@@ -630,12 +636,12 @@ impl Sessions {
             probationary: AtomicBool::new(caller.probationary),
             origin,
             session_key: statement.device_key,
-            selection,
+            selection: selection.clone(),
             expires: certified_until(&presented, &verified, now)
                 .min(now.saturating_add(DurationMs::from_millis(shared.limits.session_ttl_ms))),
             batch: AtomicU64::new(0),
             nonces: Mutex::new((BTreeSet::new(), HashSet::new())),
-            outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone())),
+            outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone(), &selection)),
             live: tokio::sync::Mutex::new(rx),
             delivery_changed: tokio::sync::watch::channel(()).0,
             subscribed: Mutex::new(BTreeSet::new()),
@@ -1297,14 +1303,23 @@ struct Ready {
 
 /// A session's delivery state.
 pub(crate) struct Outbox {
+    joins: bool,
     tx: mpsc::Sender<Live>,
     spaces: BTreeMap<SpaceId, Sub>,
     ready: VecDeque<Ready>,
 }
 
+fn wake_joins(selection: &CapabilitySelection) -> bool {
+    selection
+        .ids
+        .iter()
+        .any(|id| id.as_str() == rtk_types::capabilities::WAKE_JOIN)
+}
+
 impl Outbox {
-    fn new(tx: mpsc::Sender<Live>) -> Self {
+    fn new(tx: mpsc::Sender<Live>, selection: &CapabilitySelection) -> Self {
         Self {
+            joins: wake_joins(selection),
             tx,
             spaces: BTreeMap::new(),
             ready: VecDeque::new(),
@@ -1389,17 +1404,19 @@ impl Outbox {
                 if sub.removed || sub.catch_up != CatchUp::Live || item.seq <= sub.delivered {
                     return;
                 }
-                if item.seq != after(sub.delivered) {
-                    // A gap: read it from the store, live delivery resumes after.
+                let Some(Ok(frame)) = (item.seq == after(sub.delivered))
+                    .then(|| item.frame_for(sub.recipient, self.joins))
+                else {
+                    // A gap or unusable frame: read it from the store, live delivery resumes after.
                     sub.catch_up = CatchUp::Items {
                         from: after(sub.delivered),
                         noticed: sub.delivered,
                     };
                     return;
-                }
-                if let Some(frame) = item.frame_for(sub.recipient) {
+                };
+                if let Some(frame) = frame {
                     self.ready.push_back(Ready {
-                        frame: frame.clone(),
+                        frame,
                         item: Some((item.space, item.seq, item.burns)),
                     });
                 }
@@ -1547,7 +1564,7 @@ impl Outbox {
                     CatchUp::Items { noticed, .. } => !(authority && seq <= noticed),
                     CatchUp::Tail | CatchUp::Live => true,
                 };
-                let class = classify(&record, seq, recipient);
+                let class = classify(&record, seq, recipient).negotiated(self.joins);
                 (take && class != ViewClass::Skip).then_some((seq, generation, record, class))
             })
             .collect();
@@ -2110,7 +2127,7 @@ where
         }
         (caps::SIGNATURE_BINDING, core_ops::CURSOR_READ) => {
             let read: CursorRead = frame.open()?;
-            cursor_read(shared, &caller, read).await
+            cursor_read(shared, &caller, read, wake_joins(&session.selection)).await
         }
         (caps::SIGNATURE_BINDING, core_ops::SESSION_RESUME) => {
             let resume: SessionResume = frame.open()?;
@@ -3489,6 +3506,7 @@ async fn cursor_read<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
     read: CursorRead,
+    joins: bool,
 ) -> BrokerResult<Vec<Frame>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -3543,7 +3561,7 @@ where
         size = size.saturating_add(item.ciphertext.len());
         last_read = Some(item.seq);
         let record = LogRecord::decode(&item.ciphertext)?;
-        let class = classify(&record, item.seq, recipient);
+        let class = classify(&record, item.seq, recipient).negotiated(joins);
         if class != ViewClass::Skip {
             if recovery_burns
                 .as_ref()

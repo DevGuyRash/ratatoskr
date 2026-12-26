@@ -35,11 +35,8 @@ const HANDED: &str = "wake-handed";
 /// A hook that has not confirmed a briefing by now did not deliver it: the harnesses are told
 /// to wait half as long.
 const HANDED_FOR: DurationMs = DurationMs::from_secs(60);
-/// The latest wake a broker granted this principal, by space: later ones may have joined it.
-const GRANTED: &str = "wake-granted";
-/// Messages whose wake joined a granted one (§11.5): that grant, and what [`TAKEN`] counted when
-/// the message arrived.
-const JOINED: &str = "wake-joined";
+/// Signed broker decisions and the briefing count at arrival. Ignore legacy time-based guesses.
+const JOINED: &str = "wake-joined-signed";
 /// How many wakes the agent has taken whose briefing covers a space, by space.
 const TAKEN: &str = "wakes-taken";
 /// Receipts this device issued about dispatches and the ones recipients returned for its own
@@ -196,36 +193,24 @@ pub(crate) fn mark_unread(tx: &Tx<'_>, message: MessageRef) -> Result<()> {
     )
 }
 
-/// Note a wake the broker granted, whatever became of its message here: later ones may have joined
-/// it (§11.5), and its sender may be somebody whose messages this endpoint refuses.
-pub(crate) fn granted(tx: &Tx<'_>, annotation: &DeliveryAnnotation) -> Result<()> {
-    if annotation.wake_granted == WakeLevel::None {
-        return Ok(());
-    }
-    tx.put(GRANTED, annotation.space.as_bytes(), annotation)
-}
-
-/// Note which granted wake that of an arriving message joined, if it did. A broker gives such a
-/// wake no grant of its own (§11.5).
+/// Keep a broker-confirmed join only for an unread delivery to this principal (§11.5).
 pub(crate) fn arrived(
     ctx: &Ctx<'_>,
     header: &rtk_proto::PublicHeader,
     annotation: &DeliveryAnnotation,
+    join: &Signed<rtk_proto::WakeJoin>,
 ) -> Result<()> {
-    if annotation.wake_granted != WakeLevel::None
-        || header.wake_requested == WakeLevel::None
-        || !header.wake_targets.contains(&ctx.principal()?)
+    let key = seq_key(annotation.space, annotation.seq);
+    if ctx.tx.exists(UNREAD, &key)?
+        && join.covers(
+            &crate::sequencer::key(ctx, annotation.space)?,
+            ctx.principal()?,
+            header,
+            annotation,
+        )
     {
-        return Ok(());
-    }
-    let covering = ctx
-        .tx
-        .get::<DeliveryAnnotation>(GRANTED, annotation.space.as_bytes())?
-        .filter(|granted| granted.covers(annotation));
-    if let Some(covering) = covering {
-        let key = seq_key(annotation.space, annotation.seq);
-        let taken = taken(ctx.tx, annotation.space)?;
-        ctx.tx.put(JOINED, &key, &(covering, taken))?;
+        ctx.tx
+            .put(JOINED, &key, &(join, taken(ctx.tx, annotation.space)?))?;
     }
     Ok(())
 }
@@ -238,9 +223,11 @@ pub(crate) fn joined(
     tx: &Tx<'_>,
     message: MessageRef,
     again: bool,
-) -> Result<Option<DeliveryAnnotation>> {
+) -> Result<Option<Signed<rtk_proto::WakeJoin>>> {
     let key = seq_key(message.space, message.seq);
-    let Some((covering, at_arrival)) = tx.get::<(DeliveryAnnotation, u64)>(JOINED, &key)? else {
+    let Some((covering, at_arrival)) =
+        tx.get::<(Signed<rtk_proto::WakeJoin>, u64)>(JOINED, &key)?
+    else {
         return Ok(None);
     };
     let waits = at_arrival == taken(tx, message.space)?

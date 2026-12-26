@@ -2151,14 +2151,19 @@ async fn handle_frame(
                 }
             }
         }
-    } else if frame.is::<Deliver>() {
-        let deliver: Deliver = frame.open()?;
+    } else if frame.is::<Deliver>() || frame.is::<rtk_proto::JoinedDelivery>() {
+        let (deliver, join) = if frame.is::<rtk_proto::JoinedDelivery>() {
+            let joined: rtk_proto::JoinedDelivery = frame.open()?;
+            (joined.delivery, Some(joined.join))
+        } else {
+            (frame.open::<Deliver>()?, None)
+        };
         let at = (
             deliver.annotation.statement.space,
             deliver.annotation.statement.seq,
         );
         // Receipts and denials were queued with the item; the session sends them.
-        match endpoint.process_delivery(deliver).await {
+        match endpoint.process_with_join(deliver, join).await {
             Ok(_) => {
                 attempts.applied(at);
                 inflight.came(at);

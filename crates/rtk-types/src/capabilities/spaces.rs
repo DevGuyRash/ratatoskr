@@ -7,7 +7,17 @@ use super::CapabilityKind::{Optional, SpaceRequired};
 /// or never does.
 pub const SPACE_TRANSPARENT: &str = "space.transparent";
 
+/// Negotiated delivery of a recipient's signed wake coalescing decision (§11.5).
+pub const WAKE_JOIN: &str = "wake.join";
+
 pub(super) const ENTRIES: &[CapabilityDef] = &[
+    CapabilityDef {
+        id: WAKE_JOIN,
+        kind: Optional,
+        semantics: "A joined delivery carries the broker's signed wake decision for this message and recipient (§11.5).",
+        bounds: &[],
+        withdrawn: false,
+    },
     CapabilityDef {
         id: "space.direct",
         kind: SpaceRequired,

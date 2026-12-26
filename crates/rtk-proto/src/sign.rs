@@ -70,6 +70,9 @@ pub mod classes {
     /// Broker delivery annotations (§6.3).
     pub const DELIVERY_ANNOTATION: StatementClass =
         StatementClass::new("ratatoskr.delivery-annotation", KeyClass::Broker);
+    /// Recipient-specific coalescing evidence (§11.5).
+    pub const WAKE_JOIN: StatementClass =
+        StatementClass::new("ratatoskr.wake-join", KeyClass::Broker);
     /// Receipts a broker issues (§9.2).
     pub const RECEIPT_BROKER: StatementClass =
         StatementClass::new("ratatoskr.receipt.broker", KeyClass::Broker);
@@ -207,6 +210,7 @@ pub mod classes {
         HEADER,
         CLEAR_FRAME,
         DELIVERY_ANNOTATION,
+        WAKE_JOIN,
         RECEIPT_BROKER,
         RECEIPT_DEVICE,
         ATTEMPT,

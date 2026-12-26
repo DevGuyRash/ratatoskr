@@ -2178,6 +2178,9 @@ pub struct MessageRecord {
     pub epoch: u64,
     /// The wake level granted to each woken principal (absent: `none`).
     pub grants: BTreeMap<PrincipalId, WakeLevel>,
+    /// Broker-confirmed joins and their dispatch ceilings. Old log entries prove no join.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub joins: BTreeMap<PrincipalId, WakeLevel>,
     /// The wake outcome reported to the sender, when a wake was reduced.
     pub wake: Option<Outcome>,
     /// Always absent. It stays so that stored records keep their encoding.
@@ -2348,6 +2351,22 @@ pub(crate) struct Signer<'a> {
 }
 
 impl Signer<'_> {
+    pub(crate) fn join(
+        &self,
+        message: MessageRef,
+        recipient: PrincipalId,
+        level: WakeLevel,
+    ) -> BrokerResult<Signed<rtk_proto::WakeJoin>> {
+        Ok(Signed::sign(
+            rtk_proto::WakeJoin {
+                message,
+                recipient,
+                level,
+            },
+            self.key,
+        )?)
+    }
+
     /// The annotation of item `(space, seq, generation)` for a recipient granted `wake`.
     pub(crate) fn annotation(
         &self,
@@ -2605,12 +2624,24 @@ pub(crate) enum ViewClass {
     Header,
     /// An application message, with the wake level granted to the recipient's principal.
     Message(WakeLevel),
+    /// A delivery with recipient-specific proof of coalescing.
+    Joined(PrincipalId),
     /// A commit, to an existing member.
     Commit,
     /// A commit's Welcome, to a device it adds.
     Welcome,
     /// An authority notice.
     Notice,
+}
+
+impl ViewClass {
+    /// A legacy recipient sees the same item without the optional proof.
+    pub(crate) fn negotiated(self, joins: bool) -> Self {
+        match self {
+            Self::Joined(_) if !joins => Self::Message(WakeLevel::None),
+            class => class,
+        }
+    }
 }
 
 /// One recipient: a device, its principal, the position it joined at and, for one that was removed,
@@ -2637,6 +2668,9 @@ pub(crate) fn classify(record: &LogRecord, seq: Seq, recipient: Recipient) -> Vi
             if !addressed {
                 return ViewClass::Header;
             }
+            if m.joins.contains_key(&recipient.principal) {
+                return ViewClass::Joined(recipient.principal);
+            }
             ViewClass::Message(
                 m.grants
                     .get(&recipient.principal)
@@ -2658,7 +2692,7 @@ pub(crate) fn classify(record: &LogRecord, seq: Seq, recipient: Recipient) -> Vi
     }
 }
 
-/// Every class some recipient of `record` can see, for precomputing the live fan-out's frames.
+/// Shared frames for live fan-out. Recipient-specific proofs are prepared separately.
 pub(crate) fn classes(record: &LogRecord) -> Vec<ViewClass> {
     match record {
         LogRecord::Message(m) => {
@@ -2688,6 +2722,25 @@ pub(crate) fn frame(
 ) -> BrokerResult<Option<rtk_proto::Frame>> {
     let frame = match (record, class) {
         (_, ViewClass::Skip) => return Ok(None),
+        (LogRecord::Message(m), ViewClass::Joined(recipient)) => {
+            let annotation = signer.annotation(space, seq, generation, record, WakeLevel::None)?;
+            let level = *m
+                .joins
+                .get(&recipient)
+                .ok_or(BrokerError::Failed("missing joined wake"))?;
+            let join = signer.join(annotation.statement.message_ref(), recipient, level)?;
+            rtk_proto::Frame::wrap(
+                0,
+                &rtk_proto::JoinedDelivery {
+                    delivery: rtk_proto::Deliver {
+                        annotation,
+                        header: m.header.clone(),
+                        mls: m.mls.clone(),
+                    },
+                    join,
+                },
+            )?
+        }
         (LogRecord::Message(m), ViewClass::Message(wake)) => rtk_proto::Frame::wrap(
             0,
             &rtk_proto::Deliver {

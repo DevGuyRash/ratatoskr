@@ -319,6 +319,7 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         .collect();
     for extra in [
         "space.direct",
+        rtk_types::capabilities::WAKE_JOIN,
         rtk_types::capabilities::SPACE_TRANSPARENT,
         "locator",
         "register",

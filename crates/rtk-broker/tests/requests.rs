@@ -785,7 +785,13 @@ async fn wakes(env: Env) {
     let reader_id = env.org.identity();
     let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
     let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
-    let mut reader = Client::connect(broker.addr, &env.ca, &reader_id).await;
+    let mut reader = Client::connect_offering(
+        broker.addr,
+        &env.ca,
+        &reader_id,
+        &[rtk_types::capabilities::WAKE_JOIN.parse().unwrap()],
+    )
+    .await;
     let policy = with_reader(owner_id.principal, reader_id.principal);
     let (space, _) = space_with_policy(&mut owner, policy, &mut [&mut member, &mut reader]).await;
 
@@ -850,12 +856,40 @@ async fn wakes(env: Env) {
             "coalesced"
         );
     }
-    let at_reader = items_through(&mut reader, last, WAIT).await;
-    let woken = at_reader
-        .iter()
-        .filter(|item| wake_of(item) != WakeLevel::None)
-        .count();
-    assert_eq!(woken, 1, "one wake, five deliveries");
+    let first = items_through(&mut reader, last - 4, WAIT).await;
+    assert_eq!(wake_of(first.last().unwrap()), WakeLevel::Urgent);
+    for seq in last - 3..=last {
+        let frame = reader.next(WAIT).await.unwrap();
+        let joined: rtk_proto::JoinedDelivery = frame.open().unwrap();
+        let proof = joined.join.verify(&broker.key).unwrap();
+        assert_eq!(proof.message.seq.0, seq);
+        assert_eq!(proof.recipient, reader_id.principal);
+        assert_eq!(proof.level, WakeLevel::Urgent);
+        assert_eq!(
+            proof.message,
+            joined.delivery.annotation.statement.message_ref()
+        );
+        assert_eq!(
+            joined.delivery.annotation.statement.wake_granted,
+            WakeLevel::None
+        );
+    }
+
+    // Replay the same position with and without the optional capability.
+    let read = rtk_proto::CursorRead {
+        space,
+        after: Seq(last - 1),
+        max: 1,
+    };
+    let replay: rtk_proto::JoinedDelivery = reader.call(&read).await.open().unwrap();
+    assert_eq!(
+        replay.join.verify(&broker.key).unwrap().message.seq,
+        Seq(last)
+    );
+    reader.close().await;
+    let mut reader = Client::connect(broker.addr, &env.ca, &reader_id).await;
+    let legacy: rtk_proto::Deliver = reader.call(&read).await.open().unwrap();
+    assert_eq!(legacy, replay.delivery);
 
     for client in [owner, member, reader] {
         client.close().await;

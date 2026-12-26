@@ -1056,6 +1056,8 @@ pub(crate) enum Sequenced {
     /// A delivered item; a bundle import also says how fresh it is.
     Delivery {
         deliver: Box<Deliver>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        join: Option<Box<Signed<rtk_proto::WakeJoin>>>,
         freshness: Option<Outcome>,
     },
     /// The acceptance of an outbox entry.
@@ -1402,6 +1404,7 @@ fn burned_ahead(
             mls: Vec::new(),
         }),
         freshness: None,
+        join: None,
     })))
 }
 
@@ -1633,7 +1636,11 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     let message = statement.message_ref();
     match item {
         Sequenced::BrokerNotice(notice) => crate::native_broker::apply_notice(ctx, *notice)?,
-        Sequenced::Delivery { deliver, freshness } => {
+        Sequenced::Delivery {
+            deliver,
+            freshness,
+            join,
+        } => {
             let annotation = deliver.annotation.clone();
             let header = deliver.header.clone();
             let mls = deliver.mls.clone();
@@ -1700,8 +1707,8 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             }
             queue_report(ctx, &report)?;
             reports.push(report);
-            if !history_only {
-                crate::activation::granted(ctx.tx, &statement)?;
+            if !history_only && let Some(join) = join {
+                crate::activation::arrived(ctx, &header.statement, &statement, &join)?;
             }
             follow_chain(ctx, &annotation, &header, before)?;
             // What a signed header states holds for every member, whoever may read the body.
@@ -3004,12 +3011,21 @@ impl Endpoint {
     /// return the reports of everything it let this endpoint apply, in sequence order: an item
     /// past a gap is held until the gap closes.
     pub async fn process_delivery(&self, deliver: Deliver) -> Result<Vec<DeliveryReport>> {
+        self.process_with_join(deliver, None).await
+    }
+
+    pub(crate) async fn process_with_join(
+        &self,
+        deliver: Deliver,
+        join: Option<Signed<rtk_proto::WakeJoin>>,
+    ) -> Result<Vec<DeliveryReport>> {
         self.run_changed(move |ctx| {
             Ok(
                 match take(
                     ctx,
                     Sequenced::Delivery {
                         deliver: Box::new(deliver),
+                        join: join.map(Box::new),
                         freshness: None,
                     },
                 )? {
