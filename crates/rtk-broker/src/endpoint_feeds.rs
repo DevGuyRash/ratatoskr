@@ -110,17 +110,33 @@ where
     J: JournalStore + Clone + 'static,
 {
     let head = shared.journals.authority.head(Scope::Space(space)).await?;
-    let bytes = shared
-        .journals
-        .primary
-        .read_register(space, crate::space::roster_key())
-        .await?
-        .ok_or_else(BrokerError::not_found)?;
-    let roster: crate::wire::Roster = crate::wire::decode(&bytes)?;
-    if !roster.members.contains_key(&device) {
+    if !is_member(shared, space, device).await? {
         return Err(BrokerError::not_found());
     }
     Ok(head)
+}
+
+/// Whether `device` is in the stored roster of `space`.
+pub(crate) async fn is_member<P, J>(
+    shared: &Shared<P, J>,
+    space: SpaceId,
+    device: DeviceId,
+) -> BrokerResult<bool>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let register = crate::space::roster_key();
+    let Some(bytes) = shared
+        .journals
+        .primary
+        .read_register(space, register)
+        .await?
+    else {
+        return Ok(false);
+    };
+    let roster: crate::wire::Roster = crate::wire::decode(&bytes)?;
+    Ok(roster.members.contains_key(&device))
 }
 
 pub(crate) async fn handle<P, J>(
