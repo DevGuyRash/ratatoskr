@@ -252,7 +252,7 @@ This does not change the keys of the broker that the daemon runs itself. Whoever
 
 ## Rotating the custodian key
 
-`rtk custodian rotate` seals every held secret to a new key and destroys the old one (PRD §4.5). Policies, budgets and spent uses stay as they were. A custody backup you made before the rotation still opens what was sealed until then, so make a new one and destroy the old. A secret somebody sealed to the old key, and has not delivered yet, is refused with `decrypt-failed` and has to be sent again. If the answer is lost, repeat the request with `--args '{"replace":"<old key>"}'`: it rotates only once. A secret stays usable through 32 rotations; the next one is refused until the secret is issued again or burned.
+`rtk custodian rotate` seals every held secret to a new key and destroys the old one (PRD §4.5). The custodian remembers its certifying device across restarts and checks continuity when that device rotates its own key. An installed custodian needs the organization and log pinned at installation and a current declaration of the device certifying its present key. Policies, budgets and spent uses stay as they were. A custody backup you made before the rotation still opens what was sealed until then, so make a new one and destroy the old. A secret somebody sealed to the old key, and has not delivered yet, is refused with `decrypt-failed` and has to be sent again. If the answer is lost, repeat the request with `--args '{"replace":"<old key>"}'`: it rotates only once. A secret stays usable through 32 rotations; the next one is refused until the secret is issued again or burned.
 
 ## Bridge credentials
 
@@ -317,6 +317,8 @@ Keep the clocks of both machines right. The custodian counts what the daemon kno
 For a ceremony-authorized reveal, the custodian operator runs `rtkd remote-custodian trust --state-dir DIR --connection connection.toml --fingerprint FINGERPRINT` and restarts the service. Compare the fingerprint independently with the organization. The custodian checks the deciding device against that authority and its transparency log and seals only to the confirmed ephemeral key. Without those pins a reveal is unavailable.
 
 ### Put a secret into it
+
+To choose among devices, use the device ID from `rtk device list PRINCIPAL`. Add `"recipient_devices": {"principal:…": "device:…"}` to the metadata, with the same principal ID as in `recipients`. The daemon refuses the request if that device lacks a verified custodian in the space. Without a choice it selects the strongest eligible custodian, then the newest. Check the device ID and custodian key on the confirming device.
 
 You never type the value on the daemon's machine. You put it there from **another computer of yours**, sealed to the remote custodian ([link a second computer](../../docs/operations.md#a-second-computer-for-the-same-person) first). That computer runs a daemon with its own custodian and is in the same space. It can be the custodian's machine, with a state directory of its own for the daemon. For an Ed25519 key that signs JWTs, write this to `key.json`:
 

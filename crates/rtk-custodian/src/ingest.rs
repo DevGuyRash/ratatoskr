@@ -207,7 +207,9 @@ impl Custodian {
                 });
             }
         };
-        let handle = PolicyBundle::decode(&request.policy)?.policy.handle;
+        let policy = PolicyBundle::decode(&request.policy)?.policy;
+        self.check_bridge_policy(&policy, request.origin)?;
+        let handle = policy.handle;
         let digest = rtk_crypto::sha256(&request.policy);
         // E3 at-most-once: bind the creation to the endpoint's journaled effect key first. A
         // retry under the same key answers the stored result, calls again only after a failure
@@ -548,12 +550,13 @@ impl Custodian {
                     .ok_or_else(|| Error::new(Outcome::NotFound, "no pending import"))
             })
             .await?;
+        self.check_bridge_policy(&pending.bundle.policy, pending.origin)?;
         let statement = confirmation
             .verify(device_key)
             .map_err(|_| Error::new(Outcome::CeremonyRequired, "confirmation signature"))?;
         let ceremony = activates(statement, &pending.bundle.policy, grants)
             && pending.principal == creator.principal;
-        if !self.takes_named_keys() && self.names_others(&pending.recipients) {
+        if !self.takes_named_keys() && self.names_others(creator.principal, &pending.recipients) {
             if !ceremony
                 || statement.channel != rtk_proto::CeremonyChannel::SeparateDevice
                 || statement.rendered != activation_grant_digest(&pending.bundle.policy, grants)
@@ -569,19 +572,21 @@ impl Custodian {
             self.deciding_device(creator.principal, statement.device, device_key, confirming)
                 .await?;
             for recipient in &pending.recipients {
-                if !self.names_others(std::slice::from_ref(recipient)) {
+                if !self.names_others(creator.principal, std::slice::from_ref(recipient)) {
                     continue;
                 }
                 // The person confirmed the policy: whom it names, not whom the request did.
                 if !pending.bundle.policy.recipients.iter().any(|named| {
                     named.principal == recipient.principal
+                        && named.device == Some(recipient.device)
                         && named.custodian == recipient.custodian_key.into()
                 }) {
                     return Err(Error::policy(
                         "the confirmed policy names another recipient for this custodian",
                     ));
                 }
-                self.named_recipient(recipient, evidence).await?;
+                self.named_recipient(recipient, &pending.bundle.policy, pending.space, evidence)
+                    .await?;
             }
         }
         let activation = rtk_proto::tagged_digest(
@@ -814,6 +819,7 @@ impl Custodian {
         value: &SecretValue,
     ) -> Result<()> {
         let policy = &bundle.policy;
+        self.check_bridge_policy(policy, request.origin)?;
         policy.validate(self.now())?;
         crate::adapter::slack_sockets::check(&policy.uses)?;
         if policy.creator != creator.principal || policy.evidence.kind != request.kind {
@@ -835,12 +841,17 @@ impl Custodian {
                 "declared kind contradicts a recognizable key format",
             ));
         }
-        let recipients: Vec<_> = policy.recipients.iter().map(|r| r.custodian).collect();
+        let recipients = &policy.recipients;
         if request.recipients.len() != recipients.len()
-            || request
-                .recipients
-                .iter()
-                .any(|r| !recipients.contains(&rtk_secrets::CustodianId::from(r.custodian_key)))
+            || request.recipients.iter().any(|r| {
+                !recipients.iter().any(|named| {
+                    named.custodian == r.custodian_key.into()
+                        && match named.device {
+                            Some(device) => device == r.device && named.principal == r.principal,
+                            None => !self.stands_apart() || named.principal == r.principal,
+                        }
+                })
+            })
         {
             return Err(Error::policy(
                 "recipients differ from the policy's custodians",
@@ -849,14 +860,19 @@ impl Custodian {
         Ok(())
     }
 
-    /// Whether `recipients` name a custodian other than this one. A policy may name this one by a
-    /// key it has rotated since.
-    fn names_others(&self, recipients: &[CustodianRecipient]) -> bool {
+    /// A different principal still owes consent when it shares this installation's
+    /// custodian. A policy may name this custodian by an earlier key.
+    fn names_others(
+        &self,
+        creator: rtk_types::PrincipalId,
+        recipients: &[CustodianRecipient],
+    ) -> bool {
         let mut own = self.inner.keys.earlier_keys();
         own.push(self.inner.keys.custodian_key());
-        recipients
-            .iter()
-            .any(|recipient| !own.contains(&recipient.custodian_key))
+        recipients.iter().any(|recipient| {
+            !own.contains(&recipient.custodian_key)
+                || self.stands_apart() && recipient.principal != creator
+        })
     }
 
     /// Validate, register and seal one value (all creation paths).
@@ -882,7 +898,7 @@ impl Custodian {
         };
         let value = value.with_entropy(entropy);
         self.check_creation(creator, &request, &bundle, &value)?;
-        if self.names_others(&request.recipients) {
+        if self.names_others(creator.principal, &request.recipients) {
             // An import waits here, sealed to this custodian, for the ceremony that shows whose the
             // keys are. A value made here leaves at once.
             match request.origin {
@@ -1154,6 +1170,10 @@ pub(crate) fn activates(
         && confirmed.channel != rtk_proto::CeremonyChannel::SharedShell
         && (confirmed.rendered == activation_grant_digest(policy, grants)
             || !pass_through
+                && policy
+                    .recipients
+                    .iter()
+                    .all(|recipient| recipient.device.is_none())
                 && confirmed.rendered
                     == activation_digest(
                         policy.handle,

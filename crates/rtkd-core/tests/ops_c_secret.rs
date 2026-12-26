@@ -146,6 +146,7 @@ async fn starts_as_written(state: &Path, named: &str) {
 
 struct Daemon {
     child: Child,
+    owner: rtk_ipc::BearerToken,
     client: LocalClient,
 }
 
@@ -197,7 +198,11 @@ impl Daemon {
         let mut client =
             LocalClient::new(state.join("api/rtkd.sock"), nix::unistd::geteuid().as_raw());
         client.set_token(token.authorization_header());
-        let mut daemon = Self { child, client };
+        let mut daemon = Self {
+            child,
+            client,
+            owner: token.authorization_header(),
+        };
         tokio::time::timeout(Duration::from_secs(180), async {
             loop {
                 if daemon.child.try_wait().unwrap().is_some() {
@@ -363,6 +368,7 @@ async fn seed(
             production: false,
         },
         recipients: vec![Recipient {
+            device: None,
             principal,
             agent: false,
             custodian: key.into(),
@@ -749,6 +755,50 @@ async fn secret_revoke_is_committed_by_the_daemons_own_broker() {
     let daemon = Daemon::start(state.path()).await;
     let up = up(&daemon).await;
     let handle = upload(&daemon, import_metadata(&up)).await;
+    let socket = state.path().join("api/rtkd.sock");
+    let uid = rtk_ipc::current_user_id();
+    let agent = rtkd_core::api::mint_local_agent(&socket, uid, &daemon.owner)
+        .await
+        .unwrap();
+    let mut client = LocalClient::new(socket, uid);
+    client.set_token(agent.authorization);
+    assert_eq!(
+        reported(
+            client
+                .call::<ops::DaemonStop>(
+                    &DaemonRequest {
+                        role: DaemonRole::Custodian
+                    },
+                    DEADLINE
+                )
+                .await
+        ),
+        Outcome::PolicyDenied
+    );
+    // Even a local record from a different principal (for example after a
+    // restore) is not authority to end that principal's handle.
+    let agent = std::fs::read_dir(state.path().join("agents"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let records = agent.join("secret-policies");
+    rtk_ipc::ensure_secure_socket_dir(&records).unwrap();
+    let name = format!("{}.rce", handle.to_bare_string());
+    std::fs::copy(
+        state.path().join("secret-policies").join(&name),
+        records.join(name),
+    )
+    .unwrap();
+    assert_eq!(
+        reported(
+            client
+                .call::<ops::SecretRevoke>(&SecretRequest { handle }, DEADLINE)
+                .await
+        ),
+        Outcome::PolicyDenied
+    );
     let revoke = async || {
         completed(
             daemon
@@ -2026,6 +2076,7 @@ async fn remote_secret(
             production: false,
         },
         recipients: vec![Recipient {
+            device: None,
             principal,
             agent: false,
             custodian: key.into(),

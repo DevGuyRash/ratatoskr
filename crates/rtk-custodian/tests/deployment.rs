@@ -59,6 +59,7 @@ async fn shared_register(store: Option<StoreConfig>) {
         first_env.now(),
     );
     p.recipients.push(Recipient {
+        device: None,
         principal: principal(3),
         agent: true,
         custodian: second.identity().custodian_key.into(),
@@ -424,6 +425,7 @@ async fn concurrent_uses(store: Option<StoreConfig>) {
         first_env.now(),
     );
     p.recipients.push(Recipient {
+        device: None,
         principal: principal(3),
         agent: true,
         custodian: second.identity().custodian_key.into(),

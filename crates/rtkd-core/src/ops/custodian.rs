@@ -20,6 +20,7 @@ pub(super) async fn dispatch(
             let present = hex(&info.identity.custodian_key);
             let replace = input.replace.unwrap_or_else(|| present.clone());
             if replace == present {
+                custodian.provision(&runtime).await?;
                 info = custodian.rotate(runtime.endpoint()).await?;
             } else if !info.identity.earlier.iter().any(|key| hex(key) == replace) {
                 return Err(Error::refused(

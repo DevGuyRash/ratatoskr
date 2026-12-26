@@ -17,7 +17,7 @@ use rtk_types::{EffectClass, Generation, LineageId, MraClass, SecretHandleId, Us
 use std::{collections::BTreeMap, io::Write, path::Path};
 
 mod creation;
-mod recipients;
+pub(crate) mod recipients;
 mod relay;
 pub(crate) use creation::finish_exchange;
 pub(crate) use creation::origin as creation_origin;
@@ -513,7 +513,23 @@ async fn prepare_put(
             }
         }
     };
-    let found = recipients::custodians(&endpoint, metadata.space, &others).await;
+    if metadata
+        .recipient_devices
+        .keys()
+        .any(|p| !others.contains(p))
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "choose a device only for a remote recipient; for your own other device use import-from-device",
+        ));
+    }
+    let found = recipients::custodians(
+        &endpoint,
+        metadata.space,
+        &others,
+        &metadata.recipient_devices,
+    )
+    .await;
     let others = match (releases, found) {
         (Ok(()), found) => found?,
         // Another agent of this installation has the same custodian, which needs nobody's word on
@@ -838,6 +854,7 @@ async fn plan_record(
             };
             Some((
                 Recipient {
+                    device: Some(device),
                     principal: *recipient,
                     agent,
                     custodian: custodian_key.into(),
@@ -1136,6 +1153,7 @@ pub(crate) async fn check_intake(
     if metadata.origin != IngestOrigin::Import
         || metadata.value_len != 0
         || metadata.recipients != [principal]
+        || !metadata.recipient_devices.is_empty()
     {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -1817,13 +1835,16 @@ pub fn render_activation(
     };
     for recipient in &policy.recipients {
         text.push_str(&format!(
-            "Sealed to {} {}, custodian key {}.\n",
+            "Sealed to {} {}, device {}, custodian key {}.\n",
             if recipient.agent {
                 "agent"
             } else {
                 "principal"
             },
             recipient.principal,
+            recipient
+                .device
+                .ok_or_else(|| Error::malformed("secret activation recipient device"))?,
             data_encoding::HEXLOWER.encode(&recipient.custodian.0)
         ));
     }
@@ -2152,7 +2173,7 @@ async fn ceremony_inner(
             let evidence = recipients::activation_evidence(
                 &endpoint,
                 custodian,
-                &record.policy,
+                &record,
                 confirmation.statement.device,
             )
             .await?;
@@ -2336,7 +2357,17 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
     let write = crate::secret_state::lock(handle).await;
     let mut made_elsewhere = None;
     let (space, generation) = match crate::secret_state::load(&context.state_dir, handle) {
-        Ok(record) => (record.space, record.policy.generation),
+        Ok(record) => {
+            if record.creator.principal != endpoint.principal()
+                || record.policy.creator != endpoint.principal()
+            {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "only whoever created a secret revokes it",
+                ));
+            }
+            (record.space, record.policy.generation)
+        }
         // Another device of this principal made it.
         Err(error) if error.outcome() == Outcome::NotFound => {
             let given = endpoint

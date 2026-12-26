@@ -50,6 +50,9 @@ pub struct KeyEvidence {
     pub checkpoint: rtk_kt::CheckpointNote,
     /// The principal's entry at that head.
     pub lookup: rtk_kt::LookupResponse,
+    /// A foreign recipient device's affirmative answer to this share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<Signed<rtk_proto::SecretAcceptance>>,
 }
 
 fn kt(error: rtk_kt::KtError) -> Error {
@@ -83,7 +86,7 @@ impl Custodian {
     }
 
     /// The device `evidence` names for `principal`, checked against what root pinned.
-    async fn named_device(
+    pub(crate) async fn named_device(
         &self,
         principal: PrincipalId,
         evidence: &KeyEvidence,
@@ -201,7 +204,23 @@ impl Custodian {
             return Err(Error::policy("the evidence is for another key"));
         }
         let own = self.inner.keys.custodian_key();
-        if named.controllers.is_empty()
+        if named.controller_set.is_none()
+            || named.controller_set != evidence.lookup.entry.controller_set
+        {
+            return Err(Error::new(
+                Outcome::PolicyInputStale,
+                "controller set differs from the authority declaration",
+            ));
+        }
+        if !matches!(
+            named.kind,
+            Some(rtk_proto::PrincipalKind::Human | rtk_proto::PrincipalKind::Agent)
+        ) || named.controllers.is_empty()
+            || !evidence
+                .lookup
+                .entry
+                .attributes
+                .contains(&rtk_kt::KtAttribute::DecidingDevice(device))
             || evidence
                 .lookup
                 .entry
@@ -223,6 +242,8 @@ impl Custodian {
     pub(crate) async fn named_recipient(
         &self,
         recipient: &CustodianRecipient,
+        policy: &rtk_secrets::policy::UsePolicy,
+        space: rtk_types::SpaceId,
         evidence: &[KeyEvidence],
     ) -> Result<()> {
         let evidence = evidence
@@ -241,7 +262,51 @@ impl Custodian {
                     "no evidence for a recipient custodian's key",
                 )
             })?;
-        self.named_device(recipient.principal, evidence).await?;
+        let named = self.named_device(recipient.principal, evidence).await?;
+        match named.kind {
+            None => {
+                return Err(Error::new(
+                    Outcome::PolicyInputStale,
+                    "a recipient needs its role certified",
+                ));
+            }
+            Some(rtk_proto::PrincipalKind::Service) => {
+                return Err(Outcome::UnsupportedForRecipient.into());
+            }
+            _ => {}
+        }
+        if recipient.principal != policy.creator {
+            let missing = || {
+                Error::new(
+                    Outcome::PolicyInputStale,
+                    "the recipient's current consent is missing",
+                )
+            };
+            let acceptance = evidence.acceptance.as_ref().ok_or_else(missing)?;
+            let proof = acceptance
+                .verify(&named.key)
+                .map_err(|_| Error::from(Outcome::DeclinedByRecipientPolicy))?;
+            if !proof.at.is_fresh(self.now(), defaults::CONSENT_FRESHNESS) {
+                return Err(missing());
+            }
+            if proof.recipient != recipient.principal
+                || proof.device != recipient.device
+                || proof.creator != policy.creator
+                || proof.handle != policy.handle
+                || proof.generation != policy.generation
+                || proof.space != space
+                || !proof
+                    .uses
+                    .iter()
+                    .map(|(name, class)| (name, *class))
+                    .eq(policy
+                        .uses
+                        .iter()
+                        .map(|clause| (&clause.name, clause.class)))
+            {
+                return Err(Outcome::DeclinedByRecipientPolicy.into());
+            }
+        }
         Ok(())
     }
 }

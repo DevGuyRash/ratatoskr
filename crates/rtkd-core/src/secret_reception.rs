@@ -555,6 +555,7 @@ mod tests {
         let [current, earlier, foreign] =
             [3, 4, 5].map(|key| rtk_crypto::X25519Public::from_bytes([key; 32]));
         let row = |principal, key: rtk_crypto::X25519Public| Recipient {
+            device: None,
             principal,
             agent: false,
             custodian: CustodianId::from(key),

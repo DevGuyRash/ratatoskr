@@ -167,6 +167,9 @@ impl Custodian {
     /// The reservation of a sequenced secret's transferred uses, once every other check of the
     /// relay passes; `None` when it already won. Nothing is transferred.
     pub async fn reserve_relay(&self, call: &RelayCall) -> Result<Option<Signed<SpendProposal>>> {
+        if self.serves_bridge() {
+            return Err(Outcome::UnsupportedForRecipient.into());
+        }
         self.releases_to_named_keys()?;
         let now = self.now();
         let child = narrowed(call)?;
@@ -237,6 +240,9 @@ impl Custodian {
         &self,
         call: RelayCall,
     ) -> Result<(SecretPayload, u64, Signed<UseLedgerEntry>)> {
+        if self.serves_bridge() {
+            return Err(Outcome::UnsupportedForRecipient.into());
+        }
         self.releases_to_named_keys()?;
         let now = self.now();
         let narrowing = narrowed(&call)?;

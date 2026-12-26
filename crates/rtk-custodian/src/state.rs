@@ -23,6 +23,9 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Meta {
     pub custodian: X25519Public,
+    /// The device provisioned to certify rotations (§4.5), retained across restarts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certifier: Option<(rtk_types::DeviceId, VerifyingKey)>,
     /// Set when this custodian detected its own restoration (§4.6): every slice it held was
     /// discarded, and its leakage ledgers can no longer be shown complete.
     pub restored_at: Option<Timestamp>,
@@ -44,6 +47,8 @@ impl<'de> Deserialize<'de> for Meta {
         #[serde(deny_unknown_fields)]
         struct Fields {
             custodian: X25519Public,
+            #[serde(default)]
+            certifier: compat::Newer<Option<(rtk_types::DeviceId, VerifyingKey)>>,
             restored_at: Option<Timestamp>,
             #[serde(default)]
             count_epoch: u64,
@@ -54,6 +59,7 @@ impl<'de> Deserialize<'de> for Meta {
         let fields: Fields = compat::fields(deserializer)?;
         Ok(Self {
             custodian: fields.custodian,
+            certifier: fields.certifier.0,
             restored_at: fields.restored_at,
             count_epoch: fields.count_epoch,
             ledger_seq: fields.ledger_seq,
@@ -527,6 +533,7 @@ impl State {
                 count_epoch: 0,
                 ledger_seq: 0,
                 log_head: None,
+                certifier: None,
             },
             registry: LineageRegistry::default(),
             passports: PassportBook::default(),

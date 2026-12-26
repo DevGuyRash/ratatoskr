@@ -79,6 +79,7 @@ pub(crate) struct Inner {
     conformance_withheld: std::sync::atomic::AtomicBool,
     /// It is installed apart from its endpoint ([`Custodian::stand_apart`]).
     apart: std::sync::atomic::AtomicBool,
+    bridge: std::sync::atomic::AtomicBool,
     /// What root pinned to check named keys with ([`Custodian::pin_keys`]).
     pub pins: std::sync::RwLock<Option<crate::KeyPins>>,
     #[cfg(feature = "test-support")]
@@ -220,6 +221,7 @@ impl Custodian {
                     conformance,
                     conformance_withheld: Default::default(),
                     apart: Default::default(),
+                    bridge: Default::default(),
                     pins: Default::default(),
                     #[cfg(feature = "test-support")]
                     recipients_vouched: Default::default(),
@@ -276,6 +278,7 @@ impl Custodian {
             conformance,
             conformance_withheld: Default::default(),
             apart: Default::default(),
+            bridge: Default::default(),
             pins: Default::default(),
             #[cfg(feature = "test-support")]
             recipients_vouched: Default::default(),
@@ -486,6 +489,47 @@ impl Custodian {
         self.inner.conformance.facts.evaluate(self.now())
     }
 
+    /// Set once by the role launcher, before accepting calls (§17.5).
+    pub fn serve_bridge(&self) {
+        self.inner
+            .bridge
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn serves_bridge(&self) -> bool {
+        self.inner.bridge.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn check_bridge_policy(
+        &self,
+        policy: &rtk_secrets::policy::UsePolicy,
+        origin: rtk_proto::IngestOrigin,
+    ) -> Result<()> {
+        if self.serves_bridge()
+            && (origin == rtk_proto::IngestOrigin::ImportFromDevice
+                || policy.depth != 0
+                || policy.recipients.len() != 1
+                || policy.recipients.iter().any(|recipient| {
+                    recipient.principal != policy.creator
+                        || recipient.custodian != self.inner.keys.named_in(policy)
+                }))
+        {
+            return Err(Outcome::UnsupportedForRecipient.into());
+        }
+        self.check_bridge_uses(&policy.uses)
+    }
+
+    pub(crate) fn check_bridge_uses(&self, uses: &[rtk_secrets::policy::UseClause]) -> Result<()> {
+        if self.serves_bridge()
+            && uses
+                .iter()
+                .any(|clause| !matches!(clause.form, rtk_secrets::policy::UseForm::Bound { .. }))
+        {
+            return Err(crate::adapter::schema::outside());
+        }
+        Ok(())
+    }
+
     /// Whether this custodian takes a key on its endpoint's word: another custodian's, at the
     /// secret's creation or by a relay, or a confirming device's, by a reveal. One that stands apart
     /// from its endpoint does not, whose breach must not open a value (§7.11 zero-trust table). One
@@ -502,7 +546,7 @@ impl Custodian {
             return true;
         }
         self.inner.conformance.facts.claimed == rtk_types::CustodianClass::Sc3
-            && !self.inner.apart.load(std::sync::atomic::Ordering::Acquire)
+            && !self.stands_apart()
     }
 
     /// Refuse what rests on a key nobody showed evidence for: everything where [`crate::named`]
@@ -515,6 +559,10 @@ impl Custodian {
             Outcome::CapabilityAbsent,
             "a custodian apart from its endpoint cannot verify whose key it was named",
         ))
+    }
+
+    pub(crate) fn stands_apart(&self) -> bool {
+        self.inner.apart.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// This custodian is installed to stand apart from its endpoint, whatever class it can state:

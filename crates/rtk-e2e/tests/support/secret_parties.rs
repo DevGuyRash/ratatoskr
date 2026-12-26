@@ -627,6 +627,8 @@ pub async fn confirm(
         .collect();
     let (shown, digest) = rtkd_core::ops::secret::render_activation(&proposal, &grants).unwrap();
     for recipient in &policy.recipients {
+        let device = recipient.device.expect("the signed device ID");
+        assert!(shown.contains(&format!("device {device}")));
         // The person can compare each custodian key with what its machine shows (§7.11).
         assert!(shown.contains(&data_encoding::HEXLOWER.encode(&recipient.custodian.0)));
     }

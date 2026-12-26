@@ -147,6 +147,9 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
     .await?;
     restores.replaceable = false;
     custodian.stand_apart();
+    if matches!(service, Service::Bridge(_)) {
+        custodian.serve_bridge();
+    }
     match crate::service::key_pins(service) {
         Ok(Some(pins)) => custodian.pin_keys(pins),
         Ok(None) => {}
@@ -327,7 +330,7 @@ impl ServicePeer {
     pub fn installation(&self) -> &Installation {
         &self.installation
     }
-    pub(super) fn checks_keys(&self) -> bool {
+    pub(crate) fn checks_keys(&self) -> bool {
         self.checks_keys
     }
     pub(super) fn custodian_uid(&self) -> u32 {

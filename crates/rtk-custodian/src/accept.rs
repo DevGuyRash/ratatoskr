@@ -185,6 +185,7 @@ impl Custodian {
         let now = self.now();
         let bundle = PolicyBundle::decode(&payload.policy)?;
         let policy = bundle.policy.clone();
+        self.check_bridge_policy(&policy, facts.origin)?;
         policy.validate(now)?;
         crate::adapter::slack_sockets::check(&policy.uses)?;
         if payload.handle.id() != policy.handle {
@@ -253,7 +254,9 @@ impl Custodian {
         let recipient = policy
             .recipients
             .iter()
-            .find(|r| r.custodian == my_id)
+            .find(|r| {
+                r.custodian == my_id && r.device.is_none_or(|device| device == envelope.device)
+            })
             .ok_or_else(|| Error::denied("this custodian is not a recipient of the policy"))?;
         // The receiver's custody floor applies before opening the envelope, not just at
         // its first use. The caller's actual execution class is checked again at use.

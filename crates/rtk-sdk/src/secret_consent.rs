@@ -28,7 +28,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 pub(crate) const OFFER_CONTROL: &str = "rtk.secret.offer/1";
-pub(crate) const ANSWER_CONTROL: &str = "rtk.secret.offer-answer/1";
+pub(crate) const ANSWER_CONTROL: &str = "rtk.secret.offer-answer/2";
 const CONSENT: &str = "secret-consent";
 const ANSWERED: &str = "secret-consent-answered";
 /// Secrets sealed to this device's custodian that its driver has not handed over yet.
@@ -80,6 +80,7 @@ struct Answer {
     secret: [u8; 32],
     /// Why such a secret would be refused, or nothing.
     refusal: Option<Outcome>,
+    acceptance: Option<Signed<rtk_proto::SecretAcceptance>>,
 }
 
 /// A recipient's standing answer to an offer.
@@ -87,6 +88,9 @@ struct Answer {
 pub struct SecretConsent {
     /// Why it would refuse such a secret, or nothing.
     pub refusal: Option<Outcome>,
+    /// The signed affirmative answer for the sealing custodian.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<Signed<rtk_proto::SecretAcceptance>>,
     /// When the space's sequencer delivered the answer.
     pub at: Timestamp,
 }
@@ -122,6 +126,15 @@ fn consent_key(space: SpaceId, device: DeviceId, secret: &[u8; 32]) -> Vec<u8> {
     [space.as_bytes().as_slice(), device.as_bytes(), secret].concat()
 }
 
+/// A service principal is a bridge in this build (§17.5). Its own
+/// platform credential is local to its custodian, never a shared gift.
+pub(crate) fn require_recipient(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
+    if crate::space::may_be_a_bridge(ctx, principal)? {
+        return Err(Outcome::UnsupportedForRecipient.into());
+    }
+    Ok(())
+}
+
 /// This principal's decision on a secret from `sender` (§12.9, §25 F3): one it only carries is S1,
 /// one sealed to it is S2, contained where a use is.
 fn consents(
@@ -133,6 +146,9 @@ fn consents(
     uses: &Uses,
 ) -> Result<()> {
     let identity = ctx.identity()?;
+    if sealed_to_me {
+        require_recipient(ctx, ctx.principal()?)?;
+    }
     let own = sender == ctx.principal()?;
     let mut world = crate::consent::world(ctx, record, sender, thread)?;
     world.secret_class = Some(if sealed_to_me { "S2" } else { "S1" }.to_owned());
@@ -238,7 +254,25 @@ pub(crate) fn answer(
         )?
         .err()
     };
+    let acceptance = if refusal.is_none() {
+        Some(Signed::sign(
+            rtk_proto::SecretAcceptance {
+                creator,
+                recipient: ctx.principal()?,
+                device: ctx.inner.device,
+                space: record.space,
+                handle: offer.secret.handle,
+                generation: offer.secret.generation,
+                uses: offer.secret.uses,
+                at: ctx.now,
+            },
+            ctx.inner.keys().signing(),
+        )?)
+    } else {
+        None
+    };
     let answer = Answer {
+        acceptance,
         sender,
         secret,
         refusal,
@@ -262,13 +296,15 @@ pub(crate) fn answered(
     let Ok(answer) = rtk_codec::from_slice::<Answer>(bytes) else {
         return Ok(());
     };
-    if answer.sender != ctx.principal()? {
+    if answer.sender != ctx.principal()? || answer.acceptance.is_some() == answer.refusal.is_some()
+    {
         return Ok(());
     }
     ctx.tx.put(
         CONSENT,
         &consent_key(space, device, &answer.secret),
         &SecretConsent {
+            acceptance: answer.acceptance,
             refusal: answer.refusal,
             at: annotation.statement.delivered_at,
         },
@@ -291,11 +327,37 @@ fn standing(
     space: SpaceId,
     device: DeviceId,
     secret: &[u8; 32],
+    recipient: PrincipalId,
+    offered: &OfferedSecret,
 ) -> Result<Option<SecretConsent>> {
-    Ok(ctx
+    let Some(held) = ctx
         .tx
         .get::<SecretConsent>(CONSENT, &consent_key(space, device, secret))?
-        .filter(|held| held.at.is_fresh(ctx.now, defaults::CONSENT_FRESHNESS)))
+        .filter(|held| held.at.is_fresh(ctx.now, defaults::CONSENT_FRESHNESS))
+    else {
+        return Ok(None);
+    };
+    if held.refusal.is_none() {
+        let Some(signed) = &held.acceptance else {
+            return Ok(None);
+        };
+        let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, recipient, device)?;
+        let Ok(proof) = signed.verify(&key) else {
+            return Ok(None);
+        };
+        if proof.device != device
+            || proof.recipient != recipient
+            || proof.creator != offered.creator
+            || proof.space != space
+            || proof.handle != offered.handle
+            || proof.generation != offered.generation
+            || proof.uses != offered.uses
+            || !proof.at.is_fresh(ctx.now, defaults::CONSENT_FRESHNESS)
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(held))
 }
 
 /// The custodians `entry` publishes with their statement keys, strongest class first and then the
@@ -355,6 +417,31 @@ fn states(stated: &rtk_identity::DeviceCustodian, found: &SecretRecipient) -> bo
         && stated.statement_key == found.statement_key
 }
 
+// Both the envelope and the ledger signer must be vouched for by a
+// still-active device, with the key it holds now.
+fn certified<'a>(
+    ctx: &Ctx<'_>,
+    records: &'a rtk_identity::CustodyRecords,
+    active: &BTreeSet<DeviceId>,
+    found: &SecretRecipient,
+) -> Result<Option<&'a rtk_identity::DeviceCustodian>> {
+    let Some(stated) = records
+        .custodians
+        .get(&found.device)
+        .filter(|stated| active.contains(&found.device) && states(stated, found))
+    else {
+        return Ok(None);
+    };
+    let key = crate::facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        found.principal,
+        found.device,
+    )?;
+    Ok(stated.certificate.verify(&key).ok().map(|_| stated))
+}
+
 impl Endpoint {
     /// The custodian to seal a secret for `principal` to in `space` (§7.11): the strongest its KT
     /// entry publishes for one of its devices there, other than this device, and that device signed
@@ -368,10 +455,24 @@ impl Endpoint {
         principal: PrincipalId,
         source: Option<&KtSource>,
     ) -> Result<SecretRecipient> {
+        self.secret_recipient_on(space, principal, None, source)
+            .await
+    }
+
+    /// Resolve an explicit device through the same roster, log and journal checks.
+    pub async fn secret_recipient_on(
+        &self,
+        space: SpaceId,
+        principal: PrincipalId,
+        device: Option<DeviceId>,
+        source: Option<&KtSource>,
+    ) -> Result<SecretRecipient> {
         let info = self.space_info(space).await?;
         if !info.members.contains(&principal) {
             return Err(Outcome::NotAdmitted.into());
         }
+        self.run(move |ctx| require_recipient(ctx, principal))
+            .await?;
         let entry = self.proven_kt_entry(principal, source).await?;
         let published = custodians(&entry);
         let mut found = self
@@ -381,7 +482,8 @@ impl Endpoint {
                 let mut there = published
                     .into_iter()
                     .filter(|found| {
-                        found.device != here
+                        device.is_none_or(|id| id == found.device)
+                            && found.device != here
                             && roster.iter().any(|member| {
                                 member.device == found.device && member.principal == principal
                             })
@@ -392,19 +494,7 @@ impl Endpoint {
                 }
                 let (records, active) = crate::identity_journal::custody(ctx, principal)?;
                 for found in there {
-                    let Some(stated) = records
-                        .custodians
-                        .get(&found.device)
-                        .filter(|stated| active.contains(&found.device) && states(stated, &found))
-                    else {
-                        continue;
-                    };
-                    // With the key the device has now: one that was stolen and replaced since could
-                    // still sign what a broker then puts before the replacement.
-                    let trust = &ctx.inner.trust;
-                    let key =
-                        crate::facts::device_key(ctx.tx, ctx.now, trust, principal, found.device)?;
-                    if stated.certificate.verify(&key).is_ok() {
+                    if certified(ctx, &records, &active, &found)?.is_some() {
                         return Ok(found);
                     }
                 }
@@ -432,22 +522,35 @@ impl Endpoint {
         custodian: X25519Public,
         source: Option<&KtSource>,
     ) -> Result<VerifyingKey> {
-        self.proven_kt_entry(principal, source)
-            .await?
-            .attributes
-            .into_iter()
-            .find_map(|attribute| match attribute {
-                KtAttribute::CustodianConformance {
-                    custodian_key,
-                    statement_key,
-                    earlier,
-                    ..
-                } if custodian_key == custodian || earlier.contains(&custodian) => {
-                    Some(statement_key)
+        let entry = self.proven_kt_entry(principal, source).await?;
+        self.run(move |ctx| {
+            let (records, active) = crate::identity_journal::custody(ctx, principal)?;
+            for found in custodians(&entry) {
+                let Some(stated) = certified(ctx, &records, &active, &found)? else {
+                    continue;
+                };
+                let predecessor = stated.earlier.contains(&custodian)
+                    && entry.attributes.iter().any(|attribute| {
+                        let KtAttribute::CustodianConformance {
+                            custodian_key,
+                            statement_key,
+                            earlier,
+                            ..
+                        } = attribute
+                        else {
+                            return false;
+                        };
+                        *custodian_key == found.custodian_key
+                            && *statement_key == found.statement_key
+                            && earlier.contains(&custodian)
+                    });
+                if found.custodian_key == custodian || predecessor {
+                    return Ok(found.statement_key);
                 }
-                _ => None,
-            })
-            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
+            }
+            Err(Outcome::PolicyInputStale.into())
+        })
+        .await
     }
 
     /// State that `root` signs the policies of the secret this principal makes from `nonce`, and
@@ -574,12 +677,16 @@ impl BrokerClient {
         let mut asked = false;
         loop {
             let devices = recipients.clone();
+            let intent = secret.clone();
             let held = endpoint
                 .run(move |ctx| {
                     devices
                         .into_iter()
                         .map(|(principal, device)| {
-                            Ok((principal, standing(ctx, space, device, &offered)?))
+                            Ok((
+                                principal,
+                                standing(ctx, space, device, &offered, principal, &intent)?,
+                            ))
                         })
                         .collect::<Result<Vec<_>>>()
                 })

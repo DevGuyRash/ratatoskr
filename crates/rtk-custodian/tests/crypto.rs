@@ -1364,6 +1364,7 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
     child.depth = 1;
     child.relay = None;
     child.recipients = vec![Recipient {
+        device: None,
         principal: principal(3),
         agent: true,
         custodian: b_id,
@@ -1857,6 +1858,14 @@ async fn a_rotated_custodian_key_keeps_every_secret_and_every_spent_use() {
     let custodian = open(&env).await;
     let creator = Creator::new(1);
     let device = device_key();
+    custodian
+        .provision_device(
+            DeviceId::from_bytes([AGENT; 16]),
+            device.verifying_key(),
+            &[],
+        )
+        .await
+        .unwrap();
     let first = custodian.identity().custodian_key;
     let counted = policy(
         &creator,
@@ -2068,6 +2077,14 @@ async fn an_interrupted_key_rotation_leaves_one_whole_custodian() {
     let custodian = open(&env).await;
     let creator = Creator::new(1);
     let device = device_key();
+    custodian
+        .provision_device(
+            DeviceId::from_bytes([AGENT; 16]),
+            device.verifying_key(),
+            &[],
+        )
+        .await
+        .unwrap();
     let (counted, _) = generated_key(&env, &custodian, &creator, vec![jwt_clause()], Some(9)).await;
     let first = custodian.identity().custodian_key;
     let cell = Cell::register(&custodian, env.now()).await;
@@ -2090,9 +2107,19 @@ async fn an_interrupted_key_rotation_leaves_one_whole_custodian() {
     );
     let next = custodian.next_key().await.unwrap();
     let other = open(&Env::new()).await.identity().custodian_key;
+    let unrelated = device_key();
+    custodian
+        .provision_device(
+            DeviceId::from_bytes([AGENT; 16]),
+            unrelated.verifying_key(),
+            &[],
+        )
+        .await
+        .unwrap_err();
     let mut mixed = rotation(&device, first, next, env.now());
     mixed.old = rotation(&device_key(), first, next, env.now()).old;
     for word in [
+        rotation(&unrelated, first, next, env.now()),
         rotation(&device, first, other, env.now()),
         rotation(&device, other, next, env.now()),
         mixed,

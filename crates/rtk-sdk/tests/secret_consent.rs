@@ -104,6 +104,21 @@ async fn an_answer_stands_only_for_the_offer_it_was_given_to() {
         .await
         .unwrap();
     assert_eq!(given.refusal, None);
+    let proof = given
+        .acceptance
+        .as_ref()
+        .unwrap()
+        .verify(&agent.endpoint.device_key())
+        .unwrap();
+    assert_eq!(
+        (proof.recipient, proof.device, proof.space),
+        (agent.principal, agent.device, space)
+    );
+    assert_eq!(
+        (proof.creator, proof.handle, proof.generation),
+        (creator.principal, offered.handle, offered.generation)
+    );
+    assert_eq!(proof.uses, offered.uses);
 
     // The recipient answers nothing from here on.
     agents.close().await;
@@ -286,6 +301,14 @@ async fn a_recipients_custodian_comes_from_its_fresh_key_transparency_entry() {
         Err(Outcome::PolicyInputStale),
         "so far only the log says so"
     );
+    let statement = async |key| {
+        creator
+            .endpoint
+            .custodian_statement_key(agent.principal, key, None)
+            .await
+            .map_err(|e| e.outcome())
+    };
+    assert_eq!(statement(key).await, Err(Outcome::PolicyInputStale));
     // The device signs for its custodian in its principal's journal, and tells its spaces.
     let device_key = rtk_crypto::KeyStore::signing_key(&*agent.keystore, rtk_sdk::DEVICE_KEY)
         .unwrap()
@@ -319,6 +342,24 @@ async fn a_recipients_custodian_comes_from_its_fresh_key_transparency_entry() {
         recipient(agent.principal).await.is_ok()
     })
     .await;
+    assert_eq!(statement(key).await, Ok(agent.endpoint.device_key()));
+    let mut changed = entry.clone();
+    let predecessor = rtk_crypto::X25519Public::from_bytes([7; 32]);
+    for attribute in &mut changed.attributes {
+        if let KtAttribute::CustodianConformance { earlier, .. } = attribute {
+            earlier.push(predecessor);
+        }
+    }
+    publish(&creator.endpoint, changed).await;
+    assert_eq!(statement(predecessor).await, Err(Outcome::PolicyInputStale));
+    let mut changed = entry.clone();
+    for attribute in &mut changed.attributes {
+        if let KtAttribute::CustodianConformance { statement_key, .. } = attribute {
+            *statement_key = creator.endpoint.device_key();
+        }
+    }
+    publish(&creator.endpoint, changed).await;
+    assert_eq!(statement(key).await, Err(Outcome::PolicyInputStale));
     // SEC-7.6-LOG-NAMES-A-KEY: whoever runs the log puts a key of theirs beside the genuine device.
     let theirs = rtk_crypto::X25519Public::from_bytes([6; 32]);
     let mut forged = entry.clone();

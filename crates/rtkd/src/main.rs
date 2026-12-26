@@ -2123,7 +2123,7 @@ async fn run(
     let supervisor = if plan.children.is_empty() {
         None
     } else {
-        Some(Supervisor::start_in(
+        Some(Supervisor::start_for(
             plan,
             RestartPolicy {
                 start_timeout: rtkd_core::supervisor::START_PATIENCE,
@@ -2131,6 +2131,7 @@ async fn run(
             },
             Arc::new(rtk_env::SystemClock),
             state_dir.clone(),
+            bridge.is_some(),
         )?)
     };
     let supervised = |role: ProcessRole| match &supervisor {
@@ -2219,6 +2220,9 @@ async fn run(
         };
         rtkd_core::second_device::require_not_second_device(&state_dir)?;
         let endpoint = rtkd_core::endpoint::EndpointRuntime::open_as(&state_dir, &enroll).await?;
+        if matches!(&custodian_peer, rtkd_core::custody::CustodianPeer::Local(_)) {
+            custodian_peer.provision(&endpoint).await?;
+        }
         if rtk_env::JsonLinesSink::requested() {
             let sink = rtk_env::JsonLinesSink::create_run(&state_dir.join("endpoint-decisions.jsonl"), |path| rtk_crypto::private_fs::create(path))?;
             endpoint.endpoint().trace_decisions(Arc::new(sink));

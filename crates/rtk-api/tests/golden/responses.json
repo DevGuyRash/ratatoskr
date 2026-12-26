@@ -8331,7 +8331,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.create/5"
+    "schema": "cli.json.link.create/6"
   },
   "link.get": {
     "operation": "link.get",
@@ -9158,7 +9158,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.preflight/15"
+    "schema": "cli.json.preflight/16"
   },
   "progress.send": {
     "operation": "progress.send",
@@ -9930,7 +9930,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.put/9"
+    "schema": "cli.json.secret.put/10"
   },
   "secret.relay": {
     "operation": "secret.relay",

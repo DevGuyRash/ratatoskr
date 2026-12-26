@@ -62,11 +62,13 @@ impl Custodian {
         &self,
         call: RevealCall,
     ) -> Result<(SecretEnvelope, Signed<UseLedgerEntry>)> {
+        if self.serves_bridge() {
+            return Err(Outcome::UnsupportedForRecipient.into());
+        }
         let now = self.now();
         let policy = PolicyBundle::decode(&call.payload.policy)?.policy;
         if !self.takes_named_keys() {
-            // The confirming device's key, the grants' keys and what is said of them are the
-            // endpoint's word.
+            // The authority and the current log must agree on the controller set.
             let named = self
                 .deciding_device(
                     call.recipient,
@@ -80,9 +82,29 @@ impl Custodian {
                     .controllers
                     .contains(&rtk_proto::KeyMaterial::Ed25519(facts.key))
             };
-            if call.recipient != policy.creator || !call.grants.iter().all(held) {
+            if call.recipient != policy.creator
+                || !call.grants.iter().all(held)
+                || policy.reveal == rtk_secrets::policy::Reveal::HumanRecipient
+                    && named.kind != Some(rtk_proto::PrincipalKind::Human)
+            {
                 return Err(Error::policy(
                     "a reveal to somebody else, or on a grant of a key the deciding device does not hold",
+                ));
+            }
+            if policy.reveal == rtk_secrets::policy::Reveal::Controller
+                && !named.controller_set.as_ref().is_some_and(|set| {
+                    rtk_identity::effective_without_window(
+                        set,
+                        &rtk_proto::ControllerStatementBody::Reveal {
+                            secret: policy.handle,
+                        },
+                        call.grants.len(),
+                    )
+                })
+            {
+                return Err(Error::new(
+                    Outcome::CeremonyRequired,
+                    "controller grant threshold",
                 ));
             }
         }

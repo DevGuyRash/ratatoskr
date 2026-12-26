@@ -17121,6 +17121,13 @@
               "description": "Creator tag used with org policy to determine the F2 custody floor.",
               "type": "boolean"
             },
+            "recipient_devices": {
+              "additionalProperties": {
+                "$ref": "#/$defs/DeviceId"
+              },
+              "description": "Optional device ID per recipient. A named device has no fallback.",
+              "type": "object"
+            },
             "recipients": {
               "items": {
                 "$ref": "#/$defs/PrincipalId"
@@ -18166,7 +18173,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/15:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/16:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",
@@ -21735,6 +21742,10 @@
           ],
           "type": "object"
         },
+        "DeviceId": {
+          "pattern": "^device:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
         "DurationMs": {
           "format": "uint64",
           "maximum": 18446744073709551615,
@@ -22321,6 +22332,13 @@
               "description": "Creator tag used with org policy to determine the F2 custody floor.",
               "type": "boolean"
             },
+            "recipient_devices": {
+              "additionalProperties": {
+                "$ref": "#/$defs/DeviceId"
+              },
+              "description": "Optional device ID per recipient. A named device has no fallback.",
+              "type": "object"
+            },
             "recipients": {
               "items": {
                 "$ref": "#/$defs/PrincipalId"
@@ -22734,7 +22752,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.create/5:request",
+      "$id": "urn:ratatoskr:cli.json.link.create/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create an authorized link; secrets and generated credentials are delivered separately.",
@@ -24386,6 +24404,10 @@
           ],
           "type": "object"
         },
+        "DeviceId": {
+          "pattern": "^device:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
         "DurationMs": {
           "format": "uint64",
           "maximum": 18446744073709551615,
@@ -24752,6 +24774,13 @@
               "default": false,
               "description": "Creator tag used with org policy to determine the F2 custody floor.",
               "type": "boolean"
+            },
+            "recipient_devices": {
+              "additionalProperties": {
+                "$ref": "#/$defs/DeviceId"
+              },
+              "description": "Optional device ID per recipient. A named device has no fallback.",
+              "type": "object"
             },
             "recipients": {
               "items": {
@@ -25133,7 +25162,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.put/9:request",
+      "$id": "urn:ratatoskr:cli.json.secret.put/10:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",

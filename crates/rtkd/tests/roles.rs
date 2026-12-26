@@ -368,6 +368,7 @@ fn imported(
             production: false,
         },
         recipients: vec![Recipient {
+            device: None,
             principal,
             agent: false,
             custodian: rtk_secrets::CustodianId::from(key),

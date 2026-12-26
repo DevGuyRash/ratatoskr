@@ -147,6 +147,7 @@ fn child(
     let mut child = parent.clone();
     child.depth = parent.depth.saturating_add(1);
     child.recipients = vec![Recipient {
+        device: Some(recipient.device),
         principal: recipient.principal,
         agent: recipient.agent,
         custodian: recipient.custodian_key.into(),
@@ -347,8 +348,13 @@ pub(super) async fn relay(
     let peer = peer(&context)?;
     peer.releases_to_named_keys()?;
     // The recipient's custodian, class and consent, all before anything is sealed or moved.
-    let [recipient] = &recipients::custodians(&endpoint, held.space, &[principal]).await?[..]
-    else {
+    let [recipient] = &recipients::custodians(
+        &endpoint,
+        held.space,
+        &[principal],
+        &Default::default(),
+    )
+    .await?[..] else {
         return Err(Error::malformed("secret relay recipient"));
     };
     let child = child(&held, recipient, &input)?;
