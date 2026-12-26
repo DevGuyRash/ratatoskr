@@ -5707,12 +5707,10 @@ async fn fail_closed_deliveries(env: Env) {
         identifier: rtk_kt::LookupIdentifier::Principal(bob.principal),
     })
     .await;
+    // Failing closed, R says that its log cannot answer, not that nobody is listed.
     assert!(matches!(
         q.recv(WAIT).await,
-        Some(PeerMessage::Found {
-            id: 3,
-            response: None
-        })
+        Some(PeerMessage::LookupUnavailable { id: 3 })
     ));
     assert!(
         h.recv(QUIET).await.is_none(),
