@@ -958,14 +958,13 @@ async fn a_retired_operator_cannot_veto_a_local_join() {
         &pki.broker,
     )
     .unwrap();
-    home.record_broker_operator_statement(local.clone(), None, None)
+    home.record_broker_operator_statement(local, None, None)
         .await
         .unwrap();
     let invitation = home.invite(space, bob.principal).await.unwrap();
-    assert_eq!(
-        invitation.statement.label_snapshot.operator_statements,
-        vec![local]
-    );
+    // What the operators said travels in the sealed handoff, which the inventories below show.
+    let open = &invitation.statement.label_snapshot;
+    assert!(open.operator_statements.is_empty());
     let offer = match bob.endpoint.consider_invitation(invitation).await.unwrap() {
         rtk_sdk::JoinDecision::Offer(offer) => *offer,
         rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(&bob, space).await,

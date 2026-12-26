@@ -395,7 +395,8 @@ async fn nothing_leaves_before_the_last_page_was_read() {
 
 /// Bob's machine slept for a while. What Alice asked for meanwhile counts when it wakes: his device
 /// reads the authority feeds again before it reads the request (§5.1). Carol's device never reads
-/// them. It takes the request as it did before, and reads on in the space.
+/// them. It holds the request, which feeds may still come for, and reads on in the space once the
+/// request's deadline has passed (§3.9: never judged by old facts, §6.5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_sent_while_a_device_slept_counts_when_it_wakes() {
     let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
@@ -442,15 +443,22 @@ async fn a_request_sent_while_a_device_slept_counts_when_it_wakes() {
 
     let b = BrokerClient::start(bob.endpoint.clone(), world.connector());
     let c = BrokerClient::start(carol.endpoint.clone(), world.connector());
-    for member in [&bob, &carol] {
-        eventually(&member.endpoint, || async {
-            member.endpoint.body(after).await.is_ok()
-        })
-        .await;
-    }
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.body(after).await.is_ok()
+    })
+    .await;
     let history = bob.endpoint.history(space).await.unwrap();
     let row = history.iter().find(|row| row.message == asked).unwrap();
     assert_eq!(row.status, rtk_sdk::HistoryStatus::Validated);
+
+    let slow = &carol.endpoint;
+    c.connected(WAIT).await.unwrap();
+    assert!(slow.space_info(space).await.unwrap().cursor < asked.seq);
+    assert!(slow.refusal(asked).await.unwrap().is_none());
+    clock.advance(hour);
+    eventually(slow, || async { slow.body(after).await.is_ok() }).await;
+    let refused = slow.refusal(asked).await.unwrap().unwrap();
+    assert_eq!(refused.outcome, Outcome::TimedOut);
     close_broker_client(a).await;
     b.close().await;
     c.close().await;

@@ -2676,7 +2676,19 @@ async fn a_controller_can_withdraw_each_class_without_losing_the_listing() {
         ),
     ] {
         clock.advance(DurationMs::from_hours(1));
-        world.client.edit_listing(edit).await.unwrap();
+        // The hour ends the session as well, and with it an answer on its way. An edit sets what
+        // it names, so it can be given again.
+        let edited = async {
+            loop {
+                match world.client.edit_listing(edit.clone()).await {
+                    Err(rtk_sdk::SdkError::Outcome(
+                        Outcome::OutcomeUnknown { .. } | Outcome::TargetUnavailable,
+                    )) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                    answered => break answered,
+                }
+            }
+        };
+        tokio::time::timeout(WAIT, edited).await.unwrap().unwrap();
         let response = world
             .plain(&format!("{}/v1/directory?q=Worker", world.origin()), false)
             .await;
