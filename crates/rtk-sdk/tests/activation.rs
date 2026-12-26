@@ -224,7 +224,7 @@ async fn slot_pressure_leaves_a_request_pending_and_never_reports_quiet_mail() {
             .unwrap()
             .unwrap()
             .outcome,
-        None
+        Some(Outcome::DurablyQueued)
     );
     assert_eq!(t.state(message).await, InboxState::Pending);
     let (run, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
