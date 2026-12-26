@@ -499,6 +499,9 @@ async fn settle_end(
 ) -> Result<()> {
     // Also where the broker answered already: a stop right after the end was written leaves an
     // endpoint that still vouches for the secret.
+    let dropped = drop_envelopes(context, handle).await;
+    // Local erasure and the custodian's end do not depend on successful publication.
+    let closed = close(custodian, handle, known.burned, told).await;
     let withdrawn = (handle, Word::Withdrawn);
     if !told.contains(&withdrawn) {
         context
@@ -509,16 +512,13 @@ async fn settle_end(
             .map_err(domain)?;
         told.insert(withdrawn);
     }
-    drop_envelopes(context, handle).await?;
-    // The custodian does not wait for the broker.
-    let closed = close(custodian, handle, known.burned, told).await;
     if known.published.is_none() && told.insert((handle, Word::Asked)) {
         let _write = secret_state::lock(handle).await;
         if let Some(mut end) = secret_state::load_end(&context.state_dir, handle)? {
             publish(context, handle, &mut end).await?;
         }
     }
-    closed
+    dropped.and(closed)
 }
 
 /// What to tell a person of an end that the device which made the secret has not confirmed.
@@ -623,15 +623,31 @@ pub(crate) async fn standing_here(
 async fn drop_envelopes(context: &DispatchContext, handle: SecretHandleId) -> Result<()> {
     let state = &context.state_dir;
     let _write = secret_state::lock(handle).await;
-    match secret_state::load(state, handle) {
-        Ok(mut record) if record.payload.is_some() => {
-            record.payload = None;
-            secret_state::save(state, &record)?;
-        }
-        Err(error) if error.outcome() != Outcome::NotFound => return Err(error),
-        _ => {}
+    let rotation = secret_state::remove_rotation(state, handle);
+    let received = drop_received(context, handle);
+    let created = match secret_state::load(state, handle) {
+        Ok(mut record) => drop_created(context, &mut record).await,
+        Err(error) if error.outcome() == Outcome::NotFound => Ok(()),
+        Err(error) => Err(error),
+    };
+    rotation.and(received).and(created)
+}
+
+/// Delete all sealed copies of this generation before attempting any outstanding post.
+/// The signed obligation survives even a crash between erasure and durable enqueue.
+async fn drop_created(context: &DispatchContext, record: &mut Record) -> Result<()> {
+    if record.payload.is_some() || record.revealed.is_some() {
+        record.payload = None;
+        record.revealed = None;
+        secret_state::save(&context.state_dir, record)?;
     }
-    drop_received(context, handle)
+    if let Some(ledger) = &record.pending_ledger {
+        crate::ops::secret::queue_ledger(context.endpoint()?.endpoint(), record.space, ledger)
+            .await?;
+        record.pending_ledger = None;
+        secret_state::save(&context.state_dir, record)?;
+    }
+    Ok(())
 }
 
 fn drop_received(context: &DispatchContext, handle: SecretHandleId) -> Result<()> {

@@ -1143,12 +1143,54 @@ async fn reveal_on_the_confirming_device(backend: common::Backend) {
         .unwrap();
     assert_eq!(sealed.custodian_key.to_bytes(), reveal_key);
     secret::scan_endpoint(&scanner, endpoint_pid);
-    let shown = tokio::task::block_in_place(move || device.show(&sealed));
-    assert_eq!(
-        shown["value"].as_str().unwrap().as_bytes(),
-        canary.value(),
-        "the confirming device shows the value"
+    let shown = tokio::task::block_in_place(|| device.show(&sealed));
+    assert!(shown["value"].as_str().unwrap().as_bytes() == canary.value());
+    let (runtime, client) = fixture.offline().await;
+    let message = runtime
+        .endpoint()
+        .secret_given(handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .message;
+    let payload = runtime.endpoint().sealed_secret(message).await.unwrap();
+    let record = fixture
+        .daemon
+        .state
+        .path()
+        .join("secret-policies")
+        .join(format!("{}.rce", handle.to_bare_string()));
+    let copies = [
+        rtk_codec::to_vec(&payload.envelopes[0]).unwrap(),
+        rtk_codec::to_vec(&sealed).unwrap(),
+    ];
+    let retained = || {
+        let bytes = std::fs::read(&record).unwrap();
+        copies.each_ref().map(|copy| {
+            bytes
+                .windows(copy.len())
+                .any(|window| window == copy.as_slice())
+        })
+    };
+    assert_eq!(retained(), [true, true]);
+    fixture.online(runtime, client).await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Burn>(&BurnRequest {
+                message,
+                preserve_for_report: Some(false),
+            })
+            .await,
     );
+    fixture.restart(None).await;
+    tokio::time::timeout(support::WAIT, async {
+        while retained() != [false, false] {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("both envelopes must be removed");
     fixture.stop().await;
     let mut files = 0;
     scan_files(&scanner, fixture.daemon.state.path(), &mut files);
