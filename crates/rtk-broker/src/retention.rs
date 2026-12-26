@@ -399,6 +399,9 @@ where
         if full_scan && self.retention_next.is_none_or(|at| at > self.now()) {
             return Ok(hidden);
         }
+        // Maintenance publishes independently of the scan result. A targeted
+        // handoff still needs notice publication before it can release content.
+        self.notices_pending |= full_scan;
         // A storage fence can be shared by two actors. Snapshot the inputs
         // together, but never keep a writer while walking the retained log.
         let lease = self.writable().await?;
@@ -621,9 +624,10 @@ where
             }
             self.retention_next = next_deadline;
         }
-        self.publish_notices().await?;
-        self.require_scan_version(version)?;
-        if full_scan {
+        if !full_scan {
+            self.publish_notices().await?;
+            self.require_scan_version(version)?;
+        } else {
             shared
                 .retention_retry_delay
                 .lock()
