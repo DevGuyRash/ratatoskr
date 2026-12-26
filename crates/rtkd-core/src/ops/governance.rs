@@ -519,6 +519,17 @@ pub(super) async fn dispatch(
                     version: manifest.statement.version,
                     manifest: rtk_api::dto::Rce::new(&manifest)
                         .map_err(|_| Error::malformed("consent manifest"))?,
+                    mention_pulls: if allowances.is_some() {
+                        Some(
+                            endpoint
+                                .endpoint()
+                                .mention_pull_allowances()
+                                .await
+                                .map_err(domain)?,
+                        )
+                    } else {
+                        None
+                    },
                     allowances,
                 },
             )
