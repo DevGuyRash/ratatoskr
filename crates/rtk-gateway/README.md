@@ -59,6 +59,12 @@ Under a daemon the gateway is a separate program with its own state and custodia
 
 An assistant leaves `not yet examined` through an examination record: a JSON `ExaminationRecord` that holds the dated classification and the release authority's signatures and log evidence over it. `release_trust` in the configuration pins that authority. List record files under `examinations` to import them at start, before the delegates that need them, or send one to the running gateway with `rtk gateway examine --args '{"assistant":"muse","record":{…}}'`. A null `record` records this operator's own failed check, which needs no signature and closes the assistant's access. The gate applies to delegates that are created with `"assistant": "muse"` or its like. The gateway cannot recognize an assistant that its operator does not name. Producing a record takes a real examination of the assistant through its own user-facing tools and the release signers. This repository contains none.
 
+## Same-machine custody
+
+The shipped system installation cannot give the gateway SC-2. It installs a [custodian for each endpoint or bridge service](../rtkd-core/src/service.rs). The [service client](../rtkd-core/src/custody/service.rs) checks the account, the installed executable against the receipt, the custodian's peer identity and private storage, the release evidence and the published statement digest. The gateway has a separate executable and release line. Starting it from an installed daemon leaves its own local child at SC-3.
+
+SC-2 would require a gateway entry in the installation receipt, a dedicated client account and custodian service with its own socket, private state and link credential, and verification of both installed builds. The SDK would need the verified service transport and publication checks available to the gateway. The endpoint's link credential belongs to that endpoint alone.
+
 ## Using a granted handle
 
 After a member gives the gateway a sealed secret, name its handle in `delegate.create` under `secrets`. Give the credential only ordinary rights such as `read`. The gateway checks the parent's authority separately. A withdrawal uses `delegate.revoke`. Only the operator can list registrations.
