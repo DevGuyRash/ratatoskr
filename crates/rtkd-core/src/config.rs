@@ -107,6 +107,8 @@ struct RawConfig {
     install: InstallType,
     socket_directory: Option<PathBuf>,
     broker_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    required_proven_broker: BTreeSet<rtk_types::CapabilityId>,
     credentials: BTreeMap<String, SecretHandleId>,
     bounds: BTreeMap<Param, String>,
     #[serde(deserialize_with = "operational_settings")]
@@ -748,6 +750,11 @@ impl DaemonConfig {
         &self.0.webhooks
     }
     pub fn validate(&self) -> Result<()> {
+        // All daemon routes use the standard connector. Refuse before startup or
+        // atomic replacement rather than run a session under a weaker policy.
+        rtk_proto::check_unattested(&self.0.required_proven_broker).map_err(|e| {
+            Error::refused(rtk_types::HasOutcome::outcome(&e), "broker build evidence")
+        })?;
         self.0.loopback.validate()?;
         if self.0.webhooks.internal.len() > 128 || self.0.webhooks.ca.len() > 8 {
             return Err(Error::malformed("webhook configuration bound"));
