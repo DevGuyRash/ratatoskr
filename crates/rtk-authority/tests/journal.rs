@@ -636,3 +636,32 @@ async fn the_first_journaled_code_supersedes_a_private_one() {
         assert_eq!(record.recovery_binding.as_ref(), Some(&binding));
     }
 }
+
+/// §4.5, §7.6: a device may change its key thousands of times. The authority's own journal, which has
+/// what it says of everybody, can be read afterwards, and so it goes on for everybody.
+#[tokio::test]
+async fn a_long_history_of_one_person_stops_the_authority_for_nobody() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, _) = Person::new(&mut f, &a, 2).await;
+    let first = person.device();
+    let mut key = person.key.clone();
+    f.clock.advance(DurationMs::from_secs(1));
+    for _ in 0..4_000 {
+        let next = device_key(&mut f);
+        let rotation =
+            rtk_identity::DeviceKeyRotation::sign(first, &key, next.verifying_key(), f.clock.now())
+                .unwrap();
+        let principal = person.principal;
+        let change = DeviceSetChange::KeyRotated {
+            principal,
+            rotation,
+        };
+        person.changes(&f, change);
+        key = next;
+    }
+    person.read_by(&a).await;
+    assert_eq!(a.active_device(first).await.unwrap(), key.verifying_key());
+    let (other, _) = Person::new(&mut f, &a, 3).await;
+    assert_eq!(other.read_by(&a).await.active, [other.device()].into());
+}

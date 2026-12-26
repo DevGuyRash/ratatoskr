@@ -896,7 +896,7 @@ fn verify_transition_anchor(
     {
         return Err(Error::Refused(Outcome::PolicyInputStale));
     }
-    let record: Transaction = crate::persistence::decode(evidence.entry.body())?;
+    let record = crate::persistence::transaction(evidence.entry.body())?;
     let state_key = key("verifier-state", &())?;
     let frozen_state: VerifierState = record
         .changes
@@ -918,7 +918,7 @@ fn verify_transition_anchor(
         return Err(denied());
     }
     for entry in &evidence.suffix {
-        let record: Transaction = crate::persistence::decode(entry.body())?;
+        let record = crate::persistence::transaction(entry.body())?;
         for change in &record.changes {
             let Some(bytes) = &change.after else {
                 continue;
