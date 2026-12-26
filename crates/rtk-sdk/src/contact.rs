@@ -49,6 +49,7 @@ const PUBLISHED: &[u8] = b"introduction-card-published";
 /// put back from may not hold the card (§19).
 const PUBLISHED_IN: &[u8] = b"introduction-card-session";
 const SENT: &str = "introduction-sent";
+const UNSUPPORTED: &[u8] = b"introduction-unsupported";
 const RECEIVED: &str = "introduction-received";
 const INFO: &[u8] = b"ratatoskr.introduction";
 const WAIT: Duration = Duration::from_secs(10);
@@ -775,6 +776,15 @@ pub(crate) fn note_ended(
     }
     Ok(())
 }
+fn unsupported(ctx: &Ctx<'_>) -> Result<Vec<(Timestamp, Outcome)>> {
+    let mut recent: Vec<(Timestamp, Outcome)> = ctx
+        .tx
+        .get(crate::store::kind::SINGLETON, UNSUPPORTED)?
+        .unwrap_or_default();
+    recent.retain(|(until, _)| *until > ctx.now);
+    Ok(recent)
+}
+
 fn put_received(ctx: &Ctx<'_>, id: IntroductionId, state: &Received) -> Result<()> {
     ctx.tx.put(RECEIVED, id.as_bytes(), state)
 }
@@ -1219,7 +1229,7 @@ impl Endpoint {
                 }
                 if !waits(&error)
                     && let Err(error) = self
-                        .drop_introduction(client, summary, error.outcome() == Outcome::Malformed)
+                        .drop_introduction(client, summary, error.outcome())
                         .await
                 {
                     failure.get_or_insert(error);
@@ -1313,20 +1323,52 @@ impl Endpoint {
         .await
     }
 
+    /// Distinct recent requirements this device could not meet (§23.4). No sender,
+    /// space, or content of the invitation is kept in this diagnostic.
+    pub async fn unsupported_invitations(&self) -> Result<Vec<Outcome>> {
+        self.run(|ctx| {
+            Ok(unsupported(ctx)?
+                .into_iter()
+                .map(|(_, outcome)| outcome)
+                .collect())
+        })
+        .await
+    }
+
     /// Be done with an introduction this device cannot take. It ends at the broker too, and gives up
-    /// its place there, where nobody could take it (`hopeless`), or no other device of this principal
+    /// its place there, where nobody could take it (`malformed`), or no other device of this principal
     /// may: this one answered it, or was the only one asked. Otherwise another device may hold it
     /// for its controller, who has not decided.
     async fn drop_introduction(
         &self,
         client: &BrokerClient,
         summary: IntroductionSummary,
-        hopeless: bool,
+        outcome: Outcome,
     ) -> Result<()> {
         let id = summary.id;
         tracing::info!(introduction = %id, "introduction dropped");
+        let hopeless = outcome == Outcome::Malformed;
         let (me, answered) = self
             .run(move |ctx| {
+                // Commit before End can make the sealed invitation unavailable. A
+                // retry of End must not fill the diagnostic with duplicate entries.
+                if matches!(
+                    outcome,
+                    Outcome::UnsupportedRequirement { .. } | Outcome::CapabilityWithdrawn { .. }
+                ) {
+                    let mut recent = unsupported(ctx)?;
+                    recent.retain(|(_, held)| *held != outcome);
+                    recent.insert(
+                        0,
+                        (
+                            ctx.now.saturating_add(ctx.operational()?.airlock_window),
+                            outcome,
+                        ),
+                    );
+                    recent.truncate(128);
+                    ctx.tx
+                        .put(crate::store::kind::SINGLETON, UNSUPPORTED, &recent)?;
+                }
                 let state: Option<Received> = ctx.tx.get(RECEIVED, id.as_bytes())?;
                 let answered = !matches!(state, None | Some(Received::Held(_) | Received::Done));
                 Ok((ctx.principal()?, answered))

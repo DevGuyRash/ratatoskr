@@ -443,3 +443,134 @@ async fn a_device_that_is_not_known_to_have_joined_is_shown_with_the_command_tha
     drop((alice, bob, carol, client));
     fixture.close().await;
 }
+
+#[path = "../../rtk-sdk/tests/common/introduction_wire.rs"]
+mod wire;
+
+/// A sender running a future build. Sign its own proposal and put it through the
+/// normal broker mailbox without relying on this build to offer the future controls.
+async fn future_invitation(
+    alice: &EndpointRuntime,
+    carol: &EndpointRuntime,
+    signer: &rtk_crypto::SigningKey,
+) -> rtk_broker::wire::IntroductionRead {
+    use rtk_broker::wire::{
+        Accepted, IntroductionCardRead, IntroductionCards, IntroductionRead, IntroductionStep,
+        IntroductionSubmit,
+    };
+    let client = alice.sequencer().await.unwrap();
+    let card = async |principal| {
+        let cards: IntroductionCards = client
+            .request(&IntroductionCardRead { principal }, governance::WAIT)
+            .await
+            .unwrap();
+        rtk_codec::from_slice::<wire::Card>(&cards.cards[0].1).unwrap()
+    };
+    let recipient = carol.principal();
+    let template = alice
+        .release_template(rtk_policy::SpaceTemplate::Direct)
+        .unwrap();
+    let rtk_sdk::DirectSpace::Proposed { invitation, .. } = alice
+        .endpoint()
+        .open_direct(template, recipient, true, None)
+        .await
+        .unwrap()
+    else {
+        panic!("new direct space")
+    };
+    let mut statement = invitation.statement;
+    assert!(
+        statement.group.required.remove(
+            &rtk_types::capabilities::SPACE_CONTROLS
+                .parse::<rtk_types::CapabilityId>()
+                .unwrap()
+        )
+    );
+    statement
+        .group
+        .required
+        .insert("space.controls/999".parse().unwrap());
+    let step = wire::Step {
+        card: card(alice.principal()).await,
+        handoff: rtk_sdk::JoinHandoff::Invitation(Signed::sign(statement, signer).unwrap(), vec![]),
+    };
+    let id = rtk_types::IntroductionId::from_bytes([42; 16]);
+    let aad = rtk_codec::to_vec(&(id, alice.principal(), recipient)).unwrap();
+    let to = card(recipient).await.key.statement;
+    let key = rtk_crypto::AeadKey::from_bytes(zeroize::Zeroizing::new([7; 32]));
+    let nonce = rtk_crypto::AeadNonce([7; 12]);
+    let share = rtk_crypto::hpke_seal(
+        &to.key,
+        b"ratatoskr.introduction",
+        &aad,
+        key.expose_secret(),
+    )
+    .unwrap();
+    let sealed = wire::Sealed {
+        shares: [(to.device, share)].into(),
+        nonce: nonce.0,
+        body: key
+            .seal(&nonce, &aad, &rtk_codec::to_vec(&step).unwrap())
+            .unwrap(),
+    };
+    let request = IntroductionSubmit {
+        recipient,
+        id,
+        step: IntroductionStep::Introduce(rtk_codec::to_vec(&sealed).unwrap().into()),
+    };
+    let _: Accepted = client.request(&request, governance::WAIT).await.unwrap();
+    IntroductionRead { recipient, id }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_recipient_keeps_the_missing_requirement_after_restart() {
+    let mut fixture = governance::Fixture::with_stranger(3).await;
+    let carol = fixture.members.pop().unwrap();
+    let alice = &fixture.members[0];
+    let dir = fixture.dirs[2].path();
+    let a = api::Api::start(fixture.dirs[0].path(), alice.clone()).await;
+    let c = api::Api::start(dir, carol.clone()).await;
+    let sending = tokio::spawn(a.context().run_introductions());
+    let receiving = tokio::spawn(c.context().run_introductions());
+    reachable(alice, &carol).await;
+    reachable(&carol, alice).await;
+    let read = future_invitation(alice, &carol, &fixture.devices[0]).await;
+    let expected = Outcome::UnsupportedRequirement {
+        id: "space.controls/999".parse().unwrap(),
+    };
+    let view = eventually(async || {
+        let view = airlock(&c).await;
+        (!view.unsupported.is_empty()).then_some(view)
+    })
+    .await;
+    assert_eq!(view.unsupported.as_slice(), std::slice::from_ref(&expected));
+    assert!(view.held.is_empty());
+    let client = alice.sequencer().await.unwrap();
+    let ended = eventually(async || {
+        let content: rtk_broker::wire::IntroductionContent =
+            client.request(&read, governance::WAIT).await.ok()?;
+        content.ended.then_some(content)
+    })
+    .await;
+    assert!(!ended.joined && ended.answer.is_none());
+    assert!(airlock(&a).await.unsupported.is_empty());
+    c.context().lifecycle.shutdown.cancel();
+    receiving.await.unwrap();
+    c.close().await;
+    carol
+        .endpoint()
+        .drive_introductions(&carol.sequencer().await.unwrap(), None)
+        .await
+        .unwrap();
+    restore::release(carol, dir).await;
+    let reopened = Arc::new(governance::open_runtime(dir).await);
+    governance::connect(&reopened, &fixture.address).await;
+    let c = api::Api::start(dir, reopened).await;
+    assert_eq!(airlock(&c).await.unsupported, [expected]);
+    c.close().await;
+    a.context().lifecycle.shutdown.cancel();
+    sending.await.unwrap();
+    a.close().await;
+    drop(client);
+    fixture.close().await;
+}

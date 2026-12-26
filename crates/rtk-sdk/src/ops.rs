@@ -540,10 +540,10 @@ pub(crate) fn apply_sequenced(
             crate::secret_consent::hold(ctx, message)?;
         }
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
-            crate::secret_consent::OFFER if !own && !history_only => {
+            crate::secret_consent::OFFER_CONTROL if !own && !history_only => {
                 crate::secret_consent::answer(ctx, record, annotation, sender, bytes)?;
             }
-            crate::secret_consent::ANSWER if !own && !history_only => {
+            crate::secret_consent::ANSWER_CONTROL if !own && !history_only => {
                 crate::secret_consent::answered(
                     ctx,
                     record.space,
@@ -622,7 +622,7 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::egress::LINK_CREATED if !history_only => {
+            crate::egress::LINK_CREATED_CONTROL if !history_only => {
                 crate::egress::record_link_declaration(
                     ctx,
                     record.space,
@@ -631,7 +631,7 @@ pub(crate) fn apply_sequenced(
                     bytes,
                 )?;
             }
-            crate::external::INGEST_DECLARED => {
+            crate::external::INGEST_DECLARED_CONTROL => {
                 crate::external::record_ingest(ctx, record, sender, bytes)?;
             }
             crate::links::REVOKED_CONTROL => {
@@ -648,7 +648,7 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::egress::REATTEST => {
+            crate::egress::REATTEST_CONTROL => {
                 crate::egress::apply_reattestation(ctx, record.space, sender, bytes)?;
             }
             crate::gateway_inventory::CONTROL => {
@@ -723,7 +723,7 @@ pub(crate) fn apply_sequenced(
                 let device = header.statement.sender_device;
                 crate::space_archive::receive_page(ctx, record, (device, sender), bytes)?;
             }
-            crate::effect::EXTENSION_TARGET if !history_only => {
+            crate::effect::EXTENSION_TARGET_CONTROL if !history_only => {
                 crate::effect::receive_extension_target(
                     ctx,
                     record.space,

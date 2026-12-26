@@ -1129,7 +1129,7 @@ fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 fn takes_back(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<bool> {
     match payload {
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
-            if name == crate::bridge_approval::DETACHED
+            if name == crate::bridge_approval::DETACHED_CONTROL
                 || name == crate::secret_word::CONTROL
                 || name == crate::blocks::CONTROL =>
         {

@@ -36,7 +36,7 @@ impl ExtensionLookup {
     }
 }
 
-pub(crate) const EXTENSION_TARGET: &str = "rtk-sdk.extension-target";
+pub(crate) const EXTENSION_TARGET_CONTROL: &str = "rtk-sdk.extension-target";
 
 fn target_key(space: SpaceId, executor: DeviceId, attempt: AttemptId) -> Vec<u8> {
     [
@@ -57,7 +57,7 @@ pub(crate) fn receive_extension_target(
 ) -> Result<()> {
     if let Ok((attempt, target)) = rtk_codec::from_slice::<(AttemptId, [u8; 32])>(bytes) {
         ctx.tx.put(
-            EXTENSION_TARGET,
+            EXTENSION_TARGET_CONTROL,
             &target_key(space, executor, attempt),
             &target,
         )?;
@@ -400,10 +400,10 @@ impl EffectRunner {
                     return Ok(None);
                 }
                 let own = own.and_then(|log| log.extension.map(|c| c.destination));
-                let Some(destination) = own.or(ctx
-                    .tx
-                    .get::<[u8; 32]>(EXTENSION_TARGET, &target_key(space, r.executor, attempt))?)
-                else {
+                let Some(destination) = own.or(ctx.tx.get::<[u8; 32]>(
+                    EXTENSION_TARGET_CONTROL,
+                    &target_key(space, r.executor, attempt),
+                )?) else {
                     return Ok(None);
                 };
                 let generation =
