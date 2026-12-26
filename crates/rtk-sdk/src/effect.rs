@@ -59,7 +59,8 @@ pub use settlement::Shown;
 
 /// What the deployment declares about an external system (§10.2): only a system that keeps
 /// idempotency keys durably, offers lookup by key and retains keys longer than every retry
-/// and redrive horizon is E2; anything else runs as E3.
+/// and redrive horizon is E2 for keyed writes. Short URL deletion (§10.6)
+/// instead checks the current destination and tolerates repeated removal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalDeclaration {
     /// The system keeps idempotency keys durably.
@@ -906,6 +907,12 @@ impl EffectRunner {
         declaration: ExternalDeclaration,
     ) -> Result<rtk_delivery::EffectClassification> {
         let descriptor = self.endpoint.inner.registry.resolve(op);
+        if op == crate::links::UNSHORTEN && descriptor.effect_class == EffectClass::E2 {
+            if !declaration.external_lookup || !declaration.duplicate_tolerant {
+                return Ok(classify_operation(None)?);
+            }
+            return Ok(rtk_delivery::EffectClassification::short_url_deletion());
+        }
         let settings = self.endpoint.operational_defaults().await?;
         Ok(classify_operation(Some(EffectDeclaration {
             class: Some(descriptor.effect_class),

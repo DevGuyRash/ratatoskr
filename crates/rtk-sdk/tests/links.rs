@@ -3768,10 +3768,10 @@ mod shortener {
     impl ExternalSystem for Custody {
         fn declaration(&self) -> ExternalDeclaration {
             ExternalDeclaration {
-                durable_external_keys: true,
+                durable_external_keys: false,
                 external_lookup: true,
-                external_retention: DurationMs::from_days(365),
-                duplicate_tolerant: false,
+                external_retention: DurationMs::ZERO,
+                duplicate_tolerant: true,
             }
         }
         fn target(&self) -> &str {

@@ -421,12 +421,14 @@ impl<U: ShlinkUse> Shortener<U> {
             note: if found {
                 "the shortener has the short URL this call asked for"
             } else {
-                "the shortener no longer has the short URL"
+                "the short name no longer leads to this link"
             }
             .into(),
         }))
     }
 
+    // The custodian compares the supplied long URL inside the adapter. Its
+    // projection must never disclose a replacement destination to this process.
     async fn present(&self, call: &OpenShortening, permit: &EffectPermit) -> Result<Option<bool>> {
         let short_url = call.short_url(permit).as_str().to_owned();
         let text = Parameter::Text;
@@ -527,16 +529,10 @@ impl<U: ShlinkUse> rtk_sdk::ExternalSystem for Shortener<U> {
     fn declaration(&self) -> ExternalDeclaration {
         let delete = self.deletions.is_some();
         ExternalDeclaration {
-            durable_external_keys: delete,
+            durable_external_keys: false,
             external_lookup: delete,
-            // The deletion key is the saved alias itself. DELETE also succeeds on
-            // 404, so idempotence does not depend on an expiring server receipt.
-            external_retention: if delete {
-                DurationMs::from_millis(u64::MAX)
-            } else {
-                DurationMs::ZERO
-            },
-            duplicate_tolerant: false,
+            external_retention: DurationMs::ZERO,
+            duplicate_tolerant: delete,
         }
     }
 
@@ -545,6 +541,20 @@ impl<U: ShlinkUse> rtk_sdk::ExternalSystem for Shortener<U> {
     }
 
     async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {
+        if op == rtk_sdk::links::UNSHORTEN {
+            // Check on the first attempt as well as after recovery. The alias
+            // may already have expired or been assigned a different destination.
+            match self.lookup(permit).await {
+                LookupAnswer::Found(response) => return CallResult::Done(response),
+                LookupAnswer::NotFound => {}
+                _ => {
+                    return CallResult::Ambiguous(ExternalResponse {
+                        status: None,
+                        body: Vec::new(),
+                    });
+                }
+            }
+        }
         match self.perform(permit, op, args).await {
             Ok(result) => result,
             // A fault here cannot tell whether the custodian reached the shortener.

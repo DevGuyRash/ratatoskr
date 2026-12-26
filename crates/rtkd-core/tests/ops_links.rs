@@ -830,7 +830,7 @@ mod shortening {
         policy::{Destination as PolicyDestination, Parameter, UseClause, UseForm},
     };
     use rtk_testkit::{TestCa, shortener::ShortenerFake};
-    use rtk_types::{EffectClass, MraClass, SecretHandleId, UseClass};
+    use rtk_types::{MraClass, SecretHandleId, UseClass};
     use rtkd_core::link_duties::{ShlinkAnswer, ShlinkUse, Shortener};
     use std::collections::BTreeMap;
 
@@ -873,7 +873,7 @@ mod shortening {
                 },
                 class: UseClass::Mediated(MraClass::Mra3),
                 parameters: BTreeMap::new(),
-                effect: EffectClass::E3,
+                effect: Adapter.manifest().operation(operation).unwrap().effect,
                 charged: false,
                 response_alphabet: Charge::bits(1).unwrap(),
                 rate: None,
@@ -1153,6 +1153,38 @@ mod shortening {
         // Deletion recovers in the runner itself without a separate reconciliation.
         client.unshorten_link(link, &losing).await.unwrap();
         assert_eq!(redirects(short.as_str().to_owned()).await, 404);
+        assert!(
+            runtime
+                .endpoint()
+                .links_to_unshorten()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Someone changed the destination after creation. Cleanup has reached
+        // its goal already and must leave the new mapping alone.
+        let link = create().await;
+        let system = Shortener::new(custody(), origin.clone()).for_deletion(runtime.endpoint());
+        let short = client.shorten_link(link, &system).await.unwrap();
+        let slug = short.as_str().rsplit('/').next().unwrap();
+        let mut edit = HttpRequest::new(
+            http::Method::PATCH,
+            Destination::parse(&format!("{origin}/rest/v3/short-urls/{slug}")).unwrap(),
+            zeroize::Zeroizing::new(br#"{"longUrl":"https://example.org/other"}"#.to_vec()),
+        );
+        edit.headers
+            .insert("x-api-key", http::HeaderValue::from_static("author-one"));
+        assert_eq!(
+            network
+                .send(edit, Limits::default(), SendProgress::default())
+                .await
+                .unwrap()
+                .status,
+            http::StatusCode::NO_CONTENT
+        );
+        client.revoke_link(space, link).await.unwrap();
+        client.unshorten_link(link, &system).await.unwrap();
+        assert_eq!(redirects(short.as_str().to_owned()).await, 302);
         assert!(
             runtime
                 .endpoint()
