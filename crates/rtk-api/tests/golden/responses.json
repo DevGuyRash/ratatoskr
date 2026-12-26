@@ -513,7 +513,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.burn/4"
+    "schema": "cli.json.burn/5"
   },
   "call.end": {
     "operation": "call.end",
@@ -11120,7 +11120,7 @@
   },
   "security.answer": {
     "operation": "security.answer",
-    "schema": "cli.json.security.answer/2",
+    "schema": "cli.json.security.answer/3",
     "reply": {
       "status": "completed",
       "result": {

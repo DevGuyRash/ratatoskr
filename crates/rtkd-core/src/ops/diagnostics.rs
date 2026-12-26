@@ -224,6 +224,12 @@ async fn explain(
     } else {
         None
     };
+    let missing = if let rtk_api::dto::ExplainTarget::Message(message) = &target {
+        endpoint.message_trace(*message).await.map_err(domain)?;
+        super::security::synchronize(&runtime, &[message.space]).await
+    } else {
+        Vec::new()
+    };
     let mut value = match &target {
         rtk_api::dto::ExplainTarget::Key(id) => {
             match external_key_metadata(operation, *id, input.diagram, context).await? {
@@ -578,6 +584,9 @@ async fn explain(
         }
         .await;
         let result = &mut value["reply"]["result"];
+        if let Some(unknown) = result["unknown"].as_array_mut() {
+            unknown.extend(missing.into_iter().map(Value::String));
+        }
         match entries {
             Ok(entries) => {
                 let generation: Option<rtk_types::Generation> =

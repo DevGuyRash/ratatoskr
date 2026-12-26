@@ -489,6 +489,16 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
         storage.contains("up to 13 days after deletion"),
         "{storage}"
     );
+    let query =
+        json!({"space": space, "query":"hello from the first machine", "page":{"limit":10}});
+    let found = bob.done(&["message", "search", "--args", &query.to_string()]);
+    let id = found["items"][0]["message"].to_string();
+    let explained = bob.done(&["explain", "message", &id]);
+    let limits = explained["detail"]["message"]["disclosures"]["limits"].to_string();
+    assert!(
+        limits.contains("LUKS2 on both volumes") && limits.contains("up to 13 days after deletion"),
+        "{limits}"
+    );
     say(&bob, &space, "hello back from the second machine");
     hears(&ada, "hello back from the second machine");
     // A server that runs answers before the command does; a very busy one may take longer once.

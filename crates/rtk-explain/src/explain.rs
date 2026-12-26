@@ -305,6 +305,7 @@ pub struct RequestReport {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct MessageReport {
+    pub disclosures: rtk_labels::ux::DisclosureAnswer,
     pub message: MessageRef,
     pub kind: Kind,
     pub burn: rtk_proto::HeaderBurnClass,

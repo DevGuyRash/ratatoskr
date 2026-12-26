@@ -14,6 +14,19 @@ pub struct MessageTrace {
     pub burn: rtk_proto::HeaderBurnClass,
 }
 
+pub(crate) fn readable_message(
+    ctx: &crate::endpoint::Ctx<'_>,
+    reference: MessageRef,
+) -> Result<crate::receive::MessageRecord> {
+    let record = crate::space::load(ctx.tx, reference.space)?;
+    if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
+        return Err(Outcome::NotVisible.into());
+    }
+    crate::receive::message(ctx.tx, reference.space, reference.seq)?
+        .filter(|held| held.reference() == reference)
+        .ok_or(SdkError::Outcome(Outcome::NotFound))
+}
+
 /// The principal of a device this one may be told about: its own, or one of a member of a space
 /// it reads. Every other device answers `not-found`.
 pub(crate) fn visible_device(
@@ -382,13 +395,7 @@ impl Endpoint {
     /// still applies, including to observations retained after a burn or removal.
     pub async fn message_trace(&self, reference: MessageRef) -> Result<MessageTrace> {
         self.run(move |ctx| {
-            let record = crate::space::load(ctx.tx, reference.space)?;
-            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
-                return Err(Outcome::NotVisible.into());
-            }
-            let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
-                .filter(|held| held.reference() == reference)
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let held = readable_message(ctx, reference)?;
             let own = held.header.statement.sender_device == ctx.inner.device;
             let trace = MessageTrace {
                 wake_outcome: if own {
@@ -520,6 +527,7 @@ impl Endpoint {
             })
         } else {
             rtk_explain::explain::Item::Message(rtk_explain::explain::MessageReport {
+                disclosures: self.message_disclosures(reference).await?,
                 message: reference,
                 kind: observed.entry.kind,
                 burn: observed.burn,
