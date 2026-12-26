@@ -4032,3 +4032,7 @@ async fn a_swarm_keeps_secrets_from_unconfined_agents_until_its_creator_allows_t
     assert_eq!((fixture.api.authorized(), fixture.api.refused()), (1, 0));
     fixture.stop().await;
 }
+
+#[cfg(target_os = "linux")]
+#[path = "support/verifier_sets.rs"]
+mod verifier_sets;

@@ -452,10 +452,7 @@ impl CustodianKeys {
 
     /// The bootstrap V's principal identity, derived from its key.
     pub fn verifier_principal(&self) -> PrincipalId {
-        let digest = rtk_crypto::sha256(&self.verifier.verifying_key().to_bytes());
-        let mut id = [0u8; 16];
-        id.copy_from_slice(&digest[..16]);
-        PrincipalId::from_bytes(id)
+        crate::verifier::principal(&self.verifier.verifying_key())
     }
 
     pub(crate) fn device(&self) -> &SigningKey {

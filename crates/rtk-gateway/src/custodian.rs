@@ -287,7 +287,8 @@ pub async fn run_custodian(state: PathBuf, principal: PrincipalId) -> Result<()>
     };
     let service = custodian::Custodian::open(custodian::CustodianConfig {
         deployment_keys: None,
-        verifier: None,
+        verifier: custodian::verifier::Installation::load(&state, pool.clone(), clock.clone())
+            .map_err(|e| Error::from(e.outcome()))?,
         store: custodian::StoreConfig::Sqlite(state.join("custodian.db")),
         key_store: keys,
         clock,

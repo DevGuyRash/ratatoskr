@@ -538,7 +538,7 @@ impl NetworkProvision {
     }
 
     /// Its PostgreSQL store, when it names one.
-    fn store(&self) -> Result<Option<StoreConfig>> {
+    pub(crate) fn store(&self) -> Result<Option<StoreConfig>> {
         let Some(dsn) = &self.postgres else {
             return Ok(None);
         };
@@ -769,7 +769,10 @@ impl CustodianPeer {
     }
     /// Why this custodian's class is withheld, if it is. A remote custodian's SC-1 rests on its
     /// running on another machine than the agents (§17.5), and on what its principal published.
-    #[cfg(any(feature = "remote-custodian", all(any(unix, windows), feature = "notify")))]
+    #[cfg(any(
+        feature = "remote-custodian",
+        all(any(unix, windows), feature = "notify")
+    ))]
     pub(crate) fn withheld(&self) -> Option<&'static str> {
         match self {
             Self::Local(_) => None,
@@ -1571,10 +1574,17 @@ fn key_store_under(
     path: &Path,
     machine_key: fn(&Path) -> std::result::Result<MachineKey, rtk_crypto::KeyStoreError>,
 ) -> Result<Arc<FileKeyStore>> {
+    key_store_named(path, machine_key, "keys.rce")
+}
+pub(crate) fn key_store_named(
+    path: &Path,
+    machine_key: fn(&Path) -> std::result::Result<MachineKey, rtk_crypto::KeyStoreError>,
+    name: &str,
+) -> Result<Arc<FileKeyStore>> {
     rtk_ipc::ensure_secure_socket_dir(path)?;
     let machine = MachineId::detect().map_err(domain)?;
     let key = machine_key(&path.join("machine.key")).map_err(domain)?;
-    let file = path.join("keys.rce");
+    let file = path.join(name);
     let store = if file.exists() {
         FileKeyStore::open(&file, Unlock::MachineKey(&key), &machine)
     } else {
@@ -1672,7 +1682,12 @@ async fn open_role(
     let custodian = open_custodian(
         CustodianConfig {
             deployment_keys: None,
-            verifier: None,
+            verifier: rtk_custodian::verifier::Installation::load(
+                &directory,
+                compute.clone(),
+                clock.clone(),
+            )
+            .map_err(domain)?,
             store,
             key_store: keys.clone(),
             clock: clock.clone(),
@@ -2145,7 +2160,7 @@ fn stated_at(state: &Path, build: [u8; 32]) -> Timestamp {
 }
 
 /// What a user install's custodian states: it runs as the agents' own user (§17.5).
-fn user_install(issued_at: Timestamp, build_digest: [u8; 32]) -> ConformanceInput {
+pub(crate) fn user_install(issued_at: Timestamp, build_digest: [u8; 32]) -> ConformanceInput {
     ConformanceInput {
         issued_at,
         facts: Conformance {

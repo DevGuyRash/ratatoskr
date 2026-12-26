@@ -746,7 +746,7 @@ impl Custodian {
             let mut grants = std::collections::VecDeque::new();
             for (command, release) in commands {
                 grants.push_back(
-                    self.authorize_v(&mut verifier, command, release, None)
+                    self.authorize_v(&mut verifier, command, release, None, &mut Vec::new())
                         .await?,
                 );
             }

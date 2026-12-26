@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct HeadRecord {
     pub anchored: AnchoredHead,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub certificate: crate::verifier::Certificate,
     pub counter: u64,
 }
 
