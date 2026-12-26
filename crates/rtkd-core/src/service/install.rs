@@ -338,6 +338,11 @@ impl SystemInstaller {
             }
         }
         put(executable(), binary, 0o755);
+        put(
+            Service::Endpoint.configured("release-history", "rce"),
+            super::release_history(channel)?,
+            0o644,
+        );
         let signers = channel.signers().map_err(|error| {
             Error::refused(rtk_types::HasOutcome::outcome(&error), "release signers")
         })?;

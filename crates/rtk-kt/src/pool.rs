@@ -155,11 +155,6 @@ impl WitnessPool {
             host_operator,
         )
     }
-    pub(crate) fn contains(&self, record: &WitnessRecord, now: Timestamp) -> bool {
-        self.eligible(now)
-            .iter()
-            .any(|member| &member.witness == record)
-    }
     pub fn independent_operators(&self, now: Timestamp) -> usize {
         count_independent(
             &self

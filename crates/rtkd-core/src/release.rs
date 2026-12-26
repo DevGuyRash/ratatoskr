@@ -10,11 +10,22 @@ use std::{
     sync::Arc,
 };
 
+/// The release signers' list and the evidence they reviewed for each operator (§25 A2).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Genesis {
+    pub list: rtk_kt::WitnessList,
+    pub members: Vec<rtk_kt::CuratedPoolMember>,
+}
+
 /// Installer-delivered public trust, independent of the broker and its update surface.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseConfiguration {
     pub trust: rtk_kt::ReleaseTrust,
+    /// Absent on private channels and older installers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genesis: Option<Genesis>,
     /// Public release descriptor delivered by the signed installer, before update state exists.
     pub installer_artifact: Option<rtk_kt::ReleaseArtifact>,
     pub endpoint: String,

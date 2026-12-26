@@ -714,6 +714,10 @@ impl SystemInstaller {
             }
         }
         files.insert(executable(), binary);
+        files.insert(
+            Service::Endpoint.configured("release-history", "rce"),
+            super::release_history(channel)?,
+        );
         let signers = channel
             .signers()
             .map_err(|error| Error::refused(error.outcome(), "release signers"))?;

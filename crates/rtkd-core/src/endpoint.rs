@@ -693,6 +693,7 @@ impl EndpointRuntime {
             *runtime.monitor.lock().await = Some(crate::monitoring::Monitor::start(
                 runtime.endpoint.clone(),
                 config,
+                state_dir,
             )?);
         }
         Ok(runtime)
@@ -1538,7 +1539,8 @@ impl EndpointRuntime {
                 addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
             }],
         };
-        let started = crate::monitoring::Monitor::start(self.endpoint.clone(), config)?;
+        let started =
+            crate::monitoring::Monitor::start(self.endpoint.clone(), config, &self.state_dir)?;
         started.observed().await;
         *monitor = Some(started);
         Ok(())
@@ -1594,6 +1596,7 @@ impl EndpointRuntime {
                 ca: Vec::new(),
                 internal_destinations: Vec::new(),
             },
+            None,
             provisioned_network(&destinations, roots, None)?,
         );
         // An unreachable witness must not keep the session from opening.

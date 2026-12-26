@@ -5,17 +5,12 @@ use rtk_kt::{Cosignature, MemoryStore, OperatorRole, RecordLog};
 use rtk_proto::PrincipalKind;
 use rtk_sdk::{OperatorObservation, SpaceKind};
 
-fn observe(
-    log: &mut RecordLog<MemoryStore>,
-    statement: rtk_kt::SignedOperatorStatement,
-    previous: Option<&rtk_kt::LogHead>,
+fn witnessed(
+    log: &RecordLog<MemoryStore>,
+    key: &rtk_kt::TransparencySigningKey,
     now: rtk_types::Timestamp,
-) -> OperatorObservation {
-    let pinned = common::release::trust();
-    let index = log
-        .append(statement.statement.digest().unwrap().to_vec())
-        .unwrap();
-    let mut checkpoint = log.checkpoint(&common::release::log_key()).unwrap();
+) -> rtk_kt::CheckpointNote {
+    let mut checkpoint = log.checkpoint(key).unwrap();
     for seed in [1, 2] {
         let key = common::release::witness_key(seed);
         checkpoint = checkpoint
@@ -26,6 +21,20 @@ fn observe(
             )
             .unwrap();
     }
+    checkpoint
+}
+
+fn observe(
+    log: &mut RecordLog<MemoryStore>,
+    statement: rtk_kt::SignedOperatorStatement,
+    previous: Option<&rtk_kt::LogHead>,
+    now: rtk_types::Timestamp,
+) -> OperatorObservation {
+    let pinned = common::release::trust();
+    let index = log
+        .append(statement.statement.digest().unwrap().to_vec())
+        .unwrap();
+    let checkpoint = witnessed(log, &common::release::log_key(), now);
     OperatorObservation {
         statement,
         inclusion: rtk_broker::OperatorInclusion {
@@ -143,7 +152,11 @@ async fn operator_changes_need_exact_logged_statements_and_cannot_erase_adverse_
         Some(&first_head),
         pki.now(),
     );
-    alice.endpoint.monitor_operator(changed).await.unwrap();
+    alice
+        .endpoint
+        .monitor_operator(changed.clone())
+        .await
+        .unwrap();
     assert_eq!(
         alice
             .endpoint
@@ -164,4 +177,99 @@ async fn operator_changes_need_exact_logged_statements_and_cannot_erase_adverse_
             .contains("operator statement: host operates Custodian"),
         "removing a declaration cannot remove the retained adverse label input"
     );
+
+    // The monitor still has the installer's original pin when the updater changes logs.
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("release.db");
+    let previous = changed.trust.clone();
+    let mut channel = rtk_kt::ReleaseChannel::open(&path, previous.clone()).unwrap();
+    let mut next = previous.clone();
+    next.origin = "release.test/replacement".into();
+    let key =
+        rtk_kt::TransparencySigningKey::from_seed(&next.origin, rtk_kt::NoteRole::Log, &[105; 32])
+            .unwrap();
+    next.log_key = key.public_key();
+    let mut replacement = RecordLog::open(next.origin.clone(), MemoryStore::new()).unwrap();
+    replacement
+        .append(rtk_kt::TrustChange::leaf(&previous, &next).unwrap())
+        .unwrap();
+    let change = rtk_kt::TrustChange {
+        signatures: [80, 81]
+            .into_iter()
+            .map(|seed| {
+                rtk_kt::sign_trust_change(
+                    &common::release::signer(seed, rtk_crypto::KeyClass::ReleaseSigner),
+                    &previous,
+                    &next,
+                )
+                .unwrap()
+            })
+            .collect(),
+        previous,
+        next,
+        log_index: 0,
+        inclusion_proof: replacement.inclusion(0).unwrap(),
+        checkpoint: witnessed(&replacement, &key, pki.now()),
+    };
+    let mut migrated = changed.clone();
+    let mut updated = changed.statement.statement.clone();
+    updated.jurisdiction = "after replacement".into();
+    migrated.statement = rtk_kt::sign_operator_statement(updated, &pki.broker).unwrap();
+    let digest = migrated.statement.statement.digest().unwrap();
+    let index = replacement.append(digest.to_vec()).unwrap();
+    migrated.inclusion = rtk_broker::OperatorInclusion {
+        origin: change.next.origin.clone(),
+        checkpoint: witnessed(&replacement, &key, pki.now()),
+        log_index: index,
+        inclusion_proof: replacement.inclusion(index).unwrap(),
+    };
+    migrated.consistency.clear();
+    assert!(
+        alice
+            .endpoint
+            .monitor_operator_with_channel(
+                migrated.clone(),
+                Some(rtk_kt::channel::MonitorChannel::Database(path.clone()))
+            )
+            .await
+            .is_err()
+    );
+    assert!(channel.change_trust(&change, pki.now()).unwrap());
+    alice
+        .endpoint
+        .monitor_operator_with_channel(
+            migrated,
+            Some(rtk_kt::channel::MonitorChannel::Database(path.clone())),
+        )
+        .await
+        .unwrap();
+    let installed = rtk_codec::to_vec(&channel.history().unwrap()).unwrap();
+    let system = rtk_kt::channel::MonitorChannel::System(std::sync::Arc::new(
+        rtk_codec::from_slice(&installed).unwrap(),
+    ));
+    assert_eq!(
+        system
+            .resolve(&change.previous, Some(&change.previous))
+            .unwrap(),
+        change.next
+    );
+    alice.reopen(&pki).await;
+    assert!(
+        alice
+            .endpoint
+            .monitor_operator_with_channel(
+                changed,
+                Some(rtk_kt::channel::MonitorChannel::Database(path))
+            )
+            .await
+            .is_err()
+    );
+    let changes = alice
+        .endpoint
+        .transparency_status()
+        .await
+        .unwrap()
+        .operator_changes;
+    assert_eq!(changes.len(), 3);
+    assert_eq!(changes.last(), Some(&digest));
 }

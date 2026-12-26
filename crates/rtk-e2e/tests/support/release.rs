@@ -11,7 +11,7 @@ pub const ORIGIN: &str = "release.example/log";
 pub fn key(seed: u8, class: KeyClass) -> SigningKey {
     SigningKey::generate(&mut SeededRng::from_seed([seed; 32]), class)
 }
-fn witness(seed: u8) -> WitnessRecord {
+pub fn witness(seed: u8) -> WitnessRecord {
     let name = format!("release-w{seed}");
     let declaration = key(seed, KeyClass::Witness);
     WitnessRecord {
