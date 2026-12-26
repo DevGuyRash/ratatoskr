@@ -232,11 +232,12 @@ impl Custodian {
                     now,
                 )?;
                 record.state = state;
+                let scope = record.scope(call.recipient);
                 txn.put_handle(call.handle, record);
-                txn.record(
+                let signed = txn.record(
                     keys,
                     UseLedgerEntry {
-                        scope: None,
+                        scope: Some(scope),
                         seq: 0,
                         use_class: None,
                         handle: call.handle,
@@ -254,7 +255,11 @@ impl Custodian {
                         attempt: None,
                         on_behalf_of: None,
                     },
-                )
+                )?;
+                // The reply can be lost before the endpoint records its own
+                // duty. Both paths enqueue by the same signed record.
+                txn.put_unposted(signed.statement.seq, scope.principal);
+                Ok(signed)
             })
             .await?;
         let policy = record.bundle.policy.clone();

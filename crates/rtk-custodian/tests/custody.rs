@@ -1767,6 +1767,7 @@ async fn dotted_bearers_estimate_only_the_secret_part() {
 /// creator controller's reveal grant. The reveal makes the secret S3 and is in the use ledger.
 #[tokio::test]
 async fn a_reveal_is_sealed_to_the_confirming_devices_key_only() {
+    use rtk_custodian::serve::gate;
     let env = Env::new();
     let custodian = env.open().await;
     let key = custodian.identity().custodian_key;
@@ -1777,6 +1778,32 @@ async fn a_reveal_is_sealed_to_the_confirming_devices_key_only() {
     reveal_generation(&custodian, &creator, &policy, now).await;
     policy.generation.0 += 1;
     reveal_generation(&custodian, &creator, &policy, now).await;
+
+    // Neither reply reached the endpoint. Replacing the first policy and
+    // burning the second must leave both signed records ready for delivery.
+    custodian.burn(policy.handle).await.unwrap();
+    drop(custodian);
+    let sockets = serve(&env, env.open().await, &creator).await;
+    let GateAnswer::Ledger(entries) = gate(
+        &sockets.gate,
+        &sockets.gate_token,
+        &GateCall::Unposted {
+            principal: principal(AGENT),
+            after: 0,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("unposted reveals")
+    };
+    let generations: Vec<_> = entries
+        .iter()
+        .filter(|e| matches!(e.statement.event, rtk_custodian::LedgerEvent::Reveal { .. }))
+        .map(|e| e.statement.scope.unwrap().generation.0)
+        .collect();
+    assert_eq!(generations, [1, 2]);
+    sockets.shutdown.send(()).unwrap();
+    sockets.task.await.unwrap().unwrap();
 }
 
 async fn reveal_generation(
