@@ -269,6 +269,8 @@ pub(crate) struct Session {
     /// The session's bounded live channel. Whoever pumps deliveries holds this lock while it
     /// waits; subscribing needs only the outbox, so a waiting pump never blocks a resume.
     pub(crate) live: tokio::sync::Mutex<mpsc::Receiver<Live>>,
+    /// One scheduler shared by the HTTPS requests of this session (§5).
+    pub(crate) http_lanes: std::sync::OnceLock<crate::lanes::HttpLanes>,
     /// One coalesced notification slot: new catch-up work wakes every delivery consumer.
     pub(crate) delivery_changed: tokio::sync::watch::Sender<()>,
     /// The spaces subscribed, for unsubscribing when the session ends.
@@ -527,6 +529,7 @@ impl Sessions {
             outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone())),
             questions: tokio::sync::Semaphore::new(crate::identity_admission::QUESTIONS),
             live: tokio::sync::Mutex::new(rx),
+            http_lanes: Default::default(),
             delivery_changed: tokio::sync::watch::channel(()).0,
             subscribed: Mutex::new(BTreeSet::new()),
             closer: closer.clone(),
@@ -673,6 +676,7 @@ impl Sessions {
             outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone())),
             questions: tokio::sync::Semaphore::new(crate::identity_admission::QUESTIONS),
             live: tokio::sync::Mutex::new(rx),
+            http_lanes: Default::default(),
             delivery_changed: tokio::sync::watch::channel(()).0,
             subscribed: Mutex::new(BTreeSet::new()),
             closer: closer.clone(),
@@ -1339,7 +1343,7 @@ struct Ready {
 
 /// A session's delivery state.
 pub(crate) struct Outbox {
-    tx: mpsc::Sender<Live>,
+    pub(crate) tx: mpsc::Sender<Live>,
     spaces: BTreeMap<SpaceId, Sub>,
     ready: VecDeque<Ready>,
 }

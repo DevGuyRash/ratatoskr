@@ -529,6 +529,18 @@ where
     let browser = origin.is_some();
     let mut response = match (method, path.as_str()) {
         (Method::OPTIONS, _) if browser => preflight(),
+        // Real-runtime transport faults (§15.4), before any session state changes.
+        (Method::GET, "/v1/ws") if rtk_env::failpoint!("broker.block_upgrade").is_err() => {
+            not_found()
+        }
+        (Method::GET, "/v1/poll") if rtk_env::failpoint!("broker.block_poll").is_err() => {
+            not_found()
+        }
+        (Method::POST, "/v1/session/hello")
+            if rtk_env::failpoint!("broker.block_hello").is_err() =>
+        {
+            not_found()
+        }
         (Method::GET, "/v1/ws") => websocket(server, request, &conn),
         (Method::POST, "/v1/session/hello") => session_hello(server, request).await,
         (Method::POST, "/v1/session/prove") => {
@@ -724,6 +736,14 @@ where
     let budget = server.shared.limits.max_body_bytes;
     let retry_after = rtk_types::DurationMs::from_millis(server.shared.limits.retry_after_ms);
     let mut size = 0usize;
+    // A signed opt-in preserves synchronous answers for request-only clients.
+    let lanes = (server.shared.federation.is_some()
+        && query_value(&parts.uri, "live") == Some("1"))
+    .then(|| {
+        session
+            .http_lanes
+            .get_or_init(|| crate::lanes::HttpLanes::start(&server, &session))
+    });
     let mut responses = Vec::new();
     for frame in requests {
         // A request in the batch after the session ended (a `session.close` earlier in the
@@ -738,6 +758,18 @@ where
             responses.push(answer);
             continue;
         }
+        let frame = if let Some(lanes) = lanes {
+            match lanes.place(&server.shared.limits, frame).await {
+                Placed::Here(frame) => frame,
+                Placed::Waits => continue,
+                Placed::Full(reply) => {
+                    responses.push(reply);
+                    continue;
+                }
+            }
+        } else {
+            frame
+        };
         for response in dispatch(
             &server.shared,
             &server.sessions,
