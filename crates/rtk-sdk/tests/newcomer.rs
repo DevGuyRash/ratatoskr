@@ -5116,22 +5116,92 @@ async fn what_an_ordinary_member_took_back_holds_what_it_gave_before() {
     let keys: Vec<_> = keys.iter().collect();
     let decision = rtk_proto::SignedControllerStatement::sign_ed25519(statement, &keys);
     let widened = bob.widen_derivative_consent(decision.unwrap()).await;
-    let widened = widened.unwrap();
-    let r = b.wait_accepted(widened, WAIT).await;
-    if r.is_err() {
-        eprintln!("DEBUG {r:?} {:?}", bob.outbox_status(widened).await);
-        let said = bob.send_text(t.space, thread, "later".into()).await;
-        let said = said.unwrap();
-        eprintln!(
-            "DEBUG {:?} {:?}",
-            b.wait_accepted(said, WAIT).await,
-            bob.outbox_status(said).await
-        );
-        panic!();
-    }
+    b.wait_accepted(widened.unwrap(), WAIT).await.unwrap();
     t.caught_up(&[&t.bob]).await;
     deliver_altered(&t, &agent, &[], withhold).await;
     assert_eq!(quotes(said).await, Ok(()));
     agent.endpoint.dispatch(narrowed).await.unwrap_err();
     t.close(vec![]).await;
+}
+
+/// A device of an agent missed a stop for good, and Alice lets it in again without a word of the one
+/// it did read. It keeps to that one, and hands nothing out through a link (§12.1, §14.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_that_whoever_let_it_in_left_out_still_holds_an_agents_links() {
+    let t = team(10_831).await;
+    let agent = Member::enroll(&t.pki, 10_833, PrincipalKind::Agent).await;
+    for member in [&t.alice, &t.bob] {
+        introduce(member, &agent).await;
+    }
+    let c = t.connect(&agent).await;
+    t.admit(&agent).await;
+    t.confirmed(&agent).await;
+    let names = ["link:create:L1", "declassify", "request:root"];
+    let publishers = write("publishers", 0, &names, &[agent.principal]);
+    t.role(RoleMutation::Create, publishers, &[&t.alice, &agent])
+        .await;
+    let link = || rtk_sdk::links::LinkCreate {
+        space: t.space,
+        level: rtk_links::LinkLevel::L1,
+        verb: rtk_links::LinkVerb::Post,
+        mode: rtk_links::RetrievalMode::Repeatable,
+        messages: Vec::new(),
+        expiry: t.pki.now().saturating_add(DurationMs::from_hours(2)),
+        rights: Default::default(),
+        paste: false,
+        drop: Some(rtk_sdk::links::DropSpec {
+            uses: 1,
+            secret_receiver: None,
+        }),
+        shortener: None,
+        join: None,
+        enroll: None,
+    };
+    let prepare = async || {
+        let origin = "https://127.0.0.1:1".into();
+        let prepared = agent.endpoint.prepare_link(link(), origin, None).await;
+        prepared.map(drop).map_err(|error| error.outcome())
+    };
+
+    // Nobody else is left who could say more than Alice does.
+    let alice = &t.alice.endpoint;
+    let removal = alice.remove_device(t.space, t.bob.device).await;
+    t.a.wait_accepted(removal.unwrap(), WAIT).await.unwrap();
+    stop(&t, &t.alice, &t.a).await;
+    t.caught_up(&[&agent]).await;
+    c.close().await;
+    let pause = AndonControl::PauseDispatch;
+    let missed = alice.andon(t.space, AndonScope::Space, pause, true).await;
+    let missed = missed.unwrap();
+    let withheld = t.a.wait_accepted(missed, WAIT).await.unwrap();
+    let epoch = alice.space_info(t.space).await.unwrap().epoch;
+    let missed = alice.sent_ref(missed).await.unwrap();
+    alice.burn_local(missed).await.unwrap();
+    eventually(alice, || async {
+        alice.space_info(t.space).await.unwrap().epoch > epoch
+    })
+    .await;
+    deliver_altered(&t, &agent, &[withheld], withhold).await;
+
+    let lie = FalseState {
+        without_stops: true,
+        ..Default::default()
+    };
+    alice.falsify_state(t.space, lie).await.unwrap();
+    let c = t.connect(&agent).await;
+    let welcome = returning(&t, &agent, (&t.alice, &t.a)).await;
+    agent.endpoint.accept_welcome(welcome).await.unwrap();
+    assert!(agent.endpoint.andons(t.space).await.unwrap().is_empty());
+    assert_eq!(prepare().await, Err(Outcome::PolicyDenied));
+
+    let lift = alice.andon(
+        t.space,
+        AndonScope::Space,
+        AndonControl::StopExecution,
+        false,
+    );
+    t.a.wait_accepted(lift.await.unwrap(), WAIT).await.unwrap();
+    t.released(&agent).await;
+    assert_eq!(prepare().await, Ok(()));
+    t.close(vec![c]).await;
 }

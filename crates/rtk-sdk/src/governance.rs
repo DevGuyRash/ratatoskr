@@ -2266,7 +2266,8 @@ pub(crate) fn consent_said(
 ) -> Result<()> {
     let key = rtk_codec::to_vec(&(at.space, author))?;
     let before: Option<Seq> = ctx.tx.get(CONSENT_SAID, &key)?;
-    ctx.tx.put(CONSENT_SAID, &key, &before.max(Some(at.seq)))
+    let newest = before.map_or(at.seq, |before| before.max(at.seq));
+    ctx.tx.put(CONSENT_SAID, &key, &newest)
 }
 pub(crate) fn derivative_narrowing_gate(
     ctx: &Ctx<'_>,

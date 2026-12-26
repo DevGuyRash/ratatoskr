@@ -1833,40 +1833,6 @@ async fn a_role_lets_a_member_create_links() {
     shutdown(world).await;
 }
 
-/// While a stop holds, an agent hands nothing out through a link (§14.5).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stop_keeps_an_agent_from_making_links() {
-    let world = world().await;
-    let space = bare_space(&world).await;
-    let (bob, bob_client) = second_member(&world, space, 318).await;
-    let_create_links(&world, space, &bob).await;
-    let input = drop_input(space, LinkLevel::L1, 2, &world);
-    made_drop_by(&world, (&bob, &bob_client), input, None).await;
-    let raise = async |raised| {
-        let scope = rtk_sdk::AndonScope::Space;
-        let stop = rtk_proto::AndonControl::StopExecution;
-        let alice = &world.alice.endpoint;
-        let sent = alice.andon(space, scope, stop, raised).await.unwrap();
-        let at = world.client.wait_accepted(sent, WAIT).await.unwrap();
-        common::eventually(&bob.endpoint, || async {
-            bob.endpoint.space_info(space).await.unwrap().cursor >= at
-        })
-        .await;
-    };
-    raise(true).await;
-    let input = drop_input(space, LinkLevel::L1, 3, &world);
-    let prepare = || {
-        bob.endpoint
-            .prepare_link(input.clone(), world.origin(), None)
-    };
-    let refused = prepare().await.unwrap_err();
-    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
-    raise(false).await;
-    prepare().await.unwrap();
-    bob_client.stop().await.ok();
-    shutdown(world).await;
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_administrator_finds_only_real_live_links_and_ends_an_older_snapshot() {
     let world = world().await;
