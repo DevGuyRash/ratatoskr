@@ -509,37 +509,18 @@ impl EffectRunner {
         if self.endpoint.broker_regressed() || held.result.is_some() || held.history_only {
             return Ok(());
         }
-        let generation = match held.claim {
-            Some(claim) if claim.expires() > self.endpoint.now() => {
-                if claim.device != self.endpoint.device() {
-                    return Err(Outcome::Fenced.into());
-                }
-                claim.generation
-            }
-            Some(claim) if claim.device == self.endpoint.device() => {
-                let next = claim.generation.next().ok_or(Outcome::Fenced)?;
-                self.claim(client, space, request, next).await?;
-                next
-            }
-            _ => {
-                // A previous replacement can itself disappear. Refresh the
-                // journal before competing for the next lease with a saved answer.
-                if !client.evidence_is_whole(space, request).await {
-                    return Ok(());
-                }
-                let Some(attempt) = self.latest_attempt(space, request).await? else {
-                    return Ok(());
-                };
-                let Some(next) = self
-                    .endpoint
-                    .run(move |ctx| takeover_generation(ctx, space, request, attempt))
-                    .await?
-                else {
-                    return Ok(());
-                };
-                self.claim(client, space, request, next).await?;
-                next
-            }
+        let Some(claim) = held
+            .claim
+            .filter(|claim| claim.device == self.endpoint.device())
+        else {
+            return Err(Outcome::Fenced.into());
+        };
+        let generation = if claim.expires() <= self.endpoint.now() {
+            let next = claim.generation.next().ok_or(Outcome::Fenced)?;
+            self.claim(client, space, request, next).await?;
+            next
+        } else {
+            claim.generation
         };
         let _guard = self.lock(space, request).await;
         let mut log = self.log(space, request).await?;
@@ -620,39 +601,6 @@ impl EffectRunner {
             })
             .await
     }
-}
-
-fn takeover_generation(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-    request: RequestId,
-    attempt: AttemptId,
-) -> Result<Option<Generation>> {
-    let Some(log) = read_log(ctx, &log_key(space, request))? else {
-        return Ok(None);
-    };
-    let held = crate::request::require(ctx.tx, space, request)?;
-    if held.claim.is_some_and(|claim| claim.expires() > ctx.now)
-        || !holds_reconcile(ctx, space)?
-        || log.record.as_ref().map(|r| r.statement.attempt_id) != Some(attempt)
-        || !pending_result(ctx, &log)?
-        || missing_attempt(ctx, space, request, log.effect)?
-    {
-        return Ok(None);
-    }
-    let saved = log.extension.as_ref().and_then(|c| c.shown).or_else(|| {
-        log.outcome
-            .as_ref()
-            .and_then(|o| crate::evidence::outcome_decision(o.statement.status))
-    });
-    if saved.is_none() || saved != recovered_decision(ctx, space, request, attempt)? {
-        return Ok(None);
-    }
-    Ok(Some(
-        held.last_generation(ctx.tx)?
-            .next()
-            .ok_or(Outcome::Fenced)?,
-    ))
 }
 
 pub(super) fn can_queue_result(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
