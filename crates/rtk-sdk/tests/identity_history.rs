@@ -3919,3 +3919,41 @@ async fn review_full_code_list_is_checked_before_settlement() {
         Some(Outcome::NotAdmitted)
     );
 }
+
+/// §4.6, §4.7. A later certificate can release a dated code change.
+/// The removal takes effect immediately and counts only once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_settlement_removes_now_and_retries_its_code_at_the_next_certificate() {
+    let j = Journal::new(20_260, |_| vec![]).await;
+    let desk = Device::new(97);
+    let entries = j.listed(vec![
+        IdentityRecord::DeviceSet(j.removed(&j.tablet, &j.key, 30)),
+        j.settled(&j.phone, &j.key, (&j.code, 51_111), 20),
+        IdentityRecord::DeviceSet(admitted(j.linked(&desk, (j.met.alice.device, &j.key), 40))),
+    ]);
+    j.met.broker.keep_journal(entries[..4].to_vec());
+    let before = j.met.read_by(0).await;
+    assert_eq!(gone(&before), [j.tablet.id, j.phone.id]);
+    assert!(before.recovery_changes.is_empty());
+    j.met.broker.keep_journal(entries);
+    let after = j.met.read_by(0).await;
+    assert_eq!(after.removals, before.removals);
+    assert_eq!(after.recovery_changes.len(), 1);
+    assert_eq!(
+        after.recovery_changes[0].rotation.statement.new_key,
+        other_code(51_111).verifying_key()
+    );
+}
+
+/// §4.6. A different removal cannot authorize this settlement's code change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_settlement_cannot_change_the_code_without_its_removal() {
+    let j = Journal::new(20_270, |_| vec![]).await;
+    j.met.broker.keep_journal(j.listed(vec![
+        IdentityRecord::DeviceSet(j.removed(&j.phone, &j.key, 10)),
+        j.settled(&j.phone, &j.key, (&j.code, 51_112), 20),
+    ]));
+    let held = j.met.read_by(0).await;
+    assert_eq!(gone(&held), [j.phone.id]);
+    assert!(held.recovery_changes.is_empty());
+}

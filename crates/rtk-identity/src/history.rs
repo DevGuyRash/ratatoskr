@@ -412,6 +412,8 @@ pub struct History<'a> {
     pub applied: Vec<(u64, DeviceSetChange)>,
     position: u64,
     ignored: BTreeSet<u64>,
+    /// Settlement positions whose removal counted but whose code still waits.
+    pending_codes: HashSet<u64>,
     pub facts: DeviceLists,
     /// Where `facts` have what.
     known: Known,
@@ -461,6 +463,7 @@ impl<'a> History<'a> {
             applied: Vec::new(),
             position: 0,
             ignored: BTreeSet::new(),
+            pending_codes: HashSet::new(),
         }
     }
 
@@ -552,17 +555,16 @@ impl<'a> History<'a> {
         contested: &ContestedDevices,
     ) -> bool {
         self.position = entry.position;
-        match self.take(entry, contested) {
-            Tried::Counts => {
-                waiting.wake(self.came.drain(..));
-                true
-            }
-            Tried::Awaits(awaits) => {
-                waiting.put(index, awaits);
-                false
-            }
-            Tried::Never => false,
+        // A settlement may both change the set and have a dependency left.
+        let before = self.applied.len();
+        if let Tried::Awaits(awaits) = self.take(entry, contested) {
+            waiting.put(index, awaits);
         }
+        let changed = self.applied.len() != before;
+        if changed {
+            waiting.wake(self.came.drain(..));
+        }
+        changed
     }
 
     /// This history, which is what `journal` says as far as it was read, with what was told and the
@@ -744,7 +746,8 @@ impl<'a> History<'a> {
         }
     }
 
-    /// Consent covers both operations. A missing dependency defers both.
+    /// Verify the joint decision first. Its code can only change with its own removal.
+    /// A delay or refusal of the code change does not undo that removal.
     fn settle(&mut self, settlement: &RecoverySettlement) -> Tried {
         // Nobody who came in through a recovery settles anything.
         let by = self.set.active_with(&settlement.signer);
@@ -754,24 +757,28 @@ impl<'a> History<'a> {
         let Some(code) = self.set.recovery_key() else {
             return Tried::Never;
         };
-        if self.known.removed.contains(&settlement.removed()) {
-            let mut removals = self.facts.removals.iter();
-            if removals.any(|held| held.removal == settlement.removal) {
-                return Tried::Never;
-            }
-        }
         if settlement.check(&self.set, &code).is_err() {
             return Tried::Awaits(Awaits::Code);
         }
-        let before = self.clone();
-        for change in settlement.changes() {
-            let tried = self.change(&change, None);
-            if !matches!(tried, Tried::Counts) {
-                *self = before;
-                return tried;
-            }
+        let [rotation, removal] = settlement.changes();
+        if self.pending_codes.contains(&self.position) {
+            return self.change(&rotation, None);
         }
-        Tried::Counts
+        let target = settlement.removed();
+        match self.set.device(target) {
+            None => return Tried::Awaits(Awaits::Device(target)),
+            Some(device) if !device.is_active() => return Tried::Never,
+            Some(_) => {}
+        }
+        // The signed removal is now applicable. Code changes precede removals
+        // at the same certificate and leave device membership and keys intact.
+        let rotated = self.change(&rotation, None);
+        let removed = self.change(&removal, None);
+        if let Tried::Awaits(why) = rotated {
+            self.pending_codes.insert(self.position);
+            return Tried::Awaits(why);
+        }
+        removed
     }
 
     /// Let in the device that the recovery `record` brings, and put the next code in force with it.
