@@ -2300,6 +2300,13 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
         Err(error) => return Err(error),
     };
     let ending = crate::secret_ends::end(&context, space, handle, false).await?;
+    let pending = match crate::secret_state::load_rotation(&context.state_dir, handle)? {
+        Some(rotation) => rotation.exchanging,
+        None if made_elsewhere.is_none() => {
+            crate::secret_state::load(&context.state_dir, handle)?.exchanging
+        }
+        None => None,
+    };
     // What follows waits for another device, and holds up nobody.
     drop(write);
     if let Err(error) = &ending.stopped {
@@ -2309,6 +2316,13 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
         "It is stopped on this device."
     } else {
         "This daemon uses it no more, but its custodian could not be told yet."
+    };
+    let here = match &pending {
+        Some(exchange) => format!(
+            "{here} Exchange {} is still open. The daemon asks the issuer to close it where supported. Check the credential at the issuer and revoke it there if needed. Once none remains, settle any outstanding request as abandoned with rtk reconcile.",
+            exchange.request
+        ),
+        None => here.to_owned(),
     };
     // The device that made it vouches for it until it hears of this.
     let unconfirmed = match made_elsewhere {
@@ -2325,7 +2339,9 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
         Err(error) => error.outcome() == Outcome::NotFound,
     };
     let (outcome, elsewhere) = match ending.published {
-        Ok(crate::secret_state::Published::At(position)) if ending.stopped.is_ok() => {
+        Ok(crate::secret_state::Published::At(position))
+            if ending.stopped.is_ok() && pending.is_none() =>
+        {
             if let Some(unconfirmed) = unconfirmed {
                 return crate::api::reported(
                     OperationId::SecretRevoke,

@@ -184,6 +184,8 @@ pub enum AttemptReport {
         /// For an `exchange`, what it created. Of a use, nothing that it returned.
         created: Option<Box<IngestAnswer>>,
     },
+    /// An issued credential has since been revoked at its issuer.
+    ExchangeRevoked,
     /// The webhook adapter returned the sink's HTTP status. An answer alone is not delivery.
     Webhook {
         /// Only the status, never the sink's response body.

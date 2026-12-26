@@ -2394,6 +2394,100 @@ async fn an_orphaned_credential_is_revoked_at_its_issuer() {
     fixture.stop().await;
 }
 
+/// §10.6. End an exchange before recovery can install it. In one case only the issuer
+/// has the answer, in the other the custodian already sealed it before the endpoint died.
+#[cfg(target_os = "linux")]
+async fn end_during_exchange(rotation: bool) {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let previous = if rotation {
+        let (handle, first) = fixture
+            .generate(
+                serde_json::json!({"kind": "token", "bytes": 32}),
+                None,
+                |_| {},
+            )
+            .await;
+        let first = first.expect_err("activation is required");
+        completed(
+            fixture
+                .daemon
+                .call::<ops::Confirm>(&fixture.confirm(&first).await)
+                .await,
+        );
+        fixture.api.lose_tokens();
+        fixture.restart(Some("secret.exchange.recover=error")).await;
+        Some(handle)
+    } else {
+        fixture.restart(Some("executor.pb3=crash")).await;
+        None
+    };
+    let settlement_url = format!("{}/oauth/settle", fixture.api.origin());
+    let (handle, proposal) = fixture
+        .exchange_with(
+            rtk_testkit::credential_api::AUTHORIZATION_CODE.as_bytes(),
+            |request| {
+                if let Some(previous) = previous {
+                    request["rotates"] = serde_json::json!(previous);
+                }
+                request["exchange"]["settlement_url"] = settlement_url.into();
+            },
+        )
+        .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    let reply = fixture
+        .daemon
+        .client
+        .call::<ops::Confirm>(&confirmation, support::WAIT)
+        .await;
+    if rotation {
+        assert_eq!(Some(handle), previous);
+        assert!(matches!(
+            reply.unwrap().reply,
+            Reply::Reported {
+                outcome: rtk_types::Outcome::OutcomeUnknown { .. },
+                ..
+            }
+        ));
+    } else {
+        assert!(reply.is_err());
+        fixture.restart(Some("secret.exchange.recover=error")).await;
+    }
+    assert_eq!(fixture.api.redeemed(), 1);
+    let end = fixture
+        .daemon
+        .call::<ops::SecretRevoke>(&SecretRequest { handle })
+        .await;
+    assert!(matches!(
+        end.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::DurablyQueued,
+            ..
+        }
+    ));
+    assert_eq!(fixture.api.revoked(), 0);
+    for _ in 0..2 {
+        fixture.restart(None).await;
+        settled(&fixture.daemon).await;
+        assert_eq!(fixture.api.revoked(), 1);
+        assert_eq!(fixture.api.redeemed(), 1);
+        assert!(!ran(&use_once(&fixture, handle).await));
+    }
+    fixture.stop().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ending_an_unknown_rotation_keeps_the_duty_to_close_the_issuers_key() {
+    end_during_exchange(true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ending_a_sealed_but_uninstalled_exchange_revokes_instead_of_installing() {
+    end_during_exchange(false).await;
+}
+
 /// §10.6, §7.11 "rotate": a rotation by an exchange whose end nobody knows is not replaced by another
 /// one, because its record alone leads to the credential. A person who says that the credential
 /// exists has not said that it is gone. Settled as abandoned, which they confirm on their other

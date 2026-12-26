@@ -3162,6 +3162,13 @@ async fn an_exchange_nobody_knows_the_end_of_is_closed_at_its_issuer() {
     let answer = exchange(issued, Some(close_url.clone())).await;
     assert!(matches!(answer, IngestAnswer::Sealed { .. }), "{answer:?}");
     let redeemed = calls("/token");
+    let IngestAnswer::Sealed { payload, .. } = &answer else {
+        unreachable!()
+    };
+    let handle = rtk_custodian::PolicyBundle::decode(&payload.policy)
+        .unwrap()
+        .policy
+        .handle;
     assert_eq!(
         custodian.attempt_report(principal, issued).await.unwrap(),
         AttemptReport::Done {
@@ -3180,6 +3187,39 @@ async fn an_exchange_nobody_knows_the_end_of_is_closed_at_its_issuer() {
         );
     }
     assert_eq!(calls("/close"), asked);
+    custodian.revoke(handle).await.unwrap();
+    *closing.lock().unwrap() = (
+        200,
+        json!({"idempotency_key": hex(&issued), "credential": "never-issued"}),
+    );
+    assert_eq!(
+        close(principal, issued, &close_url).await,
+        ExchangeEnd::Unknown
+    );
+    *closing.lock().unwrap() = (
+        200,
+        json!({"idempotency_key": hex(&issued), "credential": "revoked"}),
+    );
+    assert_eq!(
+        custodian
+            .close_exchange(principal, issued, &close_url, "other")
+            .await
+            .unwrap(),
+        ExchangeEnd::Unknown
+    );
+    assert_eq!(
+        close(principal, issued, &close_url).await,
+        ExchangeEnd::Revoked
+    );
+    assert_eq!(
+        close(principal, issued, &close_url).await,
+        ExchangeEnd::Revoked
+    );
+    assert_eq!(calls("/close"), asked + 2);
+    assert_eq!(
+        custodian.attempt_report(principal, issued).await.unwrap(),
+        AttemptReport::ExchangeRevoked
+    );
     assert_eq!(calls("/token"), redeemed, "asking redeems nothing");
 }
 

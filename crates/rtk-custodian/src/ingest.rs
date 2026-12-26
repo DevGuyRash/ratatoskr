@@ -252,6 +252,10 @@ impl Custodian {
                         stamp: rtk_secrets::budget::SpendStamp::Uncounted,
                         stage: crate::state::AttemptStage::Calling,
                         settlement_url: spec.settlement_url.clone(),
+                        settlement_client: spec
+                            .settlement_url
+                            .as_ref()
+                            .map(|_| rtk_crypto::sha256(spec.client_id.as_bytes())),
                     },
                 );
                 Ok(None)

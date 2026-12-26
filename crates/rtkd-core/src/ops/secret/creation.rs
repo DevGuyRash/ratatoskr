@@ -216,6 +216,8 @@ pub(crate) async fn finish_exchange(
     if record.creator.principal != endpoint.principal() {
         return Ok(Pass::Open);
     }
+    rtk_env::failpoint!("secret.exchange.recover")
+        .map_err(|_| Error::refused(Outcome::Failed, "recover exchange"))?;
     let answer = match how_ended(&record, request, ask_issuer, context, endpoint).await? {
         Ended::Unknown { asked: true } => return Ok(Pass::Unanswered),
         Ended::Unknown { asked: false } => return Ok(Pass::Open),
@@ -234,6 +236,12 @@ pub(crate) async fn finish_exchange(
                 Some(exchanging.activation),
             )
             .await?;
+        }
+        _ if over
+            && secret_state::load_rotation(&context.state_dir, handle)?
+                .is_some_and(|rotation| rotation.proposal.id == record.proposal.id) =>
+        {
+            secret_state::remove_rotation(&context.state_dir, handle)?;
         }
         _ => secret_state::save_waiting(&context.state_dir, &record)?,
     }
@@ -293,7 +301,11 @@ async fn how_ended(
 ) -> Result<Ended> {
     let runner = EffectRunner::new(endpoint.endpoint().clone());
     let space = record.space;
-    if let Some(response) = runner.done_response(space, request).await.map_err(domain)?
+    // An ended secret cannot take the answer. Its exchange now needs proof that
+    // nothing remains at the issuer, including when the answer arrived in custody.
+    let over = secret_state::load_end(&context.state_dir, record.policy.handle)?.is_some();
+    if !over
+        && let Some(response) = runner.done_response(space, request).await.map_err(domain)?
         && let Ok(answer @ IngestAnswer::Sealed { .. }) = read_answer(&response)
     {
         return Ok(Ended::Created(Box::new(answer)));
@@ -307,7 +319,7 @@ async fn how_ended(
         match crate::reconciler::custodian_report(context, &permit).await? {
             AttemptReport::Done {
                 created: Some(answer),
-            } if matches!(*answer, IngestAnswer::Sealed { .. }) => {
+            } if !over && matches!(*answer, IngestAnswer::Sealed { .. }) => {
                 let shown = crate::reconciler::answered(Some(ExternalResponse {
                     status: None,
                     body: rtk_codec::to_vec(&*answer).map_err(domain)?,
@@ -316,6 +328,17 @@ async fn how_ended(
                 // settles from the same record.
                 recorded(&runner, endpoint, &permit, shown).await;
                 return Ok(Ended::Created(answer));
+            }
+            AttemptReport::ExchangeRevoked => {
+                let shown = nothing_returned(
+                    Resolution::Abandoned,
+                    "the issuer revoked the exchanged credential",
+                );
+                return Ok(if recorded(&runner, endpoint, &permit, shown).await {
+                    Ended::Nothing
+                } else {
+                    Ended::Unknown { asked }
+                });
             }
             AttemptReport::Refused(_) => {
                 let shown = nothing_returned(
@@ -340,7 +363,7 @@ async fn how_ended(
             let shown = match end {
                 ExchangeEnd::Revoked => Some(nothing_returned(
                     Resolution::Abandoned,
-                    "the issuer had issued a credential that nobody holds, and revoked it",
+                    "the issuer revoked the exchanged credential",
                 )),
                 ExchangeEnd::NeverIssued => Some(nothing_returned(
                     Resolution::ConfirmedNotDone,

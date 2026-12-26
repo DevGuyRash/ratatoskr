@@ -265,7 +265,7 @@ pub(crate) fn save_rotation(state: &Path, record: &Record) -> Result<()> {
 pub(crate) async fn remove_unactivated(state: &Path, handle: SecretHandleId) -> Result<()> {
     let _write = lock(handle).await;
     match load(state, handle) {
-        Ok(record) if record.activation.is_none() => {}
+        Ok(record) if record.activation.is_none() && record.exchanging.is_none() => {}
         Ok(_) => return Ok(()),
         Err(error) if error.outcome() == Outcome::NotFound => return Ok(()),
         Err(error) => return Err(error),

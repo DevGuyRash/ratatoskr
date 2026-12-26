@@ -149,8 +149,15 @@ async fn in_custody(
         .unknown_effects(None)
         .await
         .map_err(domain)?;
+    // The activation owner alone can tell whether a sealed answer still belongs
+    // to a live handle. Never settle its pending exchange by the answer alone.
+    let pending = crate::secret_state::all_exchanging(&context.state_dir)?;
     for effect in inbox.effects {
         if !IN_CUSTODY.contains(&effect.operation.as_str())
+            || (effect.operation == "secret.create"
+                && pending
+                    .iter()
+                    .any(|(_, request)| *request == effect.request))
             || effect.executor != Some(endpoint.device())
             || effect.evidence_gap
             || !effect.may_reconcile

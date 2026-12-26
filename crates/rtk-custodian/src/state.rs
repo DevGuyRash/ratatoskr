@@ -172,6 +172,9 @@ pub(crate) struct AttemptBinding {
     /// Where the issuer of an `exchange` closes this key ([`crate::settle`]), if it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement_url: Option<String>,
+    /// Bind closure to the original OAuth client without retaining the identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_client: Option<[u8; 32]>,
 }
 
 /// Where a bound effect stands on the custodian's side, in `rtk_delivery::AttemptState`'s
@@ -191,6 +194,8 @@ pub(crate) enum AttemptStage {
         output: Vec<u8>,
         echo_detected: bool,
     },
+    /// A sealed exchange whose issuer confirmed revocation after its handle ended.
+    ExchangeRevoked,
     /// A refusal that proves no effect, distinguished from legacy failures.
     UseRefused { outcome: Outcome },
     /// A failure without separate proof of non-delivery.
