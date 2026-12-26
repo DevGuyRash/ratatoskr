@@ -17,6 +17,7 @@ pub(super) async fn custodians(
     endpoint: &crate::endpoint::EndpointRuntime,
     space: SpaceId,
     principals: &[PrincipalId],
+    devices: &BTreeMap<PrincipalId, rtk_types::DeviceId>,
 ) -> Result<Vec<SecretRecipient>> {
     if principals.is_empty() {
         return Ok(Vec::new());
@@ -26,7 +27,12 @@ pub(super) async fn custodians(
     let sdk = endpoint.endpoint();
     for principal in principals {
         let mut recipient = sdk
-            .secret_recipient(space, *principal, source.as_ref())
+            .secret_recipient_on(
+                space,
+                *principal,
+                devices.get(principal).copied(),
+                source.as_ref(),
+            )
             .await;
         // What the device signed about its custodian may not be read here yet.
         if matches!(&recipient, Err(error) if error.outcome() == Outcome::PolicyInputStale) {
@@ -38,7 +44,12 @@ pub(super) async fn custodians(
             };
             read.map_err(domain)?;
             recipient = sdk
-                .secret_recipient(space, *principal, source.as_ref())
+                .secret_recipient_on(
+                    space,
+                    *principal,
+                    devices.get(principal).copied(),
+                    source.as_ref(),
+                )
                 .await;
         }
         found.push(recipient.map_err(|error| {

@@ -405,6 +405,18 @@ impl Endpoint {
         principal: PrincipalId,
         source: Option<&KtSource>,
     ) -> Result<SecretRecipient> {
+        self.secret_recipient_on(space, principal, None, source)
+            .await
+    }
+
+    /// Resolve an explicit device through the same roster, log and journal checks.
+    pub async fn secret_recipient_on(
+        &self,
+        space: SpaceId,
+        principal: PrincipalId,
+        device: Option<DeviceId>,
+        source: Option<&KtSource>,
+    ) -> Result<SecretRecipient> {
         let info = self.space_info(space).await?;
         if !info.members.contains(&principal) {
             return Err(Outcome::NotAdmitted.into());
@@ -420,7 +432,8 @@ impl Endpoint {
                 let mut there = published
                     .into_iter()
                     .filter(|found| {
-                        found.device != here
+                        device.is_none_or(|id| id == found.device)
+                            && found.device != here
                             && roster.iter().any(|member| {
                                 member.device == found.device && member.principal == principal
                             })

@@ -149,9 +149,11 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
         planted.lock().unwrap().push(canary);
         value
     };
+    let laptop_id = laptop.member.device;
     let to_laptop = || {
         let mut metadata = credential(space, VALUE_LEN, &[(me, 5)], &[]);
         metadata["origin"] = "import-from-device".into();
+        metadata["recipient_devices"] = serde_json::json!({(me.to_string()):laptop_id});
         metadata
     };
     let given = async |desk: &Party| {
@@ -170,6 +172,14 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
         Some(Outcome::UnsupportedForRecipient)
     );
 
+    // An explicit choice must not fall back to the laptop when the chosen
+    // device has no custodian in this space.
+    let mut wrong = to_laptop();
+    wrong["recipient_devices"] = serde_json::json!({(me.to_string()):phone.device});
+    assert_eq!(
+        put(&desk, wrong).await.err(),
+        Some(Outcome::UnsupportedForRecipient)
+    );
     // ---- It arrives, whatever else was posted ----
     let kept = given(&desk).await;
     eventually("the first secret on the laptop", || has(&laptop, kept)).await;

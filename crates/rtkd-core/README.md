@@ -316,6 +316,8 @@ Keep the clocks of both machines right. The custodian counts what the daemon kno
 
 ### Put a secret into it
 
+To choose among devices, use the device ID from `rtk device list PRINCIPAL`. Add `"recipient_devices": {"principal:…": "device:…"}` to the metadata, with the same principal ID as in `recipients`. The daemon refuses the request if that device lacks a verified custodian in the space. Without a choice it selects the strongest eligible custodian, then the newest. Check the device ID and custodian key on the confirming device.
+
 You never type the value on the daemon's machine. You put it there from **another computer of yours**, sealed to the remote custodian ([link a second computer](../../docs/operations.md#a-second-computer-for-the-same-person) first). That computer runs a daemon with its own custodian and is in the same space. It can be the custodian's machine, with a state directory of its own for the daemon. For an Ed25519 key that signs JWTs, write this to `key.json`:
 
 ```json

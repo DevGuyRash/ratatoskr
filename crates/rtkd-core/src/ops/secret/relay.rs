@@ -348,8 +348,13 @@ pub(super) async fn relay(
     let peer = peer(&context)?;
     peer.releases_to_named_keys()?;
     // The recipient's custodian, class and consent, all before anything is sealed or moved.
-    let [recipient] = &recipients::custodians(&endpoint, held.space, &[principal]).await?[..]
-    else {
+    let [recipient] = &recipients::custodians(
+        &endpoint,
+        held.space,
+        &[principal],
+        &Default::default(),
+    )
+    .await?[..] else {
         return Err(Error::malformed("secret relay recipient"));
     };
     let child = child(&held, recipient, &input)?;

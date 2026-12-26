@@ -513,7 +513,23 @@ async fn prepare_put(
             }
         }
     };
-    let found = recipients::custodians(&endpoint, metadata.space, &others).await;
+    if metadata
+        .recipient_devices
+        .keys()
+        .any(|p| !others.contains(p))
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "choose a device only for a remote recipient; for your own other device use import-from-device",
+        ));
+    }
+    let found = recipients::custodians(
+        &endpoint,
+        metadata.space,
+        &others,
+        &metadata.recipient_devices,
+    )
+    .await;
     let others = match (releases, found) {
         (Ok(()), found) => found?,
         // Another agent of this installation has the same custodian, which needs nobody's word on
@@ -1120,6 +1136,7 @@ pub(crate) async fn check_intake(
     if metadata.origin != IngestOrigin::Import
         || metadata.value_len != 0
         || metadata.recipients != [principal]
+        || !metadata.recipient_devices.is_empty()
     {
         return Err(Error::refused(
             Outcome::PolicyDenied,

@@ -103,6 +103,7 @@ fn messaging_references_attachments_and_domain_requests_round_trip() {
 #[test]
 fn secret_ingestion_transports_metadata_only_and_rejects_noncanonical_records() {
     let metadata = SecretMetadataInput {
+        recipient_devices: Default::default(),
         space: message_ref().space,
         display_name: "service credential".into(),
         kind: SecretKind::Token,
