@@ -30,7 +30,7 @@ static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 async fn a_link_that_ends_while_its_add_is_under_way_admits_nobody_and_stops_nobody() {
     let _turn = ONE_AT_A_TIME.lock().await;
     for expires in [false, true] {
-        let clock = ManualClock::new(SystemClock.now());
+        let clock = common::OffClock::default();
         let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
         let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
         let world = connect_world(pki, alice).await;

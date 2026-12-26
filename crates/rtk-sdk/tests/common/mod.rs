@@ -1490,6 +1490,12 @@ impl OffClock {
         clock.set(ms);
         clock
     }
+    pub fn advance(&self, by: DurationMs) {
+        self.0.fetch_add(
+            i64::try_from(by.as_millis()).unwrap(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
     pub fn set(&self, ms: i64) {
         self.0.store(ms, std::sync::atomic::Ordering::SeqCst);
     }
