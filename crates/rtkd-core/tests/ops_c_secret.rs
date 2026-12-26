@@ -1361,6 +1361,41 @@ async fn up(daemon: &Daemon) -> UpResult {
 /// Prepare an import through the daemon and stream its value straight to the custodian's
 /// ingest socket; the import is then pending its activation ceremony.
 async fn upload(daemon: &Daemon, metadata: SecretMetadataInput) -> SecretHandleId {
+    uploaded_policy(daemon, metadata).await.handle
+}
+
+#[tokio::test]
+async fn shared_shlink_pins_the_exact_server_in_the_activation_policy() {
+    let state = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(state.path()).await;
+    let mut metadata = import_metadata(&up(&daemon).await);
+    metadata.policy.contained_uses.clear();
+    metadata.policy.bound_uses = vec![
+        serde_json::from_value(serde_json::json!({
+            "adapter":"shlink","operation":"probe_begin","charged":false,
+            "parameters":{
+                "hosting":{"kind":"enumeration","values":["shared-operator"]},
+                "identity_pin":{"kind":"enumeration","values":["ab".repeat(32)]}
+            },
+            "destination":{"kind":"origin","origin":"https://short.example"},
+            "rate":{"uses":10,"per":60000}
+        }))
+        .unwrap(),
+    ];
+    let policy = uploaded_policy(&daemon, metadata).await;
+    let clause = policy.clause("bound:shlink:probe_begin").unwrap();
+    assert_eq!(
+        clause.destination,
+        Destination::Origin {
+            origin: "https://short.example".into(),
+            identity_pin: [0xab; 32]
+        }
+    );
+    assert!(!clause.parameters.contains_key("identity_pin"));
+    daemon.stop().await;
+}
+
+async fn uploaded_policy(daemon: &Daemon, metadata: SecretMetadataInput) -> UsePolicy {
     use http_body_util::{BodyExt, Full};
     use hyper_util::rt::TokioIo;
     let Reply::Completed {
@@ -1437,9 +1472,7 @@ async fn upload(daemon: &Daemon, metadata: SecretMetadataInput) -> SecretHandleI
         rtk_proto::CeremonyClass::SecretActivation,
         "an import is activated by its own ceremony class (§7.11)"
     );
-    rtk_codec::from_slice::<UsePolicy>(&proposal.decision)
-        .unwrap()
-        .handle
+    rtk_codec::from_slice::<UsePolicy>(&proposal.decision).unwrap()
 }
 
 /// The deterministic, single-line 32-byte fixture preserves the declared length and avoids

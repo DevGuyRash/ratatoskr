@@ -59,7 +59,7 @@ The native bridge adapter keeps its Telegram credential-bearing URL builder and 
 
 ## Shared Shlink
 
-Appendix E5 requires an author-only key per principal. The creator fixes `hosting` in each bound Shlink clause to one value, `principal-own-instance` for a personal service or `shared-operator` for shared use. The daemon reads that choice from the signed policy for creation, lookup and deletion. Keep the usual custody, release and review requirements. The adapter ships unreviewed.
+Appendix E5 requires an author-only key per principal. The creator fixes `hosting` in each bound Shlink clause to one value, `principal-own-instance` for a personal service or `shared-operator` for shared use. For shared use include `identity_pin` in each bound use’s policy parameters as an enumeration containing only the lowercase hex SHA-256 digest of the TLS certificate’s subject public key info. It goes into the signed destination and is omitted from call parameters. The daemon reads the hosting choice from the signed policy for creation, lookup and deletion. Keep the usual custody, release and review requirements. The adapter ships unreviewed.
 
 To qualify shared use, two different creators give their respective handles only the rights needed below at the same canonical HTTPS origin and nonzero TLS identity pin. Run each step with `secret.use`, the named handle, the use `bound:shlink:<operation>` and the typed parameter `hosting` set to `shared-operator`. Every step after the first also takes the returned `run` string. Each step has its own policy clause, passport and ledger record. The three mutations are journaled E3 calls.
 
