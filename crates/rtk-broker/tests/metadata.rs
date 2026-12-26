@@ -29,6 +29,9 @@ impl MetadataExtension for Policy {
     fn covers(&self, space: SpaceId) -> bool {
         self.spaces.contains(&space)
     }
+    fn generation(&self) -> Result<rtk_types::Generation, Outcome> {
+        Ok(rtk_types::Generation(1))
+    }
     fn ranks(&self, space: SpaceId) -> bool {
         self.covers(space)
     }

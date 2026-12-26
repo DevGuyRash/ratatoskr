@@ -610,6 +610,20 @@ impl ExtensionInstance {
         committed_declaration: Option<Declaration>,
         quiesce: DurationMs,
     ) -> Result<SwapReport> {
+        self.hot_swap_with(new, grants, committed_declaration, quiesce, || Ok(()))
+    }
+
+    /// The broker can publish the checked module for restart before the
+    /// generation opens to traffic. A failed publication follows the same
+    /// rollback path as a failed health check.
+    pub(crate) fn hot_swap_with(
+        &self,
+        new: CompiledExtension,
+        grants: Vec<(GrantAuthority, Grant)>,
+        committed_declaration: Option<Declaration>,
+        quiesce: DurationMs,
+        publish: impl FnOnce() -> Result<()>,
+    ) -> Result<SwapReport> {
         self.inner.placement.check(new.manifest())?;
         if grants.len() > self.inner.budgets.grants as usize {
             return Err(Error::Refused(Outcome::Overloaded));
@@ -738,6 +752,7 @@ impl ExtensionInstance {
                 "health_check",
                 maintenance_account.clone(),
             )?;
+            publish()?;
             Ok::<_, Error>(state)
         })();
         let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;

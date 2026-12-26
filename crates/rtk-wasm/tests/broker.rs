@@ -337,3 +337,59 @@ fn ranking_input_is_the_listed_card_of_the_granted_space() {
         );
     }
 }
+
+#[test]
+fn live_reducer_migrates_and_each_failed_step_restores_the_snapshot() {
+    use rtk_types::{DurationMs, Generation};
+    let s = scope();
+    let header = public_header(s.space, s.request);
+    for host in runtimes() {
+        let policy = configured(
+            &*host,
+            reducer_manifest(),
+            &reducer("i32.const 0", "i32.const 0"),
+            BrokerOptions {
+                decisions: true,
+                reducer: true,
+                rank: None,
+            },
+        )
+        .unwrap();
+        policy.admit(&header).unwrap();
+        let candidate = |migration: &str, health: &str| {
+            compiled(&*host, reducer_manifest(), &reducer(migration, health))
+        };
+        let write_two = "i64.const 0 i64.const 2 i64.const 0 call $write drop i32.const 0";
+        let check_one = "i64.const 0 i64.const 0 i64.const 0 call $len i64.const 1 i64.ne";
+        let mut generation = 1;
+        for (migration, health, publishes) in [
+            ("i32.const 1", "i32.const 0", false),
+            (write_two, check_one, false),
+            (write_two, "i32.const 0", true),
+        ] {
+            let mut attempted = false;
+            let report = policy
+                .hot_swap(candidate(migration, health), DurationMs::ZERO, || {
+                    attempted = true;
+                    Err(Error::Host)
+                })
+                .unwrap();
+            assert_eq!(attempted, publishes);
+            assert!(matches!(report.status, SwapStatus::RolledBack { .. }));
+            assert_eq!(report.old_generation, Generation(generation));
+            generation += 2;
+            assert_eq!(report.generation, Generation(generation));
+            assert!(report.effects.is_empty());
+            assert_eq!(policy.decide(&header).unwrap().per_minute, Some(1));
+        }
+        let migrate = format!("{check_one} if i32.const 1 return end {write_two}");
+        let report = policy
+            .hot_swap(candidate(&migrate, "i32.const 0"), DurationMs::ZERO, || {
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(report.status, SwapStatus::Activated));
+        assert_eq!(report.generation, Generation(generation + 1));
+        assert_eq!(policy.decide(&header).unwrap().per_minute, Some(2));
+    }
+}

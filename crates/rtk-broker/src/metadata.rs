@@ -23,6 +23,8 @@ pub trait MetadataExtension: Send + Sync {
     fn covers(&self, space: SpaceId) -> bool;
     fn decide(&self, header: &PublicHeader) -> Result<Decision, Outcome>;
     fn ranks(&self, space: SpaceId) -> bool;
+    /// A page must never compare scores across a generation change.
+    fn generation(&self) -> Result<rtk_types::Generation, Outcome>;
     fn score(&self, card: &Card) -> Result<i32, Outcome>;
 }
 
@@ -71,6 +73,9 @@ impl Policies {
         if slots.len() < 2 {
             return;
         }
+        let Ok(generation) = self.policy.generation() else {
+            return;
+        };
         let mut scores = Vec::new();
         for card in ranked {
             let policy = self.policy.clone();
@@ -83,6 +88,9 @@ impl Policies {
             };
             let Ok(Ok(scored)) = job.await else { return };
             scores.push(scored);
+        }
+        if self.policy.generation() != Ok(generation) {
+            return;
         }
         scores.sort_by_key(|(score, _)| *score);
         for (slot, (_, card)) in slots.into_iter().zip(scores) {

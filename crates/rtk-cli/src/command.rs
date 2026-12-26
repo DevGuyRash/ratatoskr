@@ -1471,6 +1471,10 @@ pub struct ExtProvisionArgs {
     /// that decides, the `principal` it acts as and the `spaces` whose headers it may see.
     #[arg(long, requires = "module")]
     pub broker_policy: Option<PathBuf>,
+    /// Stage code for the running broker under its existing policy.
+    /// Match the returned request with broker/metadata-extension.report.json.
+    #[arg(long, requires = "module", conflicts_with = "broker_policy")]
+    pub swap_broker_policy: bool,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -1494,6 +1498,11 @@ fn provision_extension(args: &ExtProvisionArgs, state: &Path) -> Result<Value, L
         _ => return Err(Outcome::Malformed.into()),
     };
     let namespace = manifest.namespace.clone();
+    if args.swap_broker_policy {
+        let request =
+            rtkd_core::extension::stage_broker_swap(&state.join("broker"), manifest, wasm)?;
+        return Ok(serde_json::json!({"namespace": namespace, "request": request, "staged": true}));
+    }
     let hash = match &args.broker_policy {
         None => rtkd_core::extension::provision(state, manifest, wasm),
         Some(policy) => rtkd_core::extension::provision_broker_policy(

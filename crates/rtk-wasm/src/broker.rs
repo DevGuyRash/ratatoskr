@@ -79,6 +79,7 @@ impl BrokerPolicy {
 /// An installed metadata policy module.
 pub struct BrokerMetadataHost {
     instance: ExtensionInstance,
+    runtime: crate::Runtime,
     policy: BrokerPolicy,
     /// When the current budget window began.
     window: std::sync::Mutex<rtk_types::Timestamp>,
@@ -95,10 +96,31 @@ impl BrokerMetadataHost {
         policy.validate(&module)?;
         let window = std::sync::Mutex::new(services.clock.now());
         Ok(Self {
+            runtime: module.runtime(),
             instance: ExtensionInstance::install(id, module, Placement::Broker, budgets, services)?,
             policy,
             window,
         })
+    }
+
+    /// Replace code only. Operator scope, permissions, budget and engine
+    /// stay fixed. Broker instances have no external effects or callbacks.
+    pub fn hot_swap(
+        &self,
+        module: CompiledExtension,
+        quiesce: DurationMs,
+        publish: impl FnOnce() -> Result<()>,
+    ) -> Result<crate::SwapReport> {
+        self.policy.validate(&module)?;
+        if module.runtime() != self.runtime {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
+        self.instance
+            .hot_swap_with(module, vec![], None, quiesce, publish)
+    }
+
+    pub fn generation(&self) -> Result<rtk_types::Generation> {
+        self.instance.generation()
     }
 
     pub fn covers(&self, space: SpaceId) -> bool {

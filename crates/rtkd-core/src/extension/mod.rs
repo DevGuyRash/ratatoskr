@@ -12,7 +12,9 @@ mod defects;
 mod effect;
 mod service;
 pub(crate) use broker::FILE as METADATA_FILE;
-pub use broker::{BrokerProvision, load_broker_policy, provision_broker_policy};
+pub use broker::{
+    BrokerProvision, LivePolicy, load_broker_policy, provision_broker_policy, stage_broker_swap,
+};
 pub(crate) use catalog::{Catalog, grant_name};
 pub use catalog::{EndpointProvision, NetworkProvision, PinnedPackage, provision};
 pub(crate) use catalog::{FILE, check};
