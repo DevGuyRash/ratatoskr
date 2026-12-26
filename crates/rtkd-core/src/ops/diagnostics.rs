@@ -253,7 +253,7 @@ async fn explain(
     } else {
         None
     };
-    let missing = if let rtk_api::dto::ExplainTarget::Message(message) = &target {
+    let mut missing = if let rtk_api::dto::ExplainTarget::Message(message) = &target {
         endpoint.message_trace(*message).await.map_err(domain)?;
         super::security::synchronize(&runtime, &[message.space]).await
     } else {
@@ -660,12 +660,6 @@ async fn explain(
         }
         .await;
         let result = &mut value["reply"]["result"];
-        if result["unknown"].is_null() && (!missing.is_empty() || entries.is_err()) {
-            result["unknown"] = serde_json::json!([]);
-        }
-        if let Some(unknown) = result["unknown"].as_array_mut() {
-            unknown.extend(missing.into_iter().map(Value::String));
-        }
         match entries {
             Ok(entries) => {
                 let generation: Option<rtk_types::Generation> =
@@ -681,12 +675,14 @@ async fn explain(
                 result["authority"] =
                     serde_json::to_value(heads).map_err(|_| Error::malformed("authority heads"))?;
             }
-            Err(error) if offline(&error) => {
-                if let Some(unknown) = result["unknown"].as_array_mut() {
-                    unknown.push(Value::String("authority journal positions".into()));
-                }
-            }
+            Err(error) if offline(&error) => missing.push("authority journal positions".into()),
             Err(error) => return Err(error),
+        }
+        // The answer leaves an empty list out, and indexing a missing field would add a null.
+        if !missing.is_empty() {
+            let mut unknown = result["unknown"].as_array().cloned().unwrap_or_default();
+            unknown.extend(missing.into_iter().map(Value::String));
+            result["unknown"] = Value::Array(unknown);
         }
     }
     if input.diagram && value["reply"]["result"].is_object() {
