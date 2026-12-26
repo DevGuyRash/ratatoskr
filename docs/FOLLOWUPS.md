@@ -629,7 +629,7 @@ The daemon creates, lists, opens, revokes and explains handles (L0), snapshots a
 ## Compatibility
 
 - **BEFORE THE FIRST UPDATE after this version: give every stored type a version.** A build that adds a field to a stored type cannot read what the build before it wrote, because the decoder demands the exact number of fields. `#[serde(default)]` on a stored type has no effect (seen on `Record` in `rtkd-core/src/secret_state.rs` and `HandleRecord` in the custodian). Sealed bodies already carry their layout. Search for every `#[serde(default)]` on a stored type, and test an update with data that this version wrote. Whoever skips this locks every user out of their installation.
-- **Data of earlier development builds cannot be opened,** and there is no migration (`RECORD_VERSION_KEY` in `rtk-sdk/src/store.rs`, `rtk-broker/src/place.rs`). A space store without the marker is refused with `capability-absent`, and a server without its claim counts as a copy. Decided because nothing had been released. **From the first release on, a change of the stored layout needs a real migration,** and one global number cannot carry it.
+- **Data of earlier development builds cannot be opened,** and there is no migration (`RECORD_VERSION_KEY` in `rtk-sdk/src/store.rs`, `rtk-broker/src/place.rs`). An endpoint with an older layout marker or records without a marker is refused with `capability-absent` before its services start, and a server without its claim counts as a copy. Decided because nothing had been released. **From the first release on, a change of the stored layout needs a real migration,** and one global number cannot carry it.
 
 ## Tests that depend on the machine
 
