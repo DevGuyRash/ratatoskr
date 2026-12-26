@@ -583,8 +583,6 @@ async fn secrets_wait_for_a_custodian_that_cannot_take_them() {
     let intake = format!("drop-boxes/{}.json", ended.link.to_bare_string());
     let intake = fixture.daemon.state.path().join(intake);
     assert!(intake.exists());
-    let names = rtk_testkit::unportable_names(fixture.daemon.state.path()).unwrap();
-    assert!(names.is_empty(), "{names:?}");
     let args = format!(r#"{{"link":"{}"}}"#, ended.link);
     let (status, revoked) = fixture
         .daemon
@@ -608,6 +606,8 @@ async fn secrets_wait_for_a_custodian_that_cannot_take_them() {
     // Nor is what the daemon kept to receive for it.
     assert!(!intake.exists());
     fixture.stop().await;
+    let names = rtk_testkit::unportable_names(fixture.daemon.state.path()).unwrap();
+    assert!(names.is_empty(), "{names:?}");
 }
 
 /// §13.5, §7.11: a stranger's sealed secret goes to the receiver's custodian, never into the
