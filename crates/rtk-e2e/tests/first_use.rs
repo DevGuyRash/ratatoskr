@@ -664,6 +664,44 @@ fn a_shell_never_passes_for_a_separated_channel() {
     machine.stop_daemon();
 }
 
+/// A reset starts without standing permissions. The code names the
+/// preceding journal entry as well as the rules the owner saw.
+#[test]
+fn the_owner_can_start_consent_anew_without_writing_a_manifest() {
+    let mut machine = Installation::new();
+    machine.done(None, &["up", "--person"]);
+    machine.run_daemon();
+    let preview = machine.rtk(None, &["consent", "reset"]);
+    assert_eq!(preview["outcome"], "ceremony-required");
+    let description = text(&preview, "reason");
+    assert!(description.contains("Ask about first contact from anyone"));
+    assert!(description.contains("Deny secrets from anyone"));
+    let code = description.rsplit_once("Code: ").unwrap().1;
+    assert_eq!(
+        machine.refused(None, &["consent", "reset", "--code", "wrong"]),
+        "policy-denied"
+    );
+    let confirm = ["consent", "reset", "--code", code];
+    assert_eq!(machine.refused(None, &confirm), "durably-queued");
+    let args = json!({"principal":null,"space":null}).to_string();
+    let view = machine.done(None, &["consent", "ls", "--args", &args]);
+    let view: rtk_api::dto::ConsentView = serde_json::from_value(view).unwrap();
+    let rules = view.manifest.decode().unwrap().statement.rules;
+    assert!(
+        rules
+            .iter()
+            .all(|rule| rule.decision() != rtk_proto::ConsentDecision::Allow)
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|rule| rule.action() == rtk_proto::ConsentAction::Secrets
+                && rule.decision() == rtk_proto::ConsentDecision::Deny)
+    );
+    assert_eq!(machine.refused(None, &confirm), "policy-denied");
+    machine.stop_daemon();
+}
+
 /// An operator sees what their agents accept and approves it again; the code names exactly the
 /// version that was shown.
 #[test]

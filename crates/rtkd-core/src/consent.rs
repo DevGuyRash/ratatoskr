@@ -158,6 +158,8 @@ pub struct Request {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "step", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Step {
+    /// Replace the history of consent with a restrictive starting point.
+    Reset { code: Option<String> },
     /// Show the version in force, or approve it with the code it was shown with.
     Review { code: Option<String> },
     /// Refuse a principal from now on.
@@ -197,7 +199,7 @@ pub(crate) fn unread_notice(ids: &[rtk_types::ProposalId]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "This device cannot read these consent changes already in force: {changes}. Bring another device online in the shared note-to-self or provide the signed text before reviewing the rules."
+        "This device cannot read these consent changes already in force: {changes}. Bring another device online in the shared note-to-self or provide the signed text before reviewing the rules. If the text is lost, preview a new list with `rtk consent reset`."
     )
 }
 
@@ -266,6 +268,66 @@ pub(crate) async fn block(runtime: &EndpointRuntime, other: PrincipalId) -> Resu
     })
 }
 
+/// Reconstruct a narrow starting point even when every earlier opening
+/// was lost. An empty list would fall back to default allowances (§12.9).
+pub(crate) async fn reset(runtime: &EndpointRuntime, code: Option<&str>) -> Result<Loosening> {
+    use ConsentAction::*;
+    let endpoint = runtime.endpoint();
+    let client = runtime.sequencer().await?;
+    endpoint.sync_identity(&client).await.map_err(domain)?;
+    let follows = endpoint.last_consent_statement().await.map_err(domain)?;
+    let mut rules = endpoint
+        .consent_manifest(runtime.principal())
+        .await
+        .map_err(domain)?
+        .map(|held| held.statement.rules)
+        .unwrap_or_default();
+    rules.retain(|rule| rule.decision() == ConsentDecision::Deny);
+    for action in [
+        Contact,
+        Admission,
+        Wake,
+        Mention,
+        ReplyNotification,
+        Dispatch,
+        Secrets,
+        Derivatives,
+        Observation,
+        SpacePosture,
+    ] {
+        // A new blanket denial of contact or admission would also withdraw
+        // prior joins. Ask on new requests and preserve explicit denials.
+        let decision = match action {
+            Contact | Admission => ConsentDecision::Ask,
+            _ => ConsentDecision::Deny,
+        };
+        let rule = rtk_proto::ConsentRule::new(
+            ConsentSubject::Anyone,
+            action,
+            decision,
+            None,
+            ConsentScope::Global,
+            None,
+            false,
+            None,
+            None,
+        )
+        .map_err(domain)?;
+        if !rules.contains(&rule) {
+            rules.push(rule);
+        }
+    }
+    let manifest = ConsentManifest {
+        principal: runtime.principal(),
+        version: 1,
+        base_version: None,
+        rules,
+        issued_at: endpoint.now(),
+    };
+    let body = ControllerStatementBody::ConsentReset { follows, manifest };
+    sign_shown(runtime, body, &(), code).await
+}
+
 /// `rtk consent widen`: let others do more again with what this principal sends in `space` than it
 /// last decided (§12.9 `consent:loosen`). Without the code it shows what that means. With it, the
 /// controller keys this machine holds sign exactly that, and it counts from its place in the space.
@@ -323,7 +385,7 @@ pub(crate) async fn allow_pull(
 }
 
 /// What a person's step about a loosening came to.
-enum Loosening {
+pub(crate) enum Loosening {
     /// What it means, under the ID and with the code or the way to sign it.
     Shown(rtk_types::ProposalId, String),
     /// They repeated it with the code: signed with the controller keys this machine holds.
@@ -339,18 +401,8 @@ async fn sign_shown(
     code: Option<&str>,
 ) -> Result<Loosening> {
     let endpoint = runtime.endpoint();
-    let (ControllerStatementBody::DerivativeLoosen { base, .. }
-    | ControllerStatementBody::MentionPull { base, .. }) = &body
-    else {
-        return Err(Error::malformed("loosening"));
-    };
-    let digest = rtk_proto::tagged_digest(
-        "ratatoskr.daemon.consent-loosening",
-        &(runtime.principal(), about, base),
-    )
-    .map_err(domain)?;
-    let expected = crate::ceremony::short_code(&digest);
     let set = endpoint.controller_set().await.map_err(domain)?;
+    let reset = matches!(body, ControllerStatementBody::ConsentReset { .. });
     // Whoever calls an installed service holds the same credential as its agents (§17.5).
     let mut keys = if runtime.is_installed() {
         Vec::new()
@@ -360,7 +412,28 @@ async fn sign_shown(
     keys.retain(|key| set.keys().contains(&crate::second_device::material(key)));
     let immediate = rtk_identity::effective_without_window(&set, &body, keys.len());
     let here = immediate
-        || (keys.len() == 1 && matches!(body, ControllerStatementBody::DerivativeLoosen { .. }));
+        || (keys.len() == 1
+            && (reset || matches!(body, ControllerStatementBody::DerivativeLoosen { .. })));
+    let digest = match &body {
+        ControllerStatementBody::DerivativeLoosen { base, .. }
+        | ControllerStatementBody::MentionPull { base, .. } => rtk_proto::tagged_digest(
+            "ratatoskr.daemon.consent-loosening",
+            &(runtime.principal(), about, base),
+        ),
+        ControllerStatementBody::ConsentReset { follows, manifest } => rtk_proto::tagged_digest(
+            "ratatoskr.daemon.consent-reset",
+            &(
+                runtime.principal(),
+                follows,
+                &manifest.rules,
+                &set,
+                immediate,
+            ),
+        ),
+        _ => return Err(Error::malformed("consent decision")),
+    }
+    .map_err(domain)?;
+    let expected = crate::ceremony::short_code(&digest);
     let statement = ControllerStatement {
         principal: runtime.principal(),
         body,
@@ -368,6 +441,10 @@ async fn sign_shown(
     };
     let Some(code) = code else {
         let mut text = rtk_policy::render_statement(&statement).map_err(domain)?;
+        if reset && let Some(warning) = unreached(endpoint).await {
+            text.push_str(&warning);
+            text.push('\n');
+        }
         if here {
             if !immediate {
                 text.push_str("One controller key proposes this change. It can take effect only after the objection window (normally 72 hours) if nobody vetoes it.\n");
@@ -376,10 +453,11 @@ async fn sign_shown(
                 "It is signed with keys on this machine, which every program of your account can use.\nCode: {expected}"
             ));
         } else {
+            let command = if reset { "replace" } else { "loosen" };
             let body = serde_json::to_string(&statement.body)
                 .map_err(|_| Error::malformed("statement"))?;
             text.push_str(&format!(
-                "It is signed on the device that holds the controller keys, and not here. Give `rtkd device sign --state-dir DIRECTORY` there this line:\n{body}\nSave what it prints after your confirmation, bring it here, and run `rtk consent loosen --args @FILE`, with the same `--agent` as now."
+                "It is signed on the device that holds the controller keys, and not here. Give `rtkd device sign --state-dir DIRECTORY` there this line:\n{body}\nSave what it prints after your confirmation, bring it here, and run `rtk consent {command} --args @FILE`, with the same `--agent` as now."
             ));
         }
         return Ok(Loosening::Shown(rtk_sdk::proposal_id(&digest), text));
@@ -395,7 +473,7 @@ async fn sign_shown(
             "the code does not belong to this decision, or something else was decided since",
         ));
     }
-    let statement = if immediate {
+    let statement = if immediate && !reset {
         statement
     } else {
         ControllerStatement {

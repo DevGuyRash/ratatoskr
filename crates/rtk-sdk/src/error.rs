@@ -173,7 +173,7 @@ pub enum ConsentRefused {
     Closed,
     /// An earlier one that is in effect cannot be read on this device.
     #[error(
-        "An earlier change of your consent is in effect, and this device does not know what it says. It asks your other devices for that; those that share a note-to-self with it answer once they are online. If you still have the signed text of that change, give it to this device as you gave it to the other one. If neither is possible any more, start anew: sign a `consent-reset` with the rules you want and `\"follows\":{}`. It replaces everything decided before.",
+        "An earlier change of your consent is in effect, and this device does not know what it says. It asks your other devices for that; those that share a note-to-self with it answer once they are online. If you still have the signed text of that change, give it to this device as you gave it to the other one. If neither is possible any more, preview a new list with `rtk consent reset`. It prepares a `consent-reset` with `\"follows\":{}`. It replaces everything decided before.",
         json(.follows)
     )]
     Unread {
