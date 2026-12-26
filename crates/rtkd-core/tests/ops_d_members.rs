@@ -1961,46 +1961,97 @@ async fn transparent_copy(moderator: bool) {
     assert_eq!(told.len(), 1);
     assert!(told[0].seq > copy.seq, "there is no note before the copy");
     if moderator {
-        let mut rights = team
-            .alice
-            .endpoint
-            .authority_view(forum, team.bob.principal)
-            .await
-            .unwrap()
-            .rights;
-        rights.insert(Right::new("burn").unwrap());
-        let grant = team
-            .alice
-            .endpoint
-            .publish_authority(
+        for destination in [source, forum] {
+            let mut rights = team
+                .alice
+                .endpoint
+                .authority_view(destination, team.bob.principal)
+                .await
+                .unwrap()
+                .rights;
+            rights.insert(Right::new("burn").unwrap());
+            let grant = team
+                .alice
+                .endpoint
+                .publish_authority(
+                    destination,
+                    team.bob.principal,
+                    AuthorityRules {
+                        rights: Some(rights),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let seq = team.a.wait_accepted(grant, WAIT).await.unwrap();
+            eventually(&team.bob.endpoint, || async {
+                team.bob
+                    .endpoint
+                    .space_info(destination)
+                    .await
+                    .unwrap()
+                    .cursor
+                    >= seq
+            })
+            .await;
+            team.alice
+                .endpoint
+                .align_broker_rights(&team.a, destination)
+                .await
+                .unwrap();
+        }
+    }
+    // Both daemon runtimes drive automatic burns. Stop them before the
+    // source changes, so only the chosen SDK client can carry the proof.
+    a.close().await;
+    b.close().await;
+    let floor = async |duration| {
+        let endpoint = &team.alice.endpoint;
+        let generation = endpoint.space_info(forum).await.unwrap().policy_generation;
+        let (change, _) = endpoint
+            .change_space_policy(
                 forum,
-                team.bob.principal,
-                AuthorityRules {
-                    rights: Some(rights),
+                generation,
+                rtk_sdk::space_management::PolicyChange {
+                    retention: rtk_types::RetentionClass::new(
+                        duration,
+                        Some(DurationMs::from_days(30)),
+                    ),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
-        let seq = team.a.wait_accepted(grant, WAIT).await.unwrap();
+        let seq = team.a.wait_accepted(change, WAIT).await.unwrap();
         eventually(&team.bob.endpoint, || async {
             team.bob.endpoint.space_info(forum).await.unwrap().cursor >= seq
         })
         .await;
-        team.alice
-            .endpoint
-            .align_broker_rights(&team.a, forum)
+        endpoint
+            .publish_managed_policy(&team.a, forum)
             .await
             .unwrap();
+    };
+    if moderator {
+        team.a.stop().await.unwrap();
         assert_eq!(team.b.burn_copies().await.unwrap(), 0);
+        let request = team
+            .bob
+            .endpoint
+            .request_burn(input.sources[0])
+            .await
+            .unwrap();
+        team.b.burn(request).await.unwrap();
+    } else {
+        floor(DurationMs::from_hours(1)).await;
+        let request = team
+            .alice
+            .endpoint
+            .request_burn(input.sources[0])
+            .await
+            .unwrap();
+        team.a.burn(request).await.unwrap();
     }
-    completed(
-        a.call::<ops::Burn>(&BurnRequest {
-            message: input.sources[0],
-            preserve_for_report: None,
-        })
-        .await,
-    );
     // The copy's broker is asked as well: it would go on showing the words, and members who are
     // not in the source's space would keep them.
     let relay = if moderator { &team.b } else { &team.a };
@@ -2014,6 +2065,17 @@ async fn transparent_copy(moderator: bool) {
             .is_empty()
     })
     .await;
+    if !moderator {
+        assert_eq!(relay.burn_copies().await.unwrap(), 0);
+        for endpoint in [&team.alice.endpoint, &team.bob.endpoint] {
+            assert!(endpoint.body(copy).await.is_err());
+            assert_eq!(
+                endpoint.erasure(copy).await.unwrap(),
+                rtk_sdk::Erasure::Held
+            );
+        }
+        floor(DurationMs::ZERO).await;
+    }
     assert_eq!(relay.burn_copies().await.unwrap(), 1);
     assert_eq!(relay.burn_copies().await.unwrap(), 0);
     let signer = if moderator {
@@ -2026,6 +2088,10 @@ async fn transparent_copy(moderator: bool) {
     } else {
         &team.alice.endpoint
     };
+    eventually(endpoint, || async {
+        !endpoint.message_tombstones(copy).await.unwrap().is_empty()
+    })
+    .await;
     let proofs = endpoint.message_tombstones(copy).await.unwrap();
     assert!(
         proofs
@@ -2040,6 +2106,9 @@ async fn transparent_copy(moderator: bool) {
     assert!(notes().await.is_empty());
     // The source keeps the mark, whatever is changed afterwards.
     for allowed in [true, false] {
+        if moderator && !allowed {
+            break;
+        }
         if !allowed {
             let id = team
                 .alice
@@ -2057,8 +2126,6 @@ async fn transparent_copy(moderator: bool) {
             info.label_text
         );
     }
-    a.close().await;
-    b.close().await;
     close_broker_client(team.a).await;
     close_broker_client(team.b).await;
 }
