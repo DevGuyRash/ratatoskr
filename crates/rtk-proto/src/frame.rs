@@ -228,13 +228,17 @@ pub struct CursorRead {
     pub space: SpaceId,
     /// Everything after this sequence number.
     pub after: Seq,
-    /// At most this many items. Zero requests only the authorized end position.
+    /// At most this many items. Zero requests the authorized end position and live E1 status without deliveries.
     pub max: u32,
 }
 
 /// The end of a cursor read or catch-up for a space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CursorEnd {
+    /// Only a zero-item preview read reports live session E1 availability (§19, §21.5).
+    /// An older peer or an unavailable observation supplies no evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e1_available: Option<bool>,
     /// The space.
     pub space: SpaceId,
     /// The last sequence number sent.

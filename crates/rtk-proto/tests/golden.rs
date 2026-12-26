@@ -374,6 +374,7 @@ fn all_vectors() -> Vectors {
             Frame::wrap(
                 5,
                 &CursorEnd {
+                    e1_available: None,
                     space: space(),
                     through: rtk_types::Seq(42),
                 },

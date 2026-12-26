@@ -57,6 +57,7 @@ struct SpaceLog {
 }
 
 struct SessionHandle {
+    selected_e1: bool,
     device: DeviceId,
     principal: rtk_types::PrincipalId,
     outbound: mpsc::Sender<Frame>,
@@ -119,6 +120,7 @@ struct Inner<P, J> {
     state: tokio::sync::Mutex<State>,
     tasks: StdMutex<JoinSet<()>>,
     next_session: AtomicU64,
+    replication_lag: AtomicBool,
     drop_next_acceptance: AtomicBool,
     unknown_next_acceptance: AtomicBool,
     withhold_evidence: AtomicBool,
@@ -249,6 +251,7 @@ where
                 state: tokio::sync::Mutex::new(State::default()),
                 tasks: StdMutex::new(JoinSet::new()),
                 next_session: AtomicU64::new(1),
+                replication_lag: AtomicBool::new(false),
                 drop_next_acceptance: AtomicBool::new(false),
                 unknown_next_acceptance: AtomicBool::new(false),
                 withhold_evidence: AtomicBool::new(false),
@@ -667,6 +670,14 @@ where
         let state = self.inner.state.lock().await;
         let handle = state.sessions.values().find(|held| held.device == device);
         handle.unwrap().outbound.try_send(frame).unwrap();
+    }
+
+    pub fn replication_lag(&self, lag: bool) {
+        self.inner.replication_lag.store(lag, Ordering::SeqCst);
+    }
+
+    pub fn session_counter(&self) -> u64 {
+        self.inner.next_session.load(Ordering::SeqCst)
     }
 
     /// Receipts endpoints reported.
@@ -1171,7 +1182,7 @@ where
         ));
         let offer = CapabilityOffer::local(
             rtk_proto::mandatory().map(|d| d.capability_id()).chain(
-                ["space.direct", "locator", "register"]
+                ["space.direct", "locator", "register", "store.e1"]
                     .iter()
                     .filter_map(|id| id.parse().ok()),
             ),
@@ -1226,6 +1237,12 @@ where
         self.inner.state.lock().await.sessions.insert(
             number,
             SessionHandle {
+                selected_e1: challenge
+                    .statement
+                    .selection
+                    .ids
+                    .iter()
+                    .any(|id| id.as_str() == "store.e1"),
                 device,
                 principal,
                 outbound,
@@ -1365,9 +1382,12 @@ where
         }
         if frame.is::<rtk_proto::CursorRead>() {
             let read: rtk_proto::CursorRead = frame.open().ok()?;
-            let principal = {
+            let (principal, selected_e1) = {
                 let state = self.inner.state.lock().await;
-                state.sessions.get(&session).map(|handle| handle.principal)
+                state
+                    .sessions
+                    .get(&session)
+                    .map(|handle| (handle.principal, handle.selected_e1))
             }?;
             let max = usize::try_from(read.max).ok()?;
             let refused = {
@@ -1388,6 +1408,8 @@ where
                 .read(read.space, read.after, max, Some(principal))
                 .await;
             let end = CursorEnd {
+                e1_available: (max == 0)
+                    .then(|| selected_e1 && !self.inner.replication_lag.load(Ordering::SeqCst)),
                 space: read.space,
                 through,
             };
@@ -1430,6 +1452,7 @@ where
                     .await;
                 out.extend(frames);
                 let end = CursorEnd {
+                    e1_available: None,
                     space: cursor.space,
                     through,
                 };
