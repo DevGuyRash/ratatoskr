@@ -1042,6 +1042,13 @@ async fn unnamed_operator() {
     let attachment = rtk_codec::from_slice(&ask.request.args).unwrap();
     let (shown, _) = base.decide(&base.bob, &attachment).await;
     assert!(shown.contains("host"), "{shown}");
+    // Satisfy the independent witness bound before checking the approval decision.
+    let head = base.world.pki.kt_current(base.alice.principal).checkpoint;
+    base.alice
+        .endpoint
+        .apply_kt_checkpoint(head, Vec::new())
+        .await
+        .unwrap();
     // Whether an operator is named or not, the preflight says only that people have to decide.
     let foretold = PreflightRequest {
         action: PreflightAction::Bridge(request.clone()),
@@ -2016,6 +2023,8 @@ async fn expired_attachment() {
         world::seals_as_bridge(&s.member, &s.m, s.space, s.platform, text).await;
     };
     says("in time").await;
+    world::vouched_as(&s.bob, s.space, "in time", world::MEMBERS_WORD).await;
+    daemon.worker_pass().await;
     let bridges = world::bridges_word(s.platform);
     world::vouched_as(&s.bob, s.space, "in time", &bridges).await;
     for _ in 0..2 {
