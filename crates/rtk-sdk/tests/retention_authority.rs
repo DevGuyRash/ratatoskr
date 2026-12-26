@@ -194,7 +194,7 @@ async fn another_administrator_finishes_an_abandoned_raise() {
         .await
         .unwrap();
     let base = alice.space_info(space).await.unwrap().policy_generation;
-    let retention = RetentionClass::new(DurationMs::from_hours(1), None);
+    let retention = RetentionClass::new(DurationMs::from_hours(1), Some(DurationMs::from_days(30)));
     let (id, _) = alice
         .change_space_policy(
             space,
