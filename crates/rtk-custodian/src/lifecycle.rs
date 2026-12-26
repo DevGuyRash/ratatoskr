@@ -147,14 +147,19 @@ impl Custodian {
         let now = self.now();
         let keys = &self.inner.keys;
         self.transact(|txn, _| {
+            // Staging is independent of custody: a replacement can be waiting alongside a
+            // held generation, even on a retry of an end already recorded for that generation.
+            let staged = txn.pending(&handle).is_some();
+            if staged {
+                txn.remove_pending(handle);
+            }
             let Some(record) = txn.handle_mut(&handle) else {
-                // The staged value of a pending import is its only envelope here. An activated
-                // import not held yet has its envelope at its creator's endpoint: the revocation
-                // or burn is recorded as terminal, so that envelope is never accepted here.
-                if txn.pending(&handle).is_some() {
-                    txn.remove_pending(handle);
-                } else if txn.registry().slot_terminated(handle) {
+                if txn.registry().slot_terminated(handle) {
                     return Ok(());
+                }
+                if staged {
+                    // A device-to-device import need not have a local registration.
+                    txn.registry_mut().retire_slot(handle);
                 } else {
                     txn.registry_mut().terminate_slot(handle)?;
                 }

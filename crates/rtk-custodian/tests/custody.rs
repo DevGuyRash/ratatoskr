@@ -1191,6 +1191,61 @@ async fn revoke_and_burn_are_recorded_and_burn_deletes_the_envelope() {
     );
 }
 
+#[tokio::test]
+async fn burning_twice_also_removes_the_staged_rotation_on_reopen() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let mut policy = policy_for_token(&creator, key, env.now());
+    import(
+        &custodian,
+        &creator,
+        &policy,
+        &Zeroizing::new(bearer()),
+        env.now(),
+    )
+    .await;
+    policy.generation.0 += 1;
+    let value = Zeroizing::new(bearer());
+    let request = creator.request(&policy, IngestOrigin::Import, key, value.len(), env.now());
+    assert!(matches!(
+        custodian.put(&creator.context(), request, value).await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+    let pending = || {
+        rusqlite::Connection::open(env.db())
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM custodian_records WHERE key LIKE 'pending/%'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(pending(), 1);
+    custodian.burn(policy.handle).await.unwrap();
+    custodian.burn(policy.handle).await.unwrap();
+    drop(custodian);
+    let custodian = env.open().await;
+    assert_eq!(pending(), 0);
+    assert!(custodian.explain(policy.handle).await.unwrap().burned);
+    let device = device_key();
+    let confirmation = creator.confirm(&device, policy.handle, policy.generation, env.now());
+    assert!(matches!(
+        custodian
+            .activate(
+                &creator.context(),
+                policy.handle,
+                &confirmation,
+                &device.verifying_key(),
+                &[]
+            )
+            .await,
+        IngestAnswer::Refused(Outcome::NotFound)
+    ));
+}
+
 mod untrusted_input {
     use proptest::prelude::*;
     use rtk_custodian::PolicyBundle;
