@@ -526,6 +526,15 @@ fn evaluate_in(
         &labels,
         &actual_inventory.plaintext,
     )?;
+    let (source, e1_available) = match ctx.preview {
+        Some(crate::endpoint::Preview::Current(head)) => {
+            if head.space != space || info.cursor < head.through {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            (SnapshotSource::ReadOnlyRefresh, head.e1_available)
+        }
+        _ => (SnapshotSource::CacheOnly, None),
+    };
     let mut snapshot = PolicySnapshot {
         id: rtk_explain::SnapshotId(rtk_crypto::sha256(&rtk_codec::to_vec(&(
             space,
@@ -537,17 +546,7 @@ fn evaluate_in(
             info.cursor,
         ))?)),
         now: ctx.now,
-        source: match ctx.preview {
-            Some(crate::endpoint::Preview::Current(observed, through))
-                if observed == space && info.cursor >= through =>
-            {
-                SnapshotSource::ReadOnlyRefresh
-            }
-            Some(crate::endpoint::Preview::Current(..)) => {
-                return Err(Outcome::PolicyInputStale.into());
-            }
-            _ => SnapshotSource::CacheOnly,
-        },
+        source,
         registry: ctx.inner.registry.clone(),
         authority: AuthoritySnapshot {
             principal: me,
@@ -679,6 +678,7 @@ fn evaluate_in(
             &marks,
             &descriptor,
             capability_id,
+            e1_available,
         ),
         (
             &snapshot.wake.budgets,
@@ -702,7 +702,7 @@ fn evaluate_in(
         (published, worlds, &snapshot.bounds.violated, &andons),
     ))?));
     Ok(EndpointPreview {
-        report: evaluate_operation(&snapshot, &action, &descriptor, threshold),
+        report: evaluate_operation(&snapshot, &action, &descriptor, threshold, e1_available),
         andons,
     })
 }

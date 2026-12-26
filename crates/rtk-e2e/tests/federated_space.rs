@@ -925,6 +925,7 @@ async fn a_partners_space_refused_beside_another_is_asked_for_again() {
                     }
                 } else if let Ok(read) = frame.open::<rtk_proto::CursorRead>() {
                     let end = rtk_proto::CursorEnd {
+                        e1_available: None,
                         space,
                         through: read.after,
                     };

@@ -2330,7 +2330,12 @@ where
         }
         (caps::SIGNATURE_BINDING, core_ops::CURSOR_READ) => {
             let read: CursorRead = frame.open()?;
-            cursor_read(shared, &caller, read).await
+            let selected = session
+                .selection
+                .ids
+                .iter()
+                .any(|id| id.as_str() == rtk_types::capabilities::STORE_E1);
+            cursor_read(shared, &caller, read, selected).await
         }
         (caps::SIGNATURE_BINDING, core_ops::SESSION_RESUME) => {
             let resume: SessionResume = frame.open()?;
@@ -3908,6 +3913,7 @@ async fn cursor_read<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
     read: CursorRead,
+    e1_selected: bool,
 ) -> BrokerResult<Vec<Frame>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -4020,9 +4026,22 @@ where
         Ok(frames)
     })
     .await?;
+    // The signed selection is a ceiling. The primary can lose its quorum mid-session.
+    let e1_available = if read.max == 0 {
+        shared
+            .journals
+            .primary
+            .primary_durability()
+            .await
+            .ok()
+            .map(|d| e1_selected && d.supports_e1())
+    } else {
+        None
+    };
     frames.push(Frame::wrap(
         0,
         &CursorEnd {
+            e1_available,
             space: read.space,
             through,
         },

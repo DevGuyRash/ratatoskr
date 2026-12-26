@@ -589,7 +589,8 @@ async fn e1_requires_a_live_quorum_configuration() {
     let (server, address) = node(&env, "quorum", false).await;
     check_durability(&env, address, "synchronous quorum", true).await;
     let id = env.org.identity();
-    let mut client = Client::connect(address, &env.ca, &id).await;
+    let mut client =
+        Client::connect_offering(address, &env.ca, &id, &["store.e1".parse().unwrap()]).await;
     let space = create_space(&mut client).await;
     let mut policy = rtk_broker::SpacePolicy::new_private(id.principal);
     policy.generation = Generation(2);
@@ -680,8 +681,17 @@ async fn e1_requires_a_live_quorum_configuration() {
         },
         b"needs E1",
     );
+    let preview = rtk_proto::CursorRead {
+        space,
+        after: rtk_types::Seq(0),
+        max: 0,
+    };
+    let head: rtk_proto::CursorEnd = open_or_refusal(&client.call(&preview).await).unwrap();
+    assert_eq!(head.e1_available, Some(true));
     let warning = "acknowledged writes may be lost on failover";
     change(false).await;
+    let head: rtk_proto::CursorEnd = open_or_refusal(&client.call(&preview).await).unwrap();
+    assert_eq!(head.e1_available, Some(false));
     check_durability(&env, address, warning, false).await;
     // Read the monitor's announcement before an E1 refusal could log the warning.
     tokio::time::timeout(WAIT, async {
@@ -729,6 +739,8 @@ async fn e1_requires_a_live_quorum_configuration() {
     send_text(&mut other, other_space, 0, b"still serving").await;
     other.close().await;
     change(true).await;
+    let head: rtk_proto::CursorEnd = open_or_refusal(&client.call(&preview).await).unwrap();
+    assert_eq!(head.e1_available, Some(true));
     check_durability(&env, address, "synchronous quorum", true).await;
     check_durability(&env, second_address, "synchronous quorum", true).await;
     tokio::time::timeout(WAIT, async {

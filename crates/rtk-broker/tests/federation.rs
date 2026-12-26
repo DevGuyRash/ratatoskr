@@ -4909,6 +4909,7 @@ async fn fail_closed_deliveries(env: Env) {
     let response = Frame::wrap(
         frame.corr,
         &rtk_proto::CursorEnd {
+            e1_available: None,
             space,
             through: Seq(0),
         },

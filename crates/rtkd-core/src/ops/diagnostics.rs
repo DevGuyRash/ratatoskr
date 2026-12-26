@@ -1559,9 +1559,31 @@ fn evaluated_preflight(
     };
     let effect = match &report.effect.classification {
         Ok(classification) => classification.class(),
+        Err(_) if report.effect.declared == rtk_types::EffectClass::E1 => {
+            rtk_types::EffectClass::E1
+        }
         Err(_) => rtk_types::EffectClass::E3,
     };
+    let mut unknown = Vec::<String>::new();
     let mut unavailable = unavailable_guarantees(&report.unavailable_guarantees)?;
+    if report.effect.declared == rtk_types::EffectClass::E1
+        && let Err(reason) = &report.effect.classification
+    {
+        let condition = if *reason == Outcome::Unknown {
+            unknown.push("store.e1 live primary durability".into());
+            "live primary durability unknown"
+        } else {
+            "E1 durability is unavailable in this session. Acknowledged writes may be lost on failover."
+        };
+        unavailable.push(rtk_api::dto::UnavailableGuarantee {
+            capability: rtk_types::capabilities::STORE_E1
+                .parse()
+                .map_err(|_| Error::malformed("store.e1 capability"))?,
+            parameter: None,
+            condition: condition.into(),
+            outcome: reason.clone(),
+        });
+    }
     if let Some(outcome) = outcome {
         unavailable.push(rtk_api::dto::UnavailableGuarantee {
             capability: "diag.preflight"
@@ -1587,7 +1609,6 @@ fn evaluated_preflight(
             outcome,
         });
     }
-    let mut unknown = Vec::<String>::new();
     if matches!(
         report.source,
         rtk_explain::preflight::SnapshotSource::CacheOnly

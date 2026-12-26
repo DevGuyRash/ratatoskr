@@ -1224,6 +1224,47 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
         preview.snapshot, refreshed.snapshot,
         "expiry decisions use the captured time"
     );
+    // The same negotiated session loses E1 when the primary stops waiting for copies.
+    let ServiceBroker::Memory { _broker: broker } = &team._broker else {
+        unreachable!()
+    };
+    let sessions = broker.session_counter();
+    let e1 = |answer: &PreflightResult| {
+        answer
+            .unavailable
+            .iter()
+            .find(|g| g.capability.as_str() == "store.e1")
+            .map(|g| g.outcome.clone())
+    };
+    assert_eq!(e1(&preview), Some(Outcome::Unknown));
+    assert!(
+        preview
+            .unknown
+            .iter()
+            .any(|field| field.contains("store.e1"))
+    );
+    assert_eq!(e1(&refreshed), None);
+    broker.replication_lag(true);
+    let lagging = completed(
+        b.call::<ops::Preflight>(&PreflightRequest {
+            action: PreflightAction::Send(send(team.space, "not submitted")),
+            cached_only: false,
+        })
+        .await,
+    );
+    assert_eq!(e1(&lagging), Some(Outcome::CapabilityAbsent));
+    assert!(!lagging.cached_only);
+    assert_ne!(lagging.snapshot, refreshed.snapshot);
+    broker.replication_lag(false);
+    let restored = completed(
+        b.call::<ops::Preflight>(&PreflightRequest {
+            action: PreflightAction::Send(send(team.space, "not submitted")),
+            cached_only: false,
+        })
+        .await,
+    );
+    assert_eq!(e1(&restored), None);
+    assert_eq!(broker.session_counter(), sessions);
     let device = completed(
         b.call::<ops::Explain>(&ExplainRequest {
             target: ExplainTarget::Device(team.alice.device),

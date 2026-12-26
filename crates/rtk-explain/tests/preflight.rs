@@ -30,6 +30,35 @@ fn unpublished_is_unknown_and_snapshot_is_byte_identical() {
     assert_eq!(before, format!("{s:?}").into_bytes());
 }
 
+#[test]
+fn e1_requires_a_live_observation_but_ordinary_text_can_still_be_sent() {
+    let s = snapshot();
+    let mut a = action();
+    let descriptor = s.registry.resolve("send");
+    assert_eq!(descriptor.effect_class, EffectClass::E1);
+    let unknown = evaluate_operation(&s, &a, &descriptor, 0, None);
+    assert!(matches!(
+        unknown.effect.classification,
+        Err(Outcome::Unknown)
+    ));
+    assert_eq!(
+        unknown.decision,
+        Decision::Unknown(NotEvaluatedReason::MissingPrimaryDurability)
+    );
+    let lagging = evaluate_operation(&s, &a, &descriptor, 0, Some(false));
+    assert_eq!(
+        lagging.decision,
+        Decision::Refused(Outcome::CapabilityAbsent)
+    );
+    a.kind = ActionKind::Text(rtk_wake::WakeRequest::none());
+    let text = evaluate_operation(&s, &a, &descriptor, 0, Some(false));
+    assert_eq!(text.decision, Decision::Allowed);
+    assert!(matches!(
+        text.effect.classification,
+        Err(Outcome::CapabilityAbsent)
+    ));
+}
+
 proptest! {
     #[test]
     fn authority_and_consent_parity(granted in any::<bool>(), revoked in any::<bool>(), denied in any::<bool>(), published in any::<bool>(), at in 0u64..150_000) {
