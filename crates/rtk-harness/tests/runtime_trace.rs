@@ -254,15 +254,21 @@ fn only_granted_edges_build_a_wake_cycle() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broker_wake_uses_the_space_budget_and_recipient_history() {
-    let w = world::world().await;
+    use rtk_env::{Clock, ManualClock, SystemClock};
+    let pki = world::broker_pki_at(Arc::new(ManualClock::new(SystemClock.now())));
+    let owner = common::Member::enroll(&pki, 311, rtk_proto::PrincipalKind::Human).await;
+    let w = world::connect_world(pki, owner).await;
     let sink = Arc::new(MemorySink::new());
-    assert!(w.broker.trace_decisions(sink.clone()));
     let space = world::bare_space(&w).await;
     let (recipient, client) = world::second_member(&w, space, 751).await;
     let endpoint = &w.alice.endpoint;
     let thread = endpoint.space_info(space).await.unwrap().main_thread;
     let marker = "wake message content canary";
-    for _ in 0..2 {
+    for index in 0..3 {
+        // Attach to a running actor with a covering grant at this same instant.
+        if index == 1 {
+            assert!(w.broker.trace_decisions(sink.clone()));
+        }
         let mut compose = rtk_sdk::Compose::new(
             space,
             thread,
@@ -288,6 +294,8 @@ async fn broker_wake_uses_the_space_budget_and_recipient_history() {
         &["runtime.wake.start", "runtime.wake", "runtime.wake"],
     )
     .unwrap();
+    let first: rtk_wake::WakeGrant = rtk_codec::from_slice(&wakes[1].decision).unwrap();
+    assert!(first.coalesced);
     Canary::from_bytes(marker.as_bytes().to_vec())
         .unwrap()
         .scan(&rtk_codec::to_vec(&wakes).unwrap())
@@ -352,6 +360,32 @@ fn retry_rejects_a_missing_draw_or_an_unused_suffix() {
     let expected = ["runtime.retry"];
     check_runtime_trace(&[record(vec![0, 5008])], &expected).unwrap();
     assert!(check_runtime_trace(&[record(vec![0])], &expected).is_err());
+    // With this valid policy and clock the live RNG cannot run out.
+    let mut short = record(vec![0]);
+    let malformed: rtk_delivery::Result<rtk_delivery::RetryDecision> =
+        Err(Outcome::Malformed.into());
+    short.decision = rtk_delivery::trace::encode(&malformed).unwrap();
+    assert!(matches!(
+        check_runtime_trace(&[short], &expected),
+        Err(Error::Trace {
+            index: 0,
+            kind: TraceFailure::Input
+        })
+    ));
+    // A clock preceding the start really does refuse without drawing.
+    let early = rtk_delivery::trace::Input::Retry {
+        policy,
+        failures: 1,
+        started: Timestamp::from_millis(1),
+        samples: vec![],
+    };
+    let refused = rtk_env::TraceRecord::new(
+        early.machine(),
+        rtk_codec::to_vec(&early).unwrap(),
+        rtk_delivery::trace::encode(&malformed).unwrap(),
+        Timestamp::UNIX_EPOCH,
+    );
+    check_runtime_trace(&[refused], &expected).unwrap();
     assert!(check_runtime_trace(&[record(vec![5008, 1])], &expected).is_err());
 }
 

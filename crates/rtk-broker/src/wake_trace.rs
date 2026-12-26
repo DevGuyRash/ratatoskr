@@ -1,4 +1,4 @@
-//! §15.4 broker wake inputs. A start at actor load or checkpoint refresh, followed by committed grants in actor order.
+//! §15.4 broker wake inputs. A start at actor load, late attachment or checkpoint refresh, followed by committed grants in actor order.
 use rtk_types::{DurationMs, PrincipalId, Seq, SpaceId, WakeLevel};
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +13,30 @@ pub struct Start {
 }
 
 impl Start {
+    pub(crate) fn new(
+        space: SpaceId,
+        limits: &crate::config::Limits,
+        history: rtk_wake::WakeHistory,
+    ) -> Self {
+        Self {
+            history,
+            space,
+            sender: limits.wake_sender_budget,
+            recipient: limits.wake_recipient_budget,
+            window: DurationMs::from_millis(limits.wake_budget_window_ms),
+            coalesce: DurationMs::from_millis(limits.wake_window_ms),
+        }
+    }
+
+    pub(crate) fn record(&self, sink: &dyn rtk_env::TraceSink, at: rtk_types::Timestamp) {
+        sink.record(rtk_env::TraceRecord::new(
+            "runtime.wake.start",
+            rtk_codec::to_vec(self).unwrap_or_default(),
+            rtk_codec::to_vec(&()).unwrap_or_default(),
+            at,
+        ));
+    }
+
     pub fn restore(
         self,
     ) -> (
