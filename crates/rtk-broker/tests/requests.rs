@@ -458,7 +458,7 @@ async fn realigned_rights(env: Env) {
     assigning
         .assignments
         .insert(editor_id.principal, BTreeSet::from(["owner".to_owned()]));
-    // It neither passes on what it does not hold nor takes an assigned role's right away.
+    // It neither passes on what it does not hold nor takes away the assigned right to send.
     let beyond = next(
         &initial,
         Departure {
@@ -489,8 +489,27 @@ async fn realigned_rights(env: Env) {
         open_or_refusal(&send(&mut subject, space, &spec, b"after").await).unwrap();
     assert_eq!(accepted.wake, None, "granted as asked");
 
+    // A role editor can lower even the default wake ceiling without silencing the sender.
+    let quiet = next(
+        &raised,
+        Departure {
+            withheld: [right("wake:normal")].into(),
+            ..Default::default()
+        },
+    );
+    open_or_refusal::<AuthorityAck>(&editor.call(&change(&quiet)).await).unwrap();
+    let mut spec = urgent();
+    spec.policy_generation = quiet.generation;
+    let accepted: SendAccepted =
+        open_or_refusal(&send(&mut subject, space, &spec, b"quiet").await).unwrap();
+    assert_eq!(
+        accepted.wake.as_ref().map(ToString::to_string).as_deref(),
+        Some("wake-denied: no-right")
+    );
+    assert_eq!(accepted.annotation.statement.wake_granted, WakeLevel::None);
+
     // The next alignment replaces the last one whole. An administrator publishes any.
-    let muted = withholding(&raised);
+    let muted = withholding(&quiet);
     open_or_refusal::<AuthorityAck>(&owner.call(&change(&muted)).await).unwrap();
     let mut spec = Spec::text();
     spec.policy_generation = muted.generation;

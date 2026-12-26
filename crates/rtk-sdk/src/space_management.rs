@@ -195,10 +195,10 @@ pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPol
     }
     Ok(())
 }
-/// A space asks its members for controller separation as it did when they joined, or for more: who
-/// joined under a floor is not told of a lower one yet (docs/FOLLOWUPS.md).
-fn keeps_floor(now: &SpacePolicy, next: &SpacePolicy) -> Result<()> {
-    if !next.policy.floor.is_at_least(&now.policy.floor) {
+/// Only groups label a lowered separation floor (§25 F1). Policy shape still
+/// requires every covered right and two keys. Product checks are independent.
+fn check_floor_change(now: &SpacePolicy, next: &SpacePolicy) -> Result<()> {
+    if now.kind != SpaceKind::Group && !next.policy.floor.is_at_least(&now.policy.floor) {
         return Err(Outcome::PolicyDenied.into());
     }
     Ok(())
@@ -677,7 +677,7 @@ impl Endpoint {
                 next.rights.insert(principal, rights);
             }
             policy_shape(ctx, &next, &group)?;
-            keeps_floor(&record.policy, &next)?;
+            check_floor_change(&record.policy, &next)?;
             crate::auto_admit::choose(ctx, &record, &next, stated)?;
             if next.retention_ceiling.is_none()
                 && next
@@ -1270,7 +1270,7 @@ fn check_change(ctx: &Ctx<'_>, space: SpaceId, change: &Change) -> Result<()> {
         return Err(Outcome::Malformed.into());
     }
     policy_shape(ctx, &change.policy, &change.group)?;
-    keeps_floor(&record.policy, &change.policy)?;
+    check_floor_change(&record.policy, &change.policy)?;
     space::check_policy(ctx, space, &change.policy, &change.statement.statement)
 }
 
