@@ -2,7 +2,15 @@
 use crate::{Endpoint, HistoryEntry, Result, SdkError};
 use rtk_types::{Generation, MessageRef, Outcome, RequestId, WakeLevel};
 
+#[derive(serde::Serialize)]
+pub struct RoleObservation {
+    pub name: String,
+    pub version: Generation,
+    pub binding_seq: Option<rtk_types::Seq>,
+}
+
 pub struct MessageTrace {
+    pub roles: Option<Vec<RoleObservation>>,
     pub entry: HistoryEntry,
     pub generation: Generation,
     pub policy_generation: Generation,
@@ -12,6 +20,16 @@ pub struct MessageTrace {
     pub wake_outcome: Option<Outcome>,
     pub received_at: rtk_types::Timestamp,
     pub burn: rtk_proto::HeaderBurnClass,
+}
+
+impl MessageTrace {
+    /// Only a single role can be named by the legacy scalar field.
+    pub fn role_version(&self) -> Option<Generation> {
+        match self.roles.as_deref()? {
+            [role] => Some(role.version),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) fn readable_message(
@@ -397,7 +415,29 @@ impl Endpoint {
         self.run(move |ctx| {
             let held = readable_message(ctx, reference)?;
             let own = held.header.statement.sender_device == ctx.inner.device;
+            let roles = held
+                .roles
+                .as_ref()
+                .map(|roles| {
+                    roles
+                        .iter()
+                        .map(|(name, version)| {
+                            Ok(RoleObservation {
+                                name: name.clone(),
+                                version: *version,
+                                binding_seq: crate::governance::binding_seq(
+                                    ctx.tx,
+                                    reference.space,
+                                    name,
+                                    *version,
+                                )?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?;
             let trace = MessageTrace {
+                roles,
                 wake_outcome: if own {
                     crate::outbox::wake_outcome(
                         ctx.tx,
@@ -433,7 +473,7 @@ impl Endpoint {
         let observed = self.message_trace(reference).await?;
         let mut trace = rtk_explain::explain::Trace {
             authority_generation: Some(observed.generation),
-            role_version: None,
+            role_version: observed.role_version(),
             lifecycle: vec![rtk_explain::explain::LifecycleEvent {
                 stage: rtk_explain::explain::Stage::Sequenced,
                 at: observed.entry.at,
@@ -703,7 +743,11 @@ impl Endpoint {
                 ancestors.push((
                     parent,
                     held.requester,
-                    None,
+                    crate::receive::message(ctx.tx, space, held.annotation.statement.seq)?
+                        .and_then(|row| match row.roles.as_deref()? {
+                            [(_, version)] => Some(*version),
+                            _ => None,
+                        }),
                     held.annotation.statement.generation,
                 ));
             }

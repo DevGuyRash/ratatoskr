@@ -2584,9 +2584,12 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
                 .is_some()
         })
         .await;
-        f.members[0].endpoint().dispatch(sent).await.unwrap().level
+        (
+            f.members[0].endpoint().dispatch(sent).await.unwrap().level,
+            sent,
+        )
     };
-    assert_eq!(wakes_alice().await, WakeLevel::Normal);
+    assert_eq!(wakes_alice().await.0, WakeLevel::Normal);
     let on_call =
         |generation, constraints: Vec<rtk_policy::Constraint>, rights: &[&str]| RoleWriteRequest {
             role: "on-call".into(),
@@ -2619,7 +2622,8 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
     );
     applied(1).await;
     // The daemon that wrote the role tells the sequencer before it answers.
-    assert_eq!(wakes_alice().await, WakeLevel::Urgent);
+    let (level, urgent) = wakes_alice().await;
+    assert_eq!(level, WakeLevel::Urgent);
     let capped = vec![rtk_policy::Constraint::WakeCeiling(WakeLevel::Normal)];
     reported(
         a.call::<ops::RoleEdit>(&on_call(1, capped.clone(), &["wake:urgent"]))
@@ -2629,20 +2633,34 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
     applied(2).await;
     let shown = api::completed(b.call::<ops::RoleGet>(&read).await);
     assert_eq!(shown.constraints, capped);
-    assert_eq!(wakes_alice().await, WakeLevel::Normal);
+    assert_eq!(wakes_alice().await.0, WakeLevel::Normal);
     reported(
         a.call::<ops::RoleEdit>(&on_call(2, vec![], &["wake:urgent"]))
             .await,
         Outcome::DurablyQueued,
     );
     applied(3).await;
-    assert_eq!(wakes_alice().await, WakeLevel::Urgent);
+    assert_eq!(wakes_alice().await.0, WakeLevel::Urgent);
     reported(
         a.call::<ops::RoleEdit>(&on_call(3, vec![], &[])).await,
         Outcome::DurablyQueued,
     );
     applied(4).await;
-    assert_eq!(wakes_alice().await, WakeLevel::Normal);
+    assert_eq!(wakes_alice().await.0, WakeLevel::Normal);
+    // Both ends explain the original wake after three further edits.
+    for api in [&a, &b] {
+        let trace = api::completed(
+            api.call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Wake(urgent),
+                diagram: false,
+            })
+            .await,
+        );
+        assert_eq!(trace.role_version, Some(Generation(1)));
+        let roles = &trace.detail.unwrap()["sender_roles"];
+        assert_eq!(roles[0]["name"], "on-call");
+        assert!(!roles[0]["binding_seq"].is_null());
+    }
     a.close().await;
     b.close().await;
     f.close().await;

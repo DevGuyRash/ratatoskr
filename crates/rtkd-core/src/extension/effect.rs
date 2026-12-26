@@ -62,7 +62,7 @@ impl Admitted {
 /// What the operator's signed manifest says of the system an operation calls. An E3 operation's
 /// origin promises nothing. An E2 operation's keeps the key for a stated time and answers a lookup
 /// by it.
-fn declaration(operation: &OperationDescriptor) -> ExternalDeclaration {
+pub(super) fn declaration(operation: &OperationDescriptor) -> ExternalDeclaration {
     let keyed = operation.outcome_lookup.is_some();
     ExternalDeclaration {
         durable_external_keys: keyed,

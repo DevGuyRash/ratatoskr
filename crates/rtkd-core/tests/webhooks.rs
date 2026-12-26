@@ -391,6 +391,18 @@ impl Running {
             age_recipient: None,
         }
     }
+    async fn explain(&self, registration: RegistrationId) -> rtk_api::dto::ExplainResult {
+        completed(
+            self.alice
+                .call::<ops::Explain>(&rtk_api::dto::ExplainRequest {
+                    target: rtk_api::dto::ExplainTarget::Webhook(registration),
+                    diagram: false,
+                })
+                .await
+                .reply,
+        )
+    }
+
     /// What Alice is shown. A session that a jump in time ended is opened again meanwhile.
     async fn view(&self, registration: RegistrationId) -> WebhookView {
         let deadline = tokio::time::Instant::now() + PATIENCE;
@@ -912,6 +924,10 @@ async fn ping() {
         .verify(&r.base.world.pki.broker.verifying_key())
         .unwrap();
     assert_eq!(receipt.kind(), rtk_proto::ReceiptKind::WebhookDelivered);
+    let trace = r.explain(view.registration).await.registration.unwrap();
+    assert_eq!(trace.notices.len(), 1);
+    assert_eq!(trace.notices[0].at, receipt.observed_at());
+    assert_eq!(trace.deliveries, trace.notices);
     assert_eq!(
         receipt.subject(),
         &rtk_proto::ReceiptSubject::Ping {
@@ -1983,6 +1999,18 @@ async fn egress() {
     assert!(body.contains("the build is green") && body.contains("untrusted"));
     assert!(body.contains(&r.base.bob.principal.to_string()));
     assert!(!body.contains("said before there was a webhook"));
+    awaited("the confirmed egress delivery", || async {
+        r.explain(id).await.registration.unwrap().deliveries.len() == 1
+    })
+    .await;
+    assert!(
+        !r.explain(id)
+            .await
+            .detail
+            .unwrap()
+            .to_string()
+            .contains("the build is green")
+    );
     // The disclosure was in Alice's ledger before it left.
     let (solo, _) = r
         .alice
@@ -2762,6 +2790,18 @@ async fn ingest() {
     .await;
     let held = external().await;
     assert_eq!(held.len(), 2);
+    let history = r
+        .explain(view.registration)
+        .await
+        .registration
+        .unwrap()
+        .deliveries;
+    assert_eq!(history.len(), 2, "only distinct authenticated events");
+    assert!(
+        history
+            .iter()
+            .all(|step| step.stage == rtk_api::dto::TraceStage::Accepted)
+    );
     assert!(held[0].contains("the pump stopped") && held[1].contains("started again"));
     // Each says how it was verified and who could have made it up.
     assert!(held.iter().all(|body| body.contains("member-verified")

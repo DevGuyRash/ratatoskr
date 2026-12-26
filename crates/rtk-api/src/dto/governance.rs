@@ -92,9 +92,22 @@ pub struct DaemonRequest {
     pub role: DaemonRole,
 }
 
+/// The last mirror pass for an attached bridge stopped (§8.5, §17.6).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MirrorWait {
+    #[schemars(with = "Via<RegistrationId>")]
+    pub registration: RegistrationId,
+    #[schemars(with = "Via<Timestamp>")]
+    pub since: Timestamp,
+    #[schemars(with = "Via<Outcome>")]
+    pub outcome: Outcome,
+}
+
 /// Observed role state, without process credentials.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DaemonStatus {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirror_waits: Vec<MirrorWait>,
     /// Controller, should this agent answer this message? Inspect it before directing a reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<MessageRef>>")]

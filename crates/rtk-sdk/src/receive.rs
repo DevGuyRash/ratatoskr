@@ -84,6 +84,26 @@ pub(crate) struct MessageRecord {
     pub superseded_by: Option<Seq>,
     /// For a refused message, the pipeline step that refused it (§6.4), kept for explain.
     pub refused_at: Option<u8>,
+    /// Sender's live named roles before applying this position (§12.2, §21.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roles: Option<Vec<(String, rtk_types::Generation)>>,
+}
+
+fn sender_roles(
+    policy: &crate::SpacePolicy,
+    sender: PrincipalId,
+    at: rtk_types::Timestamp,
+) -> Vec<(String, rtk_types::Generation)> {
+    if !policy.rights.contains_key(&sender)
+        || policy.is_guest(sender)
+        || policy.rules(sender).is_some_and(|rules| rules.revoked)
+    {
+        return vec![];
+    }
+    policy
+        .roles_of(sender, Some(at))
+        .map(|role| (role.role.clone(), role.version))
+        .collect()
 }
 
 impl MessageRecord {
@@ -232,6 +252,7 @@ fn deny(
     header: &SignedHeader,
     mls: &[u8],
     sender: PrincipalId,
+    policy: Option<&crate::SpacePolicy>,
     step: u8,
     outcome: Outcome,
     receipts: Vec<Signed<Receipt>>,
@@ -251,6 +272,8 @@ fn deny(
             received_at: ctx.now,
             superseded_by: None,
             refused_at: Some(step),
+            roles: policy
+                .map(|policy| sender_roles(policy, sender, annotation.statement.delivered_at)),
         },
     )?;
     Ok(DeliveryReport {
@@ -1731,6 +1754,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                         &header,
                         &mls,
                         sender,
+                        None,
                         1,
                         error.outcome(),
                         Vec::new(),
@@ -1995,6 +2019,7 @@ fn header_only(
             received_at: ctx.now,
             superseded_by: None,
             refused_at: None,
+            roles: None,
         },
     )?;
     if header.statement.kind == rtk_types::Kind::Request {
@@ -2111,6 +2136,8 @@ fn settle_own(
             let key = seq_key(message.space, message.seq);
             if ctx.tx.get::<MessageRecord>(kind::MESSAGE, &key)?.is_none() {
                 let identity = ctx.identity()?;
+                let principal = identity.certificate.statement.principal;
+                let at = sequenced.statement.delivered_at;
                 ctx.tx.put(
                     kind::MESSAGE,
                     &key,
@@ -2124,6 +2151,8 @@ fn settle_own(
                         received_at: ctx.now,
                         superseded_by: None,
                         refused_at: None,
+                        roles: space::find(ctx.tx, message.space)?
+                            .map(|record| sender_roles(&record.policy, principal, at)),
                     },
                 )?;
             }
@@ -2215,6 +2244,7 @@ pub(crate) fn accept_entry(
                     received_at: ctx.now,
                     superseded_by: None,
                     refused_at: None,
+                    roles: None,
                 },
             )?;
         }
@@ -2228,6 +2258,7 @@ pub(crate) fn accept_entry(
                 Err(SdkError::Outcome(Outcome::TargetBurned)) => None,
                 Err(fault) => return Err(fault),
             };
+            let record = space::load(ctx.tx, entry.space)?;
             ctx.tx.put_with_secret(
                 kind::MESSAGE,
                 &seq_key(message.space, message.seq),
@@ -2241,6 +2272,11 @@ pub(crate) fn accept_entry(
                     received_at: ctx.now,
                     superseded_by: None,
                     refused_at: None,
+                    roles: Some(sender_roles(
+                        &record.policy,
+                        identity.certificate.statement.principal,
+                        statement.delivered_at,
+                    )),
                 },
                 body.as_deref().map(|b| b.as_slice()),
             )?;
@@ -2253,7 +2289,6 @@ pub(crate) fn accept_entry(
                     crate::secret_standing::given(ctx, message, me, device, secret)?;
                     crate::secret_word::give(ctx, message.space)?;
                 }
-                let record = space::load(ctx.tx, entry.space)?;
                 let outcome = at_sequenced_time(ctx, &annotation, &body, |ctx| {
                     crate::ops::apply_sequenced(
                         ctx,
@@ -2503,6 +2538,7 @@ fn foreign_delivery(
                     received_at: ctx.now,
                     superseded_by: None,
                     refused_at: None,
+                    roles: None,
                 },
             )?;
             return Ok(Processed::Done(DeliveryReport {
@@ -2549,6 +2585,7 @@ fn foreign_delivery(
                 &header,
                 &mls,
                 sender,
+                None,
                 step,
                 outcome,
                 Vec::new(),
@@ -2579,6 +2616,7 @@ fn foreign_delivery(
                 &header,
                 &mls,
                 sender.principal,
+                None,
                 1,
                 error.outcome(),
                 Vec::new(),
@@ -2623,6 +2661,7 @@ fn foreign_delivery(
             &header,
             &mls,
             sender.principal,
+            (!history_only).then_some(&record.policy),
             2,
             Outcome::NotAdmitted,
             receipts,
@@ -2697,6 +2736,7 @@ fn foreign_delivery(
                 &header,
                 &mls,
                 sender.principal,
+                (!history_only).then_some(&record.policy),
                 step,
                 outcome,
                 receipts,
@@ -2721,6 +2761,13 @@ fn foreign_delivery(
             received_at: ctx.now,
             superseded_by: None,
             refused_at: None,
+            roles: (!history_only).then(|| {
+                sender_roles(
+                    &record.policy,
+                    sender.principal,
+                    annotation.statement.delivered_at,
+                )
+            }),
         },
         Some(&plaintext),
     )?;
@@ -2747,6 +2794,7 @@ fn foreign_delivery(
             &header,
             &mls,
             sender.principal,
+            (!history_only).then_some(&record.policy),
             4,
             outcome,
             receipts,

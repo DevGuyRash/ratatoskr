@@ -254,10 +254,10 @@ Column meanings: **owning crate** holds the feature's logic and typed outcomes; 
 
 | Feature ID | Name | Owning crate | Other crates touched | How an e2e or integration test proves it |
 |---|---|---|---|---|
-| DIAG-21.1-EXPLAIN | rtk explain (17 kinds) | rtk-explain | rtk-sdk, rtk-cli, rtkd-core | e2e: `rtk explain <kind> <id>` returns a typed trace for each of the 17 kinds after driving that item through its lifecycle. |
+| DIAG-21.1-EXPLAIN | rtk explain (17 kinds) | rtk-explain | rtk-sdk, rtk-cli, rtkd-core | Integration tests exercise typed traces, including an earlier wake after edits to the sender’s role. |
 | DIAG-21.1-EXPLAIN-SECRET | Explain secret, never the value | rtk-explain | rtk-secrets, rtk-custodian | e2e: `rtk explain secret` shows class, budget, uses and labels, and a canary scan of its output finds no value. |
 | DIAG-21.1-EXPLAIN-CONSENT-REVEAL | Consent-denial disclosure limited by reveal | rtk-policy | rtk-explain | e2e: a denial by a consent rule without `reveal` reports a uniform denial with no cause, and with `reveal` names the rule. |
-| DIAG-21.1-EXPLAIN-REGISTRATIONS | Explain link/webhook/bridge/notify | rtk-explain | rtk-labels, rtk-sdk, rtkd-core, rtk-links, rtk-webhooks, rtk-bridges | e2e: explain on each registration kind shows its state, recipients, ledger entries and last attempt outcome. |
+| DIAG-21.1-EXPLAIN-REGISTRATIONS | Explain link/webhook/bridge/notify | rtk-explain | rtk-labels, rtk-sdk, rtkd-core, rtk-links, rtk-webhooks, rtk-bridges | Integration tests check confirmed posts and placeholders, notice acknowledgments, authenticated ingest, egress confirmations and the latest ping receipt. Missing or older history remains unknown. |
 | DIAG-21.1-EXPLAIN-REVOCATION | Explain revocation | rtk-explain | rtk-identity, rtk-kt, rtk-sdk | e2e: after revoking a device, explain shows the KT position, propagation to each space, and what was cut off. |
 | DIAG-21.1-EXPLAIN-CONTROLLER | Explain controller set | rtk-explain | rtk-identity | e2e: explain controller shows keys, thresholds, CC class, pending changes and objection window end. |
 | DIAG-21.1-EXPLAIN-BOUND | Explain bound | rtk-explain | rtk-types, rtk-labels, rtk-sdk, rtkd-core | e2e: with a bound violated (e.g. one operator-run V), explain bound names the parameter and why the dependent guarantee is unavailable. |
