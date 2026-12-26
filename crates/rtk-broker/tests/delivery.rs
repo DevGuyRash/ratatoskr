@@ -113,24 +113,87 @@ async fn a_local_read_orders_only_its_space() {
     broker.stop().await;
 }
 
-/// The connection owns the delivery page too. Holding that page must
-/// neither stop a new send on the socket nor lose the page when it resumes.
+/// A held page must stop neither requests nor live delivery on the
+/// same socket. The slow page still arrives once the store releases it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_catch_up_page_does_not_block_the_socket() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let (broker, primary, _) = counting::start(&env, Start::default()).await;
     let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut sender = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let slow = create_space(&mut owner).await;
-    let fast = create_space(&mut owner).await;
+    let (fast, added) = space_with(&mut owner, &mut [&mut sender]).await;
+    let archive = create_space(&mut owner).await;
+    let stored = send_text(&mut owner, archive, 0, b"another backlog").await;
     let first = send_text(&mut owner, slow, 0, b"catch up").await;
     let (entered, release) = primary.hold_page(slow, Seq(1));
     resume(&mut owner, slow, 0).await;
     tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
-    let sent = send_text(&mut owner, fast, 0, b"while reading").await;
-    assert_eq!(sent.annotation.statement.space, fast);
+    let sent = send_text(&mut owner, fast, 1, b"while reading").await;
+    assert_eq!(sent.annotation.statement.seq, Seq(added + 1));
+    let incoming = send_text(&mut sender, fast, 1, b"from another device").await;
+    let live = items(&mut owner, 2, WAIT).await;
+    assert_seqs(&live, &broker.key, &[added + 1, added + 2]);
+    assert_eq!(
+        live[1].annotation().statement.message_ref(),
+        incoming.annotation.statement.message_ref()
+    );
+    assert_eq!(live[1].body().unwrap(), b"from another device");
+    // Subscribing and reading another backlog must also progress.
+    resume(&mut owner, archive, 0).await;
+    let page = items(&mut owner, 1, WAIT).await;
+    assert_eq!(
+        page[0].annotation().statement.message_ref(),
+        stored.annotation.statement.message_ref()
+    );
     release.send(()).unwrap();
-    let got = items_through(&mut owner, first.annotation.statement.seq.0, WAIT).await;
-    assert_eq!(got.last().unwrap().body().unwrap(), b"catch up");
+    let got = items(&mut owner, 1, WAIT).await;
+    assert_eq!(
+        got[0].annotation().statement.message_ref(),
+        first.annotation.statement.message_ref()
+    );
+    assert_eq!(got[0].body().unwrap(), b"catch up");
+    sender.close().await;
+    owner.close().await;
+    broker.stop().await;
+}
+
+/// The fan-out is armed before the final read. If that read has already
+/// taken an empty snapshot, a live item arriving meanwhile still has to
+/// reach the reader without a later message to expose the gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_item_racing_the_last_catch_up_read_arrives_once() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut sender = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (fast, _) = space_with(&mut owner, &mut [&mut sender]).await;
+    let space = create_space(&mut owner).await;
+    let added = add_members(&mut owner, space, 0, &[&sender.id]).await;
+    let hold = || primary.hold_page(space, Seq(added + 1));
+    let (notices, finish_notices) = hold();
+    resume(&mut owner, space, added).await;
+    tokio::time::timeout(WAIT, notices).await.unwrap().unwrap();
+    let (content, finish_content) = hold();
+    finish_notices.send(()).unwrap();
+    tokio::time::timeout(WAIT, content).await.unwrap().unwrap();
+    let (tail, release) = hold();
+    finish_content.send(()).unwrap();
+    tokio::time::timeout(WAIT, tail).await.unwrap().unwrap();
+
+    let raced = send_text(&mut sender, space, 1, b"during handoff").await;
+    send_text(&mut sender, fast, 1, b"still live").await;
+    let live = items(&mut owner, 1, WAIT).await;
+    assert_eq!(live[0].body().unwrap(), b"still live");
+    release.send(()).unwrap();
+    let got = items(&mut owner, 1, WAIT).await;
+    assert_eq!(
+        got[0].annotation().statement.message_ref(),
+        raced.annotation.statement.message_ref()
+    );
+    assert_eq!(got[0].body().unwrap(), b"during handoff");
+    assert!(items(&mut owner, 1, QUIET).await.is_empty());
+    sender.close().await;
     owner.close().await;
     broker.stop().await;
 }
