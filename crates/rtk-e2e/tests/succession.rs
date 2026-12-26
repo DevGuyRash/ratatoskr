@@ -82,16 +82,33 @@ fn connector(env: &Env, pki: &sdk::Pki, addr: SocketAddr) -> rtk_sdk::WssConnect
 }
 
 impl Seat {
-    async fn new(env: &Env, pki: &sdk::Pki, addr: SocketAddr, seed: u64) -> Self {
-        let member = sdk::Member::enroll_mode(
-            pki,
-            seed,
-            rtk_proto::PrincipalKind::Human,
-            pki.feeds(1),
-            rtk_types::KeyCustody::PrincipalHeld,
-            true,
-        )
-        .await;
+    async fn new<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static>(
+        env: &Env,
+        pki: &sdk::Pki,
+        first: &Broker<P, J>,
+        seed: u64,
+    ) -> Self {
+        let addr = first.local_addr();
+        let member = sdk::Member::enroll(pki, seed, rtk_proto::PrincipalKind::Human).await;
+        // A person's own device signs the certificate. The original identity
+        // authority publishes the binding before the first session.
+        let identity = member.endpoint.identity().await.unwrap();
+        let mut entry = common::kt_entry_of(
+            member.principal,
+            &identity.credential,
+            &[&identity.certificate],
+        );
+        entry
+            .controller_set
+            .clone_from(&identity.credential.statement.controller_set);
+        first
+            .kt_append(
+                rtk_kt::LookupIdentifier::Principal(member.principal),
+                entry,
+                pki.now(),
+            )
+            .await
+            .unwrap();
         member
             .endpoint
             .verify_client_release(
@@ -322,8 +339,8 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     } = &world;
     let first = world.start(env.seed, None).await.unwrap();
     assert_eq!(first.verifying_key(), pki.broker.verifying_key());
-    let mut a = Seat::new(env, pki, first.local_addr(), 9201).await;
-    let mut b = Seat::new(env, pki, first.local_addr(), 9202).await;
+    let mut a = Seat::new(env, pki, &first, 9201).await;
+    let mut b = Seat::new(env, pki, &first, 9202).await;
     sdk::introduce(&a.member, &b.member).await;
     let owner = &a.member.endpoint;
     let space = owner
