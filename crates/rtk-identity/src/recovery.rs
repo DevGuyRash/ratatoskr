@@ -387,17 +387,55 @@ pub fn evaluate_recovery(
     )],
     device_set: &crate::core::DeviceSet,
 ) -> Result<RecoveryDecision, IdentityError> {
+    let objected = objection_to(
+        &event,
+        announced,
+        now,
+        device_vetoes,
+        recovery_vetoes,
+        device_set,
+    )?;
+    Ok(decided(event, now, objected.is_some()))
+}
+
+/// Where the recovery `event` stands at `now`.
+pub(crate) fn decided(event: RecoveryEvent, now: Timestamp, objected: bool) -> RecoveryDecision {
+    if objected {
+        RecoveryDecision::Vetoed
+    } else if now >= event.window_ends {
+        RecoveryDecision::Applied(event)
+    } else {
+        RecoveryDecision::WindowOpen(event)
+    }
+}
+
+/// Where the first veto is, up to `now`, that counts as an objection to the recovery `event`, which the
+/// journal holds first at `announced`. The vetoes are in journal order.
+pub(crate) fn objection_to(
+    event: &RecoveryEvent,
+    announced: crate::JournalPoint,
+    now: Timestamp,
+    device_vetoes: &[(
+        Signed<crate::controller::DeviceControllerVeto>,
+        crate::JournalPoint,
+    )],
+    recovery_vetoes: &[(
+        Signed<crate::controller::RecoveryControllerVeto>,
+        crate::JournalPoint,
+    )],
+    device_set: &crate::core::DeviceSet,
+) -> Result<Option<crate::JournalPoint>, IdentityError> {
     if device_set.principal() != event.principal {
         return Err(IdentityError::NotAdmitted);
     }
-    let digest = event.digest()?;
+    let (principal, digest) = (event.principal, event.digest()?);
     let window = event.sequenced_at..event.window_ends;
     let recovered = event
         .device
         .filter(|_| event.kind == RecoveryEventKind::RecoveredWithRecoveryKey);
-    let vetoed = match recovered {
-        Some(recovered) => crate::controller::has_objection(
-            event.principal,
+    let by_device = match recovered {
+        Some(recovered) => crate::controller::first_objection(
+            principal,
             digest,
             device_vetoes,
             device_set,
@@ -406,8 +444,8 @@ pub fn evaluate_recovery(
             now,
             &window,
         ),
-        None => crate::controller::has_device_veto(
-            event.principal,
+        None => crate::controller::first_device_veto(
+            principal,
             digest,
             device_vetoes,
             device_set,
@@ -415,23 +453,15 @@ pub fn evaluate_recovery(
             &window,
         ),
     };
-    if vetoed
-        || crate::controller::has_recovery_veto(
-            event.principal,
-            digest,
-            recovery_vetoes,
-            device_set,
-            now,
-            &window,
-        )
-    {
-        return Ok(RecoveryDecision::Vetoed);
-    }
-    if now >= event.window_ends {
-        Ok(RecoveryDecision::Applied(event))
-    } else {
-        Ok(RecoveryDecision::WindowOpen(event))
-    }
+    let by_code = crate::controller::first_recovery_veto(
+        principal,
+        digest,
+        recovery_vetoes,
+        device_set,
+        now,
+        &window,
+    );
+    Ok(by_device.into_iter().chain(by_code).min())
 }
 
 /// Constructs a recovery event with the bound-checked objection window.

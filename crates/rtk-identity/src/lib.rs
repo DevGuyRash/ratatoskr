@@ -38,7 +38,9 @@ mod fido_recovery;
 mod handles;
 mod join;
 mod journal;
+mod known;
 mod markings;
+mod objections;
 mod openpgp;
 mod org;
 mod pairing;
@@ -91,8 +93,9 @@ pub use handles::{
     RECOVERY_ROLE_BINDING_AUTHORIZATION, RenameEvent, RenameInitiator, normalize_handle,
 };
 pub use join::{JoinState, VerifiedJoinConsent, WelcomeAuthorization, sign_join_consent};
+pub use objections::{ContestedDevices, JournalIndex, Objections};
 pub use journal::{
-    AnnouncementSigner, BindingRevocationRecord, ContestedDevices, DeviceSetChange, EXPULSION,
+    AnnouncementSigner, BindingRevocationRecord, DeviceSetChange, EXPULSION,
     Expulsion, IdentityContext, IdentityEvent, IdentityRecord, IdentityState, JournaledIdentity,
     RECOVERY_ANNOUNCEMENT_AUTHORITY, RECOVERY_ANNOUNCEMENT_DEVICE, RecoveryAnnouncement,
     RecoveryContest, RecoveryRecord, RecoveryState, RevocationState, SpentCode, StatementRecord,

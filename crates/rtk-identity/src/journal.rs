@@ -38,10 +38,11 @@ use crate::core::{DeviceSet, DeviceSetEntryKind, JournalPoint};
 use crate::error::IdentityError;
 use crate::external::{BindingRevocation, BindingRevocationProof};
 use crate::handles::ExternalRoleBinding;
+use crate::objections::JournalIndex;
 use crate::org::{IdentityAuthorityKeyCertificate, OrgRoot};
 use crate::recovery::{
     RecoveryAuthority, RecoveryDecision, RecoveryEvent, RecoveryEventKind, RecoveryLossCase,
-    authorize_recovery, evaluate_recovery, recovery_device_replacement_event, recovery_event,
+    authorize_recovery, decided, objection_to, recovery_device_replacement_event, recovery_event,
 };
 use crate::separation::{CustodyRecords, DeviceCustodian, DeviceStanding, SignedOrgCustody};
 use crate::settlement::RecoverySettlement;
@@ -195,10 +196,7 @@ impl RecoveryAnnouncement {
         {
             return Err(IdentityError::PolicyDenied);
         }
-        signed
-            .verify(&certificate.device_key)
-            .map(|_| ())
-            .map_err(|_| IdentityError::SignatureInvalid)
+        crate::known::verify(signed, &certificate.device_key)
     }
 
     /// Verify the announcement journaled at `journaled` under the authority its loss case names
@@ -236,9 +234,7 @@ impl RecoveryAnnouncement {
                 let approving = device_set
                     .device_key_at(approver, journaled)
                     .ok_or(IdentityError::NotAdmitted)?;
-                signed
-                    .verify(&approving)
-                    .map_err(|_| IdentityError::SignatureInvalid)?;
+                crate::known::verify(signed, &approving)?;
                 let replacement = announcement.device.ok_or(IdentityError::Invalid(
                     "replacement announcement names no device",
                 ))?;
@@ -291,9 +287,7 @@ impl RecoveryAnnouncement {
                 let key = device_set
                     .device_key_at(device, journaled)
                     .ok_or(IdentityError::NotAdmitted)?;
-                signed
-                    .verify(&key)
-                    .map_err(|_| IdentityError::SignatureInvalid)?;
+                crate::known::verify(signed, &key)?;
                 recovery_event(
                     principal,
                     RecoveryEventKind::RecoveredWithRecoveryKey,
@@ -460,17 +454,14 @@ impl SpentCode {
         {
             return Err(IdentityError::PolicyDenied);
         }
-        let invalid = |_| IdentityError::SignatureInvalid;
-        certificate.verify(&self.signer).map_err(invalid)?;
-        self.rotation.verify(&self.signer).map_err(invalid)?;
-        device
-            .device_key
-            .verify(
-                crate::core::DEVICE_SET_RECOVERY_KEY_ROTATION,
-                rotation,
-                &self.device_signature,
-            )
-            .map_err(|_| IdentityError::SignatureInvalid)
+        crate::known::verify(certificate, &self.signer)?;
+        crate::known::verify(&self.rotation, &self.signer)?;
+        crate::known::signed(
+            &device.device_key,
+            crate::core::DEVICE_SET_RECOVERY_KEY_ROTATION,
+            rotation,
+            &self.device_signature,
+        )
     }
 }
 
@@ -562,6 +553,18 @@ impl DeviceSetChange {
         }
     }
 
+    /// The signature that tells this from every other change: only its signer can make another change
+    /// with the same one.
+    pub fn signature(&self) -> rtk_crypto::Signature {
+        match self {
+            Self::Admitted { certificate, .. } => certificate.signature,
+            Self::Removed { removal, .. } => removal.signature,
+            Self::KeyRotated { rotation, .. } => rotation.old_signature,
+            Self::RecoveryRotated { rotation, .. } => rotation.signature,
+            Self::RecoveryBound { binding } => binding.signature,
+        }
+    }
+
     /// The device key that signed this, where it lets another device in, removes one or changes the
     /// recovery code. None of these counts from a device whose recovery is contested
     /// ([`ContestedDevices`]).
@@ -576,7 +579,7 @@ impl DeviceSetChange {
 
     /// Whether this journals the device-set chain entry `kind`: the same admission, key rotation,
     /// removal or recovery-signer rotation.
-    fn journals(&self, kind: &DeviceSetEntryKind) -> bool {
+    pub(crate) fn journals(&self, kind: &DeviceSetEntryKind) -> bool {
         match (self, kind) {
             (Self::Admitted { certificate, .. }, DeviceSetEntryKind::Certificate(held)) => {
                 certificate == held
@@ -748,7 +751,7 @@ pub struct JournaledIdentity {
 
 impl JournaledIdentity {
     /// Where it stands in the principal's history.
-    fn point(&self) -> JournalPoint {
+    pub(crate) fn point(&self) -> JournalPoint {
         JournalPoint {
             at: self.sequenced_at,
             position: self.position,
@@ -759,7 +762,7 @@ impl JournaledIdentity {
     /// the last one in the journal holds, and none opens, closes or decides anything that waits. So
     /// its position alone counts. One that a wrong clock dated neither waits for that day nor puts
     /// the other entries out of order.
-    fn states(&self) -> bool {
+    pub(crate) fn states(&self) -> bool {
         matches!(
             self.event,
             IdentityEvent::Record(
@@ -1810,6 +1813,18 @@ fn recovered_with_code(record: &RecoveryRecord) -> bool {
         && record.announcement.statement.kind == RecoveryEventKind::RecoveredWithRecoveryKey
 }
 
+/// The recovered devices behind the code that admitted `device`: the one whose recovery brought it, the
+/// one behind that one's code, and so on.
+pub(crate) fn codes_behind(
+    device: DeviceId,
+    device_set: &DeviceSet,
+) -> impl Iterator<Item = DeviceId> {
+    // Each code came into the chain before the device it admitted, so this ends.
+    std::iter::successors(device_set.code_brought_by(device), |by| {
+        device_set.code_brought_by(*by)
+    })
+}
+
 /// An objection to a recovery counts against every recovery made with the code it brought, and with
 /// what came of that code (§4.6). Otherwise whoever holds a stolen code would recover once more, onto
 /// a device that nobody is left to object to. The broker has the same rule (`rtk-broker`
@@ -1828,53 +1843,12 @@ fn inherit_objections(records: &mut [RecoveryRecord], device_set: &DeviceSet) {
         let Some(device) = record.announcement.statement.device else {
             continue;
         };
-        // Each code came into the chain before the device it admitted, so this ends.
-        let mut behind = device;
-        while let Some(by) = device_set.code_brought_by(behind) {
-            record.objected = record
-                .objected
-                .into_iter()
-                .chain(own.get(&by).copied())
-                .min();
-            behind = by;
-        }
+        let behind = codes_behind(device, device_set).filter_map(|by| own.get(&by).copied());
+        record.objected = record.objected.into_iter().chain(behind).min();
         if record.objected.is_some() {
             record.state = RecoveryState::Vetoed;
         }
     }
-}
-
-/// Where the first of `vetoes` is that counts as an objection to `event`, announced at `point`.
-fn objection(
-    event: &RecoveryEvent,
-    point: JournalPoint,
-    inputs: &RecoveryInputs<'_>,
-    vetoes: &Vetoes,
-) -> Option<JournalPoint> {
-    let counts = |device: &[_], recovery: &[_]| {
-        matches!(
-            evaluate_recovery(
-                event.clone(),
-                point,
-                inputs.now,
-                device,
-                recovery,
-                inputs.device_set,
-            ),
-            Ok(RecoveryDecision::Vetoed)
-        )
-    };
-    let device = vetoes
-        .device
-        .iter()
-        .filter(|veto| counts(std::slice::from_ref(*veto), &[]))
-        .map(|(_, at)| *at);
-    let recovery = vetoes
-        .recovery
-        .iter()
-        .filter(|veto| counts(&[], std::slice::from_ref(*veto)))
-        .map(|(_, at)| *at);
-    device.chain(recovery).min()
 }
 
 /// Whether `announcement` names the controllers that came with it, and the device it admits holds
@@ -1907,6 +1881,53 @@ fn visible(shown: Shown<'_>, device_set: &DeviceSet, point: JournalPoint) -> boo
     })
 }
 
+/// The event that `announcement`, which the journal holds at `point`, begins: `Err` where it is none.
+fn verified_recovery(
+    announcement: &Signed<RecoveryAnnouncement>,
+    authority: Option<(&IdentityAuthorityKeyCertificate, &OrgRoot)>,
+    controllers: Option<&RecoveredControllers>,
+    shown: Shown<'_>,
+    point: JournalPoint,
+    device_set: &DeviceSet,
+    window: DurationMs,
+) -> Result<RecoveryEvent, IdentityError> {
+    let event =
+        RecoveryAnnouncement::verify(announcement, device_set, authority, point, window)?;
+    if !names_its_controllers(&announcement.statement, controllers, device_set) {
+        return Err(IdentityError::PolicyDenied);
+    }
+    if announcement.statement.kind == RecoveryEventKind::RecoveredWithRecoveryKey
+        && !visible(shown, device_set, point)
+    {
+        return Err(IdentityError::NotAdmitted);
+    }
+    Ok(event)
+}
+
+/// The event that the journal's `entry` begins, where it announces a recovery with the recovery code
+/// that counts there.
+pub(crate) fn recovery_by_code(
+    entry: &JournaledIdentity,
+    device_set: &DeviceSet,
+    window: DurationMs,
+) -> Option<RecoveryEvent> {
+    let IdentityEvent::Record(IdentityRecord::Recovery {
+        announcement,
+        certificate,
+        controllers,
+        code,
+        ..
+    }) = &entry.event
+    else {
+        return None;
+    };
+    let shown = certificate.as_ref().zip(code.as_ref());
+    let (controllers, at) = (controllers.as_ref(), entry.point());
+    verified_recovery(announcement, None, controllers, shown, at, device_set, window)
+        .ok()
+        .filter(|event| event.kind == RecoveryEventKind::RecoveredWithRecoveryKey)
+}
+
 /// Verify one journaled recovery announcement and decide where it stands at `now`.
 fn recovery_record(
     announcement: &Signed<RecoveryAnnouncement>,
@@ -1917,46 +1938,43 @@ fn recovery_record(
     inputs: &RecoveryInputs<'_>,
     vetoes: &Vetoes,
 ) -> RecoveryRecord {
-    let verified = RecoveryAnnouncement::verify(
+    let authority = authority.zip(inputs.root);
+    let verified = verified_recovery(
         announcement,
-        inputs.device_set,
-        authority.zip(inputs.root),
+        authority,
+        controllers,
+        shown,
         point,
+        inputs.device_set,
         inputs.window,
-    )
-    .and_then(|event| {
-        if !names_its_controllers(&announcement.statement, controllers, inputs.device_set) {
-            Err(IdentityError::PolicyDenied)
-        } else if announcement.statement.kind == RecoveryEventKind::RecoveredWithRecoveryKey
-            && !visible(shown, inputs.device_set, point)
-        {
-            Err(IdentityError::NotAdmitted)
-        } else {
-            Ok(event)
-        }
-    });
-    let (event, state) = match verified {
-        Err(error) => (None, RecoveryState::Refused(error)),
-        Ok(event) => {
-            let state = match evaluate_recovery(
-                event.clone(),
-                point,
-                inputs.now,
-                &vetoes.device,
-                &vetoes.recovery,
-                inputs.device_set,
-            ) {
-                Ok(RecoveryDecision::WindowOpen(event)) => RecoveryState::WindowOpen {
-                    until: event.window_ends(),
-                },
-                Ok(RecoveryDecision::Vetoed) => RecoveryState::Vetoed,
-                Ok(RecoveryDecision::Applied(event)) => RecoveryState::Applied {
-                    at: event.window_ends(),
-                },
-                Err(error) => RecoveryState::Refused(error),
-            };
-            (Some(event), state)
-        }
+    );
+    let objected = |event: &RecoveryEvent| {
+        objection_to(
+            event,
+            point,
+            inputs.now,
+            &vetoes.device,
+            &vetoes.recovery,
+            inputs.device_set,
+        )
+    };
+    let (event, objected, state) = match verified {
+        Err(error) => (None, None, RecoveryState::Refused(error)),
+        Ok(event) => match objected(&event) {
+            Err(error) => (Some(event), None, RecoveryState::Refused(error)),
+            Ok(objected) => {
+                let state = match decided(event.clone(), inputs.now, objected.is_some()) {
+                    RecoveryDecision::WindowOpen(event) => RecoveryState::WindowOpen {
+                        until: event.window_ends(),
+                    },
+                    RecoveryDecision::Vetoed => RecoveryState::Vetoed,
+                    RecoveryDecision::Applied(event) => RecoveryState::Applied {
+                        at: event.window_ends(),
+                    },
+                };
+                (Some(event), objected, state)
+            }
+        },
     };
     // Keys that another than the recovery signer named are left out, and the recovery still opens
     // its window: the broker cannot tell, and a refusal would leave the device without one.
@@ -1971,9 +1989,6 @@ fn recovery_record(
                     .is_some_and(|signer| controllers.named_by(&signer).is_ok())
         })
         .map(|controllers| controllers.named.statement.set.clone());
-    let objected = event
-        .as_ref()
-        .and_then(|event| objection(event, point, inputs, vetoes));
     RecoveryRecord {
         announcement: announcement.clone(),
         position: point.position,
@@ -1982,67 +1997,6 @@ fn recovery_record(
         controllers,
         objected,
         state,
-    }
-}
-
-/// The devices that a recovery brought and that somebody objected to, each with the position of the
-/// first objection that counts. From there on neither such a device nor one it let in removes, links or
-/// replaces anything (§4.6). What it changed before stands, and its own new key is no such change.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ContestedDevices(BTreeMap<DeviceId, u64>);
-
-impl ContestedDevices {
-    /// What `owner`'s journal `entries` say about that at `now`, with the devices of `device_set`.
-    pub fn of_journal(
-        entries: &[JournaledIdentity],
-        owner: PrincipalId,
-        device_set: &DeviceSet,
-        root: Option<&OrgRoot>,
-        window: DurationMs,
-        now: Timestamp,
-    ) -> Result<Self, IdentityError> {
-        let mut contested = Self::default();
-        for record in replay_recoveries(entries, owner, device_set, root, window, now)? {
-            let recovered = &record.announcement.statement;
-            if recovered.kind == RecoveryEventKind::RecoveredWithRecoveryKey
-                && let (Some(device), Some(objected)) = (recovered.device, record.objected)
-            {
-                contested.add(device, objected.position);
-            }
-        }
-        Ok(contested)
-    }
-
-    /// Take on what `other` knows, and return the earliest position of what was not known here yet.
-    pub fn merge(&mut self, other: Self) -> Option<u64> {
-        let new = other.0.into_iter();
-        new.filter(|(device, since)| self.add(*device, *since))
-            .map(|(_, since)| since)
-            .min()
-    }
-
-    fn add(&mut self, device: DeviceId, since: u64) -> bool {
-        let earlier = self.0.get(&device).is_none_or(|known| since < *known);
-        if earlier {
-            self.0.insert(device, since);
-        }
-        earlier
-    }
-
-    /// Whether there is none.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Whether `change` counts for nothing at `position` of the journal, where `device_set` holds the
-    /// devices that count there.
-    pub fn void(&self, change: &DeviceSetChange, position: u64, device_set: &DeviceSet) -> bool {
-        change
-            .decided_with()
-            .and_then(|signer| device_set.device_with(signer))
-            .and_then(|device| device_set.recovered_through(device))
-            .and_then(|through| self.0.get(&through))
-            .is_some_and(|since| *since < position)
     }
 }
 
@@ -2069,53 +2023,6 @@ fn in_effect(
         return Err(IdentityError::Invalid("identity journal order"));
     }
     Ok(ordered)
-}
-
-/// `device_set` read against its principal's journal `ordered`: each key rotation and removal
-/// in force for what the journal holds after it, never from the time its signer put in it
-/// (§4.11), and one the journal does not hold in force at no point of it. An announcement, a
-/// veto or a revocation is thereby checked against the keys and members the set had at its own
-/// journal position, so a change journaled after it, whatever time it claims or shares with it,
-/// never decides it, and one journaled before it always does.
-fn sequenced_device_set(device_set: &DeviceSet, ordered: &[&JournaledIdentity]) -> DeviceSet {
-    let mut sequenced = std::collections::BTreeMap::new();
-    for entry in device_set.entries() {
-        let journaled = ordered.iter().find_map(|journaled| match &journaled.event {
-            IdentityEvent::Record(IdentityRecord::DeviceSet(change))
-                if change.journals(&entry.kind) =>
-            {
-                Some(journaled.position)
-            }
-            IdentityEvent::Record(IdentityRecord::Settlement(settlement))
-                if settlement
-                    .changes()
-                    .iter()
-                    .any(|change| change.journals(&entry.kind)) =>
-            {
-                Some(journaled.position)
-            }
-            // The announcement of a recovery admits its device and changes the code (§4.6).
-            IdentityEvent::Record(IdentityRecord::Recovery {
-                certificate: Some(certificate),
-                code: Some(code),
-                ..
-            }) if match &entry.kind {
-                DeviceSetEntryKind::Certificate(held) => held == certificate,
-                DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } => {
-                    *recovery == code.rotation
-                }
-                _ => false,
-            } =>
-            {
-                Some(journaled.position)
-            }
-            _ => None,
-        });
-        if let Some(position) = journaled {
-            sequenced.insert(entry.position, position);
-        }
-    }
-    device_set.sequenced_by(sequenced)
 }
 
 /// Every veto in `owner`'s journal, with its sequencing time.
@@ -2182,7 +2089,7 @@ pub fn replay_custody(
         })
     };
     let ordered = in_effect(entries, now)?;
-    let sequenced = sequenced_device_set(device_set, &ordered);
+    let sequenced = JournalIndex::of(ordered.iter().copied()).sequenced(device_set);
     let mut records = CustodyRecords::default();
     for entry in ordered {
         let IdentityEvent::Record(record) = &entry.event else {
@@ -2251,7 +2158,7 @@ pub fn replay_recoveries(
     }
     let ordered = in_effect(entries, now)?;
     let vetoes = vetoes_of(&ordered, owner);
-    let device_set = sequenced_device_set(device_set, &ordered);
+    let device_set = JournalIndex::of(ordered.iter().copied()).sequenced(device_set);
     let inputs = RecoveryInputs {
         device_set: &device_set,
         root,
@@ -2305,11 +2212,12 @@ pub fn replay_identity(
         .collect();
     let ordered = in_effect(entries, now)?;
     let vetoes = vetoes_of(&ordered, cx.owner);
-    let device_set = sequenced_device_set(cx.device_set, &ordered);
+    let device_set = JournalIndex::of(ordered.iter().copied()).sequenced(cx.device_set);
     let cx = &IdentityContext {
         device_set: &device_set,
         ..*cx
     };
+    let code_changes = device_set.code_changes();
     let mut replay = Replay {
         cx,
         now,
@@ -2399,13 +2307,10 @@ pub fn replay_identity(
             )) => {
                 // A void code hands over to none that counts. What says so is the chain's own change where
                 // the journal holds it first: anybody can repeat one later, or invent another.
-                if let Some(change) = cx.device_set.code_change_at(entry.position)
-                    && replay
-                        .void_codes
-                        .iter()
-                        .any(|code| change.verify(code).is_ok())
+                if let Some((code, next)) = code_changes.get(&entry.position)
+                    && replay.void_codes.contains(code)
                 {
-                    replay.void_codes.push(change.statement.new_key);
+                    replay.void_codes.push(*next);
                 }
             }
             IdentityEvent::Record(IdentityRecord::BindingRevocation { proof, revocation }) => {

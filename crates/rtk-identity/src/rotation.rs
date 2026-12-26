@@ -79,9 +79,12 @@ impl DeviceKeyRotation {
             new_key: self.new_key,
             rotated_at: self.rotated_at,
         };
-        self.old_key
-            .verify(DEVICE_KEY_ROTATION, &body, &self.old_signature)
-            .map_err(|_| IdentityError::SignatureInvalid)
+        crate::known::signed(
+            &self.old_key,
+            DEVICE_KEY_ROTATION,
+            &body,
+            &self.old_signature,
+        )
     }
 }
 
