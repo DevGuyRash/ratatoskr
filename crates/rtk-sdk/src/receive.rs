@@ -1964,7 +1964,7 @@ fn process_delivery(
         denial: None,
     };
     if header.statement.sender_device == ctx.inner.device {
-        own_delivery(ctx, &record, &annotation, &header)?;
+        own_delivery(ctx, &record, &annotation, &header, deliver.mls)?;
         return Ok(Processed::Done(quiet));
     }
     if matches!(record.state, SpaceState::Leaving | SpaceState::Removed)
@@ -2100,6 +2100,7 @@ fn own_delivery(
     record: &SpaceRecord,
     annotation: &SignedAnnotation,
     header: &SignedHeader,
+    mls: Vec<u8>,
 ) -> Result<()> {
     // Signed with this device's key then, which a rotation may have replaced since (§4.5).
     if !crate::device_rotation::own_keys(ctx)?
@@ -2111,6 +2112,7 @@ fn own_delivery(
     let id = outbox::OutboxId(header.statement.idempotency_key.0);
     match outbox::load(ctx.tx, id)? {
         Some(entry) if record.state != SpaceState::Rejoining => {
+            let entry = outbox::restore_sequenced(ctx, entry, header, mls)?;
             settle_own(ctx, entry, annotation.clone())?;
         }
         Some(_) => {}

@@ -607,6 +607,48 @@ fn queue_again(ctx: &mut Ctx<'_>, mut entry: OutboxEntry) -> Result<()> {
     store(ctx.tx, &entry)
 }
 
+/// `header` was sequenced although this device had given its place in the chain away: a copy that
+/// left in a bundle arrived after the entry was burned or signed again. What the sequencer took
+/// stands (§8.6), so whatever was signed for that place is sealed again behind it.
+pub(crate) fn restore_sequenced(
+    ctx: &mut Ctx<'_>,
+    entry: OutboxEntry,
+    header: &SignedHeader,
+    mls: Vec<u8>,
+) -> Result<OutboxEntry> {
+    let burned = matches!(entry.state, EntryState::Failed(Outcome::TargetBurned));
+    if !matches!(entry.kind, EntryKind::Message)
+        || !(burned || entry.waits())
+        || matches!(&entry.state, EntryState::Prepared { header: own, .. } if own == header)
+    {
+        return Ok(entry);
+    }
+    let rival = entries(ctx.tx, entry.space)?.into_iter().find(|other| {
+        matches!(&other.state, EntryState::Prepared { header: own, .. }
+            if own.statement.prev_link == header.statement.prev_link)
+    });
+    match rival {
+        Some(rival) if matches!(rival.kind, EntryKind::Commit(_)) => {
+            fail_refused(ctx, rival, Outcome::EpochStale)?;
+        }
+        Some(rival) => queue_again(ctx, rival)?,
+        None => {}
+    }
+    if burned {
+        ctx.tx.put("derived-burn-pending", &entry.id.0, &())?;
+    }
+    let restored = OutboxEntry {
+        state: EntryState::Prepared {
+            header: header.clone(),
+            mls,
+            generation: ctx.next_generation()?,
+        },
+        ..entry
+    };
+    store(ctx.tx, &restored)?;
+    Ok(restored)
+}
+
 /// Whether `payload` says something to the members, as opposed to maintaining the space: who is
 /// in it, what they may do, what they have to stop, the keys and facts that takes, and what they
 /// compare. A space whose verification is stale holds the first and lets the second pass (§7.7),
@@ -1819,10 +1861,13 @@ pub(crate) fn for_release(
     if let Some(outcome) = refusal {
         // A local change of mind cannot invalidate a signed export. Keep
         // the link and withhold the bytes pending an authoritative answer.
-        if !crate::transmission::can_recall(ctx, &entry)? && !ctx.tx.exists(STALE, &entry.id.0)? {
-            if outcome == Outcome::TargetBurned {
-                ctx.tx.put("derived-burn-pending", &entry.id.0, &())?;
-            }
+        // A burned source (§8.8) is final: this entry is never sent again, so
+        // its link would hold up every later send of this device in the space.
+        // If an earlier copy arrives after all, `restore_sequenced` follows it.
+        if outcome != Outcome::TargetBurned
+            && !crate::transmission::can_recall(ctx, &entry)?
+            && !ctx.tx.exists(STALE, &entry.id.0)?
+        {
             return Ok(None);
         }
         unlink_refused(ctx, &entry)?;
