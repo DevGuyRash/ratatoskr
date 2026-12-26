@@ -332,9 +332,6 @@ impl Installation {
     pub fn operator_uid(&self) -> u32 {
         self.operator
     }
-    pub(crate) fn operator_sid(&self) -> &str {
-        &self.receipt.operator
-    }
     /// The account of the custodian that serves `service`.
     pub fn custodian_uid(&self, service: Service) -> Result<u32> {
         self.account(service, &service.custodian_user())

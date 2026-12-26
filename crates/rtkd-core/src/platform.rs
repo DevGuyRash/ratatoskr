@@ -6,7 +6,7 @@ use crate::{
 };
 use rtk_types::{ControllerSeparation, CustodianClass, DelegateClass, EnforcementClass, Outcome};
 use serde::Serialize;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::path::Path;
 
 use rtk_labels::platform;

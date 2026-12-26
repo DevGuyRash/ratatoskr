@@ -1011,8 +1011,7 @@ fn steps(proof: &mut Proof) {
     let taken = taken
         .lines()
         .map(str::trim)
-        .filter(|line| line.starts_with("com.apple."))
-        .next_back()
+        .rfind(|line| line.starts_with("com.apple."))
         .unwrap_or_else(|| panic!("no snapshot: {taken}"));
     let mut keys = Vec::new();
     files(Path::new("/private/var/lib/rtk-custodian"), &mut keys);

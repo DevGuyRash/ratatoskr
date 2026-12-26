@@ -470,6 +470,11 @@ pub(super) fn stop(_root: &Path, services: &BTreeSet<Service>) -> Result<()> {
     Ok(())
 }
 
+/// Stop what is there of `services`, before it is removed. launchd has nothing to disable.
+pub(super) fn retire(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
+    stop(root, services)
+}
+
 /// Start every service: the custodians, which act for nobody yet, and then each service in turn.
 /// One that does not come to serve fails here.
 pub(super) fn start(_root: &Path, services: &BTreeSet<Service>) -> Result<()> {

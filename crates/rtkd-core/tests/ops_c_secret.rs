@@ -1034,7 +1034,10 @@ async fn a_bridge_uses_a_secret_through_a_bound_adapter_alone() {
                 .await;
             assert_eq!(&reported(used), answer, "{destination}");
         }
-        // Its delegate gets no further with the secret than the bridge itself (§12.5).
+    }
+    // Its delegate gets no further with the secret than the bridge itself (§12.5).
+    #[cfg(target_os = "linux")]
+    {
         let delegate = delegate_with(&bridge, up.solo.space, held).await;
         let used = as_delegate(&delegate, "run", &run("https://example.org")).await;
         let used: Reply<RunResult> = serde_json::from_value(used["reply"].clone()).unwrap();

@@ -37,6 +37,7 @@ const MAX_ARGUMENTS: usize = 256;
 const MAX_ARGUMENT: usize = 16 * 1024;
 const POLL: Duration = Duration::from_millis(50);
 /// How long an agent that is told to stop may take before it is killed.
+#[cfg(unix)]
 const GRACE: Duration = Duration::from_secs(5);
 
 /// The operator's command for an activated agent: a program and its arguments, passed to the
