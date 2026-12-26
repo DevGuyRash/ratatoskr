@@ -225,6 +225,7 @@ mod quorum;
 mod reminder;
 pub use reminder::{Reminder, ReminderId};
 pub use security_answers::{CheckedConditions, HeldVisibility};
+mod openings;
 mod outbound;
 mod outbox;
 mod permission;
@@ -328,7 +329,9 @@ pub use effect::{
     ExternalSystem, HttpSystem, LookupAnswer, Shown,
 };
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
-pub use error::{CLOCKS_APART, DATED_AHEAD, NotifyRefused, Result, SdkError, Withheld};
+pub use error::{
+    CLOCKS_APART, ConsentRefused, DATED_AHEAD, NotifyRefused, Result, SdkError, Withheld,
+};
 pub use evidence::EvidenceHead;
 pub use extension::VerifiedRequest;
 pub use facts::{

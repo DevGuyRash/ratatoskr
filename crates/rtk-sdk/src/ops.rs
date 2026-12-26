@@ -814,6 +814,13 @@ pub(crate) fn apply_sequenced(
                     tracing::info!(target: "rtk_sdk", %outcome, "ignored a word on blocks");
                 }
             }
+            // What fits a commitment in the journal fits it whenever it is read.
+            crate::openings::CONTROL if !own => {
+                let heard = crate::openings::receive(ctx, record, sender, bytes);
+                if let Err(outcome) = receive::verdict(heard)? {
+                    tracing::info!(target: "rtk_sdk", %outcome, "ignored a word on consent statements");
+                }
+            }
             // A withdrawal's authority is its release signature and it only ever refuses more,
             // so one read from history applies as a live one does (§23.4).
             crate::withdrawal::CONTROL => {

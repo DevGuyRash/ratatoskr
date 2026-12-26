@@ -608,7 +608,7 @@ fn controller(
     rtk_proto::SignedControllerStatement::sign_ed25519(
         rtk_proto::ControllerStatement {
             principal: f.members[0].principal(),
-            body,
+            body: body.sealed(&mut rand_core::OsRng).unwrap(),
             signed_at: f.members[0].endpoint().now(),
         },
         &signers,
@@ -1060,6 +1060,107 @@ async fn consent_controller_mutations_require_signed_controller_authority() {
     );
     a.close().await;
     b.close().await;
+    f.close().await;
+}
+
+/// Whether `bytes` name `who` anywhere.
+fn names(bytes: &[u8], who: rtk_types::PrincipalId) -> bool {
+    let name = rtk_codec::to_vec(&who).unwrap();
+    bytes.windows(name.len()).any(|part| part == name)
+}
+
+/// §12.9: the manifest stays with the person. Bob is blocked and shares a space with whoever blocked
+/// him. When the controllers lift the block of somebody else, neither the journal that the server
+/// gives him nor what his own program keeps of it says whom they still refuse, or whom they did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blocked_member_does_not_read_in_the_journal_whom_a_person_refuses() {
+    use rtk_proto::{AuthorityEvent, ControllerStatementBody as Body};
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let (alice, bob) = (f.members[0].principal(), f.members[1].principal());
+    let carol = rtk_types::PrincipalId::from_bytes([0xc4; 16]);
+    let refuses = |who| {
+        rtk_proto::ConsentRule::new(
+            rtk_proto::ConsentSubject::Principal(who),
+            rtk_proto::ConsentAction::Mention,
+            rtk_proto::ConsentDecision::Deny,
+            None,
+            rtk_proto::ConsentScope::Global,
+            None,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let held = async || {
+        let endpoint = f.members[0].endpoint();
+        let held = endpoint.consent_manifest(alice).await.unwrap();
+        held.unwrap().statement
+    };
+    let after = |held: rtk_proto::ConsentManifest| rtk_proto::ConsentManifest {
+        base_version: Some(held.version),
+        version: held.version + 1,
+        ..held
+    };
+    let mut blocked = after(held().await);
+    blocked.rules.extend([bob, carol].map(refuses));
+    let endpoint = f.members[0].endpoint();
+    endpoint.narrow_consent(blocked).await.unwrap();
+
+    let mut lifted = after(held().await);
+    lifted.rules.retain(|rule| *rule != refuses(carol));
+    let lift = controller(&f, Body::ConsentReplace(lifted), true);
+    reported(
+        a.call::<ops::ConsentReplace>(&statement(&lift)).await,
+        Outcome::DurablyQueued,
+    );
+    let rules = held().await.rules;
+    assert!(rules.contains(&refuses(bob)) && !rules.contains(&refuses(carol)));
+    // What the controllers change next stands behind it, and members have to follow that.
+    let change = Body::ControllerChange {
+        base_version: 1,
+        change: rtk_proto::ControllerSetChange::SetThresholds {
+            use_threshold: 2,
+            change_threshold: 2,
+        },
+        proposed_at: endpoint.now(),
+    };
+    let change = statement(&controller(&f, change, true));
+    reported(
+        a.call::<ops::ControllerChange>(&change).await,
+        Outcome::DurablyQueued,
+    );
+
+    let reader = f.members[1].sequencer().await.unwrap();
+    let read = rtk_broker::wire::IdentityLogRead {
+        principal: alice,
+        after: 0,
+        authority: None,
+        space: Some(f.space),
+        org: None,
+    };
+    let page: rtk_broker::wire::IdentityLog = reader.request(&read, support::WAIT).await.unwrap();
+    let lifts = |event: &AuthorityEvent| matches!(event, AuthorityEvent::ControllerSetChange(_));
+    assert!(page.entries.iter().any(|entry| lifts(&entry.event)));
+    let served = rtk_codec::to_vec(&page).unwrap();
+    f.members[1]
+        .endpoint()
+        .sync_member_identities(&reader)
+        .await
+        .unwrap();
+    let kept = f.members[1].endpoint().identity_notices_of(alice).await;
+    let kept = kept.unwrap();
+    assert!(kept.iter().any(|notice| lifts(&notice.event)));
+    let read = f.members[1].endpoint().identity_events(alice).await;
+    let set = read.unwrap().controller_set.unwrap();
+    assert_eq!((set.version(), set.use_threshold()), (2, 2));
+    let kept = rtk_codec::to_vec(&kept).unwrap();
+    for (what, bytes) in [("the server", &served), ("his own program", &kept)] {
+        assert!(!names(bytes, bob), "{what} tells Bob that he is blocked");
+        assert!(!names(bytes, carol), "{what} tells Bob of Carol");
+    }
+    a.close().await;
     f.close().await;
 }
 

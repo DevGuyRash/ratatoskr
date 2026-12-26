@@ -5,72 +5,20 @@
 mod common;
 
 use common::broker::JournalPage;
-use common::{Member, Pki, SqliteBroker, WAIT, eventually, introduce, join};
+use common::consent::{
+    blocks, comes_to_refuse, denies, lifting, no_longer_refuses, note_to_self, online, refuses,
+    submits,
+};
+use common::{Member, WAIT, eventually, introduce, join};
 use rtk_crypto::{SeededRng, X25519Secret};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{
-    ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
-    ControlPayload, ControllerStatement, ControllerStatementBody, Payload, PrincipalKind,
-    SignedControllerStatement,
+    ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject, ControlPayload,
+    Payload, PrincipalKind,
 };
-use rtk_sdk::{BackupPlan, BrokerClient, ControllerWrite, JoinDecision, SpaceKind};
-use rtk_types::{DeviceId, DurationMs, PrincipalId, SpaceId};
+use rtk_sdk::{BackupPlan, JoinDecision, SpaceKind};
+use rtk_types::{DeviceId, DurationMs, PrincipalId};
 use std::collections::BTreeSet;
-
-fn rule(subject: ConsentSubject, action: ConsentAction, decision: ConsentDecision) -> ConsentRule {
-    let scope = ConsentScope::Global;
-    ConsentRule::new(
-        subject, action, decision, None, scope, None, false, None, None,
-    )
-    .unwrap()
-}
-
-fn denies(who: PrincipalId) -> [ConsentRule; 2] {
-    [ConsentAction::Contact, ConsentAction::Admission].map(|action| {
-        rule(
-            ConsentSubject::Principal(who),
-            action,
-            ConsentDecision::Deny,
-        )
-    })
-}
-
-async fn manifest(device: &Member) -> ConsentManifest {
-    let held = device.endpoint.consent_manifest(device.principal).await;
-    held.unwrap().unwrap().statement
-}
-
-async fn blocks(device: &Member, who: PrincipalId) {
-    let mut next = manifest(device).await;
-    next.base_version = Some(next.version);
-    next.version += 1;
-    next.rules.extend(denies(who));
-    device.endpoint.narrow_consent(next).await.unwrap();
-}
-
-async fn refuses(device: &Member, who: PrincipalId) -> bool {
-    let held = manifest(device).await;
-    denies(who).iter().all(|rule| held.rules.contains(rule))
-}
-
-async fn comes_to_refuse(device: &Member, who: PrincipalId) {
-    eventually(&device.endpoint, || refuses(device, who)).await;
-}
-
-async fn online(broker: &SqliteBroker, member: &Member) -> BrokerClient {
-    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
-    client.connected(WAIT).await.unwrap();
-    client
-}
-
-/// The note-to-self that `desk` makes and lets `phone` into.
-async fn note_to_self(pki: &Pki, desk: &Member, client: &BrokerClient, phone: &Member) -> SpaceId {
-    let template = pki.template(SpaceTemplate::Solo);
-    let made = desk.endpoint.create_space(template, SpaceKind::Solo).await;
-    let space = made.unwrap();
-    join(pki, desk, client, phone, space).await;
-    space
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_block_holds_on_every_device_of_the_person() {
@@ -180,30 +128,6 @@ struct Block {
     count: u64,
     after: u64,
     lifted: BTreeSet<[u8; 32]>,
-}
-
-/// What the controllers sign at `device` to lift its blocks of `who`, made from what is in force there.
-async fn lifting(device: &Member, who: PrincipalId) -> SignedControllerStatement {
-    let mut next = manifest(device).await;
-    next.base_version = Some(next.version);
-    next.version += 1;
-    next.rules.retain(|rule| !denies(who).contains(rule));
-    let statement = ControllerStatement {
-        principal: device.principal,
-        body: ControllerStatementBody::ConsentReplace(next),
-        signed_at: device.endpoint.now(),
-    };
-    let keys = common::controller_keys(device.principal);
-    SignedControllerStatement::sign_ed25519(statement, &keys.iter().collect::<Vec<_>>()).unwrap()
-}
-
-async fn submits(device: &Member, client: &BrokerClient, signed: SignedControllerStatement) {
-    let written = device.endpoint.submit_controller_statement(client, signed);
-    assert!(matches!(written.await.unwrap(), ControllerWrite::Applied));
-}
-
-async fn no_longer_refuses(device: &Member, who: PrincipalId) {
-    eventually(&device.endpoint, || async { !refuses(device, who).await }).await;
 }
 
 /// §12.9 `consent:loosen`: a block is lifted by the controllers, on every device, and by nothing that

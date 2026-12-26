@@ -5,6 +5,7 @@
 
 pub mod blobs;
 pub mod broker;
+pub mod consent;
 pub mod kt;
 pub mod pg;
 pub mod process;

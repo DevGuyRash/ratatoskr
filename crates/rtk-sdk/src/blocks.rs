@@ -92,18 +92,9 @@ impl Block {
             self.lifted.contains(&record.digest)
                 && record.position > self.after
                 && matches!(record.state, StatementState::Applied { .. })
-                && version(&record.statement.statement.body)
+                && (record.statement.statement.body.next_manifest())
                     .is_some_and(|version| !version.rules.contains(&self.rule))
         })
-    }
-}
-
-/// The version of the manifest a loosening or replacement puts in force.
-fn version(body: &ControllerStatementBody) -> Option<&ConsentManifest> {
-    match body {
-        ControllerStatementBody::ConsentLoosen(version)
-        | ControllerStatementBody::ConsentReplace(version) => Some(version),
-        _ => None,
     }
 }
 
@@ -173,7 +164,7 @@ pub(crate) fn lifts(
     digest: [u8; 32],
     body: &ControllerStatementBody,
 ) -> Result<()> {
-    let Some(next) = version(body) else {
+    let Some(next) = body.next_manifest() else {
         return Ok(());
     };
     let denied = crate::consent_review::denials(ctx)?;

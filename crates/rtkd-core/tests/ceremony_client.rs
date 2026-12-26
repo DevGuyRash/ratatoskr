@@ -299,7 +299,12 @@ async fn a_controller_statement_is_signed_once_the_person_read_it_in_words() {
     let statement: rtk_api::dto::Rce<rtk_proto::SignedControllerStatement> =
         serde_json::from_value(printed[1]["statement"].clone()).unwrap();
     let statement = statement.decode().unwrap();
-    assert_eq!(statement.statement.body, body);
+    assert_eq!(*statement.statement.body.opened(), body);
+    // The controllers signed it sealed: without what says it beside it, it is the same statement.
+    let closed = statement.closed();
+    assert!(rtk_policy::render_statement(&closed.statement).is_err());
+    assert_eq!(closed.digest().unwrap(), statement.digest().unwrap());
+    assert!(!serde_json::to_string(&closed).unwrap().contains("slack"));
     assert_eq!(
         rtk_policy::render_statement(&statement.statement).unwrap(),
         shown,

@@ -613,6 +613,7 @@ impl Endpoint {
             let old = in_force(ctx)?;
             rtk_policy::validate_narrowing(&old, &manifest)?;
             publish_narrowing(ctx, Some(&old), &manifest)?;
+            crate::consent_review::narrows(ctx, &manifest)?;
             crate::identity_bindings::retain_manifest(ctx, &old)?;
             let denied = crate::consent_review::denied_here(ctx, Some(&old), &manifest)?;
             crate::blocks::decided(ctx, &denied)?;
@@ -1922,10 +1923,16 @@ fn in_force(ctx: &Ctx<'_>) -> Result<ConsentManifest> {
 /// was made from another decision than the one in force fails its compare-and-set before it is
 /// journaled (§12.9), and an agent's allowance or opt-in that lasts too long is no version at all.
 pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result<()> {
-    match &statement.statement.body {
+    match statement.statement.body.opened() {
         ControllerStatementBody::ConsentLoosen(manifest)
         | ControllerStatementBody::ConsentReplace(manifest) => {
             crate::consent_review::replacement(ctx, manifest)?;
+        }
+        ControllerStatementBody::ConsentReset { follows, manifest } => {
+            if *follows != crate::identity_journal::last_consent(ctx, ctx.principal()?, None)? {
+                return Err(Outcome::CasConflict.into());
+            }
+            crate::consent_review::starts_anew(ctx, manifest, ctx.now)?;
         }
         ControllerStatementBody::BridgeOptIn { target, expiry, .. } => {
             crate::consent_review::bounded_opt_in(ctx, target, *expiry)?;
@@ -1947,7 +1954,7 @@ pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
 /// effect through the replayed controller set, a role binding through the binding store, and a
 /// reveal through the secret path that verifies its window; none has another local effect.
 pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result<()> {
-    match &statement.statement.body {
+    match statement.statement.body.opened() {
         ControllerStatementBody::ConsentNarrow(manifest) => {
             let old = in_force(ctx)?;
             rtk_policy::validate_narrowing(&old, manifest)?;
@@ -1957,12 +1964,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         ControllerStatementBody::ConsentLoosen(manifest)
         | ControllerStatementBody::ConsentReplace(manifest) => {
             let next = crate::consent_review::replacement(ctx, manifest)?;
-            let next = crate::consent_review::keep_denials(ctx, statement, next)?;
-            if let Some(old) = crate::ops::consent_config(ctx.tx)?.0 {
-                crate::identity_bindings::retain_manifest(ctx, &old)?;
-            }
-            ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)?;
-            crate::consent_review::reviewed(ctx, &next, statement.statement.signed_at)?;
+            put_in_force(ctx, statement, next)?;
         }
         ControllerStatementBody::BridgeOptIn {
             target,
@@ -2004,6 +2006,11 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         ControllerStatementBody::RoleBinding(_) => {
             crate::identity_bindings::install_authorized(ctx, statement)?;
         }
+        // The one is not known here, and the other counts by its place in the journal ([`start_anew`]).
+        ControllerStatementBody::ConsentSealed(_)
+        | ControllerStatementBody::ConsentReset { .. } => {
+            return Err(Outcome::PolicyInputStale.into());
+        }
         ControllerStatementBody::ControllerChange { .. }
         | ControllerStatementBody::Veto { .. }
         | ControllerStatementBody::AskAnswer { .. }
@@ -2012,6 +2019,46 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         | ControllerStatementBody::Reveal { .. } => {}
     }
     Ok(())
+}
+
+/// Put `next` in force as `statement`, with the denials that its controller cannot have seen. What it
+/// replaces is kept, also where that is no version yet: a statement that turns out to be signed with a
+/// compromised key leads back to it (§4.11).
+fn put_in_force(
+    ctx: &Ctx<'_>,
+    statement: &SignedControllerStatement,
+    next: ConsentManifest,
+) -> Result<()> {
+    let next = crate::consent_review::keep_denials(ctx, statement, next)?;
+    crate::identity_bindings::retain_manifest(ctx, &in_force(ctx)?)?;
+    ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)?;
+    crate::consent_review::reviewed(ctx, &next, statement.statement.signed_at)
+}
+
+/// How many versions fit between two that start anew.
+const VERSIONS_AFTER: u32 = 20;
+
+/// Put `manifest` in force, with which `statement`, journaled at `position` at the time `at`, starts
+/// this principal's consent anew (§12.9). Its signer could not name the version before it, and devices
+/// may have counted differently until then. The place in the journal gives them all the same number to
+/// go on from, above any they had.
+pub(crate) fn start_anew(
+    ctx: &Ctx<'_>,
+    statement: &SignedControllerStatement,
+    manifest: &ConsentManifest,
+    position: u64,
+    at: rtk_types::Timestamp,
+) -> Result<()> {
+    crate::consent_review::starts_anew(ctx, manifest, at)?;
+    let held = in_force(ctx)?.version;
+    let next = ConsentManifest {
+        version: position
+            .saturating_mul(1 << VERSIONS_AFTER)
+            .max(held.saturating_add(1)),
+        base_version: Some(held),
+        ..manifest.clone()
+    };
+    put_in_force(ctx, statement, next)
 }
 
 pub(crate) const NARROWING_CONTROL: &str = "rtk-sdk.derivative-narrowing";

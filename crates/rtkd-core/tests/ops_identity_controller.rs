@@ -682,16 +682,24 @@ fn allows_contact(manifest: &rtk_proto::ConsentManifest) -> bool {
     rules.any(|rule| rule.action() == rtk_proto::ConsentAction::Contact)
 }
 
-fn replace_consent(
+/// The event that carries `statement` into the journal.
+fn journaled(statement: &rtk_proto::SignedControllerStatement) -> rtk_proto::AuthorityEvent {
+    rtk_identity::IdentityEvent::Statement(statement.clone())
+        .to_authority()
+        .unwrap()
+}
+
+/// `body` as controllers sign it for the journal.
+fn controller_request(
     daemon: &Clocked,
-    manifest: rtk_proto::ConsentManifest,
+    body: ControllerStatementBody,
     keys: &[&SigningKey],
 ) -> ControllerStatementRequest {
     let statement = rtk_proto::SignedControllerStatement::sign_ed25519(
         rtk_proto::ControllerStatement {
             principal: daemon.runtime.principal(),
             signed_at: daemon.runtime.endpoint().now(),
-            body: ControllerStatementBody::ConsentReplace(manifest),
+            body: body.sealed(&mut rand_core::OsRng).unwrap(),
         },
         keys,
     )
@@ -699,6 +707,18 @@ fn replace_consent(
     ControllerStatementRequest {
         statement: Rce::new(&statement).unwrap(),
     }
+}
+
+fn replace_consent(
+    daemon: &Clocked,
+    manifest: rtk_proto::ConsentManifest,
+    keys: &[&SigningKey],
+) -> ControllerStatementRequest {
+    controller_request(
+        daemon,
+        ControllerStatementBody::ConsentReplace(manifest),
+        keys,
+    )
 }
 
 /// §12.9: what one controller key signed waits out its objection window and then applies, however
@@ -799,7 +819,7 @@ async fn a_consent_replacement_from_elsewhere_keeps_what_this_device_blocked() {
         .client
         .request(
             &rtk_broker::wire::IdentitySubmit {
-                event: rtk_proto::AuthorityEvent::ControllerSetChange(statement),
+                event: journaled(&statement),
                 authority: None,
             },
             REQUEST,
@@ -836,6 +856,379 @@ async fn a_consent_replacement_from_elsewhere_keeps_what_this_device_blocked() {
         "{reason}"
     );
     assert_eq!(consent_of(&daemon).await.rules, lifted.rules);
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+/// §12.9: a consent statement counts once. Anybody who reads the journal can hand it over a second
+/// time with its signatures in another order, which gives it another digest: an opt-in that the
+/// controllers took back since does not return with that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_opt_in_that_was_taken_back_does_not_return_with_a_repeated_statement() {
+    let daemon = Clocked::start().await;
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let lists = rtkd_core::config::ConsentConfig::default();
+    rtkd_core::consent::apply(&daemon.runtime, &daemon.runtime, &lists)
+        .await
+        .unwrap();
+    let both = [&daemon.working, &daemon.recovery];
+    let expiry = daemon
+        .runtime
+        .endpoint()
+        .now()
+        .saturating_add(DurationMs::from_days(20));
+    let opt_in = controller_request(
+        &daemon,
+        ControllerStatementBody::BridgeOptIn {
+            target: rtk_proto::BridgeTarget::Attachment(rtk_types::RegistrationId::from_bytes(
+                [91; 16],
+            )),
+            space: None,
+            expiry,
+        },
+        &both,
+    );
+    reported(
+        a.call::<ops::ConsentBridgeOptIn>(&opt_in).await,
+        Outcome::DurablyQueued,
+    );
+    let opted = consent_of(&daemon).await;
+    let bridged = |manifest: &rtk_proto::ConsentManifest| {
+        manifest.rules.iter().any(|rule| rule.bridge().is_some())
+    };
+    assert!(bridged(&opted));
+    let mut without = opted.clone();
+    without.rules.retain(|rule| rule.bridge().is_none());
+    without.base_version = Some(opted.version);
+    without.version += 1;
+    reported(
+        a.call::<ops::ConsentReplace>(&replace_consent(&daemon, without, &both))
+            .await,
+        Outcome::DurablyQueued,
+    );
+    assert!(!bridged(&consent_of(&daemon).await));
+
+    let mut again = opt_in.statement.decode().unwrap();
+    again.signatures.reverse();
+    let _: rtk_broker::wire::IdentityReceipt = daemon
+        .client
+        .request(
+            &rtk_broker::wire::IdentitySubmit {
+                event: journaled(&again),
+                authority: None,
+            },
+            REQUEST,
+        )
+        .await
+        .unwrap();
+    maintain_clocked(&daemon).await;
+    assert!(
+        !bridged(&consent_of(&daemon).await),
+        "a repeated statement brought the opt-in back"
+    );
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+/// `request` with the signature of the bound key `external` too.
+fn also_signed(
+    request: ControllerStatementRequest,
+    external: &SigningKey,
+) -> ControllerStatementRequest {
+    let mut signed = request.statement.decode().unwrap();
+    let signature = external
+        .sign(
+            rtk_proto::Statement::statement_class(&signed.statement),
+            &*signed.statement.closed(),
+        )
+        .unwrap();
+    signed.signatures.push((
+        external_material(external).id().unwrap(),
+        rtk_proto::ControllerSignature::Ed25519(signature),
+    ));
+    ControllerStatementRequest {
+        statement: Rce::new(&signed).unwrap(),
+    }
+}
+
+/// §12.9: a start anew ends what stands before it in the journal, also a statement that one key signed
+/// and whose time to object is over only afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_anew_ends_a_statement_that_was_still_waiting() {
+    let daemon = Clocked::start().await;
+    daemon.declare_separated().await;
+    daemon.read_feeds().await;
+    let endpoint = daemon.runtime.endpoint();
+    let principal = daemon.runtime.principal();
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let lists = rtkd_core::config::ConsentConfig::default();
+    rtkd_core::consent::apply(&daemon.runtime, &daemon.runtime, &lists)
+        .await
+        .unwrap();
+    let both = [&daemon.working, &daemon.recovery];
+    let external = external_controller(342);
+    let start = endpoint.now();
+    let until = start.saturating_add(DurationMs::from_days(20));
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(
+                principal,
+                &external,
+                &daemon.working,
+                &both,
+                &[],
+                start,
+                until,
+            ),
+        )
+        .await,
+    );
+    add_controller(&a, &daemon, &external, 1).await;
+
+    let first = consent_of(&daemon).await;
+    // An opt-in names no version that it was made from.
+    let opt_in = ControllerStatementBody::BridgeOptIn {
+        target: rtk_proto::BridgeTarget::Attachment(rtk_types::RegistrationId::from_bytes(
+            [92; 16],
+        )),
+        space: None,
+        expiry: until,
+    };
+    let waiting = controller_request(&daemon, opt_in, &[&daemon.working]);
+    proposed(
+        a.call::<ops::ConsentBridgeOptIn>(&waiting).await,
+        Outcome::DurablyQueued,
+    );
+    let follows = endpoint.last_consent_statement().await.unwrap();
+    let body = ControllerStatementBody::ConsentReset {
+        follows,
+        manifest: rtk_proto::ConsentManifest {
+            version: 1,
+            base_version: None,
+            ..first.clone()
+        },
+    };
+    let anew = also_signed(
+        controller_request(&daemon, body, &[&daemon.recovery]),
+        &external,
+    );
+    reported(
+        a.call::<ops::ConsentReplace>(&anew).await,
+        Outcome::DurablyQueued,
+    );
+    let held = consent_of(&daemon).await;
+    assert!(held.version > first.version);
+    daemon.clock.advance(DurationMs::from_hours(73));
+    maintain_clocked(&daemon).await;
+    assert_eq!(consent_of(&daemon).await, held);
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+/// §4.11, §12.9: a start anew that a compromised key signed is undone. What it overtook counts again,
+/// also a statement that no device can read any more. Nothing is more permissive than before, and the
+/// person starts anew again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undone_start_anew_leaves_nothing_wider_and_a_way_on() {
+    let daemon = Clocked::start().await;
+    daemon.declare_separated().await;
+    daemon.read_feeds().await;
+    let endpoint = daemon.runtime.endpoint();
+    let principal = daemon.runtime.principal();
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let lists = rtkd_core::config::ConsentConfig::default();
+    rtkd_core::consent::apply(&daemon.runtime, &daemon.runtime, &lists)
+        .await
+        .unwrap();
+    let both = [&daemon.working, &daemon.recovery];
+    let rule = |action, decision, expires| {
+        rtk_proto::ConsentRule::new(
+            rtk_proto::ConsentSubject::Anyone,
+            action,
+            decision,
+            None,
+            rtk_proto::ConsentScope::Global,
+            expires,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let apply = async |request: &ControllerStatementRequest| {
+        reported(
+            a.call::<ops::ConsentReplace>(request).await,
+            Outcome::DurablyQueued,
+        );
+    };
+    let second = async || {
+        daemon.clock.advance(DurationMs::from_secs(1));
+        daemon.read_feeds().await;
+    };
+    let external = external_controller(341);
+    let start = endpoint.now();
+    let day = start.saturating_add(DurationMs::from_days(1));
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(
+                principal,
+                &external,
+                &daemon.working,
+                &both,
+                &[],
+                start,
+                day,
+            ),
+        )
+        .await,
+    );
+    add_controller(&a, &daemon, &external, 1).await;
+
+    // The controllers block, and one more change of theirs is known to no device any more.
+    let block = rule(
+        rtk_proto::ConsentAction::Secrets,
+        rtk_proto::ConsentDecision::Deny,
+        None,
+    );
+    let next = |held: rtk_proto::ConsentManifest| rtk_proto::ConsentManifest {
+        base_version: Some(held.version),
+        version: held.version + 1,
+        ..held
+    };
+    let mut blocked = next(consent_of(&daemon).await);
+    blocked.rules.push(block.clone());
+    apply(&replace_consent(&daemon, blocked, &both)).await;
+    let unread = replace_consent(&daemon, next(consent_of(&daemon).await), &both);
+    let _: rtk_broker::wire::IdentityReceipt = daemon
+        .client
+        .request(
+            &rtk_broker::wire::IdentitySubmit {
+                event: journaled(&unread.statement.decode().unwrap()),
+                authority: None,
+            },
+            REQUEST,
+        )
+        .await
+        .unwrap();
+    maintain_clocked(&daemon).await;
+    let before = consent_of(&daemon).await;
+    assert!(before.rules.contains(&block));
+
+    // Whoever has the external key starts the rules anew, with everything open.
+    second().await;
+    let since = endpoint.now();
+    second().await;
+    let anew = |follows, rules| ControllerStatementBody::ConsentReset {
+        follows,
+        manifest: rtk_proto::ConsentManifest {
+            principal,
+            version: 1,
+            base_version: None,
+            rules,
+            issued_at: endpoint.now(),
+        },
+    };
+    let wide = rule(
+        rtk_proto::ConsentAction::Observation,
+        rtk_proto::ConsentDecision::Allow,
+        Some(day),
+    );
+    let last = endpoint.last_consent_statement().await.unwrap();
+    let taken = also_signed(
+        controller_request(&daemon, anew(last, vec![wide.clone()]), &[&daemon.working]),
+        &external,
+    );
+    apply(&taken).await;
+    let opened = consent_of(&daemon).await;
+    assert!(opened.rules.contains(&wide) && !opened.rules.contains(&block));
+
+    second().await;
+    revoke_compromised(&a, &daemon, &external, Some(since)).await;
+    daemon.read_feeds().await;
+    maintain_clocked(&daemon).await;
+    let undone = consent_of(&daemon).await;
+    assert!(undone.rules.contains(&block) && !undone.rules.contains(&wide));
+    for rule in &undone.rules {
+        assert!(
+            before.rules.contains(rule),
+            "{rule:?} came with the undoing"
+        );
+    }
+
+    // The way on names the last statement in the journal, which is the one that was undone.
+    let last = endpoint.last_consent_statement().await.unwrap();
+    let taken = taken.statement.decode().unwrap().digest().unwrap();
+    assert_eq!(last, Some(taken));
+    apply(&controller_request(
+        &daemon,
+        anew(last, vec![block.clone()]),
+        &both,
+    ))
+    .await;
+    assert_eq!(consent_of(&daemon).await.rules, vec![block]);
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+/// §12.9: a statement that was vetoed is still the last one in the journal, so a start anew names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_anew_names_the_last_statement_also_when_it_was_vetoed() {
+    let daemon = Clocked::start().await;
+    let endpoint = daemon.runtime.endpoint();
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let lists = rtkd_core::config::ConsentConfig::default();
+    rtkd_core::consent::apply(&daemon.runtime, &daemon.runtime, &lists)
+        .await
+        .unwrap();
+    let first = consent_of(&daemon).await;
+    let change = replace_consent(&daemon, without_contact(&first, 1), &[&daemon.working]);
+    proposed(
+        a.call::<ops::ConsentReplace>(&change).await,
+        Outcome::DurablyQueued,
+    );
+    let digest = change.statement.decode().unwrap().digest().unwrap();
+    let veto = ControllerStatementBody::Veto { change: digest };
+    reported(
+        a.call::<ops::ControllerVeto>(&controller_request(&daemon, veto, &[&daemon.recovery]))
+            .await,
+        Outcome::DurablyQueued,
+    );
+    // A key that signed a change signs no second one before the time to object to the first is over.
+    daemon.clock.advance(DurationMs::from_hours(73));
+    maintain_clocked(&daemon).await;
+    assert_eq!(consent_of(&daemon).await, first);
+    let last = endpoint.last_consent_statement().await.unwrap();
+    assert_eq!(last, Some(digest));
+    let both = [&daemon.working, &daemon.recovery];
+    let anew = |follows| ControllerStatementBody::ConsentReset {
+        follows,
+        manifest: rtk_proto::ConsentManifest {
+            version: 1,
+            base_version: None,
+            rules: Vec::new(),
+            ..first.clone()
+        },
+    };
+    reported(
+        a.call::<ops::ConsentReplace>(&controller_request(&daemon, anew(None), &both))
+            .await,
+        Outcome::CasConflict,
+    );
+    assert_eq!(consent_of(&daemon).await, first);
+    reported(
+        a.call::<ops::ConsentReplace>(&controller_request(&daemon, anew(last), &both))
+            .await,
+        Outcome::DurablyQueued,
+    );
+    assert!(consent_of(&daemon).await.rules.is_empty());
     a.close().await;
     drop(daemon.runtime);
     daemon.broker.shutdown().await;
@@ -2325,7 +2718,9 @@ async fn a_compromised_keys_loosening_is_reverted_and_explained() {
             base_version: Some(old.version),
             rules: [old.rules.clone(), vec![observation.clone()]].concat(),
             ..old.clone()
-        }),
+        })
+        .sealed(&mut rand_core::OsRng)
+        .unwrap(),
         signed_at: endpoint.now(),
     };
     let mut loosen =
@@ -2337,7 +2732,7 @@ async fn a_compromised_keys_loosening_is_reverted_and_explained() {
             external
                 .sign(
                     rtk_proto::Statement::statement_class(&statement),
-                    &statement,
+                    &*statement.closed(),
                 )
                 .unwrap(),
         ),
@@ -2489,7 +2884,9 @@ async fn a_compromised_keys_loosening_is_reverted_and_explained() {
             version: old.version + 1,
             base_version: Some(old.version),
             ..old.clone()
-        }),
+        })
+        .sealed(&mut rand_core::OsRng)
+        .unwrap(),
         signed_at: endpoint.now(),
     };
     let alone = rtk_proto::SignedControllerStatement {
@@ -2499,7 +2896,7 @@ async fn a_compromised_keys_loosening_is_reverted_and_explained() {
                 external
                     .sign(
                         rtk_proto::Statement::statement_class(&statement),
-                        &statement,
+                        &*statement.closed(),
                     )
                     .unwrap(),
             ),
