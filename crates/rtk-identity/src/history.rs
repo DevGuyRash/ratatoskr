@@ -308,27 +308,15 @@ enum Tried {
     Never,
 }
 
-/// After how many changes of the recovery code one that was signed with an unknown code is given up. In
-/// the journal of an honest person none stands before even one that it builds on.
-const CODES_AWAITED: u8 = 16;
-
 /// The entries of a journal that did not count when they were tried, by their index in it.
 #[derive(Default)]
 struct Waiting {
     by: HashMap<Awaits, Vec<usize>>,
     ready: BTreeSet<usize>,
-    codes: HashMap<usize, u8>,
 }
 
 impl Waiting {
     fn put(&mut self, index: usize, awaits: Awaits) {
-        if awaits == Awaits::Code {
-            let codes = self.codes.entry(index).or_default();
-            *codes += 1;
-            if *codes > CODES_AWAITED {
-                return;
-            }
-        }
         self.by.entry(awaits).or_default().push(index);
     }
 
