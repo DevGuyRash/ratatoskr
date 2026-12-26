@@ -3082,6 +3082,23 @@ async fn an_objection_counts_as_soon_as_it_is_heard_of() {
     }
 }
 
+/// The journal did not carry the phone, but its removal is signed by the known first device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_journaled_removal_also_ends_a_device_known_only_from_a_card() {
+    let journal = Journal::new(10_699, |_| Vec::new()).await;
+    let removal = journal.removed(&journal.phone, &journal.key, 20);
+    let pki = &journal.met.pki;
+    journal.met.broker.keep_journal(vec![journaled(
+        pki,
+        1,
+        pki.now(),
+        IdentityRecord::DeviceSet(removal),
+    )]);
+    for _ in 0..2 {
+        assert_eq!(gone(&journal.met.read_by(0).await), [journal.phone.id]);
+    }
+}
+
 /// Alice's journal has a phone, a tablet, and the tablet's removal, signed by a device that the
 /// journal never lets in. Bob was told nothing of that device, Carol was shown it. Both read the whole
 /// journal, in one page and in several.

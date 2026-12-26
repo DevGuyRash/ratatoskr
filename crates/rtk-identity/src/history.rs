@@ -551,7 +551,26 @@ impl<'a> History<'a> {
                     if !known.contains(&certificate.statement.device)
             )
         };
-        let ahead = &journal[from..];
+        let (read, ahead) = journal
+            .split_at_checked(from)
+            .ok_or(IdentityError::Invalid("journal cursor"))?;
+        // A card can supply the missing target of a removal. It cannot supply
+        // the signer's authority to remove another device from the journal.
+        let mut told = told;
+        for entry in read {
+            if let Some(IdentityRecord::DeviceSet(
+                change @ DeviceSetChange::Removed { removal, signer },
+            )) = record_in(entry)
+                && self.set.device(removal.statement.device).is_none()
+                && self.set.active_with(signer).is_some()
+                && !contested.void(change, entry.position, &self.set)
+            {
+                told.push(Told {
+                    change: change.clone(),
+                    follows: None,
+                });
+            }
+        }
         let objects = |entry| record_in(entry).is_some_and(objects);
         let last_objection = ahead.iter().rposition(objects).map(|index| from + index);
         let told = Left::of(told);
