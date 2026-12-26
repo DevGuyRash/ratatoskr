@@ -533,8 +533,17 @@ impl Endpoint {
     }
 
     async fn remove_all_departed(&self, client: &BrokerClient) -> Result<()> {
+        let only = client.successor_space;
         for space in self.spaces().await? {
-            while let Some(device) = self.run(move |ctx| next(ctx, space)).await? {
+            while let Some(device) = self
+                .run(move |ctx| {
+                    if !crate::succession::maintains(ctx.tx, only, space)? {
+                        return Ok(None);
+                    }
+                    next(ctx, space)
+                })
+                .await?
+            {
                 let removed = async {
                     let commit = self.remove_device(space, device).await?;
                     client.wait_accepted(commit, ROUND).await

@@ -1715,10 +1715,14 @@ impl Endpoint {
     /// admission to the introduction that made it. What a call would have done after its commit is
     /// not done here. What is left after [`FINISHING`] waits for the next time.
     pub async fn finish_native_changes(&self, client: &crate::BrokerClient) -> Result<()> {
+        let only = client.successor_space;
         let left = self
-            .run(|ctx| {
+            .run(move |ctx| {
                 let mut left = Vec::new();
                 for record in space::all(ctx.tx)? {
+                    if !crate::succession::maintains(ctx.tx, only, record.space)? {
+                        continue;
+                    }
                     if let Some(id) = pending_native(ctx.tx, record.space)?
                         && !crate::contact::admits_with(ctx, record.space, id)?
                     {
@@ -1739,7 +1743,12 @@ impl Endpoint {
         let finished = left.into_iter().map(async |(space, id)| {
             let id = match id {
                 Some(id) => id,
-                None => match self.run_changed(move |ctx| resume_order(ctx, space)).await {
+                None => match self.run_changed(move |ctx| {
+                    if !crate::succession::maintains(ctx.tx, only, space)? {
+                        return Ok(None);
+                    }
+                    resume_order(ctx, space)
+                }).await {
                     Ok(Some(id)) => id,
                     Ok(None) => return,
                     Err(error) => {

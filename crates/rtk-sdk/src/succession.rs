@@ -411,6 +411,15 @@ impl Endpoint {
     }
 }
 
+/// Maintenance may prepare new work only for an installed route. The
+/// candidate connection exists earlier, while it verifies installation.
+pub(crate) fn maintains(tx: &Tx<'_>, only: Option<SpaceId>, space: SpaceId) -> Result<bool> {
+    Ok(match only {
+        Some(named) if named != space => false,
+        _ => only.is_some() == current(tx, space)?.is_some(),
+    })
+}
+
 /// Fixed for one authenticated connection. A change of tenure ends the session.
 #[derive(Clone, Default)]
 pub(crate) struct Route {
@@ -535,7 +544,10 @@ fn compare_state(
         key_status: rtk_identity::KeyAdmissionStatus::Active,
     })?;
     let confirmed = crate::recovery_evidence::confirmed_generation(ctx.tx)?;
-    if *held != epoch
+    // A Remove may have committed just before the process stopped.
+    // The existing startup decision above rejects any unexplained epoch
+    // gap. Inspections have no queued handshakes and still need equality.
+    if *held > epoch
         || !matches!(
             decision,
             rtk_identity::SafeRejoinDecision::Normal

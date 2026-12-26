@@ -136,7 +136,7 @@ pub(crate) fn heads_at(
 
 /// The authenticator of the group's current epoch.
 pub(crate) fn authenticator(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<[u8; 32]> {
-    let authenticator = crate::endpoint::with_mls(ctx, |p, _| {
+    let authenticator = crate::endpoint::with_space_mls(ctx, space, |p, _| {
         Ok(rtk_mls::Group::from_space(space).epoch_authenticator(p)?)
     })?;
     authenticator

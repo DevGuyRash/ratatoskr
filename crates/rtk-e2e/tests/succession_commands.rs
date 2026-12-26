@@ -478,7 +478,7 @@ async fn two_of_three_administrators_appoint_and_an_ordinary_member_follows() {
     let owner = up(&a, &remote).await;
     let deputy = up(&b, &remote).await;
     let absent = up(&c, &remote).await;
-    up(&d, &remote).await;
+    let ordinary = up(&d, &remote).await;
     let group = group(&a).await;
     let name = group.to_string();
     let space = name.as_str();
@@ -740,6 +740,53 @@ async fn two_of_three_administrators_appoint_and_an_ordinary_member_follows() {
         received[0].text.as_deref(),
         Some("delivered after takeover")
     );
+    // The administrator's daemon dies after queuing the first Remove.
+    // No home server remains. No second request should be necessary.
+    let readers = async || {
+        let question = rtk_api::dto::SecurityQuestion::Readers { space: group };
+        let answer = completed(b.call::<ops::SecurityAnswer>(&question).await);
+        let rtk_labels::TypedAnswer::Confidentiality(read) = answer.answer() else {
+            panic!("readers of the moved space");
+        };
+        (
+            read.epoch,
+            read.roster
+                .iter()
+                .any(|member| member.device == ordinary.device),
+        )
+    };
+    let (epoch, inside) = readers().await;
+    assert!(inside);
+    a.restart_with_failpoints("space.removal.ordered=crash")
+        .await;
+    let target = ordinary.principal.to_string();
+    let crash = async {
+        loop {
+            let _ = a.cli_human(&["space", "remove", space, &target]).await;
+            let process = a.process.as_mut().unwrap();
+            if process.child.try_wait().unwrap().is_some() {
+                let log = String::from_utf8_lossy(&process.stderr()).into_owned();
+                assert!(
+                    log.contains("rtk failpoint space.removal.ordered: crash"),
+                    "{log}"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(90), crash)
+        .await
+        .unwrap();
+    a.restart().await;
+    until(
+        "the replacement finishes the interrupted removal",
+        async || readers().await == (epoch + 1, false),
+    )
+    .await;
+    done(&a, &["send", "--space", space, "--text", "after removal"]).await;
+    receives(&b, "after removal").await;
+    assert_eq!(readers().await, (epoch + 1, false));
 }
 
 /// A real administrator approved an intact tip. Before the operator installs

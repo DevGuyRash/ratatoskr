@@ -4872,7 +4872,7 @@ pub(crate) fn remove_device(
     }
     outbox::prepare_membership(ctx, space, None)?;
     record = load(ctx.tx, space)?;
-    let target_principal = with_mls(ctx, |p, v| {
+    let target_principal = crate::endpoint::with_space_mls(ctx, space, |p, v| {
         let snapshot = Group::from_space(space).info(p, v)?;
         Ok(snapshot
             .members
@@ -4895,7 +4895,7 @@ pub(crate) fn remove_device(
     let header = outbox::commit_header(ctx, &mut record)?;
     let keys = ctx.inner.keys();
     let signer = keys.mls();
-    let commit = with_mls(ctx, |p, v| {
+    let commit = crate::endpoint::with_space_mls(ctx, space, |p, v| {
         Ok(Group::from_space(space).remove_member(p, signer, &header, device, v)?)
     })?;
     let id = outbox::queue_commit(ctx, space, header, commit, CommitPurpose::Remove { device })?;
@@ -5297,7 +5297,7 @@ pub(crate) fn commit_accepted(
     let before: BTreeSet<DeviceId> = roster_before.iter().map(|m| m.device).collect();
     let held_growth = record.membership_generation > record.acknowledged_generation;
     let at = annotation.statement.delivered_at;
-    with_mls(ctx, |p, v| {
+    crate::endpoint::with_space_mls(ctx, space, |p, v| {
         // The consent stood when the commit was sequenced, however late that is learned here.
         let v = rtk_mls::Validation { now: at, ..*v };
         Ok(Group::from_space(space).merge_pending(p, signer, &consents, &v, |_| Ok(()))?)
@@ -5331,7 +5331,9 @@ pub(crate) fn commit_accepted(
                     record.acknowledged_generation = record.membership_generation;
                 }
             }
-            let snapshot = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))?;
+            let snapshot = crate::endpoint::with_space_mls(ctx, space, |p, v| {
+                Ok(Group::from_space(space).info(p, v)?)
+            })?;
             let data = admission_data(ctx.tx, space, consent.statement.key_package_ref, me.device)?;
             crate::governance::arrived(&mut record.policy, *candidate, data.redemption.as_ref());
             for certificate in &snapshot.members {
@@ -5387,11 +5389,15 @@ pub(crate) fn commit_accepted(
         CommitPurpose::Update => {}
         CommitPurpose::Rotate(_) => crate::device_rotation::rotated(ctx.tx, space)?,
     }
-    let actual_group = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.policy))?;
+    let actual_group = crate::endpoint::with_space_mls(ctx, space, |p, v| {
+        Ok(Group::from_space(space).info(p, v)?.policy)
+    })?;
     crate::space_management::commit_applied(ctx, &mut record, me.device, &actual_group)?;
     store(ctx.tx, &record)?;
     if record.state != SpaceState::Removed {
-        let snapshot = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))?;
+        let snapshot = crate::endpoint::with_space_mls(ctx, space, |p, v| {
+            Ok(Group::from_space(space).info(p, v)?)
+        })?;
         let current: BTreeSet<DeviceId> = snapshot.members.iter().map(|m| m.device).collect();
         // A readmitted device is in the group before and after, with another leaf.
         let replaced = match &**purpose {
@@ -5452,7 +5458,9 @@ pub(crate) fn commit_accepted(
 pub(crate) fn commit_refused(ctx: &mut Ctx<'_>, entry: &outbox::OutboxEntry) -> Result<()> {
     let mut record = load(ctx.tx, entry.space)?;
     let space = entry.space;
-    with_mls(ctx, |p, _| Ok(Group::from_space(space).discard_pending(p)?))?;
+    crate::endpoint::with_space_mls(ctx, space, |p, _| {
+        Ok(Group::from_space(space).discard_pending(p)?)
+    })?;
     crate::identity_card::take_held(ctx, entry.id)?;
     record.pending_commit = None;
     if matches!(&entry.kind, outbox::EntryKind::Commit(purpose) if matches!(&**purpose, CommitPurpose::Update))

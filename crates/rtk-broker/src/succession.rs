@@ -291,7 +291,13 @@ impl Proposal {
         let (electorate, _) = plan.quorum(&policy.lock)?.required()?;
         let members: BTreeSet<_> = devices.values().map(|(p, _)| *p).collect();
         let keys: std::collections::HashSet<_> = devices.values().map(|(_, key)| *key).collect();
-        if keys.len() != devices.len() || members.len() != devices.len() {
+        // All devices are bound to the checkpoint. Only a voter could
+        // issue competing ballots from two different devices (§18.4).
+        let voting_devices = devices
+            .values()
+            .filter(|(p, _)| electorate.contains(p))
+            .count();
+        if keys.len() != devices.len() || voting_devices != electorate.len() {
             return Err(denied());
         }
         // An administrator change requires a new plan. Neither the proposer nor

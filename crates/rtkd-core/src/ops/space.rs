@@ -1122,6 +1122,7 @@ async fn remove(
         .await
         .map_err(domain)?
         .policy_generation;
+    rtk_env::failpoint!("space.removal.ordered").map_err(domain)?;
     // Only one commit can be outstanding. The other admissions are durable already.
     let mut refused = None;
     for (device, since) in &members {

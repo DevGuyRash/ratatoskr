@@ -276,6 +276,17 @@ async fn declare(
     Ok(any)
 }
 
+/// Retry unfinished changes before preparing another removal. Each
+/// client covers only its installed spaces, independently of home (§18.4).
+pub(crate) async fn maintain_memberships(endpoint: &Endpoint, client: &BrokerClient) {
+    if let Err(error) = endpoint.finish_native_changes(client).await {
+        tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "unanswered changes of spaces were not looked for");
+    }
+    if let Err(error) = endpoint.remove_departed(client).await {
+        tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "revoked members were not looked for");
+    }
+}
+
 /// [`maintain`] for an endpoint, its sequencer session and the identity-authority key it holds.
 /// A key that does not certify the principal's credential publishes nothing: another org's
 /// identity authority publishes that principal. A rotated device key is taken into use once KT
@@ -288,16 +299,7 @@ pub async fn maintain_with(
     // What people decided about this principal goes first: no space whose broker does not answer
     // holds it up. The spaces follow whatever became of it, since a journal may stay unreadable.
     let published = publish_with(endpoint, client, authority).await;
-    // A change of a space whose answer never came holds up everything else there, the removals below
-    // among it.
-    if let Err(error) = endpoint.finish_native_changes(client).await {
-        tracing::warn!(target: "rtk_service", outcome = %rtk_types::HasOutcome::outcome(&error), "unanswered changes of spaces were not looked for");
-    }
-    // A member that the journals say was revoked leaves the spaces this device may remove it from
-    // (§4.7). What stops that now is tried again next round.
-    if let Err(error) = endpoint.remove_departed(client).await {
-        tracing::warn!(target: "rtk_service", outcome = %rtk_types::HasOutcome::outcome(&error), "revoked members were not looked for");
-    }
+    maintain_memberships(endpoint, client).await;
     let _ = endpoint.finish_device_rotation(client).await;
     // A space whose state only one member has vouched for to this device is asked for a second
     // (PRD §7.7), so a holder that was away or is silent does not leave it unconfirmed.

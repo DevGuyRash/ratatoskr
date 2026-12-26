@@ -228,10 +228,13 @@ fn maintenance(
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tokio::select! {
-                _ = tick.tick() => {}
-                result = changes.changed() => if result.is_err() { break; }
-            }
+            let periodic = tokio::select! {
+                _ = tick.tick() => true,
+                result = changes.changed() => {
+                    if result.is_err() { break; }
+                    false
+                }
+            };
             let Some(client) = worker.upgrade() else {
                 break;
             };
@@ -250,6 +253,9 @@ fn maintenance(
                 && let Err(error) = follow.flush_blob_deletions(client.as_ref(), 32).await
             {
                 tracing::debug!(outcome = %error.outcome(), "attachments of burned messages stay for now");
+            }
+            if periodic && !home && client.connected(std::time::Duration::ZERO).await.is_ok() {
+                crate::identity::maintain_memberships(&follow, &client).await;
             }
             if requests.is_none_or(|settled| settled.elapsed() >= REQUEST_INTERVAL) {
                 requests = Some(tokio::time::Instant::now());

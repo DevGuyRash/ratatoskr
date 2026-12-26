@@ -323,6 +323,7 @@ async fn only_both_members_can_move_the_intact_direct_space() {
     journey(World::new().await, false).await;
     interrupted_posts().await;
     conflict_after_voting().await;
+    interrupted_removal().await;
     for expire_before_transfer in [true, false] {
         temporary_administrator(expire_before_transfer).await;
     }
@@ -357,6 +358,123 @@ async fn name_successor(a: &Seat, space: SpaceId) {
         .publish_managed_policy(&a.client, space)
         .await
         .unwrap();
+}
+
+/// PRD §4.7, §18.4. A nonvoting member has two admissions. The
+/// administrator stops after the first commit, before preparing the second.
+async fn interrupted_removal() {
+    let world = World::new().await;
+    let first = world.start(world.env.seed, None).await.unwrap();
+    let pki = &world.pki;
+    let a = Seat::new(&world.env, pki, &first, 9271).await;
+    let mut desk = sdk::Member::enroll(pki, 9272, rtk_proto::PrincipalKind::Human).await;
+    let phone = desk.link_device(pki, 9273).await;
+    let mut entry = common::kt_entry_of(
+        desk.principal,
+        &desk.facts.credential,
+        &desk
+            .facts
+            .chain
+            .iter()
+            .map(|cert| &cert.certificate)
+            .collect::<Vec<_>>(),
+    );
+    entry
+        .controller_set
+        .clone_from(&desk.facts.credential.statement.controller_set);
+    first
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(desk.principal),
+            entry,
+            pki.now(),
+        )
+        .await
+        .unwrap();
+    sdk::introduce(&desk, &phone).await;
+    let mut other = Vec::new();
+    for member in [desk, phone] {
+        sdk::introduce(&a.member, &member).await;
+        member
+            .endpoint
+            .verify_client_release(
+                sdk::release::trust(),
+                sdk::release::update(3, pki.now(), &[1, 2]),
+                0,
+            )
+            .await
+            .unwrap();
+        let client = BrokerClient::start_bootstrap(
+            member.endpoint.clone(),
+            connector(&world.env, pki, first.local_addr()),
+        );
+        client.connected(sdk::WAIT).await.unwrap();
+        other.push(Seat { member, client });
+    }
+    let e = a.member.endpoint.clone();
+    let space = e
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    e.publish_space(&a.client, space).await.unwrap();
+    for seat in &other {
+        joins(&a, seat, space).await;
+    }
+    name_successor(&a, space).await;
+    let before = e.space_info(space).await.unwrap();
+    assert_eq!(before.devices.len(), 3);
+    for seat in &other {
+        seat.client.stop().await.unwrap();
+    }
+    a.client.stop().await.unwrap();
+    first.shutdown().await;
+    let proposal = world.propose(space, SECOND).await.unwrap();
+    let vote = a.vote(&proposal).await;
+    let decision = Appointment {
+        statement: vote.statement.statement.clone(),
+        votes: vec![vote],
+    };
+    let second = world.start(SECOND, Some(decision.clone())).await.unwrap();
+    e.adopt_succession(proposal, decision, second.installed(space).await.unwrap())
+        .await
+        .unwrap();
+    let home = a.client;
+    let client = BrokerClient::start_successor(
+        e.clone(),
+        connector(&world.env, pki, second.local_addr()),
+        space,
+    );
+    client.connected(sdk::WAIT).await.unwrap();
+    let order = e
+        .order_removal(space, other[0].member.principal, None)
+        .await
+        .unwrap();
+    assert_eq!(order.len(), 2);
+    let id = e.queue_native_removal(space, order[0].0).await.unwrap();
+    e.commit_native_change(&client, id).await.unwrap();
+    assert_eq!(e.space_info(space).await.unwrap().devices.len(), 2);
+    // A wrong connection must not prepare, consume or lock the next order.
+    let before_retry = e.device_state().await.unwrap().statement;
+    e.finish_native_changes(&home).await.unwrap();
+    let after_retry = e.device_state().await.unwrap().statement;
+    assert_eq!(after_retry.generation, before_retry.generation);
+    assert!(e.removal_pending(space, vec![order[1].0]).await.unwrap());
+    e.finish_native_changes(&client).await.unwrap();
+    let after = e.space_info(space).await.unwrap();
+    assert_eq!(after.epoch, before.epoch + 2);
+    assert_eq!(after.devices.len(), 1);
+    assert!(after.devices.contains(&a.member.device));
+    e.finish_native_changes(&client).await.unwrap();
+    assert!(
+        !e.removal_pending(space, order.iter().map(|(device, _)| *device).collect())
+            .await
+            .unwrap()
+    );
+    assert_eq!(e.space_info(space).await.unwrap().epoch, after.epoch);
+    client.close().await;
+    second.shutdown().await;
 }
 
 /// §7.7, §18.4. A second signature at the same position changes no cursor
