@@ -257,7 +257,13 @@ pub(crate) fn apply(
             Effect::Bounded
         }
         crate::space_management::CONTROL => {
-            crate::space_management::apply(ctx, space, &author, bytes)?;
+            crate::space_management::apply(
+                ctx,
+                space,
+                &author,
+                bytes,
+                header.statement.claimed_state_change,
+            )?;
             Effect::Bounded
         }
         crate::join_link::CREATED_CONTROL => {
