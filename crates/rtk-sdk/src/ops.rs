@@ -2897,9 +2897,11 @@ impl Endpoint {
                     thread.unwrap_or(record.main_thread),
                     Payload::DefectReport(report),
                 );
-                compose.wake_targets = owners.clone();
-                compose.wake_targets.remove(&ctx.principal()?);
-                if !compose.wake_targets.is_empty() {
+                // Defects have no request lease. Pick one stable owner other than
+                // the reporter, keeping the full role as the report's audience.
+                let me = ctx.principal()?;
+                if let Some(owner) = owners.iter().find(|owner| **owner != me) {
+                    compose.wake_targets.insert(*owner);
                     compose.wake = if recurring {
                         WakeLevel::Urgent
                     } else {
