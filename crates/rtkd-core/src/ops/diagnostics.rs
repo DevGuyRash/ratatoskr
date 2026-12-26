@@ -499,9 +499,15 @@ async fn explain(
             } = super::webhook::get(context, *id).await?;
             let kind = view.kind;
             let mut stance = view.stance;
-            if let rtk_api::dto::WebhookStance::E2 { outcome_lookup_url, .. } = &mut stance {
+            if let rtk_api::dto::WebhookStance::E2 {
+                outcome_lookup_url, ..
+            } = &mut stance
+            {
                 *outcome_lookup_url = rtk_net::Destination::parse(outcome_lookup_url)
-                    .map_err(domain)?.origin().as_str().to_owned();
+                    .map_err(domain)?
+                    .origin()
+                    .as_str()
+                    .to_owned();
             }
             if let Some(receipt) = &view.last_ping_delivery {
                 deliveries.push(delivered(

@@ -650,8 +650,6 @@ fn evaluate_in(
     effect.retry_horizon = settings.retry_horizon;
     effect.redrive_horizon = settings.redrive_window;
     effect.clock_skew = settings.signature_freshness;
-    effect.durable_external_keys = descriptor.keyed_lookup;
-    effect.external_lookup = descriptor.keyed_lookup;
     let action = Action {
         operation,
         boundary: rtk_policy::Boundary::Dispatch,

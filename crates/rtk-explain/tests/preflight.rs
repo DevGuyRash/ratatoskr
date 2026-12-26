@@ -568,3 +568,46 @@ fn author_withholding_is_reported_without_rejecting_registration() {
     );
     assert_eq!(report.decision, Decision::Allowed);
 }
+
+#[test]
+fn keyed_extension_requires_lookup_evidence_and_retention_beyond_the_deployment_horizon() {
+    let mut a = action();
+    a.operation.op = "test.keyed".into();
+    a.kind = ActionKind::Operation;
+    a.recipients.clear();
+    a.effect.durable_external_keys = false;
+    a.effect.external_lookup = false;
+    let preview = |keyed, days| {
+        let mut s = snapshot();
+        let mut descriptor = OperationDescriptor::new(
+            "test.keyed",
+            "test/1",
+            [],
+            OpClass::Act,
+            EffectClass::E2,
+            E3Stance::AtMostOnce,
+            false,
+            false,
+        )
+        .unwrap();
+        descriptor.external_retention_window = Some(DurationMs::from_days(days));
+        descriptor.keyed_lookup = keyed;
+        s.registry.register(descriptor).unwrap();
+        evaluate(&s, &a)
+    };
+    assert_eq!(
+        preview(false, 30).effect.classification.unwrap().class(),
+        EffectClass::E3
+    );
+    assert_eq!(
+        preview(true, 30).effect.classification.unwrap().class(),
+        EffectClass::E2
+    );
+    // One day each for retry and redrive, plus skew.
+    assert_eq!(
+        preview(true, 2).decision,
+        Decision::Refused(Outcome::BoundViolated {
+            parameter: Param::DedupRetention,
+        })
+    );
+}
