@@ -598,9 +598,9 @@ pub(crate) fn handoff(
     )?;
     #[cfg(feature = "test-support")]
     if let Some(lie) = ctx.tx.get::<FalseState>(FALSIFIED, space.as_bytes())?
-        && lie.without_gaps
+        && let Some(gaps) = lie.gaps
     {
-        (handoff.missed, handoff.hole) = (missed::Missed::default(), None);
+        (handoff.missed, handoff.hole) = (missed::Missed::naming(gaps), None);
     }
     let signed = Signed::sign(handoff, ctx.inner.keys().signing())?;
     // The key is used once: it is bound to this epoch, commit and newcomer.
@@ -959,7 +959,7 @@ fn holders(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<DeviceCertificate>> 
 }
 
 /// A sequenced request for an anchor from `device`. If its admission is settled, it doubts what it was
-/// handed: that changes nothing members agree on, and whoever lacks nothing may answer.
+/// handed: that changes nothing members agree on, and members answer it as they do an open one.
 pub(crate) fn receive_request(ctx: &mut Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<()> {
     let at = ctx.now;
     let Some(mut of) = admission(ctx.tx, space, device)? else {
@@ -1037,26 +1037,24 @@ pub(crate) fn after_item(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         owed |= on_its_way.is_none_or(|epoch| epoch < of.epoch)
             && answers(space, asked, principal, holders.keys(), &sources(&open, of))?;
     }
-    // The word of one that lacks something itself ends nobody's doubt.
-    if missed::stated(ctx.tx, space, *latest)?.is_empty() {
-        for (key, ()) in waiting {
-            let device: [u8; 16] = crate::store::exact(&key[16..], "asking device")?;
-            let device = DeviceId::from_bytes(device);
-            let (Some(member), Some(mut asker)) = (
-                roster.iter().find(|member| member.device == device),
-                ctx.tx.get::<missed::Asker>(ASKERS, &key)?,
-            ) else {
-                continue;
-            };
-            let asked = (Seq(0), asker.times.saturating_sub(1));
-            let theirs = BTreeSet::from([member.principal]);
-            if on_its_way.is_none_or(|epoch| epoch < *latest)
-                && answers(space, asked, principal, holders.keys(), &theirs)?
-            {
-                asker.has_one_more();
-                ctx.tx.put(ASKERS, &key, &asker)?;
-                owed = true;
-            }
+    // One that lacks something says so. Whether its word ends the doubt, the one that asks can tell.
+    for (key, ()) in waiting {
+        let device: [u8; 16] = crate::store::exact(&key[16..], "asking device")?;
+        let device = DeviceId::from_bytes(device);
+        let (Some(member), Some(mut asker)) = (
+            roster.iter().find(|member| member.device == device),
+            ctx.tx.get::<missed::Asker>(ASKERS, &key)?,
+        ) else {
+            continue;
+        };
+        let asked = (Seq(0), asker.times.saturating_sub(1));
+        let theirs = BTreeSet::from([member.principal]);
+        if on_its_way.is_none_or(|epoch| epoch < *latest)
+            && answers(space, asked, principal, holders.keys(), &theirs)?
+        {
+            asker.has_one_more();
+            ctx.tx.put(ASKERS, &key, &asker)?;
+            owed = true;
         }
     }
     if owed {
@@ -1139,9 +1137,9 @@ pub struct FalseState {
     /// Whether the stops in force are left out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub without_stops: bool,
-    /// Whether it does not say what it went on without.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub without_gaps: bool,
+    /// What it says that it went on without, in place of the truth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gaps: Option<BTreeSet<Seq>>,
     /// A speaking policy put in place of the held one.
     #[cfg(feature = "calls")]
     pub speaking: Option<crate::calls::SpeakingPolicy>,

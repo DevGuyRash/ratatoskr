@@ -55,8 +55,8 @@ const BEFORE: &str = "missed-control-before";
 const SEARCH: &str = "missed-control-search";
 /// How often this device was let in again here, and when it last was, by space.
 const RETURNS: &str = "missed-control-returns";
-/// Present from the commit that lets this device in again until its Welcome: whether it may have missed
-/// a stop by then, by space.
+/// Present from the commit that lets this device in again until its Welcome: where that commit is, and
+/// whether this device may have missed a stop by then, by space.
 const BACK: &str = "missed-control-back";
 /// When this device last handed a copy to another, by space, position and device.
 const GIVEN: &str = "missed-control-given";
@@ -65,7 +65,7 @@ const MORE: &str = "missed-control-more";
 /// How another device asked this one for copies, by space and device.
 const ASKERS: &str = "missed-control-askers";
 
-/// How many positions one question names: the oldest.
+/// How many positions one question, anchor or handoff names: the oldest, and in a question holes first.
 pub(crate) const NAMED: usize = 256;
 /// How many copies a device hands to one other within [`PERIOD`]. Whoever got them asks for the next.
 const COPIES: u32 = 32;
@@ -108,8 +108,8 @@ struct Gap {
     /// Whether a holder that lacks nothing stated the same state since: it made no difference to that.
     /// What its sender took back only from itself is not part of the state.
     agreed: bool,
-    /// Whether it is shown that the state of the members differs from this device's by it, and a commit
-    /// overtook it.
+    /// Whether it is shown, or a holder that lacks nothing said, that the state of the members differs
+    /// from this device's by it.
     differs: bool,
 }
 impl Gap {
@@ -238,11 +238,12 @@ pub(crate) fn agreed(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<()> {
 }
 
 /// A holder that lacks nothing stated another state for the start of `epoch` than this device held.
-/// What was missing before that may explain it, and no copy closes that any more.
+/// What was missing before that may explain it. That is one member's word: a copy that still takes
+/// effect ends the gap all the same.
 pub(crate) fn differed(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<()> {
     for (seq, mut gap) in gaps(tx, space)? {
         if gap.epoch < epoch && !gap.agreed && !gap.differs {
-            (gap.differs, gap.overtaken) = (true, true);
+            gap.differs = true;
             tx.put(MISSED, &seq_key(space, seq), &gap)?;
         }
     }
@@ -268,10 +269,11 @@ pub(crate) fn asks_to_return(tx: &Tx<'_>, record: &SpaceRecord, now: Timestamp) 
         false => gap.differs && !gap.agreed,
     }))
 }
-/// The commit that lets this device in again is the next item of `space`, and it stops here.
-pub(crate) fn let_in_again(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+/// The commit at `seq` lets this device in again. It has read everything of `space` before that, and
+/// stops here.
+pub(crate) fn let_in_again(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
     let held = crate::andon::in_doubt(ctx, space)?;
-    ctx.tx.put(BACK, space.as_bytes(), &held)
+    ctx.tx.put(BACK, space.as_bytes(), &(seq, held))
 }
 /// Whether this device's stay in `space` began with such a return, and then whether it may have missed
 /// a stop before that.
@@ -444,6 +446,11 @@ pub(crate) struct Missed {
     more: bool,
 }
 impl Missed {
+    /// What a test makes a device say.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn naming(named: BTreeSet<Seq>) -> Self {
+        Self { named, more: false }
+    }
     pub(crate) fn is_empty(&self) -> bool {
         self.named.is_empty() && !self.more
     }
@@ -490,9 +497,13 @@ pub(crate) fn replace(
     (handed, hole): (&Missed, Option<Seq>),
     back: bool,
 ) -> Result<()> {
-    // One that stopped before anybody let it in cannot tell what it was not told. Any other knows
-    // whether it may lack a stop.
-    let held = ctx.tx.get(BACK, space.as_bytes())?.unwrap_or(true);
+    // Only one that read everything up to `commit` knows whether it may lack a stop. One that stopped
+    // before that cannot tell what it was not told: it takes the Welcome of a later commit, or nobody had
+    // let it in yet.
+    let held = match ctx.tx.get::<(Seq, bool)>(BACK, space.as_bytes())? {
+        Some((seq, held)) if seq == commit => held,
+        _ => true,
+    };
     for of in [MISSED, GIVEN, ASKERS] {
         ctx.tx.delete_prefix(of, space.as_bytes())?;
     }
@@ -575,6 +586,7 @@ pub(crate) fn due(
         // Losing the last witness proves nothing. There is nobody to ask.
         return Ok(None);
     }
+    // Those that may have been a stop go first: nobody can crowd one out with others.
     let mut wanted = BTreeSet::new();
     let mut first = Timestamp::from_millis(u64::MAX);
     for (seq, gap) in &mut gaps {
@@ -596,7 +608,7 @@ pub(crate) fn due(
         if gap.overtaken || !gap.hole && gap.waited(ctx.now) {
             continue;
         }
-        wanted.insert(*seq);
+        wanted.insert((!gap.hole, *seq));
         // Whatever opens for nobody is missed by everybody, and not all have to ask at once.
         let turn = if gap.received && !gap.hole {
             let turn = u64::from(ctx.inner.device.as_bytes()[15]);
@@ -617,7 +629,8 @@ pub(crate) fn due(
     search.asked = search.asked.saturating_add(1);
     search.asked_at = Some(ctx.now);
     ctx.tx.put(SEARCH, space.as_bytes(), &search)?;
-    let lacks = wanted.into_iter().take(NAMED).collect();
+    let lacks = wanted.into_iter().take(NAMED);
+    let lacks = lacks.map(|(_, seq)| seq).collect();
     let body = rtk_codec::to_vec(&Question { lacks })?;
     outbox::queue(ctx, control(record, QUESTION_CONTROL, body)).map(Some)
 }
@@ -763,7 +776,7 @@ pub(crate) fn given(ctx: &mut Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<(
     let Some(mut gap) = ctx.tx.get::<Gap>(MISSED, &key)? else {
         return Ok(());
     };
-    if gap.hole && gap.overtaken || gap.differs || !record.is_operational() {
+    if gap.overtaken && (gap.hole || gap.differs) || !record.is_operational() {
         return Ok(());
     }
     let Some(held) = receive::message(ctx.tx, space, seq)? else {

@@ -2609,9 +2609,9 @@ impl Departure {
     }
 }
 
-/// How many unread stays before the latest a space remembers of one device. A device that is away
-/// signs no consent, and one holds for an hour, so more take somebody who uses one consent over and
-/// over. Then the oldest are kept, and the ones between them and the latest are left out.
+/// How many unread stays before the latest a space remembers of one device. Each of them took a request
+/// of that device's own, and a device that is away makes none. So more take one that asks and never gets
+/// a Welcome. Then the oldest are kept, and the ones between them and the latest are left out.
 const MAX_UNREAD: usize = 64;
 
 /// How many departures a roster names, latest first. The others stand in registers of their own.

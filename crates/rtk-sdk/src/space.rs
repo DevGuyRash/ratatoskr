@@ -3412,6 +3412,19 @@ pub(crate) fn returns(tx: &Tx<'_>, record: &SpaceRecord) -> Result<bool> {
     Ok(record.state == SpaceState::Rejoining || crate::contradiction::only_behind(tx, record)?)
 }
 
+/// Whether this device has to return to the space of `invitation`, and its inviter was a stranger to it
+/// there or is somebody it has something against. Then only its controller's word lets it in. One that
+/// removed it invites it like anybody else.
+fn needs_word(ctx: &mut Ctx<'_>, invitation: &Invitation) -> Result<bool> {
+    let Some(record) = find(ctx.tx, invitation.space)? else {
+        return Ok(false);
+    };
+    Ok(returns(ctx.tx, &record)?
+        && (!knew_member(ctx, &record, invitation.inviter)?
+            || crate::contradiction::concerned(ctx.tx, record.space)?
+                .contains(&invitation.inviter)))
+}
+
 /// The stay of this device in `space` that stopped because it missed a control is over. Nothing is
 /// opened or sent with its state again. What was sequenced since is not read: the leaf of a new stay
 /// opens what follows its own admission.
@@ -3492,7 +3505,7 @@ fn admission_consent_at(
     if let Some(record) = find(ctx.tx, invitation.space)?
         && returns(ctx.tx, &record)?
         && record.group.membership == invitation.group.membership
-        && knew_member(ctx, &record, invitation.inviter)?
+        && !needs_word(ctx, invitation)?
         && !consent_withdrawn(ctx, &record, invitation.inviter)?
     {
         return Ok((rtk_proto::ConsentDecision::Allow, false));
@@ -3564,6 +3577,7 @@ fn admission_consent_at(
         Some(record) => returns(ctx.tx, &record)?,
         None => false,
     };
+    let distrusted = needs_word(ctx, invitation)?;
     let untold = invitation.group.is_transparent()
         && identity.credential.statement.kind == rtk_proto::PrincipalKind::Human
         && !returning;
@@ -3588,6 +3602,7 @@ fn admission_consent_at(
     Ok((
         match result {
             rtk_policy::ConsentResult::Deny { .. } => rtk_proto::ConsentDecision::Deny,
+            _ if distrusted => rtk_proto::ConsentDecision::Ask,
             // The controller accepts an introduction: in a ceremony, or beforehand by signing the
             // rule that allows it (§4.3, F3). No other allowance speaks for the controller.
             rtk_policy::ConsentResult::Allow { .. }
@@ -5046,16 +5061,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     // A retry can leave more than one signed consent for this space. Select only the
     // KeyPackage named by this Welcome, then authenticate it before consuming any key.
     let (decision, _) = admission_consent_at(ctx, &statement, added_at, asked)?;
-    // A space this device is to return to takes a stranger to it, or somebody it has something against,
-    // only on its controller's word. One that removed it invites it like anybody else.
-    let stranger = match &previous {
-        Some(record) if returns(ctx.tx, record)? => {
-            !knew_member(ctx, record, statement.inviter)?
-                || crate::contradiction::concerned(ctx.tx, record.space)?
-                    .contains(&statement.inviter)
-        }
-        _ => false,
-    };
+    let distrusted = needs_word(ctx, &statement)?;
     // The consent had to stand when the commit was sequenced. A device that was away since reads
     // the Welcome later, and is a member all the same.
     let authorized = |pending: &PendingJoin| {
@@ -5063,7 +5069,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
             && pending.consent.statement.inviter_principal == statement.inviter
             && pending.consent.statement.expiry > commit.delivered_at
             && (pending.accepted_in_ceremony
-                || (decision == rtk_proto::ConsentDecision::Allow && !stranger))
+                || (decision == rtk_proto::ConsentDecision::Allow && !distrusted))
     };
     // On Ask the ceremony must cover this exact signed invitation before even
     // the public routing hint is read. Recheck the selected package below.

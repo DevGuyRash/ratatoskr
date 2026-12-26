@@ -1062,6 +1062,19 @@ impl Behind {
         judged(&self.alice, &self.a, group).await;
         alice.sent_ref(text).await.unwrap()
     }
+    /// Bob asks Alice, and she lets him in, but does not hand him the Welcome.
+    async fn lets_him_in_by_hand(&self, id: u8) -> rtk_sdk::PendingAdmission {
+        let request = self
+            .bob
+            .endpoint
+            .rejoin_request(self.group, self.alice.principal);
+        let request = request.await.unwrap();
+        submit(self.b(), id, request.clone()).await.unwrap();
+        let pending = self.alice.endpoint.readmit(request).await.unwrap();
+        self.a.wait_accepted(pending.commit, WAIT).await.unwrap();
+        judged(&self.alice, &self.a, self.group).await;
+        pending
+    }
     async fn close(self) {
         for client in [self.a, self.c, self.d].into_iter().chain(self.b) {
             close_broker_client(client).await;
@@ -1386,4 +1399,50 @@ async fn a_hold_ends_only_when_what_ended_before_the_return_is_known() {
     );
     close_broker_client(a).await;
     close_broker_client(b).await;
+}
+
+/// Alice lets Bob in whenever he asks, and no Welcome reaches him, so he reads none of those stays. The
+/// server remembers the oldest, so many and no more, and the latest. Then he takes a Welcome and is
+/// back. If Alice removed him before that, he only knows that he waits, and his controller can end that.
+/// The Welcome of his last stay tells him that he was removed. His other space goes on all the time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_let_in_more_often_than_a_server_remembers_learns_where_it_stands() {
+    for (seed, removed) in [(7401, false), (7411, true)] {
+        let mut t = behind(seed).await;
+        for id in 1..70 {
+            t.lets_him_in_by_hand(id).await;
+        }
+        let pending = t.lets_him_in_by_hand(70).await;
+        let mut welcome = t.alice.endpoint.welcome(pending).await.unwrap();
+        close_broker_client(t.b.take().unwrap()).await;
+        if removed {
+            let removal = t.alice.endpoint.remove_device(t.group, t.bob.device).await;
+            t.a.wait_accepted(removal.unwrap(), WAIT).await.unwrap();
+        }
+        t.starts_again().await;
+        t.back().await;
+        judged(&t.bob, t.b(), t.other).await;
+        assert_eq!(state(&t.bob, t.group).await, SpaceState::Contradicted);
+        if removed {
+            let asked = t.bob.endpoint.drive_rejoin(t.b()).await;
+            assert_eq!(asked.unwrap_err().outcome(), Outcome::NotFound);
+            assert!(t.bob.endpoint.awaits_return(t.group).await.unwrap());
+        } else {
+            let pending = t.lets_him_in_by_hand(71).await;
+            welcome = t.alice.endpoint.welcome(pending).await.unwrap();
+        }
+        t.bob.endpoint.accept_welcome(welcome).await.unwrap();
+        if removed {
+            eventually(&t.bob.endpoint, || async {
+                state(&t.bob, t.group).await == SpaceState::Removed
+            })
+            .await;
+        } else {
+            judged(&t.bob, t.b(), t.group).await;
+            assert_eq!(state(&t.bob, t.group).await, SpaceState::Active);
+        }
+        assert_eq!(state(&t.bob, t.other).await, SpaceState::Active);
+        judged(&t.bob, t.b(), t.other).await;
+        t.close().await;
+    }
 }
