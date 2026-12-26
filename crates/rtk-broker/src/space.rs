@@ -711,6 +711,32 @@ fn claim_key(request: RequestId) -> rtk_proto::DedupKey {
     state_key("claim", request.as_bytes())
 }
 
+/// Written atomically with a holder's removal. A card signed again with the
+/// same admission key cannot reopen intake (§13.9).
+fn withdrawn_key() -> rtk_proto::DedupKey {
+    state_key("withdrawn-admission-key", &[])
+}
+
+fn suspended(policy: &SpacePolicy, withdrawn: Option<Vec<u8>>) -> BrokerResult<bool> {
+    let Some(bytes) = withdrawn else {
+        return Ok(false);
+    };
+    let old: rtk_crypto::X25519Public = decode(&bytes)?;
+    Ok(policy
+        .card
+        .as_ref()
+        .and_then(|card| card.statement.admission_key.as_ref())
+        .is_none_or(|current| *current == old))
+}
+
+pub(crate) async fn admission_suspended(
+    primary: &impl PrimaryStore,
+    space: SpaceId,
+    policy: &SpacePolicy,
+) -> BrokerResult<bool> {
+    suspended(policy, primary.read_register(space, withdrawn_key()).await?)
+}
+
 fn join_pending_key(request: RequestId) -> rtk_proto::DedupKey {
     state_key("join-pending", request.as_bytes())
 }
@@ -1523,16 +1549,27 @@ where
                         .suppresses(rtk_proto::CardSubject::Space(self.space))
                     && self.closure.is_none()
                 {
-                    self.policy
-                        .card
-                        .as_ref()
-                        .ok_or_else(BrokerError::not_found)
-                        .and_then(|card| {
-                            Ok(Accepted {
-                                seq: None,
-                                data: Some(encode(card)?),
-                            })
-                        })
+                    match admission_suspended(
+                        &self.shared.journals.primary,
+                        self.space,
+                        &self.policy,
+                    )
+                    .await
+                    {
+                        Err(error) => Err(error),
+                        Ok(true) => Err(BrokerError::not_found()),
+                        Ok(false) => self
+                            .policy
+                            .card
+                            .as_ref()
+                            .ok_or_else(BrokerError::not_found)
+                            .and_then(|card| {
+                                Ok(Accepted {
+                                    seq: None,
+                                    data: Some(encode(card)?),
+                                })
+                            }),
+                    }
                 } else {
                     Err(BrokerError::not_found())
                 };
@@ -3873,6 +3910,21 @@ where
                     Some(crate::wire::JournalAdmission::Admitted(Box::new(receipt)));
             }
         }
+        if let Some(public) = self
+            .policy
+            .card
+            .as_ref()
+            .and_then(|card| card.statement.admission_key.as_ref())
+            && removed.difference(&added).any(|device| {
+                self.roster.members.get(device).is_some_and(|member| {
+                    let held = self.rights_of(member.principal);
+                    holds(&held, rights::ADMIT) || holds(&held, rights::INVITE)
+                })
+            })
+        {
+            txn.put(StateTable::Registers, withdrawn_key(), encode(public)?)
+                .await?;
+        }
         txn.put(StateTable::Registers, roster_key(), encode(&roster)?)
             .await?;
         for device in &removed {
@@ -5226,6 +5278,24 @@ where
             if !value.asked_by(&caller) && !value.approved_by(&caller) {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
+            if value.asked_by(&caller)
+                && value.phase == JoinPhase::AwaitApproval
+                && value.sealed.is_empty()
+                && !value.readmission
+                && rtk_links::tickets::reservation_ended(
+                    &self.shared.journals.primary,
+                    self.space,
+                    request,
+                    now,
+                )
+                .await
+                .map_err(|error| BrokerError::from_outcome(&error))?
+            {
+                return Ok(Accepted {
+                    seq: None,
+                    data: Some(b"ratatoskr.join.declined".to_vec()),
+                });
+            }
             return Ok(Accepted {
                 seq: None,
                 data: value.responses.get(&caller.device).cloned(),
@@ -5375,7 +5445,12 @@ where
             return Err(BrokerError::refused(Outcome::CasConflict));
         }
         // A device the roster holds is `rejoining`; another device of a member asks like anybody.
-        if (!rejoining && self.policy.join_mode == rtk_proto::JoinMode::InviteOnly)
+        if (!rejoining
+            && (self.policy.join_mode == rtk_proto::JoinMode::InviteOnly
+                || suspended(
+                    &self.policy,
+                    txn.get(StateTable::Registers, withdrawn_key()).await?,
+                )?))
             || !if rejoining {
                 self.shared.limiter.allow_identity(
                     "readmission",

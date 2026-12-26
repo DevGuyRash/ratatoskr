@@ -790,9 +790,11 @@ pub(crate) struct SpaceRecord {
     pub erasure_pending: bool,
     /// The newest invitation used to admit this device, for its policy.
     pub invitation: Option<Signed<Invitation>>,
-    /// When this endpoint created or joined the space: `rtk dm` reuses the pair's most
-    /// recent direct space.
+    /// Local start of the wait for newcomer state confirmation.
     pub opened_at: Timestamp,
+    /// Sequencer time of the Add that brought the pair together (§6.11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_at: Option<Timestamp>,
     /// The creator's statement of the policy, passed on in every invitation.
     pub policy_statement: Signed<PolicyStatement>,
 }
@@ -1792,7 +1794,9 @@ impl Endpoint {
                     record.state == SpaceState::Active && direct_peer(record, me) == Some(peer)
                 })
                 .collect();
-            open.sort_by_key(|record| (record.opened_at, record.space));
+            // Arrival order differs across devices. Tied and legacy conversations
+            // without a shared timestamp have the same ID ordering everywhere.
+            open.sort_by_key(|record| (record.paired_at, record.space));
             let Some(facts) = facts::load(ctx.tx, peer)? else {
                 return Ok(open.pop().map(|record| record.space));
             };
@@ -2719,6 +2723,7 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
         erasure_pending: false,
         invitation: None,
         opened_at: ctx.now,
+        paired_at: None,
         policy_statement: planned.statement,
     };
     store(ctx.tx, &record)?;
@@ -5151,6 +5156,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         policy_statement: invitation.statement.policy_statement.clone(),
         invitation: Some(invitation),
         opened_at: ctx.now,
+        paired_at: None,
     };
     store(ctx.tx, &record)?;
     crate::let_in::joined(ctx, space, rejoined && !returns)?;

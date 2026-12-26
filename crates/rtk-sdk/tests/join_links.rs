@@ -436,6 +436,27 @@ async fn a_revoked_link_admits_nobody_not_even_who_redeemed_it_before() {
     shutdown(world).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revocation_before_the_first_poll_answers_the_reserved_device() {
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (carol, client) = stranger(&world, 355).await;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+    assert_eq!(status(&carol.endpoint, &seen).await, JoinStatus::Pending);
+    world.client.revoke_link(space, link).await.unwrap();
+    drive(
+        &[(&carol.endpoint, &client)],
+        "revocation without creator polling",
+        || async { status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted },
+    )
+    .await;
+    client.stop().await.ok();
+    bob_client.stop().await.ok();
+    shutdown(world).await;
+}
+
 /// The refusals of §13.6 and §13.8 that concern join links, before anything exists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_join_link_the_policy_does_not_allow_is_refused_before_anything_exists() {
@@ -936,7 +957,7 @@ async fn an_enrollment_whose_use_was_taken_is_finished_whatever_happens() {
                 restate(&world, space, &bob, &["read", "send"]).await;
                 bob_client.enforce_links().await.unwrap();
             }
-            "expired" => drop(clock.advance(DurationMs::from_mins(31))),
+            "expired" => drop(clock.advance(DurationMs::from_days(8))),
             _ => {
                 let alice = &world.alice.endpoint;
                 let removed = alice.remove_device(space, bob.device).await.unwrap();
@@ -1424,5 +1445,42 @@ async fn a_ticket_enrolls_a_machine_whose_clock_is_a_little_off() {
         }
         assert_eq!(installed.unwrap().credential, approval.credential);
     }
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redeemers_card_dated_ahead_waits_for_the_creators_clock() {
+    use rtk_env::{Clock, ManualClock, SystemClock};
+    let start = SystemClock.now();
+    let clock = ManualClock::new(start);
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let world = connect_world(pki, alice).await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    clock.advance(DurationMs::from_secs(10));
+    let (carol, client) = stranger(&world, 359).await;
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+    let alice = &world.alice.endpoint;
+    clock.set(start);
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    assert!(alice.link_redeemers(link).await.unwrap().is_empty());
+    clock.advance(DurationMs::from_secs(11));
+    drive(
+        &[(alice, &world.client)],
+        "same reservation reaches approval",
+        || async {
+            alice
+                .link_redeemers(link)
+                .await
+                .unwrap()
+                .iter()
+                .any(|held| held.request == seen.request)
+        },
+    )
+    .await;
+    client.stop().await.ok();
+    bob_client.stop().await.ok();
     shutdown(world).await;
 }

@@ -1560,3 +1560,77 @@ async fn a_new_ask_requires_a_ceremony_before_parsing_the_welcome() {
     assert!(!bob.endpoint.spaces().await.unwrap().contains(&space));
     a.close().await;
 }
+
+/// Both parties propose before either receives the other's invitation. They take
+/// their Welcomes after both commits, in the opposite order to the commits (§6.11).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crossed_direct_opens_converge_despite_late_welcomes() {
+    use rtk_env::{Clock, ManualClock, SystemClock};
+    use rtk_types::DurationMs;
+    for tie in [false, true] {
+        let clock = ManualClock::new(SystemClock.now());
+        let pki = Pki::new(std::sync::Arc::new(clock.clone()));
+        let broker = pki.sqlite_broker();
+        let alice = Member::enroll(&pki, 9841, PrincipalKind::Human).await;
+        let bob = Member::enroll(&pki, 9842, PrincipalKind::Human).await;
+        introduce(&alice, &bob).await;
+        let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        a.connected(WAIT).await.unwrap();
+        b.connected(WAIT).await.unwrap();
+        let open = async |from: &Member, to: &Member| {
+            from.endpoint
+                .open_direct(
+                    pki.template(SpaceTemplate::Direct),
+                    to.principal,
+                    false,
+                    None,
+                )
+                .await
+                .unwrap()
+        };
+        let DirectSpace::Proposed {
+            space: first,
+            invitation: one,
+        } = open(&alice, &bob).await
+        else {
+            panic!("first proposal")
+        };
+        let DirectSpace::Proposed {
+            space: second,
+            invitation: two,
+        } = open(&bob, &alice).await
+        else {
+            panic!("second proposal")
+        };
+        assert_ne!(first, second);
+        assert!(matches!(
+            bob.endpoint.consider_invitation(*one).await.unwrap(),
+            JoinDecision::Held { .. }
+        ));
+        assert!(matches!(
+            alice.endpoint.consider_invitation(*two).await.unwrap(),
+            JoinDecision::Held { .. }
+        ));
+        let yes_one = common::accept_from_airlock(&bob, first).await;
+        let yes_two = common::accept_from_airlock(&alice, second).await;
+        let pending = alice.endpoint.admit(yes_one).await.unwrap();
+        a.wait_accepted(pending.commit, WAIT).await.unwrap();
+        let delayed = alice.endpoint.welcome(pending).await.unwrap();
+        if !tie {
+            clock.advance(DurationMs::from_secs(1));
+        }
+        complete_direct(&pki, &bob, &b, &alice, second, yes_two).await;
+        clock.advance(DurationMs::from_secs(2));
+        bob.endpoint.accept_welcome(delayed).await.unwrap();
+        let expected = if tie { first.max(second) } else { second };
+        for (from, to) in [(&alice, &bob), (&bob, &alice)] {
+            assert_eq!(open(from, to).await, DirectSpace::Existing(expected));
+            for id in [first, second] {
+                assert_eq!(from.endpoint.space_info(id).await.unwrap().members.len(), 2);
+            }
+        }
+        a.close().await;
+        b.close().await;
+    }
+}

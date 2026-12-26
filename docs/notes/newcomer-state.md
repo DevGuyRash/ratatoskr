@@ -4,7 +4,7 @@ Owner: `crates/rtk-sdk/src/newcomer.rs`. Requirements: PRD §7.7 (verification s
 
 ## The problem
 
-The members of a space hold state that is a function of its sequenced log: the policy bundle with its authority snapshots, named roles, grants, revocations and issuer keys; policy changes waiting for their group commit; the andons in force; the bridges attached to it; and, in a space that requires `call.sframe`, the call and the speaking policy. A device admitted later cannot read that log. It must be told the state, and whoever tells it can lie.
+The members of a space hold state that is a function of its sequenced log: the policy bundle with its authority snapshots, named roles, grants, revocations and issuer keys; policy changes waiting for their group commit; the andons in force; the bridges attached to it, the time a direct pair first came together, and, in a space that requires `call.sframe`, the call and the speaking policy. A device admitted later cannot read that log. It must be told the state, and whoever tells it can lie.
 
 Three requirements pull against each other: the newcomer ends with the members' state although its committer is honest, slow or gone; it is never refused its work for good while it waits; and no single member can make it hold something else. With history `none` nobody can prove the past to it. Two things can be had: it can compare the word of one holder with that of another, and it can always say how sure it is.
 
