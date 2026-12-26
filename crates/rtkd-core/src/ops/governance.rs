@@ -526,7 +526,15 @@ pub(super) async fn dispatch(
                                 .endpoint()
                                 .mention_pull_allowances()
                                 .await
-                                .map_err(domain)?,
+                                .map_err(domain)?
+                                .into_iter()
+                                .map(|pull| rtk_api::dto::MentionPullAllowance {
+                                    space: pull.space,
+                                    sender: pull.sender,
+                                    device: pull.device,
+                                    expiry: pull.expiry,
+                                })
+                                .collect(),
                         )
                     } else {
                         None

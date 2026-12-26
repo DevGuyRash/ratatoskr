@@ -358,15 +358,25 @@ fn pull_expiry(
         .max(decision.map(|(expires, _)| expires));
     Ok(ends.filter(|ends| now < *ends))
 }
+
+/// A live permission for one sender's mentions to reach this device in one space (§12.9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MentionPullAllowance {
+    pub space: SpaceId,
+    pub sender: PrincipalId,
+    pub device: rtk_types::DeviceId,
+    pub expiry: rtk_types::Timestamp,
+}
+
 impl Endpoint {
     /// The live pull permissions of this device, for the owner's inventory (§12.9).
-    pub async fn mention_pull_allowances(&self) -> Result<Vec<rtk_api::dto::MentionPullAllowance>> {
+    pub async fn mention_pull_allowances(&self) -> Result<Vec<MentionPullAllowance>> {
         self.run(|ctx| {
             let mut pulls = Vec::new();
             for (key, _) in ctx.tx.scan::<bool>(PULL, &[])? {
                 if let Some(expiry) = pull_expiry(ctx.tx, ctx.now, &key)? {
                     let (space, sender) = rtk_codec::from_slice(&key)?;
-                    pulls.push(rtk_api::dto::MentionPullAllowance {
+                    pulls.push(MentionPullAllowance {
                         space,
                         sender,
                         device: ctx.inner.device,
