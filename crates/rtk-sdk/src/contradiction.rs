@@ -533,10 +533,7 @@ impl Endpoint {
                 }
             }
             Ok(Trouble {
-                disputed_with: match contradiction {
-                    Some(_) => concerned(ctx.tx, space)?,
-                    None => BTreeSet::new(),
-                },
+                disputed_with: concerned(ctx.tx, space)?,
                 contradiction,
                 regressions,
                 evidence_gaps,

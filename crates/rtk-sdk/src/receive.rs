@@ -2141,6 +2141,8 @@ fn own_delivery(
         .iter()
         .any(|key| header.verify(key).is_ok())
     {
+        // What stands there is not this device's. It may be anything ([`unread`]).
+        ctx.unjudged.set(true);
         return Err(Outcome::SignatureInvalid.into());
     }
     let id = outbox::OutboxId(header.statement.idempotency_key.0);
@@ -2603,8 +2605,7 @@ fn foreign_delivery(
                         &group.info(p, v)?.members,
                         &summary,
                     )?;
-                    if record.state == SpaceState::Active
-                        && space::readmits(&summary, inner.device)
+                    if record.state == SpaceState::Active && space::readmits(&summary, inner.device)
                     {
                         return Ok(Decrypted::Readmitted);
                     }

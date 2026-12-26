@@ -136,8 +136,7 @@ pub(crate) fn held_with(ctx: &crate::endpoint::Ctx<'_>, partner: &Partner) -> Re
     let mut held = Vec::new();
     for record in space::all(ctx.tx)? {
         if record.state != SpaceState::Removed
-            && (ctx.tx.exists(PARTNER_HELD, record.space.as_bytes())?
-                || asks(ctx, &record)?)
+            && (ctx.tx.exists(PARTNER_HELD, record.space.as_bytes())? || asks(ctx, &record)?)
             && crate::sequencer::partner(ctx.tx, record.space)?.as_ref() == Some(partner)
         {
             held.push(record.space);
@@ -149,8 +148,7 @@ pub(crate) fn held_with(ctx: &crate::endpoint::Ctx<'_>, partner: &Partner) -> Re
 /// Whether this device asks to be let into `record`'s space with a fresh leaf: it stopped until then, or
 /// it goes on there and is behind.
 fn asks(ctx: &crate::endpoint::Ctx<'_>, record: &space::SpaceRecord) -> Result<bool> {
-    Ok(space::returns(ctx.tx, record)?
-        || crate::missed::asks_to_return(ctx.tx, record, ctx.now)?)
+    Ok(space::returns(ctx.tx, record)? || crate::missed::asks_to_return(ctx.tx, record, ctx.now)?)
 }
 
 /// Hold every space of a partner's broker until its resynchronization, after a start or a restore.

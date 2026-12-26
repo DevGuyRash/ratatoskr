@@ -3855,6 +3855,17 @@ async fn garbage_and_a_false_word_lift_no_stop() {
         m.wait_accepted(word, WAIT).await.unwrap();
         t.caught_up(&[&t.alice, &t.bob]).await;
         let both = [&t.alice, &t.bob];
+        // What `member` hears when it begins a step of a workflow that does not exist.
+        let begins = async |member: &Member| {
+            let step = rtk_delivery::CoordinationCommand::BeginStep {
+                workflow: rtk_types::RequestId::from_bytes([91; 16]),
+                request: rtk_types::RequestId::from_bytes([92; 16]),
+                generation: Generation(1),
+                resume: false,
+            };
+            let begun = member.endpoint.coordinate(t.space, step).await;
+            begun.unwrap_err().outcome()
+        };
         for member in both {
             assert!(!t.is_confirmed(member).await);
             member.endpoint.request_state_confirmations().await.unwrap();
@@ -3872,6 +3883,7 @@ async fn garbage_and_a_false_word_lift_no_stop() {
                 assert_eq!(t.state(member).await, SpaceState::Active);
                 assert!(member.endpoint.andons(t.space).await.unwrap().is_empty());
                 assert!(t.held(member).await);
+                assert_eq!(begins(member).await, Outcome::PolicyDenied);
             }
             // Whoever may end a stop says so in the log.
             let control = AndonControl::StopExecution;
@@ -3882,6 +3894,7 @@ async fn garbage_and_a_false_word_lift_no_stop() {
             t.a.wait_accepted(lift.await.unwrap(), WAIT).await.unwrap();
             for member in both {
                 t.released(member).await;
+                assert_eq!(begins(member).await, Outcome::NotFound);
             }
         }
         t.close(vec![m]).await;
@@ -4488,15 +4501,28 @@ impl Team {
     async fn released(&self, member: &Member) {
         eventually(&member.endpoint, || async { !self.held(member).await }).await;
     }
+    /// The members see each other's devices and the revocations as they are now.
+    async fn sees_what_is_current(&self, members: &[&Member]) {
+        self.heard_the_feeds(members).await;
+        for subject in members {
+            let mut facts = subject.facts.clone();
+            let certificate = facts.chain.last().unwrap().certificate.statement.clone();
+            facts.kt.push(self.pki.kt(certificate));
+            for member in members {
+                let recorded = member.endpoint.record_principal(facts.clone());
+                recorded.await.unwrap();
+            }
+        }
+    }
     /// Each writes to the space, and everybody reads it.
     async fn people_go_on(&self, members: &[(&Member, &BrokerClient)]) {
         for (member, client) in members {
             assert_eq!(self.state(member).await, SpaceState::Active);
+            common::confirm_growth(member, self.space).await;
             let thread = member.endpoint.space_info(self.space).await.unwrap();
-            let said =
-                member
-                    .endpoint
-                    .send_text(self.space, thread.main_thread, "going on".into());
+            let said = member
+                .endpoint
+                .send_text(self.space, thread.main_thread, "going on".into());
             let said = said.await.unwrap();
             client.wait_accepted(said, WAIT).await.unwrap();
             let said = member.endpoint.sent_ref(said).await.unwrap();
@@ -4598,7 +4624,7 @@ async fn unreadable_from_mallory(
     seed: u64,
     names: &[&str],
 ) -> (Arc<ManualClock>, Team, Member, BrokerClient) {
-    let clock = clock_at(0);
+    let clock = clock_at(-60 * 60 * 1000);
     let mut t = team_on(Pki::new(clock.clone()), seed).await;
     let (mallory, m) = person(&t, seed + 3, &[&t.alice, &t.bob]).await;
     t.admit(&mallory).await;
@@ -4610,6 +4636,9 @@ async fn unreadable_from_mallory(
     )
     .await;
     t.caught_up(&[&t.alice, &t.bob, &mallory]).await;
+    for member in [&t.alice, &t.bob] {
+        common::confirm_growth(member, t.space).await;
+    }
     t.away().await;
     let spare = t.alice_away(seed + 5).await;
     let body = (AndonScope::Space, AndonControl::StopExecution, true);
@@ -4698,7 +4727,7 @@ async fn a_forged_header_leaves_the_space_to_its_people() {
     assert_eq!(refused.unwrap_err().outcome(), Outcome::PolicyInputStale);
 
     clock.advance(DurationMs::from_days(8));
-    t.heard_the_feeds(&both).await;
+    t.sees_what_is_current(&both).await;
     t.people_go_on(&[(&t.alice, &t.a), (&t.bob, t.b.as_ref().unwrap())])
         .await;
     let removal = t.alice.endpoint.remove_device(t.space, t.bob.device).await;
@@ -4741,7 +4770,7 @@ async fn ten_unreadable_controls_do_not_cause_ten_returns() {
         t.back().await;
         t.caught_up(&[&t.alice, &t.bob, &mallory]).await;
         assert!(t.held(&t.bob).await);
-        t.heard_the_feeds(&[&t.alice, &t.bob, &mallory]).await;
+        t.sees_what_is_current(&[&t.alice, &t.bob, &mallory]).await;
         let asked = t.bob.endpoint.rejoin_request(t.space, mallory.principal);
         match asked.await {
             Ok(_) => {
@@ -4763,6 +4792,8 @@ async fn ten_unreadable_controls_do_not_cause_ten_returns() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_later_question_takes_back_nothing_that_was_said_before() {
     let (_clock, mut t, mallory, m) = unreadable_from_mallory(10_711, &["andon"]).await;
+    // It hands nobody a copy.
+    m.close().await;
     t.ask(&[(&t.alice, &t.a), (&t.bob, t.b.as_ref().unwrap())])
         .await;
     t.caught_up(&[&t.alice, &t.bob]).await;
@@ -4791,7 +4822,7 @@ async fn a_later_question_takes_back_nothing_that_was_said_before() {
     let alice = &t.alice.endpoint;
     alice.request_state_confirmations().await.unwrap();
     assert_eq!(t.state(&t.alice).await, SpaceState::Active);
-    t.close(vec![m]).await;
+    t.close(vec![]).await;
 }
 
 /// The committer lies in the handoff, and went without a control that changed nothing: the host kept a
@@ -4850,51 +4881,72 @@ async fn a_gap_that_made_no_difference_is_forgotten() {
     t.close(vec![c]).await;
 }
 
-/// Carol could not judge a commit of Alice's (the host kept what it rests on), and nobody returns by
-/// themselves through a member whose commit was rejected (§4.3, §7.7). She comes back through Bob, and
-/// what she has against Alice stays until somebody else says that Bob's state is the members'.
+/// The host kept Bob's role from Carol, so she rejects the commit with which he admits Dave. Nobody
+/// returns by themselves through a member whose commit was rejected (§4.3, §7.7). She comes back
+/// through Alice, and what she has against Bob stays until somebody else than those two says that
+/// Alice's state is the members'.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nobody_returns_through_whoever_made_a_rejected_commit() {
-    let t = team(10_781).await;
-    let (carol, c) = carol_of(&t, 10_783).await;
-    t.admit(&carol).await;
-    t.confirmed(&carol).await;
-    let hire = write("hire", 0, &["invite"], &[t.bob.principal]);
-    t.role(RoleMutation::Create, hire, &[&t.alice, &t.bob, &carol])
-        .await;
-    t.caught_up(&[&t.alice, &t.bob, &carol]).await;
-    c.close().await;
-    let (dave, d) = person(&t, 10_784, &[&t.alice, &t.bob, &carol]).await;
-    let from = t.info_cursor(&carol).await;
-    let added = t.admit(&dave).await;
-    t.confirmed(&dave).await;
-    let before: Vec<_> = (from.0 + 1..added.0).map(Seq).collect();
-    deliver_altered(&t, &carol, &before, withhold).await;
-    assert_eq!(t.state(&carol).await, SpaceState::Contradicted);
-    let alice = BTreeSet::from([t.alice.principal]);
-    let disputed = async || {
-        let trouble = carol.endpoint.trouble(t.space).await.unwrap();
-        trouble.disputed_with
-    };
-    assert_eq!(disputed().await, alice);
-    let refused = carol.endpoint.rejoin_request(t.space, t.alice.principal);
-    assert_eq!(refused.await.unwrap_err().outcome(), Outcome::NotAdmitted);
+    for (seed, by_bob) in [(10_781, true), (10_821, false)] {
+        let mut t = team(seed).await;
+        let (carol, c) = carol_of(&t, seed + 2).await;
+        t.admit(&carol).await;
+        t.confirmed(&carol).await;
+        t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+        c.close().await;
+        let from = t.info_cursor(&carol).await;
+        let hire = write("hire", 0, &["invite"], &[t.bob.principal]);
+        t.role(RoleMutation::Create, hire, &[&t.alice, &t.bob])
+            .await;
+        let (dave, d) = person(&t, seed + 3, &[&t.alice, &t.bob, &carol]).await;
+        let b = t.b.as_ref().unwrap();
+        common::confirm_growth(&t.bob, t.space).await;
+        join(&t.pki, &t.bob, b, &dave, t.space).await;
+        t.confirmed(&dave).await;
+        deliver_altered(&t, &carol, &[Seq(from.0 + 1)], withhold).await;
+        t.contradicted(&carol).await;
+        let bob = BTreeSet::from([t.bob.principal]);
+        let space = t.space;
+        let disputed = async || {
+            let trouble = carol.endpoint.trouble(space).await.unwrap();
+            trouble.disputed_with
+        };
+        assert_eq!(disputed().await, bob);
+        let reasons = carol.endpoint.contradictions(t.space).await.unwrap();
+        assert_eq!(reasons, ["missing-control"]);
+        let refused = carol.endpoint.rejoin_request(t.space, t.bob.principal);
+        assert_eq!(refused.await.unwrap_err().outcome(), Outcome::NotAdmitted);
 
-    // Only Alice is there to say anything about the state Bob hands over.
-    d.close().await;
-    common::confirm_growth(&t.bob, t.space).await;
-    let welcome = returning(&t, &carol, (&t.bob, t.b.as_ref().unwrap())).await;
-    carol.endpoint.accept_welcome(welcome).await.unwrap();
-    assert!(t.held(&carol).await);
-    let c = t.connect(&carol).await;
-    t.released(&carol).await;
-    assert_eq!(disputed().await, alice);
-    assert!(!carol.endpoint.contradictions(t.space).await.unwrap().is_empty());
-    t.close(vec![c]).await;
+        t.away().await;
+        d.close().await;
+        t.caught_up(&[&t.alice]).await;
+        common::confirm_growth(&t.alice, t.space).await;
+        let welcome = returning(&t, &carol, (&t.alice, &t.a)).await;
+        carol.endpoint.accept_welcome(welcome).await.unwrap();
+        assert!(t.held(&carol).await);
+        assert_eq!(disputed().await, bob);
+
+        let mut open = vec![t.connect(&carol).await];
+        if by_bob {
+            t.back().await;
+        } else {
+            open.push(t.connect(&dave).await);
+        }
+        t.released(&carol).await;
+        let left = carol.endpoint.contradictions(t.space).await.unwrap();
+        if by_bob {
+            assert_eq!(disputed().await, bob);
+            assert_eq!(left, ["missing-control"]);
+        } else {
+            assert!(left.is_empty());
+            assert!(disputed().await.is_empty());
+        }
+        t.close(open).await;
+    }
 }
 
-/// Mallory may invite. Nobody can read its first control, and its next is a commit that removes Bob,
-/// which it may not. Everybody stops, and nobody goes back into the group it made.
+/// Nobody can read Mallory's first control, and its next is a commit that removes Bob, which it may
+/// not. Everybody stops, and nobody goes back into the group it made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_invalid_commit_behind_an_unreadable_control_leads_nobody_away() {
     let t = team(10_791).await;
@@ -4911,9 +4963,6 @@ async fn an_invalid_commit_behind_an_unreadable_control_leads_nobody_away() {
     let pending = t.alice.endpoint.admit(offer).await.unwrap();
     t.a.wait_accepted(pending.commit, WAIT).await.unwrap();
     mallory.join(&t.pki, &t.alice.endpoint.welcome(pending).await.unwrap());
-    let hire = write("hire", 0, &["invite"], &[mallory.principal]);
-    t.role(RoleMutation::Create, hire, &[&t.alice, &t.bob])
-        .await;
 
     let info = t.alice.endpoint.space_info(t.space).await.unwrap();
     let header = |n: u8, op_class| {
@@ -4971,5 +5020,118 @@ async fn an_invalid_commit_behind_an_unreadable_control_leads_nobody_away() {
         let trouble = member.endpoint.trouble(t.space).await.unwrap();
         assert_eq!(trouble.disputed_with, [mallory.principal].into());
     }
+    t.close(vec![]).await;
+}
+
+/// Bob may stop nobody. Two things he took back never reached Carol's agent: what it may do for a
+/// request of his, and that his words may be quoted. It does not start on that request, and goes on
+/// with everything else (§12.1). What he says about his words later, counts (§12.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_an_ordinary_member_took_back_holds_what_it_gave_before() {
+    let t = team(10_801).await;
+    let agent = Member::enroll(&t.pki, 10_803, PrincipalKind::Agent).await;
+    for member in [&t.alice, &t.bob] {
+        introduce(member, &agent).await;
+    }
+    let c = t.connect(&agent).await;
+    t.admit(&agent).await;
+    t.confirmed(&agent).await;
+    let all = [&t.alice, &t.bob, &agent];
+    t.caught_up(&all).await;
+    for member in all {
+        common::confirm_growth(member, t.space).await;
+    }
+    let thread = agent
+        .endpoint
+        .space_info(t.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let ask = async || {
+        let bob = &t.bob.endpoint;
+        let op = "send".to_owned();
+        let capability = bob.request_capability(t.space, op.clone(), DurationMs::from_mins(30));
+        let spec = rtk_sdk::RequestSpec {
+            space: t.space,
+            thread,
+            op,
+            args: Vec::new(),
+            capability: capability.await.unwrap(),
+            deadline: bob.now().saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: rtk_proto::Audience::ThreadSubscribers,
+            wake: rtk_types::WakeLevel::None,
+            wake_targets: Default::default(),
+        };
+        let (id, request) = bob.request(spec).await.unwrap();
+        t.b.as_ref().unwrap().wait_accepted(id, WAIT).await.unwrap();
+        (bob.sent_ref(id).await.unwrap(), request)
+    };
+    let quotes = async |message| {
+        let excerpt = rtk_proto::Excerpt::Text("said".into());
+        let words = rtk_proto::TextPayload {
+            text: "as you said".into(),
+            supersedes: None,
+        };
+        let mut compose = Compose::new(t.space, thread, Payload::Text(words));
+        compose.reply_to = Some(message);
+        compose.quote = Some(rtk_proto::Quote {
+            excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
+            excerpt,
+        });
+        let sent = agent.endpoint.send(compose).await;
+        sent.map(drop).map_err(|error| error.outcome())
+    };
+    let b = t.b.as_ref().unwrap();
+    let bob = &t.bob.endpoint;
+    let (narrowed, request) = ask().await;
+    let said = bob.send_text(t.space, thread, "said by Bob".into()).await;
+    let said = said.unwrap();
+    b.wait_accepted(said, WAIT).await.unwrap();
+    let said = bob.sent_ref(said).await.unwrap();
+    t.caught_up(&all).await;
+    c.close().await;
+
+    let constraint = rtk_policy::Constraint::NoExternalEffects;
+    let less = bob.add_request_constraints(t.space, request, [constraint].into());
+    let less = b.wait_accepted(less.await.unwrap(), WAIT).await.unwrap();
+    let deny = bob.publish_derivative_consent(t.space, rtk_proto::DerivativeValue::Deny);
+    let deny = b.wait_accepted(deny.await.unwrap(), WAIT).await.unwrap();
+    let (later, _) = ask().await;
+    t.caught_up(&[&t.bob]).await;
+    deliver_altered(&t, &agent, &[less, deny], withhold).await;
+
+    assert!(!t.held(&agent).await);
+    agent.endpoint.dispatch(narrowed).await.unwrap_err();
+    agent.endpoint.dispatch(later).await.unwrap();
+    assert_eq!(quotes(said).await, Err(Outcome::PolicyInputStale));
+
+    let widening = bob.derivative_widening(t.space, rtk_proto::DerivativeValue::WithinSpace);
+    let statement = rtk_proto::ControllerStatement {
+        principal: t.bob.principal,
+        body: widening.await.unwrap(),
+        signed_at: bob.now(),
+    };
+    let keys = common::controller_keys(t.bob.principal);
+    let keys: Vec<_> = keys.iter().collect();
+    let decision = rtk_proto::SignedControllerStatement::sign_ed25519(statement, &keys);
+    let widened = bob.widen_derivative_consent(decision.unwrap()).await;
+    let widened = widened.unwrap();
+    let r = b.wait_accepted(widened, WAIT).await;
+    if r.is_err() {
+        eprintln!("DEBUG {r:?} {:?}", bob.outbox_status(widened).await);
+        let said = bob.send_text(t.space, thread, "later".into()).await;
+        let said = said.unwrap();
+        eprintln!(
+            "DEBUG {:?} {:?}",
+            b.wait_accepted(said, WAIT).await,
+            bob.outbox_status(said).await
+        );
+        panic!();
+    }
+    t.caught_up(&[&t.bob]).await;
+    deliver_altered(&t, &agent, &[], withhold).await;
+    assert_eq!(quotes(said).await, Ok(()));
+    agent.endpoint.dispatch(narrowed).await.unwrap_err();
     t.close(vec![]).await;
 }

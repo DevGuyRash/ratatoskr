@@ -773,8 +773,7 @@ pub(crate) fn receive_anchor(
 /// Whether this device came back to `space` because it was behind, and has no more than the word of
 /// the member that let it in for the state it holds.
 pub(crate) fn returned_unconfirmed(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
-    Ok(missed::came_back(ctx.tx, space)?
-        && admission(ctx.tx, space, ctx.inner.device)?.is_some())
+    Ok(missed::came_back(ctx.tx, space)? && admission(ctx.tx, space, ctx.inner.device)?.is_some())
 }
 
 /// Two signed statements about one cut disagree: this device's own digest (or the one its

@@ -7,13 +7,14 @@
 //! * **A hole** is such a control that may have taken something away: its signed header says so
 //!   (`op_class: control`), and its sender could. While there is one, this device's own agents start
 //!   nothing and it vouches for its state to nobody. What it lacks beside that holds nothing up.
+//!   People go on in either case.
 //! * **Only the content ends it.** The signed header commits to it, so a copy proves itself, whoever
 //!   hands it over. Nobody's word does, nor silence, nor time, nor that all say they lack it too.
 //! * **A copy takes effect in its place.** The state from before the first gap is kept, and what was
 //!   sequenced since is judged again after it. That works until a commit follows.
 //! * **Otherwise the device comes back.** It takes the members' whole state by a readmission with a
-//!   fresh leaf ([`crate::rejoin`]): after such a commit, once nobody may hold a copy any more, and
-//!   after [`UNTIL`]. It waits with that while nobody is there who could let it in.
+//!   fresh leaf ([`crate::rejoin`]). It asks for one after such a commit, once nobody may hold a copy
+//!   any more, and after [`UNTIL`], and it stops only when the commit that lets it in is sequenced.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -320,8 +321,7 @@ pub(crate) fn epoch_started(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     tx.delete(BEFORE, space.as_bytes())
 }
 
-/// The existing signed format for anchors and handoffs. This describes omissions for
-/// comparison only. No comparison changes the local record of a gap.
+/// What a holder says it lacks, in its anchors and handoffs.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Missed {
     named: BTreeSet<Seq>,
