@@ -1638,14 +1638,8 @@ fn prepare_in_order(
     if !matches!(entry.state, EntryState::Queued) {
         // A previous export may have sealed the prefix before later drafts arrived.
         if matches!(entry.state, EntryState::Prepared { .. })
-            && entry.meta.kind == Kind::Control
-            && matches!(entry.kind, EntryKind::Message)
-            && let Some(bytes) = body(ctx.tx, &entry)?
-            && let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
-                crate::store::stored_body(&bytes)?.payload
-            && name == crate::gateway_inventory::CONTROL
+            && let Some(signed) = crate::gateway_inventory::pending_inventory(ctx, &entry)?
         {
-            let signed: Signed<crate::GatewayInventory> = rtk_codec::from_slice(&body)?;
             *prior_issue = (*prior_issue).max(signed.statement.declaration.statement.issued_at);
         }
         return Ok(true);
@@ -1688,11 +1682,11 @@ fn prepare_in_order(
     let mut body = crate::store::stored_body(&plaintext)?;
     if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body: bytes }) =
         &mut body.payload
-        && name == crate::gateway_inventory::CONTROL
     {
         match verdict(crate::gateway_inventory::prepare(
             ctx,
             record,
+            name,
             bytes,
             prior_issue,
         ))? {

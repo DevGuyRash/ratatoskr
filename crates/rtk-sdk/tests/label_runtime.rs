@@ -225,6 +225,169 @@ async fn queued_order(bundle: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_list_edits_reach_a_peer_without_losing_additions_or_removals() {
+    incremental_edits(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edits_after_bundle_export_keep_the_sealed_list_changes() {
+    incremental_edits(true).await;
+}
+
+async fn incremental_edits(export: bool) {
+    let _serial = SERIAL.lock().await;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 10806, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 10807, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let sdk = &alice.endpoint;
+    let a = BrokerClient::start(sdk.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = sdk
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    common::join(&pki, &alice, &a, &bob, space).await;
+    let item = |name: &str, kind| {
+        let mut d = destination(name);
+        d.kind = kind;
+        d.id = d.expected_id().unwrap();
+        d
+    };
+    let notify = |name: &str| {
+        item(
+            name,
+            DestinationKind::Notify {
+                platform: "mail".into(),
+                event_types: BTreeSet::from(["message".into()]),
+            },
+        )
+    };
+    let old = notify("old notices");
+    let hook = item("old hook", DestinationKind::EgressWebhook);
+    let retained = destination("retained model");
+    let retired = item("old extension", DestinationKind::FetchService);
+    let retired_id = retired.id;
+    let seed = declaration(
+        &alice,
+        space,
+        vec![old.clone(), hook.clone(), retained.clone(), retired],
+    )
+    .await;
+    let id = sdk.publish_egress_declaration(seed, None).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    a.close().await;
+
+    let first = notify("first notices");
+    let second = notify("second notices");
+    let bridge = item(
+        "new bridge",
+        DestinationKind::Bridge {
+            platform: "chat".into(),
+            mode: rtk_proto::BridgeMode::Mirror,
+        },
+    );
+    let mut edits = vec![
+        sdk.publish_notify_destination(space, first.clone(), false)
+            .await
+            .unwrap(),
+        sdk.publish_notify_destination(space, second.clone(), false)
+            .await
+            .unwrap(),
+        sdk.publish_notify_destination(space, old, true)
+            .await
+            .unwrap(),
+        sdk.publish_bridge_destination(space, hook, true)
+            .await
+            .unwrap(),
+    ];
+    if export {
+        let sealed = common::exported_messages(&alice, space).await;
+        assert!(edits.iter().all(|id| {
+            sealed
+                .iter()
+                .any(|send| send.header.statement.idempotency_key.0 == id.0)
+        }));
+    }
+    let class = rtk_types::DelegateClass::D2;
+    let delegate = sdk
+        .publish_delegate_class(space, class)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        sdk.publish_delegate_class(space, class).await.unwrap(),
+        Some(delegate)
+    );
+    edits.push(delegate);
+    edits.push(
+        sdk.publish_bridge_destination(space, bridge.clone(), false)
+            .await
+            .unwrap(),
+    );
+    let extension = item("extension", DestinationKind::FetchService);
+    edits.push(
+        sdk.update_egress_destinations(space, vec![retired_id], vec![extension.clone()], false)
+            .await
+            .unwrap(),
+    );
+    edits.push(sdk.declare_backup(space, true).await.unwrap());
+    let refresh = sdk.refresh_egress_declaration(space).await.unwrap();
+    if export {
+        let sealed = common::exported_messages(&alice, space).await;
+        assert!(
+            sealed
+                .iter()
+                .any(|send| send.header.statement.idempotency_key.0 == refresh.0)
+        );
+    }
+    assert_eq!(
+        sdk.authorize_egress_destination(space, first.id)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let a = BrokerClient::start(sdk.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    for id in edits {
+        a.wait_accepted(id, WAIT).await.unwrap();
+    }
+    let seq = a.wait_accepted(refresh, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let seen = bob.endpoint.space_inventories(space).await.unwrap();
+    let (at, signed) = seen
+        .declarations
+        .iter()
+        .find(|(_, d)| d.statement.device == alice.device)
+        .unwrap();
+    assert_eq!(*at, seq);
+    let d = &signed.statement;
+    assert!(d.user_backup && d.backup_includes_custodian_keys);
+    assert_eq!(d.destinations.len(), 6);
+    for expected in [retained, first, second, bridge, extension] {
+        assert!(d.destinations.contains(&expected));
+    }
+    assert!(
+        d.destinations
+            .iter()
+            .any(|held| held.kind == DestinationKind::Delegate { class })
+    );
+    assert_eq!(
+        sdk.publish_delegate_class(space, class).await.unwrap(),
+        None
+    );
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_waiting_declaration_is_renewed_once_and_then_ages_by_its_own_interval() {
     use rtk_labels::inventory::DeclarationFreshness::{Current, Stale};
     let _serial = SERIAL.lock().await;

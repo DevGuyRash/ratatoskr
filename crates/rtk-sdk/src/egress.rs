@@ -305,55 +305,30 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             let space = declaration.space;
-            let record = crate::space::load(ctx.tx, space)?;
-            let declaration = Signed::sign(declaration, ctx.inner.keys().signing())?;
-            check_publication(ctx, space, &declaration)?;
-            let inventory = Signed::sign(
-                crate::GatewayInventory {
-                    declaration,
-                    host_parties: crate::gateway_inventory::records(ctx, space)?
-                        .into_iter()
-                        .find(|inventory| {
-                            inventory.statement.declaration.statement.device == ctx.inner.device
-                        })
-                        .map(|inventory| inventory.statement.host_parties)
-                        .unwrap_or_default(),
-                    org_attestation: org,
-                },
-                ctx.inner.keys().signing(),
-            )?;
-            crate::outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: crate::gateway_inventory::CONTROL.into(),
-                        body: rtk_codec::to_vec(&inventory)?,
-                    }),
-                ),
-            )
+            let host_parties = crate::gateway_inventory::records(ctx, space)?
+                .into_iter()
+                .find(|inventory| {
+                    inventory.statement.declaration.statement.device == ctx.inner.device
+                })
+                .map(|inventory| inventory.statement.host_parties)
+                .unwrap_or_default();
+            crate::gateway_inventory::queue(ctx, declaration, host_parties, org)
         })
         .await
     }
     /// Repeat the current member declaration at a new issue time and policy generation.
     pub async fn refresh_egress_declaration(&self, space: SpaceId) -> Result<OutboxId> {
-        let declaration = self
-            .run(move |ctx| {
-                let record = crate::space::load(ctx.tx, space)?;
-                let mut d = declarations(ctx, space)?
-                    .into_iter()
-                    .find(|d| d.declaration().device == ctx.inner.device)
-                    .ok_or(SdkError::from(Outcome::PolicyInputStale))?
-                    .declaration()
-                    .clone();
-                d.issued_at = ctx.now;
-                d.policy_generation = record.policy.generation;
-                Ok(d)
-            })
-            .await?;
-        // A changed declaration needs a new org signature to regain locally-enforced status.
-        self.publish_egress_declaration(declaration, None).await
+        self.run_changed(move |ctx| {
+            crate::facts::require_fresh_in(ctx, space)?;
+            let mut draft =
+                crate::gateway_inventory::draft(ctx, space)?.ok_or(Outcome::PolicyInputStale)?;
+            draft.declaration.issued_at = ctx.now;
+            draft.declaration.policy_generation =
+                crate::space::load(ctx.tx, space)?.policy.generation;
+            // A changed declaration needs a new org signature to regain locally-enforced status.
+            draft.queue(ctx)
+        })
+        .await
     }
     pub async fn authorize_egress_destination(
         &self,

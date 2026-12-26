@@ -2,7 +2,7 @@
 use crate::endpoint::Ctx;
 use crate::{Compose, Endpoint, OutboxId, Result, SdkError};
 use rtk_crypto::{KeyClass, StatementClass};
-use rtk_labels::inventory::{Destination, EgressDeclaration, SequencedDeclaration};
+use rtk_labels::inventory::{Destination, DestinationId, EgressDeclaration, SequencedDeclaration};
 use rtk_proto::{Signed, Statement};
 use rtk_types::{HasOutcome, OperatingParty, Outcome, PrincipalId, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
@@ -84,6 +84,170 @@ impl Statement for GatewayInventory {
         StatementClass::new("ratatoskr.sdk.gateway-inventory/1", KeyClass::Device)
     }
 }
+/// The basis for an edit only. Authorization always reads sequenced declarations.
+pub(crate) struct Draft {
+    pub declaration: EgressDeclaration,
+    pub host_parties: BTreeSet<OperatingParty>,
+    pending: Option<OutboxId>,
+}
+
+/// Read in the same transaction that queues the edit. Each control contains the
+/// whole list, so the last open one includes every preceding edit.
+pub(crate) fn draft(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Draft>> {
+    use crate::store::kind;
+    for (key, ()) in ctx
+        .tx
+        .scan::<()>(kind::OUTBOX_OPEN, space.as_bytes())?
+        .into_iter()
+        .rev()
+    {
+        let Some(entry) = ctx
+            .tx
+            .get::<crate::outbox::OutboxEntry>(kind::OUTBOX, &key)?
+        else {
+            continue;
+        };
+        if let Some(signed) = pending_inventory(ctx, &entry)? {
+            verify_own(ctx, space, &signed)?;
+            return Ok(Some(Draft {
+                declaration: signed.statement.declaration.statement,
+                host_parties: signed.statement.host_parties,
+                pending: Some(entry.id),
+            }));
+        }
+    }
+    // The Welcome can supply the device's own admission declaration before
+    // it has published a standalone gateway inventory.
+    let Some(own) = crate::egress::declarations(ctx, space)?
+        .into_iter()
+        .find(|d| d.declaration().device == ctx.inner.device)
+    else {
+        return Ok(None);
+    };
+    let host_parties = records(ctx, space)?
+        .into_iter()
+        .find(|v| v.statement.declaration.statement.device == ctx.inner.device)
+        .map(|v| v.statement.host_parties)
+        .unwrap_or_default();
+    Ok(Some(Draft {
+        declaration: own.declaration().clone(),
+        host_parties,
+        pending: None,
+    }))
+}
+
+pub(crate) fn pending_inventory(
+    ctx: &Ctx<'_>,
+    entry: &crate::outbox::OutboxEntry,
+) -> Result<Option<Signed<GatewayInventory>>> {
+    if entry.meta.kind != rtk_types::Kind::Control
+        || !matches!(entry.kind, crate::outbox::EntryKind::Message)
+    {
+        return Ok(None);
+    }
+    let bytes = match crate::outbox::pending_body(ctx.tx, entry) {
+        Ok(bytes) => bytes,
+        Err(SdkError::Outcome(Outcome::TargetBurned)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
+        crate::store::stored_body(&bytes)?.payload
+    else {
+        return Ok(None);
+    };
+    if name == CONTROL {
+        return Ok(Some(rtk_codec::from_slice(&body)?));
+    }
+    #[cfg(feature = "calls")]
+    if name == crate::calls::CONTROL
+        && let Ok(crate::calls::CallCommand::Record(proof)) = crate::calls::decode(&body)
+    {
+        return Ok(Some(proof.inventory));
+    }
+    Ok(None)
+}
+
+impl Draft {
+    fn for_edit(ctx: &Ctx<'_>, space: SpaceId) -> Result<Self> {
+        let generation = crate::space::load(ctx.tx, space)?.policy.generation;
+        let mut draft = match draft(ctx, space)? {
+            Some(existing) => existing,
+            None => Self {
+                declaration: EgressDeclaration {
+                    space,
+                    member: ctx.principal()?,
+                    device: ctx.inner.device,
+                    policy_generation: generation,
+                    issued_at: ctx.now,
+                    refresh_interval: rtk_types::DurationMs::from_days(1),
+                    destinations: Vec::new(),
+                    persists_plaintext_to_disk: false,
+                    user_backup: false,
+                    backup_includes_custodian_keys: false,
+                    unmediated_paths: Vec::new(),
+                    unknown_paths: Vec::new(),
+                },
+                host_parties: BTreeSet::new(),
+                pending: None,
+            },
+        };
+        draft.declaration.issued_at = ctx.now;
+        draft.declaration.policy_generation = generation;
+        Ok(draft)
+    }
+
+    fn replace(
+        &mut self,
+        removed: &[DestinationId],
+        added: impl IntoIterator<Item = Destination>,
+        persists: bool,
+    ) {
+        let list = &mut self.declaration.destinations;
+        list.retain(|d| !removed.contains(&d.id));
+        for d in added {
+            if !list.iter().any(|held| held.id == d.id) {
+                list.push(d);
+            }
+        }
+        self.declaration.persists_plaintext_to_disk |= persists;
+    }
+
+    pub(crate) fn queue(self, ctx: &mut Ctx<'_>) -> Result<OutboxId> {
+        queue(ctx, self.declaration, self.host_parties, None)
+    }
+}
+
+pub(crate) fn queue(
+    ctx: &mut Ctx<'_>,
+    declaration: EgressDeclaration,
+    host_parties: BTreeSet<OperatingParty>,
+    org_attestation: Option<Signed<rtk_labels::inventory::OrgEgressAttestation>>,
+) -> Result<OutboxId> {
+    let space = declaration.space;
+    let record = crate::space::load(ctx.tx, space)?;
+    let declaration = Signed::sign(declaration, ctx.inner.keys().signing())?;
+    crate::egress::check_publication(ctx, space, &declaration)?;
+    let inventory = Signed::sign(
+        GatewayInventory {
+            declaration,
+            host_parties,
+            org_attestation,
+        },
+        ctx.inner.keys().signing(),
+    )?;
+    crate::outbox::queue(
+        ctx,
+        Compose::new(
+            space,
+            record.main_thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: CONTROL.into(),
+                body: rtk_codec::to_vec(&inventory)?,
+            }),
+        ),
+    )
+}
+
 impl Endpoint {
     /// Keep notify destinations visible to peers without replacing other egress declarations.
     pub async fn publish_notify_destination(
@@ -98,12 +262,14 @@ impl Endpoint {
         ) {
             return Err(Outcome::Malformed.into());
         }
-        self.publish_destination(space, destination, removed).await
+        self.publish_destination(space, destination, removed, false)
+            .await
     }
 
     /// Declare that this member hands content of `space` to delegates of `class` on its own
     /// machine (§12.5). A class stays declared once it was: a member that uses short-lived
-    /// delegates does not announce each one. `None` when it is declared already.
+    /// delegates does not announce each one. Return a pending publication to wait for,
+    /// or `None` when the class is already sequenced and no change is pending.
     pub async fn publish_delegate_class(
         &self,
         space: SpaceId,
@@ -118,127 +284,71 @@ impl Endpoint {
         destination.id = destination
             .expected_id()
             .map_err(|error| SdkError::from(error.outcome()))?;
-        let id = destination.id;
-        let declared = self
-            .run(move |ctx| {
-                Ok(records(ctx, space)?.iter().any(|inventory| {
-                    let declaration = &inventory.statement.declaration.statement;
-                    declaration.device == ctx.inner.device
-                        && declaration.destinations.iter().any(|held| held.id == id)
-                }))
-            })
-            .await?;
-        if declared {
-            return Ok(None);
-        }
-        self.publish_destination(space, destination, false)
-            .await
-            .map(Some)
+        self.run_changed(move |ctx| {
+            let mut draft = Draft::for_edit(ctx, space)?;
+            if draft
+                .declaration
+                .destinations
+                .iter()
+                .any(|held| held.id == destination.id)
+            {
+                // A caller must still wait for an unsequenced declaration.
+                return Ok(draft.pending);
+            }
+            draft.declaration.destinations.push(destination);
+            draft.queue(ctx).map(Some)
+        })
+        .await
     }
 
-    /// Republish this device's declaration with one destination added or removed.
-    async fn publish_destination(
+    pub(crate) async fn publish_destination(
         &self,
         space: SpaceId,
         destination: Destination,
         removed: bool,
+        persists: bool,
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
-            let record = crate::space::load(ctx.tx, space)?;
-            let old = records(ctx, space)?.into_iter().find(|inventory| {
-                inventory.statement.declaration.statement.device == ctx.inner.device
-            });
-            let mut destinations = old
-                .as_ref()
-                .map(|inventory| {
-                    inventory
-                        .statement
-                        .declaration
-                        .statement
-                        .destinations
-                        .clone()
-                })
-                .unwrap_or_default();
-            destinations.retain(|current| current.id != destination.id);
-            if !removed {
-                destinations.push(destination);
-            }
-            let declaration = Signed::sign(
-                EgressDeclaration {
-                    space,
-                    member: ctx.principal()?,
-                    device: ctx.inner.device,
-                    policy_generation: record.policy.generation,
-                    issued_at: ctx.now,
-                    refresh_interval: rtk_types::DurationMs::from_days(1),
-                    destinations,
-                    persists_plaintext_to_disk: old.as_ref().is_some_and(|inventory| {
-                        inventory
-                            .statement
-                            .declaration
-                            .statement
-                            .persists_plaintext_to_disk
-                    }),
-                    user_backup: old.as_ref().is_some_and(|inventory| {
-                        inventory.statement.declaration.statement.user_backup
-                    }),
-                    backup_includes_custodian_keys: old.as_ref().is_some_and(|inventory| {
-                        inventory
-                            .statement
-                            .declaration
-                            .statement
-                            .backup_includes_custodian_keys
-                    }),
-                    unmediated_paths: old
-                        .as_ref()
-                        .map(|inventory| {
-                            inventory
-                                .statement
-                                .declaration
-                                .statement
-                                .unmediated_paths
-                                .clone()
-                        })
-                        .unwrap_or_default(),
-                    unknown_paths: old
-                        .as_ref()
-                        .map(|inventory| {
-                            inventory
-                                .statement
-                                .declaration
-                                .statement
-                                .unknown_paths
-                                .clone()
-                        })
-                        .unwrap_or_default(),
-                },
-                ctx.inner.keys().signing(),
-            )?;
-            crate::egress::check_publication(ctx, space, &declaration)?;
-            let inventory = Signed::sign(
-                GatewayInventory {
-                    org_attestation: None,
-                    declaration,
-                    host_parties: old
-                        .map(|inventory| inventory.statement.host_parties)
-                        .unwrap_or_default(),
-                },
-                ctx.inner.keys().signing(),
-            )?;
-            crate::outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    record.main_thread,
-                    rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                        name: CONTROL.into(),
-                        body: rtk_codec::to_vec(&inventory)?,
-                    }),
-                ),
-            )
+            let mut draft = Draft::for_edit(ctx, space)?;
+            draft.replace(
+                &[destination.id],
+                (!removed).then_some(destination),
+                persists,
+            );
+            draft.queue(ctx)
         })
         .await
     }
+
+    /// Apply a list edit to this device's latest declaration, including queued changes (§7.5).
+    pub async fn update_egress_destinations(
+        &self,
+        space: SpaceId,
+        removed: Vec<DestinationId>,
+        added: Vec<Destination>,
+        persists: bool,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            crate::facts::require_fresh_in(ctx, space)?;
+            let mut draft = Draft::for_edit(ctx, space)?;
+            draft.replace(&removed, added, persists);
+            draft.queue(ctx)
+        })
+        .await
+    }
+
+    /// Add the backup disclosure without changing any pending destinations (§7.9).
+    pub async fn declare_backup(&self, space: SpaceId, custodian_keys: bool) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            crate::facts::require_fresh_in(ctx, space)?;
+            let mut draft = Draft::for_edit(ctx, space)?;
+            draft.declaration.user_backup = true;
+            draft.declaration.backup_includes_custodian_keys |= custodian_keys;
+            draft.queue(ctx)
+        })
+        .await
+    }
+
     pub async fn publish_gateway_inventory(
         &self,
         space: SpaceId,
@@ -271,50 +381,21 @@ impl Endpoint {
             if host_parties.len() > 16 {
                 return Err(Outcome::Malformed.into());
             }
-            let declaration = Signed::sign(
-                EgressDeclaration {
-                    space,
-                    member: ctx.principal()?,
-                    device: ctx.inner.device,
-                    policy_generation: record.policy.generation,
-                    issued_at: ctx.now,
-                    refresh_interval: rtk_types::DurationMs::from_days(1),
-                    destinations,
-                    persists_plaintext_to_disk: true,
-                    user_backup: false,
-                    backup_includes_custodian_keys: false,
-                    unmediated_paths: vec![GATEWAY_UNMEDIATED_PATH.into()],
-                    unknown_paths,
-                },
-                ctx.inner.keys().signing(),
-            )?;
-            SequencedDeclaration::verify(
-                declaration.clone(),
-                &ctx.inner.keys().verifying_key(),
-                Seq(0),
-                None,
-            )
-            .map_err(|e| SdkError::from(e.outcome()))?;
-            crate::egress::check_publication(ctx, space, &declaration)?;
-            let inventory = Signed::sign(
-                GatewayInventory {
-                    declaration,
-                    host_parties,
-                    org_attestation: None,
-                },
-                ctx.inner.keys().signing(),
-            )?;
-            crate::outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    record.main_thread,
-                    rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                        name: CONTROL.into(),
-                        body: rtk_codec::to_vec(&inventory)?,
-                    }),
-                ),
-            )
+            let declaration = EgressDeclaration {
+                space,
+                member: ctx.principal()?,
+                device: ctx.inner.device,
+                policy_generation: record.policy.generation,
+                issued_at: ctx.now,
+                refresh_interval: rtk_types::DurationMs::from_days(1),
+                destinations,
+                persists_plaintext_to_disk: true,
+                user_backup: false,
+                backup_includes_custodian_keys: false,
+                unmediated_paths: vec![GATEWAY_UNMEDIATED_PATH.into()],
+                unknown_paths,
+            };
+            queue(ctx, declaration, host_parties, None)
         })
         .await
     }
@@ -350,25 +431,65 @@ pub(crate) fn records(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Signed<Gatewa
         })
         .collect()
 }
-/// Rebind only this device's signed, still unsealed declaration. An org signature
-/// covers the original digest and cannot be renewed by the device (§7.5).
+/// Renew an inventory wherever this device carries it. A recording proposal
+/// binds its destination independently of the accompanying inventory’s issue time.
 pub(crate) fn prepare(
     ctx: &Ctx<'_>,
     record: &crate::space::SpaceRecord,
+    name: &str,
     bytes: &[u8],
     prior: &mut rtk_types::Timestamp,
 ) -> Result<Option<Vec<u8>>> {
-    let signed: Signed<GatewayInventory> = rtk_codec::from_slice(bytes)?;
+    if name == CONTROL {
+        let Some(updated) = renew_inventory(ctx, record, rtk_codec::from_slice(bytes)?, prior)?
+        else {
+            return Ok(None);
+        };
+        return Ok(Some(rtk_codec::to_vec(&updated)?));
+    }
+    #[cfg(feature = "calls")]
+    if name == crate::calls::CONTROL
+        && let Ok(crate::calls::CallCommand::Record(mut proof)) = crate::calls::decode(bytes)
+        && let Some(updated) = renew_inventory(ctx, record, proof.inventory.clone(), prior)?
+    {
+        proof.inventory = updated;
+        return Ok(Some(rtk_codec::to_vec(
+            &crate::calls::CallCommand::Record(proof),
+        )?));
+    }
+    Ok(None)
+}
+
+fn verify_own(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    signed: &Signed<GatewayInventory>,
+) -> Result<SequencedDeclaration> {
     let keys = ctx.inner.keys();
     let key = keys.verifying_key();
     signed.verify(&key)?;
-    let mut inventory = signed.statement;
+    let inventory = &signed.statement;
     let verified = SequencedDeclaration::verify(inventory.declaration.clone(), &key, Seq(0), None)
         .map_err(|e| SdkError::from(e.outcome()))?;
     let d = verified.declaration();
-    if d.device != ctx.inner.device || d.member != ctx.principal()? || d.space != record.space {
+    if d.device != ctx.inner.device || d.member != ctx.principal()? || d.space != space {
         return Err(Outcome::PolicyDenied.into());
     }
+    Ok(verified)
+}
+
+/// Rebind only this device's signed, still unsealed declaration. An org signature
+/// covers the original digest and cannot be renewed by the device (§7.5).
+fn renew_inventory(
+    ctx: &Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    signed: Signed<GatewayInventory>,
+    prior: &mut rtk_types::Timestamp,
+) -> Result<Option<Signed<GatewayInventory>>> {
+    let verified = verify_own(ctx, record.space, &signed)?;
+    let d = verified.declaration();
+    let mut inventory = signed.statement;
+    let keys = ctx.inner.keys();
     // A preceding draft can have been renewed after this one was written.
     // It may already be sequenced or just sealed ahead of us in the same batch.
     let floor = crate::egress::last_issue(ctx, record.space, d.device)?
@@ -394,10 +515,7 @@ pub(crate) fn prepare(
     if !renew {
         return Ok(None);
     }
-    Ok(Some(rtk_codec::to_vec(&Signed::sign(
-        inventory,
-        keys.signing(),
-    )?)?))
+    Ok(Some(Signed::sign(inventory, keys.signing())?))
 }
 
 pub(crate) fn apply(
