@@ -196,6 +196,16 @@ impl BudgetLedger {
     pub const fn id(&self) -> BudgetId {
         self.id
     }
+    /// The driver accounts for concurrent reservations along this chain (§14.3).
+    pub const fn parent(&self) -> Option<BudgetId> {
+        self.parent
+    }
+    pub fn children(&self) -> impl Iterator<Item = BudgetId> + '_ {
+        self.slices.keys().copied()
+    }
+    pub const fn concurrency_cap(&self) -> u32 {
+        self.concurrency_cap
+    }
     pub fn advisory(&self) -> bool {
         self.mode == BudgetMode::Advisory || self.control == CredentialControl::Uncontrolled
     }
