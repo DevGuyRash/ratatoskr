@@ -49,6 +49,9 @@ use crate::{BrokerClient, Endpoint, Result, SdkError};
 
 /// The domain control name of a broadcast identity notice.
 pub(crate) const IDENTITY_CONTROL: &str = "rtk-sdk.identity";
+// Checked pages survive cancellation. Only finish advances the applied cursor.
+const CHECKED_PAGE: &str = "checked-identity-page";
+type CheckedPage = (rtk_crypto::VerifyingKey, u64, Vec<IdentityNotice>);
 const CURSOR: &[u8] = b"identity-cursor";
 /// Where a read without a session goes on that stopped before the end.
 const APPEAL_CURSOR: &[u8] = b"appeal-cursor";
@@ -165,6 +168,7 @@ struct Reading {
     after: u64,
     through: u64,
     notices: Vec<IdentityNotice>,
+    staged: Vec<u64>,
 }
 
 impl Reading {
@@ -178,6 +182,7 @@ impl Reading {
             after,
             through: after,
             notices: Vec::new(),
+            staged: Vec::new(),
         })
     }
 
@@ -199,7 +204,14 @@ impl Reading {
             ctx.tx
                 .put(kind::AUTHORITY_CURSOR, principal.as_bytes(), &through)?;
         }
+        if journal_key(ctx, principal)? != self.key {
+            return Err(Outcome::PolicyInputStale.into());
+        }
         take_on(ctx, principal, &self.notices, (self.after, through))?;
+        for after in self.staged {
+            ctx.tx
+                .delete(CHECKED_PAGE, &position_key(principal, after))?;
+        }
         if own {
             for notice in &self.notices {
                 deliver(ctx, notice, None)?;
@@ -1757,10 +1769,33 @@ impl Endpoint {
             space,
             org: space.and(reading.org),
         };
-        let page: IdentityLog = client.request(&read, SUBMIT_TIMEOUT).await?;
-        let (through, notices) = self
-            .run(move |_| checked(&key, principal, after, page))
+        let saved = self
+            .run(move |ctx| {
+                ctx.tx
+                    .get::<CheckedPage>(CHECKED_PAGE, &position_key(principal, after))
+            })
             .await?;
+        let (through, notices) =
+            if let Some((_, through, notices)) = saved.filter(|(signer, _, _)| *signer == key) {
+                (through, notices)
+            } else {
+                let page: IdentityLog = client.request(&read, SUBMIT_TIMEOUT).await?;
+                self.run(move |ctx| {
+                    let (through, notices) = checked(&key, principal, after, page)?;
+                    if through > after && read_through(ctx, principal)? <= after {
+                        ctx.tx.put(
+                            CHECKED_PAGE,
+                            &position_key(principal, after),
+                            &(key, through, &notices),
+                        )?;
+                    }
+                    Ok((through, notices))
+                })
+                .await?
+            };
+        if through > after {
+            reading.staged.push(after);
+        }
         reading.notices.extend(notices);
         reading.through = through;
         Ok(through > after)

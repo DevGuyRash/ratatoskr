@@ -3607,6 +3607,26 @@ async fn what_a_new_key_signed_counts_beside_the_one_after_it() {
     assert_eq!(devices(&read).last(), Some(&desk.id));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_a_read_resumes_after_the_last_verified_page() {
+    let met = Met::new([20_117]).await;
+    met.broker.serve_journal_pages(JournalPage::StallAfterFirst);
+    let endpoint = &met.alice.endpoint;
+    tokio::select! {
+        result = endpoint.sync_identity(&met.a) => panic!("unexpected completion: {:?}", result.err()),
+        Ok(()) = tokio::time::timeout(WAIT, async {
+            while !met.broker.take_identity_reads().iter().any(|read| read.2 == 1) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }) => {}
+    }
+    met.broker
+        .serve_journal_pages(JournalPage::EmptyUnsigned { through: 2 });
+    assert!(endpoint.sync_identity(&met.a).await.is_err());
+    assert_eq!(met.broker.take_identity_reads()[0].2, 1);
+    assert_eq!(endpoint.identity_journal_through().await.unwrap(), 1);
+}
+
 /// Deriving somebody's devices goes through all of their journal. Bob does it once for all the pages
 /// that are there, not once for each.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

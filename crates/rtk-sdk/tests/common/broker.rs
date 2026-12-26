@@ -254,6 +254,8 @@ struct Inner<P, J> {
 pub enum JournalPage {
     /// The page, its progress signed.
     Genuine,
+    /// Leave the second request pending so that a caller can cancel the read.
+    StallAfterFirst,
     /// No entries and no progress, claiming to cover through `through`.
     EmptyUnsigned { through: u64 },
     /// The page claiming to cover through `through`, under its own signed progress.
@@ -2063,6 +2065,9 @@ where
                 .lock()
                 .unwrap()
                 .push((read.principal, read.org, read.after));
+            if pages == JournalPage::StallAfterFirst && read.after != 0 {
+                return Some(Vec::new());
+            }
             let position = read.after + 1;
             let at = rtk_types::Timestamp::from_millis(position);
             let event = rtk_proto::AuthorityEvent::ControllerSetChange(
@@ -2116,11 +2121,13 @@ where
             let log = match pages {
                 // Answered above.
                 JournalPage::Kept | JournalPage::Withheld => return None,
-                JournalPage::Genuine => rtk_broker::wire::IdentityLog {
-                    progress: Some(progress(position, &signer)?),
-                    entries,
-                    through: position,
-                },
+                JournalPage::Genuine | JournalPage::StallAfterFirst => {
+                    rtk_broker::wire::IdentityLog {
+                        progress: Some(progress(position, &signer)?),
+                        entries,
+                        through: position,
+                    }
+                }
                 JournalPage::EmptyUnsigned { through } => rtk_broker::wire::IdentityLog {
                     entries: Vec::new(),
                     through,
