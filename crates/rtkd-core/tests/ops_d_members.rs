@@ -2280,8 +2280,11 @@ async fn request_explanations_show_journaled_e2_and_uncertain_e3_without_opening
                 );
                 assert!(explanation.detail.is_some() && explanation.mermaid.is_some());
                 assert!(explanation.role_version.is_none());
+                // The requester holds no named role, and that is known (§12.2).
+                let detail = explanation.detail.as_ref().unwrap();
+                assert_eq!(detail["sender_roles"], serde_json::json!([]));
                 assert!(
-                    explanation
+                    !explanation
                         .unknown
                         .iter()
                         .any(|item| item.contains("role version"))
