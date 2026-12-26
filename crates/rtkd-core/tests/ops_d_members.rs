@@ -1361,6 +1361,58 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sender_can_explain_a_delayed_wake_before_dispatch() {
+    let team = Team::new().await;
+    let mut compose = Compose::new(
+        team.space,
+        team.thread,
+        Payload::Text(TextPayload {
+            text: "waiting for activation".into(),
+            supersedes: None,
+        }),
+    );
+    compose.wake = WakeLevel::Normal;
+    compose.wake_targets = [team.bob.principal].into();
+    let id = team.alice.endpoint.send(compose).await.unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    team.settle().await;
+    let message = team.alice.endpoint.sent_ref(id).await.unwrap();
+    team.bob
+        .endpoint
+        .report_activation_overload()
+        .await
+        .unwrap();
+    eventually(&team.alice.endpoint, || async {
+        team.alice
+            .endpoint
+            .activation_overload(message)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    let (a, b) = team.sockets().await;
+    let explanation = completed(
+        a.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Wake(message),
+            diagram: false,
+        })
+        .await,
+    );
+    assert!(
+        explanation
+            .denials
+            .iter()
+            .any(|trace| trace.outcome == Outcome::Overloaded
+                && trace.retry_after == Some(DurationMs::from_secs(1)))
+    );
+    a.close().await;
+    b.close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cross_post_needs_a_scoped_export_grant_and_a_bound_human_approval() {
     let team = Team::new().await;
     let destination = team

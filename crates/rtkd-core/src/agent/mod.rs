@@ -594,8 +594,26 @@ async fn activate(
             Ok(slot) => slot,
             Err(_) => {
                 state(dto::ActivationState::Overloaded);
+                // Keep one FIFO permit request alive while notifying senders, including
+                // those whose wakes arrive after the wait starts.
+                let report = async {
+                    loop {
+                        changes.mark_unchanged();
+                        if let Err(error) = endpoint.report_activation_overload().await {
+                            tracing::warn!(outcome = %error.outcome(), "could not report activation pressure");
+                            tokio::time::sleep(TICK).await;
+                            continue;
+                        }
+                        if changes.changed().await.is_err() {
+                            return;
+                        }
+                        // Coalesce changes from the same burst, including our own outbox.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                };
                 tokio::select! {
                     () = stop.cancelled() => return,
+                    () = report => return,
                     slot = slots.acquire() => match slot {
                         Ok(slot) => slot,
                         Err(_) => return,

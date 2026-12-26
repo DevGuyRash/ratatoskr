@@ -2431,6 +2431,8 @@ async fn handle_frame(
     Ok(None)
 }
 
+const ACTIVATION_OVERLOAD: &str = "activation-overload";
+
 /// Take in what recipients reported of this device's messages, as it comes or from what the broker
 /// kept. Taking the same again changes nothing.
 async fn take_reports(endpoint: &Endpoint, receipts: Receipts, denials: Vec<Denial>) -> Result<()> {
@@ -2441,6 +2443,16 @@ async fn take_reports(endpoint: &Endpoint, receipts: Receipts, denials: Vec<Deni
     endpoint
         .run_changed(move |ctx| {
             for denial in denials {
+                // Slot pressure is historical, never a refusal or the outcome of a request.
+                // Replaying it must not overwrite a refusal from this or another recipient.
+                if denial.outcome == Outcome::Overloaded {
+                    ctx.tx.put(
+                        ACTIVATION_OVERLOAD,
+                        &rtk_codec::to_vec(&denial.message)?,
+                        &(),
+                    )?;
+                    continue;
+                }
                 ctx.tx.put(
                     kind::DENIAL,
                     &crate::store::seq_key(denial.message.space, denial.message.seq),
@@ -2604,6 +2616,24 @@ impl Endpoint {
         self.inner
             .regressed
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// A recipient reported activation pressure on this wake (§15.2). The accepted
+    /// message stays queued. Wait a second before checking progress or sending more.
+    /// This records an event, not the current availability of any particular agent.
+    pub async fn activation_overload(
+        &self,
+        message: rtk_types::MessageRef,
+    ) -> Result<Option<Overloaded>> {
+        self.run(move |ctx| {
+            Ok(ctx
+                .tx
+                .exists(ACTIVATION_OVERLOAD, &rtk_codec::to_vec(&message)?)?
+                .then_some(Overloaded {
+                    retry_after: rtk_types::DurationMs::from_secs(1),
+                }))
+        })
+        .await
     }
 
     /// The typed denial a recipient returned for one of this endpoint's messages.

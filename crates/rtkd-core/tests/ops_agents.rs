@@ -1197,13 +1197,35 @@ async fn two_agents_of_one_daemon_share_its_activation_bound() {
             .wait_accepted(id, governance::WAIT)
             .await
             .unwrap();
+        endpoint.sent_ref(id).await.unwrap()
     };
     let log = || std::fs::read_to_string(workspace.path().join("log")).unwrap_or_default();
     wake(fixture.space, first).await;
     until(async || log() == "begin\n").await;
-    wake(other_space, second).await;
+    let delayed = wake(other_space, second).await;
     until(async || state_of(second).await.state == ActivationState::Overloaded).await;
     assert_eq!(log(), "begin\n");
+    // Neither notification can depend on releasing the first process.
+    until(async || {
+        endpoint
+            .activation_overload(delayed)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    let later = wake(other_space, second).await;
+    until(async || endpoint.activation_overload(later).await.unwrap().is_some()).await;
+    assert_eq!(
+        endpoint
+            .activation_overload(delayed)
+            .await
+            .unwrap()
+            .unwrap()
+            .retry_after,
+        rtk_types::DurationMs::from_secs(1)
+    );
+    assert_eq!(endpoint.denial(delayed).await.unwrap(), None);
     assert_eq!(state_of(first).await.state, ActivationState::Running);
     std::fs::write(workspace.path().join("release"), "").unwrap();
     until(async || state_of(second).await.last.is_some()).await;

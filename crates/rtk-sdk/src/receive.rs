@@ -274,8 +274,18 @@ pub(crate) fn queue_denial(tx: &Tx<'_>, message: MessageRef, outcome: Outcome) -
     if tx.exists(kind::DENIAL_SENT, &key)? {
         return Ok(());
     }
-    tx.put(kind::DENIAL_SENT, &key, &())?;
-    tx.put(kind::DENIAL_OUT, &key, &Denial { message, outcome })
+    queue_feedback(tx, &key, message, outcome)
+}
+
+/// Record the deduplication marker and the feedback awaiting broker acknowledgement together.
+pub(crate) fn queue_feedback(
+    tx: &Tx<'_>,
+    key: &[u8],
+    message: MessageRef,
+    outcome: Outcome,
+) -> Result<()> {
+    tx.put(kind::DENIAL_SENT, key, &())?;
+    tx.put(kind::DENIAL_OUT, key, &Denial { message, outcome })
 }
 
 /// Steps 2–5 for an opened message (§6.4), as checked again at every action boundary.

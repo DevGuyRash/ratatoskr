@@ -778,6 +778,7 @@ async fn explain_endpoint(
             .iter()
             .map(|denial| match denial {
                 rtk_explain::explain::Denial::Outcome(outcome) => rtk_api::dto::DenialTrace {
+                    retry_after: None,
                     outcome: outcome.clone(),
                     published_reason: None,
                     meaning: None,
@@ -786,6 +787,7 @@ async fn explain_endpoint(
                     outcome,
                     revealed_rule,
                 } => rtk_api::dto::DenialTrace {
+                    retry_after: None,
                     outcome: outcome.clone(),
                     published_reason: revealed_rule
                         .as_ref()
@@ -931,11 +933,13 @@ async fn explain_endpoint(
         }
         HistoryStatus::Validated | HistoryStatus::Own => {}
         HistoryStatus::Denied(outcome) => denials.push(rtk_api::dto::DenialTrace {
+            retry_after: None,
             outcome: outcome.clone(),
             published_reason: None,
             meaning: None,
         }),
         HistoryStatus::Burned => denials.push(rtk_api::dto::DenialTrace {
+            retry_after: None,
             outcome: Outcome::TargetBurned,
             published_reason: None,
             meaning: None,
@@ -946,9 +950,23 @@ async fn explain_endpoint(
         | HistoryStatus::Withheld => {}
     }
     if entry.status == HistoryStatus::Own
+        && let Some(delay) = endpoint
+            .activation_overload(message)
+            .await
+            .map_err(domain)?
+    {
+        denials.push(rtk_api::dto::DenialTrace {
+            outcome: Outcome::Overloaded,
+            retry_after: Some(delay.retry_after),
+            published_reason: None,
+            meaning: Some("The server reports that a recipient had no free activation slot. The wake stayed queued. Check progress before sending more work.".into()),
+        });
+    }
+    if entry.status == HistoryStatus::Own
         && let Some(outcome) = endpoint.denial(message).await.map_err(domain)?
     {
         denials.push(rtk_api::dto::DenialTrace {
+                retry_after: None,
             outcome,
             published_reason: None,
             meaning: Some(
@@ -1002,6 +1020,7 @@ async fn explain_endpoint(
         {
             if effect.request == request && effect.evidence_gap {
                 denials.push(rtk_api::dto::DenialTrace {
+                    retry_after: None,
                     outcome: Outcome::OutcomeUnknown {
                         reason: Some(rtk_types::UnknownReason::EvidenceGap),
                     },

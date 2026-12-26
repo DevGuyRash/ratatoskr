@@ -204,6 +204,38 @@ fn messages(wakes: &[rtk_sdk::WokenMessage]) -> Vec<MessageRef> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slot_pressure_leaves_a_request_pending_and_never_reports_quiet_mail() {
+    let t = Pair::new(9500).await;
+    let quiet = t.sends(t.text("quiet", WakeLevel::None)).await;
+    let (request, message) = t.asks().await;
+    t.held(message).await;
+    let bob = &t.bob.endpoint;
+    let alice = &t.alice.endpoint;
+    bob.report_activation_overload().await.unwrap();
+    eventually(alice, || async {
+        alice.activation_overload(message).await.unwrap().is_some()
+    })
+    .await;
+    assert_eq!(alice.activation_overload(quiet).await.unwrap(), None);
+    assert_eq!(
+        alice
+            .request_snapshot(t.space, request)
+            .await
+            .unwrap()
+            .unwrap()
+            .outcome,
+        None
+    );
+    assert_eq!(t.state(message).await, InboxState::Pending);
+    let (run, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
+    assert_eq!(messages(&wakes), vec![message]);
+    bob.finish_activation(run, ActivationEnd::NotStarted)
+        .await
+        .unwrap();
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_run_takes_every_due_wake_and_the_sender_learns_the_tier() {
     let t = Pair::new(9100).await;
     let mut sent = Vec::new();
