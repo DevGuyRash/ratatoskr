@@ -983,7 +983,7 @@ async fn a_device_that_missed_a_change_for_good_comes_back_by_itself() {
     assert_eq!(info.cursor, changed, "nothing else was sequenced meanwhile");
     assert!(info.agents_held);
 
-    let d = world.client(&dave).await;
+    let d = resumed(&world, &dave).await;
     world.join(&alice, &a, &dave, group).await;
     let epoch = alice.endpoint.space_info(group).await.unwrap().epoch;
     let b = resumed(&world, &bob).await;

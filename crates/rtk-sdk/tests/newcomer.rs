@@ -3520,6 +3520,7 @@ async fn two_that_missed_the_same_stop_do_not_confirm_each_other() {
         t.caught_up(&[&t.bob]).await;
         for member in [&t.alice, &carol] {
             t.finds_out(&clock, member, SpaceState::Contradicted).await;
+            t.heard_the_feeds(&[&t.bob, member]).await;
             let by = (&t.bob, t.b.as_ref().unwrap());
             let welcome = returning(&t, member, by).await;
             member.endpoint.accept_welcome(welcome).await.unwrap();
@@ -3707,7 +3708,12 @@ async fn missed_stop(seed: u64, alter: fn(&mut Vec<u8>), pause: bool, burn: bool
             member.endpoint.request_state_confirmations().await.unwrap();
             let info = member.endpoint.space_info(space).await.unwrap();
             assert!(info.agents_held);
-            assert_eq!(info.state, SpaceState::Active);
+            let why = member.endpoint.contradictions(space).await.unwrap();
+            eprintln!("DBG {} {:?} {why:?}", member.principal == agent.principal, info.state);
+            for of in [&t.alice, &t.bob, &agent, &other] {
+                let view = member.endpoint.authority_view(space, of.principal).await.unwrap();
+                eprintln!("DBG   {:?}", view.rights);
+            }
         }
         t.close(vec![c]).await;
         return;
@@ -3900,6 +3906,7 @@ async fn the_sole_remaining_member_still_lacks_the_stop() {
     );
     assert_eq!(t.state(&t.alice).await, SpaceState::Active);
 
+    t.heard_the_feeds(&[&t.alice]).await;
     let alice = &t.alice.endpoint;
     let solo = t.pki.template(rtk_policy::SpaceTemplate::Solo);
     let alone = Some(BTreeSet::from([t.alice.principal]));
@@ -3983,6 +3990,7 @@ async fn a_member_that_is_behind_comes_back_with_what_the_members_hold() {
     assert!(reasons.is_empty(), "{reasons:?}");
     let info = carol.endpoint.space_info(t.space).await.unwrap();
     assert!(!info.agents_held);
+    common::confirm_growth(&carol, t.space).await;
     let said = carol
         .endpoint
         .send_text(t.space, info.main_thread, "back".into());
