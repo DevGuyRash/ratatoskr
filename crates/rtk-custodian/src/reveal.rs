@@ -258,7 +258,7 @@ impl Custodian {
                 record.state = state;
                 let scope = record.scope(call.recipient);
                 txn.put_handle(call.handle, record);
-                txn.record(
+                let signed = txn.record(
                     keys,
                     UseLedgerEntry {
                         readers: crate::state::ledger_readers(&policy),
@@ -280,7 +280,9 @@ impl Custodian {
                         attempt: None,
                         on_behalf_of: None,
                     },
-                )
+                )?;
+                txn.put_unposted(signed.statement.seq, call.recipient);
+                Ok(signed)
             })
             .await?;
         let policy = record.bundle.policy.clone();

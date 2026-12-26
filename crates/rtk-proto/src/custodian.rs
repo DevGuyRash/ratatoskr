@@ -22,6 +22,7 @@ use crate::sign::{Statement, classes, tagged_digest};
 /// space (§7.11, §12.9). Only an affirmative answer makes this statement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretAcceptance {
+    pub sender: PrincipalId,
     /// The key offered, even if this device certified its successor before answering.
     pub custodian_key: Option<X25519Public>,
     pub creator: PrincipalId,
@@ -182,6 +183,10 @@ pub enum IngestOrigin {
 /// receives the secret from someone other than its creator.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretAuthority {
+    /// Absent unless the creator permits onward delivery. Only the listed
+    /// devices may receive an unchanged S1 copy. S2 needs a transfer certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onward: Option<Vec<DeviceId>>,
     /// The creator.
     pub creator: PrincipalId,
     /// Its device that made the secret and sends every generation of it.

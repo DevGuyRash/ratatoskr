@@ -814,6 +814,7 @@ fn relay_transfers_count_and_leakage_and_enforces_child_floors() {
     let signer = SigningKey::generate(&mut rng, KeyClass::Device);
     let cert = Signed::sign(
         RelayCertificate {
+            after: rtk_types::Seq(1),
             source: CustodianId([1; 32]),
             parent_digest: p.digest().unwrap(),
             child: child.clone(),

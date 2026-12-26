@@ -814,17 +814,6 @@ impl CustodianPeer {
             Self::Remote(remote) => !remote.vouched,
         }
     }
-    /// Refuse what this custodian will: to let a value out to a key this daemon names without
-    /// evidence, by a relay or by sealing a value it makes to somebody else's custodian. It decides;
-    /// this says so before anybody is asked.
-    pub(crate) fn releases_to_named_keys(&self) -> Result<()> {
-        if self.stands_apart() {
-            return Err(Error::absent(
-                "a custodian apart from this daemon seals only an imported value to another custodian, once you confirm it on your other device; it makes none for one and passes none on",
-            ));
-        }
-        Ok(())
-    }
     /// Refuse what this custodian will even with evidence ([`rtk_custodian::KeyEvidence`]): one
     /// apart from this daemon for which root pinned no organization and log checks no key.
     pub(crate) fn checks_named_keys(&self) -> Result<()> {

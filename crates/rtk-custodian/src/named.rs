@@ -244,6 +244,7 @@ impl Custodian {
         recipient: &CustodianRecipient,
         policy: &rtk_secrets::policy::UsePolicy,
         space: rtk_types::SpaceId,
+        sender: rtk_types::PrincipalId,
         evidence: &[KeyEvidence],
     ) -> Result<rtk_crypto::X25519Public> {
         let evidence = evidence
@@ -298,7 +299,8 @@ impl Custodian {
             if !proof.at.is_fresh(self.now(), defaults::CONSENT_FRESHNESS) {
                 return Err(missing());
             }
-            if proof.custodian_key != Some(recipient.custodian_key)
+            if proof.sender != sender
+                || proof.custodian_key != Some(recipient.custodian_key)
                 || proof.recipient != recipient.principal
                 || proof.device != recipient.device
                 || proof.creator != policy.creator

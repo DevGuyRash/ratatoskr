@@ -23,6 +23,16 @@ pub(crate) use creation::finish_exchange;
 pub(crate) use creation::origin as creation_origin;
 pub use creation::{CreationDecision, activation_decision};
 
+pub(crate) fn require_native(endpoint: &crate::endpoint::EndpointRuntime) -> Result<()> {
+    if matches!(endpoint.enrolls_as(), crate::endpoint::EnrollAs::Bridge(_)) {
+        return Err(Error::refused(
+            Outcome::UnsupportedForRecipient,
+            "bridges cannot share or reveal secrets",
+        ));
+    }
+    Ok(())
+}
+
 /// Dispatch the secret family through the endpoint/custodian boundary.
 ///
 /// Import preparation exchanges metadata only. The CLI uploads the value directly to the
@@ -33,6 +43,12 @@ pub(super) async fn dispatch(
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
+    if matches!(
+        &request,
+        Request::SecretRelay(_) | Request::SecretForward(_) | Request::SecretReveal(_)
+    ) {
+        require_native(context.endpoint()?.as_ref())?;
+    }
     match request {
         Request::SecretGet(request) => {
             if operation != OperationId::SecretGet {
@@ -173,7 +189,6 @@ async fn forward(
     input: rtk_api::dto::SecretForwardRequest,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    crate::secret_sharing::onward()?;
     let endpoint = context.endpoint()?;
     endpoint
         .sequencer()
@@ -503,6 +518,7 @@ async fn prepare_put(
     let releases = if others.is_empty() {
         Ok(())
     } else {
+        require_native(&endpoint)?;
         recipients::checkable(&endpoint, peer(&context)?).await
     };
     if metadata
@@ -966,12 +982,22 @@ async fn plan_record(
     };
     let authority = endpoint
         .endpoint()
-        .sign_secret_authority(
+        .sign_onward_authority(
             slot.nonce,
             slot.generation,
             metadata.space,
             metadata.origin,
             *root.as_bytes(),
+            policy.relay.as_ref().map(|_| {
+                policy
+                    .recipients
+                    .iter()
+                    .filter(|r| {
+                        policy.relayable_to(&rtk_proto::RelayTarget::Principal(r.principal))
+                    })
+                    .filter_map(|r| r.device)
+                    .collect()
+            }),
         )
         .await
         .map_err(domain)?;
@@ -1200,25 +1226,10 @@ fn random<const N: usize>() -> [u8; N] {
     bytes
 }
 
-fn policy_from_input(
-    input: &rtk_api::dto::SecretMetadataInput,
-    principal: rtk_types::PrincipalId,
-    recipients: Vec<Recipient>,
-    now: rtk_types::Timestamp,
-    slot: &Slot,
-    t_cell: bool,
-) -> Result<UsePolicy> {
-    // Veiled execution needs the T-CELL hardware cell (§7.11). Creating a secret that can never
-    // be used is refused.
-    if !input.policy.veiled_uses.is_empty() && !t_cell {
-        return Err(Error::refused(
-            Outcome::CapabilityAbsent,
-            "veiled uses need the T-CELL hardware cell, which this host does not construct",
-        ));
-    }
-    let handle = slot.handle;
+/// Creation and narrowing use the same adapter grammar and exact destinations.
+fn use_clauses(input: &rtk_api::dto::SecretPolicyInput) -> Result<Vec<UseClause>> {
     let mut uses = Vec::new();
-    for (index, contained) in input.policy.contained_uses.iter().enumerate() {
+    for (index, contained) in input.contained_uses.iter().enumerate() {
         let (form, position) = match &contained.form {
             rtk_api::dto::ContainedForm::HttpHeader { name } => {
                 (ContainedForm::HttpHeader, name.clone())
@@ -1286,23 +1297,42 @@ fn policy_from_input(
             twin: None,
         });
     }
-    for (index, veiled) in input.policy.veiled_uses.iter().enumerate() {
+    for (index, veiled) in input.veiled_uses.iter().enumerate() {
         uses.push(veiled_clause(index, veiled)?);
     }
-    for bound in &input.policy.bound_uses {
+    for bound in &input.bound_uses {
         let clause = bound_clause(bound)?;
-        if input.policy.adapter_domain.as_ref().is_some_and(
+        if input.adapter_domain.as_ref().is_some_and(
             |domain| !matches!(&clause.form, UseForm::Bound { domain: own, .. } if own == domain),
         ) {
             return Err(Error::malformed("secret adapter domain"));
         }
         uses.push(clause);
     }
-    if uses.is_empty()
-        || (input.policy.adapter_domain.is_some() && input.policy.bound_uses.is_empty())
-    {
+    if uses.is_empty() || (input.adapter_domain.is_some() && input.bound_uses.is_empty()) {
         return Err(Error::refused(Outcome::Malformed, "secret policy form"));
     }
+    Ok(uses)
+}
+
+fn policy_from_input(
+    input: &rtk_api::dto::SecretMetadataInput,
+    principal: rtk_types::PrincipalId,
+    recipients: Vec<Recipient>,
+    now: rtk_types::Timestamp,
+    slot: &Slot,
+    t_cell: bool,
+) -> Result<UsePolicy> {
+    // Veiled execution needs the T-CELL hardware cell (§7.11). Creating a secret that can never
+    // be used is refused.
+    if !input.policy.veiled_uses.is_empty() && !t_cell {
+        return Err(Error::refused(
+            Outcome::CapabilityAbsent,
+            "veiled uses need the T-CELL hardware cell, which this host does not construct",
+        ));
+    }
+    let handle = slot.handle;
+    let uses = use_clauses(&input.policy)?;
     let budget = match &input.policy.budget {
         rtk_api::dto::SecretBudgetInput::None {} => BudgetPolicy {
             mode: BudgetMode::None,
@@ -1840,7 +1870,14 @@ pub fn render_activation(
     text.push_str("If it is for another of your devices, compare the key with what `rtk custodian get` shows there.\n");
     text.push_str("This deadline includes the space's retention ceiling at creation. A burn, revocation or shorter retention policy can end use sooner.\n");
     use std::fmt::Write;
-    if shared(&policy) {
+    if let Some(relay) = &policy.relay {
+        let _ = writeln!(
+            text,
+            "This secret may be passed on for up to {} hops to {:?}. Each transfer moves uses from the sender.",
+            relay.maximum_depth, relay.targets
+        );
+    }
+    if shared(&policy) || policy.relay.is_some() {
         let _ = writeln!(
             text,
             "Whoever else has it stops within {} minutes after you take it back on the device you share it from. A server that hides this from them on purpose can keep them going for up to {} hours. They also have to stop when that device was off for that long.",
@@ -1977,6 +2014,7 @@ async fn ceremony_inner(
         )?;
     }
     if found.reveal {
+        require_native(&endpoint)?;
         let record = crate::secret_state::Usable::load(
             &context.state_dir,
             handle,
@@ -2093,9 +2131,7 @@ async fn ceremony_inner(
                 rtk_proto::KeyMaterial::Ed25519(key) if grant.verify(key).is_ok() => Some(*key),
                 _ => None,
             })
-            .ok_or_else(|| {
-                Error::refused(Outcome::SignatureInvalid, "recipient controller grant")
-            })?;
+            .ok_or_else(|| Error::refused(Outcome::SignatureInvalid, "creator controller grant"))?;
         let facts = grant_facts(grant, key, separated, context.classes.controller);
         let verified = rtk_secrets::policy::VerifiedControllerGrant::verify(
             &facts.grant,
@@ -2109,7 +2145,7 @@ async fn ceremony_inner(
             },
             now,
         )
-        .map_err(|error| Error::refused(error.outcome(), "recipient controller grant evidence"))?;
+        .map_err(|error| Error::refused(error.outcome(), "creator controller grant evidence"))?;
         let clause = record
             .policy
             .clause(&grant.statement.use_name)

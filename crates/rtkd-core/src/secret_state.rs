@@ -141,6 +141,8 @@ pub(crate) type Signer = (rtk_crypto::X25519Public, rtk_crypto::VerifyingKey);
 /// A secret another principal, or another device of this one, sealed to this device's custodian.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Received {
+    #[serde(default)]
+    pub sources: Vec<(rtk_types::PrincipalId, Option<rtk_types::DeviceId>)>,
     /// The gift, by its creator's statement and the policy: what its standing is asked with.
     pub gift: rtk_sdk::SecretGift,
     #[serde(default)]
@@ -613,7 +615,11 @@ impl Usable {
                 space: received.gift.space,
                 gift: received.gift,
                 disclosure: received.disclosure,
-                sources: vec![(received.gift.creator, Some(received.gift.device))],
+                sources: if received.sources.is_empty() {
+                    vec![(received.gift.creator, Some(received.gift.device))]
+                } else {
+                    received.sources
+                },
                 policy: received.policy,
                 payload: Some(payload),
                 grants: received.grants,
@@ -639,7 +645,6 @@ impl Usable {
         Ok(Self {
             space: record.space,
             gift: record.gift()?,
-            disclosure: record.disclosure,
             facts: AcceptFacts {
                 creator_root: record.creator.root,
                 space: record.space,
@@ -651,6 +656,7 @@ impl Usable {
                 recipient_root: None,
                 held_before: record.held,
             },
+            disclosure: record.disclosure,
             policy: record.policy,
             payload: record.payload,
             grants: record.grants,

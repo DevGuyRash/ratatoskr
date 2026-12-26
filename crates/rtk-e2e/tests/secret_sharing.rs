@@ -233,7 +233,7 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     role.wait_running().await.unwrap();
     let (b_custodian, b_peer) = separate_custodian(homes[1].path(), true).await;
     let (c_custodian, c_peer, mut c_serving) = served_custodian(homes[2].path(), true).await;
-    let (_, d_peer) = separate_custodian(homes[3].path(), true).await;
+    let (d_custodian, d_peer) = separate_custodian(homes[3].path(), true).await;
     let apart = |remote: RemoteCustodian| CustodianPeer::Remote(Arc::new(remote.assume_vouched()));
     let person_peer = CustodianPeer::Local(role);
     let mut person = Party::start(&world, human, Some(person_peer.clone())).await;
@@ -327,8 +327,8 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     );
     assert_eq!(
         b.relay(handle, who(&d), 1, 1).await,
-        Err(Outcome::CapabilityAbsent),
-        "nothing is handed onward in this version"
+        Err(Outcome::PolicyDenied),
+        "a gift with no relay policy stays put"
     );
 
     // The creator and both recipients see the grants. The fourth member sees
@@ -454,6 +454,37 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     assert!(matches!(reply, Reply::Completed { .. }), "{reply:?}");
     eventually("the revocation", || ended(&c_custodian, revoked)).await;
     assert!(!ended(&c_custodian, left).await, "another secret stands");
+
+    // A relay moves three of eight uses and never mints a second generation.
+    confer(&person, &d, space, &["secret:use", "secret:share"]).await;
+    let plan = put(
+        &person,
+        credential(space, VALUE_LEN, &[(who(&b), 8)], &[who(&d)]),
+    )
+    .await
+    .unwrap();
+    let passed = give(&person, &phone, plan, &fresh()).await;
+    eventually("the original eight uses", || async {
+        b.remaining(passed).await == Some(8)
+    })
+    .await;
+    assert_eq!(b.relay(passed, who(&d), 3, 12).await, Ok(3));
+    eventually("the transferred partition", || async {
+        b.remaining(passed).await == Some(5) && d.remaining(passed).await == Some(3)
+    })
+    .await;
+    assert_eq!(
+        d.relay(passed, who(&c), 1, 13).await,
+        Err(Outcome::PolicyDenied)
+    );
+    assert!(matches!(
+        revoke(&person, passed).await,
+        Reply::Completed { .. }
+    ));
+    eventually("the same end at both custodians", || async {
+        ended(&b_custodian, passed).await && ended(&d_custodian, passed).await
+    })
+    .await;
 
     // ---- Revoked with the broker out of reach, while a rotation waits for its activation ----
     let away = given(&person, &[(who(&c), 4)], None).await;

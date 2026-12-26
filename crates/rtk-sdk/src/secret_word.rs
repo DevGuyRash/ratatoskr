@@ -191,7 +191,7 @@ fn state(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         let made_here = newest.device == ctx.inner.device;
         let held_elsewhere = given.iter().any(|given| {
             ctx.now < given.gift.expires
-                && given.recipients.iter().any(|to| *to != given.gift.device)
+                && (given.onward || given.recipients.iter().any(|to| *to != given.gift.device))
         });
         if !held_elsewhere || !made_here && !ctx.tx.exists(ENDED_HERE, &ended_key(space, handle))? {
             continue;

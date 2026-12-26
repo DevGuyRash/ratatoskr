@@ -162,6 +162,8 @@ impl Party {
             .verifying_key()
             .to_bytes();
         RelayCall {
+            after: rtk_types::Seq(1),
+            evidence: None,
             request: RelayRequest {
                 handle: policy.handle,
                 to: RelayTarget::Principal(to.principal),
@@ -250,6 +252,7 @@ fn child_of(parent: &UsePolicy, to: &Party, uses: u64) -> UsePolicy {
 fn authority(creator: &Creator, policy: &UsePolicy) -> Signed<SecretAuthority> {
     Signed::sign(
         SecretAuthority {
+            onward: None,
             creator: creator.principal,
             device: DeviceId::from_bytes([0xCD; 16]),
             nonce: [7; 32],
@@ -574,6 +577,12 @@ async fn relays_move_uses_along_a_chain_and_stop_at_its_depth() {
             .event,
         LedgerEvent::Relay { transferred: 4, .. }
     ));
+    assert_eq!(
+        ledger.statement.readers,
+        [creator.principal, b.principal, c.principal].into()
+    );
+    assert_eq!(ledger.statement.destination, c.principal.to_string());
+    assert_eq!(ledger.statement.scope.unwrap().principal, b.principal);
     // Without the relayer's published statement key the chain proves nothing.
     assert!(
         c.custodian

@@ -128,7 +128,7 @@ pub(super) async fn admit(
         .iter()
         .map(|recipient| (recipient.principal, recipient.device))
         .collect();
-    consents(client, space, policy, nonce, devices)
+    consents(client, space, policy, nonce, devices, None)
         .await
         .map(drop)
 }
@@ -139,8 +139,10 @@ async fn consents(
     policy: &UsePolicy,
     nonce: [u8; 32],
     devices: Vec<(PrincipalId, rtk_types::DeviceId)>,
+    authority: Option<rtk_proto::Signed<rtk_proto::SecretAuthority>>,
 ) -> Result<Vec<rtk_sdk::SecretConsent>> {
     let offered = rtk_sdk::OfferedSecret {
+        authority,
         custodians: policy
             .recipients
             .iter()
@@ -265,6 +267,7 @@ pub(super) async fn activation_evidence(
             policy,
             authority.statement.nonce,
             devices,
+            None,
         )
         .await?
         {
@@ -328,4 +331,37 @@ pub(super) async fn activation_evidence(
         }
     }
     Ok(delivery)
+}
+
+/// Require consent to the child, with the original maker and this relayer
+/// identified separately. A separate custodian checks the proof again.
+pub(super) async fn relay_evidence(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    peer: &crate::custody::CustodianPeer,
+    client: &rtk_sdk::BrokerClient,
+    child: &UsePolicy,
+    recipient: &SecretRecipient,
+    authority: rtk_proto::Signed<rtk_proto::SecretAuthority>,
+) -> Result<Option<Box<rtk_custodian::KeyEvidence>>> {
+    floor(child, recipient)?;
+    let answers = consents(
+        client,
+        authority.statement.space,
+        child,
+        authority.statement.nonce,
+        vec![(recipient.principal, recipient.device)],
+        Some(authority),
+    )
+    .await?;
+    let acceptance = answers
+        .into_iter()
+        .next()
+        .and_then(|a| a.acceptance)
+        .ok_or_else(|| Error::refused(Outcome::PolicyInputStale, "relay consent"))?;
+    if !peer.stands_apart() {
+        return Ok(None);
+    }
+    let mut proof = evidence(endpoint, recipient.principal, recipient.device).await?;
+    proof.acceptance = Some(acceptance);
+    Ok(Some(Box::new(proof)))
 }

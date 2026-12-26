@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-pub(crate) const OFFER_CONTROL: &str = "rtk.secret.offer/1";
+pub(crate) const OFFER_CONTROL: &str = "rtk.secret.offer/2";
 pub(crate) const ANSWER_CONTROL: &str = "rtk.secret.offer-answer/2";
 const CONSENT: &str = "secret-consent";
 const ANSWERED: &str = "secret-consent-answered";
@@ -46,6 +46,9 @@ type Uses = Vec<(String, UseClass)>;
 /// this whole, so it stands for no other secret and no wider one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OfferedSecret {
+    /// A relay carries the creator's original signed statement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<Signed<SecretAuthority>>,
     /// Device and key pairs in the proposed policy. Empty for a consent-only query.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub custodians: std::collections::BTreeMap<DeviceId, X25519Public>,
@@ -53,7 +56,7 @@ pub struct OfferedSecret {
     /// What the handle is made of, with its creator ([`rtk_proto::secret_handle_id`]).
     pub nonce: [u8; 32],
     pub generation: Generation,
-    /// Whose secret it is, who alone offers it.
+    /// Whose secret it is.
     pub creator: PrincipalId,
     pub uses: Vec<(String, UseClass)>,
 }
@@ -200,10 +203,9 @@ pub(crate) fn receive(
     consents(ctx, record, sender, Some(thread), sealed_to_me, &uses)
 }
 
-/// Keep a gift sealed to this device's custodian for its driver to hand over. While nothing is
-/// relayed, only the creator's own message gives one.
+/// Keep the envelope for this device only. Its creator's message still governs its lifetime.
 pub(crate) fn hold(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
-    if crate::secret_standing::gift_in(ctx, message)?
+    if crate::secret_standing::delivery_in(ctx, message)?
         .is_some_and(|given| given.recipients.contains(&ctx.inner.device))
     {
         ctx.tx
@@ -246,7 +248,22 @@ pub(crate) fn answer(
     {
         return Ok(());
     }
-    // While nothing is relayed, only its creator offers a secret.
+    // A third party may ask only about a real gift in this space.
+    let authorized = if sender == creator {
+        true
+    } else if let Some(authority) = &offer.secret.authority {
+        let a = &authority.statement;
+        a.creator == creator
+            && a.space == record.space
+            && a.nonce == offer.secret.nonce
+            && a.generation == offer.secret.generation
+            && a.onward.is_some()
+            && crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, a.creator, a.device)
+                .is_ok_and(|key| authority.verify(&key).is_ok())
+            && crate::secret_standing::original(ctx, a)?.is_some()
+    } else {
+        false
+    };
     let offered_key = offer.secret.custodians.get(&ctx.inner.device).copied();
     if !offer.secret.custodians.is_empty() && offered_key.is_none() {
         return Ok(());
@@ -265,7 +282,7 @@ pub(crate) fn answer(
     };
     let refusal = if !recognized {
         Some(Outcome::PolicyInputStale)
-    } else if sender != creator {
+    } else if !authorized {
         Some(Outcome::PolicyDenied)
     } else {
         let uses = &offer.secret.uses;
@@ -279,6 +296,7 @@ pub(crate) fn answer(
     let acceptance = if refusal.is_none() {
         Some(Signed::sign(
             rtk_proto::SecretAcceptance {
+                sender,
                 custodian_key: offered_key,
                 creator,
                 recipient: ctx.principal()?,
@@ -368,7 +386,8 @@ fn standing(
         let Ok(proof) = signed.verify(&key) else {
             return Ok(None);
         };
-        if proof.custodian_key != offered.custodians.get(&device).copied()
+        if proof.sender != ctx.principal()?
+            || proof.custodian_key != offered.custodians.get(&device).copied()
             || proof.device != device
             || proof.recipient != recipient
             || proof.creator != offered.creator
@@ -587,9 +606,24 @@ impl Endpoint {
         origin: rtk_proto::IngestOrigin,
         root: [u8; 32],
     ) -> Result<Signed<SecretAuthority>> {
+        self.sign_onward_authority(nonce, generation, space, origin, root, None)
+            .await
+    }
+
+    /// Bind the policy's onward permission and final S1 devices to the creator's statement.
+    pub async fn sign_onward_authority(
+        &self,
+        nonce: [u8; 32],
+        generation: Generation,
+        space: SpaceId,
+        origin: rtk_proto::IngestOrigin,
+        root: [u8; 32],
+        onward: Option<Vec<DeviceId>>,
+    ) -> Result<Signed<SecretAuthority>> {
         self.run(move |ctx| {
             Ok(Signed::sign(
                 SecretAuthority {
+                    onward,
                     creator: ctx.principal()?,
                     device: ctx.inner.device,
                     nonce,
@@ -630,7 +664,7 @@ impl Endpoint {
         self.run(|ctx| {
             let mut waiting = Vec::new();
             for (_, message) in ctx.tx.scan::<MessageRef>(RECEIVED, &[])? {
-                waiting.extend(crate::secret_standing::gift_in(ctx, message)?);
+                waiting.extend(crate::secret_standing::delivery_in(ctx, message)?);
             }
             Ok(waiting)
         })
@@ -661,7 +695,7 @@ impl Endpoint {
         uses: Vec<(String, UseClass)>,
     ) -> Result<()> {
         self.run(move |ctx| {
-            let given = crate::secret_standing::gift_in(ctx, message)?
+            let given = crate::secret_standing::delivery_in(ctx, message)?
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
             let record = crate::space::load(ctx.tx, message.space)?;
             crate::handoff::check_secret_constraints(ctx, &record, &uses)?;

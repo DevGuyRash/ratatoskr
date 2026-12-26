@@ -842,7 +842,7 @@ impl Custodian {
                     ));
                 }
                 recipient.custodian_key = self
-                    .named_recipient(recipient, policy, space, evidence)
+                    .named_recipient(recipient, policy, space, creator.principal, evidence)
                     .await?;
             }
         }

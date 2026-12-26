@@ -1382,6 +1382,8 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
     let b_cell_key = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Session);
     let relayer = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Session);
     let relay = |child: &UsePolicy| RelayCall {
+        after: rtk_types::Seq(1),
+        evidence: None,
         request: RelayRequest {
             handle: parent.handle,
             to: RelayTarget::Principal(principal(3)),

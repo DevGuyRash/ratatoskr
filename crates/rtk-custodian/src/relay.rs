@@ -51,6 +51,66 @@ fn unknown() -> Error {
 }
 
 impl Custodian {
+    /// A reservation and its transfer have the same recipient checks. The
+    /// transport key is the one the signed child policy actually names.
+    async fn relay_target(&self, call: &RelayCall, child: &UsePolicy) -> Result<()> {
+        self.can_check_named_keys()?;
+        let target = &call.request.recipient;
+        let [recipient] = child.recipients.as_slice() else {
+            return Err(Error::policy("one relay target"));
+        };
+        if recipient.principal != target.principal
+            || recipient.custodian != target.custodian_key.into()
+            || recipient.device.is_some_and(|id| id != target.device)
+            || target.principal == call.caller
+            || target.principal == child.creator
+        {
+            return Err(Error::policy("relay destination"));
+        }
+        if self.takes_named_keys() {
+            return Ok(());
+        }
+        let proof = call
+            .evidence
+            .as_deref()
+            .ok_or_else(|| Error::from(Outcome::PolicyInputStale))?;
+        let space = self
+            .read(|state, _| {
+                Ok(state
+                    .handles
+                    .get(&call.request.handle)
+                    .ok_or_else(unknown)?
+                    .space)
+            })
+            .await?;
+        let key = self
+            .named_recipient(
+                target,
+                child,
+                space,
+                call.caller,
+                std::slice::from_ref(proof),
+            )
+            .await?;
+        let named = &proof.named.statement;
+        if key != target.custodian_key
+            || recipient.device != Some(target.device)
+            || named
+                .custodian
+                .as_ref()
+                .is_none_or(|c| c.statement.custodian_class != call.recipient_custody)
+            || (named.kind == Some(rtk_proto::PrincipalKind::Agent)) != recipient.agent
+            || call.recipient_attested
+        {
+            return Err(Error::policy("relay target evidence"));
+        }
+        // Role membership is not part of the signed device evidence.
+        if matches!(call.request.to, rtk_proto::RelayTarget::Role { .. }) {
+            return Err(Outcome::CapabilityAbsent.into());
+        }
+        Ok(())
+    }
+
     /// Every check of a relay of `record` to the child `child`, and what it would change.
     fn decide_relay(
         &self,
@@ -170,9 +230,9 @@ impl Custodian {
         if self.serves_bridge() {
             return Err(Outcome::UnsupportedForRecipient.into());
         }
-        self.releases_to_named_keys()?;
         let now = self.now();
         let child = narrowed(call)?;
+        self.relay_target(call, &child).await?;
         let leak = SliceId(self.random());
         let proposal = self
             .read(|state, _| {
@@ -243,9 +303,9 @@ impl Custodian {
         if self.serves_bridge() {
             return Err(Outcome::UnsupportedForRecipient.into());
         }
-        self.releases_to_named_keys()?;
         let now = self.now();
         let narrowing = narrowed(&call)?;
+        self.relay_target(&call, &narrowing).await?;
         let handle = call.request.handle;
         let leak = SliceId(self.random());
         let keys = &self.inner.keys;
@@ -273,7 +333,11 @@ impl Custodian {
                 let entry = txn.record(
                     keys,
                     UseLedgerEntry {
-                        readers: crate::state::ledger_readers(&record.bundle.policy),
+                        readers: {
+                            let mut readers = crate::state::ledger_readers(&record.bundle.policy);
+                            readers.insert(call.request.recipient.principal);
+                            readers
+                        },
                         scope: Some(record.scope(call.caller)),
                         seq: 0,
                         use_class: None,
@@ -283,7 +347,7 @@ impl Custodian {
                             transferred: decided.transferred,
                         },
                         use_name: "secret.relay".to_owned(),
-                        destination: String::new(),
+                        destination: call.request.recipient.principal.to_string(),
                         stamp,
                         at: now,
                         outcome: None,
@@ -293,6 +357,7 @@ impl Custodian {
                         on_behalf_of: None,
                     },
                 )?;
+                txn.put_unposted(entry.statement.seq, call.caller);
                 Ok((record, decided, entry))
             })
             .await?;
@@ -301,6 +366,7 @@ impl Custodian {
         let parent = &record.bundle;
         let certificate = Signed::sign(
             RelayCertificate {
+                after: call.after,
                 source: keys.named_in(&parent.policy),
                 parent_digest: parent.policy.digest()?,
                 child: child.clone(),

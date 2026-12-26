@@ -269,10 +269,11 @@ pub(crate) async fn end_all_in(
 
 /// Whether any device but this one receives `record`'s secret.
 pub(crate) fn elsewhere(endpoint: &EndpointRuntime, record: &Record) -> bool {
-    record
-        .recipients
-        .iter()
-        .any(|recipient| recipient.device != endpoint.device())
+    record.policy.relay.is_some()
+        || record
+            .recipients
+            .iter()
+            .any(|recipient| recipient.device != endpoint.device())
 }
 
 /// Refuse to give `record`'s secret, or its next generation, once it ended, and where this device

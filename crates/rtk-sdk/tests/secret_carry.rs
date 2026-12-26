@@ -3,6 +3,8 @@
 //! the final user's custodian key unchanged, into a space with that user. The carrier holds
 //! nothing that opens it; the final user's endpoint hands that same envelope to its custodian.
 mod common;
+#[path = "common/gifts.rs"]
+mod gifts;
 use common::{Member, Pki, WAIT, eventually, introduce};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{Payload, PrincipalKind, SecretEnvelope, SecretPayload};
@@ -63,8 +65,20 @@ where
     let custodian = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(7104));
     let envelope =
         rtk_crypto::hpke_seal(&custodian.public_key(), b"custody", b"", b"sealed value").unwrap();
+    let authority = creator
+        .endpoint
+        .sign_onward_authority(
+            [71; 32],
+            rtk_types::Generation(1),
+            handoff,
+            rtk_proto::IngestOrigin::Import,
+            [11; 32],
+            Some(vec![user.device]),
+        )
+        .await
+        .unwrap();
     let handle = rtk_types::SecretHandle::new(
-        rtk_types::SecretHandleId::from_bytes([71; 16]),
+        authority.statement.handle().unwrap(),
         "carried handle".into(),
         rtk_types::SecretKind::Token,
         Vec::new(),
@@ -80,7 +94,7 @@ where
             envelope: envelope.clone(),
         }],
         policy: vec![7, 1, 0, 4],
-        authority: None,
+        authority: Some(authority),
     };
     let thread = creator
         .endpoint
@@ -165,6 +179,28 @@ where
         .unwrap();
     creators.wait_accepted(granted, WAIT).await.unwrap();
     eventually(&carrier.endpoint, || share(&carrier.endpoint)).await;
+    let mut silent = sealed.clone();
+    silent.authority = None;
+    let no_permission = gifts::post((&creator, &creators), handoff, silent).await;
+    eventually(&carrier.endpoint, || async {
+        carrier
+            .endpoint
+            .visible_message(no_permission)
+            .await
+            .is_ok()
+    })
+    .await;
+    assert_eq!(
+        carrier
+            .endpoint
+            .forward_sealed_secret(no_permission, delivery, thread)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    gifts::vouched((&creator, &creators)).await;
+    gifts::read((&carrier, &carriers), &creator, handoff).await;
     let forwarded = carrier
         .endpoint
         .forward_sealed_secret(source, delivery, thread)

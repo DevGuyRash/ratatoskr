@@ -801,6 +801,7 @@ async fn import_to_another_principal_requires_its_devices_signed_consent() {
         custodian_key: target,
     }];
     let consent = rtk_proto::SecretAcceptance {
+        sender: creator.principal,
         custodian_key: Some(target),
         creator: creator.principal,
         recipient: other,

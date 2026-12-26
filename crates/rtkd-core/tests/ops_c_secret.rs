@@ -1338,10 +1338,8 @@ fn reported<T: std::fmt::Debug>(answer: Result<Response<T>, rtk_api::ApiError>) 
 /// `secret.relay` needs `secret:share` (§7.11) under fresh authority before any policy or
 /// recipient check, and the note-to-self space never grants it (§6.11): a relayable secret
 /// there is refused for that right, and an unknown handle is not found.
-/// No secret is handed onward in this version, whatever its creator allowed (`secret_sharing`), and
-/// a relay says so before it looks at the secret.
 #[tokio::test]
-async fn a_secret_is_not_relayed_though_its_policy_allows_it() {
+async fn a_relay_requires_share_authority_and_an_existing_handle() {
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(state.path()).await;
     let up = up(&daemon).await;
@@ -1350,7 +1348,10 @@ async fn a_secret_is_not_relayed_though_its_policy_allows_it() {
     metadata.policy.relay_to = vec![target.clone()];
     metadata.policy.max_relay_depth = 1;
     let handle = upload(&daemon, metadata).await;
-    for handle in [handle, SecretHandleId::from_bytes([67; 16])] {
+    for (handle, expected) in [
+        (handle, Outcome::PolicyDenied),
+        (SecretHandleId::from_bytes([67; 16]), Outcome::NotFound),
+    ] {
         let request = SecretRelayRequest {
             relay: RelayInput {
                 handle,
@@ -1367,7 +1368,7 @@ async fn a_secret_is_not_relayed_though_its_policy_allows_it() {
             .unwrap();
         assert_eq!(
             refused.reply.outcome(),
-            Some(&Outcome::CapabilityAbsent),
+            Some(&expected),
             "relay: {:?}",
             refused.reply
         );

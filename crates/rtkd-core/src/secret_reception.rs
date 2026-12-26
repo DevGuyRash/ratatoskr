@@ -7,8 +7,9 @@
 //! verifies every signature those keys made and opens the envelope; no value reaches this
 //! process. The recipient's own token issuer is made here and pinned with the acceptance.
 //!
-//! Only the creator's own message brings a secret in, while nothing is handed onward
-//! ([`crate::secret_sharing`]). Whether it still stands is [`rtk_sdk::SecretStanding`]'s to say, here and at every use; how its end reaches the
+//! A delivery keeps the creator's message as its root. The relayer's
+//! signed transfer accounts for the child slice. [`rtk_sdk::SecretStanding`]
+//! decides whether it still stands here and at every use. How its end reaches the
 //! custodian is in [`crate::secret_ends`]. The same round keeps this device's word on what it gave
 //! itself ([`rtk_sdk::Endpoint::vouch_for_secrets`]).
 use crate::custody::CustodianPeer;
@@ -254,7 +255,14 @@ async fn receive(
                     return Ok(());
                 }
                 tracing::warn!(target: "rtk_service", %error, "a received secret was refused");
-                // An acceptance that was cut off may have left it in custody.
+                // A refused copy must never retire a handle already in use.
+                // Only clean up the exact interrupted handover.
+                if !secret_state::load_received(&context.state_dir, given.gift.handle)?
+                    .is_some_and(|r| !r.accepted && r.message == message)
+                {
+                    sdk.secret_handed_over(message).await.map_err(domain)?;
+                    continue;
+                }
                 let (handle, generation) = (given.gift.handle, given.gift.generation);
                 if let Err(error) =
                     crate::secret_ends::tell(custodian, GateCall::Retire { handle, generation })
@@ -282,6 +290,7 @@ async fn accept(
     given: SecretGift,
     message: MessageRef,
 ) -> Result<SecretHandleId> {
+    super::ops::secret::require_native(endpoint)?;
     let sdk = endpoint.endpoint();
     let refused = |error: rtk_sdk::SdkError, what| Error::refused(error.outcome(), what);
     endpoint
@@ -301,9 +310,9 @@ async fn accept(
             break;
         }
     }
-    let payload = found
-        .map_err(|error: rtk_sdk::SdkError| refused(error, "received secret"))?
-        .into_payload();
+    let verified = found.map_err(|error: rtk_sdk::SdkError| refused(error, "received secret"))?;
+    let sender = verified.sender();
+    let payload = verified.into_payload();
     let bundle = PolicyBundle::decode(&payload.policy).map_err(domain)?;
     let policy = bundle.policy.clone();
     let source = endpoint.kt_reader().await.ok();
@@ -318,8 +327,8 @@ async fn accept(
     if gift.handle != policy.handle
         || gift.creator != policy.creator
         || gift.generation != policy.generation
-        || bundle.root.is_some()
-        || !bundle.relays.is_empty()
+        || bundle.root.is_some() == bundle.relays.is_empty()
+        || (!bundle.relays.is_empty() && (stated.onward.is_none() || message.space != gift.space))
         || gift
             != (SecretGift {
                 expires: policy.expires,
@@ -353,6 +362,19 @@ async fn accept(
     sdk.check_secret_authority(authority, source)
         .await
         .map_err(|error| refused(error, "the secret's creator"))?;
+    if bundle.relays.is_empty()
+        && !sdk.original_secret_message(message).await.map_err(domain)?
+        && (!stated
+            .onward
+            .as_ref()
+            .is_some_and(|ids| ids.contains(&endpoint.device()))
+            || !policy.relayable_to(&rtk_proto::RelayTarget::Principal(endpoint.principal())))
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "no permission to carry this copy",
+        ));
+    }
     let uses = policy
         .uses
         .iter()
@@ -363,6 +385,53 @@ async fn accept(
         .map_err(|error| refused(error, "consent to the secret"))?;
     // Fellow recipients sign the reservations of a sequenced budget.
     let mut relay_signers = Vec::new();
+    let mut sources = vec![(gift.creator, Some(gift.device))];
+    if let Some(root) = &bundle.root {
+        let mut parent = root;
+        let mut after = gift.after;
+        for transfer in &bundle.relays {
+            let cert = &transfer.statement;
+            let invalid =
+                || Error::refused(Outcome::SignatureInvalid, "relay source or log position");
+            let from = parent
+                .recipients
+                .iter()
+                .find(|r| r.custodian == cert.source)
+                .ok_or_else(invalid)?;
+            let device = from.device.ok_or_else(invalid)?;
+            if cert.after < after
+                || cert.after >= message.seq
+                || !sdk
+                    .secret_relayer_stayed(gift.space, device, cert.after)
+                    .await
+                    .map_err(domain)?
+            {
+                return Err(invalid());
+            }
+            let key = rtk_crypto::X25519Public::from_bytes(from.custodian.0);
+            let signer = sdk
+                .custodian_statement_key(from.principal, key, source)
+                .await
+                .map_err(domain)?;
+            transfer.verify(&signer).map_err(|_| invalid())?;
+            relay_signers.push((key, signer));
+            sources.push((from.principal, Some(device)));
+            parent = &cert.child;
+            after = cert.after;
+        }
+        if parent != &policy || sources.last().and_then(|p| p.1) != Some(sender) {
+            return Err(Error::refused(
+                Outcome::SignatureInvalid,
+                "relay sender or child policy",
+            ));
+        }
+        if !endpoint.revoked_among(sources.clone()).await?.is_empty() {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "retired relay source",
+            ));
+        }
+    }
     if policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced {
         for named in &policy.recipients {
             let named_key = rtk_crypto::X25519Public::from_bytes(named.custodian.0);
@@ -411,6 +480,7 @@ async fn accept(
         held_before: false,
     };
     let mut received = Received {
+        sources,
         disclosure: Default::default(),
         gift,
         message,
