@@ -1432,5 +1432,23 @@ async fn enabling_burns_uses_the_configured_ceiling() {
             .retention_ceiling,
         Some(DurationMs::from_days(12))
     );
+    // The operational default is optional when it would violate the new floor.
+    let floor = DurationMs::from_days(13);
+    let (change, _) = alice
+        .endpoint
+        .change_space_policy(
+            space,
+            Generation(2),
+            rtk_sdk::space_management::PolicyChange {
+                retention: rtk_types::RetentionClass::new(floor, None),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(change, WAIT).await.unwrap();
+    let policy = alice.endpoint.managed_policy(space).await.unwrap();
+    assert_eq!(policy.retention_floor, floor);
+    assert_eq!(policy.retention_ceiling, None);
     a.close().await;
 }

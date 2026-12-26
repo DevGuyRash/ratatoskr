@@ -688,7 +688,10 @@ impl Endpoint {
                     .as_ref()
                     .is_some_and(|options| !options.allowed_triggers.is_empty())
             {
-                next.retention_ceiling = Some(ctx.operational()?.burn_ceiling);
+                next.retention_ceiling = rtk_retention::policy::default_ceiling(
+                    next.retention_floor,
+                    ctx.operational()?.burn_ceiling,
+                );
             }
             next.envelope()?
                 .validate_default(&next.default_burn, ctx.now)?;
