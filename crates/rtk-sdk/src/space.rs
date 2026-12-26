@@ -2798,6 +2798,12 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     if record.policy.kind == SpaceKind::Group && record.policy.policy.floor.without_separation() {
         label_text = format!("{label_text}\n{WITHOUT_SEPARATION}");
     }
+    if roster
+        .iter()
+        .any(|member| member.device != ctx.inner.device)
+    {
+        label_text.push_str("\nEach device signs its own claim of capability support. The running builds of other devices are unverified.");
+    }
     let verified_within = crate::verification::required(ctx.tx, &record)?;
     let content_held = crate::verification::hold(ctx, &record)?.is_some();
     let size_buckets = record.policy.padding().to_vec();
@@ -3242,8 +3248,9 @@ fn verify_invitation_signature(
     // What the invitee is told of the space, in the airlock and in a ceremony, is read from these:
     // they have to be what a space can be, and agree with each other (§20.1).
     if statement.policy.kind == SpaceKind::Group {
-        crate::space_management::policy_shape(&statement.policy, &statement.group)?;
+        crate::space_management::policy_shape(ctx, &statement.policy, &statement.group)?;
     } else {
+        rtk_proto::check_unattested(&statement.group.required_proven)?;
         crate::transparent::check_agreement(&statement.policy, &statement.group)?;
     }
     check_note(statement.note.as_deref())?;

@@ -126,7 +126,11 @@ const MAX_RESTRICTED_REGISTERS: usize = 256;
 
 /// Whether a space can be what `policy` and `group` say, for whoever makes, changes or is asked to
 /// join it.
-pub(crate) fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
+pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
+    if !group.required_proven.is_empty() {
+        crate::withdrawal::require_usable(ctx.tx, &group.required_proven)?;
+    }
+    rtk_proto::check_unattested(&group.required_proven)?;
     policy
         .labels
         .validate()
@@ -299,6 +303,10 @@ fn plan_named(
     planned.policy.policy.history_none =
         matches!(planned.group.history, rtk_mls::HistoryPolicy::None);
     planned.group.required.extend(options.group.required);
+    planned
+        .group
+        .required_proven
+        .extend(options.group.required_proven);
     planned.group.witness_keys = options.group.witness_keys;
     if let Some(k) = options.witness_k {
         planned.policy.witness_k = k;
@@ -309,7 +317,7 @@ fn plan_named(
     if let Some(within) = options.verified_within {
         planned.policy.verified_within = within;
     }
-    policy_shape(&planned.policy, &planned.group)?;
+    policy_shape(ctx, &planned.policy, &planned.group)?;
     space::require_creator_floor(ctx, &planned.policy)?;
     let principals: Vec<_> = planned.policy.rights.keys().copied().collect();
     for principal in principals {
@@ -654,7 +662,7 @@ impl Endpoint {
                 let rights = space::expected_rights(&next, principal);
                 next.rights.insert(principal, rights);
             }
-            policy_shape(&next, &group)?;
+            policy_shape(ctx, &next, &group)?;
             keeps_floor(&record.policy, &next)?;
             crate::auto_admit::choose(ctx, &record, &next, stated)?;
             if next.retention_ceiling.is_none()
@@ -1247,7 +1255,7 @@ fn check_change(ctx: &Ctx<'_>, space: SpaceId, change: &Change) -> Result<()> {
     if own != change.policy || rtk_codec::to_vec(change)?.len() > MAX_CHANGE {
         return Err(Outcome::Malformed.into());
     }
-    policy_shape(&change.policy, &change.group)?;
+    policy_shape(ctx, &change.policy, &change.group)?;
     keeps_floor(&record.policy, &change.policy)?;
     space::check_policy(ctx, space, &change.policy, &change.statement.statement)
 }

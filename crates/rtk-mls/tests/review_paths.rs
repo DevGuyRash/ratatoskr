@@ -44,6 +44,35 @@ fn future_ciphertext_waits_for_commits_and_then_decrypts() {
 }
 
 #[test]
+fn signed_support_does_not_meet_a_proof_requirement() {
+    let w = World::new();
+    let mut alice = w.device(1);
+    let mut bob = w.device(2);
+    let id: CapabilityId = "register".parse().unwrap();
+    let old = GroupPolicy {
+        required: [id.clone()].into(),
+        ..Default::default()
+    };
+    let group = alice.create(&w, space(), old.clone());
+    invite(&w, group, &mut alice, &mut bob);
+    let mut next = old.clone();
+    next.required_proven.insert(id.clone());
+    let encoded = next.encode().unwrap();
+    assert_ne!(encoded, old.encode().unwrap());
+    assert_eq!(GroupPolicy::decode(&encoded).unwrap(), next);
+    let header = alice.header(space());
+    {
+        let tx = alice.store.transaction();
+        let p = Provider::new(&w.crypto, &mut alice.rng, &tx);
+        let error = group
+            .update_policy(&p, &alice.signer, &header, &next, &w.validation())
+            .unwrap_err();
+        assert_eq!(error.outcome(), Outcome::UnsupportedRequirement { id });
+    }
+    assert_eq!(alice.info(&w, group).policy, old);
+}
+
+#[test]
 fn policy_update_is_visible_to_the_sender_and_receiver_before_merge() {
     let w = World::new();
     let mut alice = w.device(1);
@@ -201,6 +230,16 @@ fn welcome_policy_and_ciphersuite_must_match_the_invitation() {
     };
     assert_eq!(u16::from(decoded.ciphersuite()), 3);
     for (welcome, expected, outcome) in [
+        (
+            &messages.welcome,
+            GroupPolicy {
+                required_proven: ["register".parse().unwrap()].into(),
+                ..Default::default()
+            },
+            Outcome::UnsupportedRequirement {
+                id: "register".parse().unwrap(),
+            },
+        ),
         (
             &messages.welcome,
             GroupPolicy {
