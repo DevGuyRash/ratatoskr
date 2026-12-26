@@ -176,30 +176,43 @@ fn sweep_records(
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(store_error)?
     };
+    // Checkpoints belong to a principal in a space, not to an individual
+    // credential. Finish the scan before retiring any shared state.
+    let mut expired = BTreeSet::new();
+    let mut live = BTreeSet::new();
     for (key, bytes) in records {
         let record = decode_record(&bytes)?;
-        let demotion_tombstone_expired = record.revoked
-            && !record.operator_revoked
-            && record.revoked_at.is_some_and(|at| {
-                now.saturating_since(at)
-                    >= rtk_sdk::services::types::defaults::LEDGER_DETAIL_RETENTION
-            });
-        let operator_revocation_expired = record.operator_revoked
-            && record
-                .registration
-                .expires
-                .is_some_and(|expires| expires <= now);
-        if demotion_tombstone_expired
-            || operator_revocation_expired
-            || (!record.revoked
-                && record
-                    .registration
-                    .expires
-                    .is_some_and(|expires| expires <= now))
-        {
-            tx.execute("DELETE FROM endpoint_kv WHERE key=?1", [&key])
-                .map_err(store_error)?;
+        let pair = (record.registration.principal, record.registration.space);
+        let elapsed = record
+            .registration
+            .expires
+            .is_some_and(|expires| expires <= now);
+        if !record.revoked && !elapsed {
+            live.insert(pair);
+            continue;
         }
+        if !record.revoked {
+            expired.insert(pair);
+        } else {
+            // Revocation already cleared the checkpoints. Keep its tombstone
+            // until credential expiry or, for a demotion, the retention deadline.
+            let can_forget = if record.operator_revoked {
+                elapsed
+            } else {
+                record.revoked_at.is_some_and(|at| {
+                    now.saturating_since(at)
+                        >= rtk_sdk::services::types::defaults::LEDGER_DETAIL_RETENTION
+                })
+            };
+            if !can_forget {
+                continue;
+            }
+        }
+        tx.execute("DELETE FROM endpoint_kv WHERE key=?1", [&key])
+            .map_err(store_error)?;
+    }
+    for &(principal, space) in expired.difference(&live) {
+        forget_cursors(tx, principal, space)?;
     }
     Ok(())
 }
@@ -228,15 +241,13 @@ fn checkpoints(tx: &rusqlite::Transaction<'_>) -> std::result::Result<(), StoreE
 
 fn forget_cursors(
     tx: &rusqlite::Transaction<'_>,
-    registration: &DelegateRegistration,
+    principal: PrincipalId,
+    space: SpaceId,
 ) -> std::result::Result<(), StoreError> {
     checkpoints(tx)?;
     tx.execute(
         "DELETE FROM inbox_checkpoints WHERE principal=?1 AND space=?2",
-        rusqlite::params![
-            registration.principal.as_bytes(),
-            registration.space.as_bytes()
-        ],
+        rusqlite::params![principal.as_bytes(), space.as_bytes()],
     )
     .map_err(store_error)?;
     Ok(())
@@ -693,7 +704,11 @@ impl AuthStore {
                         let (key, bytes) = row.map_err(store_error)?;
                         let mut record = decode_record(&bytes)?;
                         if record.registration.principal == principal {
-                            forget_cursors(tx, &record.registration)?;
+                            forget_cursors(
+                                tx,
+                                record.registration.principal,
+                                record.registration.space,
+                            )?;
                             record.revoked = true;
                             record.revoked_at = Some(now);
                             if let Some(assistant) = &record.registration.assistant {
@@ -888,7 +903,11 @@ impl AuthStore {
                     for (key, bytes) in records {
                         let mut record = decode_record(&bytes)?;
                         if ended(&record.registration) {
-                            forget_cursors(tx, &record.registration)?;
+                            forget_cursors(
+                                tx,
+                                record.registration.principal,
+                                record.registration.space,
+                            )?;
                             record.revoked = true;
                             record.operator_revoked = true;
                             record.revoked_at = Some(now);
