@@ -111,7 +111,10 @@ impl Pair {
                     }
             ));
         } else {
-            assert_eq!(completed(reply).requested, message.wake);
+            let rtk_api::dto::MessageSendResult::Accepted(sent) = completed(reply) else {
+                panic!("a sequenced message is needed to report on its wake");
+            };
+            assert_eq!(sent.requested, message.wake);
         }
         let found = self.held(&self.alice, &message.text).await;
         assert_eq!(self.held(&self.bob, &message.text).await, found);
