@@ -279,6 +279,7 @@ fn a_lookup_tells_a_name_that_leads_elsewhere_from_the_links_own() {
         ("shortCode", serde_json::json!("b".repeat(52))),
         ("shortUrl", serde_json::json!("https://other.example/x")),
         ("hasRedirectRules", serde_json::json!(true)),
+        ("longUrl", serde_json::json!("")),
     ] {
         let mut unclear = moved.clone();
         unclear[field] = value;
