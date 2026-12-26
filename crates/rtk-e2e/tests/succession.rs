@@ -191,6 +191,7 @@ struct World<P, J> {
     env: Env,
     pki: sdk::Pki,
     clock: sdk::OffClock,
+    push: Arc<rtk_broker::RecordingPush>,
     primary: P,
     authority: J,
     evidence: J,
@@ -220,6 +221,7 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
             evidence,
             env,
             clock,
+            push: Arc::new(rtk_broker::RecordingPush::new()),
             pki,
         }
     }
@@ -241,7 +243,11 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
             self.env.tls(),
             "127.0.0.1:0".parse().unwrap(),
             rtk_broker::operator_statement(&common::operator()),
-            Arc::new(rtk_broker::ProviderPush::new(None, None)),
+            if seed == SECOND {
+                self.push.clone()
+            } else {
+                Arc::new(rtk_broker::RecordingPush::new())
+            },
             self.env.path(if seed == self.env.seed {
                 "first"
             } else if seed == SECOND {
@@ -347,6 +353,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     lose_quorum: bool,
 ) {
     let World {
+        push,
         clock,
         env,
         pki,
@@ -360,6 +367,16 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     let mut b = Seat::new(env, pki, &first, 9202).await;
     sdk::introduce(&a.member, &b.member).await;
     let owner = &a.member.endpoint;
+    let platform = rtk_sdk::PushPlatform::Apns;
+    b.member
+        .endpoint
+        .register_push(platform, vec![38; 32])
+        .await
+        .unwrap();
+    sdk::eventually(&b.member.endpoint, || async {
+        b.member.endpoint.push_status().await.unwrap() == rtk_sdk::PushStatus::Registered(platform)
+    })
+    .await;
     let space = owner
         .create_space(
             pki.template(rtk_policy::SpaceTemplate::Direct),
@@ -1036,9 +1053,54 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
             .outcome(),
         Outcome::SignatureInvalid
     );
-    let next = a.say(space, "three").await;
+    sdk::eventually(&b.member.endpoint, || async {
+        b.member.endpoint.push_status_for(space).await.unwrap()
+            == rtk_sdk::PushStatus::Registered(platform)
+    })
+    .await;
+    b.client.stop().await.unwrap();
+    let mut wake = rtk_sdk::Compose::new(
+        space,
+        owner.space_info(space).await.unwrap().main_thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "three".into(),
+            supersedes: None,
+        }),
+    );
+    wake.wake = rtk_types::WakeLevel::Normal;
+    wake.wake_targets.insert(b.member.principal);
+    let sent = owner.send(wake).await.unwrap();
+    let next = a.client.wait_accepted(sent, sdk::WAIT).await.unwrap();
+    tokio::time::timeout(sdk::WAIT, async {
+        while !push.pings().iter().any(|ping| {
+            ping.device == b.member.device
+                && ping.broker == second.broker_id()
+                && ping.platform == platform
+        }) {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the replacement woke the sleeping recipient");
+    b.connect(&world, space, second.local_addr()).await;
+    assert_eq!(
+        b.client.receive_push_ping(sdk::WAIT).await.unwrap(),
+        rtk_sdk::PingDecision::Fetch
+    );
     assert_eq!(next, Seq(tip.0 + 1));
     b.sees(space, next, &["one", "two", "three"]).await;
+    b.member.endpoint.withdraw_push().await.unwrap();
+    let ping = *push.pings().last().unwrap();
+    tokio::time::timeout(sdk::WAIT, async {
+        while rtk_broker::PushDispatcher::ping(&**push, ping)
+            .await
+            .is_ok()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the replacement forgot the registration");
     let fourth = b.say(space, "four").await;
     a.sees(space, fourth, &["one", "two", "three", "four"])
         .await;

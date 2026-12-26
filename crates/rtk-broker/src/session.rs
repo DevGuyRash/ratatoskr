@@ -2124,7 +2124,7 @@ where
         // A replacement serves this conversation only, including the compound
         // frames that the ordinary local/remote dispatcher splits by space.
         let allowed = match (frame.cap.as_str(), frame.op.as_str()) {
-            (caps::SIGNATURE_BINDING, core_ops::SESSION_CLOSE) => true,
+            (caps::SIGNATURE_BINDING, core_ops::SESSION_CLOSE | wire::ops::PUSH_REGISTER) => true,
             (caps::SIGNATURE_BINDING, core_ops::SESSION_RESUME) => frame
                 .open::<SessionResume>()?
                 .cursors
@@ -2663,6 +2663,13 @@ where
         }
         (caps::SIGNATURE_BINDING, wire::ops::PUSH_REGISTER) => {
             let register: wire::PushRegister = frame.open()?;
+            // Withdrawal stays available after leaving. Only a current member
+            // can register on this single-space service.
+            if let Some(only) = shared.appointed
+                && !register.token.is_empty()
+            {
+                member_of(shared, &caller, only).await?;
+            }
             if register.token.len() > 4_096 {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }

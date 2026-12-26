@@ -1876,9 +1876,14 @@ async fn run_session<T: FrameTransport>(
         if std::mem::take(&mut due) {
             last_pass = tokio::time::Instant::now();
             changes.mark_unchanged();
-            if space.is_none() {
-                inflight.push.present(endpoint, &mut session).await?;
-            }
+            inflight
+                .push
+                .present(
+                    endpoint,
+                    &mut session,
+                    space.map(|_| rtk_proto::BrokerId::from_key(&broker_key)),
+                )
+                .await?;
             // Items past a long wait were dropped, and nobody sends them again unasked.
             for (space, after) in endpoint.run(|ctx| receive::short(ctx)).await? {
                 if !inflight.route.serves(space) {
