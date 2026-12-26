@@ -2477,8 +2477,8 @@ async fn run(
             let _ = task.await;
         }
         context.gateway.shutdown().await;
-        operator_runtime.stop_monitoring().await;
-        context.agents.stop_monitoring().await;
+        operator_runtime.shutdown().await;
+        context.agents.shutdown().await;
         api_result?;
         signal_result.map_err(Error::from)
     }
