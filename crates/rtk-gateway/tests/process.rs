@@ -514,6 +514,11 @@ async fn scenario(mut env: Env) {
     })
     .await;
     sdk::confirm_growth(&second, space).await;
+    sdk::eventually(&third.endpoint, || async {
+        third.endpoint.inbox_entry(source).await.unwrap().is_some()
+    })
+    .await;
+    sdk::confirm_growth(&third, space).await;
     let mut update = Compose::new(
         space,
         thread,
