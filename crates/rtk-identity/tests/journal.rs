@@ -3512,3 +3512,13 @@ fn a_premature_receipt_cannot_spend_a_code() {
     );
     assert_eq!(held.high_risk_withheld_until(), Some(at(162 * HOUR)));
 }
+
+/// §4.5. A carried history and a locally held one have the same rotation reserve.
+#[test]
+fn device_lists_allow_one_extra_key_per_device() {
+    use rtk_identity::history::DeviceLists;
+    assert!(!DeviceLists::too_long(3, 1, 0, 4097));
+    assert!(!DeviceLists::too_long(4096, 4096, 4096, 8192));
+    assert!(DeviceLists::too_long(4096, 4096, 4096, 8193));
+    assert!(DeviceLists::too_long(4097, 0, 0, 0));
+}
