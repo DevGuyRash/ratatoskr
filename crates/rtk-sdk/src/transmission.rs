@@ -126,18 +126,24 @@ impl Admission {
         ctx: &Ctx<'_>,
         reread: &mut Vec<(SpaceId, rtk_types::Seq)>,
     ) -> Result<bool> {
-        if !self.latest(ctx.tx)? || !ctx.tx.exists(RETRY, &self.id.0)? {
-            return Ok(false);
-        }
         if ctx.now < self.until {
-            return Ok(true);
+            return Ok(self.latest(ctx.tx)? && ctx.tx.exists(RETRY, &self.id.0)?);
         }
-        if let Some(record) = crate::space::find(ctx.tx, self.space)?
+        reread.extend(self.reconcile(ctx)?);
+        Ok(false)
+    }
+
+    /// Both silence and an explicit unknown answer leave the attempt
+    /// charged. Check the log before allowing a later transmission.
+    pub fn reconcile(self, ctx: &Ctx<'_>) -> Result<Option<(SpaceId, rtk_types::Seq)>> {
+        if self.latest(ctx.tx)?
+            && ctx.tx.exists(RETRY, &self.id.0)?
+            && let Some(record) = crate::space::find(ctx.tx, self.space)?
             && (record.is_followed() || record.state == crate::SpaceState::Leaving)
         {
-            reread.push((self.space, record.cursor));
+            return Ok(Some((self.space, record.cursor)));
         }
-        Ok(false)
+        Ok(None)
     }
 }
 
@@ -327,10 +333,6 @@ pub(crate) fn answer(
     let Some(entry) = outbox::load(ctx.tx, id)?.filter(outbox::OutboxEntry::waits) else {
         return Ok(false);
     };
-    if matches!(outcome, Outcome::OutcomeUnknown { reason: None }) {
-        // Keep the original bytes, idempotency key and unanswered-attempt count.
-        return Ok(true);
-    }
     // A later routing failure says nothing about an earlier unanswered
     // attempt. Overload spends time but no ambiguous-attempt allowance.
     let retry = match outcome {
