@@ -60,9 +60,12 @@ pub struct KeyRotationRecord {
     pub rotation: crate::DeviceKeyRotation,
 }
 
-/// The most entries that one list of a principal's facts has, but for new keys
+/// The most entries that one list of a principal's facts has, but for devices and new keys
 /// ([`DeviceLists::has_room`]).
 pub const LONGEST: usize = 4096;
+/// The most devices, removed ones among them. The authority names all that are left in one record of
+/// the transparency log, with a custodian for each, and that has to stay under 1 MiB (§7.6).
+pub const DEVICES: usize = 1024;
 /// How many recoveries with the recovery code count. Each uses up a code that a person wrote down.
 pub const RECOVERIES: usize = 32;
 
@@ -77,7 +80,7 @@ pub struct DeviceLists {
 impl DeviceLists {
     /// Whether one of its lists is longer than anything that is recorded.
     pub fn too_long(chain: usize, removals: usize, codes: usize, keys: usize) -> bool {
-        chain > LONGEST || removals > LONGEST || codes > LONGEST || keys > 2 * LONGEST
+        chain > DEVICES || removals > LONGEST || codes > LONGEST || keys > LONGEST + DEVICES
     }
 
     /// Whether this history has room for `change` behind it. One that has none counts for nothing, and
@@ -96,17 +99,17 @@ impl DeviceLists {
                 .filter(|by| matches!(by, rtk_proto::Admitter::RecoverySigner(_)))
                 .count()
         };
-        let other = |held: usize| {
-            held < LONGEST - RECOVERIES || held - recovered().min(held) < LONGEST - RECOVERIES
+        let other = |held: usize, most: usize| {
+            held < most - RECOVERIES || held - recovered().min(held) < most - RECOVERIES
         };
         match change {
             DeviceSetChange::Admitted { certificate, .. } => {
                 match certificate.statement.admitted_by {
                     rtk_proto::Admitter::RecoverySigner(_) => recovered() < RECOVERIES,
-                    _ => other(self.chain.len()),
+                    _ => other(self.chain.len(), DEVICES),
                 }
             }
-            DeviceSetChange::RecoveryRotated { .. } => other(self.recovery_changes.len()),
+            DeviceSetChange::RecoveryRotated { .. } => other(self.recovery_changes.len(), LONGEST),
             DeviceSetChange::KeyRotated { rotation, .. } => {
                 let beyond = self.rotations.iter().skip(LONGEST);
                 self.rotations.len() < LONGEST

@@ -3465,7 +3465,7 @@ fn device_of_many(number: u64) -> Device {
 }
 
 /// How many devices an identity may have had, beside those that recoveries bring.
-const DEVICES: u64 = 4_064;
+const DEVICES: u64 = 992;
 /// How many recoveries of an identity count.
 const RECOVERIES: u8 = 32;
 

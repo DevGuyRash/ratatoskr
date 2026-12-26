@@ -3584,7 +3584,7 @@ fn a_removal_that_nobody_signed_settles_nothing() {
 fn device_lists_allow_one_extra_key_per_device() {
     use rtk_identity::history::DeviceLists;
     assert!(!DeviceLists::too_long(3, 1, 0, 4097));
-    assert!(!DeviceLists::too_long(4096, 4096, 4096, 8192));
-    assert!(DeviceLists::too_long(4096, 4096, 4096, 8193));
-    assert!(DeviceLists::too_long(4097, 0, 0, 0));
+    assert!(!DeviceLists::too_long(1024, 4096, 4096, 5120));
+    assert!(DeviceLists::too_long(1024, 4096, 4096, 5121));
+    assert!(DeviceLists::too_long(1025, 0, 0, 0));
 }

@@ -639,6 +639,64 @@ async fn the_first_journaled_code_supersedes_a_private_one() {
     }
 }
 
+/// §4.3, §4.6: a stolen phone links more devices than an identity holds. The authority leaves out those
+/// that have no room, as every member does, and goes on reading: its owner still removes the phone and
+/// whatever it linked.
+#[tokio::test]
+async fn a_stolen_device_cannot_end_what_the_authority_reads() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, _) = Person::new(&mut f, &a, 2).await;
+    let first = person.device();
+    let phone = device_key(&mut f);
+    let signer = person.key.clone();
+    person.links(&f, (first, &signer), 80, &phone);
+    person.read_by(&a).await;
+    // Some places are kept for recoveries.
+    let limit = rtk_identity::history::DEVICES - rtk_identity::history::RECOVERIES;
+    let many = |n: usize| {
+        let mut id = [7_u8; 16];
+        id[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        DeviceId::from_bytes(id)
+    };
+    for n in 0..limit + 10 {
+        let key = device_key(&mut f);
+        let certificate = DeviceCertificate {
+            device: many(n),
+            admitted_by: Admitter::Device(device(80)),
+            ..person.new_device(&f, 1, &key)
+        };
+        let change = DeviceSetChange::Admitted {
+            certificate: Signed::sign(certificate, &phone).unwrap(),
+            signer: phone.verifying_key(),
+        };
+        person.changes(&f, change);
+    }
+    // Its owner and the phone are there already.
+    let there = |removed: &[DeviceId]| -> BTreeSet<_> {
+        let linked = (0..limit - 2).map(many).chain([first, device(80)]);
+        linked.filter(|device| !removed.contains(device)).collect()
+    };
+    assert_eq!(person.read_by(&a).await.active, there(&[]));
+
+    // One that has no room is removed for good all the same.
+    let removed = [device(80), many(0), many(limit + 5)];
+    for device in removed {
+        let removal = rtk_identity::DeviceSetRemoval {
+            principal: person.principal,
+            device,
+            removed_at: f.clock.now(),
+        };
+        let change = DeviceSetChange::Removed {
+            removal: Signed::sign(removal, &signer).unwrap(),
+            signer: signer.verifying_key(),
+        };
+        person.changes(&f, change);
+    }
+    assert_eq!(person.read_by(&a).await.active, there(&removed));
+    assert!(a.active_device(device(80)).await.is_err());
+}
+
 /// §4.5, §7.6: a device may change its key thousands of times. The authority's own journal, which has
 /// what it says of everybody, can be read afterwards, and so it goes on for everybody.
 #[tokio::test]

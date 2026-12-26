@@ -28,9 +28,6 @@ use rtk_types::{DeviceId, PrincipalId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// The most devices a principal's record holds.
-const DEVICES: usize = 256;
-
 /// The changes of a principal's device set that its journal holds, beside the certificates in its
 /// [`PrincipalRecord`]: what an authority needs to build the set again.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,9 +246,6 @@ fn walk(
                 change,
             }),
         }
-    }
-    if devices.len() > DEVICES {
-        return Err(denied());
     }
     Ok(Walk {
         set: history.set,

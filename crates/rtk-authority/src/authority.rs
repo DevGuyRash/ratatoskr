@@ -1301,7 +1301,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             || record.revoked
             || !record.revoked_devices.is_empty()
             || record.devices.is_empty()
-            || record.devices.len() > 256
+            || record.devices.len() > rtk_identity::history::DEVICES
             || record.devices.first() != Some(&record.enrollment.certificate)
             || record.enrollment.certificate.statement.principal != principal
         {
