@@ -577,7 +577,7 @@ impl Endpoint {
                 .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
             if let Some(brokers) = options.successors {
                 next.succession = (!brokers.is_empty()).then_some(rtk_broker::succession::Plan {
-                    origin: crate::sequencer::id(ctx, space)?,
+                    origin: crate::sequencer::key(ctx, space)?,
                     brokers,
                 });
             }

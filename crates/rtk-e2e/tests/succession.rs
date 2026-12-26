@@ -236,6 +236,9 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
         )
         .postgres(self.env.pg.is_some())
         .trust(trusting(&self.pki).trust.unwrap());
+        if seed != self.env.seed {
+            builder = builder.surviving_files(self.env.path("first"));
+        }
         if let Some(decision) = appointment {
             builder = builder.succeed(decision);
         }
@@ -374,12 +377,40 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         .publish_managed_policy(&a.client, space)
         .await
         .unwrap();
-    let one = a.say(space, "one").await;
+    let file = owner
+        .prepare_attachment(
+            space,
+            std::io::Cursor::new(b"before the move".to_vec()),
+            "before.txt".into(),
+            "text/plain".into(),
+            4096,
+            &a.client,
+        )
+        .await
+        .unwrap();
+    let hash = file.info().ciphertext_hash;
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        owner.space_info(space).await.unwrap().main_thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "one".into(),
+            supersedes: None,
+        }),
+    );
+    compose.attachments.push(file);
+    let id = owner.send(compose).await.unwrap();
+    let one = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+    let attached = owner.sent_ref(id).await.unwrap();
     b.sees(space, one, &["one"]).await;
     let tip = b.say(space, "two").await;
     a.sees(space, tip, &["one", "two"]).await;
     a.client.stop().await.unwrap();
     b.client.stop().await.unwrap();
+    let audit = first.audit_records(scope, 1).await.unwrap();
+    assert!(!audit.is_empty());
+    for row in &audit {
+        row.verify(&first.verifying_key()).unwrap();
+    }
     first.shutdown().await;
     let last = primary
         .read_space_from(space, tip, 1)
@@ -483,6 +514,24 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     assert_eq!(authority.head(scope).await.unwrap(), proposal.authority);
     drop(primary.sequenced(space, old).await.unwrap());
 
+    // Withhold the entire directory. The primary has to remember that this
+    // ciphertext exists even when a listing would find nothing.
+    let hex = data_encoding::HEXLOWER;
+    let dir = env
+        .path("first/blobs")
+        .join(hex.encode(space.as_bytes()))
+        .join(hex.encode(&hash));
+    let away = dir.with_extension("away");
+    std::fs::rename(&dir, &away).unwrap();
+    let missing_file = world.start(SECOND, Some(appointment.clone())).await;
+    assert!(matches!(
+        missing_file,
+        Err(rtk_broker::BrokerError::Failed(
+            "missing or damaged sealed attachment"
+        ))
+    ));
+    std::fs::rename(&away, &dir).unwrap();
+    drop(primary.sequenced(space, old).await.unwrap());
     // Simulate an unreadable row in the surviving storage, then restore access.
     let missing = async |flag: bool| {
         if let Some(pg) = &env.pg {
@@ -587,6 +636,18 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         );
         seat.connect(&world, space, second.local_addr()).await;
     }
+    let preserved = second.audit_records(scope, 1).await.unwrap();
+    assert!(preserved.starts_with(&audit));
+    // The recipient has never fetched these bytes. Ask the replacement now.
+    assert_eq!(
+        b.member
+            .endpoint
+            .read_attachment(attached, 0, 4096, &b.client)
+            .await
+            .unwrap()
+            .as_slice(),
+        b"before the move"
+    );
     // Control requests about other spaces cannot use this connection.
     let outside = SpaceId::from_bytes([188; 16]);
     let refused: rtk_sdk::Result<rtk_proto::CursorEnd> = a

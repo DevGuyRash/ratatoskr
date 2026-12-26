@@ -34,6 +34,7 @@ use crate::wire::{TrustAnchor, decode};
 /// Everything a broker is built from.
 pub struct BrokerBuilder<P, J> {
     appointment: Option<crate::succession::Appointment>,
+    storage: Option<PathBuf>,
     primary: P,
     authority: J,
     evidence: J,
@@ -113,6 +114,7 @@ where
     ) -> Self {
         Self {
             appointment: None,
+            storage: None,
             primary,
             authority,
             evidence,
@@ -333,6 +335,11 @@ where
         self
     }
 
+    /// A replacement uses its own keys and the surviving audit and blob files.
+    pub fn surviving_files(mut self, root: PathBuf) -> Self {
+        self.storage = Some(root);
+        self
+    }
     /// Repair and check the journals, then serve.
     pub async fn start(mut self) -> BrokerResult<Broker<P, J>> {
         let durability = self.primary.primary_durability().await?;
@@ -379,13 +386,6 @@ where
                 self.clock.now(),
             )
             .await?;
-        crate::succession::start(
-            &journals,
-            &self.leases,
-            self.keys.verifying_key(),
-            self.appointment,
-        )
-        .await?;
         for (kind, scope, failure) in &report.failures {
             tracing::warn!(?kind, ?scope, ?failure, "journal check failed");
         }
@@ -409,11 +409,24 @@ where
             self.keys.kt_vrf(),
             self.restored,
         )?;
-        let blobs = crate::blob::BlobStore::new(self.state_dir.join("blobs"));
-        let audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
+        let storage = self.storage.as_ref().unwrap_or(&self.state_dir);
+        let blobs = crate::blob::BlobStore::new(storage.join("blobs"));
+        let mut audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
             self.witnessing.as_ref(),
-            &self.state_dir,
+            storage,
         )?)?;
+        let appointed = crate::succession::start(
+            &journals,
+            &self.leases,
+            self.keys.verifying_key(),
+            self.appointment,
+            &mut audit,
+            &blobs,
+        )
+        .await?;
+        if self.storage.is_some() && appointed.is_none() {
+            return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
+        }
         let audit_check = audit.clone();
         let audit_configuration = self.witnessing.clone();
         let audit_key = self.keys.verifying_key();
@@ -505,6 +518,7 @@ where
             None => None,
         };
         let shared = Arc::new(Shared {
+            appointed,
             enrollment: self.enrollment,
             enrollment_relay: Default::default(),
             secret_revocations: self.secret_revocations,
@@ -926,38 +940,7 @@ where
         &self,
         space: rtk_types::SpaceId,
     ) -> BrokerResult<rtk_proto::Signed<crate::succession::Installed>> {
-        let scope = Scope::Space(space);
-        let record = self
-            .shared
-            .journals
-            .authority_state(scope, crate::succession::current_key())
-            .await?
-            .ok_or_else(BrokerError::not_found)?;
-        let appointment: crate::succession::Appointment = decode(&record)?;
-        if self.serving_mode() != ServingMode::Serving
-            || appointment.statement.new_broker != self.broker_id()
-            || self
-                .shared
-                .journals
-                .primary
-                .read_register(space, rtk_store::pending_transfer())
-                .await?
-                .is_some()
-        {
-            return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
-        }
-        let keys = self.shared.keys.clone();
-        Ok(self
-            .shared
-            .journals
-            .compute()
-            .submit(move || {
-                rtk_proto::Signed::sign(
-                    crate::succession::Installed(appointment.statement),
-                    keys.signing(),
-                )
-            })?
-            .await??)
+        Ok(crate::succession::proof(&self.shared, space, None).await?.1)
     }
 
     /// Its broker ID.

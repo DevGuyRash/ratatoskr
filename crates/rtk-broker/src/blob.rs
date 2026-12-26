@@ -264,6 +264,12 @@ impl BlobStore {
                 Err(BrokerError::refused(Outcome::CasConflict))
             };
         }
+        self.check_chunks(seal).await?;
+        let dir = self.path(seal.space, &seal.blob);
+        write_atomic(&dir.join(SEALED), &seal.chunks.to_be_bytes()).await
+    }
+
+    async fn check_chunks(&self, seal: &BlobSeal) -> BrokerResult<()> {
         let dir = self.path(seal.space, &seal.blob);
         let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
         for index in 0..seal.chunks {
@@ -276,7 +282,28 @@ impl BlobStore {
         if digest != seal.blob {
             return Err(BrokerError::refused(Outcome::HeaderMismatch));
         }
-        write_atomic(&dir.join(SEALED), &seal.chunks.to_be_bytes()).await
+        Ok(())
+    }
+
+    pub(crate) async fn check_space(
+        &self,
+        space: SpaceId,
+        inventory: &Inventory,
+    ) -> BrokerResult<()> {
+        for (&blob, &chunks) in inventory {
+            if self.sealed(space, &blob).await? != Some(chunks)
+                || self.owner(space, &blob).await?.is_none()
+            {
+                return Err(BrokerError::not_found());
+            }
+            self.check_chunks(&BlobSeal {
+                space,
+                blob,
+                chunks,
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     /// Chunk `index` of a sealed blob that has not ended, with the blob's chunk count.
@@ -342,4 +369,44 @@ impl BlobStore {
             Err(error) => Err(io(error)),
         }
     }
+}
+
+pub(crate) type Inventory = std::collections::BTreeMap<BlobName, u32>;
+pub(crate) fn inventory_key() -> rtk_proto::DedupKey {
+    crate::wire::state_key("sealed-blobs", &[])
+}
+
+/// Keep an independent list of the ciphertexts that a replacement must find.
+/// A missing blob, including one deliberately expired, needs reconciliation.
+pub(crate) async fn remember<P: rtk_store::JournalApplier>(
+    primary: &P,
+    seal: &BlobSeal,
+) -> BrokerResult<()> {
+    use rtk_store::{ApplyTxn, JournalKind, StateTable};
+    let mut tx = primary
+        .begin_apply(
+            JournalKind::Authority,
+            rtk_proto::Scope::Space(seal.space),
+            None,
+        )
+        .await?;
+    if tx
+        .get_sequenced(StateTable::Registers, rtk_store::pending_transfer())
+        .await?
+        .is_some()
+    {
+        return Err(BrokerError::refused(Outcome::Fenced));
+    }
+    let key = inventory_key();
+    let mut index = tx
+        .get_sequenced(StateTable::Registers, key)
+        .await?
+        .map(|bytes| crate::wire::decode::<Inventory>(&bytes))
+        .transpose()?
+        .unwrap_or_default();
+    index.insert(seal.blob, seal.chunks);
+    tx.put_sequenced(StateTable::Registers, key, crate::wire::encode(&index)?)
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }

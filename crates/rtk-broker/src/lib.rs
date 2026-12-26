@@ -125,7 +125,7 @@ pub use keys::{BrokerKeys, export_journal_key};
 pub use kt::{KtLog, logged_principals};
 pub use launch::{
     KT_KEY_NAME, KT_ORIGIN, launch, launch_with_enrollment, launch_with_metadata,
-    operator_statement,
+    operator_statement, succession_offer, take_over,
 };
 pub use lease::Leases;
 pub use metadata::MetadataExtension;

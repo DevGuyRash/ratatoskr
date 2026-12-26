@@ -60,6 +60,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | core_ops::SEND
                 | "endpoint.register"
                 | "endpoint.startup"
+                | crate::succession::INSTALLED
                 | "endpoint.feeds"
                 | "burn.sync"
                 | crate::read_claim::READ_CLAIM
@@ -2025,6 +2026,19 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    if let Some(only) = shared.appointed {
+        // A replacement serves this conversation only, including the compound
+        // frames that the ordinary local/remote dispatcher splits by space.
+        let allowed=match (frame.cap.as_str(),frame.op.as_str()) {
+            (caps::SIGNATURE_BINDING,core_ops::SESSION_CLOSE)=>true,
+            (caps::SIGNATURE_BINDING,core_ops::SESSION_RESUME)=>frame.open::<SessionResume>()?.cursors.iter().all(|c|c.space==only),
+            (caps::SIGNATURE_BINDING,core_ops::RECEIPTS)=>frame.open::<Receipts>()?.receipts.iter().all(|r|matches!(r.statement.subject(),rtk_proto::ReceiptSubject::Message(m) if m.space==only)),
+            _=>spaces_of(&frame).is_some_and(|ids|!ids.is_empty() && ids.iter().all(|s|*s==only)),
+        };
+        if !allowed {
+            return Err(BrokerError::refused(Outcome::Fenced));
+        }
+    }
     let mut caller = session.caller.clone();
     let cap = frame.cap.as_str().to_owned();
     let op = frame.op.clone();
@@ -2122,6 +2136,15 @@ where
         (caps::SIGNATURE_BINDING, crate::read_claim::READ_CLAIM) => Ok(vec![
             crate::read_claim::handle(shared, &caller, &frame).await?,
         ]),
+        (caps::SIGNATURE_BINDING, crate::succession::INSTALLED) => {
+            let space = wire::decode(&frame.body)?;
+            member_of(shared, &caller, space).await?;
+            let proof = crate::succession::proof(shared, space, Some(caller.device)).await?;
+            Ok(vec![Frame {
+                body: wire::encode(&proof)?,
+                ..frame
+            }])
+        }
         (caps::SIGNATURE_BINDING, "endpoint.register" | "endpoint.startup") => Ok(vec![
             crate::endpoint_state::handle(shared, &caller, &frame).await?,
         ]),
@@ -2576,6 +2599,7 @@ where
                 .blobs
                 .seal(caller.device, &seal, shared.limits.max_blob_chunks)
                 .await?;
+            crate::blob::remember(&shared.journals.primary, &seal).await?;
             Ok(vec![Frame::wrap(
                 0,
                 &wire::Accepted {
@@ -3503,6 +3527,33 @@ where
 /// The spaces a request is about.
 pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
     let space = match (frame.cap.as_str(), frame.op.as_str()) {
+        (caps::SIGNATURE_BINDING, crate::succession::INSTALLED) => {
+            wire::decode::<SpaceId>(&frame.body).ok()?
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::endpoint::INVENTORY) => {
+            wire::decode::<Signed<rtk_links::endpoint::InventoryQuery>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::endpoint::LIST) => {
+            wire::decode::<Signed<rtk_links::endpoint::LinkListQuery>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        (
+            "link.l0" | "link.l1" | "link.l2" | "link.l3",
+            rtk_links::endpoint::GET | rtk_links::endpoint::REVOKE,
+        ) => {
+            wire::decode::<Signed<rtk_links::endpoint::LinkQuery>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
         (caps::SIGNATURE_BINDING, "request.force-close") => {
             frame
                 .open::<crate::request_control::ForceClose>()

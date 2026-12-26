@@ -771,6 +771,9 @@ where
     /// Load a space: its policy from the applied authority journal, its roster and state under
     /// its fence. A space without a policy does not exist; it may still be created.
     async fn load(shared: Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<Self> {
+        if shared.appointed.is_some_and(|only| only != space) {
+            return Err(BrokerError::refused(Outcome::Fenced));
+        }
         let policy = shared
             .journals
             .authority_state(Scope::Space(space), policy_key())
@@ -1810,7 +1813,7 @@ where
         if policy
             .succession
             .as_ref()
-            .is_some_and(|p| p.origin != shared.broker_id())
+            .is_some_and(|p| p.origin != shared.keys.verifying_key())
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
@@ -4324,7 +4327,7 @@ where
             && policy
                 .succession
                 .as_ref()
-                .is_some_and(|p| p.origin != shared.broker_id())
+                .is_some_and(|p| p.origin != shared.keys.verifying_key())
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }

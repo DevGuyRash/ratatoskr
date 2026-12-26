@@ -1592,6 +1592,34 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             {
                 return Err(StoreError::Fenced);
             }
+            let prior = match tx.get(crate::succession::current_key()).await? {
+                Some(bytes) => {
+                    decode::<crate::succession::Appointment>(&bytes)
+                        .map_err(store_invalid)?
+                        .statement
+                        .new_broker
+                }
+                None => rtk_proto::BrokerId::from_key(
+                    &decode::<crate::SpacePolicy>(
+                        &tx.get(policy_key()).await?.ok_or(StoreError::Fenced)?,
+                    )
+                    .map_err(store_invalid)?
+                    .succession
+                    .ok_or(StoreError::Fenced)?
+                    .origin,
+                ),
+            };
+            let retired_key = crate::succession::retired_key();
+            let mut retired = tx
+                .get(retired_key)
+                .await?
+                .map(|bytes| decode::<BTreeSet<rtk_proto::BrokerId>>(&bytes).map_err(store_invalid))
+                .transpose()?
+                .unwrap_or_default();
+            if !retired.insert(prior) || retired.contains(&appointment.statement.new_broker) {
+                return Err(StoreError::Fenced);
+            }
+            tx.put(retired_key, store_encode(&retired)?).await?;
             tx.put(crate::succession::current_key(), expected).await?;
             tx.delete_sequenced(StateTable::Registers, rtk_store::pending_transfer())
                 .await?;

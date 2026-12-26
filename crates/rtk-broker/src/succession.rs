@@ -34,10 +34,17 @@ fn fenced() -> BrokerError {
     BrokerError::refused(Outcome::Fenced)
 }
 
+/// A fresh proof of the shared checkpoint from the server named in the plan.
+impl Statement for Proposal {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.succession.offer", KeyClass::Broker)
+    }
+}
+
 /// The same rule in the members' sealed policy and the broker's policy projection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
-    pub origin: BrokerId,
+    pub origin: VerifyingKey,
     pub brokers: BTreeSet<BrokerId>,
 }
 
@@ -46,7 +53,7 @@ impl Plan {
         if !matches!(lock, MembershipLock::Pair { first, second } if first != second)
             || self.brokers.is_empty()
             || self.brokers.len() > 8
-            || self.brokers.contains(&self.origin)
+            || self.brokers.contains(&BrokerId::from_key(&self.origin))
         {
             return Err(denied());
         }
@@ -244,6 +251,7 @@ struct Source {
     state: SpaceState,
     roster: Roster,
     previous: BrokerId,
+    blobs: crate::blob::Inventory,
 }
 
 fn agrees(applied: JournalHead, head: JournalHead) -> bool {
@@ -258,7 +266,7 @@ async fn source<T: ApplyTxn>(tx: &mut T) -> BrokerResult<Source> {
     let plan = policy.succession.as_ref().ok_or_else(denied)?;
     let previous = match tx.get(current_key()).await? {
         Some(bytes) => decode::<Appointment>(&bytes)?.statement.new_broker,
-        None => plan.origin,
+        None => BrokerId::from_key(&plan.origin),
     };
     let state: SpaceState = decode(
         &tx.get_sequenced(StateTable::Registers, space_state_key())
@@ -290,7 +298,14 @@ async fn source<T: ApplyTxn>(tx: &mut T) -> BrokerResult<Source> {
         }
         devices.insert(device, (cert.principal, cert.device_key));
     }
+    let blobs = tx
+        .get_sequenced(StateTable::Registers, crate::blob::inventory_key())
+        .await?
+        .map(|bytes| decode(&bytes))
+        .transpose()?
+        .unwrap_or_default();
     Ok(Source {
+        blobs,
         policy,
         devices,
         state,
@@ -360,11 +375,17 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
         return Err(fenced());
     }
     let source = source(&mut tx).await?;
+    if let Some(bytes) = tx.get(retired_key()).await?
+        && decode::<BTreeSet<BrokerId>>(&bytes)?.contains(&BrokerId::from_key(&successor))
+    {
+        return Err(fenced());
+    }
     drop(tx);
     let previous = source.previous;
     let lease = SequencerLease::new(auth.generation, previous);
     if pending.is_none() {
-        drop(primary.sequenced(space, lease).await?);
+        let mut locked = primary.sequenced(space, lease).await?;
+        locked.require_e1().await?;
     }
     let count = source.state.next_seq.0.checked_sub(1).ok_or_else(fenced)?;
     if count > MAX_ITEMS as u64 {
@@ -411,6 +432,76 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
     Ok((proposal, source))
 }
 
+// An ordinary daemon also publishes its private notebook. It stays on its
+// old route. No second conversation, group or bridge may come along.
+async fn check_companions<
+    P: JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+>(
+    journals: &Journals<P, J>,
+    target: SpaceId,
+) -> BrokerResult<()> {
+    for scope in journals.authority.scopes().await? {
+        if let Scope::Space(id) = scope
+            && id != target
+        {
+            let policy: SpacePolicy = decode(
+                &journals
+                    .authority_state(scope, policy_key())
+                    .await?
+                    .ok_or_else(fenced)?,
+            )?;
+            if !matches!(policy.lock, MembershipLock::Solo(_)) {
+                return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn inspect<
+    P: JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+>(
+    journals: &Journals<P, J>,
+    space: SpaceId,
+    key: VerifyingKey,
+    audit: &mut crate::audit::AuditStore,
+    blobs: &crate::blob::BlobStore,
+) -> BrokerResult<Proposal> {
+    check_companions(journals, space).await?;
+    let (proposal, source) = checkpoint(
+        &journals.primary,
+        &journals.authority,
+        &journals.evidence,
+        journals.compute(),
+        space,
+        key,
+        None,
+    )
+    .await?;
+    check_devices(journals, &source).await?;
+    let past = files(journals, space).await?;
+    check_files(journals, space, &source, &past, audit, blobs).await?;
+    Ok(proposal)
+}
+
+async fn check_devices<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static>(
+    journals: &Journals<P, J>,
+    source: &Source,
+) -> BrokerResult<()> {
+    for (device, (principal, _)) in &source.devices {
+        if journals.is_revoked(*principal, *device).await? {
+            return Err(BrokerError::refused(Outcome::NotAdmitted));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn retired_key() -> DedupKey {
+    state_key("succession.retired", &[])
+}
+
 /// Recover before starting the listener. Pending decisions live under the primary
 /// fence until the authority journal takes over. No operator retry needs the source
 /// broker, another ballot or a new generation.
@@ -419,7 +510,9 @@ pub(crate) async fn start<P, J>(
     leases: &crate::Leases,
     key: VerifyingKey,
     requested: Option<Appointment>,
-) -> BrokerResult<()>
+    audit: &mut crate::audit::AuditStore,
+    blobs: &crate::blob::BlobStore,
+) -> BrokerResult<Option<SpaceId>>
 where
     P: JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -428,16 +521,12 @@ where
         return if requested.is_some() {
             Err(BrokerError::refused(Outcome::JournalUnavailable))
         } else {
-            Ok(())
+            Ok(None)
         };
     }
     let broker = BrokerId::from_key(&key);
     let scopes = journals.authority.scopes().await?;
-    let dedicated = scopes
-        .iter()
-        .filter(|scope| matches!(scope, Scope::Space(_)))
-        .count()
-        == 1;
+    let mut restricted = None;
     let mut found = false;
     for scope in scopes {
         let Scope::Space(space) = scope else { continue };
@@ -464,17 +553,22 @@ where
         let owner = current
             .as_ref()
             .map(|a| a.statement.new_broker)
-            .or_else(|| policy.succession.as_ref().map(|plan| plan.origin));
-        // The builder grants a server access to all its stores. Never carry an
-        // unrelated space along with a direct-space appointment.
-        if !dedicated && (pending.is_some() || request.is_some()) {
-            return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+            .or_else(|| {
+                policy
+                    .succession
+                    .as_ref()
+                    .map(|plan| BrokerId::from_key(&plan.origin))
+            });
+        if pending.is_some() || request.is_some() || current.is_some() {
+            check_companions(journals, space).await?;
+            restricted = Some(space);
+            audit.past = files(journals, space).await?.past.into();
         }
         if let Some(pending) = pending {
             if request.is_some_and(|r| r.statement != pending.statement) {
                 return Err(fenced());
             }
-            install(journals, leases, key, &pending, true).await?;
+            install(journals, leases, key, &pending, true, audit, blobs).await?;
         } else if let Some(decision) = request {
             if current
                 .as_ref()
@@ -485,7 +579,7 @@ where
                     return Err(fenced());
                 }
             } else {
-                install(journals, leases, key, decision, false).await?;
+                install(journals, leases, key, decision, false, audit, blobs).await?;
             }
         } else if owner.is_some_and(|owner| owner != broker) {
             return Err(fenced());
@@ -494,7 +588,7 @@ where
     if requested.is_some() && !found {
         return Err(denied());
     }
-    Ok(())
+    Ok(restricted)
 }
 
 async fn install<P, J>(
@@ -503,6 +597,8 @@ async fn install<P, J>(
     key: VerifyingKey,
     decision: &Appointment,
     resuming: bool,
+    audit: &mut crate::audit::AuditStore,
+    blobs: &crate::blob::BlobStore,
 ) -> BrokerResult<()>
 where
     P: JournalApplier + Clone + 'static,
@@ -527,11 +623,24 @@ where
         resuming.then_some(decision),
     )
     .await?;
-    for (device, (principal, _)) in &source.devices {
-        if journals.is_revoked(*principal, *device).await? {
-            return Err(denied());
+    check_devices(journals, &source).await?;
+    let mut history = files(journals, space).await?;
+    if !resuming {
+        check_files(journals, space, &source, &history, audit, blobs).await?;
+        history.past.push(crate::audit::Tenure {
+            key: history
+                .current
+                .unwrap_or(source.policy.succession.as_ref().ok_or_else(denied)?.origin),
+            heads: audit.heads()?,
+        });
+        history.current = Some(key);
+    } else {
+        if history.current != Some(key) {
+            return Err(fenced());
         }
+        check_files(journals, space, &source, &history, audit, blobs).await?;
     }
+    audit.past = history.past.clone().into();
     let previous = SequencerLease::new(proposal.authority.generation, proposal.previous);
     let heads = (proposal.authority, proposal.evidence);
     if decision.votes.len() != 2 {
@@ -559,6 +668,17 @@ where
         {
             return Err(fenced());
         }
+        let inventory = tx
+            .get(StateTable::Registers, crate::blob::inventory_key())
+            .await?
+            .map(|bytes| decode::<crate::blob::Inventory>(&bytes))
+            .transpose()?
+            .unwrap_or_default();
+        if inventory != source.blobs {
+            return Err(fenced());
+        }
+        tx.put(StateTable::Registers, history_key(), encode(&history)?)
+            .await?;
         tx.transfer_space(lease.holder, source.state.next_seq, encode(decision)?)
             .await?;
         rtk_env::failpoint!("succession.after_primary").map_err(|_| fenced())?;
@@ -604,4 +724,98 @@ where
         .await?;
     rtk_env::failpoint!("succession.after_apply").map_err(|_| fenced())?;
     Ok(())
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct History {
+    current: Option<VerifyingKey>,
+    past: Vec<crate::audit::Tenure>,
+}
+fn history_key() -> DedupKey {
+    state_key("succession.audit", &[])
+}
+async fn files<P: JournalApplier, J>(
+    journals: &Journals<P, J>,
+    space: SpaceId,
+) -> BrokerResult<History> {
+    Ok(journals
+        .primary
+        .read_register(space, history_key())
+        .await?
+        .map(|bytes| decode(&bytes))
+        .transpose()?
+        .unwrap_or_default())
+}
+async fn check_files<P, J>(
+    journals: &Journals<P, J>,
+    space: SpaceId,
+    source: &Source,
+    history: &History,
+    audit: &mut crate::audit::AuditStore,
+    blobs: &crate::blob::BlobStore,
+) -> BrokerResult<()> {
+    blobs
+        .check_space(space, &source.blobs)
+        .await
+        .map_err(|_| BrokerError::Failed("missing or damaged sealed attachment"))?;
+    let key = history
+        .current
+        .unwrap_or(source.policy.succession.as_ref().ok_or_else(denied)?.origin);
+    audit.past = history.past.clone().into();
+    let log = audit.clone();
+    journals
+        .compute()
+        .submit(move || {
+            log.verify(&key, &[])?;
+            if !log
+                .heads()?
+                .iter()
+                .any(|h| h.scope == Scope::Space(space) && h.position > 0)
+            {
+                return Err(BrokerError::Failed("missing signed space audit history"));
+            }
+            Ok(())
+        })?
+        .await?
+        .map_err(|_| BrokerError::Failed("missing or damaged signed space audit history"))
+}
+
+/// Authenticated WSS query by a voter. No caller supplies a key or a roster.
+pub const INSTALLED: &str = "succession.installed";
+
+pub(crate) async fn proof<
+    P: JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+>(
+    shared: &crate::context::Shared<P, J>,
+    space: SpaceId,
+    device: Option<DeviceId>,
+) -> BrokerResult<(Appointment, Signed<Installed>)> {
+    let record = shared
+        .journals
+        .authority_state(Scope::Space(space), current_key())
+        .await?
+        .ok_or_else(BrokerError::not_found)?;
+    let appointment: Appointment = decode(&record)?;
+    if shared.journals.mode() != ServingMode::Serving
+        || shared.appointed != Some(space)
+        || appointment.statement.new_broker != shared.broker_id()
+        || device.is_some_and(|id| !appointment.votes.iter().any(|vote| vote.device == id))
+        || shared
+            .journals
+            .primary
+            .read_register(space, pending_transfer())
+            .await?
+            .is_some()
+    {
+        return Err(fenced());
+    }
+    let keys = shared.keys.clone();
+    let statement = appointment.statement.clone();
+    let signed = shared
+        .journals
+        .compute()
+        .submit(move || Signed::sign(Installed(statement), keys.signing()))?
+        .await??;
+    Ok((appointment, signed))
 }
