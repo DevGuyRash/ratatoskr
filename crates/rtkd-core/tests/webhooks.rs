@@ -1951,8 +1951,10 @@ async fn forged_asks(r: &Running) {
         let sent = alice.endpoint.request_approval(request).await.unwrap();
         r.base.a.wait_accepted(sent, sdk::WAIT).await.unwrap();
         let message = alice.endpoint.sent_ref(sent).await.unwrap();
+        // One whose scope is not what its arguments say is never readable as a question.
         awaited("the ask to reach Bob", || async {
-            r.base.bob.endpoint.approval_ask(message).await.is_ok()
+            let info = r.base.bob.endpoint.space_info(r.base.space).await.unwrap();
+            info.cursor >= message.seq
         })
         .await;
         r.bob
