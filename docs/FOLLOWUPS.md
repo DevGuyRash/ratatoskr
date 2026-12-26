@@ -185,6 +185,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **Attachments whose uploader is gone.** The device that uploaded one deletes it at the broker when its message burns, or a member with `burn` does. If neither comes back, the ciphertext stays, because the broker cannot tell which message it belongs to.
 - **Three broker operations have no caller:** `gateway.register`, `gateway.startup` and `gateway.evidence` (`rtk-broker/src/gateway.rs`). They can go with their tests.
 - **Traces of private frames in memory.** The daemon wipes the frames it owns alone. Buffers shared with the HTTP library, temporaries of HKDF and copies the compiler makes on the stack are not covered.
+- **While the key log keeps growing, a lookup can fall between an entry and its signatures** (PRD §4.3). The witnesses sign a second after an entry. A client that asks in between gets `policy-input-stale` and asks again after 15 seconds. *Would help:* answering at the last signed head for as long as it is fresh.
 
 ## Organization, authority and root keys
 
@@ -527,6 +528,7 @@ The daemon creates, lists, opens, revokes and explains handles (L0), snapshots a
 - **An older link disclosure can lack its source selection** (PRD §7.10, §13.8). Message and burn answers use the creator’s resolved selection when held. A device with only a coarse link intent reports uncertainty about that message. An inbound box with a known empty selection counts against no message.
 - **The live link indicator needs the sequencer** (PRD §13.8). A newcomer asks for its signed, challenge-bound list of open links when reading the room inventory. No earlier messages or holder factors accompany it. If that read fails, the indicator marks the local counts unverified. Reading the inventory or listing links gives an administrator the IDs to inspect and revoke. The sequencer checks creator authority, source burns and handle visibility. An L3 registration still depends on the gateway’s private checks for each reader. The sequencer attests to its own records. Its signature cannot prove it told the truth.
 - **An invitation link asked for again with exactly the same end** returns the earlier one, also when that was revoked (seen in a run, not examined). *By hand:* choose another end.
+- **A label that changes while a link is being made spoils that link.** The creation is refused `policy-denied`, and the same input keeps returning the same refused draft. *By hand:* change the input, such as its expiry.
 
 ## Webhooks
 
