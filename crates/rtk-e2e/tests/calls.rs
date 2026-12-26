@@ -63,6 +63,7 @@ async fn world(measured: bool) -> World {
                 confidentiality: rtk_types::Confidentiality::Sealed,
                 discoverability: rtk_types::Discoverability::Private,
                 required_capabilities: vec!["call.sframe".parse().unwrap()],
+                required_proven: Vec::new(),
                 retention: None,
                 policy: None,
                 profile: CryptoProfile::Standard,

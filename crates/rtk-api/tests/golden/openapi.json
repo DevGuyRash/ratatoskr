@@ -32328,6 +32328,13 @@
             },
             "type": "array"
           },
+          "required_proven": {
+            "description": "Require proof for these capabilities from every member, in addition to support.",
+            "items": {
+              "$ref": "#/components/schemas/CapabilityId"
+            },
+            "type": "array"
+          },
           "retention": {
             "anyOf": [
               {
@@ -32888,6 +32895,13 @@
               "array",
               "null"
             ]
+          },
+          "required_proven": {
+            "description": "Require proof for these capabilities from every member, in addition to support.",
+            "items": {
+              "$ref": "#/components/schemas/CapabilityId"
+            },
+            "type": "array"
           },
           "retention": {
             "anyOf": [

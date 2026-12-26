@@ -105,6 +105,15 @@ pub fn negotiate(
     Ok(CapabilitySelection { ids })
 }
 
+/// §23.2: neither a signed support claim nor a release record supplied by the peer
+/// identifies the running process. Without independent build and configuration
+/// evidence, the proven set is empty. Preserve the registry's withdrawal refusal.
+pub fn check_unattested<'a>(
+    required_proven: impl IntoIterator<Item = &'a CapabilityId>,
+) -> Result<(), ProtoError> {
+    check_requirements(&BTreeSet::new(), required_proven)
+}
+
 /// Check a space's required capabilities (from its MLS GroupContext extension) against what an
 /// endpoint supports: the first unmet one is `unsupported-requirement:<id>` (a withdrawn one
 /// `capability-withdrawn:<id>`), and the endpoint cannot join.

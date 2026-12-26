@@ -2344,6 +2344,7 @@ async fn each_space_gets_its_own_process_and_a_clean_shutdown_retires_the_declar
                 confidentiality: rtk_types::Confidentiality::Sealed,
                 discoverability: rtk_types::Discoverability::Private,
                 required_capabilities: Vec::new(),
+                required_proven: Vec::new(),
                 retention: None,
                 policy: None,
                 profile: Default::default(),

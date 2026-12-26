@@ -351,6 +351,7 @@ async fn open_space(org: &Org) -> SpaceId {
         confidentiality: Confidentiality::Sealed,
         discoverability: Discoverability::Unlisted,
         required_capabilities: vec![],
+        required_proven: Vec::new(),
         retention: None,
         policy: Some(policy),
         profile: CryptoProfile::Standard,

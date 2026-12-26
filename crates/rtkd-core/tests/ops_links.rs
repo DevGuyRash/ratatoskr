@@ -690,6 +690,7 @@ async fn an_l3_link_is_handed_to_its_gateway_through_the_local_api() {
         confidentiality: policy.confidentiality,
         discoverability: policy.discoverability,
         required_capabilities: vec![],
+        required_proven: Vec::new(),
         retention: None,
         policy: Some(policy),
         profile: Default::default(),

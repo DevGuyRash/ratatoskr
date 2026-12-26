@@ -1265,6 +1265,7 @@ pub(crate) fn support_create() -> SpaceCreateRequest {
         confidentiality: rtk_types::Confidentiality::Sealed,
         discoverability: rtk_types::Discoverability::Private,
         required_capabilities: vec![],
+        required_proven: Vec::new(),
         retention: None,
         policy: None,
         profile: CryptoProfile::Standard,

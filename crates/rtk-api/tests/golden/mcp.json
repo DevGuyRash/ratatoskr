@@ -3859,6 +3859,13 @@
               },
               "type": "array"
             },
+            "required_proven": {
+              "description": "Require proof for these capabilities from every member, in addition to support.",
+              "items": {
+                "$ref": "#/$defs/CapabilityId"
+              },
+              "type": "array"
+            },
             "retention": {
               "anyOf": [
                 {
@@ -4173,6 +4180,13 @@
           "default": "standard"
         },
         "required_capabilities": {
+          "items": {
+            "$ref": "#/$defs/CapabilityId"
+          },
+          "type": "array"
+        },
+        "required_proven": {
+          "description": "Require proof for these capabilities from every member, in addition to support.",
           "items": {
             "$ref": "#/$defs/CapabilityId"
           },
@@ -4591,6 +4605,13 @@
                 "null"
               ]
             },
+            "required_proven": {
+              "description": "Require proof for these capabilities from every member, in addition to support.",
+              "items": {
+                "$ref": "#/$defs/CapabilityId"
+              },
+              "type": "array"
+            },
             "retention": {
               "anyOf": [
                 {
@@ -4952,6 +4973,13 @@
             "array",
             "null"
           ]
+        },
+        "required_proven": {
+          "description": "Require proof for these capabilities from every member, in addition to support.",
+          "items": {
+            "$ref": "#/$defs/CapabilityId"
+          },
+          "type": "array"
         },
         "retention": {
           "anyOf": [
@@ -5539,6 +5567,13 @@
               "default": "standard"
             },
             "required_capabilities": {
+              "items": {
+                "$ref": "#/$defs/CapabilityId"
+              },
+              "type": "array"
+            },
+            "required_proven": {
+              "description": "Require proof for these capabilities from every member, in addition to support.",
               "items": {
                 "$ref": "#/$defs/CapabilityId"
               },
@@ -6636,6 +6671,13 @@
               "default": "standard"
             },
             "required_capabilities": {
+              "items": {
+                "$ref": "#/$defs/CapabilityId"
+              },
+              "type": "array"
+            },
+            "required_proven": {
+              "description": "Require proof for these capabilities from every member, in addition to support.",
               "items": {
                 "$ref": "#/$defs/CapabilityId"
               },
@@ -17445,6 +17487,13 @@
               "default": "standard"
             },
             "required_capabilities": {
+              "items": {
+                "$ref": "#/$defs/CapabilityId"
+              },
+              "type": "array"
+            },
+            "required_proven": {
+              "description": "Require proof for these capabilities from every member, in addition to support.",
               "items": {
                 "$ref": "#/$defs/CapabilityId"
               },

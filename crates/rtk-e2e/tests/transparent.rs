@@ -44,6 +44,7 @@ fn creation(
         confidentiality,
         discoverability,
         required_capabilities: vec![],
+        required_proven: Vec::new(),
         retention: None,
         policy: None,
         profile: CryptoProfile::Standard,

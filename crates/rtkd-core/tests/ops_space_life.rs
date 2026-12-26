@@ -168,6 +168,7 @@ impl Life {
                     discoverability: None,
                     retention: None,
                     required_capabilities: None,
+                    required_proven: Vec::new(),
                     policy: None,
                     profile: None,
                     history_policy: Some(HistoryPolicy::ReShare),
