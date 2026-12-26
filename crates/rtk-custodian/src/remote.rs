@@ -38,6 +38,7 @@ struct Hello {
 }
 #[derive(Serialize, Deserialize)]
 struct Greeting {
+    checks_keys: bool,
     statement: Signed<crate::ConformanceStatement>,
     host: HostMark,
     now: Timestamp,
@@ -52,6 +53,8 @@ struct Call {
 /// What an exchange showed about the custodian, whatever it answered.
 #[derive(Clone, Debug)]
 pub struct Seen {
+    /// Whether the service has independent pins to check a named recipient.
+    pub checks_keys: bool,
     pub statement: Signed<crate::ConformanceStatement>,
     /// Whether the custodian's machine is another one: marks that cannot be compared prove
     /// nothing.
@@ -169,6 +172,7 @@ impl RemoteClient {
             rtk_ipc::write_frame(&mut connection, &hello, MAX_HELLO_BYTES).await?;
             let greeting = rtk_ipc::read_frame(&mut connection, MAX_CALL_BYTES).await?;
             let Greeting {
+                checks_keys,
                 statement,
                 host,
                 now,
@@ -181,6 +185,7 @@ impl RemoteClient {
                 return Err(Outcome::SignatureInvalid.into());
             }
             let seen = Seen {
+                checks_keys,
                 statement,
                 separate: self.host.same_machine(&host) == Some(false),
                 clocks_apart: apart(now, self.clock.now()),
@@ -239,8 +244,9 @@ pub async fn serve_remote(
                         let frame = rtk_ipc::read_frame(&mut stream, MAX_HELLO_BYTES).await?;
                         let hello: Hello = rtk_codec::from_slice_with_limits(&frame, FRAME_LIMITS)?;
                         let own = host(hello.name);
+                        let checks_keys = custodian.can_check_named_keys().is_ok();
                         let separate = own.same_machine(&hello.host) == Some(false);
-                        let greeting = rtk_codec::to_vec(&Greeting { statement, host: own, now: custodian.now() })?;
+                        let greeting = rtk_codec::to_vec(&Greeting { checks_keys, statement, host: own, now: custodian.now() })?;
                         rtk_ipc::write_frame(&mut stream, &greeting, MAX_CALL_BYTES).await?;
                         let frame = rtk_ipc::read_frame(&mut stream, MAX_CALL_BYTES).await?;
                         let Call { published, call } = rtk_codec::from_slice_with_limits(&frame, FRAME_LIMITS)?;

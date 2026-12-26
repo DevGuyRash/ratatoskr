@@ -412,6 +412,15 @@ enum RemoteStep {
         #[arg(long)]
         code: String,
     },
+    /// On the custodian machine, pin the organization and log for recipient checks.
+    Trust {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        connection: PathBuf,
+        #[arg(long)]
+        fingerprint: String,
+    },
     /// On the custodian's machine: serve the use API.
     Serve {
         #[arg(long)]
@@ -1877,6 +1886,11 @@ async fn remote_custodian(step: RemoteStep) -> Result<()> {
         RemoteStep::Request { state_dir } => remote_host::request(&state_dir),
         RemoteStep::Admit { state_dir, code } => remote_host::admit(&state_dir, &code).await,
         RemoteStep::Connect { state_dir, code } => remote_host::connect(&state_dir, &code).await,
+        RemoteStep::Trust {
+            state_dir,
+            connection,
+            fingerprint,
+        } => remote_host::trust(&state_dir, &connection, &fingerprint),
         RemoteStep::Serve { state_dir } => {
             remote_host::serve(&state_dir, async {
                 let _ = shutdown_signal().await;

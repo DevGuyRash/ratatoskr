@@ -411,6 +411,24 @@ pub async fn connect(state: &Path, typed: &str) -> Result<()> {
     }))
 }
 
+/// Install only from the custodian console. The gate has no operation to replace these pins.
+pub fn trust(state: &Path, connection: &Path, fingerprint: &str) -> Result<()> {
+    let files = directory(state);
+    load::<Host>(&files.join(HOST), "remote custodian")?;
+    let pins = crate::connection::read(connection)?;
+    if !pins.matches(fingerprint).map_err(domain)? {
+        return Err(Error::denied("organization and log fingerprint"));
+    }
+    crate::connection::recipient_pins(&pins.broker, pins.kt.clone())?;
+    write(
+        &files.join("recipients.toml"),
+        pins.to_toml().map_err(domain)?.as_bytes(),
+    )?;
+    print(
+        &serde_json::json!({"fingerprint":pins.fingerprint().map_err(domain)?,"restart_required":true}),
+    )
+}
+
 /// Serve the custodian's use API until `stop`.
 pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
     let files = directory(state);
@@ -434,6 +452,11 @@ pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
     let server = identity(&active.0, &active.1)?;
     let cancellation = CancellationToken::new();
     let Opened { custodian, .. } = open(state, cancellation.clone()).await?;
+    let path = files.join("recipients.toml");
+    if path.try_exists()? {
+        let pins = crate::connection::read(&path)?;
+        custodian.pin_keys(crate::connection::recipient_pins(&pins.broker, pins.kt)?);
+    }
     custodian.establish_conformance(false);
     let listener = tokio::net::TcpListener::bind(host.listen).await?;
     tracing::info!(target: "rtk_service", listen = %host.listen, "serving the custodian's use API");

@@ -772,7 +772,10 @@ impl CustodianPeer {
     }
     /// Why this custodian's class is withheld, if it is. A remote custodian's SC-1 rests on its
     /// running on another machine than the agents (§17.5), and on what its principal published.
-    #[cfg(any(feature = "remote-custodian", all(any(unix, windows), feature = "notify")))]
+    #[cfg(any(
+        feature = "remote-custodian",
+        all(any(unix, windows), feature = "notify")
+    ))]
     pub(crate) fn withheld(&self) -> Option<&'static str> {
         match self {
             Self::Local(_) => None,
@@ -822,6 +825,12 @@ impl CustodianPeer {
     /// Refuse what this custodian will even with evidence ([`rtk_custodian::KeyEvidence`]): one
     /// apart from this daemon for which root pinned no organization and log checks no key.
     pub(crate) fn checks_named_keys(&self) -> Result<()> {
+        #[cfg(feature = "remote-custodian")]
+        if let Self::Remote(peer) = self
+            && peer.standing().checks_keys
+        {
+            return Ok(());
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if let Self::Service(peer) = self
             && peer.checks_keys()
@@ -1311,6 +1320,7 @@ pub struct RemoteCustodian {
 /// What the last exchange and the last maintenance round showed.
 #[cfg(feature = "remote-custodian")]
 struct Standing {
+    checks_keys: bool,
     /// The digest of the statement that earns SC-1 from here, or why there is none.
     accepted: std::result::Result<[u8; 32], &'static str>,
     /// The digest this device certified last for the principal's KT entry.
@@ -1338,6 +1348,7 @@ impl RemoteCustodian {
             client,
             identity: expected,
             standing: std::sync::Mutex::new(Standing {
+                checks_keys: false,
                 accepted: Err("the remote custodian has not answered with its own keys yet"),
                 certified: None,
                 published: None,
@@ -1371,6 +1382,7 @@ impl RemoteCustodian {
         let accepted = seen.accepted_digest();
         let mut standing = self.standing();
         standing.accepted = accepted;
+        standing.checks_keys = seen.checks_keys;
         standing.clocks_apart = seen.clocks_apart;
         drop(standing);
         Ok((answer, seen))

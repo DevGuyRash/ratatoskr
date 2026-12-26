@@ -251,19 +251,9 @@ pub(crate) fn key_pins(service: Service) -> Result<Option<rtk_custodian::KeyPins
     };
     let broker: crate::endpoint::RemoteBrokerProvision =
         rtk_codec::from_slice(&broker).map_err(|_| Error::malformed("remote broker"))?;
-    let root = broker
-        .anchor
-        .org_root()
-        .map_err(|_| Error::malformed("pinned org root"))?;
     let log =
         crate::decode_trust_bundle(&log).map_err(|outcome| Error::refused(outcome, "log trust"))?;
-    Ok(Some(rtk_custodian::KeyPins {
-        root,
-        origin: log.origin,
-        log_key: log.log_key,
-        vrf: log.vrf,
-        witnesses: log.witnesses,
-    }))
+    crate::connection::recipient_pins(&broker, log).map(Some)
 }
 
 /// What the person's recovery code says their backups are sealed to, as the administrator gave it

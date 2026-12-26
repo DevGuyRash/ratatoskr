@@ -479,6 +479,9 @@ async fn a_reveal_goes_only_to_the_device_its_person_decides_with() {
         Outcome::PolicyInputStale
     );
 
+    #[cfg(feature = "remote-custodian")]
+    let sealed = remote_reveal(&env, &custodian, on_phone(Some(newer.clone()))).await;
+    #[cfg(not(feature = "remote-custodian"))]
     let (sealed, _) = custodian
         .reveal(on_phone(Some(newer.clone())))
         .await
@@ -677,4 +680,78 @@ async fn a_custodian_confirmed_as_ones_own_is_not_somebody_elses() {
         )
         .await;
     assert_eq!(answer, IngestAnswer::Refused(Outcome::PolicyDenied));
+}
+
+/// §17.5. The same device evidence must survive the actual remote gate codec.
+#[cfg(feature = "remote-custodian")]
+async fn remote_reveal(
+    env: &Env,
+    custodian: &Custodian,
+    call: RevealCall,
+) -> rtk_proto::SecretEnvelope {
+    use rtk_custodian::{
+        protocol::{GateAnswer, GateCall},
+        remote::{RemoteClient, serve_remote},
+    };
+    use rtk_net::tls::{SpkiPin, SpkiPins, TlsIdentity, TrustRoots};
+    let ca = rtk_testkit::TestCa::new();
+    let server = ca.issue_localhost();
+    let gate = ca.issue_client("gate.test");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "https://localhost:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let (stop, done) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(serve_remote(
+        custodian.clone(),
+        listener,
+        TlsIdentity::from_pkcs8(
+            server.chain(),
+            Zeroizing::new(server.key_der().secret_der().to_vec()),
+        )
+        .unwrap(),
+        TrustRoots::Private(vec![ca.cert_der()]),
+        vec![SpkiPin::from_certificate(&gate.chain()[0]).unwrap()],
+        |name| rtk_identity::HostMark::new(name, Some(b"custody"), None),
+        async {
+            let _ = done.await;
+        },
+    ));
+    let client = RemoteClient::new(
+        network(&ca, &[&url], env.clock.clone()),
+        &url,
+        &TlsIdentity::from_pkcs8(
+            gate.chain(),
+            Zeroizing::new(gate.key_der().secret_der().to_vec()),
+        )
+        .unwrap(),
+        SpkiPins::new(
+            SpkiPin::from_certificate(&server.chain()[0]).unwrap(),
+            vec![SpkiPin([18; 32])],
+        )
+        .unwrap(),
+        custodian.identity(),
+        |name| rtk_identity::HostMark::new(name, Some(b"endpoint"), None),
+    )
+    .unwrap();
+    let published = Some(custodian.statement().unwrap().statement.digest().unwrap());
+    let mut missing = call.clone();
+    missing.evidence = None;
+    let (answer, seen) = client
+        .call(GateCall::Reveal(Box::new(missing)), published)
+        .await
+        .unwrap();
+    assert!(seen.checks_keys);
+    assert_eq!(answer, GateAnswer::Refused(Outcome::PolicyInputStale));
+    let (answer, _) = client
+        .call(GateCall::Reveal(Box::new(call)), published)
+        .await
+        .unwrap();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let GateAnswer::Revealed { envelope, .. } = answer else {
+        panic!("expected a sealed reveal")
+    };
+    envelope
 }
