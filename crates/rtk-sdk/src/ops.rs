@@ -359,6 +359,9 @@ pub(crate) fn current_register(
     space: SpaceId,
     register: &str,
 ) -> Result<std::result::Result<Option<RegisterValue>, Outcome>> {
+    if let Err(outcome) = receive::verdict(crate::withdrawal::require_named(ctx.tx, "register"))? {
+        return Ok(Err(outcome));
+    }
     let key = register_key(space, register);
     loop {
         let log = register_log(ctx.tx, &key)?;
@@ -882,6 +885,11 @@ pub(crate) fn apply_sequenced(
             crate::reputation::defect_reported(ctx, message, &header.statement.audience)?;
         }
         Payload::State(write) => {
+            if let Err(outcome) =
+                receive::verdict(crate::withdrawal::require_named(ctx.tx, "register"))?
+            {
+                return Ok(own.then_some(outcome));
+            }
             let key = register_key(record.space, &write.register);
             let mut log = register_log(ctx.tx, &key)?;
             let mut register = register_state(&log, &write.register);
@@ -2116,6 +2124,7 @@ impl Endpoint {
             if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());
             }
+            crate::withdrawal::require_named(ctx.tx, "register")?;
             let mut cursor = after.map(|seq| seq_key(space, seq));
             let mut refs = Vec::new();
             loop {
@@ -3045,6 +3054,7 @@ pub enum LocatorResolution {
 
 /// Create and distribute a new locator key for a space; members keep every key it has had.
 fn new_locator_key(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<OutboxId> {
+    crate::withdrawal::require_named(ctx.tx, "locator")?;
     let body = new_locator_key_body(ctx, record.space)?;
     outbox::queue(
         ctx,
@@ -3132,6 +3142,7 @@ fn seal_locator(
 }
 
 fn seal_locator_artifact(ctx: &mut Ctx<'_>, target: LocatorTarget) -> Result<Locator> {
+    crate::withdrawal::require_named(ctx.tx, "locator")?;
     let (id, key) = current_locator_key(ctx.tx, target.space)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     let key = Zeroizing::new(crate::store::exact(&key, "locator key")?);
@@ -3179,6 +3190,7 @@ pub(crate) fn open_locator(ctx: &Ctx<'_>, locator: &Locator) -> Result<LocatorTa
 }
 
 fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
+    crate::withdrawal::require_named(ctx.tx, "locator")?;
     let not_visible = || SdkError::Outcome(Outcome::NotVisible);
     let locator = locator::parse(text).map_err(|_| not_visible())?;
     let target = open_locator(ctx, &locator)?;

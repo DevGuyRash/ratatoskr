@@ -114,7 +114,9 @@ impl SpaceKind {
                         linked_principal,
                         counterpart,
                     },
-                    BTreeSet::new(),
+                    BTreeSet::from([rtk_types::capabilities::SPACE_BRIDGED_PAIR
+                        .parse()
+                        .map_err(|_| SdkError::Invalid("capability id"))?]),
                     principals,
                 )
             }
@@ -2668,6 +2670,8 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
     // A space never requires a mechanism withdrawn here, whether its creator named the
     // requirement or the space's kind implies it (§23.4).
     crate::withdrawal::require_mandatory(ctx.tx)?;
+    // The proposal may have been stored before the withdrawal.
+    crate::withdrawal::require_named(ctx.tx, planned.policy.template.id())?;
     crate::withdrawal::require_usable(ctx.tx, &planned.group.required)?;
     let identity = ctx.identity()?;
     let keys = ctx.inner.keys();
@@ -2711,6 +2715,7 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
 }
 
 pub(crate) fn verify_template(ctx: &Ctx<'_>, template: &TemplateDocument) -> Result<()> {
+    crate::withdrawal::require_named(ctx.tx, template.template.id())?;
     match template.publisher {
         TemplatePublisher::Release => {
             let verified = ctx

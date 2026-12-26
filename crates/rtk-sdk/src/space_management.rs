@@ -699,6 +699,7 @@ impl Endpoint {
                     .collect(),
             )?;
             require_author(&record, &next, &group, me, ctx.now)?;
+            crate::withdrawal::require_usable(ctx.tx, &group.required)?;
             // Members keep their own record of who may do what (`keep_governance`).
             next.clear_governance();
             let statement = Signed::sign(

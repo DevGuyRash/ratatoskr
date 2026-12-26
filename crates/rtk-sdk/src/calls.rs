@@ -382,7 +382,7 @@ pub(crate) fn enabled(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
         .parse()
         .map_err(|_| SdkError::Invalid("capability id"))?;
     if space::load(ctx.tx, space)?.group.required.contains(&id) {
-        Ok(())
+        crate::withdrawal::require_usable(ctx.tx, [&id])
     } else {
         Err(Outcome::UnsupportedRequirement { id }.into())
     }

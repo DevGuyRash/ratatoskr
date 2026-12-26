@@ -40,6 +40,14 @@ pub(crate) fn require_usable<'a>(
     Ok(())
 }
 
+/// Check a locally selected mechanism, including template IDs that need no session offer.
+pub(crate) fn require_named(tx: &Tx<'_>, name: &str) -> Result<()> {
+    let id = name
+        .parse()
+        .map_err(|_| SdkError::Invalid("capability id"))?;
+    require_usable(tx, [&id])
+}
+
 /// Refuse while a mandatory-security mechanism is withdrawn here: nothing that rests on it goes on
 /// without it, and nothing is negotiated in its place (§23.4).
 pub(crate) fn require_mandatory(tx: &Tx<'_>) -> Result<()> {

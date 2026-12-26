@@ -532,6 +532,12 @@ fn revalidate_at(
     message: MessageRef,
     executing: bool,
 ) -> Result<std::result::Result<ValidatedMessage, Outcome>> {
+    if let Err(outcome) = receive::verdict(crate::withdrawal::require_usable(
+        ctx.tx,
+        &record.group.required,
+    ))? {
+        return Ok(Err(outcome));
+    }
     let Some(held) = receive::message(ctx.tx, message.space, message.seq)? else {
         return Ok(Err(Outcome::NotFound));
     };
