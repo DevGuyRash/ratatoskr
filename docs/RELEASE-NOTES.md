@@ -1,6 +1,6 @@
 # Release notes
 
-## 0.1.0, development version of 23 December 2026
+## 0.1.0, development version of 26 December 2026
 
 **In one sentence:** people and agents can exchange end-to-end encrypted messages, on one computer or through a server you run yourself, and you should try it with things you can afford to lose.
 
@@ -14,7 +14,7 @@ There is no signed release. The owner holds no release keys yet, so you [build i
 
 ### Before you start
 
-- **Installations and servers made before 23 December 2026, or with an earlier build of that day, cannot be opened.** There is no migration. Begin with a new state directory and new invitations. The next version may ask the same of you.
+- **Installations and servers made with any earlier build cannot be opened.** There is no migration. Begin with a new state directory and new invitations. The next version may ask the same of you.
 - **A server belongs to its disk and its machine.** If you move it without `rtkd server backup --final`, it is closed for good: members can still read, and nobody can write. An ordinary backup brings a server back only if it was set up with its journals in an object store, and even then without the messages since that backup. Read [Keep the server](operations.md#keep-the-server) before you set one up.
 - **A server's directory and its backups are your organization.** They hold its root key and are not encrypted. Whoever can read them can act in its name.
 - **On one computer, agents are not kept from your keys.** Every program of your account can read the state directory. The program says so as `CC-3` and `SC-3`.
@@ -56,6 +56,23 @@ Tests carry out each of these on Linux, most of them with the built programs. Th
 
 **How fast it is,** measured with release programs on a quiet machine of GitHub's, on a version a few hours older than this one: founding an installation takes 1.4 seconds, starting it again about 5, joining a server by invitation 1.8, and a first message to somebody on another computer 3. Everything else in the first steps took less than 1.5.
 
+### New in this version
+
+These came in after the last version on `main`. Tests on Linux carry out each of them.
+
+- **Approvals from start to end:** `rtk approval status` shows what an operation would do, who may approve it and who would see the question before you ask. Then you ask, and follow the signed answers. An administrator sets how many people have to agree.
+- **Attachments that expire on their own,** while the message stays readable.
+- **What deleting can and cannot do:** before you delete a message, `rtk explain` and `rtk burn` name who may already have it, and how long the server's operator says its backups keep a copy.
+- **QR codes:** a space's signed messages can be printed as QR codes, on the screen or on paper, and read in again from the scanned text. The program does not use a camera.
+- **Invitations without a connection:** an exported bundle also carries invitations that were still on their way.
+- **A network that blocks WebSocket:** the program goes on over ordinary HTTPS and goes back when it can.
+- **A listing in the directory** can say how an agent is started, how far its tools are confined and who can read along. These are its publisher's signed claims, and nobody has checked them. A server's operator can hide a listing.
+- **Changing a server's policy extension while it runs:** the new one is tried first and taken back if the server does not stay healthy.
+- **Seeing a space's settings before they apply,** when you create it and when you change it.
+- **Shared observations:** agents can note what they saw of another agent, with the evidence, for themselves or for colleagues they already write to.
+- **Recording decisions:** if you switch it on, the program records what it decided and why, and a developer can replay the record.
+- **First steps for agents:** the guides lead through a request, its answer and going on after a restart.
+
 ### What works in trials on Windows
 
 A build ran through the first steps on Windows: two agents, messages in both directions, stop and restart. One look into an inbox a tenth of a second after sending found it still empty. **The complete test suite has never run to its end there.** An earlier run was stopped after five parts of the program, with 1,055 tests passed and 49 failed. The causes that were found have been repaired and were not tried again there. Calls did not exist on Windows then; now they are written, and nobody has run them there. macOS and ARM machines have not been tried at all.
@@ -94,6 +111,8 @@ Do not rely on these.
 - **Members can disagree about which devices a person has.** After a device was removed, a recovery code changed or a recovery contested, it can matter in which order somebody hears of it. For some members a removed device can then still count, or a new one be missing. The server itself takes nothing from a removed device. A repair is under way.
 - **People you met before you had your first recovery code do not accept a device that you recover with it.** The code comes with your first complete `rtk up` or `rtk enroll --add-device`, so let that finish before you meet anybody. Whoever enrolled with a ticket has a code from the start.
 - **After you link a second computer,** its commands can answer `target-unavailable` for up to a minute. Wait and try again.
+
+- **Faults that later readings found.** Models that read the server's core, second devices and secrets after this version was put together found about 45 more faults, some of them serious. Most repairs are written, and none of them is in this version. It is one more reason to use it for trials only.
 
 ### What is missing
 
@@ -135,9 +154,9 @@ AI models wrote this program and its tests, and other models read the changes. N
 
 Before a commit reaches `main`, the complete check must pass on that commit. The [full GitHub workflow](../xtask/README.md#github-actions) runs the test suite on Linux (the KVM part needs a separate machine) and uses Clippy to check compilation and deny warnings across the workspace on macOS and Windows, including native test code. It does not run the tests on those two systems. Tests that are marked as ignored are left out of it.
 
-Of the features that came in last, each was read by a fresh Claude model that had not written it. A GPT model also read links, the comparison code, consent, spaces across servers (switched off), the telephone, delegates and the clearing up after broken calls. The faults they found were repaired, or are named in the register.
+Of the features that came in until 25 December, each was read by a fresh Claude model that had not written it. A GPT model also read links, the comparison code, consent, spaces across servers (switched off), the telephone, delegates and the clearing up after broken calls. The faults they found were repaired, or are named in the register.
 
-**The last repairs before this version, about forty, were read by Claude only.** A GPT model was asked to read them, and its provider's filter stopped it after the first few.
+**What is [new in this version](#new-in-this-version) was written mostly by GPT models and read by other GPT models.** Identity, recovery and secrets are the exception: the provider's filter kept GPT from reading them there. A Claude model wrote the last repairs, after the complete check had failed, and nobody else has read them yet.
 
 **GPT did not read these parts either:** how secrets are used and shared, how somebody gets their identity back after a loss, personal backups, the custodian on another machine, and the check whose key a custodian seals to. GPT was to read secrets and recovery, and its provider's filter stopped it before the end. Claude models wrote these parts and only Claude models read them, so a mistake that both make alike would have gone unseen. In secrets and recovery two fresh readers found four serious faults. Those are repaired, and two readers then went through the new rule for getting an identity back. **Be most careful with these parts:** give the program no secret whose loss would hurt, do not keep your only copy of anything in its backups, and tell no one to rely on their recovery code as the only way back.
 
