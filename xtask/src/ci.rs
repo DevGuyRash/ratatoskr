@@ -552,8 +552,15 @@ fn documentation_of(output: &str, library: &str) -> Option<(Outcome, String)> {
 /// Rustdoc may run several suites. Custom harnesses need not print libtest summaries.
 fn test_outcome(output: &str) -> Option<Outcome> {
     let mut outcome = None;
-    for result in output.lines().filter_map(|line| line.strip_prefix("test result: ")) {
-        let Some(count) = result.strip_prefix("ok. ").and_then(|s| s.split_once(" passed;")).and_then(|(n, _)| n.parse::<usize>().ok()) else {
+    for result in output
+        .lines()
+        .filter_map(|line| line.strip_prefix("test result: "))
+    {
+        let Some(count) = result
+            .strip_prefix("ok. ")
+            .and_then(|s| s.split_once(" passed;"))
+            .and_then(|(n, _)| n.parse::<usize>().ok())
+        else {
             return Some(Outcome::Failed);
         };
         if count > 0 {
@@ -646,8 +653,17 @@ pub fn run_program(
     write(
         match (timed_out, status.success()) {
             (true, _) => Outcome::TimedOut,
-            (false, true) if program.id() == INSTALLED && String::from_utf8_lossy(&output).lines().any(|line| line.starts_with("test system_install ... skipped,")) => Outcome::Skipped,
-            (false, true) => test_outcome(&String::from_utf8_lossy(&output)).unwrap_or(Outcome::Passed),
+            (false, true)
+                if program.id() == INSTALLED
+                    && String::from_utf8_lossy(&output)
+                        .lines()
+                        .any(|line| line.starts_with("test system_install ... skipped,")) =>
+            {
+                Outcome::Skipped
+            }
+            (false, true) => {
+                test_outcome(&String::from_utf8_lossy(&output)).unwrap_or(Outcome::Passed)
+            }
             (false, false) => Outcome::Failed,
         },
         started,
@@ -845,7 +861,12 @@ pub fn judge(
     } else {
         "FAILED"
     };
-    let [(_, failed, _), (_, missing, _), (_, passed, _), (_, skipped, _)] = &groups;
+    let [
+        (_, failed, _),
+        (_, missing, _),
+        (_, passed, _),
+        (_, skipped, _),
+    ] = &groups;
     let mut table = format!(
         "# `cargo xtask ci` {verdict} at {commit}\n\n\
          Of {} test programs {passed} passed, {failed} failed and {missing} did not run. Skipped {skipped}. \
