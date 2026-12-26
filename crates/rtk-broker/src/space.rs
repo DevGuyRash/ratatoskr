@@ -43,8 +43,7 @@ use rtk_types::{
     OpClass, Outcome, PrincipalId, RequestId, Seq, SpaceId, Timestamp, WakeLevel,
 };
 use rtk_wake::{
-    WakeBudget, WakeBudgetLedger, WakeCoalescer, WakeCycleDetector, WakeGrantInput, WakeRequest,
-    grant_wake,
+    WakeBudgetLedger, WakeCoalescer, WakeCycleDetector, WakeGrantInput, WakeRequest, grant_wake,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -733,6 +732,10 @@ fn join_pending_index_key() -> rtk_proto::DedupKey {
     state_key("join-pending-index", &[])
 }
 
+fn wake_history_key() -> rtk_proto::DedupKey {
+    state_key("wake-history-v1", &[])
+}
+
 fn grant_head_key() -> rtk_proto::DedupKey {
     state_key("grant-authority-head", &[])
 }
@@ -771,6 +774,7 @@ struct Actor<P, J> {
     budgets: WakeBudgetLedger,
     coalescer: WakeCoalescer,
     cycles: WakeCycleDetector,
+    unresolved: Option<(rtk_proto::DedupKey, Acceptance, PendingWakes)>,
     deposed: bool,
     /// The burns decided here, which no queued frame of a burned item gets past.
     burns: Arc<crate::hub::Burns>,
@@ -794,7 +798,7 @@ where
             .await?
             .map(|bytes| decode::<SpacePolicy>(&bytes))
             .transpose()?;
-        let (state, roster) = if policy.is_some() {
+        let (state, roster, history) = if policy.is_some() {
             let mut tx = shared
                 .journals
                 .primary
@@ -813,10 +817,27 @@ where
                     .await?
                     .map(|bytes| decode::<Roster>(&bytes))
                     .transpose()?;
+            let history = rtk_store::ApplyTxn::get_sequenced(
+                &mut tx,
+                StateTable::Registers,
+                wake_history_key(),
+            )
+            .await?
+            .map(|bytes| decode::<rtk_wake::WakeHistory>(&bytes))
+            .transpose()?
+            .unwrap_or_default();
             drop(tx);
-            (state.unwrap_or_default(), roster.unwrap_or_default())
+            (
+                state.unwrap_or_default(),
+                roster.unwrap_or_default(),
+                history,
+            )
         } else {
-            (SpaceState::default(), Roster::default())
+            (
+                SpaceState::default(),
+                Roster::default(),
+                rtk_wake::WakeHistory::default(),
+            )
         };
         let limits = shared.limits;
         let retention_next = retention::stored_deadline(&shared, space).await?;
@@ -835,14 +856,15 @@ where
             drained.clone(),
         ));
         let window = DurationMs::from_millis(limits.wake_budget_window_ms);
+        let input = crate::wake_trace::Start {
+            history,
+            space,
+            sender: limits.wake_sender_budget,
+            recipient: limits.wake_recipient_budget,
+            window,
+            coalesce: DurationMs::from_millis(limits.wake_window_ms),
+        };
         if let Some(sink) = shared.trace.get() {
-            let input = crate::wake_trace::Start {
-                space,
-                sender: limits.wake_sender_budget,
-                recipient: limits.wake_recipient_budget,
-                window,
-                coalesce: DurationMs::from_millis(limits.wake_window_ms),
-            };
             sink.record(rtk_env::TraceRecord::new(
                 "runtime.wake.start",
                 rtk_codec::to_vec(&input).unwrap_or_default(),
@@ -850,6 +872,7 @@ where
                 shared.now(),
             ));
         }
+        let (budgets, coalescer, cycles) = input.restore();
         let mut actor = Self {
             command_session: None,
             space,
@@ -870,12 +893,10 @@ where
             consumed: 0,
             fanout,
             subscribers: 0,
-            budgets: WakeBudgetLedger::new(
-                WakeBudget::new(limits.wake_sender_budget, window),
-                WakeBudget::new(limits.wake_recipient_budget, window),
-            ),
-            coalescer: WakeCoalescer::new(DurationMs::from_millis(limits.wake_window_ms)),
-            cycles: WakeCycleDetector::default(),
+            budgets,
+            coalescer,
+            cycles,
+            unresolved: None,
             deposed: false,
             burns: Arc::default(),
             retention_next,
@@ -1720,6 +1741,7 @@ where
     /// Re-read the space's state under the fence and reload what changed underneath this actor
     /// (another holder of the same lease serializes behind the same lock, INV-STO-9).
     async fn sync(&mut self, txn: &mut P::Txn) -> BrokerResult<SpaceState> {
+        self.resolve_wakes(txn).await?;
         let state: SpaceState = match txn.get(StateTable::Registers, space_state_key()).await? {
             Some(bytes) => decode(&bytes)?,
             None => return Err(BrokerError::not_found()),
@@ -2244,6 +2266,16 @@ where
             )
             .await?;
         }
+        if let Some(pending) = &pending_wakes {
+            let history = rtk_wake::WakeHistory::capture(
+                &pending.budgets,
+                &pending.coalescer,
+                &pending.cycles,
+                now,
+            );
+            txn.put(StateTable::Registers, wake_history_key(), encode(&history)?)
+                .await?;
+        }
         txn.put_dedup(dedup, encode(&acceptance)?).await?;
         self.queue_pointers(&mut txn, &record, acceptance.seq, caller.device)
             .await?;
@@ -2251,6 +2283,23 @@ where
         rtk_env::failpoint!("broker.before_send_commit")
             .map_err(|_| BrokerError::refused(Outcome::Failed))?;
         if let Err(error) = txn.commit().await {
+            if matches!(error, rtk_store::StoreError::CommitUnknown) {
+                let has_pending = pending_wakes.is_some();
+                self.unresolved = pending_wakes.map(|pending| (dedup, acceptance, pending));
+                if self.unresolved.is_some()
+                    && let Ok(mut probe) =
+                        shared.journals.primary.sequenced(self.space, lease).await
+                {
+                    // If the store is still unavailable, sync retries under the
+                    // next writer's fence before making another decision.
+                    let _ = self.resolve_wakes(&mut probe).await;
+                }
+                // Non-wake sends have no pending state. A failed probe gets
+                // another notification when the next fenced read resolves it.
+                if self.unresolved.is_some() || !has_pending {
+                    let _ = self.fanout.send(Fanout::CatchUp).await;
+                }
+            }
             // An ambiguous commit may already have persisted an earlier deadline. If
             // recovery also fails, force a scan rather than retaining the stale cache.
             self.retention_next = Some(now);
@@ -2261,14 +2310,7 @@ where
             return Err(error.into());
         }
         if let Some(pending) = pending_wakes {
-            self.budgets = pending.budgets;
-            self.coalescer = pending.coalescer;
-            self.cycles = pending.cycles;
-            if let Some(sink) = self.shared.trace.get() {
-                for record in pending.records {
-                    sink.record(record);
-                }
-            }
+            self.install_wakes(pending);
         }
         if let Some((sender, denial)) = exhaustion {
             self.shared.hub.send(sender, &Frame::wrap(0, &denial)?);
@@ -2278,8 +2320,12 @@ where
             self.closure = closure;
             self.list();
         }
-        rtk_env::failpoint!("broker.after_send_commit")
-            .map_err(|_| BrokerError::refused(Outcome::OutcomeUnknown { reason: None }))?;
+        if rtk_env::failpoint!("broker.after_send_commit").is_err() {
+            let _ = self.fanout.send(Fanout::CatchUp).await;
+            return Err(BrokerError::refused(Outcome::OutcomeUnknown {
+                reason: None,
+            }));
+        }
         self.state = next;
         // The audit driver replays this durable header (or its burn proof) by stable
         // source identity. Its separate storage cannot turn an accepted send into a failure.
@@ -3106,6 +3152,37 @@ where
             })?
             .await?
             .map_err(BrokerError::from)
+    }
+
+    fn install_wakes(&mut self, pending: PendingWakes) {
+        self.budgets = pending.budgets;
+        self.coalescer = pending.coalescer;
+        self.cycles = pending.cycles;
+        if let Some(sink) = self.shared.trace.get() {
+            for record in pending.records {
+                sink.record(record);
+            }
+        }
+    }
+
+    async fn resolve_wakes(&mut self, txn: &mut P::Txn) -> BrokerResult<()> {
+        if let Some((key, expected, _)) = &self.unresolved {
+            let stored = txn
+                .get_dedup(*key)
+                .await?
+                .map(|bytes| decode::<Acceptance>(&bytes))
+                .transpose()?;
+            let committed = stored.as_ref() == Some(expected);
+            if let Some((_, _, pending)) = self.unresolved.take()
+                && committed
+            {
+                self.install_wakes(pending);
+                // Cursor delivery uses only committed records, and skips items
+                // already delivered to a live session.
+                let _ = self.fanout.send(Fanout::CatchUp).await;
+            }
+        }
+        Ok(())
     }
 
     /// Compute each woken principal's grant (§11.2) from the sender's role rights, wake budgets,
@@ -5963,6 +6040,7 @@ where
 
 /// What the actor hands the fan-out.
 pub(crate) enum Fanout {
+    CatchUp,
     Item(Box<Committed>),
     Subscribe(Recipient, Subscriber),
     Unsubscribe(SessionId),
@@ -5994,6 +6072,9 @@ async fn fanout_task<P, J>(
     let mut subscribers: BTreeMap<SessionId, (Recipient, Subscriber)> = BTreeMap::new();
     while let Some(command) = rx.recv().await {
         match command {
+            Fanout::CatchUp => {
+                subscribers.retain(|_, (_, subscriber)| subscriber.cursor());
+            }
             Fanout::Subscribe(recipient, subscriber) => {
                 subscribers.insert(subscriber.session, (recipient, subscriber));
             }

@@ -1540,3 +1540,82 @@ pub fn resolve_mention(
     }
     Ok(result)
 }
+
+/// Durable §11.2/§11.5 history of a broker space. Only sender and recipient
+/// buckets are configured by the broker. Names and operator limits stay out of
+/// the checkpoint, so a restart uses today's limits with the actual charges.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct WakeHistory {
+    charges: Vec<(PrincipalId, bool, Timestamp, u32)>,
+    covering: BTreeMap<PrincipalId, (Timestamp, WakeLevel)>,
+    edges: BTreeMap<PrincipalId, BTreeMap<PrincipalId, (Timestamp, u64)>>,
+    quarantined: BTreeSet<PrincipalId>,
+}
+
+impl WakeHistory {
+    pub fn capture(
+        budgets: &WakeBudgetLedger,
+        coalescer: &WakeCoalescer,
+        cycles: &WakeCycleDetector,
+        now: Timestamp,
+    ) -> Self {
+        let charges = budgets
+            .buckets
+            .iter()
+            .filter_map(|(key, budget)| {
+                let (principal, sender) = match key {
+                    BudgetKey::Sender(p) => (*p, true),
+                    BudgetKey::Recipient(p) => (*p, false),
+                    _ => return None,
+                };
+                let start = budget.window_started?;
+                (now.saturating_since(start) < budget.window).then_some((
+                    principal,
+                    sender,
+                    start,
+                    budget.used,
+                ))
+            })
+            .collect();
+        Self {
+            charges,
+            covering: coalescer.entries.clone(),
+            edges: cycles.edges.clone(),
+            quarantined: cycles.quarantined.clone(),
+        }
+    }
+
+    pub fn restore(
+        self,
+        sender: WakeBudget,
+        recipient: WakeBudget,
+        window: DurationMs,
+    ) -> (WakeBudgetLedger, WakeCoalescer, WakeCycleDetector) {
+        let mut ledger = WakeBudgetLedger::new(sender, recipient);
+        for (principal, sending, started, used) in self.charges {
+            let (key, mut bucket) = if sending {
+                (BudgetKey::Sender(principal), ledger.default_sender.clone())
+            } else {
+                (
+                    BudgetKey::Recipient(principal),
+                    ledger.default_recipient.clone(),
+                )
+            };
+            bucket.window_started = Some(started);
+            bucket.used = used;
+            ledger.buckets.insert(key, bucket);
+        }
+        (
+            ledger,
+            WakeCoalescer {
+                window,
+                entries: self.covering,
+            },
+            WakeCycleDetector {
+                edges: self.edges,
+                quarantined: self.quarantined,
+                ..Default::default()
+            },
+        )
+    }
+}
