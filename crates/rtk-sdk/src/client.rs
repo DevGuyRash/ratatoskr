@@ -1666,7 +1666,7 @@ struct Inflight {
     read_next: BTreeMap<SpaceId, Seq>,
     /// Spaces the broker could not read when last asked, as while their sequencer is away: when to
     /// ask again, and the delays between the tries.
-    read_later: BTreeMap<SpaceId, (tokio::time::Instant, Backoff)>,
+    read_later: BTreeMap<SpaceId, (tokio::time::Instant, Duration, Backoff)>,
     /// Only a transport refusal calls for a new subscription alongside the retry.
     resubscribe: BTreeSet<SpaceId>,
     /// The reports under way, and for which space. Each space has those of one pass at a time.
@@ -1698,11 +1698,17 @@ impl Inflight {
     /// The broker could not read `space`. Only that read is tried again, each time later: the
     /// session goes on for the others.
     fn unread(&mut self, space: SpaceId, draw: Option<u64>) {
-        let (due, delays) = self
+        self.unread_for(space, draw, Duration::ZERO);
+    }
+
+    fn unread_for(&mut self, space: SpaceId, draw: Option<u64>, minimum: Duration) {
+        let now = tokio::time::Instant::now();
+        let (start, wait, delays) = self
             .read_later
             .entry(space)
-            .or_insert_with(|| (tokio::time::Instant::now(), Backoff::new()));
-        *due = tokio::time::Instant::now() + delays.wait(draw);
+            .or_insert_with(|| (now, Duration::ZERO, Backoff::new()));
+        *start = now;
+        *wait = delays.wait(draw).max(minimum);
     }
 
     fn resume_waiting(&self, space: &SpaceId) -> bool {
@@ -1746,9 +1752,8 @@ impl Inflight {
     /// Ask again for the spaces whose time has come. One already asked for is not due before its
     /// answer is.
     fn read_again(&mut self) {
-        let now = tokio::time::Instant::now();
-        for (space, (due, _)) in &self.read_later {
-            if *due <= now
+        for (space, (start, wait, _)) in &self.read_later {
+            if start.elapsed() >= *wait
                 && !self.reads.values().any(|(asked, _)| asked == space)
                 && let Some(after) = self.read_after.get(space)
             {
@@ -1946,6 +1951,15 @@ async fn run_session<T: FrameTransport>(
             let Some((space, after)) = inflight.read_next.pop_first() else {
                 break;
             };
+            // A fresh resume or repair may also queue this cursor. read_again
+            // will queue the latest read_after once its pause has elapsed.
+            if inflight
+                .read_later
+                .get(&space)
+                .is_some_and(|(start, wait, _)| start.elapsed() < *wait)
+            {
+                continue;
+            }
             // What refused the read refused to stream the space, too, whoever asked for the reads.
             // Retry the read independently of a pause on the subscription.
             if inflight.resubscribe.remove(&space) && !inflight.resume_waiting(&space) {
@@ -2446,6 +2460,16 @@ async fn flush_reports<T: FrameTransport>(
     Ok(more)
 }
 
+/// The broker's minimum pause on a resume or cursor read (§15.2).
+fn retry_minimum(frame: &Frame) -> Result<Duration> {
+    if frame.is::<Overloaded>() {
+        let delay = frame.open::<Overloaded>()?.retry_after;
+        Ok(Duration::from_millis(delay.as_millis()))
+    } else {
+        Ok(Duration::ZERO)
+    }
+}
+
 /// Whether the broker may take a report later that it answered with `outcome`: it was busy, had trouble of
 /// its own or could not reach the space. Any other refusal is about the report, and is final.
 fn report_waits(outcome: &Outcome) -> bool {
@@ -2654,19 +2678,14 @@ async fn handle_frame(
             if outcome != Outcome::NotFound && !spaces.is_empty() {
                 tracing::info!(target: "rtk_sdk", spaces = spaces.len(), %outcome, "spaces are resumed again later");
                 let draw = jitter(endpoint).await;
-                let minimum = if frame.is::<Overloaded>() {
-                    Duration::from_millis(frame.open::<Overloaded>()?.retry_after.as_millis())
-                } else {
-                    Duration::ZERO
-                };
-                inflight.not_resumed(spaces, draw, minimum);
+                inflight.not_resumed(spaces, draw, retry_minimum(&frame)?);
             }
         } else if let Some((space, _)) = inflight.reads.remove(&frame.corr) {
             if outcome != Outcome::NotFound {
                 tracing::info!(target: "rtk_sdk", %space, %outcome, "a space can't be read now");
                 let draw = jitter(endpoint).await;
                 inflight.resubscribe.insert(space);
-                inflight.unread(space, draw);
+                inflight.unread_for(space, draw, retry_minimum(&frame)?);
                 return Ok(None);
             }
             // The last authorized page can end with our own removal.

@@ -547,6 +547,42 @@ async fn clients_that_lose_their_broker_together_do_not_reconnect_in_step() {
     }
 }
 
+/// A subscription retry queues another read. It must honor the outstanding
+/// cursor delay even when the subscription's own pause is shorter (§15.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_faster_resume_does_not_shorten_an_overloaded_cursor_read() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 7611, PrincipalKind::Human).await;
+    let space = member
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let mut resumes = broker.overload_resume(DurationMs::from_millis(100));
+    let mut reads = broker.overload_read(space, DurationMs::from_millis(3_123));
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        let (first, read) = reads.recv().await.unwrap();
+        let (_, group) = resumes.recv().await.unwrap();
+        assert!(group.cursors.iter().any(|cursor| cursor.space == space));
+        let (resumed, retry) = resumes.recv().await.unwrap();
+        assert_eq!(retry.cursors[0].space, space);
+        let (at, again) = reads.recv().await.unwrap();
+        assert_eq!(again, read);
+        assert!(resumed < at);
+        let elapsed = at.duration_since(first);
+        assert!(
+            elapsed >= Duration::from_millis(3_123),
+            "read again after {elapsed:?}"
+        );
+    })
+    .await
+    .expect("both requests are retried");
+    client.close().await;
+}
+
 /// A refused read can be retried independently, but it cannot carry an
 /// early subscription past the delay on the original group (§15.2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
