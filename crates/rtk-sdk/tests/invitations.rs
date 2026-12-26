@@ -1921,15 +1921,24 @@ async fn changed_terms_are_asked_again() {
 
     let alice = &team.members[ALICE].endpoint;
     let policy = alice.managed_policy(team.space).await.unwrap();
-    // Who was asked to join under the template's floor is not moved to a lower one.
+    // A signed lowering changes the terms, but cannot waive the key count.
     let mut lower = policy.policy.clone();
     lower.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
-    let lower = rtk_sdk::space_management::PolicyChange {
-        policy: Some(lower),
-        ..Default::default()
-    };
-    let refused = alice.change_space_policy(team.space, policy.generation, lower);
-    assert_eq!(refused.await.unwrap_err().outcome(), Outcome::PolicyDenied);
+    let mut invalid = lower.clone();
+    invalid.floor.min_controller_keys = 1;
+    assert!(
+        alice
+            .change_space_policy(
+                team.space,
+                policy.generation,
+                rtk_sdk::space_management::PolicyChange {
+                    policy: Some(invalid),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err()
+    );
     let (id, _) = alice
         .change_space_policy(
             team.space,
@@ -1963,6 +1972,40 @@ async fn changed_terms_are_asked_again() {
         .await;
     let joined = bob.managed_policy(team.space).await.unwrap();
     assert_eq!(joined.kt_max_staleness, DurationMs::from_mins(30));
+    let (id, revision) = alice
+        .change_space_policy(
+            team.space,
+            joined.generation,
+            rtk_sdk::space_management::PolicyChange {
+                policy: Some(lower),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    team.clients[ALICE]
+        .wait_accepted(id, sdk::WAIT)
+        .await
+        .unwrap();
+    team.until("Bob reads the sequenced lowering", async || {
+        bob.managed_policy(team.space).await.unwrap().generation == revision
+    })
+    .await;
+    assert!(
+        bob.managed_policy(team.space)
+            .await
+            .unwrap()
+            .policy
+            .floor
+            .without_separation()
+    );
+    assert!(
+        bob.space_info(team.space)
+            .await
+            .unwrap()
+            .label_text
+            .contains("without controller separation")
+    );
     team.close().await;
 }
 

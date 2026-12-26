@@ -63,6 +63,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | "endpoint.feeds"
                 | "burn.sync"
                 | crate::read_claim::READ_CLAIM
+                | crate::retention_policy::READ
                 | "retention.policy"
                 | "endpoint.evidence"
                 | crate::endpoint_evidence::EVIDENCE_GAP
@@ -2427,6 +2428,14 @@ where
             session.closer.close(Outcome::Failed);
             Ok(Vec::new())
         }
+        (caps::SIGNATURE_BINDING, crate::retention_policy::READ) => {
+            let request: crate::retention_policy::Read = frame.open()?;
+            let current = ask_session(session, retry, handle(shared, request.space), |reply| {
+                Command::CurrentPolicy { caller, reply }
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &current)?])
+        }
         (caps::SIGNATURE_BINDING, "retention.policy") => {
             let signed: Signed<crate::retention_policy::Change> = crate::wire::decode(&frame.body)?;
             let change = signed.verify(&caller.key)?.clone();
@@ -3637,6 +3646,9 @@ pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
             frame.open::<wire::ReportsRead>().ok()?.space
         }
         (caps::SIGNATURE_BINDING, core_ops::CURSOR_READ) => frame.open::<CursorRead>().ok()?.space,
+        (caps::SIGNATURE_BINDING, crate::retention_policy::READ) => {
+            frame.open::<crate::retention_policy::Read>().ok()?.space
+        }
         (caps::SIGNATURE_BINDING, "retention.policy") => {
             crate::wire::decode::<Signed<crate::retention_policy::Change>>(&frame.body)
                 .ok()?

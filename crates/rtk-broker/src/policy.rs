@@ -341,8 +341,8 @@ impl SpacePolicy {
 
     /// Whether this policy differs from `current` only in departures a publisher holding `held` may
     /// vouch for. The sealed roles that justify a departure are not visible here, so the publisher
-    /// adds only rights it holds itself, and takes away only what a departure had added: neither
-    /// lets it raise itself or shut anybody out. The rest is an administrator's to publish.
+    /// adds only rights it holds itself. It may withdraw prior additions and tighten
+    /// wake ceilings (§11.3), but cannot take away assigned send or membership rights.
     fn realigns(&self, current: &SpacePolicy, held: &BTreeSet<Right>) -> bool {
         let assigned = current.assigned();
         let mut unchanged = assigned.clone();
@@ -359,7 +359,15 @@ impl SpacePolicy {
                     after
                         .difference(&before)
                         .all(|added| held.iter().any(|right| right.covers(added)))
-                        && before.difference(&after).all(|gone| !base.contains(gone))
+                        && before.difference(&after).all(|gone| {
+                            !base.contains(gone)
+                                || matches!(
+                                    gone.as_str(),
+                                    rights::WAKE_NORMAL
+                                        | rights::WAKE_URGENT
+                                        | rights::WAKE_INTERRUPT
+                                )
+                        })
                 })
     }
 
