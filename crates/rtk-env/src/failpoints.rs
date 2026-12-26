@@ -102,7 +102,7 @@ static TABLE: RwLock<BTreeMap<String, Action>> = RwLock::new(BTreeMap::new());
 pub struct Pause {
     name: &'static str,
     entered: Arc<AtomicBool>,
-    _release: mpsc::Sender<()>,
+    release: mpsc::Sender<()>,
 }
 
 struct Stop {
@@ -127,11 +127,17 @@ pub fn pause(name: &'static str) -> Pause {
     Pause {
         name,
         entered,
-        _release: release,
+        release,
     }
 }
 
 impl Pause {
+    /// Release just this invocation with an injected error. Concurrent visits
+    /// to the same name continue normally.
+    pub fn fail(self) {
+        let _ = self.release.send(());
+    }
+
     /// Whether the calling thread reached this pause.
     pub fn entered(&self) -> bool {
         self.entered.load(Ordering::Acquire)
@@ -253,7 +259,11 @@ pub fn eval(name: &str) -> Result<(), FailpointError> {
         .remove(name);
     if let Some(stop) = stop {
         stop.entered.store(true, Ordering::Release);
-        let _ = stop.wait.recv();
+        if stop.wait.recv().is_ok() {
+            return Err(FailpointError {
+                name: name.to_owned(),
+            });
+        }
     }
     let action = {
         let table = TABLE

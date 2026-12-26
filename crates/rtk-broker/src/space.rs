@@ -4287,6 +4287,37 @@ where
         Ok(crate::wire::IdentityMembershipAccepted { receipt })
     }
 
+    /// A lost commit response can leave the actor behind its own durable log.
+    /// Wait out an in-flight commit at the sequencer fence before waking readers.
+    /// If the probe fails, keep the scan due and let cursor recovery retry.
+    async fn recover_publication(&mut self, lease: SequencerLease) {
+        self.retention_next = Some(Timestamp::UNIX_EPOCH);
+        let refresh: BrokerResult<()> = async {
+            let mut tx = self
+                .shared
+                .journals
+                .primary
+                .sequenced(self.space, lease)
+                .await?;
+            self.sync(&mut tx).await?;
+            if let Some(bytes) = tx
+                .get(
+                    StateTable::Registers,
+                    crate::retention_policy::deadline_key(),
+                )
+                .await?
+            {
+                self.retention_next = decode(&bytes)?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = refresh {
+            retention::retry(&self.shared, self.space, &error);
+        }
+        let _ = self.fanout.send(Fanout::CatchUp).await;
+    }
+
     /// Sequence an MLS commit with its roster delta (one commit per epoch, §7, APX-A-MLS-DS).
     async fn commit(
         &mut self,
@@ -4661,7 +4692,17 @@ where
         }
         rtk_env::failpoint!("broker.before_membership_commit")
             .map_err(|_| BrokerError::refused(Outcome::Failed))?;
-        txn.commit().await?;
+        if let Err(error) = txn.commit().await {
+            if matches!(error, rtk_store::StoreError::CommitUnknown) {
+                self.recover_publication(lease).await;
+                for device in removed {
+                    if !self.roster.members.contains_key(&device) {
+                        let _ = self.fanout.send(Fanout::Remove(device)).await;
+                    }
+                }
+            }
+            return Err(error.into());
+        }
         if !removed.is_empty() {
             self.retention_next = Some(now);
         }

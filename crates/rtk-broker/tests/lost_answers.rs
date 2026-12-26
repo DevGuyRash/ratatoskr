@@ -320,3 +320,62 @@ async fn a_lost_hook_declaration_is_unknown_and_the_registration_exists() {
     owner.close().await;
     broker.stop().await;
 }
+
+/// Pause inside the store after durability and before its acknowledgement.
+async fn lose_log_answer(env: &Env, sender: &mut Client, space: SpaceId, frame: Frame) -> Frame {
+    const POINT: &str = "sequenced.after_commit";
+    let before = held(env, space).await;
+    let pause = failpoints::pause(POINT);
+    let corr = sender.send_frames(vec![frame]).await[0];
+    tokio::time::timeout(WAIT, async {
+        while !pause.entered() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(held(env, space).await, before + 1);
+    pause.fail();
+    sender.response(corr).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_quiet_subscriber_gets_membership_even_when_the_commit_answer_is_lost() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    for backend in [Backend::Sqlite, Backend::Postgres] {
+        let Some(env) = Env::new(backend).await else {
+            continue;
+        };
+        let broker = env.start(Start::default()).await;
+        let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+        let mut reader = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+        let (space, joined) = space_with(&mut owner, &mut [&mut reader]).await;
+        let _ = reader.next(QUIET).await;
+        let add = commit(
+            &owner.id,
+            space,
+            1,
+            Generation(1),
+            &[&env.org.identity()],
+            &[],
+        );
+        let frame = owner.frame(&add);
+        let reply = lose_log_answer(&env, &mut owner, space, frame).await;
+        assert_eq!(refused(&reply), UNKNOWN);
+        // The retry must not be what wakes this already subscribed reader.
+        let got = items_through(&mut reader, joined + 1, WAIT).await;
+        assert_seqs(&got, &broker.key, &[joined + 1]);
+        assert!(matches!(got.as_slice(), [Item::Message(_)]));
+        let retry: SendAccepted = open_or_refusal(&owner.call(&add).await).unwrap();
+        assert!(retry.deduplicated);
+        assert_eq!(retry.annotation.statement.seq.0, joined + 1);
+        assert!(
+            items_through(&mut reader, joined + 2, QUIET)
+                .await
+                .is_empty()
+        );
+        reader.close().await;
+        owner.close().await;
+        broker.stop().await;
+    }
+}
