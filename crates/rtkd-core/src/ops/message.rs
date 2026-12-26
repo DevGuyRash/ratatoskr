@@ -2,9 +2,13 @@ use super::*;
 use rtk_proto::{Payload, TextPayload};
 use rtk_sdk::{Compose, HistoryEntry};
 
+pub(super) enum Submission {
+    Replay(rtk_sdk::OutboxId),
+    New(Box<Draft>),
+}
+
 pub(super) struct Draft {
     pub compose: Compose,
-    pub idempotency_key: rtk_types::RequestId,
     pub intent: [u8; 32],
     pub deadlines: Vec<rtk_types::Timestamp>,
     pub copies: Vec<(rtk_types::MessageRef, usize)>,
@@ -17,13 +21,21 @@ pub(super) async fn draft(
     runtime: &EndpointRuntime,
     input: rtk_api::dto::MessageSendRequest,
     preview: bool,
-) -> Result<Draft> {
+) -> Result<Submission> {
     let intent = intent_digest(OperationId::MessageSend, &input)?;
+    let endpoint = runtime.endpoint();
+    if let Some(id) = endpoint
+        .message_submission(input.space, input.idempotency_key, intent)
+        .await
+        .map_err(domain)?
+    {
+        return Ok(Submission::Replay(id));
+    }
     let rtk_api::dto::MessageSendRequest {
         space,
         thread,
         text,
-        idempotency_key,
+        idempotency_key: _,
         reply_to,
         automatic,
         quote: excerpt,
@@ -37,7 +49,6 @@ pub(super) async fn draft(
         burn,
         derivative_policy,
     } = input;
-    let endpoint = runtime.endpoint();
     let info = endpoint.space_position(space).await.map_err(domain)?;
     let mut compose = Compose::new(
         space,
@@ -142,14 +153,58 @@ pub(super) async fn draft(
                 _ => prepared,
             });
     }
-    Ok(Draft {
+    Ok(Submission::New(Box::new(Draft {
         compose,
         intent,
-        idempotency_key,
         deadlines,
         copies,
         has_attachments,
-    })
+    })))
+}
+
+// Two concurrent calls must not both pass the early lookup and consume a view.
+// Hold only this device/space/key through enqueue, never through broker acknowledgement.
+async fn submission_guard(
+    device: rtk_types::DeviceId,
+    space: rtk_types::SpaceId,
+    key: rtk_types::RequestId,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    use std::collections::BTreeMap;
+    use std::sync::Weak;
+    use tokio::sync::Mutex;
+    type Scope = (
+        rtk_types::DeviceId,
+        rtk_types::SpaceId,
+        rtk_types::RequestId,
+    );
+    static PENDING: Mutex<BTreeMap<Scope, Weak<Mutex<()>>>> = Mutex::const_new(BTreeMap::new());
+    let lock = {
+        let mut pending = PENDING.lock().await;
+        pending.retain(|_, lock| lock.strong_count() != 0);
+        let entry = pending.entry((device, space, key)).or_default();
+        let lock = entry.upgrade().unwrap_or_default();
+        *entry = Arc::downgrade(&lock);
+        lock
+    };
+    lock.lock_owned().await
+}
+
+async fn accepted_send(
+    sent: &rtk_sdk::Endpoint,
+    id: rtk_sdk::OutboxId,
+    idempotency_key: rtk_types::RequestId,
+    requested: rtk_types::WakeLevel,
+) -> Result<Value> {
+    crate::api::completed(
+        OperationId::MessageSend,
+        rtk_api::dto::SendResult {
+            idempotency_key: Some(idempotency_key),
+            message: sent.sent_ref(id).await.map_err(domain)?,
+            requested,
+            granted: sent.wake_granted(id).await.map_err(domain)?,
+            wake_outcome: sent.wake_outcome(id).await.map_err(domain)?,
+        },
+    )
 }
 
 pub(super) async fn dispatch(
@@ -160,18 +215,30 @@ pub(super) async fn dispatch(
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::MessageSend, Request::MessageSend(input)) => {
-            let Draft {
-                compose,
-                idempotency_key,
-                intent,
-                ..
-            } = draft(&context, &endpoint, input, false).await?;
-            let space = compose.space;
-            let wake = compose.wake;
-            let queued_send = endpoint
-                .endpoint()
-                .send_idempotent(compose, idempotency_key, intent)
-                .await;
+            let space = input.space;
+            let wake = input.wake;
+            let idempotency_key = input.idempotency_key;
+            let sent = endpoint.endpoint();
+            let guard = submission_guard(endpoint.device(), space, idempotency_key).await;
+            let queued_send = match draft(&context, &endpoint, input, false).await? {
+                Submission::Replay(id) => {
+                    drop(guard);
+                    if matches!(
+                        sent.outbox_status(id).await.map_err(domain)?,
+                        rtk_sdk::OutboxStatus::Accepted { .. }
+                    ) {
+                        return accepted_send(sent, id, idempotency_key, wake).await;
+                    }
+                    Ok(id)
+                }
+                Submission::New(draft) => {
+                    let result = sent
+                        .send_idempotent(draft.compose, idempotency_key, draft.intent)
+                        .await;
+                    drop(guard);
+                    result
+                }
+            };
             if let Err(error) = &queued_send
                 && error.outcome() == Outcome::PolicyDenied
                 && let Some(reason) = stopped(&endpoint, space).await
@@ -197,23 +264,10 @@ pub(super) async fn dispatch(
             {
                 match client.wait_accepted(*id, patience).await {
                     Ok(_) => {
-                        let sent = endpoint.endpoint();
-                        let message = sent.sent_ref(*id).await.map_err(domain)?;
-                        let granted = sent.wake_granted(*id).await.map_err(domain)?;
-                        let wake_outcome = sent.wake_outcome(*id).await.map_err(domain)?;
                         context
                             .changes
                             .send_modify(|value| *value = value.wrapping_add(1));
-                        return crate::api::completed(
-                            operation,
-                            rtk_api::dto::SendResult {
-                                idempotency_key: Some(idempotency_key),
-                                message,
-                                requested: wake,
-                                granted,
-                                wake_outcome,
-                            },
-                        );
+                        return accepted_send(sent, *id, idempotency_key, wake).await;
                     }
                     Err(error) if error.outcome() != Outcome::DurablyQueued => {
                         let status = endpoint.endpoint().outbox_status(*id).await;
