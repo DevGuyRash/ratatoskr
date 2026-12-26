@@ -291,6 +291,29 @@ async fn both_ways_out_of_a_statement_that_a_device_cannot_read() {
     two.close().await;
 }
 
+/// A statement was made from what the one before it said. A device that can read only the later one
+/// waits with it, and then follows both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_statement_waits_for_the_one_before_it() {
+    let two = Two::new(8_491).await;
+    let desk = &two.desk;
+    let [bob, carol] = [74, 75].map(person);
+    let first = decided(desk, based(desk, &denies(bob)).await);
+    submits(desk, &two.d, first.clone()).await;
+    let second = decided(desk, based(desk, &denies(carol)).await);
+    submits(desk, &two.d, second.clone()).await;
+    let phone = &two.phone;
+    phone.endpoint.sync_identity(&two.p).await.unwrap();
+    for (statement, follows) in [(&second, false), (&first, true)] {
+        let opening = vec![opening(statement)];
+        phone.endpoint.take_consent_openings(opening).await.unwrap();
+        assert_eq!(refuses(phone, bob).await, follows);
+        assert_eq!(refuses(phone, carol).await, follows);
+    }
+    two.agree().await;
+    two.close().await;
+}
+
 /// Whether a start anew counts follows from the journal alone, so a device that can read what came
 /// before it and one that cannot judge it alike.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -932,6 +932,96 @@ async fn an_opt_in_that_was_taken_back_does_not_return_with_a_repeated_statement
     daemon.broker.shutdown().await;
 }
 
+/// `request` with the signature of the bound key `external` too.
+fn also_signed(
+    request: ControllerStatementRequest,
+    external: &SigningKey,
+) -> ControllerStatementRequest {
+    let mut signed = request.statement.decode().unwrap();
+    let signature = external
+        .sign(
+            rtk_proto::Statement::statement_class(&signed.statement),
+            &*signed.statement.closed(),
+        )
+        .unwrap();
+    signed.signatures.push((
+        external_material(external).id().unwrap(),
+        rtk_proto::ControllerSignature::Ed25519(signature),
+    ));
+    ControllerStatementRequest {
+        statement: Rce::new(&signed).unwrap(),
+    }
+}
+
+/// §12.9: a start anew ends what stands before it in the journal, also a statement that one key signed
+/// and whose time to object is over only afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_anew_ends_a_statement_that_was_still_waiting() {
+    let daemon = Clocked::start().await;
+    daemon.declare_separated().await;
+    daemon.read_feeds().await;
+    let endpoint = daemon.runtime.endpoint();
+    let principal = daemon.runtime.principal();
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let lists = rtkd_core::config::ConsentConfig::default();
+    rtkd_core::consent::apply(&daemon.runtime, &daemon.runtime, &lists)
+        .await
+        .unwrap();
+    let both = [&daemon.working, &daemon.recovery];
+    let external = external_controller(342);
+    let start = endpoint.now();
+    let until = start.saturating_add(DurationMs::from_days(20));
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(
+                principal,
+                &external,
+                &daemon.working,
+                &both,
+                &[],
+                start,
+                until,
+            ),
+        )
+        .await,
+    );
+    add_controller(&a, &daemon, &external, 1).await;
+
+    let first = consent_of(&daemon).await;
+    let waiting = replace_consent(&daemon, without_contact(&first, 1), &[&daemon.working]);
+    proposed(
+        a.call::<ops::ConsentReplace>(&waiting).await,
+        Outcome::DurablyQueued,
+    );
+    let follows = endpoint.last_consent_statement().await.unwrap();
+    let body = ControllerStatementBody::ConsentReset {
+        follows,
+        manifest: rtk_proto::ConsentManifest {
+            version: 1,
+            base_version: None,
+            ..first.clone()
+        },
+    };
+    let anew = also_signed(
+        controller_request(&daemon, body, &[&daemon.recovery]),
+        &external,
+    );
+    reported(
+        a.call::<ops::ConsentReplace>(&anew).await,
+        Outcome::DurablyQueued,
+    );
+    let held = consent_of(&daemon).await;
+    assert!(allows_contact(&held) && held.version > first.version);
+    daemon.clock.advance(DurationMs::from_hours(73));
+    maintain_clocked(&daemon).await;
+    assert_eq!(consent_of(&daemon).await, held);
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
 /// §4.11, §12.9: a start anew that a compromised key signed is undone. What it overtook counts again,
 /// also a statement that no device can read any more. Nothing is more permissive than before, and the
 /// person starts anew again.
@@ -1043,22 +1133,11 @@ async fn an_undone_start_anew_leaves_nothing_wider_and_a_way_on() {
         Some(day),
     );
     let last = endpoint.last_consent_statement().await.unwrap();
-    let request = controller_request(&daemon, anew(last, vec![wide.clone()]), &[&daemon.working]);
-    let mut taken = request.statement.decode().unwrap();
-    let signature = external
-        .sign(
-            rtk_proto::Statement::statement_class(&taken.statement),
-            &*taken.statement.closed(),
-        )
-        .unwrap();
-    taken.signatures.push((
-        external_material(&external).id().unwrap(),
-        rtk_proto::ControllerSignature::Ed25519(signature),
-    ));
-    apply(&ControllerStatementRequest {
-        statement: Rce::new(&taken).unwrap(),
-    })
-    .await;
+    let taken = also_signed(
+        controller_request(&daemon, anew(last, vec![wide.clone()]), &[&daemon.working]),
+        &external,
+    );
+    apply(&taken).await;
     let opened = consent_of(&daemon).await;
     assert!(opened.rules.contains(&wide) && !opened.rules.contains(&block));
 
@@ -1077,7 +1156,8 @@ async fn an_undone_start_anew_leaves_nothing_wider_and_a_way_on() {
 
     // The way on names the last statement in the journal, which is the one that was undone.
     let last = endpoint.last_consent_statement().await.unwrap();
-    assert_eq!(last, Some(taken.digest().unwrap()));
+    let taken = taken.statement.decode().unwrap().digest().unwrap();
+    assert_eq!(last, Some(taken));
     apply(&controller_request(
         &daemon,
         anew(last, vec![block.clone()]),
