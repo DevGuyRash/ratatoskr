@@ -411,12 +411,10 @@ impl Endpoint {
             let principal = ticket
                 .principal
                 .ok_or(SdkError::Outcome(Outcome::Malformed))?;
-            if ctx.now >= ticket.expiry
-                || !matches!(
-                    ticket.mode,
-                    EnrollmentMode::AgentTicket | EnrollmentMode::HumanFirstDevice
-                )
-            {
+            if !matches!(
+                ticket.mode,
+                EnrollmentMode::AgentTicket | EnrollmentMode::HumanFirstDevice
+            ) {
                 return Err(not_usable());
             }
             if !crate::space::all(ctx.tx)?.is_empty() {
@@ -429,10 +427,17 @@ impl Endpoint {
                 .scan::<TicketPresentation>(kind::TICKET_PRESENTED, &[])?
                 .into_iter()
                 .find(|(_, earlier)| {
-                    earlier.proof.ticket == ticket.id && earlier.controllers == controllers
+                    earlier.proof.ticket == ticket.id
+                        && earlier.certificate.statement.principal == principal
+                        && earlier.controllers == controllers
                 })
             {
                 return Ok(TicketPresented::Presentation(Box::new(earlier)));
+            }
+            // Only the issuer knows whether that exact presentation arrived in time.
+            // Locally, expiry prevents making a new one.
+            if ctx.now >= ticket.expiry {
+                return Err(not_usable());
             }
             // The enrolling device generates the principal's recovery signer (§4.2, §4.6); its
             // code is handed to the human through a ceremony.
