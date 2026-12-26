@@ -87,6 +87,7 @@ struct State {
 /// What a broker that lost or changed part of a space's record says instead of what it sequenced.
 #[derive(Default)]
 struct Told {
+    silent_reads: bool,
     unrelated_end: bool,
     after_page: Option<Notice>,
     /// Its record ends here.
@@ -800,6 +801,17 @@ where
             .collect()
     }
 
+    /// Leave cursor requests for this space unanswered while serving the rest of the session.
+    pub fn silence_reads(&self, space: SpaceId) {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .silent_reads = true;
+    }
+
     /// Refuse the next `count` cursor reads of `space`, as while its sequencer is away.
     pub fn refuse_reads(&self, space: SpaceId, count: u64) {
         self.inner.unreadable.lock().unwrap().insert(space, count);
@@ -1488,6 +1500,16 @@ where
                 handle.cursor_reads.insert(read.space);
                 (handle.principal, handle.selected_e1)
             };
+            if self
+                .inner
+                .told
+                .lock()
+                .unwrap()
+                .get(&read.space)
+                .is_some_and(|told| told.silent_reads)
+            {
+                return Some(Vec::new());
+            }
             let max = usize::try_from(read.max).ok()?;
             let refused = {
                 let mut unreadable = self.inner.unreadable.lock().unwrap();
