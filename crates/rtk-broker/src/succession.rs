@@ -657,9 +657,42 @@ async fn check_devices<P: JournalApplier + Clone + 'static, J: JournalStore + Cl
     source: &Source,
 ) -> BrokerResult<()> {
     for (device, (principal, _)) in &source.devices {
+        check_removal(journals, *principal, *device).await?;
         if journals.is_revoked(*principal, *device).await? {
+            tracing::info!("a device or principal at the proposed checkpoint was revoked");
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
+    }
+    Ok(())
+}
+
+/// The principal's authority can advance independently of the space (§4.7).
+/// Reconcile a late suffix before trusting a negative revocation lookup, including
+/// on a session that was already open when the entry arrived.
+pub(crate) async fn check_removal<P, J>(
+    journals: &Journals<P, J>,
+    principal: PrincipalId,
+    device: DeviceId,
+) -> BrokerResult<()>
+where
+    P: JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let scope = Scope::Principal(principal);
+    let applied = journals
+        .primary
+        .applied_head(JournalKind::Authority, scope)
+        .await?;
+    if !agrees(applied, journals.authority.head(scope).await?) {
+        journals.repair(scope).await?;
+    }
+    if journals
+        .authority_state(scope, crate::journal::removed_device_key(device))
+        .await?
+        .is_some()
+    {
+        tracing::info!("the surviving authority records a device removal");
+        return Err(BrokerError::refused(Outcome::NotAdmitted));
     }
     Ok(())
 }
@@ -734,6 +767,7 @@ where
             let history = files(journals, space).await?;
             if pending.is_none() && current.is_some() {
                 if history.current.as_ref().map(BrokerId::from_key) != owner
+                    || history.devices.is_empty()
                     || history.past.is_empty()
                 {
                     return Err(fenced());
@@ -873,6 +907,7 @@ where
         let at = source.state.last_at.map_or(now, |last| last.max(now));
         plan.check_administrators(&source.policy, &source.devices, at)?;
         history.decided_at = Some(at);
+        history.devices.clone_from(&source.devices);
         tx.put(StateTable::Registers, history_key(), encode(&history)?)
             .await?;
         tx.transfer_space(lease.holder, source.state.next_seq, encode(decision)?)
@@ -880,6 +915,9 @@ where
         rtk_env::failpoint!("succession.after_primary").map_err(|_| fenced())?;
     }
     if resuming {
+        if history.devices != source.devices {
+            return Err(fenced());
+        }
         plan.check_administrators(
             &source.policy,
             &source.devices,
@@ -936,11 +974,53 @@ where
 
 #[derive(Default, Serialize, Deserialize)]
 struct History {
+    /// The exact map verified against the quorum's anchor under the transfer
+    /// fence. A later Add or key rotation cannot expand this appointment.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    devices: Devices,
     #[serde(default)]
     decided_at: Option<Timestamp>,
     current: Option<VerifyingKey>,
     past: Vec<crate::audit::Tenure>,
 }
+
+/// An appointment authenticates an existing membership in this space only.
+/// The installed map fixes the key and the live roster still has to hold the
+/// very certificate presented, including the certified client class.
+pub(crate) async fn check_member<P, J>(
+    shared: &std::sync::Arc<crate::context::Shared<P, J>>,
+    space: SpaceId,
+    certificate: &Signed<rtk_proto::DeviceCertificate>,
+    org: rtk_types::OrgId,
+) -> BrokerResult<()>
+where
+    P: JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let cert = &certificate.statement;
+    let history = files(&shared.journals, space).await?;
+    if history.current != Some(shared.keys.verifying_key()) || history.devices.is_empty() {
+        return Err(fenced());
+    }
+    let refused = || {
+        tracing::info!("the appointment and current membership do not establish this device certificate");
+        BrokerError::refused(Outcome::NotAdmitted)
+    };
+    if history.devices.get(&cert.device) != Some(&(cert.principal, cert.device_key)) {
+        return Err(refused());
+    }
+    let entry = crate::space::listed(shared, (cert.principal, cert.device), space)
+        .await?
+        .ok_or_else(refused)?;
+    if entry.certificate != *certificate
+        || matches!(entry.journal_admission, Some(crate::wire::JournalAdmission::Admitted(receipt))
+            if receipt.statement.validation.statement.permission.statement.org != org)
+    {
+        return Err(refused());
+    }
+    check_removal(&shared.journals, cert.principal, cert.device).await
+}
+
 fn history_key() -> DedupKey {
     state_key("succession.audit", &[])
 }
