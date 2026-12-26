@@ -279,7 +279,12 @@ pub(super) async fn dispatch(
                     _ => {}
                 }
             }
-            queued(operation, queued_send, &context).await
+            let saved = queued_send.is_ok();
+            let mut reply = queued(operation, queued_send, &context).await?;
+            if saved {
+                reply["reply"]["idempotency_key"] = serde_json::json!(idempotency_key);
+            }
+            Ok(reply)
         }
         (OperationId::MessageRead, Request::MessageRead(input)) => {
             let mut view = read(&endpoint, input.message).await?;
@@ -1051,9 +1056,12 @@ pub(super) async fn queued_changes(
             };
             crate::api::reported(operation, Outcome::DurablyQueued, None, Some(reason))
         }
-        Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
-            crate::api::reported(operation, Outcome::CeremonyRequired, Some(proposal), None)
-        }
+        Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => crate::api::reported(
+            operation,
+            Outcome::CeremonyRequired,
+            Some(proposal),
+            Some(super::plainly(&Outcome::CeremonyRequired)),
+        ),
         Err(rtk_sdk::SdkError::SpaceIsPublic) => crate::api::reported(
             operation,
             Outcome::PolicyDenied,

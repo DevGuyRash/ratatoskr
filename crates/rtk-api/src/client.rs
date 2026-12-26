@@ -62,6 +62,7 @@ impl LocalClient {
                 outcome,
                 result: None,
                 proposal_id: None,
+                idempotency_key: None,
                 retry_after: None,
                 reason: O::spec().build_refusal_reason().map(str::to_owned),
             });

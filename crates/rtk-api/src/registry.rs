@@ -412,6 +412,39 @@ impl OperationSpec {
     pub fn request_schema(&self) -> Value {
         self.standalone(false)
     }
+    /// JSON Pointer into a malformed request, for local diagnostics only. The
+    /// typed decoder still decides acceptance. Never print validator errors:
+    /// they can include argument values.
+    #[cfg(feature = "argument-diagnostics")]
+    pub fn invalid_argument_path(&self, bytes: &[u8]) -> Option<String> {
+        use jsonschema::error::{ValidationError, ValidationErrorKind as Kind};
+
+        fn pointer(error: &ValidationError<'_>) -> String {
+            let at = error.instance_path();
+            let field = match error.kind() {
+                Kind::Required { property } => property.as_str(),
+                Kind::AdditionalProperties { unexpected } => unexpected.first().map(String::as_str),
+                Kind::AnyOf { context } | Kind::OneOfNotValid { context } => {
+                    // Prefer the branch that got furthest into the supplied value
+                    // over e.g. the null alternative of an optional object.
+                    return context
+                        .iter()
+                        .flatten()
+                        .map(pointer)
+                        .max_by_key(|path| path.matches('/').count())
+                        .unwrap_or_else(|| at.to_string());
+                }
+                _ => None,
+            };
+            field.map_or_else(|| at.to_string(), |name| at.join(name).to_string())
+        }
+
+        let arguments = decode::<Value>(bytes).ok()?;
+        let validator = jsonschema::validator_for(&self.request_schema()).ok()?;
+        let path = pointer(&validator.validate(&arguments).err()?);
+        (!path.is_empty()).then_some(path)
+    }
+
     pub fn response_schema(&self) -> Value {
         self.standalone(true)
     }

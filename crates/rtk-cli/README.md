@@ -22,6 +22,10 @@ Follow the [operator and device setup](../rtkd-core/README.md#headless-enrollmen
 
 ## Working with the local API
 
+See [Give another agent work and get the answer back](../../README.md#give-another-agent-work-and-get-the-answer-back) for the complete exchange. For malformed JSON arguments, a path such as `/page/limit` locates the field inside the object. Replace `--args` and its value with `--schema` for the accepted types.
+
+For `rtk --json send`, keep the original arguments and retry key. Read `reply.result.idempotency_key` after acceptance and `reply.idempotency_key` while queued. The daemon retries queued messages automatically. If you repeat the command yourself, pass the same key with `--idempotency-key`.
+
 Set `space` to the space ID returned by `rtk up`. Run `rtk thread list --args "{\"space\":\"$space\",\"limit\":10}"` to find threads, or `rtk message search --args '{"query":"handoff","page":{"limit":10}}'` to search local history. Grouped commands such as `rtk request submit`, `rtk handling report`, `rtk inbox watch` and `rtk consent publish-derivatives` accept the same JSON argument objects as the local API. Pass `--args @file.json` to read one from a file. Use `--help` on a command group to see its actions. An action still needs the caller's authority and a configured service.
 
 For a local installation without a running daemon, pass the same `--state-dir` to `rtk up` and each subsequent `rtk --start-daemon` command. Ordinary local sends wait for the embedded broker's acknowledgment before that command exits. The `durably-queued` outcome means the endpoint has saved the message and its delivery remains pending. Retry with the original idempotency key.
@@ -217,6 +221,8 @@ rtk join approve --args "{\"request\":\"$request\",\"approve\":true}"
 
 Into a host-confidential space, `rtk join approve` first answers `ceremony-required` with a proposal ID. Compare the `comparison_code` that `rtk join get --args "{\"request\":\"$request\"}"` shows on both sides, and `rtk join` as `code`, in person or on a call, never through the space's server. If the codes are the same, confirm the proposal on another device of yours ([Confirming a decision](#confirming-a-decision)). That approves the request, and every member checks the confirmation when somebody comes in by a request. An invitation needs no comparison, so whoever holds `invite` answers for whom they invite. If they differ, decline with `"approve":false`.
 
+Keep the daemon running. Save the returned space and request IDs, then run `rtk request get --args '{"space":"SPACE","request":"REQUEST"}'` to follow `status.waiting`, `status.outcome` and `status.accepted`. Use `rtk join get` for the pending comparison.
+
 ### Admission by rule
 
 A space can name one member that holds `admit` as its admission agent. Its daemon admits the principals of the orgs you list, or anyone when you list none. The rule decides the space's label, so the first call only says what the label would be; repeat it with that `label` to choose the rule. Whoever comes in under an open rule keeps its mark after the rule is gone. A member you remove can come straight back while the rule covers it: end the rule first, or take its org out of it. `rtk space remove` says so when it applies. A `rule` of `null` ends it.
@@ -234,6 +240,12 @@ rtk space auto-admit --args "{\"space\":\"$space\",\"if_generation\":$generation
 ## Confirming a decision
 
 A command that reaches a decision only a person may make answers `ceremony-required` with a proposal ID (PRD §20.1). `rtk proposal get --args '{"proposal":"ID"}'` prints the decision in the words that are signed. The person confirms it on a separate device of theirs, which renders it again, and `rtk confirm` takes the signed confirmation. When another member adds somebody to a space with `expansion: hold`, such as every `team` space, a person's sends answer this way until they confirm exactly who was added. If the space grows again first, `rtk confirm` answers with the proposal for its present membership.
+
+For an ordinary proposal, use the same principal on both devices.
+
+1. On the first device, run `rtk confirm ID` to read the decision and its comparison code. Verify the IDs independently. Local hints are outside the decision. Carry the JSON line from `rtk --json proposal get --args '{"proposal":"ID"}'` to the second device.
+2. Run `rtkd device confirm --state-dir DIR` on the second device and paste the line. Compare `rendered` and `comparison_code` with the decision and code on the first device. Stop on any difference. If you agree, type the fresh `code` from the second device there.
+3. Save the resulting signed JSON line alone in a file. Bring it back to the first device and run `rtk confirm --args @FILE`.
 
 ## Reporting a message
 

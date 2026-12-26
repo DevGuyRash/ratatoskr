@@ -146,6 +146,10 @@ pub enum Reply<T> {
         proposal_id: Option<ProposalId>,
         #[schemars(with = "Option<Via<DurationMs>>")]
         retry_after: Option<DurationMs>,
+        /// Original message.send key while the message waits for acceptance.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Option<Via<RequestId>>")]
+        idempotency_key: Option<RequestId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
@@ -168,6 +172,7 @@ impl<T> Reply<T> {
             outcome,
             result: None,
             proposal_id: None,
+            idempotency_key: None,
             retry_after: None,
             reason: None,
         })
@@ -177,6 +182,7 @@ impl<T> Reply<T> {
             outcome: Outcome::CeremonyRequired,
             result: None,
             proposal_id: Some(proposal_id),
+            idempotency_key: None,
             retry_after: None,
             reason: None,
         }

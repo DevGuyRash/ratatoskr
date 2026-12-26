@@ -185,6 +185,18 @@ async fn exercise(moving: bool) {
         .cli(&["send", "--space", id, "--text", "roaming"], None)
         .await;
     assert_eq!(queued["reply"]["outcome"], "durably-queued", "{queued}");
+    let key = queued["reply"]["idempotency_key"].as_str().unwrap();
+    let retry = [
+        "send",
+        "--space",
+        id,
+        "--text",
+        "roaming",
+        "--idempotency-key",
+        key,
+    ];
+    let (_, repeated) = daemon.cli(&retry, None).await;
+    assert_eq!(repeated["reply"]["idempotency_key"], key);
     std::fs::write(&config, text).unwrap();
     let mut command = std::process::Command::new(daemon.executable());
     command
@@ -209,6 +221,15 @@ async fn exercise(moving: bool) {
             if !page.items.is_empty() {
                 assert_eq!(page.items.len(), 1);
                 assert_eq!(page.items[0].text.as_deref(), Some("roaming"));
+                let (_, accepted) = daemon.cli(&retry, None).await;
+                assert_eq!(
+                    accepted["reply"]["result"]["idempotency_key"], key,
+                    "{accepted}"
+                );
+                assert_eq!(
+                    accepted["reply"]["result"]["message"],
+                    serde_json::to_value(page.items[0].message).unwrap()
+                );
                 break;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;

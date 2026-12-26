@@ -581,6 +581,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
                                         })
                                     }),
                                     proposal_id: None,
+                                    idempotency_key: None,
                                     retry_after: None,
                                     reason: None
                                 })
