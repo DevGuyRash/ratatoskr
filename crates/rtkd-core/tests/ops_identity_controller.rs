@@ -990,9 +990,17 @@ async fn a_start_anew_ends_a_statement_that_was_still_waiting() {
     add_controller(&a, &daemon, &external, 1).await;
 
     let first = consent_of(&daemon).await;
-    let waiting = replace_consent(&daemon, without_contact(&first, 1), &[&daemon.working]);
+    // An opt-in names no version that it was made from.
+    let opt_in = ControllerStatementBody::BridgeOptIn {
+        target: rtk_proto::BridgeTarget::Attachment(rtk_types::RegistrationId::from_bytes(
+            [92; 16],
+        )),
+        space: None,
+        expiry: until,
+    };
+    let waiting = controller_request(&daemon, opt_in, &[&daemon.working]);
     proposed(
-        a.call::<ops::ConsentReplace>(&waiting).await,
+        a.call::<ops::ConsentBridgeOptIn>(&waiting).await,
         Outcome::DurablyQueued,
     );
     let follows = endpoint.last_consent_statement().await.unwrap();
@@ -1013,7 +1021,7 @@ async fn a_start_anew_ends_a_statement_that_was_still_waiting() {
         Outcome::DurablyQueued,
     );
     let held = consent_of(&daemon).await;
-    assert!(allows_contact(&held) && held.version > first.version);
+    assert!(held.version > first.version);
     daemon.clock.advance(DurationMs::from_hours(73));
     maintain_clocked(&daemon).await;
     assert_eq!(consent_of(&daemon).await, held);
