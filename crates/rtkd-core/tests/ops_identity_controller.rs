@@ -4449,6 +4449,52 @@ async fn what_a_device_queued_is_journaled_before_its_next_key() {
     f.close().await;
 }
 
+/// A person gives their device a new key and at once removes a lost phone. The journal has the new key
+/// already and the device still signs with the one before, so the removal counts for nobody as it
+/// stands. The device makes it again once it uses the new key: everybody has the phone removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_made_while_the_key_changes_counts_for_everybody() {
+    let f = Fixture::new().await;
+    let principal = f.members[0].principal();
+    let device = f.members[0].device();
+    let own = f.members[0].endpoint();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let (lost_dir, lost_runtime) = new_device(&f).await;
+    let lost = lost_runtime.device();
+    let phone = api::Api::start(lost_dir.path(), lost_runtime.clone()).await;
+    approve_link(&f, &a, &phone).await;
+    phone.close().await;
+    drop(lost_runtime);
+
+    let old = own.device_key();
+    let proposal = proposed(
+        a.call::<ops::DeviceRotate>(&DeviceRequest { device }).await,
+        Outcome::CeremonyRequired,
+    );
+    let word = confirmation(&a, own, &f.devices[0], proposal).await;
+    let client = f.members[0].sequencer().await.unwrap();
+    let confirmed = own.confirm_identity(&client, proposal, word.decode().unwrap());
+    confirmed.await.unwrap();
+    own.submit_device_set_changes(&client).await.unwrap();
+    assert_eq!(own.device_key(), old);
+    let _ = a
+        .call::<ops::DeviceRevoke>(&DeviceRequest { device: lost })
+        .await;
+    for _ in 0..4 {
+        for member in &f.members[..2] {
+            rtkd_core::identity::maintain(member).await.unwrap();
+        }
+    }
+    assert_ne!(own.device_key(), old);
+    for member in &f.members[..2] {
+        let devices = member.endpoint().identity_devices(principal).await.unwrap();
+        let mut devices = devices.iter().map(|held| held.statement.device);
+        assert!(!devices.any(|held| held == lost));
+    }
+    a.close().await;
+    f.close().await;
+}
+
 /// §4.5: what KT publishes follows the principal's journal. A rotation a member learned in a
 /// space ahead of it (while the device's other spaces still take the new key, the broker must
 /// keep authenticating the old one) is not published by the identity authority until it is
