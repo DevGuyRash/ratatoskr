@@ -155,7 +155,7 @@ pub(crate) enum Command {
     },
     Commit {
         caller: Caller,
-        commit: MembershipCommit,
+        commit: Box<MembershipCommit>,
         envelope: Envelope,
         vouched: Vouched,
         reply: oneshot::Sender<BrokerResult<SendAccepted>>,
@@ -1682,7 +1682,7 @@ where
                 vouched,
                 reply,
             } => {
-                let result = self.commit(caller, commit, envelope, vouched).await;
+                let result = self.commit(caller, *commit, envelope, vouched).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }

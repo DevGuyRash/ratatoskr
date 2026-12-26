@@ -2815,7 +2815,7 @@ where
             let accepted = sequence(session, retry, handle(shared, id), |reply| {
                 Command::Commit {
                     caller,
-                    commit,
+                    commit: Box::new(commit),
                     envelope,
                     vouched,
                     reply,
