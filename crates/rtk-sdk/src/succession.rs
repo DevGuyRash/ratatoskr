@@ -2,6 +2,8 @@
 //! Members exchange the proposal and signed votes outside the failed server. A vote
 //! never switches routes. The successor must first acknowledge the joint decision.
 
+mod fresh;
+
 use rtk_broker::succession::{
     Appointment, Devices, HistoryGap, Installed, Proposal, require_intact_tip,
 };
@@ -64,23 +66,20 @@ fn require_complete(tx: &Tx<'_>, record: &space::SpaceRecord, tip: Seq) -> Resul
     Ok(())
 }
 
-fn check(
+fn membership(
     ctx: &mut Ctx<'_>,
     proposal: &Proposal,
+    record: &space::SpaceRecord,
     decided_at: Option<rtk_types::Timestamp>,
 ) -> Result<(rtk_broker::SpacePolicy, Devices, SuccessionStatement)> {
     let space = proposal.space;
-    crate::contradiction::require_consistent_broker(ctx, space)?;
     if moves(ctx.tx, space)?
         .iter()
         .any(|m| m.previous == proposal.successor)
     {
         return Err(Outcome::Fenced.into());
     }
-    crate::contradiction::require_whole(ctx.tx, space)?;
-    let record = space::load(ctx.tx, space)?;
     if ctx.delegate.is_some()
-        || !record.is_operational()
         || record.pending_commit.is_some()
         || sequencer::partner(ctx.tx, space)?.is_some()
         || sequencer::id(ctx, space)? != proposal.previous
@@ -97,7 +96,7 @@ fn check(
         return Err(Outcome::PolicyInputStale.into());
     }
     if let Some(group) = policy.succession.as_ref().and_then(|p| p.group.as_ref())
-        && group.principals != administrators(ctx, &record, decided_at.unwrap_or(ctx.now))?
+        && group.principals != administrators(ctx, record, decided_at.unwrap_or(ctx.now))?
     {
         return Err(Outcome::PolicyInputStale.into());
     }
@@ -117,6 +116,23 @@ fn check(
         .check_administrators(&policy, &devices, decided_at.unwrap_or(ctx.now))
         .map_err(refused)?;
     let statement = proposal.statement(&policy, &devices).map_err(refused)?;
+    Ok((policy, devices, statement))
+}
+
+fn check(
+    ctx: &mut Ctx<'_>,
+    proposal: &Proposal,
+    decided_at: Option<rtk_types::Timestamp>,
+) -> Result<(rtk_broker::SpacePolicy, Devices, SuccessionStatement)> {
+    let space = proposal.space;
+    crate::contradiction::require_consistent_broker(ctx, space)?;
+    crate::contradiction::require_whole(ctx.tx, space)?;
+    let record = space::load(ctx.tx, space)?;
+    if !record.is_operational() {
+        return Err(Outcome::Fenced.into());
+    }
+    let (policy, devices, statement) = membership(ctx, proposal, &record, decided_at)?;
+    fresh::require_uncommitted(ctx.tx, space, statement.generation)?;
     // Check the entire overlap first. A difference early in it must not
     // be hidden by a matching last item or by unequal advertised lengths.
     // A joiner can vouch only for its own stay, starting at its Welcome.

@@ -113,6 +113,17 @@ pub struct RecoveredFromView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "step", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum SpaceRecoverRequest {
+    /// Sign the continuous history checked here for the chosen operator's inspection.
+    History { offer: String },
+    /// Review the last common checkpoint. After confirmation return this person's ballot.
+    Appoint { offer: String, reports: Vec<String> },
+    /// Check the whole quorum and retain the same appointment on retry.
+    Certify { offer: String, ballots: Vec<String> },
+    /// Retrieve the quorum certificate kept on this device after a restart.
+    Appointed {
+        #[schemars(with = "Via<SpaceId>")]
+        space: SpaceId,
+    },
     /// Record that the human knows the space is contradicted. It stays stopped.
     AcknowledgeContradiction {
         #[schemars(with = "Via<SpaceId>")]

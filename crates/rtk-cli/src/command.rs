@@ -1399,6 +1399,9 @@ pub enum OperatorCommand {
         space: Option<rtk_types::SpaceId>,
         #[arg(long)]
         vote: Vec<PathBuf>,
+        /// Check a certified fresh appointment against the surviving stores.
+        #[arg(long, conflicts_with_all=["space","vote"])]
+        appointment: Option<PathBuf>,
     },
     /// Print a file as JSON: its `value`, in which a byte string is `base64:…`, and the `digest`
     /// of the file it was read from.
@@ -1459,9 +1462,13 @@ fn carried_files(paths: &[PathBuf], field: &str) -> Result<Vec<String>, SurfaceE
             }
             let json: Value =
                 serde_json::from_slice(&bytes).map_err(|_| SurfaceError::Malformed)?;
-            json.pointer("/reply/result")
-                .unwrap_or(&json)
-                .get(field)
+            let result = json.pointer("/reply/result").unwrap_or(&json);
+            let value = if field == "appointment" {
+                result.pointer("/handovers/0/text")
+            } else {
+                result.get(field)
+            };
+            value
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .ok_or(SurfaceError::Malformed)
@@ -4726,8 +4733,28 @@ where
             command:
                 OperatorCommand::Succession {
                     config,
+                    appointment: Some(file),
+                    ..
+                },
+        } => {
+            let result = match carried_files(std::slice::from_ref(file), "appointment") {
+                Ok(files) => rtkd_core::succession::appointment(config, &files[0])
+                    .await
+                    .map_err(LocalRefusal::from),
+                Err(_) => Err(LocalRefusal(
+                    Outcome::Malformed,
+                    Some("Give the JSON result of the certify step of rtk space recover.".into()),
+                )),
+            };
+            Some((result, "succession"))
+        }
+        Command::Operator {
+            command:
+                OperatorCommand::Succession {
+                    config,
                     space,
                     vote,
+                    appointment: None,
                 },
         } => {
             let result = match carried_files(vote, "vote") {

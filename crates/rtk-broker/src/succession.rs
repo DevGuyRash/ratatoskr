@@ -2,6 +2,8 @@
 //! The operator gives the replacement the surviving stores. No request carries a roster.
 //! See docs/notes/succession.md for the trust boundary and unsupported recovery cases.
 
+pub mod fresh;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use rtk_crypto::{ComputePool, KeyClass, StatementClass, VerifyingKey};
@@ -336,6 +338,16 @@ impl Proposal {
         decision: &Appointment,
     ) -> BrokerResult<()> {
         let statement = self.statement(policy, devices)?;
+        self.verify_decision(policy, devices, decision, statement)
+    }
+
+    fn verify_decision(
+        &self,
+        policy: &SpacePolicy,
+        devices: &Devices,
+        decision: &Appointment,
+        statement: SuccessionStatement,
+    ) -> BrokerResult<()> {
         let plan = policy.succession.as_ref().ok_or_else(denied)?;
         let quorum = plan.quorum(&policy.lock)?;
         let (_, required) = quorum.required()?;
@@ -748,7 +760,7 @@ pub(crate) async fn inspect<
     checked_at: Timestamp,
     audit: &mut crate::audit::AuditStore,
     blobs: &crate::blob::BlobStore,
-) -> BrokerResult<Offer> {
+) -> BrokerResult<(Offer, SpacePolicy, Devices)> {
     check_companions(journals, space).await?;
     check_projection(&journals.primary, space, keys).await?;
     let key = keys.verifying_key();
@@ -785,12 +797,16 @@ pub(crate) async fn inspect<
             crate::endpoint_state::observed_generation(&mut tx, device).await?;
         generations.insert(device, registered.max(sent).unwrap_or(0));
     }
-    Ok(Offer {
-        checked_at,
-        epoch: source.state.epoch,
-        generations,
-        proposal,
-    })
+    Ok((
+        Offer {
+            checked_at,
+            epoch: source.state.epoch,
+            generations,
+            proposal,
+        },
+        source.policy,
+        source.devices,
+    ))
 }
 
 async fn check_devices<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static>(

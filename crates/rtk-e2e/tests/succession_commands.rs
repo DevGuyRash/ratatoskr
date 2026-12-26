@@ -926,3 +926,176 @@ async fn a_saved_quorum_cannot_cut_off_later_work() {
     assert_eq!(again["through"], complete["through"]);
     receives(&a, "after the vote").await;
 }
+
+async fn recovery_step(person: &Daemon, args: Value) -> Value {
+    person
+        .cli(&["space", "recover", "--args", &args.to_string()], None)
+        .await
+        .1["reply"]
+        .clone()
+}
+
+async fn separated(
+    person: &Daemon,
+    key: &rtk_crypto::SigningKey,
+    device: rtk_types::DeviceId,
+    proposal: &Value,
+) -> String {
+    let (_, rendered, yes) = provisioned::confirmed(
+        person,
+        key,
+        device,
+        proposal.as_str().unwrap().parse().unwrap(),
+    )
+    .await;
+    let args = serde_json::to_string(&rtk_api::dto::ConfirmRequest {
+        proposal: proposal.as_str().unwrap().parse().unwrap(),
+        confirmation: Some(yes),
+        secret_grants: vec![],
+    })
+    .unwrap();
+    done(person, &["confirm", "--args", &args]).await;
+    rendered
+}
+
+/// §18.4. One person checked the final message. Neither the operator nor
+/// the first person may select an earlier point, appoint alone or enrol the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_last_common_stretch_and_destination_survive_a_cut_after_each_vote() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (people, mut old, remote) = provisioned::moderated_team(&env, &["", ""], 0).await;
+    let [mut a, mut b]: [Daemon; 2] = people.try_into().unwrap_or_else(|_| panic!("two people"));
+    let ka = provisioned::device_key(&mut a).await;
+    let kb = provisioned::device_key(&mut b).await;
+    let (alice, bob) = (up(&a, &remote).await, up(&b, &remote).await);
+    let chat = done(&a, &["dm", &bob.principal.to_string()]).await;
+    let name = chat["space"].as_str().unwrap();
+    let space: rtk_types::SpaceId = name.parse().unwrap();
+    let (state, config, _) = replacement_config(&env, &remote);
+    let config = config.to_str().unwrap();
+    let (_, candidate) = a
+        .cli(&["operator", "succession", "--config", config], None)
+        .await;
+    let id = candidate["broker"].as_str().unwrap();
+    until("both people have joined", async || {
+        b.cli(&["space", "successors", name], None).await.1["reply"]["result"]["space"] == name
+    })
+    .await;
+    let original = done(&a, &["space", "successors", name, "--name", id]).await;
+    until("the other person knows the plan", async || {
+        b.cli(&["space","successors",name],None).await.1["reply"]["result"]["successors"][0]["broker"] == id
+    }).await;
+    done(&a, &["send", "--space", name, "--text", "agreed stretch"]).await;
+    receives(&b, "agreed stretch").await;
+    let last = dropbox::search(&b, space, "agreed stretch").await[0]
+        .message
+        .seq;
+    drop(b.process.take());
+    done(&a, &["send", "--space", name, "--text", "missing end"]).await;
+    let omitted = dropbox::search(&a, space, "missing end").await[0]
+        .message
+        .seq;
+    assert!(omitted > last);
+    wait_for_audit(&state, space).await;
+    old.signal(nix::sys::signal::Signal::SIGKILL);
+    assert!(!old.wait().await.success());
+    drop(old);
+    fs::remove_file(state.join("broker.seed")).unwrap();
+    b.restart().await;
+    let (_, offer) = a
+        .cli(
+            &[
+                "operator",
+                "succession",
+                "--config",
+                config,
+                "--space",
+                name,
+            ],
+            None,
+        )
+        .await;
+    let observe = json!({"step":"history","offer":offer["offer"]});
+    let left = recovery_step(&a, observe.clone()).await;
+    let right = recovery_step(&b, observe).await;
+    for reply in [&left, &right] {
+        assert_eq!(reply["status"], "completed", "{reply}");
+    }
+    let first = &left["result"]["handovers"][0]["text"];
+    let second = &right["result"]["handovers"][0]["text"];
+    let ask = |reports: Value| json!({"step":"appoint","offer":offer["offer"],"reports":reports});
+    for insufficient in [json!([first]), json!([first, first])] {
+        let no = recovery_step(&a, ask(insufficient)).await;
+        assert_eq!(no["outcome"], "policy-denied", "{no}");
+        assert!(no["proposal_id"].is_null());
+    }
+    let mut votes = Vec::new();
+    let mut next = Value::Null;
+    for (person, key, device, reports) in [
+        (&mut a, &ka, alice.device, json!([first, second])),
+        (&mut b, &kb, bob.device, json!([second, first])),
+    ] {
+        let args = ask(reports);
+        let pending = recovery_step(person, args.clone()).await;
+        assert_eq!(pending["status"], "completed", "{pending}");
+        let decision = &pending["result"];
+        if next.is_null() {
+            next = decision["space"].clone();
+        }
+        assert_ne!(next, name);
+        assert_eq!(decision["space"], next);
+        person.restart().await;
+        let words = separated(person, key, device, &decision["proposal"]).await;
+        for required in [
+            id,
+            original["current"].as_str().unwrap(),
+            next.as_str().unwrap(),
+        ] {
+            assert!(words.contains(required), "{words}");
+        }
+        assert!(words.contains(&format!("through {}", last.0)), "{words}");
+        assert!(
+            words.contains(&format!("{} through {}", last.0 + 1, omitted.0)),
+            "{words}"
+        );
+        person.restart().await;
+        let voted = recovery_step(person, args.clone()).await;
+        assert!(voted["result"]["proposal"].is_null(), "{voted}");
+        assert_eq!(voted, recovery_step(person, args).await);
+        votes.push(voted["result"]["handovers"][0]["text"].clone());
+    }
+    let certify =
+        |ballots: Value| json!({"step":"certify","offer":offer["offer"],"ballots":ballots});
+    let no = recovery_step(&a, certify(json!([votes[0], votes[0]]))).await;
+    assert_eq!(no["outcome"], "policy-denied", "{no}");
+    let complete = certify(json!(votes));
+    let saved = recovery_step(&a, complete.clone()).await;
+    assert_eq!(saved["result"]["space"], next, "{saved}");
+    assert!(saved["result"]["handovers"][0]["text"].is_string());
+    a.restart().await;
+    assert_eq!(
+        saved,
+        recovery_step(&a, json!({"step":"appointed","space":space})).await
+    );
+    let file = env.path("appointed.json");
+    fs::write(&file, json!({"reply":saved}).to_string()).unwrap();
+    for _ in 0..2 {
+        let (_, verified) = a
+            .cli(
+                &[
+                    "operator",
+                    "succession",
+                    "--config",
+                    config,
+                    "--appointment",
+                    file.to_str().unwrap(),
+                ],
+                None,
+            )
+            .await;
+        assert_eq!(verified["destination"], next, "{verified}");
+        assert_eq!(verified["through"], last.0);
+        assert_eq!(verified["installed"], false);
+    }
+    assert_eq!(saved, recovery_step(&a, complete).await);
+}

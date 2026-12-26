@@ -382,12 +382,16 @@ enum Job {
         enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
         metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
     },
-    Inspect(rtk_types::SpaceId),
+    Inspect(
+        rtk_types::SpaceId,
+        Option<Box<crate::succession::fresh::Certificate>>,
+    ),
     Install(crate::succession::Appointment),
 }
 enum Opened {
     Service(Box<Launched>),
     Offer(Box<rtk_proto::Signed<crate::succession::Offer>>),
+    Certified(Box<crate::succession::fresh::Plan>),
     Installed,
 }
 
@@ -411,9 +415,22 @@ pub async fn succession_offer(
     config: &BrokerConfig,
     space: rtk_types::SpaceId,
 ) -> BrokerResult<rtk_proto::Signed<crate::succession::Offer>> {
-    match offline(config, Job::Inspect(space)).await? {
+    match offline(config, Job::Inspect(space, None)).await? {
         Opened::Offer(proposal) => Ok(*proposal),
         _ => Err(BrokerError::Failed("expected succession offer")),
+    }
+}
+
+/// Check a fresh appointment against the original stores (§18.4). This
+/// never changes the holder or authorizes service under either space ID.
+pub async fn check_fresh_appointment(
+    config: &BrokerConfig,
+    certificate: crate::succession::fresh::Certificate,
+) -> BrokerResult<crate::succession::fresh::Plan> {
+    let space = certificate.offer.statement.proposal.space;
+    match offline(config, Job::Inspect(space, Some(Box::new(certificate)))).await? {
+        Opened::Certified(plan) => Ok(*plan),
+        _ => Err(BrokerError::Failed("expected verified appointment")),
     }
 }
 
@@ -687,8 +704,8 @@ where
         return Err(BrokerError::refused(rtk_types::Outcome::JournalUnavailable));
     }
     match job {
-        Job::Inspect(space) => {
-            let offer = crate::succession::inspect(
+        Job::Inspect(space, certificate) => {
+            let (offer, policy, devices) = crate::succession::inspect(
                 &journals,
                 space,
                 &keys,
@@ -697,6 +714,18 @@ where
                 &blobs,
             )
             .await?;
+            if let Some(certificate) = certificate {
+                if certificate.offer.statement.proposal != offer.proposal
+                    || certificate.offer.statement.epoch != offer.epoch
+                {
+                    return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
+                }
+                let plan = journals
+                    .compute()
+                    .submit(move || certificate.verify(&policy, &devices))?
+                    .await??;
+                return Ok(Opened::Certified(Box::new(plan)));
+            }
             let signed = journals
                 .compute()
                 .submit(move || rtk_proto::Signed::sign(offer, keys.signing()))?

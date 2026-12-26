@@ -119,3 +119,23 @@ pub async fn operator(
         )),
     }
 }
+
+/// Verify an appointment independently of the people who collected it.
+/// The certificate can be presented repeatedly, including after restart.
+pub async fn appointment(config: &Path, encoded: &str) -> Result<serde_json::Value> {
+    let config = BrokerConfig::load(config).map_err(refusal)?;
+    let invalid = || {
+        Error::malformed("Ask the members for the result of rtk space recover with step certify.")
+    };
+    let bytes = BASE64.decode(encoded.as_bytes()).map_err(|_| invalid())?;
+    let certificate = rtk_codec::from_slice(&bytes).map_err(|_| invalid())?;
+    let plan = rtk_broker::check_fresh_appointment(&config, certificate)
+        .await
+        .map_err(refusal)?;
+    Ok(serde_json::json!({
+        "space":plan.statement.space, "destination":plan.destination, "members":plan.members,
+        "through":plan.statement.anchor.seq, "end":plan.end, "fork":plan.fork,
+        "generation":plan.statement.generation, "installed":false,
+        "guidance":"The quorum appointed this destination. No conversation has started. Each member must agree separately. Keep the original stores and the certificate."
+    }))
+}

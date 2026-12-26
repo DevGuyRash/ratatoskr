@@ -78,6 +78,8 @@ pub enum TypedDecision {
     /// CER-7c: acknowledging a contradiction.
     AcknowledgeContradiction(ContradictionDecision),
     Reinitialize(crate::ReinitializationDecision),
+    /// Appoint a fresh destination. Each member still has to join separately.
+    FreshAppointment(rtk_broker::succession::fresh::Plan),
     /// CER-7c. Appoint a replacement at the verified tip (§18.4).
     Succession {
         previous: rtk_proto::BrokerId,
@@ -185,6 +187,7 @@ impl TypedDecision {
             TypedDecision::IntroductionAccept(_) => CeremonyClass::IntroductionAccept,
             TypedDecision::AcknowledgeContradiction(_)
             | TypedDecision::Reinitialize(_)
+            | TypedDecision::FreshAppointment(_)
             | TypedDecision::Succession { .. } => CeremonyClass::AcknowledgeContradiction,
             TypedDecision::AcknowledgeEvidenceGap(_) | TypedDecision::ReconcileEvidenceGap(_) => {
                 CeremonyClass::AcknowledgeEvidenceGap
@@ -573,6 +576,27 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                  you, locked to you and them.\nAccept the introduction?\n",
                 intro.sender, intro.space
             ));
+        }
+        TypedDecision::FreshAppointment(plan) => {
+            let at = plan.statement.anchor.seq.0;
+            let members = plan
+                .members
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push_str(&format!(
+                "Replace broker {} with broker {} at generation {}. Continue space {} as fresh space {}.\nI checked the common history through {} (checkpoint {}). The proposed members are {}. Each must agree separately before joining.\n",
+                hex(plan.previous.as_bytes()), hex(plan.statement.new_broker.as_bytes()),
+                plan.statement.generation.0, plan.statement.space, plan.destination, at, hex(&plan.statement.anchor.hash), members
+            ));
+            if let Some(fork) = plan.fork {
+                text.push_str(&format!("The old server signed conflicting records at position {}. Keep both records.\n", fork.0));
+            }
+            if at < plan.end.0 {
+                text.push_str(&format!("Leave out positions {} through {}. Those messages will not appear in the new history.\n", at + 1, plan.end.0));
+            }
+            text.push_str("The old server can never take the conversation back. This build can verify the appointment but cannot yet start the fresh conversation. Keep the original journals. An outside action may already have happened. Never repeat it on the strength of this vote. This vote cannot be changed for this generation. It appoints the server only. It does not start the new space. Appoint it?\n");
         }
         TypedDecision::Succession {
             previous,

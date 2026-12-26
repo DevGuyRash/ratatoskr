@@ -198,6 +198,79 @@ async fn recover(
         )
     };
     match step {
+        SpaceRecoverRequest::History { offer } => {
+            runtime.require_succession_route()?;
+            let offer: rtk_proto::Signed<rtk_broker::succession::Offer> =
+                parse(&offer, "Give the replacement operator's signed offer.")?;
+            let space = offer.statement.proposal.space;
+            let report = endpoint
+                .succession_history(offer)
+                .await
+                .map_err(fresh_error)?;
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    space,
+                    proposal: None,
+                    handovers: handovers(vec![(runtime.principal(), report)])?,
+                },
+            )
+        }
+        SpaceRecoverRequest::Appoint { offer, reports } => {
+            runtime.require_succession_route()?;
+            let offer = parse(&offer, "Give the replacement operator's signed offer.")?;
+            let reports = reports
+                .iter()
+                .map(|s| parse(s, "Give each voter's history text once."))
+                .collect::<Result<_>>()?;
+            let (plan, vote) = endpoint
+                .appoint_fresh(offer, reports)
+                .await
+                .map_err(fresh_error)?;
+            let (proposal, handovers) = match vote {
+                Ok(ballot) => (None, handovers(vec![(runtime.principal(), ballot)])?),
+                Err(proposal) => (Some(proposal), Vec::new()),
+            };
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    space: plan.destination,
+                    proposal,
+                    handovers,
+                },
+            )
+        }
+        SpaceRecoverRequest::Certify { offer, ballots } => {
+            runtime.require_succession_route()?;
+            let offer = parse(&offer, "Give the replacement operator's signed offer.")?;
+            let ballots = ballots
+                .iter()
+                .map(|s| parse(s, "Give each voter's confirmed ballot once."))
+                .collect::<Result<_>>()?;
+            let (plan, certificate) = endpoint
+                .certify_fresh(rtk_broker::succession::fresh::Certificate { offer, ballots })
+                .await
+                .map_err(fresh_error)?;
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    space: plan.destination,
+                    proposal: None,
+                    handovers: handovers(vec![(runtime.principal(), certificate)])?,
+                },
+            )
+        }
+        SpaceRecoverRequest::Appointed { space } => {
+            let (plan, certificate) = endpoint.appointed_space(space).await.map_err(fresh_error)?;
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    space: plan.destination,
+                    proposal: None,
+                    handovers: handovers(vec![(runtime.principal(), certificate)])?,
+                },
+            )
+        }
         SpaceRecoverRequest::AcknowledgeContradiction { space } => {
             acknowledge(Acknowledge::Contradiction(space)).await
         }
@@ -349,6 +422,24 @@ pub(super) async fn confirm(
         TypedDecision::AcknowledgeEvidenceGap(decision) => Some(decision.space),
         TypedDecision::AcknowledgeRegression(decision) => decision.space,
         TypedDecision::Reinitialize(decision) => Some(decision.plan.source),
+        TypedDecision::FreshAppointment(plan) => {
+            endpoint
+                .confirm_fresh(proposal.id, confirmation.clone())
+                .await
+                .map_err(fresh_error)?;
+            let info = endpoint
+                .space_info(plan.statement.space)
+                .await
+                .map_err(domain)?;
+            return crate::api::completed(
+                operation,
+                rtk_api::dto::Committed {
+                    generation: info.policy_generation,
+                    seq: info.cursor,
+                },
+            )
+            .map(Some);
+        }
         TypedDecision::Succession { statement, .. } => {
             endpoint
                 .confirm_succession(proposal.id, confirmation.clone())
@@ -412,6 +503,31 @@ pub(super) async fn confirm(
         },
     )
     .map(Some)
+}
+
+fn fresh_error(error: rtk_sdk::SdkError) -> Error {
+    if error.explanation().is_some() {
+        return succession_error(error);
+    }
+    let reason = match error.outcome() {
+        Outcome::CasConflict => {
+            "Use ordinary succession for an intact history. If you already voted, repeat the original decision with the same voters and files."
+        }
+        Outcome::PolicyDenied => {
+            "Ask exactly the required voters for their own checked records and separate approvals. Use one from each person for the same inspection and settings."
+        }
+        Outcome::Fenced | Outcome::HeaderMismatch => {
+            "The membership, signed histories or group checkpoint do not agree. Compare the original records with the other members. Ask the operator to preserve both journals."
+        }
+        Outcome::SeparationRequired => {
+            "Approve on your own separate device. A shared shell cannot approve a takeover."
+        }
+        Outcome::CapabilityAbsent => {
+            "A previous move needs its earlier signing records. This recovery supports the original sequencer only."
+        }
+        _ => return succession_error(error),
+    };
+    Error::refused(error.outcome(), reason)
 }
 
 fn succession_error(error: rtk_sdk::SdkError) -> Error {
