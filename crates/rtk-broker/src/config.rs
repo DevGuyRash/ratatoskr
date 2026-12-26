@@ -73,6 +73,15 @@ impl BrokerConfig {
 
     fn validate(&self) -> BrokerResult<()> {
         self.limits.validate()?;
+        if self
+            .operator
+            .backup_retention_days
+            .is_some_and(|days| days.checked_mul(86_400_000).is_none())
+        {
+            return Err(BrokerError::Config(
+                "operator.backup_retention_days does not fit in milliseconds".into(),
+            ));
+        }
         rtk_kt::validate_gateway_configs(&self.operator.gateway_configs)
             .map_err(|_| BrokerError::Config("invalid daily gateway configurations".into()))?;
         if self.oblivious_gateway.is_some()
@@ -347,8 +356,7 @@ pub struct ObjectStoreConfig {
 }
 
 impl ObjectStoreConfig {
-    /// The longest backup retention that the lock covers (§25 C3), which a configuration that a
-    /// program writes declares in `operator.backup_retention_days`.
+    /// The longest backup retention the lock covers (§25 C3). Only the operator knows the actual policy.
     pub fn backup_retention_days(&self) -> u64 {
         self.retention_days.saturating_sub(7)
     }
@@ -680,6 +688,7 @@ pub struct OperatorConfig {
     /// Retention of call metadata.
     pub call_metadata_retention: String,
     /// Storage encryption at rest, as the operator declares it (§19).
+    #[serde(default)]
     pub at_rest_encryption: String,
     /// Backup retention *B*, in days (§19).
     pub backup_retention_days: Option<u64>,

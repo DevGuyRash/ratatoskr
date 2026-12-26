@@ -166,7 +166,7 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     let store = ObjectStore::serve();
     let port = rtk_testkit::free_port();
     let tables = store.tables();
-    let journals = ["--journals", text(&tables)];
+    let journals = ["--journals", text(&tables), "--backup-retention-days", "21"];
     let machine = Machine::with_id("a");
     // The credential opens everything that brings the server back, so nobody else may read it.
     store.readable_by(0o644);

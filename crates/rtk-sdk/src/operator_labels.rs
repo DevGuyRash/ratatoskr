@@ -177,6 +177,12 @@ pub(crate) fn record(
         &[storage, &digest].concat(),
         &signed,
     )?;
+    if space.is_none() {
+        // Admission carries a set of historical statements in digest order. Only a direct
+        // observation from the pinned broker can update what we last heard from it.
+        ctx.tx
+            .put("last-broker-statement", &signer.to_bytes(), &digest)?;
+    }
     ctx.tx.put("label-operator-parties", storage, &parties)?;
     ctx.tx.put("label-operator-effects", storage, &effects)
 }
@@ -205,4 +211,71 @@ pub(crate) fn embedded(tx: &crate::store::Tx<'_>) -> Result<bool> {
     Ok(tx
         .get("label-member-embedded", b"current")?
         .unwrap_or(false))
+}
+
+/// Advisory declarations (§3.8, §19). Never apply a home broker's bound to another sequencer.
+pub(crate) fn storage_facts(ctx: &crate::endpoint::Ctx<'_>, space: SpaceId) -> Result<Vec<String>> {
+    let home = ctx.inner.trust.broker;
+    let sequencer = crate::sequencer::key(ctx, space)?;
+    let local = ctx
+        .tx
+        .get::<[u8; 32]>("last-broker-statement", &home.to_bytes())?;
+    let direct = match local {
+        Some(digest) => ctx.tx.get::<rtk_kt::SignedOperatorStatement>(
+            "label-operator-statement",
+            &[b"broker".as_slice(), &digest].concat(),
+        )?,
+        None => None,
+    };
+    let mut facts = Vec::new();
+    let brokers = if home == sequencer {
+        vec![("home broker and sequencer", home)]
+    } else {
+        vec![("home broker", home), ("space sequencer", sequencer)]
+    };
+    for (role, key) in brokers {
+        let observed;
+        let statement = if key == home
+            && let Some(signed) = &direct
+        {
+            Some(&signed.statement)
+        } else {
+            // No ordering is authenticated for relayed statements. A conflict is unknown.
+            observed = observations(ctx, space)?;
+            let mut statements = observed.iter().filter(|s| s.verify(&key).is_ok());
+            let first = statements.next();
+            first
+                .filter(|_| statements.next().is_none())
+                .map(|s| &s.statement)
+        };
+        let encryption = statement
+            .map(|s| s.at_rest_encryption.trim())
+            .filter(|v| {
+                !matches!(
+                    *v,
+                    "" | "not declared by the operator" | "operating system storage"
+                )
+            })
+            .filter(|v| !v.chars().any(char::is_control))
+            .unwrap_or("unknown");
+        let backup = match statement.and_then(|s| s.backup_retention_ms) {
+            Some(ms) if ms % 86_400_000 == 0 => format!(
+                "broker backups may retain ciphertext for up to {} days after deletion",
+                ms / 86_400_000
+            ),
+            Some(ms) => format!(
+                "broker backups may retain ciphertext for up to {ms} milliseconds after deletion"
+            ),
+            None => "backup retention after deletion: unknown".into(),
+        };
+        let source = if statement.is_some() {
+            "last known signed declaration, advisory"
+        } else {
+            "no unambiguous declaration held"
+        };
+        facts.push(format!(
+            "{role} ({source}) — metadata encryption at rest: {encryption}. {backup}."
+        ));
+    }
+    Ok(facts)
 }

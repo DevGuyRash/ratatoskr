@@ -111,15 +111,20 @@ impl Journals {
         replace_private(broker, CREDENTIALS, &store.credentials)
     }
 
-    /// The tables of `broker.toml`, and the line about backups under `[operator]`.
-    pub(super) fn configuration(&self) -> Result<(String, String)> {
+    pub(super) fn backup_limit(&self) -> Option<u64> {
+        match self {
+            Self::Local => None,
+            Self::ObjectStore(store) => Some(store.config.backup_retention_days()),
+        }
+    }
+
+    pub(super) fn configuration(&self) -> Result<String> {
         let Self::ObjectStore(store) = self else {
-            return Ok((
+            return Ok(
                 "[journal.authority]\nbackend = \"sqlite\"\npath = \"authority.db\"\n\
                  \n[journal.evidence]\nbackend = \"sqlite\"\npath = \"evidence.db\"\n"
                     .into(),
-                String::new(),
-            ));
+            );
         };
         let failed = |_: toml::ser::Error| Error::malformed("object store tables");
         let mut own = toml::Table::try_from(&store.config).map_err(failed)?;
@@ -131,13 +136,7 @@ impl Journals {
                 text.push_str(&format!("\n[journal.object_store.{name}]\n{table}"));
             }
         }
-        let days = store.config.backup_retention_days();
-        Ok((
-            text,
-            format!(
-                "# The lock on the journals covers backups up to this age, in days.\nbackup_retention_days = {days}\n"
-            ),
-        ))
+        Ok(text)
     }
 }
 

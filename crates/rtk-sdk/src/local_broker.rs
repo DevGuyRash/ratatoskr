@@ -102,6 +102,19 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
         }
         Err(error) => return Err(io(error)),
     };
+    // The journal lock limits restore age. Only the owner can declare how long backups survive.
+    #[derive(Default, serde::Deserialize, serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Storage {
+        at_rest_encryption: Option<String>,
+        backup_retention_days: Option<u64>,
+    }
+    let storage: Storage = match std::fs::read_to_string(directory.join("storage.toml")) {
+        Ok(text) => toml::from_str(&text).map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Storage::default(),
+        Err(error) => return Err(io(error)),
+    };
+    let storage = toml::to_string(&storage).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
     let config = format!(
         "[server]\nlisten = \"127.0.0.1:{port}\"\ntls_cert = \"tls.pem\"\ntls_key = \"tls-key.pem\"\n\
          [state]\ndir = {path}\nmember_operated_log = true\nembedded = true\n\
@@ -112,19 +125,10 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
          client_ip_retention = \"local owner storage\"\nsession_log_retention = \"local owner storage\"\n\
          audit_log_retention = \"local owner storage\"\ndelivery_record_retention = \"local owner storage\"\n\
          link_webhook_log_retention = \"local owner storage\"\njoin_request_retention = \"local owner storage\"\n\
-         call_metadata_retention = \"local owner storage\"\nat_rest_encryption = \"operating system storage\"\n\
+         call_metadata_retention = \"local owner storage\"\n{storage}\n\
          legal_demand_policy = \"local owner\"\ntransparency_report_cadence = \"none\"\nroles = []\n"
     );
-    let parsed = rtk_broker::BrokerConfig::parse(&config).map_err(refused)?;
-    // The store's lock bounds how old a backup may be when it is restored (§25 C3), so what
-    // it covers is the backup retention this broker declares.
-    let config = match &parsed.journal.object_store {
-        Some(store) => format!(
-            "{config}backup_retention_days = {}\n",
-            store.backup_retention_days()
-        ),
-        None => config,
-    };
+    rtk_broker::BrokerConfig::parse(&config).map_err(refused)?;
     std::fs::write(directory.join("broker.toml"), config).map_err(io)
 }
 
