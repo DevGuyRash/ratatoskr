@@ -33,7 +33,7 @@ The [canonical scenarios](tests/support/daemon.rs) use one broker. The [journal 
 
 The secret tests use provisioned policies, a confirming device and controlled services for successful uses. They also check refusal on an unconfined installation and refusal of relay without authenticated recipient custody. The gateway tests check authorized plaintext and scan broker storage and captures for a canary. Those scans cover the exercised paths only.
 
-The [workloads](tests/support/workloads.rs) run on both stores. W1 checks ordered delivery to a small fleet. W2 checks catch-up under queue pressure. W3 checks churn, stale epochs and retries. W4 checks coalesced wake grants. W5 checks journal recovery and deduplication after a broker kill. It also measures attempt and authority acknowledgments on an established connection. The [PRD §15.3](../../context/PRD.md) capacity targets require separate measurements on named release hardware.
+The [workloads](tests/support/workloads.rs) run on both stores. W1 checks ordered delivery to a small fleet. W2 checks catch-up under queue pressure. W3 checks churn, stale epochs and retries. W4 checks coalesced wake grants. Separate ordinary tests exercise the sender and recipient budgets, daemon activation and W6 sinks below. W5 checks journal recovery and deduplication after a broker kill. It also measures attempt and authority acknowledgments on an established connection. The [PRD §15.3](../../context/PRD.md) capacity targets require separate measurements on named release hardware.
 
 ## Proofs in a guest
 
@@ -60,11 +60,12 @@ Each proof covers only those exact bytes. With `RTK_GUEST_SHORT_RTKD=1` the gues
 Run one workload at a time on a dedicated Linux host. Put `TMPDIR` on the NVMe volume under test and allow enough file descriptors for the fleet. Use the [PRD §15.3](../../context/PRD.md) hardware profile, 8 vCPUs and 16 GiB RAM with durable group commit, and record the commit, binary hashes, CPU allocation, storage, journal topology and competing load. Keep the release profile for subprocesses. RAM-backed trials diagnose behavior only.
 
 ```sh
-ulimit -Sn 8192
+ulimit -Sn 32768
 cargo test --locked --release -p rtk-e2e --test scenarios scale::w1_fleet -- --ignored --nocapture
 cargo test --locked --release -p rtk-e2e --test scenarios scale::w2_hot_space -- --ignored --nocapture
 cargo test --locked --release -p rtk-e2e --test scenarios churn::w3_churn -- --ignored --nocapture
 cargo test --locked --release -p rtk-e2e --test scenarios scale::w4_wake_storm -- --ignored --nocapture
+cargo test --locked --release -p rtkd-core --test wake_storm w4_activation_storm -- --ignored --nocapture
 cargo test --locked --release -p rtk-e2e --test scenarios workloads::w5_ -- --nocapture --test-threads=1
 cargo test --locked --release -p rtk-e2e --test sinks w6_webhooks_bridges_links -- --ignored --nocapture
 cargo test --locked --release -p rtk-e2e --test postgres_scale w7_postgres_cluster -- --ignored --nocapture
@@ -72,6 +73,30 @@ cargo test --locked --release -p rtk-e2e --test boundaries custody_scale::w8_sec
 ```
 
 W2 includes a ten-minute baseline, ten minutes of scheduled traffic and a separate replay phase. W5 runs in the regular suite. W6 uses local TLS fixtures and failing sinks. W7 starts disposable broker processes, a PostgreSQL primary and two synchronous standbys, then kills a broker and the primary. The single-host exercise covers failover and fencing, with no evidence of site independence. W8 needs X2 confinement and 200 endpoints. Cargo builds the same Rust load client for each confined agent and its direct control. Each process uses fresh HTTP connections on a fixed schedule and measures through the last response byte. Both groups run concurrently. It compares requests with and without a secret, grouped by budget, adapter and response size. The request without a secret is a plain HTTPS request from outside the sandbox. A contained use is an E3 effect, whose journaled attempt §10.3 requires with or without a secret, so its overhead here includes that journal. `rtk run` takes no command without a secret, so the same contained request without one cannot be measured through the shipped programs. Check the actual test count and printed measurements for every run. A timeout, skipped test or unmet percentile leaves that workload open.
+
+### W4 and W6 coverage
+
+No W1–W8 result qualifies on the reference configuration. There are no measured W4 activation times, W6 acceptance percentiles or ping journal timings for these drivers. The local W5 samples below belong to the named older revision. The old in-memory W2 run and any timings from the former dispatcher fixture cannot establish durable capacity.
+
+The ordinary Linux cases need no reference host. Run them separately.
+
+```sh
+cargo test --locked -p rtk-e2e --test scenarios scale::w4_budget_smoke
+cargo test --locked -p rtkd-core --test wake_storm w4_activation_smoke
+cargo test --locked -p rtk-e2e --test sinks w6_sinks_smoke
+```
+
+W4 has two probes. The standalone broker grants three wakes in the small case and 500 in the reference case. Duplicate bursts, an urgent upgrade and a fresh target past the budget check both sender feedback and recipient annotations. The activation probe uses one embedded broker and two two-agent daemons, or twenty 25-agent daemons at reference size. Each daemon has one slot. A Tier D command holds it until every waiting message has returned typed overload feedback with a retry delay to its sender. The process log and final status check that all commands then finish once in sequence. The reference timer runs from the start of sending until every daemon reports every agent running or queued. Process completion is outside that second.
+
+W6 uses four verified HTTPS ping receivers (one returning 503), one mirror, ten notify registrations and 50 fetches of one link in the ordinary run. The manual run uses 200 receivers (50 returning 503), 20 mirrors, 200 notify registrations and 1,000 fetches across 20 links. It compares 1,200 scheduled sends during the loaded minute with two idle samples of 1,200 sends each in the same space. Each sink must receive traffic during the minute. The mirror load enters at `Delivery::run` with the daemon's Slack worker limits, real SDK claims and a rate-limiting HTTPS fake. It checks three 429s and an open breaker per channel. Policy inputs and platform transport are fixtures. This covers registered notices and mirror delivery, not a running bridge daemon or notice throughput. Links must return the original ciphertext and refuse the 121st request from a fresh address within a minute.
+
+The broker polls each registration every five seconds after finishing its previous round. Keep failing receivers down through the load and until each breaker has opened after five failed POSTs. Retry jitter and cooldown can extend this beyond a minute even in the small case. After recovery every sink must reach the last accepted cursor and the broker must hold its signed delivery receipt before removal and the closing baseline.
+
+### W6 evidence cost by inspection
+
+[The ping loop](../rtk-broker/src/ping_hook.rs) signs and commits a start before acquiring a worker permit and commits delivered or unknown afterward. One attempt per registration costs 400 evidence appends for 200 registrations. With one event each, 150 first successes and 50 receivers failing five times cost 400 attempts and 800 appends through breaker opening. Each further retry adds two, even if a permit refusal prevents a POST. For the full 1,200-message stream each successful page covers at most 64 messages. Catching up all 200 receivers therefore requires at least 3,800 successful POSTs plus 250 failures, or at least 8,100 evidence entries through recovery. These counts assume uninterrupted commits and include drain time. They are neither per-minute rates nor counts of physical disk flushes.
+
+Each [commit](../rtk-broker/src/journal.rs) also applies its entry to the primary. [Journal-first commit](../rtk-store/src/apply.rs) holds the primary writer or fence across journal head and dedup reads, append and replay through primary commit. SQLite writers on the same database can wait, including other spaces sharing the writer. PostgreSQL locks the same space's sequencer row. The space actor also processes the separate registration saves to freeze a page and advance the cursor or retry state. Acceptance does not await the HTTP response, but it can queue behind these writes. The 32 default HTTP slots do not bound concurrent start records. Only a reference run can quantify the latency effect.
 
 ## Local W5 measurements
 
