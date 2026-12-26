@@ -699,4 +699,6 @@ async fn group_journey(env: Env) {
         received[0].text.as_deref(),
         Some("delivered after takeover")
     );
+    c.restart().await;
+    replacement::receipt(&poster, &certificate, url, link, &c, &d, group).await;
 }

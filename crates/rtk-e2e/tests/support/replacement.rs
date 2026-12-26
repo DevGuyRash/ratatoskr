@@ -195,3 +195,62 @@ pub async fn restart_checks(
     denied().await;
     restricted().await;
 }
+
+/// The same sealed post and the same receipt, presented to two shipped
+/// daemons. Only the one that followed the appointment knows the new signer.
+pub async fn receipt(
+    network: &rtk_net::Network,
+    creator: &rtk_proto::DeviceCertificate,
+    url: &str,
+    link: rtk_types::LinkId,
+    unaware: &Daemon,
+    follower: &Daemon,
+    space: SpaceId,
+) {
+    use crate::support::completed;
+    use rtk_api::{
+        dto::{BlobWriteRequest, LinkPostRequest, TransferId},
+        ops,
+    };
+
+    let mut open = rtk_links::urls::OpenUrl::parse(url).unwrap();
+    let bytes = rtk_links::client::fetch_box(network, &mut open, false)
+        .await
+        .unwrap();
+    let descriptor =
+        rtk_links::dropbox::open_box(&bytes, &open.fragment, None, creator, link).unwrap();
+    let ciphertext = descriptor.seal(b"receipt continuity").unwrap();
+    let post = async |person: &Daemon| {
+        let upload = TransferId(common::random16());
+        completed(
+            person
+                .call::<ops::BlobWrite>(&BlobWriteRequest {
+                    upload,
+                    offset: 0,
+                    data: url.as_bytes().to_vec(),
+                    complete: true,
+                })
+                .await,
+        );
+        person
+            .call::<ops::LinkPost>(&LinkPostRequest {
+                link,
+                credential_transfer: Some(upload),
+                passphrase_transfer: None,
+                ciphertext: ciphertext.clone(),
+                idempotency_key: rtk_types::RequestId::from_bytes(common::random16()),
+            })
+            .await
+    };
+    let unknown = post(unaware).await;
+    assert_eq!(
+        unknown.reply.outcome(),
+        Some(&Outcome::OutcomeUnknown { reason: None }),
+        "{unknown:?}"
+    );
+    let committed = completed(post(follower).await);
+    let found = crate::dropbox::search(follower, space, "continuity").await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].message.seq, committed.seq);
+    assert_eq!(found[0].text.as_deref(), Some("receipt continuity"));
+}
