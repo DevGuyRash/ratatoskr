@@ -1008,7 +1008,7 @@ pub(crate) fn revert_suspect(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()>
                 ControllerStatementBody::DerivativeRelax { .. }
                     | ControllerStatementBody::DerivativeLoosen { .. }
             )
-            && ctx.tx.exists(kind::IDENTITY_EFFECT, &record.digest)?
+            && crate::identity_journal::applied_here(ctx, record)?
             && !ctx.tx.exists(kind::SUSPECT_REVERTED, &record.digest)?
         {
             since = Some(since.map_or(record.sequenced_at, |at| at.min(record.sequenced_at)));

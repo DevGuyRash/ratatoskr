@@ -1086,6 +1086,103 @@ async fn a_start_anew_ends_a_statement_that_was_still_waiting() {
     daemon.broker.shutdown().await;
 }
 
+/// A recorded CAS refusal never replaced anything. Revoking one of
+/// its signers cannot roll back somebody else's later decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_suspect_but_refused_reset_does_not_roll_back_a_good_change() {
+    let daemon = Clocked::start().await;
+    daemon.declare_separated().await;
+    daemon.read_feeds().await;
+    let endpoint = daemon.runtime.endpoint();
+    let principal = daemon.runtime.principal();
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    endpoint.install_reference_consent().await.unwrap();
+    let both = [&daemon.working, &daemon.recovery];
+    let external = external_controller(343);
+    let start = endpoint.now();
+    in_force(
+        confirm_binding(
+            &a,
+            &daemon,
+            &binding_request(
+                principal,
+                &external,
+                &daemon.working,
+                &both,
+                &[],
+                start,
+                start.saturating_add(DurationMs::from_days(1)),
+            ),
+        )
+        .await,
+    );
+    add_controller(&a, &daemon, &external, 1).await;
+    daemon.clock.advance(DurationMs::from_secs(1));
+    let since = endpoint.now();
+    daemon.clock.advance(DurationMs::from_secs(1));
+    daemon.read_feeds().await;
+    let first = consent_of(&daemon).await;
+    let bad = also_signed(
+        controller_request(
+            &daemon,
+            ControllerStatementBody::ConsentReset {
+                follows: Some([9; 32]),
+                manifest: rtk_proto::ConsentManifest {
+                    base_version: None,
+                    version: 1,
+                    ..first.clone()
+                },
+            },
+            &[&daemon.working],
+        ),
+        &external,
+    );
+    let signed = bad.statement.decode().unwrap();
+    let digest = signed.digest().unwrap();
+    let _: rtk_broker::wire::IdentityReceipt = daemon
+        .client
+        .request(
+            &rtk_broker::wire::IdentitySubmit {
+                event: journaled(&signed),
+                authority: None,
+            },
+            REQUEST,
+        )
+        .await
+        .unwrap();
+    reported(
+        a.call::<ops::ConsentReplace>(&bad).await,
+        Outcome::CasConflict,
+    );
+    daemon.clock.advance(DurationMs::from_secs(1));
+    let good = without_contact(&first, first.version);
+    reported(
+        a.call::<ops::ConsentReplace>(&replace_consent(&daemon, good, &both))
+            .await,
+        Outcome::DurablyQueued,
+    );
+    let held = consent_of(&daemon).await;
+    assert!(held.version > first.version);
+    daemon.clock.advance(DurationMs::from_secs(1));
+    revoke_compromised(&a, &daemon, &external, Some(since)).await;
+    daemon.read_feeds().await;
+    maintain_clocked(&daemon).await;
+    assert!(
+        endpoint
+            .identity_state()
+            .await
+            .unwrap()
+            .statements
+            .iter()
+            .any(|record| record.digest == digest
+                && record.state == rtk_identity::StatementState::Suspect)
+    );
+    assert_eq!(consent_of(&daemon).await, held);
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
 /// §4.11, §12.9: a start anew that a compromised key signed is undone. What it overtook counts again,
 /// also a statement that no device can read any more. Nothing is more permissive than before, and the
 /// person starts anew again.
