@@ -298,6 +298,11 @@ async fn burning_a_mirrored_message_requests_deletion_with_the_platforms_own_pos
     rtk_env::failpoints::remove("executor.pb4");
     assert!(interrupted.unwrap().deferred.is_some());
     s.pass_time(&clock, DurationMs::from_mins(61)).await;
+    let cut = "bridge.copy.announced";
+    rtk_env::failpoints::set(cut, rtk_env::failpoints::Action::Error);
+    let announced = s.bridge.mirror_pass(&registration).await;
+    rtk_env::failpoints::remove(cut);
+    assert!(announced.is_err());
     let report = s.bridge.mirror_pass(&registration).await.unwrap();
     assert_eq!(report.deletions.len(), 1, "{report:?}");
     assert_eq!(report.deletions[0].0, message);
@@ -326,6 +331,18 @@ async fn burning_a_mirrored_message_requests_deletion_with_the_platforms_own_pos
     })
     .await;
     assert_eq!((told.1, told.2), (CopyState::Requested, CopyFiles::None));
+    let replies = world::bridge_replies(&s, &s.alice.endpoint, message).await;
+    let notices = replies.iter().filter(|reply| {
+        matches!(
+            reply,
+            rtk_bridges::dialogue::Dialogue::CopyBurned {
+                message: about,
+                state: CopyState::Requested,
+                ..
+            } if *about == message
+        )
+    });
+    assert_eq!(notices.count(), 1);
     // The deletion is requested once.
     s.bridge.mirror_pass(&registration).await.unwrap();
     assert_eq!(

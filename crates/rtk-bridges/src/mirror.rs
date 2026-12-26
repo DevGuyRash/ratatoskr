@@ -858,6 +858,7 @@ impl<T: PlatformTransport> Bridge<T> {
                 files,
             };
             crate::dialogue::send(&self.endpoint, &self.client, config.space, &dialogue).await?;
+            crate::bridge::boundary("bridge.copy.announced")?;
             store.put(said, state).await?;
         }
         Ok(Some(Delivery::deletion_notice(

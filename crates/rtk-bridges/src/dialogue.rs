@@ -126,7 +126,18 @@ pub async fn send(
     space: rtk_types::SpaceId,
     dialogue: &Dialogue,
 ) -> Result<MessageRef> {
-    let outbox = queue(endpoint, space, dialogue, None).await?;
+    // These durable replies describe a single proposal or a single change
+    // of copy state. A stop after acceptance must reuse the same outbox row.
+    let once = match dialogue {
+        Dialogue::LinkChallenge { .. } | Dialogue::CopyBurned { .. } => {
+            let bytes = rtk_codec::to_vec(&("rtk-bridges.reply", dialogue)).map_err(malformed)?;
+            let mut key = [0; 16];
+            key.copy_from_slice(&rtk_crypto::sha256(&bytes)[..16]);
+            Some(rtk_types::RequestId::from_bytes(key))
+        }
+        _ => None,
+    };
+    let outbox = queue(endpoint, space, dialogue, once).await?;
     client.wait_accepted(outbox, WAIT).await.map_err(mapped)?;
     endpoint.sent_ref(outbox).await.map_err(mapped)
 }
@@ -741,6 +752,8 @@ impl<T: PlatformTransport> Bridge<T> {
                 },
             )
             .await?;
+            rtk_env::failpoint!("bridge.link.prompted")
+                .map_err(|_| Error(Outcome::JournalUnavailable))?;
             progress.sent = true;
             self.store.put(progress_key, progress).await?;
         }
