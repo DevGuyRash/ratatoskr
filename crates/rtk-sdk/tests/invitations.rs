@@ -773,6 +773,35 @@ async fn a_refused_welcome_takes_the_device_out_again() {
     team.close().await;
 }
 
+/// The offer has expired locally, but the broker still has the signed answer about the Add.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_after_the_invitation_deadline_still_removes_the_device() {
+    let _serial = FAILPOINTS.lock().await;
+    let window = DurationMs::from_secs(10);
+    let start = SystemClock.now().as_millis() - window.as_millis();
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+    let team = Team::new_on(clock.clone(), 7771, 2).await;
+    let alice = &team.members[ALICE].endpoint;
+    let mut settings = alice.operational_defaults().await.unwrap();
+    settings.airlock_window = window;
+    alice
+        .configure_operational_defaults(settings)
+        .await
+        .unwrap();
+    team.let_bob_in().await;
+    team.answer(BOB, ConsentAction::Admission, ConsentDecision::Deny)
+        .await;
+    clock.advance(window);
+    team.pass(BOB).await.unwrap();
+    assert_eq!(team.size(ALICE).await, 2);
+    team.until("the late refusal to take effect", async || {
+        team.size(ALICE).await == 1
+    })
+    .await;
+    assert!(!team.is_in(BOB).await);
+    team.close().await;
+}
+
 /// How far the clock of a machine is behind for which Alice's credential, made some seconds ago, is
 /// not valid yet.
 const BEHIND: i64 = -30_000;

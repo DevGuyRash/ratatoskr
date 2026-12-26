@@ -315,13 +315,9 @@ impl Sent {
             Phase::Done(_) | Phase::Close(Next::Report(_) | Next::Forget)
         )
     }
-    /// Whether the step may outlive the invitation: the recipient's device is being admitted, or
-    /// another invitation follows.
+    /// The offer may lapse while the broker still holds the device's answer about its Welcome.
     fn admitting(&self) -> bool {
-        matches!(
-            self.phase,
-            Phase::Commit { .. } | Phase::Welcome { .. } | Phase::Close(Next::Again)
-        )
+        self.admitting_device().is_some() || matches!(self.phase, Phase::Close(Next::Again))
     }
 }
 
