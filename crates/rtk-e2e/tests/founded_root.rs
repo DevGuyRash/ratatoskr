@@ -242,6 +242,13 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     let mut operator = Daemon::start_person().await;
     let rtkd = operator.executable().to_owned();
     attach_own(&operator).await;
+    operator
+        .public_bootstrap()
+        .identity
+        .credential
+        .statement
+        .require_home()
+        .unwrap();
     let mut prompt = Member::enroll(&operator).await;
     let mut late = Member::enroll(&operator).await;
     // The thief reached the operator's daemon and had it enroll somebody.

@@ -26,6 +26,17 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+/// Choose the public home number once, before approving the ID or issuing its first ticket.
+pub(crate) fn new_principal(org: rtk_types::OrgId) -> Result<(rtk_types::PrincipalId, [u8; 16])> {
+    let mut nonce = [0; 16];
+    rand_core::RngCore::try_fill_bytes(&mut rtk_crypto::OsRng, &mut nonce)
+        .map_err(|_| Error::refused(Outcome::Failed, "principal identity entropy"))?;
+    Ok((
+        rtk_proto::PrincipalCredential::id_for_home(org, nonce),
+        nonce,
+    ))
+}
+
 /// The daemon key that signs its local org's identity-authority statements.
 const AUTHORITY_KEY: &str = "daemon-identity-authority";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);

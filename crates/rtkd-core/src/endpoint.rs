@@ -596,11 +596,7 @@ impl EndpointRuntime {
             .as_ref()
             .is_none_or(|provision| provision.anchor.root == root.verifying_key());
         if own_org && endpoint.identity().await.is_err() {
-            let mut nonce = [0; 16];
-            rand_core::RngCore::try_fill_bytes(&mut OsRng, &mut nonce).map_err(|_| {
-                Error::refused(rtk_types::Outcome::Failed, "principal identity entropy")
-            })?;
-            let principal = PrincipalCredential::id_for_home(org, nonce);
+            let (principal, nonce) = crate::identity::new_principal(org)?;
             let (mut ticket, token) = EnrollmentTicket::issue_default(
                 TicketIssuer::Org(org),
                 org,

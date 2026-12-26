@@ -933,6 +933,25 @@ async fn the_authoritys_certificate_is_renewed_under_the_same_root() {
     running.stop().await;
 }
 
+fn enrolled_home(org: &Org, member: &Member, expected: &Value) -> [u8; 16] {
+    let bootstrap: rtkd_core::endpoint::PublicBootstrap = rtk_codec::from_slice(
+        &std::fs::read(member.state.path().join("endpoint-bootstrap.rce")).unwrap(),
+    )
+    .unwrap();
+    let credential = bootstrap
+        .identity
+        .credential
+        .verify(&org.configuration.organization.statement.authority.key)
+        .unwrap();
+    credential.require_home().unwrap();
+    assert_eq!(credential.org, org.org);
+    assert_eq!(
+        &serde_json::to_value(credential.principal_id).unwrap(),
+        expected
+    );
+    credential.home_nonce.unwrap()
+}
+
 fn phrase(member: &Member, text: &str) {
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = std::fs::OpenOptions::new()
@@ -1057,6 +1076,10 @@ async fn invited_people_meet_and_a_service_revocation_removes_only_the_named_dev
     let guest = Member::new(&provision, &kt);
     let (owner_id, _) = offline.invite(&org, &owner);
     let (guest_id, _) = offline.invite(&org, &guest);
+    assert_ne!(
+        enrolled_home(&org, &owner, &owner_id),
+        enrolled_home(&org, &guest, &guest_id),
+    );
     let directory = operator("members", &[]);
     let members = directory["members"].as_array().unwrap();
     assert_eq!(members.len(), 2);

@@ -103,9 +103,7 @@ pub async fn revoke(
 pub async fn invite(state: &Path, directory: &Path, out: &Path) -> Result<()> {
     use std::io::Write;
     let (org, signer) = operator(state, directory)?;
-    let mut id = [0; 16];
-    rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, &mut id);
-    let principal = PrincipalId::from_bytes(id);
+    let (principal, nonce) = crate::identity::new_principal(org)?;
     confirmed(&mut DeviceInput::stdin(), format!("Invite one person to organization {org} as {principal}. Whoever holds the file can enroll with their own passkey. Give it only to the intended member.")).await?;
     let now = rtk_env::Clock::now(&rtk_env::SystemClock);
     let authority = crate::roles::authority_provisioning(state)?
@@ -115,7 +113,7 @@ pub async fn invite(state: &Path, directory: &Path, out: &Path) -> Result<()> {
         .authority;
     let action = rtk_authority::IssueTicket {
         plan: rtk_authority::EnrollmentPlan {
-            home_nonce: None,
+            home_nonce: Some(nonce),
             principal,
             kind: rtk_proto::PrincipalKind::Human,
             controllers: None,
