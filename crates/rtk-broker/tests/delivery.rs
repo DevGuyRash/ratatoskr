@@ -15,6 +15,8 @@ use rtk_proto::{BurnRequest, Cursor, Frame, SendAccepted, SessionResume, Signed}
 use rtk_types::{DurationMs, Generation, MessageRef, Outcome, Seq};
 
 on_both! {
+    sender_heads_recover_after_upgrade => sender_upgrade;
+    concurrent_preparations_share_one_sender_position => sender_position;
     member_transport_recovers_the_cursor_and_preserves_burn_and_epoch_order => member_transport;
     legacy_burn_pages_redact_delivery_history_without_rewriting_the_journal => legacy_burn_page;
     legal_holds_supersede_old_ceilings_and_replay_before_expiry => hold_before_automatic_expiry;
@@ -37,6 +39,91 @@ on_both! {
     a_removed_device_reads_up_to_its_removal_and_its_new_stay_after_it => removed_while_away;
     attachments_move_as_encrypted_chunks => attachments;
     a_burst_past_the_fan_out_limit_gets_overloaded => fan_out_limit;
+}
+
+async fn sender_upgrade(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut alice).await;
+    add_members(&mut alice, space, 0, &[&env.org.identity()]).await;
+    let sent = send_text(&mut alice, space, 1, b"temporary").await;
+    open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&id, space, &sent)).await).unwrap();
+    alice.close().await;
+    broker.stop().await;
+
+    // A pre-upgrade store has the commit and burn notice but no chain registers.
+    for (label, suffix) in [
+        ("sender-head", id.device.as_bytes().as_slice()),
+        ("sender-heads-ready", &[]),
+    ] {
+        let mut bytes = Vec::new();
+        rtk_codec::write_bytes(&mut bytes, label.as_bytes());
+        rtk_codec::write_bytes(&mut bytes, suffix);
+        let params = [
+            SqlParam::Bytes(space.as_bytes().to_vec()),
+            SqlParam::Bytes(rtk_crypto::sha256(&bytes).to_vec()),
+        ];
+        assert_eq!(
+            env.query_count(
+                Db::Primary,
+                "SELECT count(*) FROM registers WHERE space_id=$1 AND key=$2",
+                &params
+            )
+            .await,
+            1
+        );
+        env.execute(
+            Db::Primary,
+            "DELETE FROM registers WHERE space_id=$1 AND key=$2",
+            &params,
+        )
+        .await;
+    }
+
+    let broker = env.start(Start::default()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &id).await;
+    send_text(&mut alice, space, 1, b"after upgrade").await;
+    send_text(&mut alice, space, 1, b"next position").await;
+    alice.close().await;
+    broker.stop().await;
+}
+
+async fn sender_position(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut alice).await;
+    let pending = message(&alice.id, space, 0, &Spec::text(), b"draft");
+    let member = env.org.identity();
+    let invite = commit(&alice.id, space, 0, Generation(1), &[&member], &[]);
+    let first = send_text(&mut alice, space, 0, b"first")
+        .await
+        .annotation
+        .statement
+        .seq
+        .0;
+    assert_eq!(
+        open_or_refusal::<SendAccepted>(&alice.call(&pending).await),
+        Err(Outcome::HeaderMismatch)
+    );
+    assert_eq!(
+        open_or_refusal::<SendAccepted>(&alice.call(&invite).await),
+        Err(Outcome::HeaderMismatch)
+    );
+    assert_eq!(
+        add_members(&mut alice, space, 0, &[&member]).await,
+        first + 1
+    );
+    assert_eq!(
+        send_text(&mut alice, space, 1, b"draft")
+            .await
+            .annotation
+            .statement
+            .seq,
+        Seq(first + 2)
+    );
+    alice.close().await;
+    broker.stop().await;
 }
 
 /// Bob is removed while he is away, and added again before he is back. He reads what was said up to
