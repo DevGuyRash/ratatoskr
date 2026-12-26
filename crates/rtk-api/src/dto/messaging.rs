@@ -1198,9 +1198,19 @@ fn bundle_uploads<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Transfer
     Ok(uploads)
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BundleWait {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<Seq>")]
+    pub position: Seq,
+    pub count: u64,
+}
+
 /// Bundle progress and exact per-item outcomes, including stale history.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BundleResult {
+    pub waiting: Vec<BundleWait>,
     pub accepted: u64,
     pub history: u64,
     pub rejected: u64,

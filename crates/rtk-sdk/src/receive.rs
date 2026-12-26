@@ -1934,7 +1934,11 @@ fn process_delivery(
         // MLS state was discarded: nothing can be decrypted until this device rejoins.
         return Ok(Processed::Done(quiet));
     }
-    if deliver.mls.is_empty() {
+    // A bundle may have arrived before its deadline, but remained buffered
+    // until a missing predecessor or thread policy became available.
+    if deliver.mls.is_empty()
+        || (bundle_state.is_some() && crate::bundle::expired(ctx, &record, &deliver)?)
+    {
         return header_only(ctx, &record, &annotation, &header, bundle_state.is_some());
     }
     foreign_delivery(ctx, &record, deliver, bundle_state)

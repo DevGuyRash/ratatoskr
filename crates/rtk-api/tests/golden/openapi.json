@@ -2690,13 +2690,42 @@
             "maximum": 18446744073709551615,
             "minimum": 0,
             "type": "integer"
+          },
+          "waiting": {
+            "items": {
+              "$ref": "#/components/schemas/BundleWait"
+            },
+            "type": "array"
           }
         },
         "required": [
+          "waiting",
           "accepted",
           "history",
           "rejected",
           "outcomes"
+        ],
+        "type": "object"
+      },
+      "BundleWait": {
+        "properties": {
+          "count": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "position": {
+            "$ref": "#/components/schemas/Seq"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "position",
+          "count"
         ],
         "type": "object"
       },
@@ -41370,7 +41399,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.bundle.import/4"
+                          "const": "cli.json.bundle.import/5"
                         }
                       }
                     }
@@ -41395,7 +41424,7 @@
         },
         "summary": "Import bounded bundles idempotently through the normal validators.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.bundle.import/4",
+        "x-rtk-json-capability": "cli.json.bundle.import/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "bundle-stale",
