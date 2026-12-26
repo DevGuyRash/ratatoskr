@@ -528,7 +528,7 @@ fn unsealed_content(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<bool> {
 /// Whether `entry` is content no transport was given yet. Once one was, the space was verified when
 /// it left, and what follows is that send repeated.
 fn unsent_content(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
-    Ok(entry.waits() && !crate::transmission::attempted(ctx, entry.id)? && content(ctx.tx, entry)?)
+    Ok(crate::transmission::can_recall(ctx, entry)? && content(ctx.tx, entry)?)
 }
 
 fn content(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<bool> {
@@ -1735,7 +1735,7 @@ fn burn_refusal(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<Option<Outcome>> {
 fn secret_refusal(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<Option<Outcome>> {
     if entry.meta.kind != Kind::Secret
         || !matches!(entry.kind, EntryKind::Message)
-        || crate::transmission::attempted(ctx, entry.id)?
+        || !crate::transmission::can_recall(ctx, entry)?
     {
         return Ok(None);
     }
@@ -1783,6 +1783,14 @@ pub(crate) fn for_release(
         }
     }
     if let Some(outcome) = refusal {
+        // A local change of mind cannot invalidate a signed export. Keep
+        // the link and withhold the bytes pending an authoritative answer.
+        if !crate::transmission::can_recall(ctx, &entry)? && !ctx.tx.exists(STALE, &entry.id.0)? {
+            if outcome == Outcome::TargetBurned {
+                ctx.tx.put("derived-burn-pending", &entry.id.0, &())?;
+            }
+            return Ok(None);
+        }
         unlink_refused(ctx, &entry)?;
         entry.state = EntryState::Failed(outcome);
         store(ctx.tx, &entry)?;
@@ -2099,11 +2107,13 @@ pub(crate) fn sendable(
 /// Send `released`, which this device has not sent, under the space's policy of now. A header
 /// signed under an earlier one would be refused for good.
 pub(crate) fn sign_again(ctx: &mut Ctx<'_>, released: Vec<OutboxEntry>) -> Result<()> {
-    let signed = |entry: &OutboxEntry| matches!(entry.state, EntryState::Prepared { .. });
-    released
-        .into_iter()
-        .find(signed)
-        .map_or(Ok(()), |first| queue_again(ctx, first))
+    for entry in released {
+        if matches!(entry.state, EntryState::Prepared { .. })
+            && crate::transmission::can_recall(ctx, &entry)? {
+            return queue_again(ctx, entry);
+        }
+    }
+    Ok(())
 }
 
 /// Withdraw `withdrawn`, which this device has not sent.
@@ -2113,6 +2123,9 @@ pub(crate) fn withdraw_unsent(ctx: &mut Ctx<'_>, withdrawn: Vec<OutboxEntry>) ->
         let Some(mut entry) = load(ctx.tx, entry.id)?.filter(OutboxEntry::waits) else {
             continue;
         };
+        if !crate::transmission::can_recall(ctx, &entry)? {
+            continue;
+        }
         unlink_refused(ctx, &entry)?;
         entry.state = EntryState::Failed(Outcome::BurnedBeforeDelivery);
         store(ctx.tx, &entry)?;
@@ -2136,7 +2149,7 @@ pub(crate) fn cancel_space_sends(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
 pub(crate) fn cancel_unsent(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     let mut sent = false;
     for entry in entries(ctx.tx, space)?.into_iter().rev() {
-        let attempted = crate::transmission::may_have_left(ctx, entry.id)?;
+        let attempted = !crate::transmission::can_recall(ctx, &entry)?;
         sent |= attempted;
         if !sent || (matches!(entry.state, EntryState::Queued) && !attempted) {
             cancel(ctx, entry)?;
@@ -2155,7 +2168,7 @@ fn cancel_refused(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         return Ok(());
     };
     for entry in entries(ctx.tx, space)?.into_iter().rev() {
-        if entry.order < leave.order && !crate::transmission::may_have_left(ctx, entry.id)? {
+        if entry.order < leave.order && crate::transmission::can_recall(ctx, &entry)? {
             cancel(ctx, entry)?;
         }
     }
@@ -2195,9 +2208,8 @@ pub(crate) fn withdraw(ctx: &mut Ctx<'_>, id: OutboxId, reason: Outcome) -> Resu
     let Some(mut entry) = load(ctx.tx, id)? else {
         return Ok(false);
     };
-    let unsent = entry.waits()
-        && matches!(entry.kind, EntryKind::Message)
-        && !crate::transmission::may_have_left(ctx, id)?;
+    let unsent = matches!(entry.kind, EntryKind::Message)
+        && crate::transmission::can_recall(ctx, &entry)?;
     if unsent {
         unlink_refused(ctx, &entry)?;
         entry.state = EntryState::Failed(reason);

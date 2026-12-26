@@ -158,7 +158,7 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<Option<Admission>
 
 /// Whether a session has an unanswered attempt for `id`. A redrive
 /// counts its attempts from nothing again; that it was exhausted before stays on record.
-pub(crate) fn attempted(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
+fn attempted(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
     Ok(current(ctx, id)?.is_some_and(|retry| retry.attempts > 0)
         || ctx.tx.exists(EXHAUSTED_AT, &id.0)?)
 }
@@ -227,6 +227,27 @@ pub(crate) fn settled(tx: &Tx<'_>, id: OutboxId) -> Result<()> {
 
 pub(crate) fn may_have_left(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
     Ok(ctx.tx.exists(EXPORTED, &id.0)? || attempted(ctx, id)?)
+}
+
+/// A local cancellation or replacement must leave every still-usable
+/// signed link intact. A policy change already applied in sequence
+/// invalidates older headers: earlier acceptances preceded the change,
+/// and the sequencer rejects them under the new generation.
+pub(crate) fn can_recall(ctx: &Ctx<'_>, entry: &crate::outbox::OutboxEntry) -> Result<bool> {
+    use crate::outbox::EntryState;
+    if !entry.waits() {
+        return Ok(false);
+    }
+    if !may_have_left(ctx, entry.id)? {
+        return Ok(true);
+    }
+    if let EntryState::Prepared { header, .. } = &entry.state {
+        let record = crate::space::load(ctx.tx, entry.space)?;
+        let signed = header.statement.policy_generation;
+        return Ok(signed < record.policy.generation
+            && signed < crate::space::header_generation(ctx.tx, &record)?);
+    }
+    Ok(false)
 }
 
 pub(crate) fn clear(tx: &Tx<'_>, id: OutboxId) -> Result<()> {
