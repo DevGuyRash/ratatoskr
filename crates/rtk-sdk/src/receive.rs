@@ -1694,12 +1694,13 @@ pub(crate) fn shown(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Option<Sign
 }
 /// Try again the items that waited for their time. A driver calls this periodically.
 pub(crate) fn retry_early(ctx: &mut Ctx<'_>) -> Result<()> {
-    for (key, deadline) in ctx.tx.scan::<Timestamp>(REQUEST_WAIT, &[])? {
+    for (key, (position, deadline)) in ctx.tx.scan::<(Seq, Timestamp)>(REQUEST_WAIT, &[])? {
         if deadline <= ctx.clock {
-            ctx.tx.delete(REQUEST_WAIT, &key)?;
             let space = SpaceId::from_bytes(crate::store::exact(&key, "waiting request space")?);
-            if space::find(ctx.tx, space)?.is_some() {
+            if space::find(ctx.tx, space)?.is_some_and(|r| r.cursor.0.checked_add(1) == Some(position.0)) {
                 drain(ctx, space, &mut Vec::new())?;
+            } else {
+                ctx.tx.delete(REQUEST_WAIT, &key)?;
             }
         }
     }
@@ -1767,7 +1768,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                         .execute_batch("ROLLBACK TO rtk_item; RELEASE rtk_item")?;
                     if let Processed::WaitUntil(deadline) = wait {
                         ctx.tx
-                            .put(REQUEST_WAIT, statement.space.as_bytes(), &deadline)?;
+                            .put(REQUEST_WAIT, statement.space.as_bytes(), &(statement.seq, deadline))?;
                     }
                     return Ok(Step::Waiting);
                 }
@@ -2719,6 +2720,18 @@ fn foreign_delivery(
         Payload::Request(request) => Some(request.deadline),
         _ => None,
     };
+    // The signed item was opened and its historical sender checked.
+    // A request already waiting on local input has a local cutoff too,
+    // whether it is a feed, a replay or maintenance that wakes it.
+    if let Some(deadline) = deadline
+        && ctx.clock >= deadline
+        && ctx.tx.get::<(Seq, Timestamp)>(REQUEST_WAIT, record.space.as_bytes())? == Some((seq, deadline))
+    {
+        return Ok(Processed::Done(deny(
+            ctx, &annotation, &header, &mls, sender.principal,
+            (!history_only).then_some(&record.policy), 4, Outcome::TimedOut, receipts,
+        )?));
+    }
     let waiting_control = matches!(&opened.body().payload,
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
             if name == space::ADMISSION_CONTROL);
@@ -2771,6 +2784,7 @@ fn foreign_delivery(
                 &header,
                 &mls,
                 sender.principal,
+                (!history_only).then_some(&record.policy),
                 4,
                 Outcome::TimedOut,
                 receipts,

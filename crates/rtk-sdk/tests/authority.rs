@@ -1224,3 +1224,31 @@ async fn stale_revocations_hold_a_request_until_the_feed_or_its_deadline() {
         s.b.close().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_expiry_wins_when_feeds_arrive_before_the_next_tick() {
+    let away = DurationMs::from_mins(10);
+    let clock = ManualClock::new(SystemClock.now().checked_sub(away).unwrap());
+    let mut s = setup(Arc::new(clock.clone()), 9873).await;
+    let capability = token(&s.alice, s.space, CHARGE_E2).await;
+    s.b.close().await;
+    clock.advance(away);
+    s.alice.endpoint.apply_feeds(s.pki.feeds(2)).await.unwrap();
+    let ep = &s.bob.endpoint;
+    s.b = BrokerClient::start_bootstrap(ep.clone(), s.broker.connector());
+    s.b.connected(WAIT).await.unwrap();
+    let (_, message) = send_request(&s, CHARGE_E2, capability, rtk_codec::to_vec(&5u32).unwrap()).await;
+    let after = ep.space_position(s.space).await.unwrap().cursor;
+    let end: rtk_proto::CursorEnd = s.b.request(
+        &rtk_proto::CursorRead { space: s.space, after, max: 256 }, WAIT,
+    ).await.unwrap();
+    assert!(end.through >= message.seq);
+    assert!(ep.space_position(s.space).await.unwrap().cursor < message.seq);
+    s.b.close().await;
+    clock.advance(DurationMs::from_hours(1));
+    ep.apply_feeds(s.pki.feeds(2)).await.unwrap();
+    assert_eq!(ep.space_position(s.space).await.unwrap().cursor, message.seq);
+    assert_eq!(ep.refusal(message).await.unwrap().map(|r| r.outcome), Some(Outcome::TimedOut));
+    assert!(ep.inbox_entry(message).await.unwrap().is_none());
+    s.a.close().await;
+}
