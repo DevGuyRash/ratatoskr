@@ -1,4 +1,4 @@
-//! Principal approval and durable adoption at a direct space's intact tip (PRD §18.2, §18.4).
+//! Principal approval and durable adoption at a space’s intact tip (PRD §18.2, §18.4).
 //! Members exchange the proposal and signed votes outside the failed server. A vote
 //! never switches routes. The successor must first acknowledge the joint decision.
 
@@ -39,6 +39,20 @@ fn refused(error: rtk_broker::BrokerError) -> SdkError {
     error.outcome().into()
 }
 
+pub(crate) fn administrators(
+    ctx: &mut Ctx<'_>,
+    record: &space::SpaceRecord,
+) -> Result<std::collections::BTreeSet<rtk_types::PrincipalId>> {
+    let right = rtk_policy::Right::new("space:admin")?;
+    let mut principals = std::collections::BTreeSet::new();
+    for cert in space::shown_roster(ctx, record.space)? {
+        if crate::authority::may(ctx, record, cert.principal, &right)? {
+            principals.insert(cert.principal);
+        }
+    }
+    Ok(principals)
+}
+
 fn check(
     ctx: &mut Ctx<'_>,
     proposal: &Proposal,
@@ -69,6 +83,11 @@ fn check(
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     if policy.succession != record.policy.succession
         || policy.lock != space::admission_lock(&record.group)
+    {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    if let Some(group) = policy.succession.as_ref().and_then(|p| p.group.as_ref())
+        && group.principals != administrators(ctx, &record)?
     {
         return Err(Outcome::PolicyInputStale.into());
     }
@@ -108,7 +127,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let inspection = offer.verify(&offer.statement.proposal.successor)?;
             // Do not present an old report as present readiness. A new inspection
-            // of an unchanged checkpoint preserves both people's ballots.
+            // of an unchanged checkpoint preserves the ballots.
             if !inspection.checked_at.is_fresh(ctx.now, INSPECTION_LIFETIME) {
                 return Err(Outcome::PolicyStaleSyncRequired.into());
             }
@@ -140,6 +159,29 @@ impl Endpoint {
             proposal
                 .verify(&policy, &devices, &Appointment { statement, votes })
                 .map_err(refused)
+        })
+        .await
+    }
+
+    /// A member who did not vote may carry the verified decision to their
+    /// daemon. This starts only its challenge and installation checks.
+    pub async fn follow_succession(
+        &self,
+        offer: Signed<rtk_broker::succession::Offer>,
+        votes: Vec<SuccessionVote>,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let proposal = &offer.verify(&offer.statement.proposal.successor)?.proposal;
+            let (policy, devices, statement) = check(ctx, proposal)?;
+            if matches!(policy.lock, rtk_identity::MembershipLock::Pair { .. }) {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            proposal
+                .verify(&policy, &devices, &Appointment { statement, votes })
+                .map_err(refused)?;
+            ctx.tx.put(APPROVED, proposal.space.as_bytes(), proposal)?;
+            ctx.inner.route_change.send_replace(());
+            Ok(())
         })
         .await
     }
@@ -197,7 +239,16 @@ impl Endpoint {
         confirmation: Option<Signed<CeremonyConfirmation>>,
     ) -> Result<SuccessionVote> {
         self.run_changed(move |ctx| {
-            let (_, _, statement) = check(ctx, &proposal)?;
+            let (policy, _, statement) = check(ctx, &proposal)?;
+            let plan = policy.succession.as_ref().ok_or(Outcome::PolicyDenied)?;
+            let (voters, _) = plan
+                .quorum(&policy.lock)
+                .map_err(refused)?
+                .required()
+                .map_err(|e| SdkError::from(e.outcome()))?;
+            if !voters.contains(&ctx.principal()?) {
+                return Err(Outcome::PolicyDenied.into());
+            }
             let space = statement.space;
             if let Some(old) = ctx.tx.get::<SuccessionVote>(VOTE, space.as_bytes())?
                 && old.statement.statement.generation >= statement.generation
@@ -225,6 +276,7 @@ impl Endpoint {
             let typed = TypedDecision::Succession {
                 previous: proposal.previous,
                 inspected_at,
+                rule: plan.rule(),
                 statement: statement.clone(),
             };
             let window = inspected_at.map_or(INSPECTION_LIFETIME, |at| {
@@ -283,12 +335,18 @@ impl Endpoint {
             if installed.verify(&proposal.successor)?.0 != statement {
                 return Err(Outcome::Fenced.into());
             }
-            let voted: SuccessionVote = ctx
-                .tx
-                .get(VOTE, space.as_bytes())?
-                .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
-            if voted.statement.statement != statement {
-                return Err(Outcome::CasConflict.into());
+            let approved = ctx.tx.get::<Proposal>(APPROVED, space.as_bytes())?;
+            if approved.as_ref() != Some(&proposal) {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if matches!(policy.lock, rtk_identity::MembershipLock::Pair { .. }) {
+                let voted: SuccessionVote = ctx
+                    .tx
+                    .get(VOTE, space.as_bytes())?
+                    .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+                if voted.statement.statement != statement {
+                    return Err(Outcome::CasConflict.into());
+                }
             }
             if crate::recovery_evidence::require_ready(ctx).is_err()
                 && !compared(ctx, space, proposal.successor)

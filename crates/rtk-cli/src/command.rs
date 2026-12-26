@@ -884,6 +884,12 @@ pub enum SpaceCommand {
         /// Replace the entire list with these broker IDs. Repeat for each.
         #[arg(long, conflicts_with_all=["clear","offer","vote"])]
         name: Vec<String>,
+        /// Group votes required. Defaults to the smallest administrator majority.
+        #[arg(long, requires = "name")]
+        quorum: Option<u16>,
+        /// Follow a decision as a nonvoter. Supply the offer and the quorum's votes.
+        #[arg(long, requires_all=["offer","vote"])]
+        follow: bool,
         #[arg(long, conflicts_with_all=["offer","vote"])]
         clear: bool,
         /// JSON file from rtk operator succession --space.
@@ -1385,7 +1391,7 @@ simple_group!(ExtOperation { Authorize => ExtAuthorize, Install => ExtInstall, G
 
 #[derive(Subcommand, Debug)]
 pub enum OperatorCommand {
-    /// Print the replacement ID. With --space inspect an intact tip. With two --vote files install it.
+    /// Print the replacement ID. With --space inspect an intact tip. With the quorum’s --vote files install it.
     Succession {
         #[arg(long)]
         config: PathBuf,
@@ -1432,7 +1438,13 @@ pub enum OperatorFileKind {
 }
 
 fn carried_files(paths: &[PathBuf], field: &str) -> Result<Vec<String>, SurfaceError> {
-    if paths.len() > 8 {
+    if paths.len()
+        > if field == "vote" {
+            rtkd_core::succession::MAX_VOTES
+        } else {
+            8
+        }
+    {
         return Err(SurfaceError::Malformed);
     }
     paths
@@ -3491,6 +3503,8 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
             SpaceCommand::Successors {
                 space,
                 name,
+                quorum,
+                follow,
                 clear,
                 offer,
                 vote,
@@ -3500,6 +3514,8 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                 plain::<ops::SpaceSuccession>(&SuccessionRequest {
                     space,
                     name: (clear || !name.is_empty()).then_some(name),
+                    quorum,
+                    follow,
                     offers,
                     votes,
                     approve: false,
@@ -3510,6 +3526,8 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                 plain::<ops::SpaceSuccession>(&SuccessionRequest {
                     space,
                     name: None,
+                    quorum: None,
+                    follow: false,
                     offers,
                     votes: Vec::new(),
                     approve: true,

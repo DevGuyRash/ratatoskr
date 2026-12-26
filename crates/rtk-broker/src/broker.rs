@@ -328,7 +328,7 @@ where
         Ok(self)
     }
 
-    /// Start on the surviving stores of a direct space after the former server
+    /// Start on the surviving stores of a space after the former server
     /// was lost (§18.4). This requires exclusive operation of the deployment.
     pub fn succeed(mut self, appointment: crate::succession::Appointment) -> Self {
         self.appointment = Some(appointment);
@@ -962,7 +962,7 @@ where
         &self,
         space: rtk_types::SpaceId,
     ) -> BrokerResult<rtk_proto::Signed<crate::succession::Installed>> {
-        Ok(crate::succession::proof(&self.shared, space, None).await?.1)
+        Ok(crate::succession::proof(&self.shared, space).await?.1)
     }
 
     /// Its broker ID.

@@ -87,8 +87,10 @@ pub struct CreationOptions {
 }
 #[derive(Clone, Debug, Default)]
 pub struct PolicyChange {
-    /// Replace the eligible brokers of a direct space. An empty set clears the policy.
+    /// Replace the eligible brokers of a space. An empty set clears the policy.
     pub successors: Option<BTreeSet<rtk_proto::BrokerId>>,
+    /// Group administrators may choose a threshold above a bare majority.
+    pub succession_quorum: Option<usize>,
     pub labels: Option<rtk_labels::labels::SpaceLabelPolicy>,
     pub policy: Option<TemplatePolicy>,
     pub confidentiality: Option<rtk_types::Confidentiality>,
@@ -584,10 +586,29 @@ impl Endpoint {
             next.generation = base
                 .next()
                 .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+            if options.succession_quorum.is_some()
+                && (next.kind != SpaceKind::Group
+                    || options.successors.as_ref().is_none_or(BTreeSet::is_empty))
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
             if let Some(brokers) = options.successors {
+                let group = if !brokers.is_empty() && next.kind == SpaceKind::Group {
+                    let principals = crate::succession::administrators(ctx, &record)?;
+                    let required = options
+                        .succession_quorum
+                        .unwrap_or(principals.len() / 2 + 1);
+                    Some(rtk_broker::succession::AdministratorVote {
+                        principals,
+                        required,
+                    })
+                } else {
+                    None
+                };
                 next.succession = (!brokers.is_empty()).then_some(rtk_broker::succession::Plan {
                     origin: crate::sequencer::key(ctx, space)?,
                     brokers,
+                    group,
                 });
             }
             if let Some(buckets) = options.size_buckets {

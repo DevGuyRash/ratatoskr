@@ -1,8 +1,9 @@
-//! Operator-side direct space succession over the original stores (PRD §18.4, §19).
+//! Operator-side space succession over the original stores (PRD §18.4, §19).
 //! Configuration and the server's key stay local to its operator.
 
 use crate::{Error, Result};
 use data_encoding::{BASE64, HEXLOWER};
+pub use rtk_broker::succession::MAX_VOTES;
 use rtk_broker::{BrokerError, BrokerKeys, config::BrokerConfig, succession::Appointment};
 use rtk_types::{HasOutcome, Outcome, SpaceId};
 use std::path::Path;
@@ -25,16 +26,16 @@ fn refusal(error: BrokerError) -> Error {
         }
         _ => match error.outcome() {
             Outcome::CapabilityAbsent => {
-                "The operator must provide live E1 durability, one direct conversation plus any private notebooks, the original local or PostgreSQL journals, single coordination and at most 4096 positions. Remove bootstrap_kt for the new server. Object journals, federation, external witnesses and operator inclusion proofs cannot move with this command."
+                "The operator must provide live E1 durability, one conversation or group plus any private notebooks, the original local or PostgreSQL journals, single coordination and at most 4096 positions. Remove bootstrap_kt for the new server. Object journals, federation, external witnesses and operator inclusion proofs cannot move with this command."
             }
             Outcome::Fenced | Outcome::JournalUnavailable => {
                 "The storage operator must supply the live primary, both complete journals, the original place and the current generation. A backup, a missing position or a conflicting history cannot be used."
             }
             Outcome::NotAdmitted => {
-                "The operator must retain the organization's trust and both original, unrevoked voting devices."
+                "The operator must retain the organization's trust and one original unrevoked device per member."
             }
             Outcome::PolicyDenied => {
-                "The creator must name this server before loss. Both people must supply valid votes on the same current offer for their direct conversation."
+                "A direct chat needs both votes. A group needs the published number of distinct current administrators. Ask the voters for the same named server and checkpoint. An administrator change needs a new list published before loss."
             }
             _ => {
                 "The operator must check the replacement configuration, TLS, exclusive use of the original state directory and access to both journals."
@@ -45,7 +46,7 @@ fn refusal(error: BrokerError) -> Error {
 }
 
 /// Prepare an identity before the outage, inspect the surviving state after
-/// stopping the former service, or commit a pair of signed votes.
+/// stopping the former service, or commit a quorum of signed votes.
 pub async fn operator(
     config: &Path,
     space: Option<SpaceId>,
@@ -63,7 +64,7 @@ pub async fn operator(
     let broker = HEXLOWER.encode(keys.broker_id().as_bytes());
     match (space, votes) {
         (None, []) => Ok(
-            serde_json::json!({"broker":broker,"guidance":"Give this ID to the creator to name in advance. Keep this configuration and key directory for the replacement."}),
+            serde_json::json!({"broker":broker,"guidance":"Give this ID to the creator or a group administrator to name in advance. Keep this configuration and key directory for the replacement."}),
         ),
         (Some(space), []) => {
             let offer = rtk_broker::succession_offer(&config, space)
@@ -73,10 +74,10 @@ pub async fn operator(
             let bytes = rtk_codec::to_vec(&offer)
                 .map_err(|_| Error::malformed("The signed offer could not be encoded."))?;
             Ok(
-                serde_json::json!({"broker":broker,"space":space,"through":through,"checked_at":offer.statement.checked_at,"offer":BASE64.encode(&bytes),"guidance":"Give this file to both people. Keep the original process stopped and collect a vote from each person."}),
+                serde_json::json!({"broker":broker,"space":space,"through":through,"checked_at":offer.statement.checked_at,"offer":BASE64.encode(&bytes),"guidance":"Give this private file to members. Keep the original process stopped and collect exactly the required votes shown by rtk space successors."}),
             )
         }
-        (None, [a, b]) => {
+        (None, files) if !files.is_empty() && files.len() <= MAX_VOTES => {
             let decode = |value: &String| -> Result<rtk_delivery::SuccessionVote> {
                 let invalid = || {
                     Error::malformed(
@@ -86,15 +87,17 @@ pub async fn operator(
                 let bytes = BASE64.decode(value.as_bytes()).map_err(|_| invalid())?;
                 rtk_codec::from_slice(&bytes).map_err(|_| invalid())
             };
-            let votes = vec![decode(a)?, decode(b)?];
+            let votes = files.iter().map(decode).collect::<Result<Vec<_>>>()?;
             let statement = votes[0].statement.statement.clone();
+            let mut seen = std::collections::BTreeSet::new();
             if statement.new_broker != keys.broker_id()
-                || votes[1].statement.statement != statement
-                || votes[0].device == votes[1].device
+                || votes
+                    .iter()
+                    .any(|v| v.statement.statement != statement || !seen.insert(v.device))
             {
                 return Err(Error::refused(
                     Outcome::PolicyDenied,
-                    "Both people must vote for this replacement on the same offer. Ask each person for their own vote.",
+                    "Ask each voter for a separate vote on the same offer naming this replacement.",
                 ));
             }
             let space = statement.space;
@@ -102,11 +105,11 @@ pub async fn operator(
                 .await
                 .map_err(refusal)?;
             Ok(
-                serde_json::json!({"broker":broker,"space":space,"installed":true,"guidance":"The former server is retired. Start rtk-broker with this configuration at the original address. Each daemon verifies the installation automatically."}),
+                serde_json::json!({"broker":broker,"space":space,"installed":true,"guidance":"The former server is retired. Start rtk-broker with this configuration at the original address. Voting daemons verify the installation on connection. Give the offer and votes to the other members for rtk space successors --follow. Verify that messages arrive in both directions."}),
             )
         }
         _ => Err(Error::malformed(
-            "Give exactly two vote files for installation or one space for a new offer.",
+            "Give one file per required voter for installation or one space for a new offer.",
         )),
     }
 }

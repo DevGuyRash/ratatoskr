@@ -1264,6 +1264,8 @@
   "space.succession": {
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "name": null,
+    "quorum": null,
+    "follow": false,
     "offers": [],
     "votes": [],
     "approve": false

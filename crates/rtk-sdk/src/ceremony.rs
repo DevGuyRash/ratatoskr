@@ -83,6 +83,7 @@ pub enum TypedDecision {
         previous: rtk_proto::BrokerId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inspected_at: Option<Timestamp>,
+        rule: String,
         statement: rtk_delivery::SuccessionStatement,
     },
     /// CER-7d: acknowledging an evidence-gap decision.
@@ -576,6 +577,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         TypedDecision::Succession {
             previous,
             inspected_at,
+            rule,
             statement,
         } => {
             let inspected = match inspected_at {
@@ -583,7 +585,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 None => "This proposal covers the ordering checkpoint only. No signed inspection of the journals, audit records or attachments was supplied.".into(),
             };
             text.push_str(&format!(
-                "Appoint broker {} to sequence space {} in place of broker {} at generation {}.\nThis device checked every position it received through {} (checkpoint {}). {inspected} Both people must agree. Once installed, the old server can never take this space back. If you enabled push, this device will register its token with the replacement. This vote cannot be changed for this generation.\nAppoint it?\n",
+                "Appoint broker {} to sequence space {} in place of broker {} at generation {}.\nThis device checked every position it received through {} (checkpoint {}). {inspected} {rule} Once installed, the old server can never take this space back. If you enabled push, this device will register its token with the replacement. This vote cannot be changed for this generation.\nAppoint it?\n",
                 hex(statement.new_broker.as_bytes()), statement.space, hex(previous.as_bytes()),
                 statement.generation.0, statement.anchor.seq.0, hex(&statement.anchor.hash),
             ));

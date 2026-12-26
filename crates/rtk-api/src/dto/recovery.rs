@@ -190,6 +190,11 @@ pub struct SuccessionRequest {
     pub space: SpaceId,
     /// Replace the entire eligible list. Omit to inspect it.
     pub name: Option<Vec<String>>,
+    /// A strict majority of current group administrators, or a higher threshold.
+    pub quorum: Option<u16>,
+    /// Carry a quorum to a member that did not vote.
+    #[serde(default)]
+    pub follow: bool,
     /// Candidate-signed checkpoints and optional votes carried outside the failed service.
     #[serde(default)]
     pub offers: Vec<String>,

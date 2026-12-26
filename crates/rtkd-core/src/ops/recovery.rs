@@ -415,10 +415,10 @@ fn why(error: Outcome) -> &'static str {
             "Each person needs their original voting device and its current membership."
         }
         Outcome::PolicyInputStale => {
-            "The sealed and published policies must agree. Ask the creator to finish publication and let both devices catch up."
+            "The sealed and published policies must agree. Ask the policy author to finish publication and let every device catch up."
         }
         _ => {
-            "The creator must have named this replacement in advance. Both people need their one original voting device."
+            "Ask the policy author to name this replacement before loss. Each member needs their original device. Only the designated principals can vote."
         }
     }
 }
@@ -436,15 +436,10 @@ async fn succession(
     let endpoint = runtime.endpoint();
     let info = endpoint.space_info(space).await.map_err(domain)?;
     match info.kind {
-        rtk_sdk::SpaceKind::Direct { .. } => {}
+        rtk_sdk::SpaceKind::Direct { .. } | rtk_sdk::SpaceKind::Group => {}
         rtk_sdk::SpaceKind::BridgedPair { .. } => {
             return Err(Error::absent(
                 "Bridged succession needs votes from the counterpart and any linked person. A bridge cannot vote.",
-            ));
-        }
-        rtk_sdk::SpaceKind::Group => {
-            return Err(Error::absent(
-                "Group succession needs a verified administrator quorum. Only a direct pair can move here.",
             ));
         }
         _ => {
@@ -463,13 +458,23 @@ async fn succession(
     }
     if !input.votes.is_empty() && input.offers.is_empty() {
         return Err(Error::malformed(
-            "Give the signed offer from the operator with the votes so this device can check what both people approved.",
+            "Give the signed offer from the operator with the votes so this device can check what the voters approved.",
         ));
     }
-    if input.offers.len() > 8 || input.votes.len() > 2 || (input.approve && input.offers.len() != 1)
+    if input.quorum.is_some()
+        && (info.kind != rtk_sdk::SpaceKind::Group || input.name.as_ref().is_none_or(Vec::is_empty))
     {
         return Err(Error::malformed(
-            "Supply one signed offer to approve, at most eight to inspect, and at most two votes.",
+            "Choose a quorum only when naming servers for a group.",
+        ));
+    }
+    if input.offers.len() > 8
+        || input.votes.len() > rtk_broker::succession::MAX_VOTES
+        || ((input.approve || input.follow) && input.offers.len() != 1)
+        || (input.follow && (input.approve || input.votes.is_empty()))
+    {
+        return Err(Error::malformed(
+            "Supply one offer to approve or follow. To follow, include the required votes from the people who approved it. You can inspect up to eight offers and supply up to 128 votes.",
         ));
     }
     if let Some(names) = input.name {
@@ -478,7 +483,9 @@ async fn succession(
                 "Name up to eight replacement servers in a separate step.",
             ));
         }
-        if endpoint
+        if info.kind == rtk_sdk::SpaceKind::Group {
+            endpoint.check_space_administration(space).await.map_err(|e| Error::refused(e.outcome(), "Ask a current administrator to publish the group’s successors and voting threshold."))?;
+        } else if endpoint
             .managed_policy(space)
             .await
             .map_err(domain)?
@@ -519,13 +526,34 @@ async fn succession(
             info.policy_generation,
             rtk_sdk::space_management::PolicyChange {
                 successors: Some(ids),
+                succession_quorum: input.quorum.map(usize::from),
                 ..Default::default()
             },
             runtime,
         )
-        .await?;
+        .await.map_err(|error| {
+            if info.kind == rtk_sdk::SpaceKind::Group && error.outcome() == Outcome::PolicyDenied {
+                Error::refused(error.outcome(), "Ask an administrator to choose more than half of the current administrators, no more than their total and at most 128.")
+            } else { error }
+        })?;
     }
     let policy = endpoint.managed_policy(space).await.map_err(domain)?;
+    let rule = policy
+        .succession
+        .as_ref()
+        .map(|p| p.rule())
+        .unwrap_or_default();
+    let eligible = policy.succession.as_ref().is_some_and(|plan| {
+        plan.group
+            .as_ref()
+            .is_none_or(|g| g.principals.contains(&runtime.principal()))
+    });
+    if input.approve && !eligible {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "Only the published voters can approve this move. Ask them for their votes, then use rtk space successors --follow.",
+        ));
+    }
     let ids = policy
         .succession
         .map(|plan| plan.brokers)
@@ -554,9 +582,18 @@ async fn succession(
         .collect::<Result<Vec<_>>>()?;
     let own = endpoint.succession_vote(space).await.map_err(domain)?;
     if let Some(vote) = &own
+        && !input.follow
         && !votes.iter().any(|v| v.device == vote.device)
     {
         votes.push(vote.clone())
+    }
+    if input.follow {
+        let offer = offers
+            .values()
+            .next()
+            .ok_or_else(|| Error::malformed("Ask the operator for the signed offer."))?;
+        endpoint.follow_succession(offer.clone(), votes.clone()).await.map_err(|e| Error::refused(e.outcome(),
+            "Ask the operator for the original offer and exactly the required votes. The local history, membership and published policy must match. Direct conversations require each person’s own approval."))?;
     }
     let current = BrokerId::from_key(&endpoint.sequencer_key(space).await.map_err(domain)?);
     let mut successors = Vec::new();
@@ -597,19 +634,19 @@ async fn succession(
                             Ok(_) => {}
                         }
                     }
-                    view.ready_for_approval = true;
+                    view.ready_for_approval = eligible;
                     view.can_take_over = endpoint
                         .check_succession_votes(offer.statement.proposal, votes.clone())
                         .await
                         .is_ok();
                     view.reason = if view.can_take_over {
                         format!(
-                            "Both people approved the complete history through {}. The operator must recheck the live stores at installation.",
+                            "The required voters approved the complete history through {}. The operator must recheck the live stores at installation.",
                             statement.anchor.seq.0
                         )
                     } else {
                         format!(
-                            "History agrees through {}. Both people must supply distinct valid votes for this offer.",
+                            "History agrees through {}. {rule} Ask each required voter for their own vote.",
                             statement.anchor.seq.0
                         )
                     };
@@ -618,15 +655,19 @@ async fn succession(
         }
         successors.push(view);
     }
-    let guidance = if successors.is_empty() {
-        "The creator must name replacements before the original server is lost."
+    let guidance = if input.follow {
+        "The votes are verified. This daemon will check the installation when it connects."
+    } else if successors.is_empty() {
+        "The creator or a group administrator must name replacements before the original server is lost."
     } else if own
         .as_ref()
         .is_some_and(|vote| vote.statement.statement.new_broker == current)
     {
         "This device has verified the installation. The former server can never take this conversation back."
     } else if own.is_some() {
-        "Give your signed vote to the operator. The daemon checks both votes and follows the installed replacement automatically."
+        "Give your signed vote to the operator. The daemon checks the quorum and follows the installed replacement automatically."
+    } else if !eligible {
+        "Ask the voters for the offer and votes. Run rtk space successors with --follow, --offer and one --vote per required voter."
     } else {
         "Check each signed offer and approve one server. Installation permanently retires the old server for this conversation."
     };
@@ -637,7 +678,7 @@ async fn succession(
             current: HEXLOWER.encode(current.as_bytes()),
             successors,
             vote: own.as_ref().map(text).transpose()?,
-            guidance: guidance.into(),
+            guidance: format!("{rule} {guidance}").trim().into(),
         },
     )
 }

@@ -263,7 +263,7 @@ pub struct SpacePolicy {
     pub issuers: BTreeMap<DeviceId, Signed<crate::capability::IssuerKey>>,
     /// The space's open join links and the guests that came by one (§13.5, `join_link`).
     pub join_links: crate::JoinLinks,
-    /// The broker identities this direct space can move to (§18.4).
+    /// The broker identities this space can move to (§18.4).
     pub succession: Option<rtk_broker::succession::Plan>,
     /// Who may write a register, where not every member that may send does (§6.13), by name.
     pub register_writers: BTreeMap<String, RegisterWriters>,

@@ -169,7 +169,7 @@ pub struct SpacePolicy {
     /// for everyone, and becomes readable with the card.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_card: bool,
-    /// Eligible replacements for a direct space (§18.4).
+    /// Eligible replacements and the electorate (§18.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub succession: Option<crate::succession::Plan>,
 }

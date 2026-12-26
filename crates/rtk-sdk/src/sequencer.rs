@@ -1,4 +1,4 @@
-//! Which broker sequences a space (PRD §18.1, §18.2, §18.4). A direct space
+//! Which broker sequences a space (PRD §18.1, §18.2, §18.4). A space
 //! can move from the endpoint's own broker to an appointed successor. The
 //! appointment sets the first position of its new signing key.
 //!

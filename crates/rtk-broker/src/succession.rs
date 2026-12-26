@@ -1,4 +1,4 @@
-//! Direct-space succession from the intact, jointly verified tip (PRD §§18.2, 18.4, 19, C3).
+//! Space succession from the intact, jointly verified tip (PRD §§18.2, 18.4, 19, C3).
 //! The operator gives the replacement the surviving stores. No request carries a roster.
 //! See docs/notes/succession.md for the trust boundary and unsupported recovery cases.
 
@@ -53,12 +53,47 @@ impl Statement for Offer {
 pub struct Plan {
     pub origin: VerifyingKey,
     pub brokers: BTreeSet<BrokerId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<AdministratorVote>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdministratorVote {
+    pub principals: BTreeSet<PrincipalId>,
+    pub required: usize,
 }
 
 impl Plan {
+    pub fn quorum(&self, lock: &MembershipLock) -> BrokerResult<SuccessionQuorum> {
+        match (lock, &self.group) {
+            (MembershipLock::Pair { first, second }, None) => Ok(SuccessionQuorum::Direct {
+                first: *first,
+                second: *second,
+            }),
+            (MembershipLock::None, Some(group)) if group.required <= MAX_VOTES => {
+                Ok(SuccessionQuorum::Admins {
+                    principals: group.principals.clone(),
+                    k: group.required,
+                })
+            }
+            _ => Err(denied()),
+        }
+    }
+
+    pub fn rule(&self) -> String {
+        match &self.group {
+            Some(group) => format!(
+                "{} of the {} current administrators must agree.",
+                group.required,
+                group.principals.len()
+            ),
+            None => "Both people must agree.".into(),
+        }
+    }
+
     pub fn validate(&self, lock: &MembershipLock) -> BrokerResult<()> {
-        if !matches!(lock, MembershipLock::Pair { first, second } if first != second)
-            || self.brokers.is_empty()
+        self.quorum(lock)?.required()?;
+        if self.brokers.is_empty()
             || self.brokers.len() > 8
             || self.brokers.contains(&BrokerId::from_key(&self.origin))
         {
@@ -71,6 +106,8 @@ impl Plan {
 /// Only metadata digests travel to voters. A missing or burned position requires a
 /// different reconstruction procedure. No item can be silently skipped.
 const MAX_ITEMS: usize = 4096;
+/// Keep the signed proof inside the bounded command and session frames.
+pub const MAX_VOTES: usize = 128;
 
 /// A candidate checkpoint. Both principals independently reconstruct the statement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,7 +122,7 @@ pub struct Proposal {
 
 pub type Devices = BTreeMap<DeviceId, (PrincipalId, VerifyingKey)>;
 
-/// The voted decision and both signatures, retained through the journal commit.
+/// The voted decision and the quorum signatures, retained through the journal commit.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Appointment {
     pub statement: SuccessionStatement,
@@ -162,16 +199,22 @@ impl Proposal {
         {
             return Err(denied());
         }
-        let MembershipLock::Pair { first, second } = policy.lock else {
+        let (electorate, _) = plan.quorum(&policy.lock)?.required()?;
+        let members: BTreeSet<_> = devices.values().map(|(p, _)| *p).collect();
+        let keys: std::collections::HashSet<_> = devices.values().map(|(_, key)| *key).collect();
+        if keys.len() != devices.len() || members.len() != devices.len() {
             return Err(denied());
-        };
-        // Both devices must have the entire history of their own stay. No election
-        // across a changed electorate or with two devices sharing one voting key.
-        let mut keys = devices.values();
-        let (Some(a), Some(b), None) = (keys.next(), keys.next(), keys.next()) else {
-            return Err(denied());
-        };
-        if a.1 == b.1 || BTreeSet::from([a.0, b.0]) != BTreeSet::from([first, second]) {
+        }
+        // An administrator change requires a new plan. Neither the proposer nor
+        // the presented votes can define which of the live members hold the right.
+        let actual: BTreeSet<_> = members
+            .into_iter()
+            .filter(|p| {
+                policy.lock != MembershipLock::None
+                    || crate::policy::holds(&policy.rights_of(*p), crate::policy::rights::ADMIN)
+            })
+            .collect();
+        if actual != electorate {
             return Err(denied());
         }
         Ok(SuccessionStatement {
@@ -192,12 +235,14 @@ impl Proposal {
         decision: &Appointment,
     ) -> BrokerResult<()> {
         let statement = self.statement(policy, devices)?;
-        if decision.statement != statement || decision.votes.len() != 2 {
+        let plan = policy.succession.as_ref().ok_or_else(denied)?;
+        let quorum = plan.quorum(&policy.lock)?;
+        let (_, required) = quorum.required()?;
+        // Require exactly the threshold. A duplicate, outsider or bad signature
+        // then cannot be hidden among a surplus of good signatures.
+        if decision.statement != statement || decision.votes.len() != required {
             return Err(denied());
         }
-        let MembershipLock::Pair { first, second } = policy.lock else {
-            return Err(denied());
-        };
         verify_succession(
             &statement,
             &decision.votes,
@@ -210,7 +255,7 @@ impl Proposal {
                     .ok_or_else(denied)?
                     .brokers
                     .clone(),
-                quorum: SuccessionQuorum::Direct { first, second },
+                quorum,
                 devices: devices
                     .iter()
                     .map(|(&device, &(principal, key))| {
@@ -306,7 +351,7 @@ async fn source<T: ApplyTxn>(tx: &mut T) -> BrokerResult<Source> {
     if state.policy_generation != policy.generation
         || state.epoch != roster.epoch
         || !roster.departed.is_empty()
-        || roster.members.len() != 2
+        || roster.members.is_empty()
         || !roster.members.values().any(|e| e.joined_at == Seq(0))
     {
         return Err(fenced());
@@ -744,7 +789,7 @@ where
     audit.past = history.past.clone().into();
     let previous = SequencerLease::new(proposal.authority.generation, proposal.previous);
     let heads = (proposal.authority, proposal.evidence);
-    if decision.votes.len() != 2 {
+    if decision.votes.is_empty() || decision.votes.len() > MAX_VOTES {
         return Err(denied());
     }
     let ballot = decision.clone();
@@ -904,7 +949,6 @@ pub(crate) async fn proof<
 >(
     shared: &crate::context::Shared<P, J>,
     space: SpaceId,
-    device: Option<DeviceId>,
 ) -> BrokerResult<(Appointment, Signed<Installed>)> {
     let record = shared
         .journals
@@ -915,7 +959,6 @@ pub(crate) async fn proof<
     if shared.journals.mode() != ServingMode::Serving
         || shared.appointed != Some(space)
         || appointment.statement.new_broker != shared.broker_id()
-        || device.is_some_and(|id| !appointment.votes.iter().any(|vote| vote.device == id))
         || shared
             .journals
             .primary

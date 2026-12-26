@@ -1,4 +1,4 @@
-//! People move a direct conversation after losing their broker (PRD §18.4, §19, C3).
+//! People move a direct conversation or a group after losing their broker (PRD §18.4, §19, C3).
 #![cfg(target_os = "linux")]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
@@ -140,26 +140,7 @@ async fn journey(env: Env) {
         b.cli(&list, None).await.1["reply"]["result"]["space"] == space
     })
     .await;
-    let state = env.path("provisioned-broker");
-    let replacement = state.join("replacement.toml");
-    let address = remote
-        .strip_prefix("wss://")
-        .unwrap()
-        .strip_suffix("/v1/ws")
-        .unwrap();
-    let text = fs::read_to_string(state.join("broker.toml"))
-        .unwrap()
-        .replace("127.0.0.1:0", address)
-        .replace("Example Operator", "Replacement Operator")
-        .replace("[state]\n", "[state]\nsuccessor = 2\n");
-    fs::write(
-        &replacement,
-        text.lines()
-            .filter(|line| !line.starts_with("bootstrap_kt"))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
-    .unwrap();
+    let (state, replacement, address) = replacement_config(&env, &remote);
     let config = replacement.to_str().unwrap();
     let operator = ["operator", "succession", "--config", config];
     let (_, key) = a.cli(&operator, None).await;
@@ -445,4 +426,267 @@ async fn journey(env: Env) {
     })
     .await;
     assert!(!state.join("broker.seed").exists());
+}
+
+fn replacement_config<'a>(
+    env: &Env,
+    remote: &'a str,
+) -> (std::path::PathBuf, std::path::PathBuf, &'a str) {
+    let state = env.path("provisioned-broker");
+    let replacement = state.join("replacement.toml");
+    let address = remote
+        .strip_prefix("wss://")
+        .unwrap()
+        .strip_suffix("/v1/ws")
+        .unwrap();
+    let text = fs::read_to_string(state.join("broker.toml"))
+        .unwrap()
+        .replace("127.0.0.1:0", address)
+        .replace("Example Operator", "Replacement Operator")
+        .replace("[state]\n", "[state]\nsuccessor = 2\n");
+    fs::write(
+        &replacement,
+        text.lines()
+            .filter(|line| !line.starts_with("bootstrap_kt"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    (state, replacement, address)
+}
+
+async fn join_group(owner: &Daemon, who: &Daemon, space: rtk_types::SpaceId) {
+    use rtk_api::dto::{JoinDecisionRequest, JoinRequest, Reply, RequestRef};
+    let ask = JoinRequest {
+        space: Some(space),
+        link: None,
+        note: "joining the team".into(),
+        introduction: None,
+    };
+    let requested = std::cell::Cell::new(None);
+    until("the group accepts requests", async || {
+        if let Reply::Completed { result } = who.call::<ops::Join>(&ask).await.reply {
+            requested.set(Some(result.request));
+            return true;
+        }
+        false
+    })
+    .await;
+    let request = requested.get().unwrap();
+    let approval = JoinDecisionRequest {
+        space: None,
+        request,
+        approve: true,
+        proposal: None,
+    };
+    until("the owner receives the request", async || {
+        matches!(
+            owner.call::<ops::JoinApprove>(&approval).await.reply,
+            Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+        )
+    })
+    .await;
+    until("the new member holds the group", async || {
+        completed(
+            who.call::<ops::RequestGet>(&RequestRef { space, request })
+                .await,
+        )
+        .status
+        .accepted
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_of_three_administrators_appoint_and_an_ordinary_member_follows() {
+    use rtk_api::dto::{AuthorityRequest, CryptoProfile, HistoryPolicy, SpaceCreateRequest};
+    use rtk_types::{Confidentiality, Discoverability};
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (people, mut old, remote) = provisioned::moderated_team(&env, &["", "", "", ""], 0).await;
+    let [mut a, mut b, mut c, d]: [Daemon; 4] =
+        people.try_into().unwrap_or_else(|_| panic!("four people"));
+    let ka = provisioned::device_key(&mut a).await;
+    let kb = provisioned::device_key(&mut b).await;
+    let owner = up(&a, &remote).await;
+    let deputy = up(&b, &remote).await;
+    let absent = up(&c, &remote).await;
+    up(&d, &remote).await;
+    let mut policy = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team).policy;
+    policy.discoverability = Discoverability::Unlisted;
+    policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
+    policy.min_label = rtk_types::ConfidentialityLabel::Sealed;
+    let group = completed(
+        a.call::<ops::SpaceCreate>(&SpaceCreateRequest {
+            name: "team".into(),
+            template: "template.community".parse().unwrap(),
+            confidentiality: Confidentiality::Sealed,
+            discoverability: Discoverability::Unlisted,
+            required_capabilities: vec![],
+            required_proven: vec![],
+            retention: None,
+            policy: Some(policy),
+            profile: CryptoProfile::Standard,
+            history_policy: HistoryPolicy::None,
+            archive_custodians: vec![],
+            witnesses: None,
+            kt_max_staleness: None,
+            verified_within: None,
+        })
+        .await,
+    )
+    .space;
+    let name = group.to_string();
+    let space = name.as_str();
+    for member in [&b, &c, &d] {
+        join_group(&a, member, group).await;
+    }
+    let role = json!({
+        "space": group, "role":"deputies", "if_generation":0, "rights":["space:admin"],
+        "constraints":[], "holders":[deputy.principal,absent.principal], "parents":[],
+        "expires":null, "reason":"administer the team",
+    })
+    .to_string();
+    let (_, reply) = a.cli(&["role", "create", "--args", &role], None).await;
+    assert_eq!(reply["reply"]["outcome"], "durably-queued", "{reply}");
+    for principal in [deputy.principal, absent.principal] {
+        let query = AuthorityRequest {
+            space: group,
+            principal,
+            operation: None,
+            thread: None,
+        };
+        until("the administrator is known", async || {
+            completed(a.call::<ops::AuthorityGet>(&query).await)
+                .rights
+                .iter()
+                .any(|r| r.as_str() == "space:admin")
+        })
+        .await;
+    }
+    let (state, replacement, _) = replacement_config(&env, &remote);
+    let config = replacement.to_str().unwrap();
+    let (_, key) = a
+        .cli(&["operator", "succession", "--config", config], None)
+        .await;
+    let id = key["broker"].as_str().unwrap();
+    for invalid in ["1", "4"] {
+        let (_, denied) = a
+            .cli(
+                &[
+                    "space",
+                    "successors",
+                    space,
+                    "--name",
+                    id,
+                    "--quorum",
+                    invalid,
+                ],
+                None,
+            )
+            .await;
+        assert_ne!(denied["reply"]["status"], "completed", "{denied}");
+    }
+    let plan = done(
+        &a,
+        &["space", "successors", space, "--name", id, "--quorum", "2"],
+    )
+    .await;
+    assert!(
+        plan["guidance"].as_str().unwrap().contains("2 of the 3"),
+        "{plan}"
+    );
+    done(&a, &["send", "--space", space, "--text", "before loss"]).await;
+    for member in [&b, &c, &d] {
+        receives(member, "before loss").await;
+    }
+    drop(c.process.take());
+    old.signal(nix::sys::signal::Signal::SIGKILL);
+    assert!(!old.wait().await.success());
+    drop(old);
+    fs::remove_file(state.join("broker.seed")).unwrap();
+    let (_, offer) = a
+        .cli(
+            &[
+                "operator",
+                "succession",
+                "--config",
+                config,
+                "--space",
+                space,
+            ],
+            None,
+        )
+        .await;
+    let path = env.path("group-offer.json");
+    fs::write(&path, serde_json::to_vec(&offer).unwrap()).unwrap();
+    let file = path.to_str().unwrap();
+    let (_, denied) = d
+        .cli(
+            &["space", "approve-successor", space, "--offer", file],
+            None,
+        )
+        .await;
+    assert_eq!(denied["reply"]["outcome"], "policy-denied", "{denied}");
+    let first = env.path("one.json");
+    let second = env.path("two.json");
+    fs::write(
+        &first,
+        serde_json::to_vec(&approve(&a, &ka, owner.device, space, file, &offer).await).unwrap(),
+    )
+    .unwrap();
+    let one = first.to_str().unwrap();
+    let two = second.to_str().unwrap();
+    let (_, short) = a
+        .cli(
+            &["operator", "succession", "--config", config, "--vote", one],
+            None,
+        )
+        .await;
+    assert_eq!(short["reply"]["outcome"], "policy-denied", "{short}");
+    fs::write(
+        &second,
+        serde_json::to_vec(&approve(&b, &kb, deputy.device, space, file, &offer).await).unwrap(),
+    )
+    .unwrap();
+    let (_, installed) = a
+        .cli(
+            &[
+                "operator",
+                "succession",
+                "--config",
+                config,
+                "--vote",
+                one,
+                "--vote",
+                two,
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(installed["installed"], true, "{installed}");
+    let (_new, _, _) = Process::broker(&replacement, &env.path("captures"), None, false).await;
+    let follow = [
+        "space",
+        "successors",
+        space,
+        "--follow",
+        "--offer",
+        file,
+        "--vote",
+        one,
+        "--vote",
+        two,
+    ];
+    let held = done(&d, &follow).await;
+    assert!(held["vote"].is_null());
+    until("the ordinary member follows the quorum", async || {
+        d.cli(&["space", "successors", space], None).await.1["reply"]["result"]["current"] == id
+    })
+    .await;
+    done(&d, &["send", "--space", space, "--text", "moved together"]).await;
+    receives(&a, "moved together").await;
+    receives(&b, "moved together").await;
 }

@@ -2252,7 +2252,7 @@ where
         (caps::SIGNATURE_BINDING, crate::succession::INSTALLED) => {
             let space = wire::decode(&frame.body)?;
             member_of(shared, &caller, space).await?;
-            let proof = crate::succession::proof(shared, space, Some(caller.device)).await?;
+            let proof = crate::succession::proof(shared, space).await?;
             Ok(vec![Frame {
                 body: wire::encode(&proof)?,
                 ..frame

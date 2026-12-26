@@ -49,7 +49,8 @@ pub enum SuccessionQuorum {
     },
 }
 impl SuccessionQuorum {
-    fn required(&self) -> Result<(BTreeSet<PrincipalId>, usize)> {
+    /// The distinct eligible principals and the attainable quorum (§18.4).
+    pub fn required(&self) -> Result<(BTreeSet<PrincipalId>, usize)> {
         match self {
             Self::Admins { principals, k }
                 if *k > principals.len() / 2 && *k <= principals.len() =>
