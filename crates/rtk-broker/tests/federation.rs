@@ -1367,13 +1367,15 @@ async fn room_beside_journals(env: Env) {
         let mut adding = commit(&alice.id, space, epoch, Generation(1), &people, &[]);
         permit(&mut adding, &people, space, site.id());
         let frame = alice.corr_frame(Frame::wrap(0, &adding).unwrap());
-        let sent = alice.send_frames(vec![frame]).await;
+        let sent = alice.send_frames(vec![frame.clone()]).await;
         for _ in &people {
             let question = asked_about_an_addition(&mut fake).await;
             let answer = vouched(&fake.key, question);
             fake.send(&answer).await;
         }
-        open_or_refusal::<SendAccepted>(&alice.response(sent[0]).await.unwrap()).unwrap();
+        let reply = alice.response(sent[0]).await.unwrap();
+        open_or_refusal::<SendAccepted>(&reply).unwrap();
+        accepted_header(&frame, &reply);
     }
     let missing = SpaceId::from_bytes(random16());
     let seen = tokio::sync::watch::Sender::new(0);
