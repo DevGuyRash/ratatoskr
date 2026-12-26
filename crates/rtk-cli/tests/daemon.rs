@@ -732,6 +732,7 @@ async fn daemon_and_child_broker_decisions_replay_without_sealed_register_data()
             .filter(|r| r.machine == machine)
             .collect();
         let expected = vec![machine; count];
+        assert_eq!(observed.len(), count, "{path} records for {machine}");
         check_runtime_trace(&observed, &expected).unwrap();
         observed.last_mut().unwrap().decision.clear();
         assert!(matches!(
