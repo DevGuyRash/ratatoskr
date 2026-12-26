@@ -26,15 +26,26 @@ const ADMINISTRATOR: &str = "ratatoskr-admin";
 const PIPE_CLIENT: u32 = 0x0012_019B;
 
 /// Starts a program under another account, which only Windows' own functions can. What to start, with
-/// the password, comes on the input, and what came of it goes to the output.
+/// the password, comes on the input, and what came of it goes to the output. Windows takes no more
+/// than 1,024 characters of command line for another account, so what it starts there is this script
+/// again, which gets the rest on its input and starts the program as itself.
 const RUN_AS: &str = r#"
+$ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $it = [Console]::In.ReadToEnd() | ConvertFrom-Json
-$start = [Diagnostics.ProcessStartInfo]::new($it.program)
-foreach ($argument in $it.arguments) { $start.ArgumentList.Add($argument) }
-$start.UserName = $it.user
-$start.Domain = [Environment]::MachineName
-$start.PasswordInClearText = $it.password
+if ($it.password) {
+    $start = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
+    foreach ($argument in '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath) { $start.ArgumentList.Add($argument) }
+    $start.UserName = $it.user
+    $start.Domain = [Environment]::MachineName
+    $start.PasswordInClearText = $it.password
+    $it.password = $null
+    $input_text = $it | ConvertTo-Json -Compress -Depth 5
+} else {
+    $start = [Diagnostics.ProcessStartInfo]::new($it.program)
+    foreach ($argument in $it.arguments) { $start.ArgumentList.Add($argument) }
+    $input_text = $it.input
+}
 $start.WorkingDirectory = $it.directory
 $start.UseShellExecute = $false
 $start.RedirectStandardInput = $start.RedirectStandardOutput = $start.RedirectStandardError = $true
@@ -44,8 +55,13 @@ foreach ($set in $it.environment.PSObject.Properties) { $start.Environment[$set.
 $process = [Diagnostics.Process]::Start($start)
 $output = $process.StandardOutput.ReadToEndAsync()
 $errors = $process.StandardError.ReadToEndAsync()
-try { $process.StandardInput.Write($it.input); $process.StandardInput.Close() } catch { }
+try { $process.StandardInput.Write($input_text); $process.StandardInput.Close() } catch { }
 $process.WaitForExit()
+if ($start.UserName) {
+    # The script there already said it all.
+    [Console]::Out.Write($output.Result); [Console]::Error.Write($errors.Result)
+    exit $process.ExitCode
+}
 @{ code = $process.ExitCode; stdout = $output.Result; stderr = $errors.Result } | ConvertTo-Json -Compress
 "#;
 /// What this account may do with the process whose number follows, one line for each right. An
