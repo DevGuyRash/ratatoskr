@@ -51,6 +51,10 @@ pub enum HistoryGap {
     )]
     Different { position: u64 },
     #[error(
+        "The server signed conflicting records. Keep both records and alert the other members and the operator. Do not install saved votes. Compare the histories through a point no later than position {last_before}. This limit does not prove agreement. This version cannot recover this space. Its voting quorum must first appoint a different eligible server at the last checkpoint all voters verified before the conflict. A fresh encrypted group then needs each remaining member to agree separately to that checkpoint and the exact membership."
+    )]
+    Conflict { last_before: u64 },
+    #[error(
         "Position {position} cannot be verified in this copy. Ask the operator for the complete permitted history. A later matching message cannot fill this gap. Never restore burned content."
     )]
     Unverified { position: u64 },
@@ -65,7 +69,9 @@ impl rtk_types::HasOutcome for HistoryGap {
         match self {
             Self::Different { .. } => Outcome::HeaderMismatch,
             Self::Unverified { .. } => Outcome::DependencyMissing,
-            Self::Behind { .. } | Self::Discard { .. } | Self::Buffered => Outcome::Fenced,
+            Self::Behind { .. } | Self::Discard { .. } | Self::Conflict { .. } | Self::Buffered => {
+                Outcome::Fenced
+            }
         }
     }
 

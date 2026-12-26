@@ -523,6 +523,9 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let mut record = space::load(ctx.tx, space)?;
             if record.state == crate::SpaceState::PendingPublication {
+                if let Some(plan) = &record.policy.recovery {
+                    crate::contradiction::require_consistent_broker(ctx, plan.source)?;
+                }
                 if record.policy.creator != ctx.principal()? {
                     return Err(Outcome::PolicyDenied.into());
                 }

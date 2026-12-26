@@ -322,6 +322,7 @@ const THIRD: [u8; 32] = [92; 32];
 async fn only_both_members_can_move_the_intact_direct_space() {
     journey(World::new().await, false).await;
     interrupted_posts().await;
+    conflict_after_voting().await;
     for expire_before_transfer in [true, false] {
         temporary_administrator(expire_before_transfer).await;
     }
@@ -356,6 +357,101 @@ async fn name_successor(a: &Seat, space: SpaceId) {
         .publish_managed_policy(&a.client, space)
         .await
         .unwrap();
+}
+
+/// §7.7, §18.4. A second signature at the same position changes no cursor
+/// or length. It must still stop a saved appointment, also after restart.
+async fn conflict_after_voting() {
+    let world = World::new().await;
+    let first = world.start(world.env.seed, None).await.unwrap();
+    let mut a = Seat::new(&world.env, &world.pki, &first, 9261).await;
+    let e = &a.member.endpoint;
+    let space = e
+        .create_space(
+            world.pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    e.publish_space(&a.client, space).await.unwrap();
+    a.client.register_endpoint_state().await.unwrap();
+    name_successor(&a, space).await;
+    let seq = a.say(space, "one position").await;
+    a.sees(space, seq, &["one position"]).await;
+    a.client.stop().await.unwrap();
+    first.shutdown().await;
+    let proposal = world.propose(space, SECOND).await.unwrap();
+    let vote = a.vote(&proposal).await;
+    assert_eq!(
+        e.succession_vote(space).await.unwrap().unwrap().statement,
+        vote.statement
+    );
+    assert!(e.succession_routes().await.unwrap().contains(&space));
+
+    let row = world
+        .primary
+        .read_space_from(space, seq, 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let rtk_broker::wire::LogRecord::Message(item) =
+        rtk_broker::wire::LogRecord::decode(&row.ciphertext).unwrap()
+    else {
+        panic!("the stored text");
+    };
+    let annotation = rtk_proto::DeliveryAnnotation {
+        space,
+        seq,
+        generation: row.generation,
+        delivered_at: item
+            .accepted_at
+            .saturating_add(rtk_types::DurationMs::from_mins(1)),
+        wake_granted: rtk_types::WakeLevel::None,
+        header_digest: item.header.digest().unwrap(),
+        epoch: item.epoch,
+        franking_tag: rtk_crypto::FrankingTag([0; 32]),
+    };
+    e.process_delivery(rtk_proto::Deliver {
+        annotation: rtk_proto::Signed::sign(annotation, &world.pki.broker).unwrap(),
+        header: item.header,
+        mls: item.mls,
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        e.fork_response(space).await.unwrap(),
+        rtk_sdk::ForkResponse::BrokerSuccession { .. }
+    ));
+    assert_eq!(
+        e.succession_vote(space).await.unwrap_err().outcome(),
+        Outcome::Fenced
+    );
+    a.member.reopen(&world.pki).await;
+    let e = &a.member.endpoint;
+    assert!(!e.succession_routes().await.unwrap().contains(&space));
+    assert!(!e.has_successor(space).await.unwrap());
+    for error in [
+        e.succession_vote(space).await.unwrap_err(),
+        e.approve_succession(proposal.clone(), None)
+            .await
+            .unwrap_err(),
+        e.check_succession_votes(proposal, vec![vote])
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(error.outcome(), Outcome::Fenced);
+        assert!(
+            error
+                .explanation()
+                .unwrap()
+                .contains("fresh encrypted group")
+        );
+    }
+    assert_eq!(
+        e.sequencer_key(space).await.unwrap(),
+        world.pki.broker.verifying_key()
+    );
 }
 
 /// The first post lost its landing report, the second its redemption

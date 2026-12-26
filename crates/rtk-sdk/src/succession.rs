@@ -70,6 +70,7 @@ fn check(
     decided_at: Option<rtk_types::Timestamp>,
 ) -> Result<(rtk_broker::SpacePolicy, Devices, SuccessionStatement)> {
     let space = proposal.space;
+    crate::contradiction::require_consistent_broker(ctx, space)?;
     if moves(ctx.tx, space)?
         .iter()
         .any(|m| m.previous == proposal.successor)
@@ -240,6 +241,7 @@ impl Endpoint {
                     .iter()
                     .any(|m| m.installed.statement.0 == *decision)
                 {
+                    crate::contradiction::require_consistent_broker(ctx, space)?;
                     let record = space::load(ctx.tx, space)?;
                     require_complete(ctx.tx, &record, decision.anchor.seq)?;
                 }
@@ -257,12 +259,13 @@ impl Endpoint {
     /// A connection made for one of these spaces waits for the installed proof.
     pub async fn succession_routes(&self) -> Result<Vec<SpaceId>> {
         self.run(|ctx| {
-            Ok(ctx
-                .tx
-                .scan::<Proposal>(APPROVED, &[])?
-                .into_iter()
-                .map(|(_, p)| p.space)
-                .collect())
+            let mut routes = Vec::new();
+            for (_, p) in ctx.tx.scan::<Proposal>(APPROVED, &[])? {
+                if route_key(ctx.tx, &p)?.is_some() {
+                    routes.push(p.space);
+                }
+            }
+            Ok(routes)
         })
         .await
     }
@@ -461,9 +464,18 @@ impl Route {
     }
 }
 
+/// Keep following an already installed signer for restrictions, never a
+/// pending replacement once there is evidence against the broker (§7.7).
+fn route_key(tx: &Tx<'_>, proposal: &Proposal) -> Result<Option<VerifyingKey>> {
+    if crate::contradiction::has_broker_evidence(tx, proposal.space)? {
+        return current(tx, proposal.space);
+    }
+    Ok(Some(proposal.successor))
+}
+
 pub(crate) fn candidate(tx: &Tx<'_>, space: SpaceId) -> Result<VerifyingKey> {
     if let Some(p) = tx.get::<Proposal>(APPROVED, space.as_bytes())? {
-        return Ok(p.successor);
+        return route_key(tx, &p)?.ok_or(Outcome::Fenced.into());
     }
     current(tx, space)?.ok_or(Outcome::Fenced.into())
 }
@@ -607,6 +619,9 @@ pub(crate) async fn pending(endpoint: &Endpoint, space: SpaceId) -> Result<Optio
         .run(move |ctx| {
             let proposal = ctx.tx.get::<Proposal>(APPROVED, space.as_bytes())?;
             let current = current(ctx.tx, space)?;
+            if crate::contradiction::has_broker_evidence(ctx.tx, space)? {
+                return Ok(None);
+            }
             Ok(proposal.filter(|p| Some(p.successor) != current))
         })
         .await

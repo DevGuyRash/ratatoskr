@@ -328,16 +328,20 @@ impl Endpoint {
         if elsewhere {
             return self.activate_published_space(space).await;
         }
-        let request = self
+        let (request, recovery) = self
             .run(move |ctx| {
                 let record = crate::space::load(ctx.tx, space)?;
+                let recovery = record.policy.recovery.as_ref().map(|plan| plan.source);
                 let info = crate::space::info(ctx, space)?;
                 let policy = initial_policy(ctx, &record)?;
-                Ok(rtk_broker::wire::SpaceCreate {
-                    space,
-                    epoch: info.epoch,
-                    policy,
-                })
+                Ok((
+                    rtk_broker::wire::SpaceCreate {
+                        space,
+                        epoch: info.epoch,
+                        policy,
+                    },
+                    recovery,
+                ))
             })
             .await?;
         let first = request.policy.generation;
@@ -345,6 +349,10 @@ impl Endpoint {
         // (§18.3). Creating the same space again is idempotent, so wait for the election.
         let electing = tokio::time::Instant::now() + ELECTION_WAIT;
         loop {
+            if let Some(source) = recovery {
+                self.run(move |ctx| crate::contradiction::require_consistent_broker(ctx, source))
+                    .await?;
+            }
             let created: Result<rtk_broker::wire::SpaceCreated> =
                 client.request(&request, Duration::from_secs(10)).await;
             match created {
@@ -364,6 +372,9 @@ impl Endpoint {
         // invitation that this sequencer counts its policies itself: a newcomer who does not goes
         // on by the sealed policy's number, and is refused for good once that one changes.
         self.run_changed(move |ctx| {
+            if let Some(source) = recovery {
+                crate::contradiction::require_consistent_broker(ctx, source)?;
+            }
             if crate::space::broker_generation(ctx.tx, space)?.is_some() {
                 return Ok(());
             }

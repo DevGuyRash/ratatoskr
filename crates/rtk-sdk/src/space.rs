@@ -2100,9 +2100,12 @@ impl Endpoint {
     /// The Welcome of an admitted device, once its commit was sequenced and merged.
     pub async fn welcome(&self, pending: PendingAdmission) -> Result<Welcome> {
         self.run(move |ctx| {
-            ctx.tx
+            let welcome = ctx
+                .tx
                 .get::<Welcome>(kind::WELCOME, &pending.commit.0)?
-                .ok_or(SdkError::Outcome(Outcome::DurablyQueued))
+                .ok_or(SdkError::Outcome(Outcome::DurablyQueued))?;
+            crate::reinitialize::check_handover(ctx, &welcome.invitation.statement)?;
+            Ok(welcome)
         })
         .await
     }
@@ -4726,6 +4729,7 @@ impl crate::Endpoint {
 }
 
 pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmission> {
+    crate::reinitialize::check_handover(ctx, &offer.invitation.statement)?;
     admit_device(ctx, offer, false)
 }
 
@@ -4930,6 +4934,7 @@ pub(crate) fn accept_named_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Resul
 }
 
 fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> Result<SpaceId> {
+    crate::reinitialize::check_handover(ctx, &welcome.invitation.statement)?;
     let introduced = crate::identity_card::introduced(ctx, &welcome)?;
     for card in std::mem::take(&mut welcome.introductions) {
         card.take_member(ctx)?;

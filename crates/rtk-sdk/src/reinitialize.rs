@@ -156,7 +156,12 @@ fn found(ctx: &mut Ctx<'_>, source: SpaceId) -> Result<Found> {
     let (named, before) = match fork.response {
         Some(ForkResponse::MemberReinitialize { member, checkpoint }) => (Some(member), checkpoint),
         // No local acknowledgment replaces a valid succession (§18.4).
-        Some(ForkResponse::BrokerSuccession { .. }) => return Err(Outcome::Fenced.into()),
+        Some(ForkResponse::BrokerSuccession { checkpoint, .. }) => {
+            return Err(rtk_broker::succession::HistoryGap::Conflict {
+                last_before: checkpoint.0,
+            }
+            .into());
+        }
         None => {
             let before = crate::contradiction::before(ctx.tx, source)?;
             (None, before.unwrap_or(cursor))
@@ -170,11 +175,23 @@ fn found(ctx: &mut Ctx<'_>, source: SpaceId) -> Result<Found> {
         evidence: fork.evidence,
     })
 }
+/// The same invitation can pass through the ordinary space commands.
+/// Check the original space again when issuing or consuming the Welcome.
+/// Later invitations to other members are independent of this recovery.
+pub(crate) fn check_handover(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<()> {
+    if let Some(plan) = &invitation.policy.recovery
+        && plan.participants.contains(&invitation.invitee)
+    {
+        crate::contradiction::require_consistent_broker(ctx, plan.source)?;
+    }
+    Ok(())
+}
+
 /// Judge a plan by what this device itself holds.
 fn check(ctx: &mut Ctx<'_>, plan: &ReinitializationPlan) -> Result<ReinitializationDecision> {
+    let found = found(ctx, plan.source)?;
     crate::facts::require_fresh_in(ctx, plan.source)?;
     crate::recovery_evidence::require_ready(ctx)?;
-    let found = found(ctx, plan.source)?;
     space::verify_template(ctx, &plan.template)?;
     let source = space::load(ctx.tx, plan.source)?;
     let checkpoint = &plan.checkpoint.statement;
@@ -345,14 +362,14 @@ impl Endpoint {
         template: rtk_policy::TemplateDocument,
     ) -> Result<RecoveryProposal> {
         self.run_changed(move |ctx| {
-            crate::facts::require_fresh_in(ctx, source)?;
-            crate::recovery_evidence::require_ready(ctx)?;
-            let me = ctx.principal()?;
             let record = space::load(ctx.tx, source)?;
             if record.state != crate::SpaceState::Contradicted {
                 return Err(Outcome::PolicyDenied.into());
             }
             let found = found(ctx, source)?;
+            crate::facts::require_fresh_in(ctx, source)?;
+            crate::recovery_evidence::require_ready(ctx)?;
+            let me = ctx.principal()?;
             let survivors = match (survivors, found.named) {
                 (Some(survivors), _) => survivors,
                 (None, Some(named)) => {
@@ -485,6 +502,8 @@ impl Endpoint {
                 .get(PROPOSED, destination.as_bytes())?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             if space::find(ctx.tx, destination)?.is_some() {
+                // A retry can still publish, admit and issue Welcomes.
+                crate::contradiction::require_consistent_broker(ctx, proposed.plan.source)?;
                 return Ok(Ok(destination));
             }
             let plan = proposed.plan;
@@ -585,6 +604,7 @@ impl Endpoint {
                 .get(INVITED, destination.as_bytes())?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             if space::find(ctx.tx, destination)?.is_none() {
+                crate::contradiction::require_consistent_broker(ctx, plan.source)?;
                 space::accept_welcome(ctx, welcome)?;
                 carry(ctx, &plan)?;
             }

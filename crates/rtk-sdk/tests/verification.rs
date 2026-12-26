@@ -362,11 +362,91 @@ async fn a_member_that_missed_a_statement_checks_the_ones_it_is_handed() {
         .confirm_recovery(proposal, confirmation)
         .await
         .unwrap();
-    carol
+    let answer = carol
         .endpoint
         .answer_reinitialization(invited.clone())
         .await
         .unwrap();
+    let confirmation = common::confirmed(&alice, proposed.proposal).await;
+    alice
+        .endpoint
+        .confirm_recovery(proposed.proposal, confirmation)
+        .await
+        .unwrap();
+    let destination = proposed.plan.destination;
+    let mut welcomes = alice
+        .endpoint
+        .complete_reinitialization(&a, destination, vec![answer.clone()])
+        .await
+        .unwrap();
+    let (_, welcome) = welcomes.pop().unwrap();
+
+    // Both people agreed before they could prove the server had also lied.
+    // Alice has already issued a Welcome, but Carol has not used it yet.
+    let mut changed = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|d| d.annotation.statement.seq == withheld)
+        .unwrap();
+    let mut statement = changed.annotation.statement.clone();
+    statement.delivered_at = statement
+        .delivered_at
+        .saturating_add(rtk_types::DurationMs::from_mins(1));
+    changed.annotation = Signed::sign(statement, &pki.broker).unwrap();
+    for member in [&alice, &carol] {
+        member
+            .endpoint
+            .process_delivery(changed.clone())
+            .await
+            .unwrap();
+        assert!(matches!(
+            member.endpoint.fork_response(space).await.unwrap(),
+            rtk_sdk::ForkResponse::BrokerSuccession { .. }
+        ));
+    }
+    let refused = |error: rtk_sdk::SdkError| {
+        assert_eq!(error.outcome(), Outcome::Fenced);
+        let reason = error.explanation().unwrap();
+        assert!(reason.contains("fresh encrypted group"), "{reason}");
+    };
+    refused(
+        alice
+            .endpoint
+            .complete_reinitialization(&a, destination, vec![answer])
+            .await
+            .unwrap_err(),
+    );
+    refused(
+        carol
+            .endpoint
+            .answer_reinitialization(invited.clone())
+            .await
+            .unwrap_err(),
+    );
+    refused(
+        carol
+            .endpoint
+            .join_reinitialized(welcome.clone())
+            .await
+            .unwrap_err(),
+    );
+    refused(carol.endpoint.accept_welcome(welcome).await.unwrap_err());
+    assert_eq!(
+        carol
+            .endpoint
+            .space_info(destination)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound
+    );
+    for member in [&alice, &carol] {
+        assert_eq!(
+            member.endpoint.space_info(space).await.unwrap().state,
+            SpaceState::Contradicted
+        );
+    }
     for client in [a, b] {
         client.close().await;
     }

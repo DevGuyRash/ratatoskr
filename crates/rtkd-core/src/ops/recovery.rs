@@ -99,7 +99,7 @@ async fn status(
                 evidence_digest: data_encoding::HEXLOWER.encode(&fork.evidence),
                 fault,
                 disputed_with: trouble.disputed_with.iter().copied().collect(),
-                guidance: guidance.into(),
+                guidance,
                 acknowledged_at,
             }
         }),
@@ -137,14 +137,29 @@ async fn status(
     })
 }
 
-fn respond(response: Option<rtk_sdk::ForkResponse>) -> (ForkFault, &'static str) {
+/// Absence of attribution is distinct from failure to read the proof.
+async fn response(
+    endpoint: &rtk_sdk::Endpoint,
+    space: rtk_types::SpaceId,
+) -> Result<(ForkFault, String)> {
+    let trouble = endpoint.trouble(space).await.map_err(domain)?;
+    let (fork, _) = trouble.contradiction.ok_or_else(|| {
+        Error::refused(
+            Outcome::PolicyInputStale,
+            "The space changed. Check rtk space recovery again.",
+        )
+    })?;
+    Ok(respond(fork.response))
+}
+
+fn respond(response: Option<rtk_sdk::ForkResponse>) -> (ForkFault, String) {
     match response {
         Some(rtk_sdk::ForkResponse::MemberReinitialize { member, checkpoint }) => (
             ForkFault::Member {
                 principal: member,
                 last_before: checkpoint,
             },
-            "PRD §7.7: this member's own signature shows the conflict. The other members can go on in a new space without it: one of them runs `rtk space recover` with the step `propose`. Nothing after the last position before the fork carries over.",
+            "PRD §7.7: this member's own signature shows the conflict. The other members can go on in a new space without it: one of them runs `rtk space recover` with the step `propose`. Nothing after the last position before the fork carries over.".into(),
         ),
         Some(rtk_sdk::ForkResponse::BrokerSuccession {
             generation,
@@ -155,11 +170,11 @@ fn respond(response: Option<rtk_sdk::ForkResponse>) -> (ForkFault, &'static str)
                 generation,
                 last_before: checkpoint,
             },
-            "PRD §7.7, §18.4: the broker signed two different items for one position. The space needs a new sequencer, appointed by its administrators, before its members can go on; a new space on this broker would rest on the same broker.",
+            rtk_broker::succession::HistoryGap::Conflict { last_before: checkpoint.0 }.to_string(),
         ),
         None => (
             ForkFault::Unattributed,
-            "PRD §7.7: the evidence does not show who conflicted, so who goes on is your decision. `disputed_with` lists whose statement or change this device disagreed with; that proves nothing against them. Compare over another channel what the other members see. Then one of you runs `rtk space recover` with the step `propose` and names in `members` everybody who goes on.",
+            "PRD §7.7: the evidence does not show who conflicted, so who goes on is your decision. `disputed_with` lists whose statement or change this device disagreed with; that proves nothing against them. Compare over another channel what the other members see. Then one of you runs `rtk space recover` with the step `propose` and names in `members` everybody who goes on.".into(),
         ),
     }
 }
@@ -199,20 +214,30 @@ async fn recover(
         } => {
             let me = runtime.principal();
             let source = endpoint.space_info(space).await.map_err(domain)?;
-            let refused = if source.state != rtk_sdk::SpaceState::Contradicted {
-                Some(
-                    "PRD §7.7: this space is not stopped here; `rtk space create` starts another one",
-                )
-            } else if members.is_none()
-                && let (ForkFault::Unattributed, guidance) =
-                    respond(endpoint.fork_response(space).await.ok())
-            {
-                Some(guidance)
-            } else {
-                None
-            };
-            if let Some(reason) = refused {
-                return crate::api::reported(operation, Outcome::PolicyDenied, None, Some(reason));
+            if source.state != rtk_sdk::SpaceState::Contradicted {
+                return crate::api::reported(
+                    operation,
+                    Outcome::PolicyDenied,
+                    None,
+                    Some(
+                        "PRD §7.7: this space is not stopped here; `rtk space create` starts another one",
+                    ),
+                );
+            }
+            let (fault, reason) = response(endpoint, space).await?;
+            match fault {
+                ForkFault::Broker { .. } => {
+                    return crate::api::reported(operation, Outcome::Fenced, None, Some(&reason));
+                }
+                ForkFault::Unattributed if members.is_none() => {
+                    return crate::api::reported(
+                        operation,
+                        Outcome::PolicyDenied,
+                        None,
+                        Some(&reason),
+                    );
+                }
+                _ => {}
             }
             let members: Option<std::collections::BTreeSet<_>> =
                 members.map(|members| members.into_iter().chain([me]).collect());
@@ -226,21 +251,10 @@ async fn recover(
             } else {
                 source.template
             })?;
-            let proposed = match endpoint
+            let proposed = endpoint
                 .propose_reinitialization(space, members, carry, template)
                 .await
-            {
-                Ok(proposed) => proposed,
-                Err(error) if error.outcome() == Outcome::Fenced => {
-                    return crate::api::reported(
-                        operation,
-                        Outcome::Fenced,
-                        None,
-                        Some(respond(endpoint.fork_response(space).await.ok()).1),
-                    );
-                }
-                Err(error) => return Err(domain(error)),
-            };
+                .map_err(domain)?;
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
@@ -466,9 +480,11 @@ async fn succession(
         }
     }
     if info.state == rtk_sdk::SpaceState::Contradicted {
-        return Err(Error::absent(
-            "Conflicting histories require a checkpoint before the fork and a new group. Keep the evidence and stop here.",
-        ));
+        let (_, reason) = response(endpoint, space).await?;
+        return Err(Error::Explained {
+            outcome: Outcome::CapabilityAbsent,
+            reason,
+        });
     }
     if input.name.is_some() || input.approve || !input.offers.is_empty() {
         runtime.require_succession_route()?;

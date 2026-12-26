@@ -175,11 +175,28 @@ fn recorded(tx: &Tx<'_>, space: SpaceId) -> Result<Option<String>> {
         .pop()
         .map(|(_, reason)| reason))
 }
-/// The evidence that contradicted `space`, if it is contradicted.
-pub(crate) fn fork(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Fork>> {
-    if space::load(ctx.tx, space)?.state != SpaceState::Contradicted {
-        return Ok(None);
+/// These records are kept even when a member had already contradicted
+/// the space. Their presence alone suffices to withhold a pending route.
+pub(crate) fn has_broker_evidence(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(tx.any_with_prefix(kind::EQUIVOCATION, space.as_bytes())?
+        || tx.exists(crate::receive::MISDATED, space.as_bytes())?)
+}
+
+/// Every further step, including one begun before the evidence arrived,
+/// must stop at the same signed conflict. Acknowledgment changes none of it.
+pub(crate) fn require_consistent_broker(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    if let Some(ForkResponse::BrokerSuccession { checkpoint, .. }) =
+        broker_fork(ctx, space)?.and_then(|fork| fork.response)
+    {
+        return Err(rtk_broker::succession::HistoryGap::Conflict {
+            last_before: checkpoint.0,
+        }
+        .into());
     }
+    Ok(())
+}
+
+fn broker_fork(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Fork>> {
     // What the broker itself signed comes first: on a broker that equivocated no other response
     // would hold.
     let pairs = ctx.tx.scan_after::<(SignedAnnotation, SignedAnnotation)>(
@@ -188,7 +205,18 @@ pub(crate) fn fork(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Fork>> {
         None,
         1,
     )?;
-    if let Some((_, (left, right))) = pairs.first() {
+    let misdated = ctx
+        .tx
+        .get::<(SignedAnnotation, SignedAnnotation)>(crate::receive::MISDATED, space.as_bytes())?;
+    // Either form of signed contradiction bounds the common stretch.
+    if let Some((_, (left, right))) = pairs.first()
+        && misdated
+            .as_ref()
+            .is_none_or(|(_, later)| left.statement.seq <= later.statement.seq)
+    {
+        if left.statement.space != space {
+            return Err(crate::store::corrupt("sequence conflict space"));
+        }
         let sequencer = crate::sequencer::key_at(ctx, space, left.statement.seq)?;
         let evidence = rtk_kt::ContradictionEvidence::broker_sequences(left, right, &sequencer)
             .map_err(|_| crate::store::corrupt("sequence conflict"))?;
@@ -198,9 +226,6 @@ pub(crate) fn fork(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Fork>> {
             evidence: evidence.digest()?,
         }));
     }
-    let misdated = ctx
-        .tx
-        .get::<(SignedAnnotation, SignedAnnotation)>(crate::receive::MISDATED, space.as_bytes())?;
     if let Some((earlier, later)) = misdated {
         let broker = crate::sequencer::key_at(ctx, space, later.statement.seq)?;
         let earlier = earlier.verify(&crate::sequencer::key_at(
@@ -212,6 +237,13 @@ pub(crate) fn fork(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Fork>> {
         let (Ok(earlier), Ok(later)) = (earlier, later) else {
             return Err(crate::store::corrupt("misdated item"));
         };
+        if earlier.space != space
+            || later.space != space
+            || earlier.seq >= later.seq
+            || earlier.delivered_at <= later.delivered_at
+        {
+            return Err(crate::store::corrupt("misdated sequence"));
+        }
         return Ok(Some(Fork {
             kind: "broker-signed-time-regression".into(),
             response: Some(ForkResponse::BrokerSuccession {
@@ -221,6 +253,17 @@ pub(crate) fn fork(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Fork>> {
             }),
             evidence: rtk_proto::tagged_digest("ratatoskr.sdk.misdated-item", &(earlier, later))?,
         }));
+    }
+    Ok(None)
+}
+
+/// The evidence that contradicted `space`, if it is contradicted.
+pub(crate) fn fork(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Fork>> {
+    if space::load(ctx.tx, space)?.state != SpaceState::Contradicted {
+        return Ok(None);
+    }
+    if let Some(proof) = broker_fork(ctx, space)? {
+        return Ok(Some(proof));
     }
     if let Some(rejected) = ctx.tx.get::<Rejected>(REJECTED, space.as_bytes())? {
         return Ok(Some(Fork {
