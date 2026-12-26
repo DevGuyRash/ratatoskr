@@ -351,7 +351,7 @@ pub struct CallConfig {
     /// The file with the access to a forwarder that somebody else runs, as its operator's
     /// `rtk-forwarder grant` printed it. Calls started here are forwarded there, and not by a
     /// process of this daemon at `bind_ip`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forwarder_access: Option<PathBuf>,
 }
 impl CallConfig {

@@ -10,3 +10,4 @@
 "protocol.rs rtk-custodian::IngestAnswer::NeedsPolicy: removed variant named { lineage: LineageId }" = "sent only, between a daemon and the custodian installed with it"
 "extension/defects.rs rtkd-core::Observed: removed type named { expected: String, observed: String, severity: Severity, steps: Vec<String>, target: String }" = "it is `rtk_sdk::ObservedError` now, with the same fields"
 "state.rs rtk-custodian::Meta.count_epoch: u64 default -> u64" = "the default moved unchanged to Meta::deserialize::Fields.count_epoch"
+"config.rs rtkd-core::ConfigStore::evidence::Published: removed type named { manifest: EvidenceManifest }" = "The same JSON reader and manifest field moved to ConfigStore::verified_evidence."
