@@ -65,6 +65,37 @@ pub async fn apply_link_end<T: ApplyTxn>(
     Ok(())
 }
 
+/// Bounded index scan. A stored candidate still needs the broker's action-time checks.
+pub struct InventoryRows<T> {
+    pub tx: T,
+    space: SpaceId,
+    pub now: Timestamp,
+    rows: std::collections::btree_map::IntoIter<LinkId, Timestamp>,
+}
+impl<T: ApplyTxn> InventoryRows<T> {
+    pub async fn next_candidate(&mut self) -> Result<Option<LinkRecord>> {
+        for (id, expiry) in self.rows.by_ref() {
+            if expiry <= self.now {
+                continue;
+            }
+            let bytes = self
+                .tx
+                .get_sequenced(StateTable::Registers, row_key(id))
+                .await?
+                .ok_or_else(|| Error::new(Outcome::JournalUnavailable, "missing indexed link"))?;
+            let row: LinkRecord = decode(&bytes)?;
+            let d = row.declaration();
+            if d.link != id || d.space != self.space || d.expiry != expiry {
+                return Err(Error::new(Outcome::Fenced, "link index mismatch"));
+            }
+            if row.state(self.now) == State::Live {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// Current restore health is a required assembly input. Following backup restore it must come
 /// from `rtk_store::decide_restore`, not a user/configuration assertion.
 pub struct LinkStore<'a, P: JournalApplier, J> {
@@ -224,34 +255,15 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         tx.commit().await?;
         Ok(())
     }
-    /// One fenced cut across the entire bounded index. Project each row immediately so
-    /// neither large snapshot scopes nor the number of list pages determine reply size.
-    pub async fn inventory(&self, nonce: [u8; 32]) -> Result<crate::endpoint::LinkInventory> {
+    /// Scan candidates and their serving inputs under the same authority fence (§13.8).
+    pub async fn inventory_rows(&self) -> Result<InventoryRows<P::ApplyTxn>> {
         let mut tx = self.current().await?;
         let index = space_index(&mut tx, self.space).await?;
-        let now = self.clock.now();
-        let mut live = std::collections::BTreeMap::new();
-        for (id, expiry) in index.0 {
-            if expiry <= now {
-                continue;
-            }
-            let bytes = tx
-                .get_sequenced(StateTable::Registers, row_key(id))
-                .await?
-                .ok_or_else(|| Error::new(Outcome::JournalUnavailable, "missing indexed link"))?;
-            let row: LinkRecord = decode(&bytes)?;
-            let d = row.declaration();
-            if d.link != id || d.space != self.space || d.expiry != expiry {
-                return Err(Error::new(Outcome::Fenced, "link index mismatch"));
-            }
-            if row.state(now) == State::Live {
-                live.insert(id, crate::endpoint::LiveLink::from(d));
-            }
-        }
-        Ok(crate::endpoint::LinkInventory {
+        Ok(InventoryRows {
+            tx,
             space: self.space,
-            nonce,
-            live,
+            now: self.clock.now(),
+            rows: index.0.into_iter(),
         })
     }
     /// The space's links in ID order after `after`, at most `limit` (the space index is
