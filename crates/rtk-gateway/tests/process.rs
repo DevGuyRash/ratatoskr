@@ -815,8 +815,13 @@ async fn scenario(mut env: Env) {
         data_encoding::BASE64URL_NOPAD.encode(&no_claim_token.0)
     );
     private(&path("no-claim.token"), &no_claim_token.0);
+    // Expire these registrations before the longer-lived signed capability.
+    let expires = pki.now().saturating_add(DurationMs::from_mins(15));
     config.delegates.push(DelegateFile {
-        registration: config.delegates[0].registration.clone(),
+        registration: DelegateRegistration {
+            expires: Some(expires),
+            ..config.delegates[0].registration.clone()
+        },
         token_file: path("no-claim.token"),
     });
     let bearer_principal = rtk_types::PrincipalId::from_bytes([84; 16]);
@@ -830,7 +835,7 @@ async fn scenario(mut env: Env) {
             rights: Default::default(),
             assistant: None,
             services: vec!["scripted R1 fetch client".into()],
-            expires: None,
+            expires: Some(expires),
         },
         token_file: path("bearer.token"),
     });
@@ -937,7 +942,9 @@ async fn scenario(mut env: Env) {
         let mut copy = rtk_crypto::private_fs::create(inventory_reader.join(target)).unwrap();
         std::io::copy(&mut key, &mut copy).unwrap();
     }
-    let (gateway_endpoint, _) = sdk::process::open(&inventory_reader).await;
+    let reader_clock = std::sync::Arc::new(rtk_env::ManualClock::new(pki.now()));
+    let (gateway_endpoint, _) =
+        sdk::process::open_with_pki(&inventory_reader, sdk::Pki::new(reader_clock.clone())).await;
     let inventories = gateway_endpoint.gateway_inventories(space).await.unwrap();
     assert_eq!(inventories.len(), 1);
     let inventory = &inventories[0];
@@ -1043,7 +1050,6 @@ async fn scenario(mut env: Env) {
             "missing {recipient}"
         );
     }
-    drop(gateway_endpoint);
     // Both authors' permissions are initially stale at the gateway.
     for principal in [sender.principal, second.principal] {
         let database = rusqlite::Connection::open(state.path().join("endpoint.db")).unwrap();
@@ -1245,7 +1251,7 @@ async fn scenario(mut env: Env) {
         &network,
         signed_inbox.clone(),
         Some(signed_page(serde_json::Value::Null)),
-        Some(&authorization),
+        Some(&no_claim_header),
         Some((&key, &key_id, "signed-inbox")),
     )
     .await;
@@ -1254,6 +1260,39 @@ async fn scenario(mut env: Env) {
     assert!(signed_cursor.as_str().unwrap().starts_with("withheld."));
     // Both readers stopped partway through retrying a backlog larger than two pages.
     stop(child).await;
+    // Advance only a stopped copy of the gateway registry. The bearer loses
+    // its last credential. The signed reader still has its other credential.
+    {
+        let copy = inventory_reader.join("gateway.db");
+        std::fs::copy(state.path().join("gateway.db"), &copy).unwrap();
+        let reopen = || {
+            rtk_gateway::AuthStore::new(
+                rtk_store::EndpointStore::open(&copy).unwrap(),
+                pki.pool.clone(),
+                gateway_endpoint.clone(),
+            )
+        };
+        let retained = |principal: rtk_types::PrincipalId| -> usize {
+            rusqlite::Connection::open(&copy)
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM inbox_checkpoints WHERE principal=?1 AND space=?2",
+                    rusqlite::params![principal.as_bytes(), space.as_bytes()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(reopen().registrations().await.unwrap().len(), 3);
+        assert!(retained(bearer_principal) > 0);
+        let shared = retained(delegate);
+        assert!(shared > 0);
+        reader_clock.set(expires);
+        let remaining = reopen().registrations().await.unwrap();
+        assert_eq!(remaining, [config.delegates[0].registration.clone()]);
+        assert_eq!(retained(bearer_principal), 0);
+        assert_eq!(retained(delegate), shared);
+    }
+    drop(gateway_endpoint);
     let child = start(&path("config.json")).await;
     let renewed = sender
         .endpoint
