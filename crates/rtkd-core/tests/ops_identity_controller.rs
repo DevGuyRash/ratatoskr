@@ -3730,28 +3730,44 @@ async fn reissue(interrupted: bool) {
     let repeated = api::completed(a.call::<ops::Enroll>(&request).await);
     assert_eq!(repeated.proposal, Some(proposal));
     assert!(repeated.ticket.unwrap().decode().unwrap() == grant);
+    // Losing the operator's key does not allow redirecting a live ticket.
+    let new_operator = X25519Secret::generate(&mut rand_core::OsRng);
+    let redirect = enroll(EnrollLink::Reissue {
+        principal: previous,
+        recipient: new_operator.public_key().to_bytes(),
+        kind: TicketPrincipal::Agent,
+    });
     reported(
-        a.call::<ops::Enroll>(&enroll(EnrollLink::Reissue {
-            principal: previous,
-            recipient: X25519Secret::generate(&mut rand_core::OsRng)
-                .public_key()
-                .to_bytes(),
-            kind: TicketPrincipal::Agent,
-        }))
-        .await,
+        a.call::<ops::Enroll>(&redirect).await,
         Outcome::PolicyDenied,
     );
     let (_new_dir, new) = daemon.device(94).await;
-    let redeem = enroll_with(&new, &grant, &operator, 103).await;
+    let old_claim = enroll_with(&new, &grant, &operator, 103).await;
+    let cancellation = api::completed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::CancelTicket {
+            ticket: Rce::new(&grant.ticket).unwrap(),
+        }))
+        .await,
+    );
+    assert!(cancellation.note.unwrap().contains("re-issue"));
+    let replaced = api::completed(a.call::<ops::Enroll>(&redirect).await);
+    assert_eq!(replaced.proposal, Some(proposal));
+    let grant = replaced.ticket.unwrap().decode().unwrap();
+    assert_eq!(grant.ticket.principal, Some(principal));
+    reported(
+        a.call::<ops::Enroll>(&old_claim).await,
+        Outcome::NotAdmitted,
+    );
+    let redeem = enroll_with(&new, &grant, &new_operator, 103).await;
     let redeem = if interrupted {
         daemon.clock.advance(DurationMs::from_hours(24));
-        let replacement = completes::<ops::Enroll>(&a, &request).await;
+        let replacement = completes::<ops::Enroll>(&a, &redirect).await;
         assert_eq!(replacement.proposal, Some(proposal));
         let renewed = replacement.ticket.unwrap().decode().unwrap();
         assert_ne!(renewed.ticket.id, grant.ticket.id);
         assert_eq!(renewed.ticket.principal, Some(principal));
         reported(a.call::<ops::Enroll>(&redeem).await, Outcome::NotAdmitted);
-        enroll_with(&new, &renewed, &operator, 103).await
+        enroll_with(&new, &renewed, &new_operator, 103).await
     } else {
         reported(a.call::<ops::Enroll>(&redeem).await, Outcome::PolicyDenied);
         daemon.clock.advance(DurationMs::from_hours(72));

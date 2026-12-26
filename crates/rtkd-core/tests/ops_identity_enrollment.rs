@@ -1040,13 +1040,47 @@ async fn a_re_issuance_waits_out_its_window_and_a_surviving_device_vetoes_it() {
         !retained(),
         "the verified veto ends delivery of the sealed grant"
     );
-    reported(
+    // A veto rejects one request. A later loss requires a fresh decision
+    // with its own full window, even when the operator uses the same key.
+    let fresh = api::completed(
         a.call::<ops::Enroll>(&enroll(EnrollLink::Reissue {
             principal,
             recipient: operator.public_key().to_bytes(),
             kind: TicketPrincipal::Agent,
         }))
         .await,
+    );
+    assert_ne!(fresh.proposal.unwrap(), proposal);
+    let replacement = fresh.ticket.unwrap().decode().unwrap();
+    assert_ne!(replacement.ticket.principal, ticket.ticket.principal);
+    let state = f.members[0]
+        .endpoint()
+        .identity_events(principal)
+        .await
+        .unwrap();
+    assert_eq!(state.recoveries.len(), 2);
+    assert_eq!(state.recoveries[0].state, RecoveryState::Vetoed);
+    let second = &state.recoveries[1];
+    assert_eq!(
+        second.state,
+        RecoveryState::WindowOpen {
+            until: second
+                .sequenced_at
+                .saturating_add(DurationMs::from_hours(72)),
+        }
+    );
+    reported(
+        a.call::<ops::Enroll>(&redeem()).await,
+        Outcome::PolicyDenied,
+    );
+    let new_claim = claim(
+        &replacement,
+        &open(&operator, &replacement),
+        other_presentation(&replacement.ticket, 93, f.members[0].endpoint().now()),
+    );
+    reported(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::RedeemTicket { claim: new_claim }))
+            .await,
         Outcome::PolicyDenied,
     );
     assert!(!kt_devices(&f, principal).await.is_empty());
