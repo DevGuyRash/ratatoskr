@@ -31,7 +31,7 @@ impl Endpoint {
         references: Vec<MessageRef>,
         mut input: rtk_policy::LinkRequest,
     ) -> Result<rtk_policy::LinkRequest> {
-        self.run(move |ctx| {
+        self.inspect(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());
@@ -107,7 +107,7 @@ impl Endpoint {
             Option<rtk_policy::MemberDeclaration>,
         )>,
     > {
-        self.run(move |ctx| {
+        self.inspect(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());
@@ -154,7 +154,7 @@ impl Endpoint {
             burn,
             quote,
         } = input;
-        self.run(move |ctx| {
+        self.inspect(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             crate::space::require_sendable(&record)?;
             let kind = rtk_types::Kind::Text;
@@ -252,10 +252,10 @@ impl Endpoint {
         space: SpaceId,
         mut operation: rtk_policy::OperationRequest,
         kind: rtk_explain::preflight::ActionKind,
-        cached_only: bool,
+        _cached_only: bool,
         capability: Option<rtk_proto::CapabilityRef>,
     ) -> Result<rtk_explain::preflight::PreflightReport> {
-        self.run(move |ctx| {
+        self.inspect(move |ctx| {
             use rtk_explain::preflight::*;
             let record = crate::space::load(ctx.tx, space)?;
             let me = ctx.principal()?;
@@ -326,11 +326,7 @@ impl Endpoint {
                     info.cursor,
                 ))?)),
                 now: ctx.now,
-                source: if cached_only {
-                    SnapshotSource::CacheOnly
-                } else {
-                    SnapshotSource::ReadOnlyRefresh
-                },
+                source: SnapshotSource::CacheOnly,
                 registry: ctx.inner.registry.clone(),
                 authority: AuthoritySnapshot {
                     principal: me,

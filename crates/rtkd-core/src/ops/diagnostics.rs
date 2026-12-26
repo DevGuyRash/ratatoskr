@@ -24,7 +24,7 @@ pub(super) async fn dispatch(
             explain(operation, input, &context).await
         }
         (OperationId::Preflight, Request::Preflight(input)) => {
-            preflight(operation, input, &context).await
+            rtk_sdk::Endpoint::preview_reads(preflight(operation, input, &context)).await
         }
         (OperationId::Rehearse, Request::Rehearse(_)) => {
             unavailable(operation, "rehearsal harness is linked by the CLI surface")
@@ -109,49 +109,13 @@ async fn preflight(
     context: &DispatchContext,
 ) -> Result<Value> {
     let endpoint = context.endpoint()?;
-    let action = input.action.clone();
-    let cached = rtk_api::dto::PreflightRequest {
-        cached_only: true,
-        ..input.clone()
-    };
-    let mut value = if matches!(action, rtk_api::dto::PreflightAction::Send(_)) {
-        preflight_endpoint(operation, cached, endpoint.endpoint()).await?
+    // Reading journal positions alone cannot refresh the policy or published consent.
+    let input = rtk_api::dto::PreflightRequest { cached_only: true, ..input };
+    if matches!(input.action, rtk_api::dto::PreflightAction::Send(_)) {
+        preflight_endpoint(operation, input, endpoint.endpoint()).await
     } else {
-        preflight_other(operation, cached, context).await?
-    };
-    if !input.cached_only
-        && let Some(space) = preflight_space(&action)
-    {
-        let observed = match endpoint.sequencer().await {
-            Ok(client) => authority_pages(&client, rtk_proto::Scope::Space(space)).await,
-            Err(error) => Err(error),
-        };
-        let observed = match observed {
-            Ok(observed) => observed,
-            Err(error)
-                if matches!(
-                    error.outcome(),
-                    Outcome::TargetUnavailable | Outcome::JournalUnavailable | Outcome::TimedOut
-                ) =>
-            {
-                return Ok(value);
-            }
-            Err(error) => return Err(error),
-        };
-        if value["reply"]["status"] == "completed" || value["reply"]["result"].is_object() {
-            let snapshot = value["reply"]["result"]["snapshot"].clone();
-            let heads = observed.iter().map(|entry| entry.0).collect::<Vec<_>>();
-            let digest = rtk_crypto::sha256(
-                &rtk_codec::to_vec(&(snapshot, heads))
-                    .map_err(|_| Error::malformed("preflight snapshot"))?,
-            );
-            value["reply"]["result"]["snapshot"] =
-                serde_json::to_value(rtk_api::dto::PolicySnapshotId(digest))
-                    .map_err(|_| Error::malformed("preflight snapshot"))?;
-            value["reply"]["result"]["cached_only"] = Value::Bool(false);
-        }
+        preflight_other(operation, input, context).await
     }
-    Ok(value)
 }
 
 /// Endpoint-owned preflight used by the daemon's local API driver.

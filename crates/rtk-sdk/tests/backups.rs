@@ -296,6 +296,15 @@ async fn backups<P, J>(
             panic!("the artifact was live at the lookup's captured time")
         };
         assert_eq!(found, response);
+        // The lookup advanced the offline endpoint to expiry. A successful preview
+        // must leave cleanup (including the durable generation) to ordinary activity.
+        let before = alice.snapshot();
+        lookup_endpoint.preflight_send(rtk_sdk::SendPreviewInput {
+            space, thread: Some(thread), wake: rtk_types::WakeLevel::None,
+            wake_targets: Default::default(), burn: None, quote: None,
+        }).await.unwrap();
+        assert!(alice.snapshot() == before);
+
         assert_eq!(
             lookup_system.lookup(&permit).await,
             rtk_sdk::LookupAnswer::Burned
