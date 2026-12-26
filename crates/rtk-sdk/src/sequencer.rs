@@ -62,15 +62,24 @@ pub(crate) fn id(ctx: &Ctx<'_>, space: SpaceId) -> Result<BrokerId> {
 /// Historical items remain attributable after multiple changes of sequencer.
 pub(crate) fn key_at(ctx: &Ctx<'_>, space: SpaceId, seq: rtk_types::Seq) -> Result<VerifyingKey> {
     let moves = crate::succession::moves(ctx.tx, space)?;
-    for entry in &moves {
-        if seq <= entry.installed.statement.0.anchor.seq {
-            return Ok(entry.previous);
-        }
-    }
-    Ok(moves.last().map_or(
+    let current = moves.last().map_or(
         partner(ctx.tx, space)?.map_or(ctx.inner.trust.broker, |p| p.key),
         |m| m.successor,
+    );
+    Ok(rtk_retention::integrity::annotation_key(
+        seq,
+        current,
+        intervals(&moves),
     ))
+}
+
+/// Each interval ends at the appointment verified by this endpoint.
+pub(crate) fn intervals(
+    moves: &[crate::succession::Move],
+) -> impl Iterator<Item = (rtk_types::Seq, VerifyingKey)> {
+    moves
+        .iter()
+        .map(|m| (m.installed.statement.0.anchor.seq, m.previous))
 }
 
 /// An annotation, once the sequencer of the space it names has signed it.
