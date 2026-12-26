@@ -134,7 +134,7 @@ fn author_allows(
     if sender == ctx.principal()? {
         return Ok(());
     }
-    if header.audience != Audience::ThreadSubscribers {
+    if body.bridge_only || header.audience != Audience::ThreadSubscribers {
         return Err(Outcome::DeclinedByRecipientPolicy.into());
     }
     let record = space::load(ctx.tx, header.space)?;

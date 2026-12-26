@@ -445,6 +445,13 @@ async fn a_shared_title_brings_the_threads_retention() {
         author.endpoint.sent_ref(denied).await.unwrap(),
     )
     .await;
+    let mut limited = Compose::new(space, thread, text("just the bridge"));
+    limited
+        .derivative_policy
+        .bridge_platforms
+        .insert("slack".into());
+    let limited = send(&author, &a, limited).await;
+    received(&newcomer, space, limited).await;
     let result = newcomer
         .endpoint
         .reshare(
@@ -456,6 +463,46 @@ async fn a_shared_title_brings_the_threads_retention() {
         .await;
     assert_eq!(
         result.unwrap_err().outcome(),
+        Outcome::DeclinedByRecipientPolicy
+    );
+    let body = author
+        .endpoint
+        .derivative_widening(space, rtk_proto::DerivativeValue::Allow)
+        .await
+        .unwrap();
+    let keys = common::controller_keys(author.principal);
+    let signed = rtk_proto::SignedControllerStatement::sign_ed25519(
+        rtk_proto::ControllerStatement {
+            principal: author.principal,
+            body,
+            signed_at: author.endpoint.now(),
+        },
+        &keys.iter().collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let widened = author
+        .endpoint
+        .widen_derivative_consent(signed)
+        .await
+        .unwrap();
+    a.wait_accepted(widened, WAIT).await.unwrap();
+    received(
+        &newcomer,
+        space,
+        author.endpoint.sent_ref(widened).await.unwrap(),
+    )
+    .await;
+    let refused = newcomer
+        .endpoint
+        .reshare(
+            vec![limited],
+            [next.principal].into(),
+            RequestId::from_bytes([6; 16]),
+            [6; 32],
+        )
+        .await;
+    assert_eq!(
+        refused.unwrap_err().outcome(),
         Outcome::DeclinedByRecipientPolicy
     );
     let link = author
