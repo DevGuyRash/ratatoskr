@@ -664,3 +664,82 @@ async fn ask_and_follow_a_held_request_through_the_cli() {
     .unwrap();
     daemon.stop();
 }
+
+/// PRD §15.4. Observe the real local API, endpoint transaction and child broker.
+/// The number of register resolutions comes from calls made here, including misses.
+#[cfg(feature = "rehearse")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_and_child_broker_decisions_replay_without_sealed_register_data() {
+    use rtk_api::dto::{RegisterInput, StateReadRequest, StateWriteRequest, ValueView};
+    use rtk_harness::{secrets::Canary, trace::check_runtime_trace};
+    let mut daemon = support::Daemon::start_traced().await;
+    let space = daemon.up().await.solo.space;
+    let name = "sealed register identifier";
+    let marker = "sealed register payload";
+    support::outcome(
+        daemon
+            .call::<ops::StateWrite>(&StateWriteRequest {
+                space,
+                write: RegisterInput {
+                    register: name.into(),
+                    value: marker.into(),
+                    if_seq: None,
+                },
+            })
+            .await,
+        rtk_types::Outcome::DurablyQueued,
+    );
+    let read = StateReadRequest {
+        space,
+        register: name.into(),
+        after: None,
+        limit: 1,
+    };
+    let mut reads = 0;
+    let result = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            reads += 1;
+            match daemon.call::<ops::StateRead>(&read).await.reply {
+                Reply::Completed { result } => break result,
+                Reply::Reported {
+                    outcome: rtk_types::Outcome::NotFound,
+                    ..
+                } => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                other => panic!("unexpected state read: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result.value, ValueView::Unvalidated { value } if value == marker));
+    daemon.stop();
+    for (path, machine, count) in [
+        ("endpoint-decisions.jsonl", "runtime.register", reads),
+        ("broker/broker-decisions.jsonl", "runtime.sequence", 1),
+    ] {
+        let records = rtk_env::read_json_lines(daemon.state.path().join(path)).unwrap();
+        for private in [name, marker] {
+            let canary = Canary::from_bytes(private.as_bytes().to_vec()).unwrap();
+            for record in &records {
+                canary.scan(&record.input).unwrap();
+                canary.scan(&record.decision).unwrap();
+            }
+        }
+        let mut observed: Vec<_> = records
+            .into_iter()
+            .filter(|r| r.machine == machine)
+            .collect();
+        let expected = vec![machine; count];
+        check_runtime_trace(&observed, &expected).unwrap();
+        observed.last_mut().unwrap().decision.clear();
+        assert!(matches!(
+            check_runtime_trace(&observed, &expected),
+            Err(rtk_harness::Error::Trace {
+                kind: rtk_harness::TraceFailure::Decision,
+                ..
+            })
+        ));
+    }
+}

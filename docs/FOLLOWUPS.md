@@ -115,6 +115,8 @@ The PRD left these open, or a choice had to be made before the owner could be as
 
 ## Not proven yet
 
+- **Runtime trace coverage is partial (§15.4).** The [runtime checker](../crates/rtk-harness/README.md#real-driver-decisions) compares selected SDK, broker and webhook decisions. There is no complete comparison of controller changes and objection windows, secret use and spend registers, private authorization and consent, reconciliation, or all adapter and bridge transitions. The mirror and activation fixtures compare specific journeys locally. The CLI daemon test targets register resolution and sequencing. It does not establish the full fault matrix on both stores.
+
 What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md#what-was-only-shown-against-stand-ins), and what a real check needs is in [the owner's list](RELEASING.md#what-the-owner-has-to-supply).
 
 - **What a passed check means.** A state is merged into `main` only after the complete check (`cargo xtask ci`) passed on exactly that commit, on GitHub's Linux machines. So it passed for what you read on `main`. On another branch it may not have. Tests that are marked as ignored prove nothing, and neither does a rehearsal (`rtk rehearse`): it checks decisions in a model, and says nothing of isolation, delivery by a provider, faults of PostgreSQL or capacity.
