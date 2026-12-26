@@ -548,6 +548,17 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
+            crate::reputation::SHARED_CONTROL if !own && !history_only => {
+                if let Err(error) = crate::reputation::receive_shared(
+                    ctx,
+                    record,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                ) {
+                    return Ok(Some(void(error)?));
+                }
+            }
             crate::reputation::SIGNAL_CONTROL if !own && !history_only => {
                 if let Err(error) = crate::reputation::apply_signal(
                     ctx,
