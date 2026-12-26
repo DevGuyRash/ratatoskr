@@ -195,7 +195,7 @@ where
     }
 }
 
-fn retention_envelope(
+pub(super) fn retention_envelope(
     header: &rtk_proto::PublicHeader,
     policy: Option<(Generation, rtk_types::RetentionClass)>,
 ) -> BrokerResult<Envelope> {

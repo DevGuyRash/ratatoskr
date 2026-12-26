@@ -76,7 +76,12 @@ pub struct SealedBody {
 impl SealedBody {
     /// Whole-body copies cannot independently erase an embedded attachment key (§7.9).
     pub fn has_timed_attachments(&self) -> bool {
-        self.attachments.iter().any(|a| a.expires_at.is_some())
+        self.attachment_deadline().is_some()
+    }
+
+    /// Only the earliest deadline is needed to check every attachment against the floor.
+    pub fn attachment_deadline(&self) -> Option<rtk_types::Timestamp> {
+        self.attachments.iter().filter_map(|a| a.expires_at).min()
     }
 
     /// A body carrying `payload` and nothing else, with a fresh franking key the caller drew.

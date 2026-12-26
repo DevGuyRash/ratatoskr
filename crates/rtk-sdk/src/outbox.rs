@@ -878,7 +878,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
             if crate::transparent::travels(&record, &kind)? {
                 return Err(Outcome::PolicyDenied.into());
             }
-            crate::attachment::check_deadline(&record, &envelope, at, ctx.now)?;
+            crate::attachment::check_deadline(&record, envelope.retention, at, ctx.now)?;
         }
         body.attachments.push(prepared.attachment);
     }
@@ -1635,7 +1635,8 @@ pub(crate) fn prepare_entry(
                         retention,
                     )?)
                 },
-            )?,
+            )?
+            .with_attachment_deadline(body.attachment_deadline()),
         effect_class: meta.effect_class,
         idempotency_key: entry.id.key(),
         content_commitment: ContentCommitment([0; 32]),
