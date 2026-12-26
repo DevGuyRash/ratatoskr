@@ -76,7 +76,18 @@ pub(crate) async fn sender<T: SequencedTxn>(
     message: &MessageRef,
 ) -> BrokerResult<Option<DeviceId>> {
     let Some(item) = txn.ciphertext(message.seq).await? else {
-        return Ok(None);
+        // A recipient can only report its global deletion after ciphertext has gone.
+        let history = txn
+            .get(
+                StateTable::Registers,
+                crate::delivery_outcome::key(message.seq),
+            )
+            .await?
+            .map(|bytes| decode::<crate::delivery_outcome::DeliveryHistory>(&bytes))
+            .transpose()?;
+        return Ok(history
+            .filter(|h| h.target == *message)
+            .and_then(|h| h.claim.map(|(sender, _)| sender)));
     };
     let record = LogRecord::decode(&item)?;
     if record.digest()? != message.header_digest {
@@ -141,4 +152,34 @@ impl From<Signed<rtk_proto::Receipt>> for Report {
     fn from(receipt: Signed<rtk_proto::Receipt>) -> Self {
         Report::Receipt(receipt)
     }
+}
+
+/// Apply the journaled broker claim in the same transaction that deletes the ciphertext.
+pub(crate) async fn keep_burn<T: rtk_store::ApplyTxn>(
+    tx: &mut T,
+    device: DeviceId,
+    receipt: &Signed<rtk_proto::Receipt>,
+) -> rtk_store::StoreResult<()> {
+    use crate::journal::{store_encode, store_invalid};
+    let table = StateTable::Registers;
+    let key = range_key(device);
+    let mut range = tx
+        .get_sequenced(table, key)
+        .await?
+        .map(|bytes| decode::<Range>(&bytes).map_err(store_invalid))
+        .transpose()?
+        .unwrap_or(Range { first: 1, next: 1 });
+    tx.put_sequenced(
+        table,
+        report_key(device, range.next),
+        store_encode(&Report::Receipt(receipt.clone()))?,
+    )
+    .await?;
+    range.next = range.next.saturating_add(1);
+    if range.next.saturating_sub(range.first) > MAX_KEPT {
+        tx.delete_sequenced(table, report_key(device, range.first))
+            .await?;
+        range.first += 1;
+    }
+    tx.put_sequenced(table, key, store_encode(&range)?).await
 }

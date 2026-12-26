@@ -4,7 +4,8 @@
 
 use rtk_crypto::StatementClass;
 use rtk_types::{
-    AttemptId, DeviceId, EffectId, LinkId, MessageRef, SecretHandleId, Timestamp, WakeTier,
+    AttemptId, DeviceId, EffectId, LinkId, MessageRef, Outcome, PrincipalId, SecretHandleId,
+    Timestamp, WakeTier,
 };
 use serde::{Deserialize, Serialize};
 
@@ -162,6 +163,8 @@ pub struct Receipt {
     /// name one: a signed or sealed receipt of that time is read and verified as it was written.
     #[serde(skip_serializing_if = "Option::is_none")]
     tier: Option<WakeTier>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    expiry: Vec<(PrincipalId, Outcome)>,
 }
 
 impl Receipt {
@@ -192,7 +195,32 @@ impl Receipt {
             issuer,
             observed_at,
             tier: None,
+            expiry: Vec::new(),
         })
+    }
+
+    /// Bind the sender's per-recipient ceiling outcomes (§8.3) to a broker deletion claim.
+    pub fn with_expiry(mut self, expiry: Vec<(PrincipalId, Outcome)>) -> Result<Self, ProtoError> {
+        if self.kind != ReceiptKind::Burned
+            || !matches!(self.issuer, Issuer::Broker(_))
+            || !matches!(self.subject, ReceiptSubject::Message(_))
+            || !expiry.windows(2).all(|pair| pair[0].0 < pair[1].0)
+            || !expiry.iter().all(|(_, outcome)| {
+                matches!(
+                    outcome,
+                    Outcome::ExpiredUndelivered | Outcome::ExpiredUnacknowledged
+                )
+            })
+        {
+            return Err(ProtoError::WrongIssuer);
+        }
+        self.expiry = expiry;
+        Ok(self)
+    }
+
+    /// Unmet delivery or acknowledgment at the ceiling, by recipient principal.
+    pub fn expiry(&self) -> &[(PrincipalId, Outcome)] {
+        &self.expiry
     }
 
     /// Name the wake tier that delivered the message (§17.1: "Receipts report which tier
@@ -259,6 +287,8 @@ impl<'de> Deserialize<'de> for Receipt {
             observed_at: Timestamp,
             #[serde(default)]
             tier: crate::compat::Newer<Option<WakeTier>>,
+            #[serde(default)]
+            expiry: crate::compat::Newer<Vec<(PrincipalId, Outcome)>>,
         }
         let fields: Fields = crate::compat::fields(deserializer)?;
         Receipt::new(
@@ -270,6 +300,13 @@ impl<'de> Deserialize<'de> for Receipt {
         .and_then(|receipt| match fields.tier.0 {
             Some(tier) => receipt.delivered_by(tier),
             None => Ok(receipt),
+        })
+        .and_then(|receipt| {
+            if fields.expiry.0.is_empty() {
+                Ok(receipt)
+            } else {
+                receipt.with_expiry(fields.expiry.0)
+            }
         })
         .map_err(serde::de::Error::custom)
     }

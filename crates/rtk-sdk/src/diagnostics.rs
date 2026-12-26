@@ -422,6 +422,11 @@ impl Endpoint {
             });
         }
         for receipt in self.receipts(reference).await? {
+            for (_, outcome) in receipt.expiry() {
+                trace
+                    .denials
+                    .push(rtk_explain::explain::Denial::Outcome(outcome.clone()));
+            }
             trace.lifecycle.push(rtk_explain::explain::LifecycleEvent {
                 stage: match receipt.kind() {
                     rtk_proto::ReceiptKind::DeliveredToEndpoint => {

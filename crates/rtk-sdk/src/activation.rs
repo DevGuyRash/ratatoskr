@@ -339,10 +339,10 @@ pub(crate) fn dispatch_receipt(
 
 fn receipt_key(message: MessageRef, receipt: &Receipt) -> Result<Vec<u8>> {
     let mut key = seq_key(message.space, message.seq);
-    let rtk_proto::Issuer::Device(device) = receipt.issuer() else {
-        return Err(Outcome::Malformed.into());
-    };
-    key.extend_from_slice(device.as_bytes());
+    match receipt.issuer() {
+        rtk_proto::Issuer::Device(device) => key.extend_from_slice(device.as_bytes()),
+        rtk_proto::Issuer::Broker(broker) => key.extend_from_slice(broker.as_bytes()),
+    }
     key.push(
         ReceiptKind::ALL
             .iter()
@@ -372,14 +372,16 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
     // Reading a roster loads the space's MLS group, and a page of reports is about one space.
     let mut rosters = BTreeMap::new();
     for receipt in receipts {
-        let rtk_proto::Issuer::Device(device) = receipt.statement.issuer() else {
-            continue;
-        };
         let ReceiptSubject::Message(message) = receipt.statement.subject() else {
             continue;
         };
         let own = receive::message(ctx.tx, message.space, message.seq)?.is_some_and(|held| {
-            held.reference() == *message && held.status == receive::MessageStatus::Own
+            held.reference() == *message
+                && held.header.statement.sender_device == ctx.inner.device
+                && matches!(
+                    held.status,
+                    receive::MessageStatus::Own | receive::MessageStatus::Burned
+                )
         });
         if !own {
             continue;
@@ -390,6 +392,19 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
         if held.as_ref() == Some(&receipt) {
             continue;
         }
+        let device = match receipt.statement.issuer() {
+            rtk_proto::Issuer::Broker(id) => {
+                let key = crate::sequencer::key(ctx, message.space)?;
+                if receipt.statement.kind() == ReceiptKind::Burned
+                    && id == rtk_proto::BrokerId::from_key(&key)
+                    && receipt.verify(&key).is_ok()
+                {
+                    keep_receipt(ctx.tx, &receipt)?;
+                }
+                continue;
+            }
+            rtk_proto::Issuer::Device(device) => device,
+        };
         let roster = match rosters.entry(message.space) {
             Entry::Occupied(held) => held.into_mut(),
             Entry::Vacant(open) => open.insert(space::roster(ctx, message.space)?),
@@ -859,15 +874,26 @@ impl Endpoint {
     /// The receipts known here for a message: the ones this device issued when it dispatched it,
     /// or, for a message of its own, the ones recipients returned (§9.2).
     pub async fn receipts(&self, message: MessageRef) -> Result<Vec<Receipt>> {
+        Ok(self
+            .signed_receipts(message)
+            .await?
+            .into_iter()
+            .map(|receipt| receipt.statement)
+            .collect())
+    }
+
+    /// Export signed observations, including the broker's per-principal expiry outcomes.
+    pub async fn signed_receipts(&self, message: MessageRef) -> Result<Vec<Signed<Receipt>>> {
         self.run(move |ctx| {
-            let mut receipts: Vec<Receipt> = ctx
+            let mut receipts: Vec<Signed<Receipt>> = ctx
                 .tx
                 .scan::<Signed<Receipt>>(RECEIPT_SEEN, &seq_key(message.space, message.seq))?
                 .into_iter()
-                .map(|(_, receipt)| receipt.statement)
-                .filter(|receipt| *receipt.subject() == ReceiptSubject::Message(message))
+                .map(|(_, receipt)| receipt)
+                .filter(|receipt| *receipt.statement.subject() == ReceiptSubject::Message(message))
                 .collect();
-            receipts.sort_by_key(|receipt| (receipt.observed_at(), receipt.kind()));
+            receipts
+                .sort_by_key(|receipt| (receipt.statement.observed_at(), receipt.statement.kind()));
             Ok(receipts)
         })
         .await

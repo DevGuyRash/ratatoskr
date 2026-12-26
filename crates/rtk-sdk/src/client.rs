@@ -2177,6 +2177,11 @@ async fn handle_frame(
             notice.annotation.statement.space,
             notice.annotation.statement.seq,
         );
+        // The burn and sender's signed report commit together. Read it even if the
+        // sender stayed online through expiry, racing an earlier empty report page.
+        if matches!(notice.notice, rtk_broker::wire::Notice::Burn(_)) {
+            inflight.kept.entry(at.0).or_insert(0);
+        }
         match endpoint.apply_initial_broker_notice(notice).await {
             Ok(()) => {
                 attempts.applied(at);

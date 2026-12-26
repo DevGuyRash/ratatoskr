@@ -3652,6 +3652,19 @@ where
             if let ReceiptSubject::Message(reference) = signed.statement.subject()
                 && let Some(sender) = crate::reports::sender(&mut txn, reference).await?
             {
+                if matches!(
+                    signed.statement.kind(),
+                    ReceiptKind::DeliveredToEndpoint | ReceiptKind::AcknowledgedByAgent
+                ) {
+                    crate::delivery_outcome::observe(
+                        &mut txn,
+                        *reference,
+                        caller.principal,
+                        signed.statement.kind(),
+                        now,
+                    )
+                    .await?;
+                }
                 let reports = reported.entry(sender).or_default();
                 reports.push(signed.clone().into());
             }
@@ -4486,7 +4499,15 @@ where
         };
         let seq = notice.seq;
         let mut tx = self.begin(lease).await?;
-        let (inputs, history) = crate::delivery_outcome::for_burn(&mut tx, target).await?;
+        let (inputs, mut history) = crate::delivery_outcome::for_burn(&mut tx, target).await?;
+        if let Some(proof) = &burn_proof {
+            history.sign_burn(
+                proof.0.statement.signed_header.statement.sender_device,
+                now,
+                shared.keys.signing(),
+                None,
+            )?;
+        }
         drop(tx);
         let event = rtk_proto::AuthorityEvent::Burn(notice);
         let outcome = shared
