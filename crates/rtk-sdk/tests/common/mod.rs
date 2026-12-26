@@ -1646,3 +1646,19 @@ pub async fn local_delegate(
         .unwrap()
         .principal
 }
+
+/// `policy` as `creator` publishes it with a new space: without the wake levels that nobody holds
+/// from the start and that the broker's own roles would give (§11.3).
+pub fn as_published(
+    policy: &rtk_broker::SpacePolicy,
+    creator: PrincipalId,
+) -> rtk_broker::SpacePolicy {
+    let withheld = ["wake:urgent", "wake:interrupt"]
+        .map(|right| rtk_policy::Right::new(right).unwrap())
+        .into();
+    let departure = rtk_broker::policy::Departure {
+        withheld,
+        ..Default::default()
+    };
+    policy.with_departures(&[(creator, departure)].into())
+}
