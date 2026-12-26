@@ -535,6 +535,7 @@ async fn import(
     let mut qr_started = None;
     let mut qr_uploads = Vec::new();
     let mut result = rtk_api::dto::BundleResult {
+        waiting: Vec::new(),
         accepted: 0,
         history: 0,
         rejected: 0,
@@ -654,13 +655,28 @@ async fn import_bytes(
 }
 
 fn merge_import(result: &mut rtk_api::dto::BundleResult, report: rtk_sdk::BundleImport) {
+    if let Some(warning) = report.freshness {
+        result.outcomes.push(warning);
+    }
     for item in report.items {
-        match item.outcome {
-            None => result.accepted += 1,
-            Some(outcome @ (Outcome::BundleStale | Outcome::OfflineStale)) => {
-                result.history += 1;
-                result.outcomes.push(outcome);
+        if let Some((space, position)) = item.waiting_for {
+            if let Some(last) = result.waiting.last_mut()
+                && last.space == space
+                && last.position == position
+            {
+                last.count += 1;
+            } else {
+                result.waiting.push(rtk_api::dto::BundleWait {
+                    space,
+                    position,
+                    count: 1,
+                });
             }
+            continue;
+        }
+        match item.outcome {
+            None if item.history => result.history += 1,
+            None => result.accepted += 1,
             Some(outcome) => {
                 result.rejected += 1;
                 result.outcomes.push(outcome);

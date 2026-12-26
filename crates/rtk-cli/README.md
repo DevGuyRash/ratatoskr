@@ -247,6 +247,8 @@ rtk bundle import --file scans/sequence-000002-part-*.txt
 
 For binary QR parts use the same patterns with `.rtk` in the export directory. The CLI does not operate a camera.
 
+The import report separates accepted, history and rejected items. A `bundle-stale` or `offline-stale` warning applies to the file even when no individual message failed. Each `waiting` entry gives the space, first missing sequence position and number of items kept behind it at import. A repeated file reports the original disposition of retained items. Supply the missing prefix or reconnect for erasure evidence. If any items were rejected with `dependency-missing` because the receiver could not keep them, import that file again after filling the gap.
+
 For ordinary bundle files run `rtk bundle import --file trip/*.rtk` on the receiving endpoint. It verifies the manifest, reports each refusal and resumes from durable progress on a repeated import. A connected endpoint can carry the original device's signed sends to its sequencer. An offline importer can retry those items after reconnecting. A legacy outbound item without a signature covering the entire send is refused. The original `--args` interface still accepts staged transfer IDs for import and returns them for export without `--output-dir`.
 
 ## Invitations to a group space

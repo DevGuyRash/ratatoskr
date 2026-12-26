@@ -490,11 +490,12 @@
         "outcomes": [
           "bundle-stale"
         ],
-        "rejected": 1
+        "rejected": 1,
+        "waiting": []
       },
       "status": "completed"
     },
-    "schema": "cli.json.bundle.import/4"
+    "schema": "cli.json.bundle.import/5"
   },
   "burn": {
     "operation": "burn",
