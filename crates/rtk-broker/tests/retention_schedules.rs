@@ -1075,7 +1075,7 @@ async fn overlap(env: Env, case: Overlap) {
             let primary = SqlitePrimaryStore::open(env.path("primary.db")).unwrap();
             let authority = SqliteJournalStore::open(env.path("authority.db")).unwrap();
             let evidence = SqliteJournalStore::open(env.path("evidence.db")).unwrap();
-            race(&env, primary, authority, evidence, case).await;
+            Box::pin(race(&env, primary, authority, evidence, case)).await;
         }
         Backend::Postgres => {
             let pg = env.pg.as_ref().unwrap();
@@ -1090,7 +1090,7 @@ async fn overlap(env: Env, case: Overlap) {
                 rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&pg.evidence, 8), &primary)
                     .await
                     .unwrap();
-            race(&env, primary, authority, evidence, case).await;
+            Box::pin(race(&env, primary, authority, evidence, case)).await;
         }
     }
 }

@@ -479,7 +479,7 @@ async fn pending_decision(env: Env) {
     let subscribe = reader.frame(&rtk_proto::SessionResume {
         cursors: vec![rtk_proto::Cursor {
             space: other,
-            after: rtk_types::Seq(0),
+            after: rtk_types::Seq(archived.annotation.statement.seq.0 - 1),
         }],
     });
     let following = reader.send_frames(vec![subscribe]).await[0];
