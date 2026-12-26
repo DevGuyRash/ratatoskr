@@ -278,6 +278,19 @@ impl RequestTimeline {
         }
     }
 
+    /// Lookup in a timeline received through a confirmed epoch handoff.
+    pub fn transition_at(&self, digest: HeaderDigest) -> Option<Timestamp> {
+        [
+            self.operational,
+            self.accepted,
+            self.disputed,
+            self.resolved,
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|(header, at)| (header == digest).then_some(at))
+    }
+
     /// The closure that fires `trigger`, once `now` has reached it. A lapse has no statement of
     /// its own: it follows from the operational close and the time that passed.
     pub fn closure(
@@ -297,7 +310,11 @@ impl RequestTimeline {
         let dispute = trigger == BurnTrigger::OnDisputeClose;
         let later = [self.accepted, self.disputed, self.resolved];
         Ok(Some(RequestClosure {
-            linked_close: self.linked_close,
+            authenticated: self
+                .linked_close
+                .map(|digest| (digest, operational_closed_at))
+                .into_iter()
+                .collect(),
             request,
             transitions: std::iter::once(operational)
                 .chain(

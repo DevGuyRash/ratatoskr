@@ -90,6 +90,7 @@ pub(crate) fn install(tx: &Tx<'_>, space: SpaceId, snapshot: &Snapshot) -> Resul
         tx.put(PARTIES, &key, &pending.parties)?;
         tx.put(REMAINING, &key, &pending.remaining)?;
         tx.put(TIMELINE, &key, &pending.timeline)?;
+        tx.put(ADMITTED, &key, &pending.timeline)?;
     }
     Ok(())
 }
@@ -104,6 +105,7 @@ fn child(tx: &Tx<'_>, space: SpaceId, parent: RequestId, id: RequestId) -> Resul
     tx.put(CHILD, &key, &id)
 }
 
+const ADMITTED: &str = "admission-request-timeline";
 const TIMELINE: &str = "request-timeline";
 const STATEMENT: &str = "request-close-statement";
 const REMAINING: &str = "request-remaining-workers";
@@ -515,7 +517,7 @@ pub(crate) fn closure(
         if !classes.triggers().contains(&trigger) {
             continue;
         }
-        let Some(closure) = timeline.closure(request, trigger, tombstone.time)? else {
+        let Some(mut closure) = timeline.closure(request, trigger, tombstone.time)? else {
             continue;
         };
         if closure.authorization() != tombstone.burn_authorization
@@ -523,9 +525,16 @@ pub(crate) fn closure(
         {
             continue;
         }
+        // Only the independently confirmed snapshot can stand for a transition
+        // from before this membership. A tombstone never fills its own gaps.
+        let admitted =
+            tx.get::<RequestTimeline>(ADMITTED, &crate::request::key(header.space, request))?;
         let mut statements = Vec::new();
         for digest in &closure.transitions {
-            if closure.linked_close == Some(*digest) {
+            if let Some(at) = admitted.and_then(|timeline| timeline.transition_at(*digest)) {
+                closure.authenticated.insert(*digest, at);
+            }
+            if closure.authenticated.contains_key(digest) {
                 continue;
             }
             let Some(seq) =

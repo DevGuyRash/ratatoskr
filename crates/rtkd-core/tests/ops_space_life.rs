@@ -912,16 +912,7 @@ async fn appointed_resolution_burns_the_broker_copy() {
     let request = life.ask(198, None).await;
     let owner = life.f.members[0].endpoint();
     let party = life.f.members[1].endpoint();
-    life.answer(request, b"finished").await;
-    let evidence = life
-        .about(
-            0,
-            request,
-            "check this",
-            Some(BurnTrigger::OnDisputeClose),
-            None,
-        )
-        .await;
+    let completion = life.answer(request, b"finished").await;
     let appointment = owner
         .coordinate(
             space,
@@ -938,6 +929,19 @@ async fn appointed_resolution_burns_the_broker_copy() {
         .await
         .unwrap();
     life.accepted(1, dispute).await;
+    life.admit_newcomer().await;
+    let late = life.f.members[2].endpoint();
+    assert!(late.history_entry(completion).await.unwrap().is_none());
+    let evidence = life
+        .about(
+            0,
+            request,
+            "check this",
+            Some(BurnTrigger::OnDisputeClose),
+            None,
+        )
+        .await;
+    until(async || life.read(2, evidence).await.is_ok()).await;
     assert!(life.host(evidence).await.is_some());
     let resolution = party
         .dispute_request(space, request, "checked", true)
@@ -945,7 +949,8 @@ async fn appointed_resolution_burns_the_broker_copy() {
         .unwrap();
     life.accepted(1, resolution).await;
     until(async || life.host(evidence).await.is_none()).await;
-    for member in 0..2 {
+    until(async || !late.message_tombstones(evidence).await.unwrap().is_empty()).await;
+    for member in 0..3 {
         life.gone(member, evidence).await;
     }
     life.close().await;

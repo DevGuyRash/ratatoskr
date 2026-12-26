@@ -289,7 +289,7 @@ pub fn event_facts(trigger: BurnTrigger) -> rtk_retention::policy::TriggerFacts 
             let accept_a = annotation(&accept, Seq(3), time(2), &f.broker);
             let dispute = trigger == BurnTrigger::OnDisputeClose;
             let state = RequestClosure {
-                linked_close: None,
+                authenticated: Default::default(),
                 request: f.header.statement.request_id,
                 transitions: vec![close.digest().unwrap()],
                 acceptance_or_lapse: dispute.then(|| accept.digest().unwrap()),

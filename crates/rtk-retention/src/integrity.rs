@@ -37,11 +37,12 @@ pub(crate) fn verify_sender<'a>(
 
 /// Lifecycle decision supplied by the request driver, not deserializable client evidence.
 /// That driver owns acceptance/lapse, authorization, disputes and resolution. This verifier
-/// additionally checks every referenced signed header and its sequencer timestamp.
+/// additionally checks the signed headers sequenced during this membership.
 #[derive(Clone, Debug)]
 pub struct RequestClosure {
-    /// Digest of a verified force-close notice or authenticated ancestor cancellation (§14.4).
-    pub linked_close: Option<HeaderDigest>,
+    /// Transitions authenticated by the driver from the confirmed admission
+    /// state, a verified force-close notice or a signed ancestor cancellation.
+    pub authenticated: BTreeMap<HeaderDigest, Timestamp>,
     pub request: RequestId,
     pub transitions: Vec<HeaderDigest>,
     pub acceptance_or_lapse: Option<HeaderDigest>,
@@ -408,13 +409,10 @@ fn verify_authorization(
             let mut operational = false;
             for digest in transitions {
                 require(unique.insert(*digest), "duplicate transition")?;
-                if close.linked_close == Some(*digest) {
-                    require(
-                        transitions.first() == Some(digest)
-                            && close.operational_closed_at <= closed_at,
-                        "linked closure binding",
-                    )?;
-                    operational = true;
+                if let Some(at) = close.authenticated.get(digest) {
+                    require(*at <= closed_at, "future request transition")?;
+                    operational |=
+                        transitions.first() == Some(digest) && *at == close.operational_closed_at;
                     continue;
                 }
                 let m = verify_state_message(*digest, h.space, &state_index, c)?;
@@ -447,9 +445,8 @@ fn verify_authorization(
                 let digest =
                     acceptance_or_lapse.ok_or(Error::Contradicted("missing acceptance/lapse"))?;
                 let end = window_end.ok_or(Error::Contradicted("missing dispute window"))?;
-                let at = if close.linked_close == Some(digest) {
-                    require(transitions.first() == Some(&digest), "unbound lapse")?;
-                    close.operational_closed_at
+                let at = if let Some(at) = close.authenticated.get(&digest) {
+                    *at
                 } else {
                     let record = verify_state_message(digest, h.space, &state_index, c)?;
                     require(
