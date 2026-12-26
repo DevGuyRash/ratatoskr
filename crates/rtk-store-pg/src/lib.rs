@@ -5,7 +5,10 @@
 //! plus generation CAS and a unique `(scope, position)` and `(scope, dedup_key)` constraint.
 #![forbid(unsafe_code)]
 
+mod pooled;
+
 use deadpool_postgres::Pool;
+use pooled::Pooled;
 use rtk_proto::{BrokerId, DedupKey, EntryHash, JournalEntry, JournalHead, Scope};
 pub use rtk_store::Durability;
 use rtk_store::{
@@ -18,10 +21,10 @@ use tokio_postgres::Row;
 
 // Guard owns the client before BEGIN is polled. Cancellation or any error discards the
 // session rather than returning an open/aborted transaction to the pool.
-struct TransactionClient(Option<deadpool_postgres::Client>);
+struct TransactionClient(Option<Pooled>);
 
 impl TransactionClient {
-    async fn begin(client: deadpool_postgres::Client) -> StoreResult<Self> {
+    async fn begin(client: Pooled) -> StoreResult<Self> {
         let guard = Self(Some(client));
         guard
             .batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
@@ -94,7 +97,7 @@ impl TransactionClient {
 }
 
 impl std::ops::Deref for TransactionClient {
-    type Target = deadpool_postgres::Client;
+    type Target = Pooled;
     fn deref(&self) -> &Self::Target {
         self.0
             .as_ref()
@@ -105,7 +108,7 @@ impl std::ops::Deref for TransactionClient {
 impl Drop for TransactionClient {
     fn drop(&mut self) {
         if let Some(client) = self.0.take() {
-            drop(deadpool_postgres::Client::take(client));
+            client.discard();
         }
     }
 }
@@ -260,7 +263,7 @@ impl PostgresPrimaryStore {
         Ok(())
     }
 
-    async fn has_layout(client: &deadpool_postgres::Client) -> StoreResult<bool> {
+    async fn has_layout(client: &Pooled) -> StoreResult<bool> {
         let tables = client.query_one(
             "SELECT to_regclass('rtk_primary_layout') IS NOT NULL, to_regclass('space_log') IS NOT NULL", &[]
         ).await.map_err(pg_error)?;
@@ -284,7 +287,7 @@ impl PostgresPrimaryStore {
         Ok(true)
     }
 
-    async fn migrate(client: deadpool_postgres::Client) -> StoreResult<Durability> {
+    async fn migrate(client: Pooled) -> StoreResult<Durability> {
         let client = TransactionClient::begin(client).await?;
         client
             .batch_execute("SELECT pg_advisory_xact_lock(hashtext('rtk-store-pg-schema'))")
@@ -337,7 +340,7 @@ impl PostgresPrimaryStore {
         Ok(durability)
     }
 
-    async fn client(&self) -> StoreResult<deadpool_postgres::Client> {
+    async fn client(&self) -> StoreResult<Pooled> {
         checked_client(&self.pool).await
     }
 }
@@ -345,7 +348,7 @@ impl PostgresPrimaryStore {
 // A disconnected standby without a physical slot disappears from pg_stat_replication.
 // Remember positive observations across pool changes and broker restarts. A fresh
 // PostgreSQL installation enables WAL senders even when it has never replicated.
-async fn read_primary(client: &deadpool_postgres::Client) -> StoreResult<(Durability, bool)> {
+async fn read_primary(client: &Pooled) -> StoreResult<(Durability, bool)> {
     let row = client
         .query_one(
             "SELECT current_setting('server_version_num'), current_setting('synchronous_commit'),
@@ -368,7 +371,7 @@ async fn read_primary(client: &deadpool_postgres::Client) -> StoreResult<(Durabi
     Ok((durability, replicated && !seen))
 }
 
-async fn remember_replication(client: &deadpool_postgres::Client) -> StoreResult<()> {
+async fn remember_replication(client: &Pooled) -> StoreResult<()> {
     client
         .execute(
             "UPDATE restore_gate SET replication_seen=true WHERE id=1 AND NOT replication_seen",
@@ -379,7 +382,7 @@ async fn remember_replication(client: &deadpool_postgres::Client) -> StoreResult
     Ok(())
 }
 
-async fn observe_primary(client: &deadpool_postgres::Client) -> StoreResult<Durability> {
+async fn observe_primary(client: &Pooled) -> StoreResult<Durability> {
     let (durability, newly_replicated) = read_primary(client).await?;
     if newly_replicated {
         remember_replication(client).await?;
@@ -866,7 +869,7 @@ impl PostgresJournalStore {
         client.batch_execute("CREATE TABLE IF NOT EXISTS journal_heads(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,holder_id BYTEA); CREATE TABLE IF NOT EXISTS journal_entries(scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,prev_hash BYTEA NOT NULL,dedup_key BYTEA NOT NULL,body BYTEA NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key));").await.map_err(journal_error)?;
         client.commit().await.map_err(journal_failure)
     }
-    async fn client(&self) -> StoreResult<deadpool_postgres::Client> {
+    async fn client(&self) -> StoreResult<Pooled> {
         let client = checked_client(&self.pool).await.map_err(journal_failure)?;
         if matches!(self.qualification, Qualification::Independent { .. })
             && topology(&client)
@@ -1076,7 +1079,7 @@ pub struct PgApplyTxn {
     head: JournalHead,
 }
 async fn journal_values(
-    client: &deadpool_postgres::Client,
+    client: &Pooled,
     kind: JournalKind,
     scope: Scope,
     keys: &[DedupKey],
@@ -1646,11 +1649,11 @@ fn u64_i64(value: u64, field: &str) -> StoreResult<i64> {
         .map_err(|_| StoreError::Invalid(format!("{field} exceeds PostgreSQL range")))
 }
 
-async fn checked_client(pool: &Pool) -> StoreResult<deadpool_postgres::Client> {
-    let client = pool.get().await.map_err(pg_error)?;
+async fn checked_client(pool: &Pool) -> StoreResult<Pooled> {
+    let client = Pooled::get(pool).await.map_err(pg_error)?;
     let row=client.query_one("SELECT inet_client_addr() IS NULL, COALESCE((SELECT version FROM pg_stat_ssl WHERE pid=pg_backend_pid()), '')", &[]).await.map_err(pg_error)?;
     if !row.get::<_, bool>(0) && row.get::<_, String>(1) != "TLSv1.3" {
-        drop(deadpool_postgres::Client::take(client));
+        client.discard();
         return Err(StoreError::Invalid(
             "PostgreSQL TCP requires TLS 1.3".into(),
         ));
@@ -1663,7 +1666,7 @@ async fn checked_client(pool: &Pool) -> StoreResult<deadpool_postgres::Client> {
         .map_err(pg_error)?;
     Ok(client)
 }
-async fn topology(client: &deadpool_postgres::Client) -> StoreResult<Topology> {
+async fn topology(client: &Pooled) -> StoreResult<Topology> {
     let row=client.query_one("SELECT current_setting('server_version_num'),current_setting('synchronous_commit'),current_setting('synchronous_standby_names')", &[]).await.map_err(pg_error)?;
     parse_topology(&row)
 }
@@ -1685,7 +1688,7 @@ fn parse_topology(row: &Row) -> StoreResult<Topology> {
         synchronous_standby_names: row.get(2),
     })
 }
-async fn cluster_id(client: &deadpool_postgres::Client) -> StoreResult<String> {
+async fn cluster_id(client: &Pooled) -> StoreResult<String> {
     Ok(client
         .query_one(
             "SELECT system_identifier::text FROM pg_control_system()",
