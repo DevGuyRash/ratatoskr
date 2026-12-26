@@ -2580,6 +2580,7 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_PUT) => {
             let put: crate::blob::BlobPut = frame.open()?;
             member_of(shared, &caller, put.space).await?;
+            let _mutation = shared.blobs.mutation(&put.blob).await;
             shared
                 .blobs
                 .put(caller.device, &put, shared.limits.max_blob_chunks)
@@ -2595,11 +2596,18 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_SEAL) => {
             let seal: crate::blob::BlobSeal = frame.open()?;
             member_of(shared, &caller, seal.space).await?;
+            let _mutation = shared.blobs.mutation(&seal.blob).await;
             shared
                 .blobs
                 .seal(caller.device, &seal, shared.limits.max_blob_chunks)
                 .await?;
-            crate::blob::remember(&shared.journals.primary, &seal).await?;
+            crate::blob::record(
+                &shared.journals.primary,
+                seal.space,
+                seal.blob,
+                Some(seal.chunks),
+            )
+            .await?;
             Ok(vec![Frame::wrap(
                 0,
                 &wire::Accepted {
@@ -2617,7 +2625,14 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_EXPIRE) => {
             let expire: crate::blob::BlobExpire = frame.open()?;
             member_of(shared, &caller, expire.space).await?;
+            let _mutation = shared.blobs.mutation(&expire.blob).await;
             shared.blobs.expire(caller.device, &expire).await?;
+            if expire.until <= shared.now() {
+                shared
+                    .blobs
+                    .delete(&shared.journals.primary, expire.space, &expire.blob)
+                    .await?;
+            }
             Ok(vec![Frame::wrap(
                 0,
                 &wire::Accepted {
@@ -2629,6 +2644,7 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_DELETE) => {
             let delete: crate::blob::BlobDelete = frame.open()?;
             let rights = member_of(shared, &caller, delete.space).await?;
+            let _mutation = shared.blobs.mutation(&delete.blob).await;
             let owner = shared.blobs.owner_of(delete.space, &delete.blob).await?;
             if owner.is_none() {
                 return Err(BrokerError::not_found());
@@ -2638,7 +2654,10 @@ where
             {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
-            shared.blobs.delete(delete.space, &delete.blob).await?;
+            shared
+                .blobs
+                .delete(&shared.journals.primary, delete.space, &delete.blob)
+                .await?;
             Ok(vec![Frame::wrap(
                 0,
                 &wire::Accepted {

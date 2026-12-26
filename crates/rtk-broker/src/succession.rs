@@ -303,7 +303,7 @@ async fn source<T: ApplyTxn>(tx: &mut T) -> BrokerResult<Source> {
         .await?
         .map(|bytes| decode(&bytes))
         .transpose()?
-        .unwrap_or_default();
+        .ok_or(BrokerError::Failed("missing attachment inventory"))?;
     Ok(Source {
         blobs,
         policy,
@@ -562,7 +562,21 @@ where
         if pending.is_some() || request.is_some() || current.is_some() {
             check_companions(journals, space).await?;
             restricted = Some(space);
-            audit.past = files(journals, space).await?.past.into();
+            let history = files(journals, space).await?;
+            if pending.is_none() && current.is_some() {
+                if history.current.as_ref().map(BrokerId::from_key) != owner
+                    || history.past.is_empty()
+                {
+                    return Err(fenced());
+                }
+                let bytes = journals
+                    .primary
+                    .read_register(space, crate::blob::inventory_key())
+                    .await?
+                    .ok_or(BrokerError::Failed("missing attachment inventory"))?;
+                verify_blobs(blobs, space, &decode(&bytes)?).await?;
+            }
+            audit.past = history.past.into();
         }
         if let Some(pending) = pending {
             if request.is_some_and(|r| r.statement != pending.statement) {
@@ -673,7 +687,7 @@ where
             .await?
             .map(|bytes| decode::<crate::blob::Inventory>(&bytes))
             .transpose()?
-            .unwrap_or_default();
+            .ok_or_else(fenced)?;
         if inventory != source.blobs {
             return Err(fenced());
         }
@@ -746,6 +760,16 @@ async fn files<P: JournalApplier, J>(
         .transpose()?
         .unwrap_or_default())
 }
+async fn verify_blobs(
+    blobs: &crate::blob::BlobStore,
+    space: SpaceId,
+    inventory: &crate::blob::Inventory,
+) -> BrokerResult<()> {
+    blobs
+        .check_space(space, inventory)
+        .await
+        .map_err(|_| BrokerError::Failed("missing or damaged sealed attachment"))
+}
 async fn check_files<P, J>(
     journals: &Journals<P, J>,
     space: SpaceId,
@@ -754,10 +778,7 @@ async fn check_files<P, J>(
     audit: &mut crate::audit::AuditStore,
     blobs: &crate::blob::BlobStore,
 ) -> BrokerResult<()> {
-    blobs
-        .check_space(space, &source.blobs)
-        .await
-        .map_err(|_| BrokerError::Failed("missing or damaged sealed attachment"))?;
+    verify_blobs(blobs, space, &source.blobs).await?;
     let key = history
         .current
         .unwrap_or(source.policy.succession.as_ref().ok_or_else(denied)?.origin);

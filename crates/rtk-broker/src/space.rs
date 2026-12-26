@@ -1879,6 +1879,16 @@ where
             },
         };
         if roster.members.is_empty() {
+            // Only the original creation can attest that no attachment has
+            // ever been sealed. An old space cannot infer this from a listing.
+            if matches!(policy.lock, rtk_identity::MembershipLock::Pair { .. }) {
+                txn.put(
+                    StateTable::Registers,
+                    crate::blob::inventory_key(),
+                    encode(&crate::blob::Inventory::new())?,
+                )
+                .await?;
+            }
             roster.members.insert(
                 caller.device,
                 RosterEntry {

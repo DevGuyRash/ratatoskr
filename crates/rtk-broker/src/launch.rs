@@ -272,7 +272,7 @@ async fn launch_with(
     }
     launched.copied = copied;
     launched.held = Some(held);
-    Ok(launched)
+    Ok(*launched)
 }
 
 fn unusable(error: std::io::Error) -> BrokerError {
@@ -357,20 +357,13 @@ enum Job {
     Install(crate::succession::Appointment),
 }
 enum Opened {
-    Service(Launched),
+    Service(Box<Launched>),
     Offer(Box<rtk_proto::Signed<crate::succession::Proposal>>),
     Installed,
 }
 
 async fn offline(config: &BrokerConfig, job: Job) -> BrokerResult<Opened> {
-    if config.state.successor.is_none()
-        || !matches!(config.lease, LeaseConfig::Single)
-        || config.state.embedded
-        || config.federation.is_some()
-        || config.journal.witnessing.is_some()
-        || config.journal.witnessed_heads.is_some()
-        || matches!(config.journal.targets()?, JournalTargets::ObjectStore(_))
-    {
+    if config.state.successor.is_none() {
         return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
     }
     let _held = hold(&config.state.dir).await?;
@@ -407,6 +400,20 @@ pub async fn take_over(
 }
 
 async fn launch_stores(config: &BrokerConfig, restored: bool, job: Job) -> BrokerResult<Opened> {
+    // Fail before any transfer, including settings that would otherwise
+    // prevent the configured successor from starting after installation.
+    if config.state.successor.is_some()
+        && (!config.state.bootstrap_kt.is_empty()
+            || config.lease != LeaseConfig::Single
+            || config.state.embedded
+            || config.federation.is_some()
+            || config.journal.witnessing.is_some()
+            || config.journal.witnessed_heads.is_some()
+            || config.operator.inclusion.is_some()
+            || matches!(config.journal.targets()?, JournalTargets::ObjectStore(_)))
+    {
+        return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
+    }
     if matches!(
         &job,
         Job::Serve {
@@ -629,7 +636,7 @@ where
             config, primary, authority, evidence, postgres, restored, enrollment, metadata,
         )
         .await
-        .map(Opened::Service);
+        .map(|running| Opened::Service(Box::new(running)));
     }
     let keys = BrokerKeys::load_or_create(&config.signing_directory(), KT_KEY_NAME)?;
     let file = config.state.dir.join("audit.db");
@@ -948,15 +955,6 @@ where
         Some(path) => broker.journal_witnessing(witnessing(&config.state_path(path))?),
         None => broker,
     };
-    if config.state.successor.is_some()
-        && (!entries.is_empty()
-            || config.federation.is_some()
-            || config.lease != LeaseConfig::Single
-            || config.journal.witnessing.is_some()
-            || config.journal.witnessed_heads.is_some())
-    {
-        return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
-    }
     let broker = broker.start().await?;
     let bootstrap = async {
         if !entries.is_empty() && !broker.restore_report().kt_complete {

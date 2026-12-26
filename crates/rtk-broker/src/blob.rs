@@ -114,6 +114,7 @@ frame_body!(BlobExpire, ops::BLOB_EXPIRE);
 /// Chunk files under a directory.
 pub(crate) struct BlobStore {
     dir: PathBuf,
+    mutations: [tokio::sync::Mutex<()>; 64],
 }
 
 const OWNER: &str = "owner";
@@ -185,7 +186,11 @@ where
             () = shared.cancel.cancelled() => return,
             _ = interval.tick() => {}
         }
-        if let Err(error) = shared.blobs.sweep(shared.now()).await {
+        if let Err(error) = shared
+            .blobs
+            .sweep(&shared.journals.primary, shared.now(), shared.appointed)
+            .await
+        {
             tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "ended blobs not deleted");
         }
     }
@@ -193,7 +198,18 @@ where
 
 impl BlobStore {
     pub(crate) fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            mutations: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+        }
+    }
+
+    // Serialize an owner's check, inventory update and file changes with the
+    // sweeper, without holding a database transaction over chunk I/O.
+    pub(crate) async fn mutation(&self, blob: &BlobName) -> tokio::sync::MutexGuard<'_, ()> {
+        self.mutations[usize::from(blob[0]) % self.mutations.len()]
+            .lock()
+            .await
     }
 
     fn path(&self, space: SpaceId, blob: &BlobName) -> PathBuf {
@@ -347,20 +363,48 @@ impl BlobStore {
         write_atomic(&blob.join(UNTIL), &until).await
     }
 
-    /// Delete the blobs that have ended, in every space.
-    pub(crate) async fn sweep(&self, now: Timestamp) -> BrokerResult<()> {
-        for space in entries(&self.dir).await? {
-            for blob in entries(&space).await? {
-                if ended(&blob, now).await? {
-                    tokio::fs::remove_dir_all(blob).await.map_err(io)?;
+    async fn sweep<P: rtk_store::JournalApplier>(
+        &self,
+        primary: &P,
+        now: Timestamp,
+        appointed: Option<SpaceId>,
+    ) -> BrokerResult<()> {
+        fn name<const N: usize>(path: &Path) -> Option<[u8; N]> {
+            data_encoding::HEXLOWER
+                .decode(path.file_name()?.to_str()?.as_bytes())
+                .ok()?
+                .try_into()
+                .ok()
+        }
+        for dir in entries(&self.dir).await? {
+            let Some(space) = name(&dir).map(SpaceId::from_bytes) else {
+                continue;
+            };
+            if appointed.is_some_and(|id| id != space) {
+                continue;
+            }
+            for path in entries(&dir).await? {
+                let Some(blob) = name(&path) else { continue };
+                let _guard = self.mutation(&blob).await;
+                if ended(&path, now).await? {
+                    self.delete(primary, space, &blob).await?;
                 }
             }
         }
         Ok(())
     }
 
-    /// Delete a blob's chunks.
-    pub(crate) async fn delete(&self, space: SpaceId, blob: &BlobName) -> BrokerResult<()> {
+    /// Only after owner/burn authorization or an elapsed expiry. First make
+    /// the end durable and visible to readers. A crash leaves the sweep a
+    /// retryable job even if we already retired the inventory entry.
+    pub(crate) async fn delete<P: rtk_store::JournalApplier>(
+        &self,
+        primary: &P,
+        space: SpaceId,
+        blob: &BlobName,
+    ) -> BrokerResult<()> {
+        write_atomic(&self.path(space, blob).join(UNTIL), &0u64.to_be_bytes()).await?;
+        record(primary, space, *blob, None).await?;
         match tokio::fs::remove_dir_all(self.path(space, blob)).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -377,18 +421,16 @@ pub(crate) fn inventory_key() -> rtk_proto::DedupKey {
 }
 
 /// Keep an independent list of the ciphertexts that a replacement must find.
-/// A missing blob, including one deliberately expired, needs reconciliation.
-pub(crate) async fn remember<P: rtk_store::JournalApplier>(
+/// An absent directory on its own is never evidence of a rightful end.
+pub(crate) async fn record<P: rtk_store::JournalApplier>(
     primary: &P,
-    seal: &BlobSeal,
+    space: SpaceId,
+    blob: BlobName,
+    chunks: Option<u32>,
 ) -> BrokerResult<()> {
     use rtk_store::{ApplyTxn, JournalKind, StateTable};
     let mut tx = primary
-        .begin_apply(
-            JournalKind::Authority,
-            rtk_proto::Scope::Space(seal.space),
-            None,
-        )
+        .begin_apply(JournalKind::Authority, rtk_proto::Scope::Space(space), None)
         .await?;
     if tx
         .get_sequenced(StateTable::Registers, rtk_store::pending_transfer())
@@ -398,13 +440,16 @@ pub(crate) async fn remember<P: rtk_store::JournalApplier>(
         return Err(BrokerError::refused(Outcome::Fenced));
     }
     let key = inventory_key();
-    let mut index = tx
-        .get_sequenced(StateTable::Registers, key)
-        .await?
-        .map(|bytes| crate::wire::decode::<Inventory>(&bytes))
-        .transpose()?
-        .unwrap_or_default();
-    index.insert(seal.blob, seal.chunks);
+    let Some(bytes) = tx.get_sequenced(StateTable::Registers, key).await? else {
+        // Other space kinds and pre-inventory spaces have no such contract.
+        return Ok(());
+    };
+    let mut index: Inventory = crate::wire::decode(&bytes)?;
+    if let Some(chunks) = chunks {
+        index.insert(blob, chunks);
+    } else {
+        index.remove(&blob);
+    }
     tx.put_sequenced(StateTable::Registers, key, crate::wire::encode(&index)?)
         .await?;
     tx.commit().await?;

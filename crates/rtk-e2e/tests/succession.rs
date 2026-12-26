@@ -3,6 +3,8 @@
 #![cfg(unix)]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[path = "../../rtk-broker/tests/support/live_links.rs"]
+mod live_links;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
 
@@ -12,7 +14,7 @@ use std::sync::Arc;
 use common::{Backend, Env, Start, Stores};
 use rtk_broker::succession::{Appointment, Proposal, propose};
 use rtk_broker::{Broker, BrokerBuilder, BrokerKeys, Leases};
-use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+use rtk_crypto::{KeyClass, KeyStore, SeededRng, SigningKey};
 use rtk_env::failpoints::{self, Action};
 use rtk_proto::{CeremonyChannel, CeremonyDecision, Scope};
 use rtk_sdk::{BrokerClient, SdkError, SpaceKind};
@@ -377,6 +379,86 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         .publish_managed_policy(&a.client, space)
         .await
         .unwrap();
+    // A previously authorized drop box. Direct chat does not confer a
+    // general right to create links, so use the signed broker fixture.
+    let identity = owner.identity().await.unwrap();
+    let voter = common::Identity {
+        principal: a.member.principal,
+        device: a.member.device,
+        key: a
+            .member
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+        certificate: identity.certificate,
+        credential: identity.credential,
+    };
+    let (creation, declaration, _) =
+        live_links::make_box(evidence, space, &voter, first.broker_id(), false).await;
+    let link = declaration.link;
+    a.client
+        .domain_request(
+            rtk_links::endpoint::capability(rtk_links::LinkLevel::L1)
+                .parse()
+                .unwrap(),
+            rtk_links::endpoint::CREATE.into(),
+            creation.statement,
+        )
+        .await
+        .unwrap();
+    assert!(
+        a.client
+            .link_inventory(space)
+            .await
+            .unwrap()
+            .contains_key(&link)
+    );
+    // Two authorized ends survive the restart. Neither is evidence of data loss.
+    for expire in [true, false] {
+        let attachment = owner
+            .prepare_attachment(
+                space,
+                std::io::Cursor::new(vec![u8::from(expire); 16]),
+                "temporary.bin".into(),
+                "application/octet-stream".into(),
+                4096,
+                &a.client,
+            )
+            .await
+            .unwrap();
+        let blob = attachment.info().ciphertext_hash;
+        let _: rtk_broker::wire::Accepted = if expire {
+            a.client
+                .request(
+                    &rtk_broker::blob::BlobExpire {
+                        space,
+                        blob,
+                        until: pki.now(),
+                    },
+                    sdk::WAIT,
+                )
+                .await
+                .unwrap()
+        } else {
+            a.client
+                .request(&rtk_broker::blob::BlobDelete { space, blob }, sdk::WAIT)
+                .await
+                .unwrap()
+        };
+        let gone: rtk_sdk::Result<rtk_broker::blob::BlobChunk> = a
+            .client
+            .request(
+                &rtk_broker::blob::BlobGet {
+                    space,
+                    blob,
+                    index: 0,
+                },
+                sdk::WAIT,
+            )
+            .await;
+        assert_eq!(gone.unwrap_err().outcome(), Outcome::NotFound);
+    }
     let file = owner
         .prepare_attachment(
             space,
@@ -648,6 +730,20 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
             .as_slice(),
         b"before the move"
     );
+    assert!(
+        b.client
+            .link_inventory(space)
+            .await
+            .unwrap()
+            .contains_key(&link)
+    );
+    let listed = a
+        .client
+        .link_list(space, None, 32, "https://localhost".into())
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].declaration.link, link);
     // Control requests about other spaces cannot use this connection.
     let outside = SpaceId::from_bytes([188; 16]);
     let refused: rtk_sdk::Result<rtk_proto::CursorEnd> = a
@@ -747,6 +843,14 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     assert_eq!(last, Seq(again.0 + 1));
     a.sees(space, last, &["one", "two", "three", "four", "five", "six"])
         .await;
+    a.client.revoke_link(space, link).await.unwrap();
+    assert!(
+        !b.client
+            .link_inventory(space)
+            .await
+            .unwrap()
+            .contains_key(&link)
+    );
     a.client.close().await;
     b.client.close().await;
     third.shutdown().await;
