@@ -23,7 +23,10 @@ const LET_IN: &str = "member-device-let-in";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct LetIn {
-    /// Who committed it, and where. `None` where only [`Endpoint::note_let_in`] says so.
+    /// The device continues its chain across stays. Earlier positions do not
+    /// show it collected this Welcome.
+    heard_before: u64,
+    /// Who committed it, and where, if this endpoint saw the admission.
     committed: Option<(DeviceId, Seq)>,
     /// The attachment it was let in for.
     pub attachment: Option<RegistrationId>,
@@ -55,6 +58,7 @@ pub(crate) fn members_changed(
     for device in adds.iter().filter(|device| !removed(device)) {
         let let_in = LetIn {
             committed: Some((committer, seq)),
+            heard_before: crate::chain::load(tx, space, *device)?.map_or(0, |head| head.position),
             ..LetIn::default()
         };
         tx.put(LET_IN, &key(space, *device), &let_in)?;
@@ -68,6 +72,16 @@ pub(crate) fn joined(ctx: &Ctx<'_>, space: SpaceId, readmitted: bool) -> Result<
     let (tx, me) = (ctx.tx, ctx.inner.device);
     let own = if readmitted { of(tx, space, me)? } else { None };
     tx.delete_prefix(LET_IN, space.as_bytes())?;
+    // A checkpoint we received on joining can include earlier stays too.
+    for head in crate::chain::heads(tx, space)? {
+        if head.sender != me {
+            let entry = LetIn {
+                heard_before: head.position,
+                ..LetIn::default()
+            };
+            tx.put(LET_IN, &key(space, head.sender), &entry)?;
+        }
+    }
     own.map_or(Ok(()), |own| tx.put(LET_IN, &key(space, me), &own))
 }
 
@@ -104,6 +118,32 @@ pub(crate) fn is_person(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<
 }
 
 impl Endpoint {
+    /// Whether this device heard a current device of the bridge speak during
+    /// its present stay in the space (§17.6).
+    pub async fn heard_bridge_this_stay(
+        &self,
+        space: SpaceId,
+        bridge: PrincipalId,
+    ) -> Result<bool> {
+        self.run(move |ctx| {
+            for member in crate::space::shown_roster(ctx, space)? {
+                if member.principal != bridge {
+                    continue;
+                }
+                let before = of(ctx.tx, space, member.device)?
+                    .unwrap_or_default()
+                    .heard_before;
+                if crate::chain::load(ctx.tx, space, member.device)?
+                    .is_some_and(|head| head.position > before)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .await
+    }
+
     /// Remember that `registration` let the devices of `bridge` into `space`: said by the endpoint
     /// that admitted them for it, and by the bridge itself. What is known of a device already stays,
     /// and whom another device let in did not come in by this endpoint.

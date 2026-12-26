@@ -1379,6 +1379,13 @@ async fn attached_again() {
     let daemon = Daemon::start(&base).await;
     let (space, bridge) = (base.space, base.member.principal);
     let first = attached(&base, &daemon).await;
+    base.bridge.adopt().await.unwrap();
+    base.m.flush();
+    sdk::eventually(&base.bob.endpoint, || async {
+        let _ = base.bridge.adopt().await;
+        base.bob.endpoint.heard_from(space, bridge).await.unwrap() > 0
+    })
+    .await;
     let detached = detach(&daemon, first).await;
     assert_eq!(detached.still_member, None);
     held_by(&base.member, space, &[]).await;
@@ -1393,6 +1400,23 @@ async fn attached_again() {
     // Not announced yet at the others, and nobody takes it for the one that ended.
     base.alice.endpoint.remove_departed(&base.a).await.unwrap();
     assert!(is_member(&base.alice, space, bridge).await);
+    for human in [&base.bob, &base.carol] {
+        world::acknowledge_pending(human, space).await;
+    }
+    daemon.worker_pass().await;
+    held_by(&base.bob, space, &[view.registration]).await;
+    let state = tempfile::tempdir().unwrap();
+    let (client, at) = (base.b.clone(), state.path().to_owned());
+    let bobs = Daemon::start_in(&base, &base.bob, client, at, false, None).await;
+    for reader in [&daemon, &bobs] {
+        let list = completed(reader.call::<ops::BridgeList>(&page()).await);
+        let item = list
+            .items
+            .iter()
+            .find(|item| item.registration == view.registration)
+            .unwrap();
+        assert_eq!(item.state, Some(BridgeState::Admitting));
+    }
     assert!(base.bridge.serve_handoffs(space).await.unwrap().joined);
     assert!(!base.bridge.leave_where_ended(space).await.unwrap());
     for human in [&base.bob, &base.carol] {
@@ -1402,6 +1426,18 @@ async fn attached_again() {
     held_by(&base.bob, space, &[view.registration]).await;
     held_by(&base.member, space, &[view.registration]).await;
     assert!(!base.bridge.leave_where_ended(space).await.unwrap());
+    sdk_until(&base, || async {
+        base.bridge.adopt().await.unwrap();
+        let list = completed(bobs.call::<ops::BridgeList>(&page()).await);
+        list.items
+            .iter()
+            .any(|item| {
+                item.registration == view.registration && item.state == Some(BridgeState::Joined)
+            })
+            .then_some(())
+    })
+    .await;
+    bobs.close().await;
     daemon.close().await;
 }
 async fn detach(daemon: &Daemon, registration: RegistrationId) -> BridgeDetached {
