@@ -3,7 +3,7 @@
 use crate::{BrokerClient, Endpoint, Result, SdkError, WssConnector};
 use rtk_crypto::VerifyingKey;
 use rtk_env::Clock;
-use rtk_types::{HasOutcome, Outcome, PrincipalId, SpaceId};
+use rtk_types::{HasOutcome, Outcome, SpaceId};
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 pub use rtk_broker::wire::TrustAnchor;
@@ -411,7 +411,7 @@ pub(crate) fn initial_policy(
         .ok_or(Outcome::PolicyDenied)?
         .extend(crate::space::rights(&crate::space::LINK_RIGHTS));
     policy.lock = crate::space::admission_lock(&record.group);
-    let mut policy = policy.with_departures(&departures(ctx, record)?);
+    let mut policy = project_rights(ctx, record, &policy)?;
     // The initial notice precedes the first sealed admission-key distribution.
     // Publish a Listed card only after the current holders share its key (§13.9).
     if record.policy.policy.discoverability != rtk_types::Discoverability::Private {
@@ -430,12 +430,14 @@ pub(crate) fn initial_policy(
 /// (§11.3, §12.2): named roles, grants for the whole space and authority revisions, over exactly
 /// the rights the broker enforces from the header or orders commits by. An expired role or grant departs no more, so
 /// the projection is derived afresh each time it is published.
-pub(crate) fn departures(
+pub(crate) fn project_rights(
     ctx: &crate::endpoint::Ctx<'_>,
     record: &crate::space::SpaceRecord,
-) -> Result<BTreeMap<PrincipalId, rtk_broker::policy::Departure>> {
+    base: &rtk_broker::SpacePolicy,
+) -> Result<rtk_broker::SpacePolicy> {
     use rtk_broker::policy::{Departure, rights};
     let mut departures = BTreeMap::new();
+    let mut expires = BTreeMap::new();
     for principal in record.policy.rights.keys() {
         let expected = crate::space::expected_rights(&record.policy, *principal);
         let ceiling = crate::authority::wake_restriction(record, *principal, ctx.now);
@@ -464,7 +466,10 @@ pub(crate) fn departures(
                 && matches!(name, rights::BURN | rights::ADMIN | rights::SEND)
                 && let Some(end) = record.policy.runs_out(*principal, name, ctx.now)
             {
-                departure.ends.insert(name.to_owned(), end);
+                expires
+                    .entry(*principal)
+                    .or_insert_with(BTreeMap::new)
+                    .insert(rtk_policy::Right::new(name)?, end);
             }
             let by_default = names
                 .iter()
@@ -480,7 +485,9 @@ pub(crate) fn departures(
             departures.insert(*principal, departure);
         }
     }
-    Ok(departures)
+    let mut policy = base.with_departures(&departures);
+    policy.expires = expires;
+    Ok(policy)
 }
 
 impl Endpoint {
@@ -500,7 +507,7 @@ impl Endpoint {
                 else {
                     return Ok(None);
                 };
-                let mut policy = held.with_departures(&departures(ctx, &record)?);
+                let mut policy = project_rights(ctx, &record, &held)?;
                 let mine = held.rights_of(ctx.principal()?);
                 if policy == held
                     || !record.is_operational()

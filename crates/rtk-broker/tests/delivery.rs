@@ -16,6 +16,9 @@ use rtk_types::{DurationMs, Generation, MessageRef, Outcome, Seq};
 
 on_both! {
     ceiling_reports_survive_restart_and_distinguish_signed_observations => expiry_reports;
+    a_floor_in_force_before_publication_survives_restart => pending_floor;
+    sender_heads_recover_after_upgrade => sender_upgrade;
+    concurrent_preparations_share_one_sender_position => sender_position;
     member_transport_recovers_the_cursor_and_preserves_burn_and_epoch_order => member_transport;
     legacy_burn_pages_redact_delivery_history_without_rewriting_the_journal => legacy_burn_page;
     legal_holds_supersede_old_ceilings_and_replay_before_expiry => hold_before_automatic_expiry;
@@ -255,6 +258,95 @@ async fn a_local_actor_does_not_block_a_live_https_batch() {
     })
     .await
     .expect("the other space can publish before the burn finishes");
+    broker.stop().await;
+}
+
+async fn remove_sender_registers(env: &Env, space: rtk_types::SpaceId, id: &Identity) {
+    // A pre-upgrade store has the commit and burn notice but no chain registers.
+    for (label, suffix) in [
+        ("sender-head", id.device.as_bytes().as_slice()),
+        ("sender-heads-ready", &[]),
+    ] {
+        let mut bytes = Vec::new();
+        rtk_codec::write_bytes(&mut bytes, label.as_bytes());
+        rtk_codec::write_bytes(&mut bytes, suffix);
+        let params = [
+            SqlParam::Bytes(space.as_bytes().to_vec()),
+            SqlParam::Bytes(rtk_crypto::sha256(&bytes).to_vec()),
+        ];
+        assert_eq!(
+            env.query_count(
+                Db::Primary,
+                "SELECT count(*) FROM registers WHERE space_id=$1 AND key=$2",
+                &params
+            )
+            .await,
+            1
+        );
+        env.execute(
+            Db::Primary,
+            "DELETE FROM registers WHERE space_id=$1 AND key=$2",
+            &params,
+        )
+        .await;
+    }
+}
+
+async fn sender_upgrade(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut alice).await;
+    add_members(&mut alice, space, 0, &[&env.org.identity()]).await;
+    let sent = send_text(&mut alice, space, 1, b"temporary").await;
+    open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&id, space, &sent)).await).unwrap();
+    alice.close().await;
+    broker.stop().await;
+
+    remove_sender_registers(&env, space, &id).await;
+
+    let broker = env.start(Start::default()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &id).await;
+    send_text(&mut alice, space, 1, b"after upgrade").await;
+    send_text(&mut alice, space, 1, b"next position").await;
+    alice.close().await;
+    broker.stop().await;
+}
+
+async fn sender_position(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut alice).await;
+    let pending = message(&alice.id, space, 0, &Spec::text(), b"draft");
+    let member = env.org.identity();
+    let invite = commit(&alice.id, space, 0, Generation(1), &[&member], &[]);
+    let first = send_text(&mut alice, space, 0, b"first")
+        .await
+        .annotation
+        .statement
+        .seq
+        .0;
+    assert_eq!(
+        open_or_refusal::<SendAccepted>(&alice.call(&pending).await),
+        Err(Outcome::HeaderMismatch)
+    );
+    assert_eq!(
+        open_or_refusal::<SendAccepted>(&alice.call(&invite).await),
+        Err(Outcome::HeaderMismatch)
+    );
+    assert_eq!(
+        add_members(&mut alice, space, 0, &[&member]).await,
+        first + 1
+    );
+    assert_eq!(
+        send_text(&mut alice, space, 1, b"draft")
+            .await
+            .annotation
+            .statement
+            .seq,
+        Seq(first + 2)
+    );
+    alice.close().await;
     broker.stop().await;
 }
 
@@ -851,6 +943,39 @@ async fn who_burns(env: Env) {
     for client in [alice, bob, carol] {
         client.close().await;
     }
+    broker.stop().await;
+}
+
+async fn pending_floor(env: Env) {
+    let id = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut alice).await;
+    let sent = send_text(&mut alice, space, 0, b"retain").await;
+    let floor = DurationMs::from_hours(1);
+    let control = Spec {
+        kind: rtk_types::Kind::Control,
+        op_class: rtk_types::OpClass::Control,
+        claim: Some((
+            rtk_proto::StateChange::RaiseRetentionFloor(floor),
+            Generation(0),
+        )),
+        ..Spec::text()
+    };
+    let change = message(&id, space, 0, &control, b"policy");
+    open_or_refusal::<SendAccepted>(&alice.call(&change).await).unwrap();
+    alice.close().await;
+    broker.stop().await;
+
+    let broker = env.start(Start::default()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &id).await;
+    let request = burn_of(&id, space, &sent);
+    assert_eq!(
+        open_or_refusal::<AuthorityAck>(&alice.call(&request).await).unwrap_err(),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    send_text(&mut alice, space, 0, b"still live").await;
+    alice.close().await;
     broker.stop().await;
 }
 
@@ -2491,6 +2616,7 @@ async fn legacy_burn_page(env: Env) {
     .unwrap();
     owner.close().await;
     broker.stop().await;
+    remove_sender_registers(&env, space, &owner_id).await;
     let previous = env.journal_head(Db::Authority, event.scope()).await;
     let guessed_body = rtk_codec::to_vec(&LegacyRecord {
         event: event.clone(),
@@ -2695,6 +2821,10 @@ async fn legacy_burn_page(env: Env) {
             .tombstones
             .is_empty()
     );
+    // Only this old development layout lacks the signed header. It still
+    // serves the feed, but cannot safely resume a chain from a digest alone.
+    let next = message(&owner_id, space, 0, &Spec::text(), b"after legacy burn");
+    assert_eq!(refused(&owner.call(&next).await), Outcome::Failed);
     owner.close().await;
     broker.stop().await;
     assert_eq!(

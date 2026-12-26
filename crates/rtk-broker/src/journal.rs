@@ -1511,9 +1511,9 @@ pub(crate) struct SpaceState {
     /// ([`Self::stamp`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) last_at: Option<Timestamp>,
-    /// Latest sealed retention change not yet covered by a publication.
+    /// Higher floor ordered by a signed control, until its envelope is published (§8.3).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) pending_retention: Option<rtk_types::Seq>,
+    pub(crate) pending_floor: Option<(rtk_types::Generation, rtk_types::DurationMs)>,
 }
 
 impl SpaceState {
@@ -1543,7 +1543,8 @@ impl<'de> Deserialize<'de> for SpaceState {
             #[serde(default)]
             wake_seq: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
             #[serde(default)]
-            pending_retention: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
+            pending_floor:
+                crate::wire::compat::Newer<Option<(rtk_types::Generation, rtk_types::DurationMs)>>,
         }
         let fields: Fields = crate::wire::compat::fields(deserializer)?;
         Ok(Self {
@@ -1555,7 +1556,7 @@ impl<'de> Deserialize<'de> for SpaceState {
             changes: fields.changes.0,
             last_at: fields.last_at.0,
             wake_seq: fields.wake_seq.0,
-            pending_retention: fields.pending_retention.0,
+            pending_floor: fields.pending_floor.0,
         })
     }
 }
@@ -1604,7 +1605,7 @@ impl Default for SpaceState {
             changes: None,
             last_at: None,
             wake_seq: None,
-            pending_retention: None,
+            pending_floor: None,
         }
     }
 }
@@ -1777,9 +1778,6 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                     None => SpaceState::default(),
                 };
                 state.policy_generation = *generation;
-                if data.retention.is_some() {
-                    state.pending_retention = None;
-                }
                 crate::posts::policy_applied(tx, before.as_ref(), &policy, state.next_seq).await?;
                 tx.put_sequenced(
                     StateTable::Registers,

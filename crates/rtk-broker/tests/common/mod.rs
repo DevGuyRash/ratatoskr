@@ -9,7 +9,7 @@ pub mod counting;
 pub mod fcm;
 pub mod peers;
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -1754,10 +1754,7 @@ impl Client {
 
     /// Send a prepared frame and wait for its response.
     pub async fn call_frame(&mut self, frame: Frame) -> Frame {
-        let corr = frame.corr;
-        let bytes = self.batch(vec![frame]);
-        self.send_raw(bytes).await;
-        self.response(corr)
+        self.exchange(frame)
             .await
             .expect("the connection ended before the response")
     }
@@ -1772,12 +1769,17 @@ impl Client {
     /// Send `body` and wait for its response; `None` if the connection ends first.
     pub async fn try_call<B: FrameBody>(&mut self, body: &B) -> Option<Frame> {
         let frame = self.frame(body);
-        let corr = frame.corr;
-        let bytes = self.batch(vec![frame]);
+        self.exchange(frame).await
+    }
+
+    async fn exchange(&mut self, frame: Frame) -> Option<Frame> {
+        let bytes = self.batch(vec![frame.clone()]);
         if !self.try_send_raw(bytes).await {
             return None;
         }
-        self.response(corr).await
+        let reply = self.response(frame.corr).await?;
+        accepted_header(&frame, &reply);
+        Some(reply)
     }
 
     /// Send several frames in one batch; their correlations, in order.
@@ -2198,6 +2200,33 @@ impl Spec {
     }
 }
 
+// Test identities can reconnect and use several transports. Remember only
+// acknowledged headers, keyed by the fresh space and device IDs of each test.
+type Heads = BTreeMap<(SpaceId, DeviceId), (u64, ChainLink)>;
+static HEADS: std::sync::Mutex<Heads> = std::sync::Mutex::new(BTreeMap::new());
+
+fn accepted_header(frame: &Frame, reply: &Frame) {
+    if reply.open::<SendAccepted>().is_err() {
+        return;
+    }
+    let header = if let Ok(message) = frame.open::<SendMessage>() {
+        message.header
+    } else if let Ok(commit) = frame.open::<MembershipCommit>() {
+        commit.header
+    } else {
+        return;
+    };
+    let h = &header.statement;
+    let mut heads = HEADS.lock().unwrap();
+    let (position, link) = heads
+        .entry((h.space, h.sender_device))
+        .or_insert((0, ChainLink::GENESIS));
+    if h.prev_link == *link {
+        *position += 1;
+        *link = link.next(*position, &header).unwrap();
+    }
+}
+
 /// A signed header for a message whose content is `body` (the commitment covers it).
 pub fn header(id: &Identity, space: SpaceId, spec: &Spec, body: &[u8]) -> SignedHeader {
     let (parent_request, ancestry_digest, hop_count) = match spec.parent {
@@ -2234,7 +2263,11 @@ pub fn header(id: &Identity, space: SpaceId, spec: &Spec, body: &[u8]) -> Signed
         content_commitment: ContentCommitment(rtk_crypto::sha256(body)),
         policy_generation: spec.policy_generation,
         capability_ref: None,
-        prev_link: ChainLink::GENESIS,
+        prev_link: HEADS
+            .lock()
+            .unwrap()
+            .get(&(space, id.device))
+            .map_or(ChainLink::GENESIS, |head| head.1),
     };
     Signed::sign(header, &id.key).unwrap()
 }

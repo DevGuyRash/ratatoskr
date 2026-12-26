@@ -120,8 +120,6 @@ pub fn enforces(right: &Right) -> bool {
 pub struct Departure {
     pub conferred: BTreeSet<Right>,
     pub withheld: BTreeSet<Right>,
-    /// First instant at which a projected deletion right no longer holds.
-    pub ends: BTreeMap<String, Timestamp>,
 }
 
 // A member whose rights depart from its assigned roles holds one role of its own with the result.
@@ -171,12 +169,9 @@ pub struct SpacePolicy {
     /// for everyone, and becomes readable with the card.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_card: bool,
-    /// Exclusive deadlines for time-limited burn and close authority (§8.6).
+    /// First instant at which a published right no longer counts (§8.4, §12.2).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub deletion_ends: BTreeMap<PrincipalId, BTreeMap<String, Timestamp>>,
-    /// Last log position considered by the administrator publishing the envelope.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retention_through: Option<rtk_types::Seq>,
+    pub expires: BTreeMap<PrincipalId, BTreeMap<Right, Timestamp>>,
 }
 fn allowed() -> bool {
     true
@@ -246,8 +241,7 @@ impl SpacePolicy {
             budgets: BTreeMap::new(),
             webhooks: true,
             awaiting_card: false,
-            deletion_ends: BTreeMap::new(),
-            retention_through: None,
+            expires: BTreeMap::new(),
         }
     }
 
@@ -264,6 +258,19 @@ impl SpacePolicy {
             .filter(|right| self.webhooks || !right.as_str().starts_with("webhook"))
             .cloned()
             .collect()
+    }
+
+    /// Apply published deadlines at the time members will judge the action.
+    pub fn rights_at(&self, principal: PrincipalId, at: Timestamp) -> BTreeSet<Right> {
+        let mut held = self.rights_of(principal);
+        if let Some(ends) = self.expires.get(&principal) {
+            held.retain(|right| {
+                !ends
+                    .iter()
+                    .any(|(expired, end)| at >= *end && right.covers(expired))
+            });
+        }
+        held
     }
 
     /// Whether a control of `principal` may have changed what members may do, or whom they may let in. Nobody else's can have,
@@ -305,6 +312,7 @@ impl SpacePolicy {
     /// This policy without any member's departure from its assigned roles.
     pub fn assigned(&self) -> Self {
         let mut policy = self.clone();
+        policy.expires.clear();
         policy.assignments = self
             .assignments
             .iter()
@@ -322,13 +330,7 @@ impl SpacePolicy {
     pub fn with_departures(&self, departures: &BTreeMap<PrincipalId, Departure>) -> Self {
         let assigned = self.assigned();
         let mut policy = assigned.clone();
-        policy.deletion_ends.clear();
         for (principal, departure) in departures {
-            if !departure.ends.is_empty() {
-                policy
-                    .deletion_ends
-                    .insert(*principal, departure.ends.clone());
-            }
             let mut rights = assigned.rights_of(*principal);
             rights.retain(|right| {
                 !departure
@@ -357,13 +359,30 @@ impl SpacePolicy {
 
     /// Whether this policy differs from `current` only in departures a publisher holding `held` may
     /// vouch for. The sealed roles that justify a departure are not visible here, so the publisher
-    /// adds only rights it holds itself. It may withdraw prior additions and tighten
-    /// wake ceilings (§11.3), but cannot take away assigned send or membership rights.
+    /// adds only rights it holds itself, and takes away only what a departure had added: neither
+    /// lets it raise itself or shut anybody out. The rest is an administrator's to publish.
     fn realigns(&self, current: &SpacePolicy, held: &BTreeSet<Right>) -> bool {
         let assigned = current.assigned();
         let mut unchanged = assigned.clone();
         unchanged.generation = self.generation;
+        // Extending a deadline confers authority just as adding the right does.
         self.assigned() == unchanged
+            && current.expires.iter().all(|(principal, ends)| {
+                ends.iter().all(|(right, end)| {
+                    self.expires
+                        .get(principal)
+                        .and_then(|e| e.get(right))
+                        .is_some_and(|new| new <= end)
+                        || !holds(&self.rights_of(*principal), right.as_str())
+                        || holds(held, right.as_str())
+                })
+            })
+            && self.expires.iter().all(|(principal, ends)| {
+                ends.iter().all(|(right, end)| {
+                    current.expires.get(principal).and_then(|e| e.get(right)) == Some(end)
+                        || !holds(&assigned.rights_of(*principal), right.as_str())
+                })
+            })
             && self
                 .assignments
                 .keys()
@@ -416,30 +435,14 @@ impl SpacePolicy {
         self.lock.permits(principal)
     }
 
-    pub(crate) fn unexpired(&self, principal: PrincipalId, right: &str, at: Timestamp) -> bool {
-        self.deletion_ends
-            .get(&principal)
-            .and_then(|ends| ends.get(right))
-            .is_none_or(|end| at < *end)
-    }
-
-    /// An expired administrator may not publish a policy that erases the deadline.
-    pub(crate) fn administers(&self, principal: PrincipalId, at: Timestamp) -> bool {
-        holds(&self.rights_of(principal), rights::ADMIN)
-            && self.unexpired(principal, rights::ADMIN, at)
-    }
-
     /// Whether `principal` may close the space (§8.4): an administrator of a general space, and
     /// either party of a direct or bridged one, which has no administrator (§6.11).
     pub(crate) fn may_close(&self, principal: PrincipalId, at: Timestamp) -> bool {
+        let held = self.rights_at(principal, at);
         match self.lock {
-            MembershipLock::None => self.administers(principal, at),
+            MembershipLock::None => holds(&held, rights::ADMIN),
             MembershipLock::Solo(_) => false,
-            _ => {
-                self.lock_permits(principal)
-                    && holds(&self.rights_of(principal), rights::SEND)
-                    && self.unexpired(principal, rights::SEND, at)
-            }
+            _ => self.lock_permits(principal) && holds(&held, rights::SEND),
         }
     }
 
@@ -493,13 +496,13 @@ impl SpacePolicy {
         &self,
         current: &SpacePolicy,
         principal: PrincipalId,
-        at: Timestamp,
         floor_action: Option<&rtk_delivery::FloorAction>,
+        at: Timestamp,
     ) -> BrokerResult<()> {
         if current.generation.next() != Some(self.generation) {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
-        let held = current.rights_of(principal);
+        let held = current.rights_at(principal, at);
         // Whether the space is transparent is fixed with its MLS group (§6.2).
         if self.lock != current.lock || self.confidentiality != current.confidentiality {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
@@ -508,7 +511,7 @@ impl SpacePolicy {
         // change nothing else.
         let realigns = holds(&held, rights::ROLE_EDIT) && self.realigns(current, &held);
         let lists = holds(&held, rights::LIST) && self.only_lists(current);
-        if !current.administers(principal, at) && !realigns && !lists {
+        if !holds(&held, rights::ADMIN) && !realigns && !lists {
             // Request/yield may update only the separately authenticated floor state,
             // never a role, budget, lock or other administrator-owned policy field.
             let mut expected = current.clone();
