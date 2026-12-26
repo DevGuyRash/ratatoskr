@@ -608,7 +608,7 @@ fn controller(
     rtk_proto::SignedControllerStatement::sign_ed25519(
         rtk_proto::ControllerStatement {
             principal: f.members[0].principal(),
-            body,
+            body: body.sealed(&mut rand_core::OsRng).unwrap(),
             signed_at: f.members[0].endpoint().now(),
         },
         &signers,
@@ -1117,6 +1117,20 @@ async fn a_blocked_member_does_not_read_in_the_journal_whom_a_person_refuses() {
     );
     let rules = held().await.rules;
     assert!(rules.contains(&refuses(bob)) && !rules.contains(&refuses(carol)));
+    // What the controllers change next stands behind it, and members have to follow that.
+    let change = Body::ControllerChange {
+        base_version: 1,
+        change: rtk_proto::ControllerSetChange::SetThresholds {
+            use_threshold: 2,
+            change_threshold: 2,
+        },
+        proposed_at: endpoint.now(),
+    };
+    let change = statement(&controller(&f, change, true));
+    reported(
+        a.call::<ops::ControllerChange>(&change).await,
+        Outcome::DurablyQueued,
+    );
 
     let reader = f.members[1].sequencer().await.unwrap();
     let read = rtk_broker::wire::IdentityLogRead {
@@ -1138,6 +1152,9 @@ async fn a_blocked_member_does_not_read_in_the_journal_whom_a_person_refuses() {
     let kept = f.members[1].endpoint().identity_notices_of(alice).await;
     let kept = kept.unwrap();
     assert!(kept.iter().any(|notice| lifts(&notice.event)));
+    let read = f.members[1].endpoint().identity_events(alice).await;
+    let set = read.unwrap().controller_set.unwrap();
+    assert_eq!((set.version(), set.use_threshold()), (2, 2));
     let kept = rtk_codec::to_vec(&kept).unwrap();
     for (what, bytes) in [("the server", &served), ("his own program", &kept)] {
         assert!(!names(bytes, bob), "{what} tells Bob that he is blocked");
