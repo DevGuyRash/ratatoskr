@@ -3097,6 +3097,8 @@ async fn reconcile_evidence(env: Env) {
         ReconciliationRecord {
             resolution: Resolution::ConfirmedDone,
             ceremony: Some(Box::new(ReconciliationCeremony {
+                // The declaration is opaque at this tier. SDK tests verify its signer.
+                posture: Some(vec![1].into()),
                 created_at: time,
                 expiry: proposal.expiry,
                 confirmation,
@@ -3119,6 +3121,12 @@ async fn reconcile_evidence(env: Env) {
         Outcome::PolicyInputStale
     );
     let confirmed = confirm(Some(Resolution::Abandoned));
+    let mut missing = confirmed.clone();
+    missing.ceremony.as_mut().unwrap().posture = None;
+    assert_eq!(
+        submit(&mut owner, missing).await.unwrap_err(),
+        Outcome::PolicyDenied
+    );
     let mut changed = confirmed.clone();
     changed.resolution = Resolution::Abandoned;
     assert_eq!(

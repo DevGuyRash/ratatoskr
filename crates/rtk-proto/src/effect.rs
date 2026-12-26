@@ -323,12 +323,39 @@ impl GapResolution {
 
 /// Proof of the human decision. The rest of the rendering is reconstructed from the
 /// record and its journal scope, so no untyped proposal bytes enter the journal.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ReconciliationCeremony {
     pub created_at: Timestamp,
     pub expiry: Timestamp,
     pub confirmation: Signed<crate::CeremonyConfirmation>,
     pub previous: Option<Resolution>,
+    /// RCE of the SDK's signed MemberPosture for the confirming device. Absent
+    /// only in older journal entries, which must retain their signed encoding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub posture: Option<serde_bytes::ByteBuf>,
+}
+
+impl<'de> Deserialize<'de> for ReconciliationCeremony {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            created_at: Timestamp,
+            expiry: Timestamp,
+            confirmation: Signed<crate::CeremonyConfirmation>,
+            previous: Option<Resolution>,
+            #[serde(default)]
+            posture: crate::compat::Newer<Option<serde_bytes::ByteBuf>>,
+        }
+        let f: Fields = crate::compat::fields(deserializer)?;
+        Ok(Self {
+            created_at: f.created_at,
+            expiry: f.expiry,
+            confirmation: f.confirmation,
+            previous: f.previous,
+            posture: f.posture.0,
+        })
+    }
 }
 
 /// A reconciler's record, signed by the reconciler's device. Decoding refuses a record that fails

@@ -820,8 +820,8 @@ async fn incompatible_controls_stop_before_consent_and_before_add() {
         .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
         .await
         .unwrap();
-    let controls: rtk_types::CapabilityId = "space.controls/1".parse().unwrap();
-    let future: rtk_types::CapabilityId = "space.controls/2".parse().unwrap();
+    let controls: rtk_types::CapabilityId = "space.controls/2".parse().unwrap();
+    let future: rtk_types::CapabilityId = "space.controls/3".parse().unwrap();
     let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
     assert!(invitation.statement.group.required.contains(&controls));
     let key = alice
@@ -914,7 +914,7 @@ async fn incompatible_controls_stop_before_consent_and_before_add() {
 fn a_second_device_needs_the_same_controls_in_note_to_self() {
     let owner = rtk_types::PrincipalId::from_bytes([1; 16]);
     let (mut policy, _) = SpaceKind::Solo.initial_group(owner, true).unwrap();
-    let id = "space.controls/1".parse().unwrap();
+    let id = "space.controls/2".parse().unwrap();
     SpaceKind::Solo.verify_membership(owner, &policy).unwrap();
     assert!(policy.required.remove(&id));
     assert_eq!(

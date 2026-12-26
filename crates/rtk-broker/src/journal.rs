@@ -1949,6 +1949,10 @@ pub(crate) async fn check_reconciliation<T: ApplyTxn>(
         return Err(refused());
     }
     if let Some(proof) = &record.ceremony {
+        // The SDK authenticates the declaration. New settlements must carry it.
+        if proof.posture.as_ref().is_none_or(|bytes| bytes.is_empty()) {
+            return Err(refused());
+        }
         if proof.previous != previous || now >= proof.expiry {
             return Err(StoreError::Refused(Outcome::PolicyInputStale));
         }
