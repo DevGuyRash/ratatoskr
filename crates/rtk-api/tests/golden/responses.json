@@ -10984,7 +10984,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.backup.create/1"
+    "schema": "cli.json.backup.create/2"
   },
   "backup.restore": {
     "operation": "backup.restore",
@@ -11010,7 +11010,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.backup.restore/1"
+    "schema": "cli.json.backup.restore/2"
   },
   "backup.read": {
     "operation": "backup.read",

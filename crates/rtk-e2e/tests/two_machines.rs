@@ -14,6 +14,8 @@ mod second_device;
 #[path = "support/server_copies.rs"]
 mod server_copies;
 
+#[path = "support/security_key.rs"]
+mod security_key;
 use first_device::Enrolling;
 use serde_json::{Value, json};
 use std::{
@@ -1088,6 +1090,27 @@ fn a_backup_opens_on_a_new_computer_and_names_what_it_does_not_hold() {
         writeln!(file, "lantern orbit canyon velvet harbor meadow").unwrap();
     };
     phrase(&petra);
+    let keys = tempfile::tempdir().unwrap();
+    let key = security_key::SecurityKey::new(keys.path().join("key"), "first");
+    let wrong = security_key::SecurityKey::new(keys.path().join("wrong"), "second");
+    let passkey = |machine: &Machine, key: &security_key::SecurityKey, args: &[&str]| -> Value {
+        let output = key
+            .plugged_in(machine.command(rtk()))
+            .args(["--json", "--state-dir"])
+            .arg(&machine.state)
+            .arg("backup")
+            .args(args)
+            .args(["--passkey", "credential"])
+            .output()
+            .unwrap();
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let saved = passkey(
+        &petra,
+        &key,
+        &["create", "--with-history", "--output-dir", "by-key"],
+    );
+    assert_eq!(saved["reply"]["status"], "completed", "{saved}");
     let made = petra.done(&[
         "backup",
         "create",
@@ -1128,9 +1151,21 @@ fn a_backup_opens_on_a_new_computer_and_names_what_it_does_not_hold() {
     std::fs::copy(carried, new.disk.path().join("carried").join("000001.rtk")).unwrap();
     let coded = new.receive(&coded, "coded.rtk");
     phrase(&new);
+    new.receive(&petra.disk.path().join("credential"), "credential");
+    new.receive(&petra.disk.path().join("by-key/000001.rtk"), "by-key.rtk");
     drop(petra);
     let (new_daemon, principal) = new.up();
     assert_eq!(principal, petra_id);
+
+    let args = ["restore", "--backup", "by-key.rtk"];
+    assert_ne!(passkey(&new, &wrong, &args)["reply"]["status"], "completed");
+    let by_key = passkey(&new, &key, &args);
+    assert_eq!(by_key["reply"]["result"]["messages"], 2, "{by_key}");
+    assert!(
+        new.done(&["backup", "read", "--args", r#"{"limit":16}"#])
+            .to_string()
+            .contains("worth keeping too")
+    );
 
     let restored = new.done(&[
         "backup",

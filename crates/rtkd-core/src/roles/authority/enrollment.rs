@@ -11,6 +11,8 @@ use rtk_types::HasOutcome;
 use rtk_types::{Outcome, PrincipalId};
 use serde::{Deserialize, Serialize};
 mod approval;
+#[cfg(feature = "opaque")]
+pub(crate) mod backup;
 mod broker;
 mod journal;
 pub use approval::approve_device_code;
@@ -137,10 +139,24 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
     let malformed = || AuthorityFailure::of(Outcome::Malformed);
     let (peer, bytes) = remote.split_first_chunk::<32>().ok_or_else(malformed)?;
     let (frame, secret) = protocol::unframe::<Frame>(bytes)?;
-    let step = frame.open::<Step>().map_err(|_| malformed())?;
     if service.is_fail_closed() {
         return Err(AuthorityFailure::of(Outcome::TargetUnavailable));
     }
+    if frame.is::<opaque::OpaqueOperation>() {
+        let op = frame
+            .open::<opaque::OpaqueOperation>()
+            .map_err(|_| malformed())?;
+        if !op.is_backup() {
+            return Err(AuthorityFailure::of(Outcome::PolicyDenied));
+        }
+        return Ok(sessions
+            .call(service, op, secret, RequesterKey::from_bytes(*peer))
+            .await?);
+    }
+    if bytes.len() > rtk_broker::ENROLLMENT_REQUEST_BYTES {
+        return Err(malformed());
+    }
+    let step = frame.open::<Step>().map_err(|_| malformed())?;
     // Which code admits a device, and where the controllers are, only the journal says.
     let rests_on = match &step {
         Step::Recover(admission) => Some(admission.certificate.statement.principal),
@@ -655,7 +671,7 @@ impl Client {
 
     async fn call(
         &self,
-        step: Step,
+        step: impl FrameBody,
         private: Option<&[u8]>,
     ) -> Result<(AuthorityResponse, Option<Secret>), AuthorityFailure> {
         let frame = Frame::wrap(0, &step).map_err(super::domain)?;
@@ -673,7 +689,11 @@ impl Client {
             .send(
                 request,
                 rtk_net::Limits {
-                    request_bytes: rtk_broker::ENROLLMENT_REQUEST_BYTES,
+                    request_bytes: if frame.is::<opaque::OpaqueOperation>() {
+                        protocol::MAX_FRAME - 33
+                    } else {
+                        rtk_broker::ENROLLMENT_REQUEST_BYTES
+                    },
                     response_bytes: protocol::MAX_FRAME,
                     ..Default::default()
                 },

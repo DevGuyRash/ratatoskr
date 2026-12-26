@@ -42,6 +42,26 @@ pub enum OpaqueOperation {
     /// The frame's secret is the credential issued by a bridge or gateway `Finish`.
     WebSession(OpaquePurpose),
     EndBridgeSession,
+    FinishBackup(OpaqueLoginId),
+}
+
+impl rtk_proto::FrameBody for OpaqueOperation {
+    const CAP: &'static str = "identity.backup/1";
+    const OP: &'static str = "opaque";
+}
+
+impl OpaqueOperation {
+    /// Only backup exchanges may cross the public organization transport.
+    pub(super) fn is_backup(&self) -> bool {
+        let purpose = match self {
+            Self::Register(s) => s.statement.purpose,
+            Self::Upload { authorization, .. } => authorization.statement.purpose,
+            Self::Login { purpose, .. } => *purpose,
+            Self::FinishBackup(_) => return true,
+            _ => return false,
+        };
+        purpose == OpaquePurpose::BackupRetrieval
+    }
 }
 
 /// The purpose gate, ahead of everything else. A password never authenticates to the broker and
@@ -52,6 +72,7 @@ fn check_purpose(operation: &OpaqueOperation) -> rtk_authority::Result<()> {
         OpaqueOperation::Register(request) => request.statement.purpose,
         OpaqueOperation::Upload { authorization, .. } => authorization.statement.purpose,
         OpaqueOperation::Login { purpose, .. } | OpaqueOperation::WebSession(purpose) => *purpose,
+        OpaqueOperation::FinishBackup(_) => OpaquePurpose::BackupRetrieval,
         OpaqueOperation::Finish(_) => return Ok(()),
         OpaqueOperation::FinishBridge(_) | OpaqueOperation::EndBridgeSession => {
             OpaquePurpose::BridgeSession
@@ -201,11 +222,18 @@ impl Sessions {
                         label: rtk_authority::OPAQUE_HOST_PATH.into(),
                     }
                 }
-                OpaqueOperation::Finish(id) | OpaqueOperation::FinishBridge(id) => {
+                OpaqueOperation::Finish(id)
+                | OpaqueOperation::FinishBridge(id)
+                | OpaqueOperation::FinishBackup(id) => {
                     let pending = self
                         .logins
                         .get(&id)
                         .ok_or(Error::Refused(Outcome::NotAdmitted))?;
+                    if matches!(operation, OpaqueOperation::FinishBackup(_))
+                        && pending.purpose != OpaquePurpose::BackupRetrieval
+                    {
+                        return Err(Error::Refused(Outcome::NotAdmitted));
+                    }
                     if matches!(operation, OpaqueOperation::FinishBridge(_))
                         && pending.purpose != OpaquePurpose::BridgeSession
                     {
@@ -370,6 +398,29 @@ mod tests {
             },
             OpaqueOperation::WebSession(purpose),
         ]
+    }
+
+    #[test]
+    fn only_backup_steps_cross_the_public_authority_channel() {
+        for purpose in [
+            OpaquePurpose::BackupRetrieval,
+            OpaquePurpose::BridgeSession,
+            OpaquePurpose::GatewaySession,
+            OpaquePurpose::BrokerAuthentication,
+            OpaquePurpose::LinkRead,
+        ] {
+            for operation in every_operation(purpose) {
+                assert_eq!(
+                    operation.is_backup(),
+                    purpose == OpaquePurpose::BackupRetrieval
+                        && !matches!(operation, OpaqueOperation::WebSession(_))
+                );
+            }
+        }
+        let id = super::OpaqueLoginId([0; 16]);
+        assert!(!OpaqueOperation::Finish(id).is_backup());
+        assert!(!OpaqueOperation::FinishBridge(id).is_backup());
+        assert!(OpaqueOperation::FinishBackup(id).is_backup());
     }
 
     #[test]

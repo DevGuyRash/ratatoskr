@@ -124,6 +124,9 @@ struct State {
     #[serde(with = "serde_bytes")]
     calls: Option<Vec<u8>>,
     admissions: BTreeMap<DeviceId, Admission>,
+    /// Last sequenced derivative decisions, including withdrawals (§12.9).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    derivatives: BTreeMap<PrincipalId, rtk_policy::ConsentProjection>,
     /// The bridges attached to the space, and those whose attachment ended before its expiry.
     bridges: BTreeMap<rtk_types::RegistrationId, crate::bridge_approval::HeldAttachment>,
 }
@@ -362,6 +365,12 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         #[cfg(not(feature = "calls"))]
         calls: None,
         admissions: admissions(ctx.tx, space)?,
+        derivatives: ctx
+            .tx
+            .scan::<rtk_policy::ConsentProjection>(crate::derivation::CONSENT, &[])?
+            .into_iter()
+            .filter_map(|(_, p)| (p.space == space).then_some((p.principal, p)))
+            .collect(),
         bridges: crate::bridge_approval::held(ctx.tx, space)?,
         statement: record.policy_statement,
         policy: record.policy,
@@ -706,6 +715,23 @@ pub(crate) fn accept(
     crate::reporting::verify_held(space, &state.policy, &group.members)?;
     crate::bridge_approval::check_held(&state.policy, &state.bridges, &group.members, commit)?;
 
+    // Never let readmission roll an author back, or refresh an old
+    // decision with the time of the Welcome.
+    for (author, projection) in &state.derivatives {
+        if (projection.space, projection.principal) != (space, *author)
+            || projection.cg == 0
+            || projection.published_at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
+        {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        let key = rtk_codec::to_vec(&(space, *author))?;
+        if let Some(old) = crate::derivation::projection(ctx.tx, space, *author)?
+            && (old.cg > projection.cg || (old.cg == projection.cg && old != *projection))
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        ctx.tx.put(crate::derivation::CONSENT, &key, projection)?;
+    }
     // Whatever this device kept from an earlier stay in the space is not the space's state now.
     crate::andon::replace(ctx.tx, space, &state.andons)?;
     crate::space_management::replace_pending(ctx.tx, space, &state.pending)?;

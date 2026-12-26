@@ -908,51 +908,9 @@ fn a_person_changes_their_code_while_they_have_it_and_their_devices() {
     person.home.stop();
 }
 
-/// A FIDO2 key as libfido2's programs show it: what it derives depends on itself, the credential and
-/// the salt. They check what they are asked, and answer in the lines of `fido2-cred(1)` and
-/// `fido2-assert(1)`.
-struct SecurityKey {
-    programs: PathBuf,
-}
-
-impl SecurityKey {
-    fn new(programs: PathBuf, secret: &str) -> Self {
-        use std::os::unix::fs::PermissionsExt;
-        const LIST: &str = r#"[ "$*" = -L ] || exit 1
-echo '/dev/hidraw7: vendor=0x1050, product=0x0407 (a key)'
-"#;
-        const CREDENTIAL: &str = r#"[ "$*" = "-M -h -v /dev/hidraw7" ] || exit 1
-read -r hash; read -r party; read -r name; read -r user
-printf '%s\n' "$hash" "$party" packed AAAA
-printf %s "SECRET$user" | sha256sum | cut -c1-32 | tr -d '\n' | base64 -w0
-printf '\nAAAA\n'
-"#;
-        const ASSERTION: &str = r#"[ "$*" = "-G -h -v /dev/hidraw7" ] || exit 1
-read -r hash; read -r party; read -r credential; read -r salt
-printf '%s\n' "$hash" "$party" AAAA AAAA
-printf %s "SECRET$party$credential$salt" | sha256sum | cut -c1-32 | tr -d '\n' | base64 -w0
-echo
-"#;
-        std::fs::create_dir(&programs).unwrap();
-        for (name, script) in [
-            ("fido2-token", LIST),
-            ("fido2-cred", CREDENTIAL),
-            ("fido2-assert", ASSERTION),
-        ] {
-            let path = programs.join(name);
-            let script = script.replace("SECRET", secret);
-            std::fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        Self { programs }
-    }
-
-    /// `command` on a machine that this key is plugged into.
-    fn plugged_in(&self, mut command: Command) -> Command {
-        command.env("PATH", format!("{}:/usr/bin", self.programs.display()));
-        command
-    }
-}
+#[path = "support/security_key.rs"]
+mod security_key;
+use security_key::SecurityKey;
 
 /// Somebody keeps their recovery code under a security key as well. When the device that decides for
 /// them is lost, the key and the file bring another in its place without the paper; another key does

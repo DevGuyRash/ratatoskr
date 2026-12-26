@@ -1483,10 +1483,19 @@ where
         ));
     }
     // The proof carries a one-use bearer. Allocate once and wipe on every exit.
+    // A backup upload shares the pinned authority transport (§4.11). Leave room for
+    // the request kind and the broker-supplied quota identity in the 1 MiB IPC frame.
+    let announced = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(crate::ENROLLMENT_REQUEST_BYTES);
     let limit = shared
         .limits
         .max_body_bytes
-        .min(crate::ENROLLMENT_REQUEST_BYTES);
+        .min((1 << 20) - 33)
+        .min(announced);
     let mut body = zeroize::Zeroizing::new(Vec::with_capacity(limit));
     if let Err(error) = read_parts(shared, request.into_body(), limit, |data| {
         use zeroize::Zeroize;

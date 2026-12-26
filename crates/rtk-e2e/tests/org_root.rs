@@ -701,9 +701,53 @@ async fn the_orgs_own_authority_knows_a_second_device_and_a_changed_code() {
     let home = Member::new(&provision, &kt);
     let human = home.enroll(&mut org, &running, 2).await;
     support::keep_controllers(home.state.path(), &human);
+    // A contact known only on the first device. No shared space can supply it later.
+    use rtkd_core::endpoint::EndpointRuntime;
+    let other = Member::new(&provision, &kt);
+    let peer = other.enroll(&mut org, &running, 3).await;
+    let facts = EndpointRuntime::open(other.state.path())
+        .await
+        .unwrap()
+        .endpoint()
+        .identity_facts(peer.principal)
+        .await
+        .unwrap();
+    EndpointRuntime::open(home.state.path())
+        .await
+        .unwrap()
+        .endpoint()
+        .record_principal(facts.clone())
+        .await
+        .unwrap();
     let up = home.up(&provision);
     assert_eq!(up["status"], "completed", "{up}");
 
+    let phrase = |member: &Member, text: &str| {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(member.workspace.path().join("words"))
+            .unwrap();
+        writeln!(file, "{text}").unwrap();
+    };
+    let words = "lantern orbit canyon velvet harbor meadow";
+    phrase(&home, words);
+    let saved = home.done(&[
+        "backup",
+        "create",
+        "--at-authority",
+        "--passphrase-file",
+        "words",
+        "--output-dir",
+        "local",
+    ]);
+    assert!(
+        saved["notices"].to_string().contains("host path"),
+        "{saved}"
+    );
+    assert!(!saved["spaces"].as_array().unwrap().is_empty());
     let rtkd = support::binary();
     let pocket = tempfile::tempdir().unwrap();
     let phone = second_device::SecondDevice::new(&pocket.path().join("phone"), None);
@@ -732,6 +776,32 @@ async fn the_orgs_own_authority_knows_a_second_device_and_a_changed_code() {
     let up = new.up(&provision);
     assert_eq!(up["status"], "completed", "{up}");
     assert_eq!(up["result"]["principal"], principal.as_str());
+    // No file from home is carried to the recovered device (§4.11, §7.9).
+    let fetch = [
+        "backup",
+        "restore",
+        "--at-authority",
+        "--passphrase-file",
+        "words",
+    ];
+    phrase(&new, "different words");
+    let refused = new.run(&fetch);
+    assert_eq!(refused["outcome"], "decrypt-failed", "{refused}");
+    std::fs::remove_file(new.workspace.path().join("words")).unwrap();
+    phrase(&new, words);
+    let restored = new.done(&fetch);
+    assert_eq!(restored["expires"], saved["expires"]);
+    assert_eq!(restored["spaces"], saved["spaces"]);
+    assert!(restored["contacts"].as_u64().unwrap() >= 1);
+    new.stop();
+    let held = EndpointRuntime::open(new.state.path())
+        .await
+        .unwrap()
+        .endpoint()
+        .identity_facts(peer.principal)
+        .await
+        .unwrap();
+    assert_eq!(held.credential, facts.credential);
     running.stop().await;
 }
 
