@@ -578,8 +578,7 @@ impl Endpoint {
     }
 
     /// Readmit a restored device: replace its old leaf with the fresh one it asks for, in one
-    /// commit (§4.6 step 4). An `invite` holder may, or, where the device's principal is the only
-    /// one, any other member.
+    /// commit (§4.6 step 4). The committer must hold `invite`.
     pub async fn readmit(&self, request: RejoinRequest) -> Result<PendingAdmission> {
         self.run_changed(move |ctx| space::readmit(ctx, request))
             .await
@@ -655,8 +654,8 @@ fn readmit_key(space: SpaceId, request: rtk_types::RequestId) -> Vec<u8> {
 }
 
 /// The principal a restored device asks to readmit it: one the sequencer named, the next one after
-/// each that let a request lapse. A holder of `invite` this device knows comes before a member
-/// the sequencer names only because it knows of none. One this device did not know as a member
+/// each that let a request lapse. Prefer those who already held `invite` at the snapshot.
+/// One this device did not know as a member
 /// ([`space::knew_member`]), and one its controller has since denied (§12.9), are never asked:
 /// `not-admitted` when that leaves nobody.
 fn readmitter(
@@ -717,7 +716,7 @@ pub(crate) fn receive_rejoin_notice(
         return Ok(true);
     }
     let record = space::load(ctx.tx, space)?;
-    space::readmission_right(ctx, &record, requester)?;
+    record.policy.invitation_right(me, false, ctx.now)?;
     if rejoin.space != space
         || consent.space != space
         || certificate.principal != requester
