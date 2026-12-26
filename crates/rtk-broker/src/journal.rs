@@ -1004,9 +1004,28 @@ where
         });
         // Whether the evidence of each scope inspected is complete.
         let mut evidence = std::collections::BTreeMap::new();
+        let mut boundaries = std::collections::BTreeMap::new();
         for kind in [JournalKind::Authority, JournalKind::Evidence] {
             let journal = self.journal(kind);
             let heads = witnessed.map(|w| w.verified(kind, now)).unwrap_or_default();
+            if kind == JournalKind::Evidence && let Some(bundle) = witnessed {
+                for anchor in &bundle.evidence {
+                    let head = anchor.journal_head;
+                    if bundle.policy.k == 0 || heads.get(&head.scope) != Some(&Some(head)) {
+                        continue;
+                    }
+                    // The verified quorum is a subset of these signatures. Taking the
+                    // earliest whole second can only widen the interval, even if the
+                    // note carries extra untrusted signatures. Never round up.
+                    for signature in anchor.checkpoint.signatures() {
+                        if let Ok(sig) = rtk_kt::Cosignature::from_note_signature(signature) {
+                            let at = Timestamp::from_millis(sig.timestamp.saturating_mul(1000));
+                            let start = boundaries.entry(head.scope).or_insert(at);
+                            *start = (*start).min(at);
+                        }
+                    }
+                }
+            }
             // A restored independent journal needs independently retained completeness
             // evidence. An explicitly supplied but incomplete anchor bundle cannot silently
             // downgrade to the local-only exception of §5.1.
@@ -1141,7 +1160,7 @@ where
                 && found.all(|(_, scope, _)| *scope != Scope::Deployment)
                 && self.evidence.qualification() != Qualification::LocalOnly;
             evidence_gaps = self
-                .mark_gaps(some_scopes_only.then_some(&evidence))
+                .mark_gaps(some_scopes_only.then_some(&evidence), &boundaries)
                 .await?;
         }
         self.set_mode(mode);
@@ -1203,13 +1222,12 @@ where
         }
     }
 
-    /// Mark every E2/E3 request with an open claim in a space whose evidence journal cannot be
-    /// shown complete `outcome-unknown: evidence-gap` (INV-RST-5): no witnessed head is
-    /// configured, so the window starts at the epoch. `inspected` says which scopes' evidence this
-    /// start found complete; without it no space's is.
+    /// Mark E2/E3 requests eligible since each space's verified evidence checkpoint.
+    /// Without a verified boundary the uncertainty window starts at the epoch.
     async fn mark_gaps(
         &self,
         inspected: Option<&std::collections::BTreeMap<Scope, bool>>,
+        boundaries: &std::collections::BTreeMap<Scope, Timestamp>,
     ) -> BrokerResult<Vec<(SpaceId, EvidenceGap)>> {
         let claims = self.primary.claims_since(Timestamp::UNIX_EPOCH).await?;
         let spaces: BTreeSet<_> = claims.into_iter().map(|(space, _)| space).collect();
@@ -1228,7 +1246,8 @@ where
             if complete {
                 continue;
             }
-            let marked = mark_evidence_gaps(&self.primary, space, Timestamp::UNIX_EPOCH).await?;
+            let since = boundaries.get(&scope).copied().unwrap_or(Timestamp::UNIX_EPOCH);
+            let marked = mark_evidence_gaps(&self.primary, space, since).await?;
             gaps.extend(marked.into_iter().map(|gap| (space, gap)));
         }
         Ok(gaps)

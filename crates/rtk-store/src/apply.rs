@@ -445,7 +445,7 @@ async fn verify_evidence<T: ApplyTxn>(
         if matches!(event, EvidenceEvent::Attempt(_)) && claim.closed_at.is_some() {
             return Err(StoreError::Fenced);
         }
-        if claim.generation != generation || claim.executor != executor {
+        if generation.0 == 0 || claim.generation != generation || claim.executor != executor {
             return Err(StoreError::Fenced);
         }
         // §10.2: an external contract may downgrade a registered E2 operation to E3. It cannot

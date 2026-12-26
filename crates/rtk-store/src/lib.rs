@@ -429,7 +429,8 @@ pub struct SequencedItem {
 pub struct SeqClaim {
     /// Request this claim controls.
     pub request: rtk_types::RequestId,
-    /// Claim generation.
+    /// Zero is an accepted request awaiting its first lease. Its identity fields
+    /// identify the submitter and grant no execution authority.
     pub generation: Generation,
     pub executor: DeviceId,
     pub executor_key: rtk_crypto::VerifyingKey,

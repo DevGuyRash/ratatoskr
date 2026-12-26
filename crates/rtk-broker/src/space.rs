@@ -2546,6 +2546,19 @@ where
             .is_ok();
         let max_hops = self.policy.max_hops.min(self.shared.limits.max_hops);
         validate_header_ancestry(header, parent, root_authorized, max_hops)?;
+        // §19 restore must also find requests first claimed *after* the backup.
+        // Generation zero records eligibility only. The coordinator allocates from one.
+        if let Some(effect_class @ (EffectClass::E2 | EffectClass::E3)) = header.effect_class {
+            txn.put_claim(SeqClaim {
+                request: header.request_id,
+                generation: Generation(0),
+                executor: caller.device,
+                executor_key: caller.key,
+                effect_class,
+                claimable_at: now,
+                closed_at: None,
+            }).await?;
+        }
         let record = RequestRecord {
             digest: header.ancestry_digest,
             hop_count: header.hop_count,
@@ -2749,6 +2762,11 @@ where
             .get(&executor)
             .map_or(caller.key, RosterEntry::key);
         let previous = txn.get_claim(request).await?;
+        // A decline or cancellation before any lease leaves the original identity intact.
+        let (executor, executor_key) = match &previous {
+            Some(old) if record.last_generation == Generation(0) => (old.executor, old.executor_key),
+            _ => (executor, executor_key),
+        };
         txn.put_claim(SeqClaim {
             request,
             generation: record.last_generation,

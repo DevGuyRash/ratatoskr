@@ -96,7 +96,7 @@ fn relevant_claims(
 ) -> std::collections::BTreeMap<rtk_types::RequestId, rtk_types::Generation> {
     let mut relevant = std::collections::BTreeMap::new();
     for claim in claims {
-        if claim.closed_at.is_none() && claim.executor == executor {
+        if claim.generation.0 != 0 && claim.closed_at.is_none() && claim.executor == executor {
             relevant
                 .entry(claim.request)
                 .and_modify(|generation: &mut rtk_types::Generation| {
