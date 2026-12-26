@@ -434,7 +434,7 @@ struct Proof {
     directory: PathBuf,
     build: String,
     sip_status: String,
-    /// What [`snapshot`] answered an agent on this machine.
+    /// What [`snapshot`] answered an agent on this machine, or why there was none to open.
     snapshot: Value,
     steps: Vec<String>,
     started: Instant,
@@ -1078,29 +1078,35 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
     proof.earns_sc2();
     proof.step("no process of the operator's account, an administrator's, or of another reads the keys, the seeds or the memory of a service, changes what it runs, takes its place or uses the custodian, also after it restarted the service where launchd lets it; root, with the same attempts, reads all of it");
 
-    // Time Machine takes one every hour by itself.
-    tool("/usr/bin/tmutil", &["localsnapshot"]);
-    let taken = tool(
-        "/usr/bin/tmutil",
-        &["listlocalsnapshots", "/System/Volumes/Data"],
-    );
-    let taken = taken
-        .lines()
-        .map(str::trim)
-        .rfind(|line| line.starts_with("com.apple."))
-        .unwrap_or_else(|| panic!("no snapshot: {taken}"));
-    let mut keys = Vec::new();
-    files(Path::new("/private/var/lib/rtk-custodian"), &mut keys);
-    let key = keys[0].strip_prefix("/").unwrap().to_str().unwrap();
-    let agent = must(as_user(OPERATOR, &program).args(["snapshot", taken, key]));
-    proof.snapshot = serde_json::from_str(agent.trim()).unwrap();
-    println!("a snapshot of the disk, to an agent: {}", proof.snapshot);
-    assert!(
-        proof.snapshot["read"] == false || proof.snapshot["full_disk_access"] == true,
-        "{}",
-        proof.snapshot
-    );
-    proof.step("a snapshot of the disk gives the keys to no program without Full Disk Access; what one with it gets is recorded in this proof");
+    // Time Machine takes one every hour by itself. A Mac without room for one, or a virtual one, may refuse;
+    // that this was not tried there is then part of the record, and nobody reads a step that did not happen.
+    let (made, said, why) = run(Command::new("/usr/bin/tmutil").arg("localsnapshot"));
+    if made.success() {
+        let taken = tool(
+            "/usr/bin/tmutil",
+            &["listlocalsnapshots", "/System/Volumes/Data"],
+        );
+        let taken = taken
+            .lines()
+            .map(str::trim)
+            .rfind(|line| line.starts_with("com.apple."))
+            .unwrap_or_else(|| panic!("no snapshot: {taken}"));
+        let mut keys = Vec::new();
+        files(Path::new("/private/var/lib/rtk-custodian"), &mut keys);
+        let key = keys[0].strip_prefix("/").unwrap().to_str().unwrap();
+        let agent = must(as_user(OPERATOR, &program).args(["snapshot", taken, key]));
+        proof.snapshot = serde_json::from_str(agent.trim()).unwrap();
+        println!("a snapshot of the disk, to an agent: {}", proof.snapshot);
+        assert!(
+            proof.snapshot["read"] == false || proof.snapshot["full_disk_access"] == true,
+            "{}",
+            proof.snapshot
+        );
+        proof.step("a snapshot of the disk gives the keys to no program without Full Disk Access; what one with it gets is recorded in this proof");
+    } else {
+        proof.snapshot = json!({"not_tried": format!("{said} {why}").trim()});
+        println!("NOT TRIED, this Mac takes no snapshot of its disk: {made} {said} {why}");
+    }
 
     // ---- Damage ----
     let mode = fs::metadata("/opt/ratatoskr").unwrap().mode();
