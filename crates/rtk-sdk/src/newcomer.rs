@@ -550,6 +550,12 @@ fn mandatory(
         departed.extend(crate::facts::load(ctx.tx, *principal)?);
     }
     let labels = Some(crate::label_state::snapshot(ctx, space, roster)?);
+    #[cfg(feature = "test-support")]
+    let labels = if ctx.tx.exists(space::LEGACY_LABELS, space.as_bytes())? {
+        None
+    } else {
+        labels
+    };
     let roots = crate::trust::rotations(ctx, roster)?;
     Ok(Handoff {
         space,

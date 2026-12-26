@@ -3154,8 +3154,14 @@ fn invite_by(
             .entry(invitee)
             .or_insert_with(|| expected_rights(&record.policy, invitee));
     }
+    let label_snapshot = crate::LabelStateSnapshot::default();
+    #[cfg(feature = "test-support")]
+    let label_snapshot = ctx
+        .tx
+        .get(LEGACY_LABELS, space.as_bytes())?
+        .unwrap_or(label_snapshot);
     let invitation = Invitation {
-        label_snapshot: Default::default(),
+        label_snapshot,
         space,
         inviter: me,
         inviter_device: ctx.inner.device,
@@ -4702,11 +4708,24 @@ pub(crate) fn link_grant(
 }
 
 #[cfg(feature = "test-support")]
+pub(crate) const LEGACY_LABELS: &str = "legacy-invitation-labels";
+#[cfg(feature = "test-support")]
 const CARDLESS: &str = "admits-without-card";
 #[cfg(feature = "test-support")]
 pub(crate) const UNCOMPARED: &str = "admits-without-comparison";
 #[cfg(feature = "test-support")]
 impl crate::Endpoint {
+    /// Emulate an older inviter that signed the snapshot in the invitation
+    /// and omitted it from the sealed Welcome.
+    pub async fn use_legacy_invitation_labels(
+        &self,
+        space: SpaceId,
+        labels: crate::LabelStateSnapshot,
+    ) -> Result<()> {
+        self.run(move |ctx| ctx.tx.put(LEGACY_LABELS, space.as_bytes(), &labels))
+            .await
+    }
+
     /// Test support: from now on admit to `space` without saying who the newcomer is, as happens
     /// where this device cannot prove it.
     pub async fn admit_without_card(&self, space: SpaceId) -> Result<()> {
