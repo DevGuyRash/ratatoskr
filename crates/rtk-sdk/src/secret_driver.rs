@@ -319,7 +319,7 @@ pub async fn carry_feed<F, Fut>(
 ) -> Result<()>
 where
     F: Fn(rtk_proto::endpoint_feeds::FeedQuery) -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<u8>>>,
+    Fut: std::future::Future<Output = Result<crate::secret_gate::CustodianPage>>,
 {
     use rtk_custodian::protocol::{GateAnswer, GateCall};
     let mut call = GateCall::Feed { handle };
@@ -328,10 +328,11 @@ where
         match gate.ask(call).await? {
             GateAnswer::Done => return Ok(()),
             GateAnswer::Feed(query) => {
+                let page = fetch(query).await?;
                 call = GateCall::ApplyFeed {
-                    admission: None,
+                    admission: page.admission,
                     handle,
-                    snapshot: fetch(query).await?,
+                    snapshot: page.snapshot,
                 }
             }
             GateAnswer::Refused(Outcome::PolicyInputStale) if !raced => {

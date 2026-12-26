@@ -1708,3 +1708,55 @@ async fn a_secret_end_crosses_the_link_live_and_on_member_resume() {
     ));
     world.close([alice, bob]).await;
 }
+
+/// §7.11, §18.1. The home broker forwards a separate reader's challenge.
+/// Only the sequencer can answer it and the reader retains its own prefix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_custodians_question_survives_the_home_relay_and_partner_restart() {
+    use rtk_proto::endpoint_feeds::{FeedQuery, FeedSnapshot, verified};
+    let mut world = World::peered().await;
+    let (alice, bob, space) = together(&world, true).await;
+    bob.client.follow_partners().await.unwrap();
+    let peer = world.a_pki.broker.verifying_key();
+    let home = world.b_pki.broker.verifying_key();
+    let mut query = FeedQuery {
+        nonce: [43; 32],
+        device: bob.member.device,
+        spaces: vec![space],
+        cursors: vec![],
+    };
+    let page = bob.client.custodian_feed(query.clone()).await.unwrap();
+    let proof = page.admission.unwrap();
+    let permission =
+        rtk_proto::admission::verified(&proof, &home, &peer, bob.member.principal, space)
+            .unwrap()
+            .unwrap();
+    assert_eq!(permission.device, query.device);
+    assert_eq!(permission.org, world.b_pki.org);
+    let signed: rtk_proto::Signed<FeedSnapshot> = rtk_codec::from_slice(&page.snapshot).unwrap();
+    assert!(verified(&signed, &query, &home).is_err());
+    let first = verified(&signed, &query, &peer).unwrap();
+    assert!(first.feeds.is_some());
+    query.cursors.clone_from(&first.cursors);
+    query.nonce = [56; 32];
+    let mut wrong = query.clone();
+    wrong.device = alice.member.device;
+    assert!(
+        matches!(bob.client.custodian_feed(wrong).await,Err(e) if e.outcome()==Outcome::PolicyDenied)
+    );
+    let address = world.alices().addr;
+    world.a.take().unwrap().stop().await;
+    assert!(
+        matches!(bob.client.custodian_feed(query.clone()).await,Err(e) if e.outcome()==Outcome::PolicyInputStale)
+    );
+    world.starts(0, address).await;
+    bob.client.follow_partners().await.unwrap();
+    let again = bob.client.custodian_feed(query.clone()).await.unwrap();
+    let signed = rtk_codec::from_slice(&again.snapshot).unwrap();
+    assert!(verified(&signed, &query, &peer).unwrap().feeds.is_some());
+    bob.member.endpoint.trust_partners(None).await.unwrap();
+    assert!(
+        matches!(bob.client.custodian_feed(query).await,Err(e) if e.outcome()==Outcome::NotAdmitted)
+    );
+    world.close([alice, bob]).await;
+}

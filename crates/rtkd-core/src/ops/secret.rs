@@ -193,9 +193,9 @@ async fn forward(
     endpoint
         .sequencer()
         .await?
-        .refresh_authority()
+        .refresh_secret_authority(input.space)
         .await
-        .map_err(domain)?;
+        .map_err(crate::secret_reception::feed_error)?;
     let thread = match input.thread {
         Some(thread) => thread,
         None => {
@@ -481,9 +481,9 @@ async fn prepare_put(
     endpoint
         .sequencer()
         .await?
-        .refresh_authority()
+        .refresh_secret_authority(input.metadata.space)
         .await
-        .map_err(|error| crate::endpoint::assembly(error, "secret authority-feed refresh"))?;
+        .map_err(crate::secret_reception::feed_error)?;
     endpoint
         .endpoint()
         .secret_gate_state(input.metadata.space, "secret:create".into())
@@ -2646,7 +2646,10 @@ async fn reveal(
     }
     recipients::checkable(&endpoint, peer(&context)?).await?;
     let client = endpoint.sequencer().await?;
-    client.refresh_authority().await.map_err(domain)?;
+    client
+        .refresh_secret_authority(record.space)
+        .await
+        .map_err(crate::secret_reception::feed_error)?;
     endpoint
         .endpoint()
         .secret_gate_state(record.space, "secret:use".into())
@@ -2891,7 +2894,10 @@ async fn confirm_reveal(
             },
         );
     }
-    client.refresh_authority().await.map_err(domain)?;
+    client
+        .refresh_secret_authority(record.space)
+        .await
+        .map_err(crate::secret_reception::feed_error)?;
     crate::secret_state::require_not_ended(&context.state_dir, record.policy.handle)?;
     crate::secret_ends::require_standing(&endpoint, record.gift).await?;
     let state = endpoint

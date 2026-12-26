@@ -437,7 +437,7 @@ pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<SecretStandin
         return Ok(SecretStanding::Ended(end));
     }
     let record: SpaceRecord = crate::space::load(ctx.tx, gift.space)?;
-    if !crate::rejoin::reads_feeds(ctx, &record)? {
+    if !crate::sequencer::followed(ctx, gift.space)? || !crate::rejoin::reads_feeds(ctx, &record)? {
         return Ok(SecretStanding::Unknown);
     }
     let read: ReadThrough = ctx.tx.get(READ, gift.space.as_bytes())?.unwrap_or_default();

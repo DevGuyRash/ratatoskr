@@ -77,7 +77,7 @@ impl Endpoint {
         {
             return Err(Outcome::NotFound.into());
         }
-        broker.refresh_authority().await?;
+        broker.refresh_secret_authority(space).await?;
         self.require_secret_standing(gift).await?;
         let delivery = self.gateway_secret(space, handle).await?;
         if delivery.gift != gift {

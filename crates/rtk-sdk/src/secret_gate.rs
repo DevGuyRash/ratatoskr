@@ -461,29 +461,112 @@ pub(crate) async fn take_feeds(
         .await
 }
 
+/// The sequencer's exact response, accompanied (never rewritten) by the two
+/// brokers' admission evidence for a foreign space.
+pub struct CustodianPage {
+    pub snapshot: Vec<u8>,
+    pub admission: Option<Box<rtk_proto::Signed<rtk_proto::admission::AdmissionReceipt>>>,
+}
+
+fn partner_error(error: SdkError) -> SdkError {
+    use rtk_types::HasOutcome;
+    match error.outcome() {
+        Outcome::TargetUnavailable
+        | Outcome::NotFound
+        | Outcome::OutcomeUnknown { .. }
+        | Outcome::TimedOut
+        | Outcome::Overloaded
+        | Outcome::Fenced => Outcome::PolicyInputStale.into(),
+        _ => error,
+    }
+}
+
+fn route(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Partner>> {
+    if let Some(reason) = crate::sequencer::held(ctx, space)? {
+        return Err(partner_error(reason.into()));
+    }
+    crate::sequencer::partner(ctx.tx, space)
+}
+
 impl crate::BrokerClient {
-    /// Carry a custodian's own challenge to the home broker. Its response
-    /// belongs to that reader and never advances this endpoint's cursors.
+    /// Refresh the endpoint's own authority before a decision in this space.
+    /// No unrelated partner has to answer and this never refreshes the custodian.
+    pub async fn refresh_secret_authority(&self, space: SpaceId) -> Result<()> {
+        self.refresh_authority().await?;
+        let at = self.endpoint.run(move |ctx| route(ctx, space)).await?;
+        if let Some(peer) = at {
+            read_feeds_of(&self.endpoint, self, Some(peer))
+                .await
+                .map_err(partner_error)?;
+            self.synchronize_burns_in(vec![space])
+                .await
+                .map_err(partner_error)?;
+        }
+        Ok(())
+    }
+
+    /// Sign only the reader's own single-space question for this device.
+    /// The home broker routes it by space. This response belongs exclusively
+    /// to that reader and never advances the endpoint's cursors.
     pub async fn custodian_feed(
         &self,
         query: rtk_proto::endpoint_feeds::FeedQuery,
-    ) -> Result<Vec<u8>> {
-        let frame = self
+    ) -> Result<CustodianPage> {
+        let (space, at, frame) = self
             .endpoint
             .run(move |ctx| {
+                let [space] = query.spaces.as_slice() else {
+                    return Err(Outcome::PolicyDenied.into());
+                };
+                let space = *space;
                 if query.device != ctx.inner.device
-                    || query.spaces.len() != 1
-                    || !feed_spaces(ctx, None)?.contains(&query.spaces[0])
+                    || query
+                        .cursors
+                        .iter()
+                        .any(|c| matches!(c.scope,rtk_proto::Scope::Space(s) if s!=space))
                 {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let at = route(ctx, space)?;
+                if !feed_spaces(ctx, at.as_ref())?.contains(&space) {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let cap = rtk_proto::caps::SIGNATURE_BINDING
                     .parse()
                     .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
-                crate::client::domain_frame(ctx, cap, "endpoint.feeds".into(), query.clone())
+                let frame = crate::client::domain_frame(ctx, cap, "endpoint.feeds".into(), query)?;
+                Ok((space, at, frame))
             })
             .await?;
-        Ok(self.domain(frame).await?.body)
+        let admission = if at.is_some() {
+            Some(Box::new(
+                self.endpoint
+                    .custody_admission(self, space)
+                    .await
+                    .map_err(partner_error)?,
+            ))
+        } else {
+            None
+        };
+        let reply = self.domain(frame).await.map_err(|error| {
+            if at.is_some() {
+                partner_error(error)
+            } else {
+                error
+            }
+        })?;
+        self.endpoint
+            .run(move |ctx| {
+                if route(ctx, space)? != at || !feed_spaces(ctx, at.as_ref())?.contains(&space) {
+                    return Err(Outcome::NotAdmitted.into());
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(CustodianPage {
+            snapshot: reply.body,
+            admission,
+        })
     }
 }
 

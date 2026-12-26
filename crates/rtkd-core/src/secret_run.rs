@@ -854,7 +854,10 @@ mod implementation {
             .clone();
         // Decide on current authority: a restarted endpoint refreshes it before its first use.
         let client = endpoint.sequencer().await?;
-        client.refresh_authority().await.map_err(domain)?;
+        client
+            .refresh_secret_authority(record.space)
+            .await
+            .map_err(crate::secret_reception::feed_error)?;
         endpoint
             .endpoint()
             .secret_gate_state(record.space, "secret:use".into())

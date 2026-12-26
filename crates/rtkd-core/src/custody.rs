@@ -805,6 +805,10 @@ impl CustodianPeer {
                     "the clocks of this machine and of the custodian's are more than a minute apart; set both right",
                 )
             }
+            (_, Outcome::PolicyInputStale) => Error::refused(
+                Outcome::PolicyInputStale,
+                "the custodian needs current evidence before use. Check the revocation feed from the space server, the partner connection and both clocks",
+            ),
             (_, Outcome::CeremonyRequired) => no_grant(),
             (_, outcome) => Error::refused(outcome, "custodian refused the secret use"),
         }

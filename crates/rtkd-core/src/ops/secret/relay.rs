@@ -327,7 +327,10 @@ pub(super) async fn relay(
     let _write = crate::secret_state::lock(input.handle).await;
     let held = Usable::load(&context.state_dir, input.handle, me, sdk).await?;
     let client = endpoint.sequencer().await?;
-    client.refresh_authority().await.map_err(domain)?;
+    client
+        .refresh_secret_authority(held.space)
+        .await
+        .map_err(crate::secret_reception::feed_error)?;
     let state = sdk
         .secret_gate_state(held.space, "secret:share".into())
         .await
@@ -426,7 +429,10 @@ pub(super) async fn relay(
         .map_err(domain)?;
     let evidence =
         recipients::relay_evidence(&endpoint, peer, &client, &child, recipient, authority).await?;
-    client.refresh_authority().await.map_err(domain)?;
+    client
+        .refresh_secret_authority(held.space)
+        .await
+        .map_err(crate::secret_reception::feed_error)?;
     let state = sdk
         .secret_gate_state(held.space, "secret:share".into())
         .await
