@@ -338,6 +338,9 @@ pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
         {
             crate::derivation::forget_draft(tx, &crate::store::stored_body(&bytes)?)?;
         }
+        if entry.meta.kind == Kind::Approval {
+            tx.delete(crate::approval::REQUIRED_PROOF, &entry.id.0)?;
+        }
         crate::transmission::settled(tx, entry.id)?;
         tx.delete(kind::OUTBOX_OPEN, &key)
     }
@@ -1618,6 +1621,26 @@ pub(crate) fn prepare_entry(
     let space = record.space;
     if !matches!(entry.state, EntryState::Queued) {
         return Ok(true);
+    }
+    // Even an offline export must wait for proof acceptance before sealing
+    // the answer into the sender chain (§6.9).
+    if entry.meta.kind == Kind::Approval
+        && let Some(proof) = ctx
+            .tx
+            .get::<OutboxId>(crate::approval::REQUIRED_PROOF, &entry.id.0)?
+    {
+        match load(ctx.tx, proof)?
+            .ok_or_else(|| crate::store::missing("approval proof"))?
+            .state
+        {
+            EntryState::Accepted { .. } => {}
+            EntryState::Queued | EntryState::Prepared { .. } => return Ok(false),
+            EntryState::Failed(reason) => {
+                entry.state = EntryState::Failed(reason);
+                store(ctx.tx, &entry)?;
+                return Ok(true);
+            }
+        }
     }
     if ctx.tx.exists(
         crate::derivation::FORK_ATTACHMENTS,

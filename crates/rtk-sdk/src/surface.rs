@@ -991,7 +991,7 @@ impl Endpoint {
             let question = crate::ops::held_question(ctx, &held)?;
             let (ask, _) = preview(ctx, &held, &question, &record)?;
             let ceremony_required = ctx.inner.registry.resolve(&question.op).ceremony_required;
-            let excluded = [held.requester, ctx.principal()?];
+            let excluded = [held.requester];
             let approvers = if ceremony_required {
                 crate::approval::named_people(ctx, &record, &excluded)?
             } else {
@@ -1045,8 +1045,13 @@ impl Endpoint {
         let ask = self
             .run_changed(move |ctx| {
                 let (message, ask) = crate::bridge_approval::read_question(ctx, input.message)?;
-                if message.sender == ctx.principal()?
-                    || ctx.inner.registry.resolve(&ask.op).ceremony_required
+                if ctx.inner.registry.resolve(&ask.op).ceremony_required
+                    || !crate::bridge_approval::can_answer(
+                        ctx,
+                        &ask,
+                        message.sender,
+                        ctx.principal()?,
+                    )?
                 {
                     return Err(Outcome::PolicyDenied.into());
                 }
