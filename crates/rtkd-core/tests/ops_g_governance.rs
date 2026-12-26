@@ -1968,6 +1968,15 @@ async fn security_questions_about_a_shared_space_are_answered_from_its_state() {
 }
 
 async fn preflight_send(api: &api::Api, space: rtk_types::SpaceId) -> PreflightResult {
+    preflight_mention(api, space, None, true).await
+}
+
+async fn preflight_mention(
+    api: &api::Api,
+    space: rtk_types::SpaceId,
+    mentioned: Option<rtk_types::PrincipalId>,
+    cached_only: bool,
+) -> PreflightResult {
     let reply = api
         .call::<ops::Preflight>(&PreflightRequest {
             action: PreflightAction::Send(MessageSendRequest {
@@ -1978,7 +1987,14 @@ async fn preflight_send(api: &api::Api, space: rtk_types::SpaceId) -> PreflightR
                 reply_to: None,
                 automatic: None,
                 quote: None,
-                mentions: Vec::new(),
+                mentions: mentioned
+                    .into_iter()
+                    .map(|principal| rtk_proto::Mention {
+                        target: rtk_proto::MentionTarget::Principal(principal),
+                        start: 6,
+                        end: 9,
+                    })
+                    .collect(),
                 role_mentions: Vec::new(),
                 refs: Vec::new(),
                 attachments: Vec::new(),
@@ -1988,7 +2004,7 @@ async fn preflight_send(api: &api::Api, space: rtk_types::SpaceId) -> PreflightR
                 burn: None,
                 derivative_policy: None,
             }),
-            cached_only: true,
+            cached_only,
         })
         .await;
     match reply.reply {
@@ -2026,9 +2042,26 @@ async fn a_preflight_answers_from_the_consent_a_member_published() {
         b.call::<ops::ConsentPublish>(&SpaceRequest { space: f.space })
             .await,
     );
-    until(async || predicted().await.outcome != Some(Outcome::Unknown)).await;
-    let after = predicted().await;
-    assert_ne!(after.reached, Prediction::Unknown);
+    // No polling or explicit synchronization by the caller after the other member publishes.
+    let refreshed = preflight_mention(&a, f.space, None, false).await;
+    assert!(!refreshed.cached_only);
+    let after = refreshed
+        .recipients
+        .iter()
+        .find(|r| r.principal == bob)
+        .unwrap();
+    assert_eq!(after.reached, Prediction::Yes);
+    assert_eq!(after.flagged, Prediction::No);
+    let mention = preflight_mention(&a, f.space, Some(bob), true).await;
+    assert_eq!(
+        mention
+            .recipients
+            .iter()
+            .find(|r| r.principal == bob)
+            .unwrap()
+            .flagged,
+        Prediction::Yes
+    );
     // The publisher learns nothing about the other member from its own publication.
     let other = preflight_send(&b, f.space)
         .await

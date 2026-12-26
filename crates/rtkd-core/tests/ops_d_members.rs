@@ -1172,7 +1172,9 @@ async fn attachment_ranges_are_authenticated_and_a_local_burn_refuses_reading() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserved() {
-    let team = Team::new().await;
+    use rtk_env::Clock;
+    let clock = Arc::new(rtk_env::ManualClock::new(rtk_env::SystemClock.now()));
+    let team = Team::with_pki(Pki::new(clock.clone())).await;
     let id = team
         .alice
         .endpoint
@@ -1206,6 +1208,7 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
         preview.snapshot, repeated.snapshot,
         "identical policy has one snapshot ID"
     );
+    clock.advance(DurationMs::from_secs(1));
     let refreshed = completed(
         b.call::<ops::Preflight>(&PreflightRequest {
             action: PreflightAction::Send(send(team.space, "not submitted")),
@@ -1215,7 +1218,11 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
     );
     assert!(
         !refreshed.cached_only,
-        "a broker authority read is not reported as cache-only"
+        "the receiver covered the position observed at the broker"
+    );
+    assert_ne!(
+        preview.snapshot, refreshed.snapshot,
+        "expiry decisions use the captured time"
     );
     let device = completed(
         b.call::<ops::Explain>(&ExplainRequest {
@@ -2041,7 +2048,21 @@ async fn request_explanations_show_journaled_e2_and_uncertain_e3_without_opening
                     }
                 );
                 assert!(explanation.detail.is_some() && explanation.mermaid.is_some());
+                assert!(explanation.role_version.is_none());
+                assert!(
+                    explanation
+                        .unknown
+                        .iter()
+                        .any(|item| item.contains("role version"))
+                );
                 assert!(!explanation.authority.is_empty());
+                assert!(
+                    explanation
+                        .authority
+                        .iter()
+                        .all(|head| Some(head.decode().unwrap().generation)
+                            == explanation.generation)
+                );
                 assert_eq!(explanation.generation, Some(Generation(1)));
                 assert!(
                     !serde_json::to_string(&explanation)
@@ -2358,6 +2379,7 @@ async fn join_request_and_webhook_explanations_show_only_the_authorized_declared
         })
         .await,
     );
+    assert!(webhook.unknown.iter().any(|item| item == "notice history"));
     let trace = webhook.registration.unwrap();
     assert_eq!(
         trace.kind,

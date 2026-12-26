@@ -78,20 +78,7 @@ pub(super) async fn dispatch(
                     compose.attachments.push(prepared.map_err(domain)?);
                 }
             }
-            compose.mentions = input.mentions;
-            compose
-                .mentions
-                .extend(input.role_mentions.into_iter().map(|mention| {
-                    rtk_proto::Mention {
-                        target: rtk_proto::MentionTarget::Role {
-                            role: mention.role,
-                            // Zero asks the endpoint for the epoch in force when it queues this.
-                            membership_epoch: 0,
-                        },
-                        start: mention.start,
-                        end: mention.end,
-                    }
-                }));
+            compose.mentions = mentions(input.mentions, input.role_mentions);
             compose.refs = input
                 .refs
                 .into_iter()
@@ -1051,4 +1038,22 @@ async fn search(
             next_cursor: None,
         },
     )
+}
+
+pub(super) fn mentions(
+    mut mentions: Vec<rtk_proto::Mention>,
+    roles: Vec<rtk_api::dto::RoleMention>,
+) -> Vec<rtk_proto::Mention> {
+    mentions.extend(roles.into_iter().map(|mention| {
+        rtk_proto::Mention {
+            target: rtk_proto::MentionTarget::Role {
+                role: mention.role,
+                // Zero asks the endpoint for the epoch in force when it queues this.
+                membership_epoch: 0,
+            },
+            start: mention.start,
+            end: mention.end,
+        }
+    }));
+    mentions
 }

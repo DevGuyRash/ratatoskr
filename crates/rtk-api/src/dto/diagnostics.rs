@@ -16,6 +16,9 @@ pub struct ExplainRequest {
 /// Authorized trace and optional locally rendered Mermaid source; never a secret value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ExplainResult {
+    /// Observations missing from this answer. Empty histories do not establish absence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown: Vec<String>,
     pub target: ExplainTarget,
     /// Kind-specific, authorized metadata from the explain composer; never sealed content,
     /// unpublished consent, capability tokens, private keys or secret values.
@@ -216,6 +219,9 @@ pub struct PreflightRequest {
 /// Advisory, side-effect-free assessment of a named snapshot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PreflightResult {
+    /// Observations missing from this answer. Empty histories do not establish absence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown: Vec<String>,
     pub snapshot: PolicySnapshotId,
     pub cached_only: bool,
     pub advisory: bool,
@@ -446,8 +452,8 @@ pub struct DelegationTrace {
     pub request: RequestId,
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
-    #[schemars(with = "Via<Generation>")]
-    pub role_version: Generation,
+    #[schemars(with = "Option<Via<Generation>>")]
+    pub role_version: Option<Generation>,
     #[schemars(with = "Via<Generation>")]
     pub generation: Generation,
 }

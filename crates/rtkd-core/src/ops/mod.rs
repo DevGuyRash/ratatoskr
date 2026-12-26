@@ -303,6 +303,21 @@ pub async fn dispatch_with_caller(
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
+    let scoped = apart(move || dispatch_scoped(caller, operation, request, context));
+    if operation == OperationId::Preflight {
+        // Include frontend space-label checks in the same read-only scope.
+        rtk_sdk::Endpoint::preview_reads(scoped).await
+    } else {
+        scoped.await
+    }
+}
+
+async fn dispatch_scoped(
+    caller: Option<ApiCaller>,
+    operation: OperationId,
+    request: Request,
+    context: Arc<DispatchContext>,
+) -> Result<Value> {
     if request.operation() != operation {
         return Err(Error::malformed("operation mismatch"));
     }
@@ -397,29 +412,31 @@ pub async fn dispatch_with_caller(
                     );
                 }
             }
-            if matches!(
-                operation,
-                OperationId::SpaceList
-                    | OperationId::ThreadList
-                    | OperationId::MessageSearch
-                    | OperationId::Inbox
-                    | OperationId::InboxWatch
-                    | OperationId::InboxHook
-                    | OperationId::RoleList
-                    | OperationId::GrantList
-                    | OperationId::LinkList
-                    | OperationId::SecretList
-                    | OperationId::WebhookList
-                    | OperationId::BridgeList
-                    | OperationId::BridgeProposals
-                    | OperationId::ApprovalList
-                    | OperationId::NotifyList
-                    | OperationId::NoticeList
-                    | OperationId::SubscriptionList
-                    | OperationId::QuorumList
-                    | OperationId::CallList
-                    | OperationId::ReportList
-            ) && spaces.is_empty()
+            if (matches!(&request, Request::Explain(input) if matches!(input.target, rtk_api::dto::ExplainTarget::Bound(_)))
+                || matches!(
+                    operation,
+                    OperationId::SpaceList
+                        | OperationId::ThreadList
+                        | OperationId::MessageSearch
+                        | OperationId::Inbox
+                        | OperationId::InboxWatch
+                        | OperationId::InboxHook
+                        | OperationId::RoleList
+                        | OperationId::GrantList
+                        | OperationId::LinkList
+                        | OperationId::SecretList
+                        | OperationId::WebhookList
+                        | OperationId::BridgeList
+                        | OperationId::BridgeProposals
+                        | OperationId::ApprovalList
+                        | OperationId::NotifyList
+                        | OperationId::NoticeList
+                        | OperationId::SubscriptionList
+                        | OperationId::QuorumList
+                        | OperationId::CallList
+                        | OperationId::ReportList
+                ))
+                && spaces.is_empty()
             {
                 spaces.extend(
                     scoped
@@ -510,7 +527,9 @@ pub async fn dispatch_with_caller(
             );
         }
     }
-    context.resume_joins().await;
+    if operation != Preflight {
+        context.resume_joins().await;
+    }
     if let Request::RequestGet(input) = &request
         && let Some(value) = governance::join_read(&context, input).await?
     {
@@ -709,7 +728,9 @@ pub async fn dispatch_with_caller(
         }
     };
     let result = result.await;
-    joins.resume_joins().await;
+    if operation != Preflight {
+        joins.resume_joins().await;
+    }
     // §6.7 rule 6: an agent whose automatic replies stop asks its controller.
     if let Some(principal) = activated
         && matches!(

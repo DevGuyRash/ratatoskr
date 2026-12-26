@@ -328,6 +328,12 @@ async fn scenario() {
             })
             .await,
     );
+    assert!(
+        explained
+            .unknown
+            .iter()
+            .any(|item| item == "delivery history")
+    );
     let trace = explained.registration.expect("a registration trace");
     assert_eq!(trace.kind, Some(RegistrationKind::Bridge));
     assert_eq!(
