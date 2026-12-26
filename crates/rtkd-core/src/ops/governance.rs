@@ -166,6 +166,7 @@ pub(super) async fn dispatch(
             crate::api::completed(
                 operation,
                 rtk_api::dto::SendResult {
+                    idempotency_key: None,
                     message: sdk.sent_ref(id).await.map_err(domain)?,
                     requested: rtk_types::WakeLevel::Interrupt,
                     granted: sdk.wake_granted(id).await.map_err(domain)?,
