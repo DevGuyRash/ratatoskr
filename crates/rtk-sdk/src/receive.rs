@@ -1696,8 +1696,9 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             ctx.tx.raw().execute_batch("SAVEPOINT rtk_item")?;
             ctx.unjudged.set(false);
             let processed = process_delivery(ctx, *deliver, bundle_state);
-            let retired_progress =
-                live && matches!(&processed, Ok(Processed::RetiredProgress(_)));
+            // Erasure evidence comes from the sequencer even when the matching
+            // header arrived by file. Its transport still cannot grant a wake.
+            let retired_progress = matches!(&processed, Ok(Processed::RetiredProgress(_)));
             let report = match processed {
                 Ok(Processed::Done(report) | Processed::RetiredProgress(report)) => {
                     ctx.tx.raw().execute_batch("RELEASE rtk_item")?;
@@ -1905,7 +1906,7 @@ fn process_delivery(
         return Ok(Processed::Done(quiet));
     }
     if deliver.mls.is_empty() {
-        return header_only(ctx, &record, &annotation, &header);
+        return header_only(ctx, &record, &annotation, &header, bundle_state.is_some());
     }
     foreign_delivery(ctx, &record, deliver, bundle_state)
 }
@@ -1920,6 +1921,7 @@ fn header_only(
     record: &SpaceRecord,
     annotation: &SignedAnnotation,
     header: &SignedHeader,
+    bundled: bool,
 ) -> Result<Processed> {
     let message = annotation.statement.message_ref();
     if header.statement.op_class == OpClass::Membership {
@@ -1932,7 +1934,7 @@ fn header_only(
     // broker can say that something burned.
     let proven = matches!(
         burned_ahead(ctx, message.space, message.seq)?,
-        Some(Ok(item)) if item.annotation().statement.message_ref() == message
+        Some(Ok(item)) if item.annotation().statement.same_item(&annotation.statement)
     );
     let device = header.statement.sender_device;
     // Nor does a header say anything before its sender's signature holds.
@@ -1954,6 +1956,17 @@ fn header_only(
     }
     let me = ctx.principal()?;
     let addressed = crate::ops::addressed(ctx.tx, record, &header.statement, me)?;
+    let progress = addressed
+        && header.statement.kind == rtk_types::Kind::Progress
+        && header.statement.parent_request.is_none();
+    // A courier can omit the body. Do not pass an unverified claim transition:
+    // the next result needs its fence, and reconnect resumes after the cursor.
+    // The ordered receiver retries this position when the broker supplies the
+    // missing delivery or a matching signed burn proof.
+    if bundled && progress && header.statement.claimed_state_change.is_some() && !(burned || proven)
+    {
+        return Ok(Processed::Wait);
+    }
     let status = if burned {
         MessageStatus::Burned
     } else if !addressed {
@@ -1993,17 +2006,11 @@ fn header_only(
         receipts: Vec::new(),
         denial: None,
     };
-    Ok(
-        if (burned || proven)
-            && addressed
-            && header.statement.kind == rtk_types::Kind::Progress
-            && header.statement.parent_request.is_none()
-        {
-            Processed::RetiredProgress(report)
-        } else {
-            Processed::Done(report)
-        },
-    )
+    Ok(if (burned || proven) && progress {
+        Processed::RetiredProgress(report)
+    } else {
+        Processed::Done(report)
+    })
 }
 
 /// This device's own message came back (a redelivery after a lost acceptance, or catch-up):
