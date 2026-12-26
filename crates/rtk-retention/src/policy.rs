@@ -502,7 +502,8 @@ pub(crate) fn evaluate(
         return Ok(BurnDecision::Keep);
     };
     let floor = envelope.floor_at(sequenced_at)?;
-    if now < floor {
+    // Without a floor nothing is held, also where this clock is behind the sequencer's.
+    if envelope.retention.floor() != DurationMs::ZERO && now < floor {
         if matches!(cause, BurnCause::Explicit | BurnCause::OwnCopy) && !class.hide_until_floor {
             return Err(Error::Refused(Outcome::BurnConflictsRetentionFloor));
         }
