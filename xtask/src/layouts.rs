@@ -542,7 +542,21 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
     let released = tempfile::tempdir().map_err(|e| e.to_string())?;
     crate::reproduce::export(root, read("release-baseline")?.trim(), released.path())?;
     let changes = Layouts::read(root)?.changes(&Layouts::read(released.path())?);
-    Ok(judge(&changes, &accepted))
+    let mut problems = judge(&changes, &accepted);
+    // §23.4. The first baseline predates control negotiation. Once released,
+    // every identifier-to-inventory binding must survive all later releases.
+    let pins = "xtask/tests/controls.sha256";
+    let previous = released.path().join(pins);
+    if previous.try_exists().map_err(|e| e.to_string())? {
+        let published = std::fs::read_to_string(previous).map_err(|e| e.to_string())?;
+        let current = std::fs::read_to_string(root.join(pins)).map_err(|e| e.to_string())?;
+        if !current.starts_with(&published) {
+            problems.push(format!(
+                "{pins}: published control identifiers are append-only"
+            ));
+        }
+    }
+    Ok(problems)
 }
 
 fn entries(directory: &Path) -> Result<Vec<std::path::PathBuf>, String> {

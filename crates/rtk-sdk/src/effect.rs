@@ -56,7 +56,7 @@ use crate::store::kind;
 
 mod settlement;
 pub use settlement::Shown;
-pub(crate) use settlement::{EXTENSION_TARGET, receive_extension_target};
+pub(crate) use settlement::{EXTENSION_TARGET_CONTROL, receive_extension_target};
 
 /// What the deployment declares about an external system (§10.2): only a system that keeps
 /// idempotency keys durably, offers lookup by key and retains keys longer than every retry
@@ -3019,7 +3019,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                 log.space,
                 log.thread,
                 Payload::Control(ControlPayload::Domain {
-                    name: EXTENSION_TARGET.into(),
+                    name: EXTENSION_TARGET_CONTROL.into(),
                     body: rtk_codec::to_vec(&(attempt, contract.destination))?,
                 }),
             );

@@ -27,8 +27,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-pub(crate) const OFFER: &str = "rtk.secret.offer/1";
-pub(crate) const ANSWER: &str = "rtk.secret.offer-answer/1";
+pub(crate) const OFFER_CONTROL: &str = "rtk.secret.offer/1";
+pub(crate) const ANSWER_CONTROL: &str = "rtk.secret.offer-answer/1";
 const CONSENT: &str = "secret-consent";
 const ANSWERED: &str = "secret-consent-answered";
 /// Secrets sealed to this device's custodian that its driver has not handed over yet.
@@ -243,7 +243,7 @@ pub(crate) fn answer(
         secret,
         refusal,
     };
-    let queued = crate::outbox::queue(ctx, control(record, ANSWER, &answer)?);
+    let queued = crate::outbox::queue(ctx, control(record, ANSWER_CONTROL, &answer)?);
     // One this principal may not send is no answer; the offer itself stands in the space.
     if crate::receive::verdict(queued)?.is_ok() {
         ctx.tx.put(ANSWERED, &key, &ctx.now)?;
@@ -602,7 +602,7 @@ impl BrokerClient {
                             to: missing,
                             secret,
                         };
-                        let compose = control(&record, OFFER, &offer)?;
+                        let compose = control(&record, OFFER_CONTROL, &offer)?;
                         crate::outbox::queue(ctx, compose)
                     })
                     .await?;

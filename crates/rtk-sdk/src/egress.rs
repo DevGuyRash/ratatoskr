@@ -12,8 +12,8 @@ const HOLD: &str = "egress-growth-hold";
 /// The declaration this device will join a space with, by space.
 const PREPARED: &str = "prepared-join-egress";
 /// The room's notice of a link its creator made (§13.5).
-pub(crate) const LINK_CREATED: &str = "link-created";
-pub(crate) const REATTEST: &str = "rtk-sdk.admission-reattest";
+pub(crate) const LINK_CREATED_CONTROL: &str = "link-created";
+pub(crate) const REATTEST_CONTROL: &str = "rtk-sdk.admission-reattest";
 /// A member's human took note of new destinations before it sends on.
 pub(crate) const ACKNOWLEDGED_CONTROL: &str = "rtk-sdk.egress-growth-acknowledged";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -418,7 +418,7 @@ impl Endpoint {
                     space,
                     record.main_thread,
                     Payload::Control(ControlPayload::Domain {
-                        name: REATTEST.into(),
+                        name: REATTEST_CONTROL.into(),
                         body: rtk_codec::to_vec(&record_signed)?,
                     }),
                 ),
