@@ -197,6 +197,10 @@ impl<T: PlatformTransport> Bridge<T> {
         now: Timestamp,
     ) -> Result<Delivery> {
         let Some(key) = relay else {
+            #[cfg(feature = "email")]
+            if registration.config().platform == crate::Platform::Email {
+                return delivery.fit_plain_email(&self.provision.local.namespace, &registration.config().target);
+            }
             return Ok(delivery);
         };
         #[cfg(not(feature = "openpgp"))]
@@ -339,7 +343,7 @@ impl<T: PlatformTransport> Bridge<T> {
         report: &mut MirrorReport,
     ) -> Result<()> {
         let config = registration.config();
-        let Some((delivery, placeholder)) = self.plan(registration, row).await? else {
+        let Some(delivery) = self.plan(registration, row).await? else {
             return Ok(());
         };
         let now = self.clock.now();
@@ -379,19 +383,19 @@ impl<T: PlatformTransport> Bridge<T> {
             false,
             outcome,
             report,
-            Some(placeholder),
+            Some(!delivery.carries_content()),
         )
         .await
     }
 
     /// Decide what, if anything, this row becomes: `None` when it is not bridged at all
     /// (a direct space, another bridge's data, an undeclared operator), otherwise the
-    /// delivery and whether it is a placeholder.
+    /// the delivery before mail protection and media hosting.
     async fn plan(
         &self,
         registration: &Registration,
         row: &MessageFacts,
-    ) -> Result<Option<(Delivery, bool)>> {
+    ) -> Result<Option<Delivery>> {
         let config = registration.config();
         let secret = row.kind == Kind::Secret;
         let locator = match self.endpoint.create_locator(row.message).await {
@@ -505,10 +509,7 @@ impl<T: PlatformTransport> Bridge<T> {
             // and would count as none.
             self.clock.now(),
         ) {
-            Ok(delivery) => {
-                let placeholder = !delivery.carries_content();
-                Ok(Some((delivery.carried_in(self.carrier), placeholder)))
-            }
+            Ok(delivery) => Ok(Some(delivery.carried_in(self.carrier))),
             // "Not bridged": nothing about it reaches the platform, not even a placeholder.
             Err(Error(Outcome::PolicyDenied | Outcome::CapabilityAbsent)) => Ok(None),
             Err(error) => Err(error),

@@ -92,6 +92,26 @@ async fn an_opted_in_authors_message_is_posted_once_with_its_disclosure_journale
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_size_fallback_is_reported_as_a_placeholder() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    s.bob_opts_in().await;
+    let message = s.says(&s.bob, &s.b, &"a".repeat(32_769)).await;
+    let report = s.bridge.mirror_pass(&registration).await.unwrap();
+    let posts = s.texts();
+    assert_eq!(posts.len(), 1);
+    assert!(posts[0].starts_with(rtk_bridges::outbound::WITHHELD_PLACEHOLDER));
+    assert_eq!((report.posted, report.withheld), (0, 1));
+    sdk::eventually(&s.bob.endpoint, || async {
+        rtk_bridges::dialogue::read_all(&s.bob.endpoint, message.space, rtk_types::Seq(0))
+            .await.unwrap().iter().any(|(_, d)| matches!(d,
+                Some(rtk_bridges::dialogue::Dialogue::Mirrored { message: m, placeholder: true, .. })
+                if *m == message))
+    }).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_author_who_has_not_opted_in_crosses_only_as_a_placeholder_with_a_locator() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::new().await;
