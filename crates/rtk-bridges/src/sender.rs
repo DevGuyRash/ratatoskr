@@ -5,7 +5,7 @@
 //! the `EffectRunner`, so the disclosure intent and attempt record are durable before the
 //! first byte reaches the platform. A fault in one registration is returned to the caller,
 //! which isolates it from every other registration.
-use crate::digest::{Activity, Batch, Flight, Retry};
+use crate::digest::{Accumulation, Activity, Batch, Flight, Retry};
 use crate::error::mapped;
 use crate::notice::{Event, LocalAliases, Locator};
 use crate::outbound::{BoundaryChecks, Delivery, PlatformTransport};
@@ -243,62 +243,38 @@ impl<T: PlatformTransport> Sender<T> {
         let mut announced = false;
         for row in rows {
             let message = row.message;
-            if row.commit {
-                if grown && !announced {
-                    announced = true;
-                    observed += self
-                        .absorb(
-                            registration,
-                            message,
-                            Event::NewMember,
-                            None,
-                            false,
-                            opt_ins,
-                            now,
-                        )
-                        .await?;
-                }
-                high = high.max(message.seq);
-                continue;
-            }
-            if row.author != me && row.kind == Kind::Control {
-                if self.asks_for_decision(space, message, me).await? {
-                    observed += self
-                        .absorb(
-                            registration,
-                            message,
-                            Event::DecisionPending,
-                            Some(row.author),
-                            false,
-                            opt_ins,
-                            now,
-                        )
-                        .await?;
-                }
-            } else if row.author != me {
+            let candidate = if row.commit {
+                (grown && !announced).then_some((Event::NewMember, None, false))
+            } else if row.author == me {
+                None
+            } else if row.kind == Kind::Control {
+                self.asks_for_decision(space, message, me)
+                    .await?
+                    .then_some((Event::DecisionPending, Some(row.author), false))
+            } else {
                 let (mentioned, replied) = match self.endpoint.inbox_entry(message).await {
                     Ok(Some(entry)) => (entry.mentioned, entry.replied_to),
                     _ => (false, false),
                 };
-                if let Some(event) = Self::event_for(&row.kind, mentioned, replied, opt_ins) {
-                    // A view-limited message reports only `new-message`, and no sender.
-                    let (event, sender) = if row.view_limited {
-                        (Event::NewMessage, None)
+                Self::event_for(&row.kind, mentioned, replied, opt_ins).map(|event| {
+                    if row.view_limited {
+                        (Event::NewMessage, None, true)
                     } else {
-                        (event, Some(row.author))
-                    };
-                    observed += self
-                        .absorb(
-                            registration,
-                            message,
-                            event,
-                            sender,
-                            row.view_limited,
-                            opt_ins,
-                            now,
-                        )
-                        .await?;
+                        (event, Some(row.author), false)
+                    }
+                })
+            };
+            if let Some((event, sender, limited)) = candidate {
+                match self
+                    .absorb(registration, message, event, sender, limited, opt_ins, now)
+                    .await?
+                {
+                    // Save the handled prefix and let pass resume or flush the existing batch.
+                    Accumulation::Full => break,
+                    Accumulation::Added => observed += 1,
+                    Accumulation::Unchanged => {}
                 }
+                announced |= row.commit;
             }
             high = high.max(message.seq);
         }
@@ -351,10 +327,10 @@ impl<T: PlatformTransport> Sender<T> {
         view_limited: bool,
         opt_ins: crate::notice::OptIns,
         now: Timestamp,
-    ) -> Result<usize> {
+    ) -> Result<Accumulation> {
         let Some(locator) = self.locator_for(registration, message, event).await else {
             // Burned or hidden before it could be reported: nothing is sent about it.
-            return Ok(0);
+            return Ok(Accumulation::Unchanged);
         };
         let authorization = self
             .authorization(registration, message, event, opt_ins)
@@ -366,12 +342,16 @@ impl<T: PlatformTransport> Sender<T> {
             sender,
             per_principal_burn: view_limited,
         };
-        match registration.accumulate(activity, &authorization, now).await {
-            Ok(()) => Ok(1),
+        match registration
+            .try_accumulate(activity, &authorization, now)
+            .await
+        {
             // Space policy forbids notify, the event is not opted in, or the recipient's
             // digest choice excludes it: no notice, not a fault.
-            Err(Error(Outcome::PolicyDenied | Outcome::DeclinedByRecipientPolicy)) => Ok(0),
-            Err(error) => Err(error),
+            Err(Error(Outcome::PolicyDenied | Outcome::DeclinedByRecipientPolicy)) => {
+                Ok(Accumulation::Unchanged)
+            }
+            result => result,
         }
     }
 
