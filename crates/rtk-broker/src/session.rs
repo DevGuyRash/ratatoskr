@@ -1973,12 +1973,32 @@ where
     B: FnOnce(oneshot::Sender<BrokerResult<T>>) -> Command,
 {
     let (reply, response) = oneshot::channel();
-    let submitted = space.submit(build(reply), shared_retry);
+    let command = build(reply);
+    // A closed mailbox proves non-delivery. Once admitted, only a query
+    // can safely treat the actor's disappearance as unavailability.
+    let inner = match &command {
+        Command::Session { command, .. } => command.as_ref(),
+        other => other,
+    };
+    let query = matches!(
+        inner,
+        Command::Member { .. }
+            | Command::Rights { .. }
+            | Command::Reading { .. }
+            | Command::Readmitters { .. }
+            | Command::BridgeHandoffs { .. }
+            | Command::JoinCard { .. }
+    );
+    let submitted = space.submit(command, shared_retry);
     async move {
         submitted?;
-        response
-            .await
-            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
+        response.await.map_err(|_| {
+            if query {
+                BrokerError::refused(Outcome::TargetUnavailable)
+            } else {
+                unanswered()
+            }
+        })?
     }
 }
 
@@ -2777,6 +2797,11 @@ where
                             return Err(BrokerError::refused(Outcome::CapabilityAbsent));
                         }
                     }
+                    let interrupted_service = if only_asks(&cap, &op) {
+                        BrokerError::refused(Outcome::TargetUnavailable)
+                    } else {
+                        unanswered()
+                    };
                     let handled = service.handle(ServiceRequest {
                         caller,
                         selection,
@@ -2787,7 +2812,7 @@ where
                     tokio::select! {
                         frames = handled => Ok(frames),
                         () = shared.cancel.cancelled() => {
-                            Err(BrokerError::refused(Outcome::TargetUnavailable))
+                            Err(interrupted_service)
                         }
                     }
                 }
@@ -4176,6 +4201,19 @@ where
         .unwrap_or(usize::MAX)
         .clamp(1, shared.limits.catch_up_page);
     let from = Seq(read.after.0.saturating_add(1)).max(recipient.joined_at);
+    // Sample the durable head before the rows. A concurrent append
+    // can then advance the answer only if this page actually read it.
+    // Burned rows can be absent, and a restored broker must still be
+    // able to report a head behind the reader's cursor (§4.6, §19).
+    let state = shared
+        .journals
+        .primary
+        .read_register(read.space, crate::journal::space_state_key())
+        .await?
+        .ok_or_else(BrokerError::not_found)?;
+    let state: crate::journal::SpaceState = wire::decode(&state)?;
+    let end = Seq(state.next_seq.0.saturating_sub(1));
+    let end = recipient.until.map_or(end, |until| until.min(end));
     // A zero-item read asks only for the authorized high-water mark (§21.5).
     // It must never send a delivery into the caller's ordinary receive loop.
     let items = if read.max == 0 {
@@ -4211,6 +4249,10 @@ where
     let mut size = 0usize;
     let mut wanted = Vec::new();
     for item in items {
+        if recipient.until.is_some_and(|until| item.seq > until) {
+            whole = true;
+            break;
+        }
         if size >= budget {
             whole = false;
             break;
@@ -4229,20 +4271,7 @@ where
             wanted.push((item.seq, item.generation, record, class));
         }
     }
-    // At the end of the log the answer is where the space stands, also when that is before the
-    // reader's cursor: a broker that was restored from an older record says so (§4.6, §19). The
-    // rows would not do, because a burned one is gone. Nor would what this process holds of the
-    // space: where another holds the lease, the store alone has what was sequenced since.
     let through = if whole {
-        let state = shared
-            .journals
-            .primary
-            .read_register(read.space, crate::journal::space_state_key())
-            .await?
-            .ok_or_else(BrokerError::not_found)?;
-        let state: crate::journal::SpaceState = wire::decode(&state)?;
-        let end = Seq(state.next_seq.0.saturating_sub(1));
-        let end = recipient.until.map_or(end, |until| until.min(end));
         last_read.map_or(end, |last| last.max(end))
     } else {
         last_read.unwrap_or(read.after)

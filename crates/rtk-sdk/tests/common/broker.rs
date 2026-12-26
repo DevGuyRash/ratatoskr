@@ -86,6 +86,8 @@ struct State {
 /// What a broker that lost or changed part of a space's record says instead of what it sequenced.
 #[derive(Default)]
 struct Told {
+    unrelated_end: bool,
+    after_page: Option<Notice>,
     /// Its record ends here.
     end: Option<Seq>,
     /// What it sends for a position: another notice, or nothing.
@@ -145,6 +147,7 @@ struct Inner<P, J> {
     /// Whether receipts reach the sender of the message they are about, as a real broker has it.
     forward_receipts: AtomicBool,
     overload_sends: AtomicU64,
+    retry_after: StdMutex<Option<DurationMs>>,
     trouble: StdMutex<Option<Outcome>>,
     ungranted_wakes: AtomicU64,
     /// By operation.
@@ -269,6 +272,7 @@ where
                 receipts: AtomicU64::new(0),
                 forward_receipts: AtomicBool::new(false),
                 overload_sends: AtomicU64::new(0),
+                retry_after: StdMutex::default(),
                 trouble: StdMutex::new(None),
                 ungranted_wakes: AtomicU64::new(0),
                 answers: StdMutex::default(),
@@ -734,6 +738,11 @@ where
         self.inner.hold_overloads.store(hold, Ordering::SeqCst);
     }
 
+    pub fn overload_for(&self, count: u64, wait: DurationMs) {
+        self.overload_sends(count, false);
+        *self.inner.retry_after.lock().unwrap() = Some(wait);
+    }
+
     /// Answer the next `count` sends with `outcome`, and store none of them.
     pub fn refuse_sends(&self, count: u64, outcome: Outcome) {
         self.overload_sends(count, false);
@@ -851,6 +860,27 @@ where
         MemoryConnector {
             broker: self.clone(),
         }
+    }
+
+    pub fn append_after_page(&self, space: SpaceId, notice: Notice) {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .after_page = Some(notice);
+    }
+
+    /// Answer one page, then send another reader’s end before the next page.
+    pub fn unrelated_end(&self, space: SpaceId) {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .unrelated_end = true;
     }
 
     /// Answer reads of `space` as if its record ended at `end`, or with all of it again.
@@ -1458,12 +1488,51 @@ where
                 }
             };
             if refused {
+                let late = self
+                    .inner
+                    .told
+                    .lock()
+                    .unwrap()
+                    .get_mut(&read.space)
+                    .is_some_and(|told| std::mem::take(&mut told.unrelated_end));
+                if late {
+                    let (mut out, through) =
+                        self.read(read.space, read.after, 1, Some(principal)).await;
+                    for item in &mut out {
+                        item.corr = frame.corr;
+                    }
+                    let end = CursorEnd {
+                        space: read.space,
+                        through,
+                        e1_available: None,
+                    };
+                    out.push(Frame::wrap(frame.corr, &end).ok()?);
+                    out.push(Frame::wrap(u64::MAX, &end).ok()?);
+                    return Some(out);
+                }
                 let outcome = Outcome::TargetUnavailable;
                 return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).ok()?]);
             }
             let (mut out, through) = self
                 .read(read.space, read.after, max, Some(principal))
                 .await;
+            // An older sequencer can read the page, commit one more
+            // item, then put the new high-water mark on the old page.
+            let late = self
+                .inner
+                .told
+                .lock()
+                .unwrap()
+                .get_mut(&read.space)
+                .and_then(|told| told.after_page.take());
+            let through = match late {
+                Some(notice) => self.sequence_notice(read.space, notice, None).await,
+                None => through,
+            };
+            // Like dispatch in the shipping broker, correlate the entire page.
+            for item in &mut out {
+                item.corr = frame.corr;
+            }
             let end = CursorEnd {
                 e1_available: (max == 0)
                     .then(|| selected_e1 && !self.inner.replication_lag.load(Ordering::SeqCst)),
@@ -1565,6 +1634,11 @@ where
             {
                 if self.inner.hold_overloads.load(Ordering::SeqCst) {
                     return None;
+                }
+                if let Some(retry_after) = *self.inner.retry_after.lock().unwrap() {
+                    return Some(vec![
+                        Frame::wrap(frame.corr, &rtk_proto::Overloaded { retry_after }).unwrap(),
+                    ]);
                 }
                 let trouble = self.inner.trouble.lock().unwrap().clone();
                 let outcome = trouble.unwrap_or(Outcome::Overloaded);

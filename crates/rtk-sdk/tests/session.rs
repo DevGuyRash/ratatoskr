@@ -950,6 +950,46 @@ fn settled(request: u8) -> Notice {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_end_cannot_release_an_unanswered_read() {
+    let mut w = TwoSpaces::new(7611).await;
+    let [space, other] = w.spaces;
+    w.stop().await;
+    let log = w.broker.log(space).await.len();
+    let later = w.broker.sequence_notice(space, settled(16), None).await;
+    let waiting = w.queues(space, "only after the last page").await;
+    w.broker.refuse_reads(space, u64::MAX);
+    // The first page repeats the last held item. A different read
+    // ends there while the real second page (the notice) is unavailable.
+    w.broker.unrelated_end(space);
+    w.start();
+    w.says(other, "an independent round trip").await;
+    assert_eq!(
+        w.alice.endpoint.outbox_status(waiting).await.unwrap(),
+        OutboxStatus::Queued
+    );
+    assert!(!w.alice.endpoint.broker_regressed());
+    assert_eq!(w.broker.log(space).await.len(), log);
+    w.broker.refuse_reads(space, 0);
+    assert!(w.client().wait_accepted(waiting, WAIT).await.unwrap() > later);
+    w.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_last_look_applies_the_first_item_of_its_own_page() {
+    let mut w = TwoSpaces::new(7612).await;
+    let space = w.spaces[0];
+    w.stop().await;
+    let first = w.broker.sequence_notice(space, settled(17), None).await;
+    w.broker.append_after_page(space, settled(18));
+    // No live subscription or automatic resume to mask a discarded first response.
+    let client = BrokerClient::start_bootstrap(w.alice.endpoint.clone(), w.broker.connector());
+    client.connected(WAIT).await.unwrap();
+    client.read_through(space, WAIT).await.unwrap();
+    assert_eq!(w.info(space).await.cursor, Seq(first.0 + 1));
+    client.close().await;
+}
+
 /// PRD §4.6, §18.5, §19: the last item a device read was a notice. The broker comes back with
 /// another one there, so its record is as long as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

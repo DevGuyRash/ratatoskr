@@ -2372,14 +2372,14 @@ async fn silent_partner(env: Env) {
     a.stop().await;
 }
 
-/// A peer that has a space takes a message, a commit and a read and says nothing. It may have stored
-/// the first two, so the device hears that nobody knows. Once the peer's link is down, a message
+/// A peer takes a message, a commit, a policy change and a read but says nothing. It may have stored
+/// the first three, so the device hears that nobody knows. Once the peer's link is down, a message
 /// surely did not leave, and the device hears that too.
 async fn unanswered_send(env: Env) {
     let f_org = Org::new(false);
     let (_, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
     let space = SpaceId::from_bytes(random16());
-    let ids = [env.org.identity(), env.org.identity(), env.org.identity()];
+    let ids = std::array::from_fn::<_, 4, _>(|_| env.org.identity());
     let send = |id: &Identity| {
         Frame::wrap(0, &message(id, space, 0, &Spec::text(), b"anybody there?")).unwrap()
     };
@@ -2387,6 +2387,17 @@ async fn unanswered_send(env: Env) {
         (send(&ids[0]), Outcome::OutcomeUnknown { reason: None }),
         (
             Frame::wrap(0, &commit(&ids[1], space, 0, Generation(1), &[], &[])).unwrap(),
+            Outcome::OutcomeUnknown { reason: None },
+        ),
+        (
+            Frame::wrap(
+                0,
+                &rtk_broker::wire::PolicyChange {
+                    space,
+                    policy: rtk_broker::SpacePolicy::new_private(ids[2].principal),
+                },
+            )
+            .unwrap(),
             Outcome::OutcomeUnknown { reason: None },
         ),
         (
@@ -2407,7 +2418,7 @@ async fn unanswered_send(env: Env) {
     }
     let hears = async {
         let mut taken = 0;
-        while taken < 3 {
+        while taken < ids.len() {
             match fake.recv(WAIT).await {
                 Some(PeerMessage::Locate { id, .. }) => {
                     let relays = Some(0);
