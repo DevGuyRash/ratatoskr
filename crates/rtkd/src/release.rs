@@ -60,6 +60,9 @@ pub enum Step {
     /// Sign that installations trust another log or other witnesses from now on, as a signer in
     /// force: after a theft of the log key, or when a witness is replaced.
     SignTrust {
+        /// Threshold-signed CuratedPoolMember JSON, once per incoming witness.
+        #[arg(long = "review")]
+        reviews: Vec<PathBuf>,
         #[arg(long)]
         state_dir: PathBuf,
         /// The channel file that installations have now.
@@ -274,6 +277,7 @@ pub fn run(step: Step) -> Result<()> {
             read(&next)?,
         )?),
         Step::SignTrust {
+            reviews,
             state_dir,
             current,
             next,
@@ -283,6 +287,7 @@ pub fn run(step: Step) -> Result<()> {
             &current,
             &next,
             signers.as_deref().map(read).transpose()?,
+            read_all(&reviews)?,
         )?),
         Step::ChangeTrust {
             state_dir,

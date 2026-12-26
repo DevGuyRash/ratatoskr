@@ -159,6 +159,7 @@ impl Desk {
         let mut log = RecordLog::open(origin.into(), MemoryStore::new())?;
         let log_index = log.append(leaf)?;
         let change = TrustChange {
+            reviews: vec![],
             signatures: self
                 .signers()?
                 .iter()
