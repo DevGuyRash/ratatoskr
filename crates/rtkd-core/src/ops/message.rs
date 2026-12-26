@@ -1184,7 +1184,19 @@ async fn search(
         .as_deref()
         .map(|cursor| serde_json::from_str(cursor).map_err(|_| Error::malformed("search cursor")))
         .transpose()?;
-    let selected = input.space.or(input.page.space);
+    // Resolve an explicitly selected archive only. Search cursors and
+    // results continue to name the source and retain its view accounting.
+    let (selected, through) = match input.space.or(input.page.space) {
+        Some(id) => {
+            let (source, through) = endpoint
+                .endpoint()
+                .recovery_prefix(id)
+                .await
+                .map_err(domain)?;
+            (Some(source), through)
+        }
+        None => (None, None),
+    };
     if selected
         .zip(cursor)
         .is_some_and(|(space, cursor)| space != cursor.space)
@@ -1204,7 +1216,7 @@ async fn search(
         let mut after = cursor
             .filter(|cursor| cursor.space == space)
             .map(|cursor| cursor.seq);
-        loop {
+        'pages: loop {
             let found = endpoint
                 .endpoint()
                 .search_after(space, input.query.clone(), after, 256)
@@ -1214,6 +1226,9 @@ async fn search(
                 break;
             }
             for reference in found {
+                if through.is_some_and(|end| reference.seq > end) {
+                    break 'pages;
+                }
                 after = Some(reference.seq);
                 let message = match read(endpoint, reference).await {
                     Ok(message) => message,

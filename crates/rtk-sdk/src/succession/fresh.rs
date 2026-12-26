@@ -389,7 +389,7 @@ impl Endpoint {
 // old space as the owner of every message, retention decision and role.
 const JOIN_REVIEW: &str = "fresh-membership-review";
 const AGREED: &str = "fresh-membership-agreement";
-const ARCHIVE: &str = "fresh-membership-archive";
+pub(crate) const ARCHIVE: &str = "fresh-membership-archive";
 type Agreement = Signed<crate::RecoveryAgreement>;
 
 #[derive(Serialize, Deserialize)]
@@ -404,6 +404,31 @@ pub struct FreshArchive {
     pub name: String,
     pub roles: Vec<String>,
     pub carried: Vec<rtk_types::MessageRef>,
+}
+
+fn prepared(ctx: &mut Ctx<'_>, destination: SpaceId) -> Result<Option<Plan>> {
+    let Some(saved) = ctx.tx.get::<Archive>(ARCHIVE, destination.as_bytes())? else {
+        return Ok(None);
+    };
+    let plan = participant(ctx, &saved.certificate)?;
+    if plan.destination != destination {
+        return Err(Outcome::Fenced.into());
+    }
+    if !space::load(ctx.tx, plan.statement.space)?.policy.holds_at(
+        ctx.principal()?,
+        "read",
+        ctx.now,
+    ) {
+        return Err(Outcome::NotVisible.into());
+    }
+    Ok(Some(plan))
+}
+
+/// Only for reads. Never translate a write, burn, receipt or effect ID.
+pub(crate) fn read_prefix(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<(SpaceId, Option<Seq>)> {
+    Ok(prepared(ctx, space)?.map_or((space, None), |plan| {
+        (plan.statement.space, Some(plan.statement.anchor.seq))
+    }))
 }
 
 fn agreement_id(plan: &Plan) -> Result<[u8; 32]> {
@@ -607,17 +632,19 @@ impl Endpoint {
         .await
     }
 
+    /// The historical scope for a local read of a prepared archive.
+    /// The caller must keep the original ID on all returned references.
+    pub async fn recovery_prefix(&self, space: SpaceId) -> Result<(SpaceId, Option<Seq>)> {
+        self.run(move |ctx| read_prefix(ctx, space)).await
+    }
+
     /// Read by reference, without making a second copy of the body or
     /// spending a counted view simply to list it. No 64-item carry list.
     pub async fn fresh_archive(&self, destination: SpaceId) -> Result<Option<FreshArchive>> {
         self.run_changed(move |ctx| {
-            let Some(saved) = ctx.tx.get::<Archive>(ARCHIVE, destination.as_bytes())? else {
+            let Some(plan) = prepared(ctx, destination)? else {
                 return Ok(None);
             };
-            let plan = participant(ctx, &saved.certificate)?;
-            if plan.destination != destination {
-                return Err(Outcome::Fenced.into());
-            }
             let source = plan.statement.space;
             let record = space::load(ctx.tx, source)?;
             let mut carried = Vec::new();

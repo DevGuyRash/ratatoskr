@@ -20,8 +20,16 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, super::thread::page(items, &input)?)
         }
         (OperationId::SpaceGet, Request::SpaceGet(input)) => {
-            let mut view = held(&endpoint, input.space).await?;
             let sdk = endpoint.endpoint();
+            let (source, through) = sdk.recovery_prefix(input.space).await.map_err(domain)?;
+            let mut view = held(&endpoint, source).await?;
+            if let Some(through) = through {
+                view.agents_held = Some(format!(
+                    "This read-only archive shows the original policy through position {}. The new group is not serving.",
+                    through.0
+                ));
+                return crate::api::completed(operation, view);
+            }
             let holds = sdk.introduction_holds(input.space).await.map_err(domain)?;
             view.introductions_held = holds.into_iter().map(introduction_hold).collect();
             crate::api::completed(operation, view)

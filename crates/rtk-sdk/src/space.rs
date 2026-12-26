@@ -849,8 +849,13 @@ impl SpaceRecord {
 }
 
 pub(crate) fn load(tx: &Tx<'_>, space: SpaceId) -> Result<SpaceRecord> {
-    tx.get(kind::SPACE, space.as_bytes())?
-        .ok_or(SdkError::Outcome(Outcome::NotFound))
+    if let Some(record) = find(tx, space)? {
+        return Ok(record);
+    }
+    if tx.exists(crate::succession::ARCHIVE, space.as_bytes())? {
+        return Err(rtk_broker::succession::HistoryGap::Prepared.into());
+    }
+    Err(Outcome::NotFound.into())
 }
 
 pub(crate) fn find(tx: &Tx<'_>, space: SpaceId) -> Result<Option<SpaceRecord>> {

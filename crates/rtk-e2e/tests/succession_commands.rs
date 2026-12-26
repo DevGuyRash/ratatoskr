@@ -1042,6 +1042,29 @@ async fn fresh_journey(team: bool, different: bool) {
     until("the other person knows the plan", async || {
         b.cli(&["space","successors",name],None).await.1["reply"]["result"]["successors"][0]["broker"] == id
     }).await;
+    let read = |space: &str| json!({"space":space,"register":"place","limit":8}).to_string();
+    let write = |value: &str, previous: Value| {
+        json!({"space":space,"write":{"register":"place","value":value,"if_seq":previous}})
+            .to_string()
+    };
+    let mut prior = Value::Null;
+    if !team {
+        let (_, reply) = a
+            .cli(
+                &["state", "write", "--args", &write("market", Value::Null)],
+                None,
+            )
+            .await;
+        assert_eq!(reply["reply"]["outcome"], "durably-queued", "{reply}");
+        until("the first value arrived", async || {
+            b.cli(&["state", "read", "--args", &read(name)], None)
+                .await
+                .1["reply"]["result"]["value"]["value"]
+                == "market"
+        })
+        .await;
+        prior = done(&b, &["state", "read", "--args", &read(name)]).await["seq"].clone();
+    }
     done(&a, &["send", "--space", name, "--text", "agreed stretch"]).await;
     receives(&b, "agreed stretch").await;
     let last = dropbox::search(&b, space, "agreed stretch").await[0]
@@ -1063,6 +1086,22 @@ async fn fresh_journey(team: bool, different: bool) {
         (old, saved_end) =
             earlier_ending(&env, &remote, absent.as_mut().unwrap(), space, last).await;
         a.restart().await;
+    }
+    if !team {
+        let (_, reply) = a
+            .cli(
+                &["state", "write", "--args", &write("bridge", prior.clone())],
+                None,
+            )
+            .await;
+        assert_eq!(reply["reply"]["outcome"], "durably-queued", "{reply}");
+        until("the second value replaced the first", async || {
+            a.cli(&["state", "read", "--args", &read(name)], None)
+                .await
+                .1["reply"]["result"]["value"]["value"]
+                == "bridge"
+        })
+        .await;
     }
     done(&a, &["send", "--space", name, "--text", "missing end"]).await;
     let omitted = dropbox::search(&a, space, "missing end").await[0]
@@ -1281,6 +1320,67 @@ async fn fresh_journey(team: bool, different: bool) {
         person.restart().await;
         assert_eq!(full, recovery_step(person, request).await);
         let view = done(person, &["space", "recovery", next.as_str().unwrap()]).await;
+        let destination = next.as_str().unwrap();
+        let settings = done(person, &["space", "get", destination]).await;
+        assert_eq!(settings["space"], name);
+        assert!(
+            settings["agents_held"]
+                .as_str()
+                .unwrap()
+                .contains("read-only")
+        );
+        let mut edit: Value = serde_json::from_str(&write("new", Value::Null)).unwrap();
+        edit["space"] = next.clone();
+        let (_, denied) = person
+            .cli(&["state", "write", "--args", &edit.to_string()], None)
+            .await;
+        assert_eq!(denied["reply"]["outcome"], "capability-absent", "{denied}");
+        assert!(
+            denied["reply"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("read-only")
+        );
+        let search =
+            |q: &str| json!({"space":destination,"query":q,"page":{"limit":8}}).to_string();
+        let common = done(
+            person,
+            &["message", "search", "--args", &search("agreed stretch")],
+        )
+        .await;
+        assert_eq!(common["items"][0]["message"]["space"], name, "{common}");
+        assert_eq!(common["items"][0]["message"]["seq"], last.0);
+        for omitted in ["missing end", "other ending"] {
+            let found = done(person, &["message", "search", "--args", &search(omitted)]).await;
+            assert_eq!(found["items"], json!([]), "{found}");
+        }
+        if !team {
+            let recovered = done(person, &["state", "read", "--args", &read(destination)]).await;
+            assert_eq!(recovered["space"], name);
+            assert_eq!(recovered["seq"], prior);
+            assert_eq!(recovered["value"]["value"], "market");
+            let history = done(person, &["state", "history", "--args", &read(destination)]).await;
+            assert_eq!(history["items"], json!([recovered]));
+        } else {
+            assert_eq!(view["prepared"]["name"], "team");
+            let query = json!({"space":destination,"role":"deputies"});
+            let deputies = done(person, &["role", "get", "--args", &query.to_string()]).await;
+            assert_eq!(deputies["space"], name);
+            for deputy in [alice.principal, bob.principal] {
+                assert!(
+                    deputies["holders"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!(deputy))
+                );
+            }
+            assert!(
+                view["prepared"]["roles"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("deputies"))
+            );
+        }
         let history = &view["recovered_from"];
         assert_eq!(history["source"], name);
         assert_eq!(history["agreed"], last.0);

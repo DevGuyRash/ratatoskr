@@ -359,7 +359,14 @@ pub(super) async fn dispatch(
         }
         (OperationId::RoleList, Request::RoleList(input)) => {
             let spaces = match input.space {
-                Some(space) => vec![space],
+                Some(space) => vec![
+                    endpoint
+                        .endpoint()
+                        .recovery_prefix(space)
+                        .await
+                        .map_err(domain)?
+                        .0,
+                ],
                 None => endpoint.endpoint().spaces().await.map_err(domain)?,
             };
             let mut roles = Vec::new();
@@ -376,9 +383,14 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, super::thread::page(roles, &input)?)
         }
         (OperationId::RoleGet, Request::RoleGet(input)) => {
+            let (source, _) = endpoint
+                .endpoint()
+                .recovery_prefix(input.space)
+                .await
+                .map_err(domain)?;
             let role = endpoint
                 .endpoint()
-                .role_record(input.space, input.role)
+                .role_record(source, input.role)
                 .await
                 .map_err(domain)?;
             crate::api::completed(operation, role_view(role)?)

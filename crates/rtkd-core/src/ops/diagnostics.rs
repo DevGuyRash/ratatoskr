@@ -1594,7 +1594,7 @@ async fn current_value(
         .visible_message(reference)
         .await
         .map_err(domain)?;
-    state_value(input.space, &input.register, &message)?
+    state_value(&input.register, &message)?
         .ok_or_else(|| Error::refused(Outcome::NotVisible, "register value"))
 }
 
@@ -1632,7 +1632,7 @@ async fn state_values(
                 }
                 Err(error) => return Err(domain(error)),
             };
-            if let Some(value) = state_value(input.space, &input.register, &message)? {
+            if let Some(value) = state_value(&input.register, &message)? {
                 values.push(value);
                 if values.len() > input.limit as usize {
                     return Ok(values);
@@ -1645,7 +1645,6 @@ async fn state_values(
 }
 
 fn state_value(
-    space: rtk_types::SpaceId,
     register: &str,
     message: &VisibleMessage,
 ) -> Result<Option<rtk_api::dto::StateValue>> {
@@ -1656,7 +1655,7 @@ fn state_value(
         return Ok(None);
     }
     Ok(Some(rtk_api::dto::StateValue {
-        space,
+        space: message.message.space,
         register: write.register.clone(),
         seq: message.message.seq,
         author: message.author,

@@ -41,6 +41,10 @@ fn fenced() -> BrokerError {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HistoryGap {
     #[error(
+        "This is a read-only recovery archive. The members agreed, but the new server cannot start the group in this version. Keep the original records and the appointment. Read the archive with rtk space recovery."
+    )]
+    Prepared,
+    #[error(
         "The old quorum named the people continuing together. You are outside this appointment. You can be invited again after the new group starts."
     )]
     LeftOut,
@@ -85,6 +89,7 @@ pub enum HistoryGap {
 impl rtk_types::HasOutcome for HistoryGap {
     fn outcome(&self) -> Outcome {
         match self {
+            Self::Prepared => Outcome::CapabilityAbsent,
             Self::LeftOut => Outcome::NotAdmitted,
             Self::Different { .. } => Outcome::HeaderMismatch,
             Self::Unverified { .. } | Self::Admission { .. } => Outcome::DependencyMissing,
