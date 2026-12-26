@@ -100,9 +100,9 @@ async fn up_and_space_metadata_survive_an_endpoint_process_kill() {
     .decode()
     .unwrap();
     assert!(before.current().is_some());
-    let parent = daemon.process.as_ref().unwrap().child.id();
     #[cfg(target_os = "linux")]
     {
+        let parent = daemon.process.as_ref().unwrap().child.id();
         let mut children = std::collections::BTreeSet::new();
         for task in std::fs::read_dir(format!("/proc/{parent}/task")).unwrap() {
             let path = task.unwrap().path().join("children");

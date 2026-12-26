@@ -12,14 +12,19 @@ mod support;
 use common::{Backend, Env};
 use provisioned::provisioned;
 use rtk_api::{dto::*, ops};
-use rtk_types::{EvidenceStatus, Outcome};
+#[cfg(target_os = "linux")]
+use rtk_types::EvidenceStatus;
+use rtk_types::Outcome;
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 use support::{Daemon, Process, completed};
 
 struct Ids {
     space: rtk_types::SpaceId,
     thread: rtk_types::ThreadId,
+    #[cfg(target_os = "linux")]
     principal: rtk_types::PrincipalId,
+    #[cfg(target_os = "linux")]
     device: rtk_types::DeviceId,
 }
 
@@ -29,6 +34,7 @@ struct World {
     _env: Env,
     _broker: Process,
     daemon: Daemon,
+    #[cfg(target_os = "linux")]
     broker: String,
     ids: Ids,
 }
@@ -46,7 +52,7 @@ async fn world(measured: bool) -> World {
         String::new()
     };
     let (daemon, broker, remote) = provisioned(&env, &config).await;
-    let up = completed(
+    let _up = completed(
         daemon
             .call::<ops::Up>(&UpRequest {
                 broker: Some(remote.clone()),
@@ -86,13 +92,16 @@ async fn world(measured: bool) -> World {
     let ids = Ids {
         space,
         thread: threads.items[0].thread,
-        principal: up.principal,
-        device: up.device,
+        #[cfg(target_os = "linux")]
+        principal: _up.principal,
+        #[cfg(target_os = "linux")]
+        device: _up.device,
     };
     World {
         _env: env,
         _broker: broker,
         daemon,
+        #[cfg(target_os = "linux")]
         broker: remote,
         ids,
     }
@@ -100,6 +109,7 @@ async fn world(measured: bool) -> World {
 
 impl World {
     /// The operator gives itself the call rights with `rtk role create`, on the running daemon.
+    #[cfg(target_os = "linux")]
     async fn confer_call_rights(&self) {
         let role = serde_json::json!({
             "space": self.ids.space,
@@ -144,6 +154,7 @@ impl World {
             wake_targets: vec![],
         }
     }
+    #[cfg(target_os = "linux")]
     async fn calls(&self) -> Vec<CallView> {
         let page = PageRequest {
             space: Some(self.ids.space),
@@ -154,6 +165,7 @@ impl World {
 }
 
 /// The pids of the daemon's children whose command line names `component`.
+#[cfg(target_os = "linux")]
 fn children(daemon: &Daemon, component: &str) -> Vec<i32> {
     let parent = daemon.process.as_ref().unwrap().child.id();
     let mut found = Vec::new();
@@ -177,6 +189,7 @@ fn children(daemon: &Daemon, component: &str) -> Vec<i32> {
     found
 }
 
+#[cfg(target_os = "linux")]
 async fn until<F, Fut>(mut check: F)
 where
     F: FnMut() -> Fut,
@@ -369,6 +382,7 @@ async fn shipped_daemon_serves_a_call_and_withdraws_a_dead_media_process() {
     ));
 }
 
+#[cfg(target_os = "linux")]
 fn arguments_json(request: &CallRequest) -> serde_json::Value {
     serde_json::to_value(request).unwrap()["announcement"].clone()
 }
