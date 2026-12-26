@@ -747,7 +747,7 @@ pub(crate) async fn note(
     let state = &context.state_dir;
     if let Some(end) = secret_state::load_end(state, handle)? {
         return Ok(Note::over(match end.published {
-            Some(_) => "ended by you, for everybody",
+            Some(_) => "ended by you here, published by the server",
             None => "ended by you on this device; not published to other devices yet",
         }));
     }

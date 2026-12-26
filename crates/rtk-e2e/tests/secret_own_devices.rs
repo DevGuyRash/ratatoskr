@@ -245,7 +245,7 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
         matches!(
             &reply,
             Reply::Reported { outcome: Outcome::SecretUseDenied { .. }, reason: Some(reason), .. }
-                if reason.contains("its creator revoked it")
+                if reason.contains("its creator revoked it") && reason.contains("72 hours") && reason.contains("until expiry")
         ),
         "{reply:?}"
     );

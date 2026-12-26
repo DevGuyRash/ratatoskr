@@ -1608,7 +1608,7 @@ async fn explain(
                     operation,
                     Outcome::SecretUseDenied { reason: None },
                     None,
-                    Some(&note.text),
+                    Some(&format!("{}. {}", note.text, rtk_types::SECRET_END_NOTICE)),
                 );
             }
             // A secret this endpoint created and published that its custodian does not hold
@@ -1709,11 +1709,14 @@ async fn noted_view(
     endpoint: &crate::endpoint::EndpointRuntime,
     handle: &rtk_types::SecretHandle,
 ) -> Result<rtk_api::dto::SecretView> {
-    let Some(note) = crate::secret_ends::note(context, endpoint, handle.id()).await? else {
-        return view(&context.state_dir, handle);
-    };
     let mut labels = handle.labels().to_vec();
-    labels.insert(0, note.text);
+    if let Some(note) = crate::secret_ends::note(context, endpoint, handle.id()).await? {
+        labels.insert(0, note.text);
+    }
+    // A published handle can precede its first delivery to a custodian.
+    if !labels.iter().any(|l| l == rtk_types::SECRET_END_NOTICE) {
+        labels.push(rtk_types::SECRET_END_NOTICE.to_owned());
+    }
     view(
         &context.state_dir,
         &rtk_types::SecretHandle::new(
@@ -2387,7 +2390,7 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
         }
         Ok(crate::secret_state::Published::At(_)) => (
             Outcome::DurablyQueued,
-            "The revocation is published to every other device.",
+            "The server recorded the revocation.",
         ),
         Ok(crate::secret_state::Published::NobodyThere) if outside => (
             Outcome::NotAdmitted,
