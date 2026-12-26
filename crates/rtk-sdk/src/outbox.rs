@@ -689,7 +689,11 @@ pub(crate) fn check_wake_targets(
 }
 
 /// Before lineage can impose additional restrictions, check the sender's choice (§8.2).
-pub(crate) fn chosen_burn(ctx: &Ctx<'_>, record: &SpaceRecord, compose: &Compose) -> Result<HeaderBurnClass> {
+pub(crate) fn chosen_burn(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    compose: &Compose,
+) -> Result<HeaderBurnClass> {
     // The burn class must fit the space's retention envelope: a trigger that could fire
     // before the floor is refused before anything is sealed (§8.3).
     //

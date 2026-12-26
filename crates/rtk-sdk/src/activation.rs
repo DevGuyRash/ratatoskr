@@ -707,57 +707,55 @@ impl Endpoint {
     /// A separate outbox key leaves a subsequent refusal deliverable even in flight.
     pub async fn report_activation_overload(&self) -> Result<()> {
         for lane in [dispatch::PRIORITY, kind::INBOX_PENDING] {
-        let mut after: Option<Vec<u8>> = None;
-        loop {
-            let from = after.take();
-            let (next, queued) = self
-                .run(move |ctx| {
-                    const PAGE: usize = 64;
-                    let page =
-                        ctx.tx
-                            .scan_after::<()>(lane, &[], from.as_deref(), PAGE)?;
-                    let me = ctx.principal()?;
-                    let mut queued = false;
-                    for (key, ()) in &page {
-                        let mut notice = key.clone();
-                        notice.push(1);
-                        if ctx.tx.exists(kind::DENIAL_SENT, &notice)? {
-                            continue;
+            let mut after: Option<Vec<u8>> = None;
+            loop {
+                let from = after.take();
+                let (next, queued) = self
+                    .run(move |ctx| {
+                        const PAGE: usize = 64;
+                        let page = ctx.tx.scan_after::<()>(lane, &[], from.as_deref(), PAGE)?;
+                        let me = ctx.principal()?;
+                        let mut queued = false;
+                        for (key, ()) in &page {
+                            let mut notice = key.clone();
+                            notice.push(1);
+                            if ctx.tx.exists(kind::DENIAL_SENT, &notice)? {
+                                continue;
+                            }
+                            let Some(held) =
+                                ctx.tx.get::<receive::MessageRecord>(kind::MESSAGE, key)?
+                            else {
+                                continue;
+                            };
+                            let message = held.reference();
+                            let header = &held.header.statement;
+                            if held.status != receive::MessageStatus::Validated
+                                || header.wake_requested == WakeLevel::None
+                                || !header.wake_targets.contains(&me)
+                                || (held.annotation.statement.wake_granted == WakeLevel::None
+                                    && joined(ctx.tx, message, false)?.is_none())
+                            {
+                                continue;
+                            }
+                            receive::queue_feedback(ctx.tx, &notice, message, Outcome::Overloaded)?;
+                            queued = true;
                         }
-                        let Some(held) =
-                            ctx.tx.get::<receive::MessageRecord>(kind::MESSAGE, key)?
-                        else {
-                            continue;
+                        let next = if page.len() == PAGE {
+                            page.into_iter().next_back().map(|(key, ())| key)
+                        } else {
+                            None
                         };
-                        let message = held.reference();
-                        let header = &held.header.statement;
-                        if held.status != receive::MessageStatus::Validated
-                            || header.wake_requested == WakeLevel::None
-                            || !header.wake_targets.contains(&me)
-                            || (held.annotation.statement.wake_granted == WakeLevel::None
-                                && joined(ctx.tx, message, false)?.is_none())
-                        {
-                            continue;
-                        }
-                        receive::queue_feedback(ctx.tx, &notice, message, Outcome::Overloaded)?;
-                        queued = true;
-                    }
-                    let next = if page.len() == PAGE {
-                        page.into_iter().next_back().map(|(key, ())| key)
-                    } else {
-                        None
-                    };
-                    Ok((next, queued))
-                })
-                .await?;
-            if queued {
-                self.notify();
+                        Ok((next, queued))
+                    })
+                    .await?;
+                if queued {
+                    self.notify();
+                }
+                after = next;
+                if after.is_none() {
+                    break;
+                }
             }
-            after = next;
-            if after.is_none() {
-                break;
-            }
-        }
         }
         Ok(())
     }

@@ -369,7 +369,7 @@ impl Endpoint {
                 }
                 let record = crate::space::load(ctx.tx, space)?;
                 crate::space::require_sendable(&record)?;
-    crate::withdrawal::require_usable(ctx.tx, &record.group.required)?;
+                crate::withdrawal::require_usable(ctx.tx, &record.group.required)?;
                 let thread = operation
                     .thread
                     .ok_or(SdkError::Outcome(Outcome::Malformed))?;
@@ -636,7 +636,9 @@ fn evaluate_in(
             envelope: crate::outbox::send_envelope(ctx, &record, thread, delivery.retention)?,
             class: delivery
                 .burn
-                .unwrap_or(crate::space_management::default_burn(ctx.tx, &record, thread)?),
+                .unwrap_or(crate::space_management::default_burn(
+                    ctx.tx, &record, thread,
+                )?),
             acceptance: delivery.acceptance,
             quote: None,
             secret_expiry: None,

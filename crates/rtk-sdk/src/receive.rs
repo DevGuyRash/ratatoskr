@@ -1696,8 +1696,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             ctx.tx.raw().execute_batch("SAVEPOINT rtk_item")?;
             ctx.unjudged.set(false);
             let processed = process_delivery(ctx, *deliver, bundle_state);
-            let retired_progress =
-                live && matches!(&processed, Ok(Processed::RetiredProgress(_)));
+            let retired_progress = live && matches!(&processed, Ok(Processed::RetiredProgress(_)));
             let report = match processed {
                 Ok(Processed::Done(report) | Processed::RetiredProgress(report)) => {
                     ctx.tx.raw().execute_batch("RELEASE rtk_item")?;

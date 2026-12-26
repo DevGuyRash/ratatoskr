@@ -743,8 +743,10 @@ impl Endpoint {
                     apply(ctx)
                 });
                 // Save only the question after the refused send has rolled back (§6.7).
-                if preview.is_none() && let Err(crate::SdkError::ReplyStopped(target)) = &result {
-                    inner.transact(|ctx| {
+                if preview.is_none()
+                    && let Err(crate::SdkError::ReplyStopped(target)) = &result
+                {
+                    inner.transaction(None, |ctx| {
                         ctx.tx.put(
                             crate::store::kind::SINGLETON,
                             crate::ops::REPLY_REVIEW,
