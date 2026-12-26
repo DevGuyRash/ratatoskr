@@ -59,19 +59,7 @@ fn announcements(record: &rtk_authority::PrincipalRecord) -> Vec<rtk_identity::I
     record
         .recoveries
         .iter()
-        .filter_map(|recovery| {
-            Some(rtk_identity::IdentityRecord::Recovery {
-                announcement: recovery.announcement.clone()?,
-                authority: None,
-                certificate: Some(recovery.certificate.clone()),
-                controllers: recovery.controllers.clone(),
-                code: Some(rtk_identity::SpentCode {
-                    signer: recovery.signer,
-                    rotation: recovery.rotation.clone(),
-                    device_signature: recovery.device_signature,
-                }),
-            })
-        })
+        .filter_map(rtk_authority::Recovery::notice)
         .collect()
 }
 

@@ -478,8 +478,38 @@ async fn a_link_waits_for_the_recovered_device_that_signed_it() {
     );
 }
 
-/// A later key cannot authorize anything until the rotation into it is known.
-/// The order of receipt need not be the order in which those keys were used.
+/// The signer is present before the device being removed.
+#[tokio::test]
+async fn a_removal_waits_for_the_device_it_names() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, _) = Person::new(&mut f, &a, 2).await;
+    let signer = person.key.clone();
+    let phone = device_key(&mut f);
+    person.links(&f, (person.device(), &signer), 80, &phone);
+    let removal = rtk_identity::DeviceSetRemoval {
+        principal: person.principal,
+        device: device(80),
+        removed_at: f.clock.now(),
+    };
+    person.changes(
+        &f,
+        DeviceSetChange::Removed {
+            removal: Signed::sign(removal, &signer).unwrap(),
+            signer: signer.verifying_key(),
+        },
+    );
+    let link = person.journal.remove(0).event;
+    person.journal[0].position = 1;
+    assert_eq!(person.read_by(&a).await.active, [person.device()].into());
+    person.write(&f, link);
+    for _ in 0..2 {
+        let read = person.read_by(&a).await;
+        assert_eq!(read.active, [person.device()].into());
+        assert!(read.record.revoked_devices.contains(&device(80)));
+    }
+}
+
 #[tokio::test]
 async fn a_rotation_waits_for_the_key_that_signed_it() {
     let mut f = Fixture::new();

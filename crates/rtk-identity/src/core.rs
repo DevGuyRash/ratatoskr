@@ -1,6 +1,6 @@
 //! Principal, device and authenticated device-set decisions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rtk_crypto::{KeyClass, Signature, StatementClass, VerifyingKey};
 use rtk_proto::{
@@ -113,13 +113,29 @@ pub struct Device {
     current_key: VerifyingKey,
     generation: Generation,
     active: bool,
+    /// When it got its current key.
+    keyed_at: Timestamp,
+    /// The recovered device it is in the set through ([`DeviceSet::recovered_through`]).
+    through: Option<DeviceId>,
+    /// The recovery signer in force when it came in.
+    code: Option<VerifyingKey>,
+    /// The entries of the chain about it, by position: its certificate, its keys, its removal.
+    entries: Vec<usize>,
 }
 
 impl Device {
     // Constructed only after the device-set admission checks.
-    fn new(certificate: DeviceCertificate) -> Self {
+    fn new(
+        certificate: DeviceCertificate,
+        through: Option<DeviceId>,
+        code: Option<VerifyingKey>,
+    ) -> Self {
         Self {
             current_key: certificate.device_key,
+            keyed_at: certificate.issued_at,
+            through,
+            code,
+            entries: Vec::new(),
             certificate,
             generation: Generation(0),
             active: true,
@@ -134,6 +150,11 @@ impl Device {
     /// The active signing key after all authenticated continuity rotations.
     pub fn current_key(&self) -> VerifyingKey {
         self.current_key
+    }
+
+    /// When the device got that key.
+    pub fn keyed_at(&self) -> Timestamp {
+        self.keyed_at
     }
 
     /// The certificate as it stands after every authenticated continuity rotation (§4.5): the
@@ -190,12 +211,43 @@ pub struct DeviceSetEntry {
     pub position: u64,
 }
 
+/// A key of a device from some point of the journal on ([`DeviceSet::keys_from`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KeySince {
+    pub(crate) device: DeviceId,
+    pub(crate) key: VerifyingKey,
+    /// The entry of the chain that gave it to the device, where that is not in force at that point.
+    entry: Option<usize>,
+    /// Whether the device had it there. The date in its certificate may be a later one.
+    held: bool,
+}
+
+/// Who has a key in a device set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Holders {
+    /// The device that had it first.
+    first: DeviceId,
+    /// Every device that has or had it.
+    all: BTreeSet<DeviceId>,
+    /// The active devices whose current key it is. Nothing says that two devices have two keys.
+    current: BTreeSet<DeviceId>,
+}
+
 /// The authenticated, append-only device set for one principal.
+///
+/// Somebody who fills a set makes everybody else check it, so looking something up in it does not
+/// go through the whole chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceSet {
     principal: PrincipalId,
     entries: Vec<DeviceSetEntry>,
     devices: BTreeMap<DeviceId, Device>,
+    /// Every key a device has or had.
+    keys: HashMap<VerifyingKey, Holders>,
+    /// The entry that put each recovery signer after the first one in force.
+    codes: HashMap<VerifyingKey, usize>,
+    /// The date of the last change of the recovery signer.
+    code_changed_at: Option<Timestamp>,
     recovery_key: Option<VerifyingKey>,
     initial_recovery_key: Option<VerifyingKey>,
     org_enrollment_key: Option<VerifyingKey>,
@@ -250,9 +302,8 @@ impl DeviceSet {
         signer: &VerifyingKey,
         recovery_key: Option<VerifyingKey>,
     ) -> Result<Self, IdentityError> {
-        let certificate = signed
-            .verify(signer)
-            .map_err(|_| IdentityError::SignatureInvalid)?;
+        crate::known::verify(&signed, signer)?;
+        let certificate = &signed.statement;
         if !matches!(certificate.admitted_by, Admitter::Device(device)
             if device == certificate.device && certificate.device_key == *signer)
         {
@@ -321,6 +372,9 @@ impl DeviceSet {
             principal: signed.statement.principal,
             entries: Vec::new(),
             devices: BTreeMap::new(),
+            keys: HashMap::new(),
+            codes: HashMap::new(),
+            code_changed_at: None,
             recovery_key,
             initial_recovery_key: recovery_key,
             org_enrollment_key: None,
@@ -401,46 +455,68 @@ impl DeviceSet {
         &self,
         at: JournalPoint,
     ) -> impl Iterator<Item = VerifyingKey> + '_ {
-        self.devices.keys().filter_map(move |device| {
-            let removed = self.entries.iter().any(|entry| match &entry.kind {
-                DeviceSetEntryKind::Removal(removal) => {
-                    removal.statement.device == *device
-                        && self.in_force(entry, removal.statement.removed_at, at)
-                }
-                DeviceSetEntryKind::RecoveryRemoval(removal) => {
-                    removal.statement.device == *device
-                        && self.in_force(entry, removal.statement.removed_at, at)
-                }
-                _ => false,
-            });
-            if removed {
-                None
-            } else {
-                self.device_key_at(*device, at)
+        let devices = self.devices.keys();
+        devices.filter_map(move |device| self.active_key_at(*device, at))
+    }
+
+    /// The key `device` held at `at`, where it was a member of the set then.
+    fn active_key_at(&self, device: DeviceId, at: JournalPoint) -> Option<VerifyingKey> {
+        let mut entries = self.about(device);
+        if entries.any(|entry| self.removed_by(entry, device, at)) {
+            return None;
+        }
+        self.device_key_at(device, at)
+    }
+
+    /// The entries of the chain about `device`.
+    fn about(&self, device: DeviceId) -> impl Iterator<Item = &DeviceSetEntry> {
+        let entries = self.devices.get(&device).map(|held| held.entries.iter());
+        (entries.into_iter().flatten()).filter_map(|index| self.entries.get(*index))
+    }
+
+    /// Whether `entry` removes `device` and is in force at `at`.
+    fn removed_by(&self, entry: &DeviceSetEntry, device: DeviceId, at: JournalPoint) -> bool {
+        match &entry.kind {
+            DeviceSetEntryKind::Removal(removal) => {
+                removal.statement.device == device
+                    && self.in_force(entry, removal.statement.removed_at, at)
             }
-        })
+            DeviceSetEntryKind::RecoveryRemoval(removal) => {
+                removal.statement.device == device
+                    && self.in_force(entry, removal.statement.removed_at, at)
+            }
+            _ => false,
+        }
     }
 
     /// The device that was active at `at` with `key`.
     pub(crate) fn member_with(&self, key: &VerifyingKey, at: JournalPoint) -> Option<DeviceId> {
-        self.devices
-            .keys()
-            .copied()
-            .find(|device| self.device_key_at(*device, at) == Some(*key))
-            .filter(|_| self.active_device_keys_at(at).any(|held| held == *key))
+        let devices = &self.keys.get(key)?.all;
+        let mut had = devices.iter().copied();
+        had.find(|device| self.device_key_at(*device, at) == Some(*key))
+            .filter(|_| {
+                let mut has = devices.iter();
+                has.any(|device| self.active_key_at(*device, at) == Some(*key))
+            })
     }
 
-    /// The device that holds `key`, or held it before a rotation.
+    /// The device that holds `key`, or held it before a rotation: the first one, where several did.
     pub(crate) fn device_with(&self, key: &VerifyingKey) -> Option<DeviceId> {
-        self.entries.iter().find_map(|entry| match &entry.kind {
-            DeviceSetEntryKind::Certificate(held) if held.statement.device_key == *key => {
-                Some(held.statement.device)
-            }
-            DeviceSetEntryKind::DeviceKeyRotation(rotation) if rotation.new_key == *key => {
-                Some(rotation.device)
-            }
+        self.keys.get(key).map(|holders| holders.first)
+    }
+
+    /// Every key that `device` had, up to its removal.
+    pub fn keys_of(&self, device: DeviceId) -> impl Iterator<Item = VerifyingKey> + '_ {
+        self.about(device).filter_map(|entry| match &entry.kind {
+            DeviceSetEntryKind::Certificate(held) => Some(held.statement.device_key),
+            DeviceSetEntryKind::DeviceKeyRotation(rotation) => Some(rotation.new_key),
             _ => None,
         })
+    }
+
+    /// The active device whose current key is `key`: the lowest, where several have it.
+    pub fn active_with(&self, key: &VerifyingKey) -> Option<DeviceId> {
+        self.keys.get(key)?.current.first().copied()
     }
 
     /// The recovery signers whose first use `device` agreed to: the code its own recovery brought.
@@ -461,60 +537,42 @@ impl DeviceSet {
     /// before it. The journal's order decides both; a certificate the journal does not hold is
     /// older than the journal.
     pub(crate) fn members_before(&self, at: JournalPoint) -> impl Iterator<Item = DeviceId> + '_ {
-        self.devices.keys().copied().filter(move |device| {
-            self.entries.iter().all(|entry| match &entry.kind {
-                DeviceSetEntryKind::Certificate(held) if held.statement.device == *device => {
-                    match &self.sequenced {
-                        None => held.statement.issued_at <= at.at,
-                        Some(sequenced) => sequenced
-                            .get(&entry.position)
-                            .is_none_or(|journaled| *journaled < at.position),
-                    }
-                }
-                DeviceSetEntryKind::Removal(held) if held.statement.device == *device => {
-                    !self.in_force(entry, held.statement.removed_at, at)
-                }
-                DeviceSetEntryKind::RecoveryRemoval(held) if held.statement.device == *device => {
-                    !self.in_force(entry, held.statement.removed_at, at)
-                }
-                _ => true,
+        let devices = self.devices.keys().copied();
+        devices.filter(move |device| self.member_before(*device, at))
+    }
+
+    /// Every device that is or was in the set.
+    pub(crate) fn ever(&self) -> impl Iterator<Item = DeviceId> + '_ {
+        self.devices.keys().copied()
+    }
+
+    /// Whether `device` was in the set immediately before `at` ([`Self::members_before`]).
+    pub(crate) fn member_before(&self, device: DeviceId, at: JournalPoint) -> bool {
+        self.devices.contains_key(&device)
+            && self.about(device).all(|entry| match &entry.kind {
+                DeviceSetEntryKind::Certificate(held) => match &self.sequenced {
+                    None => held.statement.issued_at <= at.at,
+                    Some(sequenced) => sequenced
+                        .get(&entry.position)
+                        .is_none_or(|journaled| *journaled < at.position),
+                },
+                _ => !self.removed_by(entry, device, at),
             })
-        })
     }
 
     /// The device a recovery signer admitted that `device` is in the set through: itself, or the
     /// one that admitted it or whoever did (§4.6). `None` for a device no recovery brought.
     pub fn recovered_through(&self, device: DeviceId) -> Option<DeviceId> {
-        let mut device = device;
-        // Each admitter was in the set before, so the way back is no longer than the set.
-        for _ in 0..self.devices.len() {
-            match self.devices.get(&device)?.certificate.admitted_by {
-                Admitter::RecoverySigner(_) => return Some(device),
-                Admitter::Device(admitter) if admitter != device => device = admitter,
-                _ => return None,
-            }
-        }
-        None
+        self.devices.get(&device)?.through
     }
 
     /// The recovery signer that admitted `device`: the one in force where the chain holds its
     /// certificate.
     pub(crate) fn recovery_signer_of(&self, device: DeviceId) -> Option<VerifyingKey> {
-        let mut key = self.initial_recovery_key;
-        for entry in &self.entries {
-            match &entry.kind {
-                DeviceSetEntryKind::Certificate(held) if held.statement.device == device => {
-                    return key.filter(|_| {
-                        matches!(held.statement.admitted_by, Admitter::RecoverySigner(_))
-                    });
-                }
-                DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } => {
-                    key = Some(recovery.statement.new_key);
-                }
-                _ => {}
-            }
-        }
-        None
+        let device = self.devices.get(&device)?;
+        device
+            .code
+            .filter(|_| matches!(device.certificate.admitted_by, Admitter::RecoverySigner(_)))
     }
 
     /// Whether `certificate` is in the chain, `code` admitted it, and what put this code in force is
@@ -527,7 +585,7 @@ impl DeviceSet {
         at: JournalPoint,
     ) -> bool {
         self.recovery_signer_of(certificate.statement.device) == Some(*code)
-            && self.entries.iter().any(|entry| {
+            && self.about(certificate.statement.device).any(|entry| {
                 matches!(&entry.kind, DeviceSetEntryKind::Certificate(held) if held == certificate)
             })
             && self.change_to(code).is_none_or(|entry| {
@@ -553,23 +611,25 @@ impl DeviceSet {
 
     /// The change that put `code` in force; `None` for the first one.
     fn change_to(&self, code: &VerifyingKey) -> Option<&DeviceSetEntry> {
-        self.entries.iter().find(|entry| {
-            matches!(&entry.kind, DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. }
-                if recovery.statement.new_key == *code)
-        })
+        self.entries.get(*self.codes.get(code)?)
     }
 
-    /// The change of the recovery signer in the chain that the journal holds first at `position`.
-    pub(crate) fn code_change_at(&self, position: u64) -> Option<&Signed<RecoveryKeyRotation>> {
-        let sequenced = self.sequenced.as_ref()?;
-        self.entries.iter().find_map(|entry| match &entry.kind {
-            DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. }
-                if sequenced.get(&entry.position) == Some(&position) =>
-            {
-                Some(recovery)
+    /// The changes of the recovery signer in the chain by the position where the journal holds each
+    /// first: the signer before it and the one it put in force.
+    pub(crate) fn code_changes(&self) -> BTreeMap<u64, (VerifyingKey, VerifyingKey)> {
+        let mut changes = BTreeMap::new();
+        let mut before = self.initial_recovery_key;
+        for entry in &self.entries {
+            let DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } = &entry.kind else {
+                continue;
+            };
+            let next = recovery.statement.new_key;
+            let place = (self.sequenced.as_ref()).and_then(|places| places.get(&entry.position));
+            if let (Some(place), Some(before)) = (place, before.replace(next)) {
+                changes.entry(*place).or_insert((before, next));
             }
-            _ => None,
-        })
+        }
+        changes
     }
 
     /// The recovery signer's key in force at `at`: the enrolled key, replaced by each rotation
@@ -584,6 +644,13 @@ impl DeviceSet {
             }
         }
         key
+    }
+
+    /// Read this set against its principal's journal from now on, which holds the entries of its chain
+    /// where `places` says, each by its position in the chain.
+    pub(crate) fn journaled(&mut self, places: impl IntoIterator<Item = (u64, u64)>) {
+        let sequenced = self.sequenced.get_or_insert_default();
+        sequenced.extend(places);
     }
 
     /// This set read against its principal's identity journal: the key rotation or removal at
@@ -622,10 +689,8 @@ impl DeviceSet {
         signer: &VerifyingKey,
         now: Timestamp,
     ) -> Result<(), IdentityError> {
-        let certificate = signed
-            .verify(signer)
-            .map_err(|_| IdentityError::SignatureInvalid)?
-            .clone();
+        crate::known::verify(&signed, signer)?;
+        let certificate = signed.statement.clone();
         if certificate.principal != self.principal {
             return Err(IdentityError::Invalid("device certificate principal"));
         }
@@ -705,15 +770,13 @@ impl DeviceSet {
         signer: &VerifyingKey,
         now: Timestamp,
     ) -> Result<DeviceCertificate, IdentityError> {
-        let certificate = signed
-            .verify(signer)
-            .map_err(|_| IdentityError::SignatureInvalid)?
-            .clone();
+        crate::known::verify(signed, signer)?;
+        let certificate = signed.statement.clone();
         if certificate.principal != self.principal {
             return Err(IdentityError::NotAdmitted);
         }
         if let Some(device) = self.devices.get(&certificate.device) {
-            let recorded = self.entries.iter().any(|entry| {
+            let recorded = self.about(certificate.device).any(|entry| {
                 matches!(&entry.kind, DeviceSetEntryKind::Certificate(recorded) if recorded == signed)
             });
             if !device.active || !recorded || device.certificate != certificate {
@@ -743,7 +806,7 @@ impl DeviceSet {
         if !device.active || device.current_key != *device_key {
             return Err(IdentityError::NotAdmitted);
         }
-        let recorded = self.entries.iter().any(|entry| {
+        let recorded = self.about(certificate.device).any(|entry| {
             matches!(&entry.kind, DeviceSetEntryKind::Certificate(recorded) if recorded == signed)
         });
         if !recorded || certificate.principal != self.principal {
@@ -762,19 +825,12 @@ impl DeviceSet {
         signed: Signed<DeviceSetRemoval>,
         signer: &VerifyingKey,
     ) -> Result<(), IdentityError> {
-        let removal = signed
-            .verify(signer)
-            .map_err(|_| IdentityError::SignatureInvalid)?
-            .clone();
+        crate::known::verify(&signed, signer)?;
+        let removal = signed.statement.clone();
         if removal.principal != self.principal {
             return Err(IdentityError::Invalid("device removal principal"));
         }
-        let Some(admitted_by) = self
-            .devices
-            .iter()
-            .find(|(_, d)| d.active && d.current_key == *signer)
-            .map(|(id, _)| Admitter::Device(*id))
-        else {
+        let Some(admitted_by) = self.active_with(signer).map(Admitter::Device) else {
             return Err(IdentityError::AdmissionRejected {
                 check: crate::error::AdmissionCheck::CertificateChain,
             });
@@ -786,11 +842,11 @@ impl DeviceSet {
             return Err(IdentityError::DeviceSetConflict);
         }
         device.active = false;
-        self.entries.push(DeviceSetEntry {
-            kind: DeviceSetEntryKind::Removal(signed),
+        self.append_removal(
+            removal.device,
+            DeviceSetEntryKind::Removal(signed),
             admitted_by,
-            position: self.entries.len() as u64,
-        });
+        );
         Ok(())
     }
 
@@ -801,10 +857,8 @@ impl DeviceSet {
         signed: Signed<DeviceSetRecoveryRemoval>,
         signer: &VerifyingKey,
     ) -> Result<(), IdentityError> {
-        let removal = signed
-            .verify(signer)
-            .map_err(|_| IdentityError::SignatureInvalid)?
-            .clone();
+        crate::known::verify(&signed, signer)?;
+        let removal = signed.statement.clone();
         if removal.principal != self.principal || self.recovery_key != Some(*signer) {
             return Err(IdentityError::AdmissionRejected {
                 check: crate::error::AdmissionCheck::CertificateChain,
@@ -817,12 +871,42 @@ impl DeviceSet {
             return Err(IdentityError::DeviceSetConflict);
         }
         device.active = false;
+        self.append_removal(
+            removal.device,
+            DeviceSetEntryKind::RecoveryRemoval(signed),
+            Admitter::RecoverySigner(self.principal),
+        );
+        Ok(())
+    }
+
+    fn append_removal(
+        &mut self,
+        removed: DeviceId,
+        kind: DeviceSetEntryKind,
+        admitted_by: Admitter,
+    ) {
+        if let Some(device) = self.devices.get_mut(&removed) {
+            device.entries.push(self.entries.len());
+            if let Some(holders) = self.keys.get_mut(&device.current_key) {
+                holders.current.remove(&removed);
+            }
+        }
         self.entries.push(DeviceSetEntry {
-            kind: DeviceSetEntryKind::RecoveryRemoval(signed),
-            admitted_by: Admitter::RecoverySigner(self.principal),
+            kind,
+            admitted_by,
             position: self.entries.len() as u64,
         });
-        Ok(())
+    }
+
+    /// `device`, which is active, has the new current key `key`.
+    fn hold(&mut self, device: DeviceId, key: VerifyingKey) {
+        let holders = self.keys.entry(key).or_insert_with(|| Holders {
+            first: device,
+            all: BTreeSet::new(),
+            current: BTreeSet::new(),
+        });
+        holders.all.insert(device);
+        holders.current.insert(device);
     }
 
     /// Rotates the principal's recovery signer with both its old key and an active device.
@@ -837,32 +921,23 @@ impl DeviceSet {
             return Err(IdentityError::NotAdmitted);
         }
         let admitted_by = self
-            .devices
-            .iter()
-            .find(|(_, device)| device.active && device.current_key == *signer)
-            .map(|(id, _)| Admitter::Device(*id))
+            .active_with(signer)
+            .map(Admitter::Device)
             .ok_or(IdentityError::NotAdmitted)?;
-        let reused = self.initial_recovery_key == Some(rotation.new_key)
-            || self.entries.iter().any(|entry| {
-                matches!(&entry.kind, DeviceSetEntryKind::RecoveryKeyRotation { recovery: previous, .. }
-                    if previous.statement.rotated_at >= rotation.rotated_at
-                        || previous.statement.new_key == rotation.new_key)
-            });
-        if reused {
+        if !self.code_may_follow(rotation) {
             return Err(IdentityError::DeviceSetConflict);
         }
         let recovery_key = self.recovery_key.ok_or(IdentityError::NotAdmitted)?;
-        signed
-            .verify(&recovery_key)
-            .map_err(|_| IdentityError::SignatureInvalid)?;
-        signer
-            .verify(
-                DEVICE_SET_RECOVERY_KEY_ROTATION,
-                rotation,
-                &device_signature,
-            )
-            .map_err(|_| IdentityError::SignatureInvalid)?;
+        crate::known::verify(&signed, &recovery_key)?;
+        crate::known::signed(
+            signer,
+            DEVICE_SET_RECOVERY_KEY_ROTATION,
+            rotation,
+            &device_signature,
+        )?;
         self.recovery_key = Some(rotation.new_key);
+        self.code_changed_at = Some(rotation.rotated_at);
+        self.codes.insert(rotation.new_key, self.entries.len());
         self.entries.push(DeviceSetEntry {
             kind: DeviceSetEntryKind::RecoveryKeyRotation {
                 recovery: signed,
@@ -872,6 +947,16 @@ impl DeviceSet {
             position: self.entries.len() as u64,
         });
         Ok(())
+    }
+
+    /// Whether `rotation` is dated after every change of the recovery signer before it, and to a
+    /// signer that was never in force. What may not follow now never may.
+    pub fn code_may_follow(&self, rotation: &RecoveryKeyRotation) -> bool {
+        self.initial_recovery_key != Some(rotation.new_key)
+            && !self.codes.contains_key(&rotation.new_key)
+            && self
+                .code_changed_at
+                .is_none_or(|last| last < rotation.rotated_at)
     }
 
     /// Applies a low-key device rotation only when the current authenticated device key is the
@@ -888,26 +973,7 @@ impl DeviceSet {
             return Err(IdentityError::NotAdmitted);
         }
 
-        let last_rotation = self
-            .entries
-            .iter()
-            .filter_map(|entry| match &entry.kind {
-                DeviceSetEntryKind::DeviceKeyRotation(previous)
-                    if previous.device == rotation.device =>
-                {
-                    Some(previous.rotated_at)
-                }
-                _ => None,
-            })
-            .max()
-            .unwrap_or(device.certificate.issued_at);
-        let reused = rotation.rotated_at <= last_rotation
-            || rotation.new_key == device.certificate.device_key
-            || self.entries.iter().any(|entry| {
-                matches!(&entry.kind, DeviceSetEntryKind::DeviceKeyRotation(previous)
-                    if previous.device == rotation.device && previous.new_key == rotation.new_key)
-            });
-        if reused {
+        if rotation.rotated_at <= device.keyed_at || self.had(rotation.device, &rotation.new_key) {
             return Err(IdentityError::DeviceSetConflict);
         }
         let device = self
@@ -915,12 +981,23 @@ impl DeviceSet {
             .get_mut(&rotation.device)
             .ok_or(IdentityError::NotAdmitted)?;
         device.current_key = rotation.new_key;
+        device.keyed_at = rotation.rotated_at;
+        device.entries.push(self.entries.len());
+        if let Some(holders) = self.keys.get_mut(&rotation.old_key) {
+            holders.current.remove(&rotation.device);
+        }
+        self.hold(rotation.device, rotation.new_key);
         self.entries.push(DeviceSetEntry {
+            admitted_by: Admitter::Device(rotation.device),
             kind: DeviceSetEntryKind::DeviceKeyRotation(rotation),
-            admitted_by: Admitter::Device(device.certificate.device),
             position: self.entries.len() as u64,
         });
         Ok(())
+    }
+
+    /// Whether `device` has `key` or had it.
+    pub fn had(&self, device: DeviceId, key: &VerifyingKey) -> bool {
+        (self.keys.get(key)).is_some_and(|holders| holders.all.contains(&device))
     }
 
     /// The key `device` held at `at`: its certified key, replaced by each of its rotations once
@@ -937,9 +1014,8 @@ impl DeviceSet {
             return None;
         }
         let mut key = device_record.certificate.device_key;
-        for entry in &self.entries {
+        for entry in self.about(device) {
             if let DeviceSetEntryKind::DeviceKeyRotation(rotation) = &entry.kind
-                && rotation.device == device
                 && self.in_force(entry, rotation.rotated_at, at)
             {
                 key = rotation.new_key;
@@ -948,27 +1024,51 @@ impl DeviceSet {
         Some(key)
     }
 
-    /// Every key `device` held from `from` to `to`, the first one first.
-    pub(crate) fn device_keys_between(
-        &self,
-        device: DeviceId,
-        from: JournalPoint,
-        to: JournalPoint,
-    ) -> Vec<VerifyingKey> {
-        let first = self
-            .device_key_at(device, from)
-            .or_else(|| self.device_key_at(device, to));
-        let later = self.entries.iter().filter_map(|entry| match &entry.kind {
-            DeviceSetEntryKind::DeviceKeyRotation(rotation)
-                if rotation.device == device
-                    && self.in_force(entry, rotation.rotated_at, to)
-                    && !self.in_force(entry, rotation.rotated_at, from) =>
-            {
-                Some(rotation.new_key)
+    /// Every key that `device` held at `from` or got since, as far as this set goes.
+    pub(crate) fn keys_from(&self, device: DeviceId, from: JournalPoint) -> Vec<KeySince> {
+        let Some(record) = self.devices.get(&device) else {
+            return Vec::new();
+        };
+        let mut first = record.certificate.device_key;
+        let mut later = Vec::new();
+        for index in &record.entries {
+            let entry = &self.entries[*index];
+            if let DeviceSetEntryKind::DeviceKeyRotation(rotation) = &entry.kind {
+                if self.in_force(entry, rotation.rotated_at, from) {
+                    first = rotation.new_key;
+                } else {
+                    later.push(KeySince {
+                        device,
+                        key: rotation.new_key,
+                        entry: Some(*index),
+                        held: true,
+                    });
+                }
             }
-            _ => None,
-        });
-        first.into_iter().chain(later).collect()
+        }
+        later.insert(
+            0,
+            KeySince {
+                device,
+                key: first,
+                entry: None,
+                held: self.device_key_at(device, from).is_some(),
+            },
+        );
+        later
+    }
+
+    /// Whether its device held `key` at some time from where [`Self::keys_from`] looked to `to`.
+    pub(crate) fn held_by(&self, key: &KeySince, to: JournalPoint) -> bool {
+        match key.entry.and_then(|index| self.entries.get(index)) {
+            Some(entry) => match &entry.kind {
+                DeviceSetEntryKind::DeviceKeyRotation(rotation) => {
+                    self.in_force(entry, rotation.rotated_at, to)
+                }
+                _ => false,
+            },
+            None => key.held || self.device_key_at(key.device, to) == Some(key.key),
+        }
     }
 
     /// Advances a device generation.  Regressions are refused, which is the endpoint-side part
@@ -999,7 +1099,16 @@ impl DeviceSet {
         }
         let id = certificate.device;
         let admitted_by = certificate.admitted_by;
-        self.devices.insert(id, Device::new(certificate));
+        let through = match admitted_by {
+            Admitter::RecoverySigner(_) => Some(id),
+            Admitter::Device(admitter) => self.recovered_through(admitter),
+            Admitter::OrgEnrollment(_) => None,
+        };
+        let key = certificate.device_key;
+        let mut device = Device::new(certificate, through, self.recovery_key);
+        device.entries.push(self.entries.len());
+        self.devices.insert(id, device);
+        self.hold(id, key);
         self.entries.push(DeviceSetEntry {
             kind: DeviceSetEntryKind::Certificate(signed),
             admitted_by,

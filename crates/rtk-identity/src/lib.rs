@@ -36,9 +36,12 @@ mod error;
 mod external;
 mod fido_recovery;
 mod handles;
+pub mod history;
 mod join;
 mod journal;
+mod known;
 mod markings;
+mod objections;
 mod openpgp;
 mod org;
 mod pairing;
@@ -96,9 +99,10 @@ pub use journal::{
     IdentityContext, IdentityEvent, IdentityRecord, IdentityState, JournaledIdentity,
     RECOVERY_ANNOUNCEMENT_AUTHORITY, RECOVERY_ANNOUNCEMENT_DEVICE, RecoveryAnnouncement,
     RecoveryContest, RecoveryRecord, RecoveryState, RevocationState, SpentCode, StatementRecord,
-    StatementState, replay_custody, replay_identity, replay_recoveries, void_changes,
+    StatementState, replay_custody, replay_identity, replay_recoveries,
 };
 pub use markings::*;
+pub use objections::{ContestedDevices, JournalIndex, Objections};
 pub use openpgp::OpenPgpCert;
 pub use org::{
     IdentityAuthorityKeyCertificate, ORG_NAMESPACE, OrgNamespace, OrgRoot, OrgRootRotation,

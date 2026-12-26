@@ -78,11 +78,7 @@ impl RecoverySettlement {
     /// force: a device that is active and came in by no recovery signed it, the code agreed to
     /// exactly this removal, and both name the next code.
     pub fn check(&self, set: &DeviceSet, code: &VerifyingKey) -> Result<(), IdentityError> {
-        let by = set.active_devices().find(|device| {
-            set.device(*device)
-                .is_some_and(|held| held.current_key() == self.signer)
-        });
-        self.signed_by(by, set, code)
+        self.signed_by(set.active_with(&self.signer), set, code)
     }
 
     /// The same where the journal holds it, at `point`.
@@ -117,17 +113,15 @@ impl RecoverySettlement {
         {
             return Err(IdentityError::PolicyDenied);
         }
-        let invalid = |_| IdentityError::SignatureInvalid;
-        self.removal.verify(&self.signer).map_err(invalid)?;
-        self.consent.verify(code).map_err(invalid)?;
-        self.rotation.verify(code).map_err(invalid)?;
-        self.signer
-            .verify(
-                DEVICE_SET_RECOVERY_KEY_ROTATION,
-                rotation,
-                &self.device_signature,
-            )
-            .map_err(|_| IdentityError::SignatureInvalid)
+        crate::known::verify(&self.removal, &self.signer)?;
+        crate::known::verify(&self.consent, code)?;
+        crate::known::verify(&self.rotation, code)?;
+        crate::known::signed(
+            &self.signer,
+            DEVICE_SET_RECOVERY_KEY_ROTATION,
+            rotation,
+            &self.device_signature,
+        )
     }
 
     /// What it changes in the device set, in this order.

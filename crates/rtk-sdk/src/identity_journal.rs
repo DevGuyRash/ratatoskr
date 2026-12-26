@@ -40,7 +40,7 @@ use rtk_proto::{
     AuthorityEvent, ControlPayload, ControllerStatementBody, Payload, Signed,
     SignedControllerStatement,
 };
-use rtk_types::{Outcome, PrincipalId, ProposalId, SpaceId, Timestamp};
+use rtk_types::{OrgId, Outcome, PrincipalId, ProposalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Ctx;
@@ -126,9 +126,13 @@ fn journal_key(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<rtk_crypto::Veri
 }
 
 fn verify(ctx: &Ctx<'_>, notice: &IdentityNotice) -> Result<IdentityEvent> {
-    notice
-        .receipt
-        .verify(&journal_key(ctx, notice.receipt.statement.principal)?)?;
+    let key = journal_key(ctx, notice.receipt.statement.principal)?;
+    verify_with(&key, notice)
+}
+
+/// [`verify`] where `key` is known to sign the receipts of that journal.
+fn verify_with(key: &rtk_crypto::VerifyingKey, notice: &IdentityNotice) -> Result<IdentityEvent> {
+    notice.receipt.verify(key)?;
     let Ok(Some(event)) = IdentityEvent::from_authority(&notice.event) else {
         // The broker takes no such entry. Where one is there all the same, this device reads the
         // journal no further than that, and says so.
@@ -148,24 +152,79 @@ fn verify(ctx: &Ctx<'_>, notice: &IdentityNotice) -> Result<IdentityEvent> {
     Ok(event)
 }
 
-/// The position a page of `principal`'s journal, read after `after`, lets this endpoint read on
-/// from (§4.6): the page's progress must verify with the key this endpoint expects for that
-/// principal's journal, name the principal, the position read after and the page's last
-/// position, and cover exactly the page's receipts, each of them inside the range. Any other
+/// What was read of a principal's identity journal in one go and is not recorded yet.
+///
+/// Deriving somebody's devices goes through all of their journal. So the pages that are there are
+/// recorded together: once for each page would make a long journal take far longer than its length.
+struct Reading {
+    principal: PrincipalId,
+    org: Option<OrgId>,
+    /// The key that signs what the journal's broker says of it ([`journal_key`]).
+    key: rtk_crypto::VerifyingKey,
+    /// The positions read through before and now.
+    after: u64,
+    through: u64,
+    notices: Vec<IdentityNotice>,
+}
+
+impl Reading {
+    fn begin(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Self> {
+        let after = read_through(ctx, principal)?;
+        let facts = crate::facts::load(ctx.tx, principal)?;
+        Ok(Self {
+            principal,
+            org: facts.map(|facts| facts.credential.statement.org),
+            key: journal_key(ctx, principal)?,
+            after,
+            through: after,
+            notices: Vec::new(),
+        })
+    }
+
+    /// Whether nothing was read, so that a read that failed leaves nothing to record.
+    fn is_empty(&self) -> bool {
+        self.through == self.after
+    }
+
+    /// Record what was read: each entry as its broadcast notice would be, and the position read
+    /// through. Returns that position.
+    fn finish(self, ctx: &mut Ctx<'_>) -> Result<u64> {
+        let principal = self.principal;
+        // Another read may have come further meanwhile.
+        let through = self.through.max(read_through(ctx, principal)?);
+        let own = principal == ctx.principal()?;
+        if own {
+            ctx.tx.put(kind::SINGLETON, CURSOR, &through)?;
+        } else {
+            ctx.tx
+                .put(kind::AUTHORITY_CURSOR, principal.as_bytes(), &through)?;
+        }
+        take_on(ctx, principal, &self.notices, (self.after, through))?;
+        if own {
+            for notice in &self.notices {
+                deliver(ctx, notice, None)?;
+            }
+        }
+        keep_in_force(ctx, principal, false)?;
+        Ok(through)
+    }
+}
+
+/// The entries of a page of `principal`'s journal, read after `after`, and the position it lets this
+/// endpoint read on from (§4.6): the page's progress must verify with `key`, the one this endpoint
+/// expects for that principal's journal, name the principal, the position read after and the page's
+/// last position, and cover exactly the page's receipts, each of them inside the range. Any other
 /// page is refused (`signature-invalid`), and the position held stays where it was: no broker
-/// that forwards a page moves a reader on through it, nor holds back an entry it covers.
-fn page_through(
-    ctx: &Ctx<'_>,
+/// that forwards a page moves a reader on through it, nor holds back an entry it covers. Each entry
+/// has to be authenticated by its receipt and about that principal.
+fn checked(
+    key: &rtk_crypto::VerifyingKey,
     principal: PrincipalId,
     after: u64,
-    page: &IdentityLog,
-) -> Result<u64> {
+    page: IdentityLog,
+) -> Result<(u64, Vec<IdentityNotice>)> {
     let invalid = || SdkError::Outcome(Outcome::SignatureInvalid);
-    let progress = page
-        .progress
-        .as_ref()
-        .ok_or_else(invalid)?
-        .verify(&journal_key(ctx, principal)?)?;
+    let progress = page.progress.as_ref().ok_or_else(invalid)?.verify(key)?;
     if progress.principal != principal
         || progress.after != after
         || progress.through != page.through
@@ -181,11 +240,24 @@ fn page_through(
         }
         last = position;
     }
+    let through = progress.through;
     // A journal behind the position held here.
-    if progress.through < after {
+    if through < after {
         return Err(Outcome::PolicyInputStale.into());
     }
-    Ok(progress.through)
+    let mut notices = Vec::with_capacity(page.entries.len());
+    for entry in page.entries {
+        let notice = IdentityNotice {
+            receipt: entry.receipt,
+            event: entry.event,
+        };
+        verify_with(key, &notice)?;
+        if notice.receipt.statement.principal != principal {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        notices.push(notice);
+    }
+    Ok((through, notices))
 }
 
 pub(crate) fn position_key(principal: PrincipalId, position: u64) -> Vec<u8> {
@@ -610,7 +682,13 @@ pub(crate) fn journal_records(
 /// from its sequencer: its own principal's, or another's as its identity authority or a member
 /// of its spaces. Entries beyond it may have arrived ahead of earlier ones it does not hold yet.
 pub(crate) fn read_through(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<u64> {
-    read_through_in(ctx.tx, principal, principal == ctx.principal()?)
+    read_through_in(ctx.tx, principal, is_own(ctx, principal)?)
+}
+
+/// Whether `principal` is this device's own. An endpoint that belongs to nobody yet has none.
+pub(crate) fn is_own(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<bool> {
+    Ok(ctx.tx.exists(kind::SINGLETON, crate::endpoint::IDENTITY)?
+        && principal == ctx.principal()?)
 }
 
 /// [`read_through`], for this endpoint's own principal (`own`) or another.
@@ -858,327 +936,6 @@ fn relay_open(ctx: &mut Ctx<'_>, state: &IdentityState) -> Result<()> {
     Ok(())
 }
 
-/// Learn what a journal entry says about its principal's device set: the device a recovery
-/// admitted, an admission, a removal or a recovery-signer rotation. What is held is skipped. Returns
-/// a recovery that does not count, with the reason. One beyond `through`, the position the journal is
-/// read in order to, waits: what is missing before it may name another code, or have used this one up.
-pub(crate) fn learn_device_set(
-    ctx: &Ctx<'_>,
-    notice: &IdentityNotice,
-    through: u64,
-) -> Result<Option<crate::identity_recovery::Ignored>> {
-    let Ok(Some(IdentityEvent::Record(record))) = IdentityEvent::from_authority(&notice.event)
-    else {
-        return Ok(None);
-    };
-    if notice.receipt.statement.position > through
-        && let Some(waits) = crate::identity_recovery::Ignored::unread(&record)
-    {
-        return Ok(Some(waits));
-    }
-    let ignored = crate::identity_recovery::learn(ctx, &notice.event)?;
-    apply_record(ctx, &record)?;
-    Ok(ignored)
-}
-
-/// Take on every change of `principal`'s device set that the journal entries held here carry. One
-/// that did not check when it arrived, because what it builds on had not, counts once it can. A
-/// recovery that does not count now either is ignored, and this device says so.
-fn settle_device_set(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
-    settle_device_set_through(ctx, principal, read_through(ctx, principal)?)
-}
-
-/// The same with the journal taken as read in order through `through`.
-fn settle_device_set_through(ctx: &Ctx<'_>, principal: PrincipalId, through: u64) -> Result<()> {
-    let notices = entries_of(ctx.tx, principal, principal == ctx.principal()?)?;
-    for notice in &notices {
-        if let Some(ignored) = learn_in_order(ctx, principal, notice, through)? {
-            ignored.say(ctx)?;
-        }
-    }
-    drop_void(ctx, principal)
-}
-
-/// [`learn_device_set`], with the place that `notice` has in the journal of `principal`
-/// ([`learn_in_its_place`]), before anything is judged that follows it there.
-fn learn_in_order(
-    ctx: &Ctx<'_>,
-    principal: PrincipalId,
-    notice: &IdentityNotice,
-    through: u64,
-) -> Result<Option<crate::identity_recovery::Ignored>> {
-    let ignored = learn_device_set(ctx, notice, through)?;
-    let read = notice.receipt.statement.position <= through;
-    let counts = read && learn_in_its_place(ctx, principal, notice, through)?;
-    Ok(ignored.filter(|_| !counts))
-}
-
-/// Take on `notice`, which uses the recovery code of `principal` and was left out, where it counts
-/// without what is held of the entries behind it in the journal, and then those again, as far as they
-/// still count: they may have been heard of first, and have used the code, a later date or a later key.
-/// Whether it did. Otherwise, and where a removed device or a replaced key would come back, nothing
-/// changes.
-fn learn_in_its_place(
-    ctx: &Ctx<'_>,
-    principal: PrincipalId,
-    notice: &IdentityNotice,
-    through: u64,
-) -> Result<bool> {
-    let Ok(Some(IdentityEvent::Record(record))) = IdentityEvent::from_authority(&notice.event)
-    else {
-        return Ok(false);
-    };
-    let Some(rotation) = crate::identity_recovery::change_of_code(&record) else {
-        return Ok(false);
-    };
-    let has = |facts: &crate::PrincipalFacts| {
-        let mut changes = facts.recovery_changes.iter();
-        changes.any(|held| held.rotation == *rotation)
-    };
-    let Some(held) = crate::facts::load(ctx.tx, principal)?.filter(|held| !has(held)) else {
-        return Ok(false);
-    };
-    let mut behind = entries_of(ctx.tx, principal, principal == ctx.principal()?)?;
-    behind.retain(|held| held.receipt.statement.position > notice.receipt.statement.position);
-    // The device a recovery brings follows every removal, whatever its date.
-    let dated = !matches!(record, IdentityRecord::Recovery { .. });
-    let mut before = held.clone();
-    let mut forgot = false;
-    for notice in &behind {
-        let changes = match IdentityEvent::from_authority(&notice.event) {
-            Ok(Some(IdentityEvent::Record(IdentityRecord::DeviceSet(change)))) => vec![change],
-            Ok(Some(IdentityEvent::Record(IdentityRecord::Settlement(settlement)))) => {
-                settlement.changes().into()
-            }
-            _ => continue,
-        };
-        for change in changes {
-            if matches!(change, DeviceSetChange::RecoveryRotated { .. })
-                || dated
-                    && matches!(
-                        change,
-                        DeviceSetChange::Removed { .. } | DeviceSetChange::KeyRotated { .. }
-                    )
-            {
-                forgot |= before.forget(&change);
-            }
-        }
-    }
-    let set = before.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust);
-    if !forgot || crate::receive::verdict(set)?.is_err() {
-        return Ok(false);
-    }
-    ctx.tx.put(kind::PEER, principal.as_bytes(), &before)?;
-    for notice in std::iter::once(notice).chain(&behind) {
-        learn_device_set(ctx, notice, through)?;
-    }
-    let counts = crate::facts::load(ctx.tx, principal)?.is_some_and(|facts| {
-        let gone = |device| {
-            let mut removals = facts.removals.iter();
-            removals.any(|removal| removal.removal.statement.device == device)
-        };
-        let mut removals = held.removals.iter();
-        let mut keys = held.rotations.iter();
-        has(&facts)
-            && removals.all(|removal| gone(removal.removal.statement.device))
-            && keys.all(|key| {
-                let mut rotations = facts.rotations.iter();
-                rotations.any(|rotated| rotated.rotation == key.rotation)
-            })
-    });
-    if !counts {
-        ctx.tx.put(kind::PEER, principal.as_bytes(), &held)?;
-    }
-    Ok(counts)
-}
-
-/// Learn what a newly recorded journal entry says about its principal's devices and credential.
-fn learn(ctx: &Ctx<'_>, notice: &IdentityNotice) -> Result<()> {
-    if let AuthorityEvent::IdentityRecord { principal, .. } = &notice.event {
-        learn_in_order(ctx, *principal, notice, read_through(ctx, *principal)?)?;
-        drop_void(ctx, *principal)?;
-        crate::credential_renewal::settle_due(ctx, *principal)?;
-    }
-    Ok(())
-}
-
-/// Apply what a journaled record changes in the device set of its principal.
-fn apply_record(ctx: &Ctx<'_>, record: &IdentityRecord) -> Result<()> {
-    match record {
-        IdentityRecord::DeviceSet(change) => apply_device_set(ctx, change),
-        IdentityRecord::Settlement(settlement) => {
-            let Some(facts) = crate::facts::load(ctx.tx, settlement.principal())? else {
-                return Ok(());
-            };
-            if facts
-                .removals
-                .iter()
-                .any(|held| held.removal == settlement.removal)
-            {
-                return Ok(());
-            }
-            let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-            // Each half alone would be an ordinary change: only both signatures together count.
-            if set
-                .recovery_key()
-                .is_none_or(|code| settlement.check(&set, &code).is_err())
-            {
-                tracing::info!(target: "rtk_sdk", principal = %settlement.principal(), "a journaled settlement did not check");
-                return Ok(());
-            }
-            settlement
-                .changes()
-                .iter()
-                .try_for_each(|change| apply_device_set(ctx, change))
-        }
-        _ => Ok(()),
-    }
-}
-
-/// Take back what counts for nothing in `principal`'s device set, because a device that a recovery
-/// brought changed it after somebody objected to that recovery (§4.6). The objection may be read
-/// after the change, so what the change kept out before is applied again, in the order of the
-/// journal: every reader comes to the same set.
-fn drop_void(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
-    let held = entries(ctx.tx, principal, principal == ctx.principal()?)?;
-    let has = |wanted: fn(&IdentityRecord) -> bool| {
-        held.iter()
-            .any(|entry| matches!(&entry.event, IdentityEvent::Record(record) if wanted(record)))
-    };
-    if !has(|record| matches!(record, IdentityRecord::Recovery { .. }))
-        || !has(|record| {
-            matches!(
-                record,
-                IdentityRecord::DeviceVeto(_) | IdentityRecord::RecoveryVeto(_)
-            )
-        })
-    {
-        return Ok(());
-    }
-    let Some(mut facts) = crate::facts::load(ctx.tx, principal)? else {
-        return Ok(());
-    };
-    let Some(now) = held.iter().map(|entry| entry.sequenced_at).max() else {
-        return Ok(());
-    };
-    let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-    let root =
-        crate::receive::verdict(crate::trust::root(ctx, facts.credential.statement.org))?.ok();
-    let void = rtk_identity::void_changes(
-        &held,
-        principal,
-        &set,
-        root.as_ref(),
-        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
-        now,
-    )?;
-    let mut dropped = false;
-    for entry in held.iter().filter(|entry| void.contains(&entry.position)) {
-        if let IdentityEvent::Record(IdentityRecord::DeviceSet(change)) = &entry.event {
-            dropped |= facts.forget(change);
-        }
-    }
-    if !dropped {
-        return Ok(());
-    }
-    facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-    ctx.tx.put(kind::PEER, principal.as_bytes(), &facts)?;
-    for entry in held.iter().filter(|entry| !void.contains(&entry.position)) {
-        if let IdentityEvent::Record(record) = &entry.event {
-            apply_record(ctx, record)?;
-        }
-    }
-    Ok(())
-}
-
-/// Apply a journaled change of a principal's device set to this endpoint's view of that set,
-/// checked as the chain checks every change (§4.1): one this view already holds is skipped, and
-/// one that does not check against it is left out.
-pub(crate) fn apply_device_set(ctx: &Ctx<'_>, change: &DeviceSetChange) -> Result<()> {
-    let principal = change.principal();
-    let Some(mut facts) = crate::facts::load(ctx.tx, principal)? else {
-        return Ok(());
-    };
-    match change {
-        DeviceSetChange::Admitted {
-            certificate,
-            signer,
-        } => {
-            // Whom the recovery code admitted comes in with its announcement alone, which opens the
-            // window to object (§4.6).
-            if matches!(
-                certificate.statement.admitted_by,
-                rtk_proto::Admitter::RecoverySigner(_)
-            ) {
-                return Ok(());
-            }
-            if facts
-                .chain
-                .iter()
-                .any(|entry| entry.certificate.statement.device == certificate.statement.device)
-            {
-                return Ok(());
-            }
-            facts.chain.push(crate::ChainEntry {
-                certificate: certificate.clone(),
-                signer: *signer,
-            });
-        }
-        DeviceSetChange::Removed { removal, signer } => {
-            if facts
-                .removals
-                .iter()
-                .any(|held| held.removal.statement.device == removal.statement.device)
-            {
-                return Ok(());
-            }
-            facts.removals.push(crate::facts::DeviceRemoval {
-                after_certificates: facts.chain.len(),
-                removal: removal.clone(),
-                signer: *signer,
-            });
-        }
-        DeviceSetChange::KeyRotated { rotation, .. } => {
-            if facts
-                .rotations
-                .iter()
-                .any(|held| held.rotation == *rotation)
-            {
-                return Ok(());
-            }
-            facts.rotations.push(crate::facts::KeyRotationRecord {
-                after_certificates: facts.chain.len(),
-                rotation: rotation.clone(),
-            });
-        }
-        DeviceSetChange::RecoveryRotated {
-            rotation,
-            device_signature,
-            signer,
-        } => {
-            if facts
-                .recovery_changes
-                .iter()
-                .any(|held| held.rotation == *rotation)
-            {
-                return Ok(());
-            }
-            facts.recovery_changes.push(crate::facts::RecoveryChange {
-                after_certificates: facts.chain.len(),
-                signer: *signer,
-                rotation: rotation.clone(),
-                device_signature: *device_signature,
-            });
-        }
-        // Its place in the journal decides whether it counts.
-        DeviceSetChange::RecoveryBound { .. } => return crate::first_code::take_on(ctx, principal),
-    }
-    if let Err(error) = crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts) {
-        tracing::info!(target: "rtk_sdk", %principal, %error, "a journaled device-set change did not check");
-    }
-    Ok(())
-}
-
 /// Queue a change this device made to its principal's device set for the principal's journal.
 pub(crate) fn journal_device_set(ctx: &Ctx<'_>, change: DeviceSetChange) -> Result<()> {
     let next = ctx
@@ -1194,31 +951,76 @@ pub(crate) fn journal_device_set(ctx: &Ctx<'_>, change: DeviceSetChange) -> Resu
     )
 }
 
-/// What a newly recorded entry of `principal`'s journal changes here: its device set, the
-/// controller set in force, and the declaration its org made of one of its devices.
-fn take_on(ctx: &mut Ctx<'_>, principal: PrincipalId, notice: &IdentityNotice) -> Result<()> {
-    learn(ctx, notice)?;
-    keep_in_force(ctx, principal, true)?;
-    if let Ok(Some(IdentityEvent::Record(record))) = IdentityEvent::from_authority(&notice.event) {
-        crate::declaration::learn(ctx, &record)?;
+/// Record `notices` of `principal`'s journal, all of them before any of them is judged, and take on
+/// what they say: the principal's devices, the controller set in force, and the declarations its org
+/// made of the devices. The journal is read in order through `through`, before this read through
+/// `after`. Returns which of them are new.
+fn take_on(
+    ctx: &mut Ctx<'_>,
+    principal: PrincipalId,
+    notices: &[IdentityNotice],
+    (after, through): (u64, u64),
+) -> Result<Vec<bool>> {
+    let own = principal == ctx.principal()?;
+    let store = if own {
+        kind::IDENTITY_JOURNAL
+    } else {
+        kind::IDENTITY_NOTICE
+    };
+    let mut new = Vec::with_capacity(notices.len());
+    for notice in notices {
+        new.push(record(ctx.tx, store, notice)?);
     }
-    Ok(())
+    let fresh: Vec<_> = (notices.iter().zip(&new))
+        .filter(|(_, new)| **new)
+        .filter_map(|(notice, _)| IdentityEvent::from_authority(&notice.event).ok()?)
+        .collect();
+    crate::credential_renewal::settle_due(ctx, principal)?;
+    // An entry heard of before it was read counts in its place from now on.
+    let read = |entry: &JournaledIdentity| (after + 1..=through).contains(&entry.position);
+    if fresh.iter().any(crate::device_history::decides)
+        || !crate::device_history::derived(ctx, principal)?
+        || after < through && entries(ctx.tx, principal, own)?.iter().any(read)
+    {
+        crate::device_history::derive(ctx, principal, through, Vec::new())?;
+    }
+    if !fresh.is_empty() {
+        keep_in_force(ctx, principal, true)?;
+    }
+    for event in &fresh {
+        if let IdentityEvent::Record(record) = event {
+            crate::declaration::learn(ctx, record)?;
+        }
+    }
+    Ok(new)
 }
 
-/// Record and broadcast one of this principal's journaled events.
-fn accept_own(ctx: &mut Ctx<'_>, notice: &IdentityNotice) -> Result<bool> {
+/// [`take_on`] one entry that this endpoint did not read in its place. Whether it is new.
+fn take_on_one(ctx: &mut Ctx<'_>, principal: PrincipalId, notice: &IdentityNotice) -> Result<bool> {
+    let through = read_through(ctx, principal)?;
+    let new = take_on(
+        ctx,
+        principal,
+        std::slice::from_ref(notice),
+        (through, through),
+    )?;
+    Ok(new.contains(&true))
+}
+
+/// Check that `notice` is an entry of this principal's own journal.
+fn verify_own(ctx: &Ctx<'_>, notice: &IdentityNotice) -> Result<PrincipalId> {
     verify(ctx, notice)?;
     let principal = ctx.principal()?;
     if notice.receipt.statement.principal != principal {
         return Err(Outcome::PolicyDenied.into());
     }
-    let new = record(ctx.tx, kind::IDENTITY_JOURNAL, notice)?;
-    if new {
-        take_on(ctx, principal, notice)?;
-    } else {
-        // Heard of before, and now perhaps read: it counts before what follows it is judged.
-        learn(ctx, notice)?;
-    }
+    Ok(principal)
+}
+
+/// Record and broadcast one of this principal's journaled events.
+fn accept_own(ctx: &mut Ctx<'_>, notice: &IdentityNotice) -> Result<bool> {
+    let principal = verify_own(ctx, notice)?;
+    let new = take_on_one(ctx, principal, notice)?;
     deliver(ctx, notice, None)?;
     Ok(new)
 }
@@ -1236,57 +1038,16 @@ pub(crate) fn receive(
     if notice.receipt.statement.principal != sender {
         return Err(Outcome::PolicyDenied.into());
     }
+    let new = take_on_one(ctx, sender, &notice)?;
     if sender == ctx.principal()? {
-        if record(ctx.tx, kind::IDENTITY_JOURNAL, &notice)? {
-            take_on(ctx, sender, &notice)?;
-            settle_device_set(ctx, sender)?;
+        if new {
             settle(ctx)?;
         }
         // This device carries it on into its other spaces at once, without waiting to read
         // the journal itself.
         return deliver(ctx, &notice, Some(space));
     }
-    if record(ctx.tx, kind::IDENTITY_NOTICE, &notice)? {
-        take_on(ctx, sender, &notice)?;
-        settle_device_set(ctx, sender)?;
-    }
     Ok(())
-}
-
-/// Record a page of `principal`'s identity journal, another principal than this endpoint's own,
-/// read after `after` from its sequencer: its progress verified ([`page_through`]), each entry
-/// authenticated by its receipt and about that principal, recorded as its broadcast notice
-/// would be, and the position read through. Returns that position.
-fn record_read(
-    ctx: &mut Ctx<'_>,
-    principal: PrincipalId,
-    after: u64,
-    page: IdentityLog,
-) -> Result<u64> {
-    let through = page_through(ctx, principal, after, &page)?;
-    // First, because what the entries say can rest on nothing being left out before them.
-    ctx.tx
-        .put(kind::AUTHORITY_CURSOR, principal.as_bytes(), &through)?;
-    for entry in page.entries {
-        let notice = IdentityNotice {
-            receipt: entry.receipt,
-            event: entry.event,
-        };
-        verify(ctx, &notice)?;
-        if notice.receipt.statement.principal != principal {
-            return Err(Outcome::PolicyDenied.into());
-        }
-        if record(ctx.tx, kind::IDENTITY_NOTICE, &notice)? {
-            take_on(ctx, principal, &notice)?;
-        } else {
-            // Heard of before: it counts before what follows it is judged.
-            learn(ctx, &notice)?;
-        }
-    }
-    settle_device_set(ctx, principal)?;
-    keep_in_force(ctx, principal, false)?;
-    crate::credential_renewal::settle_due(ctx, principal)?;
-    Ok(through)
 }
 
 /// The digest of a pending statement or open recovery event shown under `proposal`.
@@ -1830,10 +1591,14 @@ impl Endpoint {
     /// journal with, so nothing here waits for what may be missing before it.
     pub async fn take_identity_notices(&self, notices: Vec<IdentityNotice>) -> Result<()> {
         self.run_changed(move |ctx| {
+            let principal = ctx.principal()?;
             for notice in &notices {
-                accept_own(ctx, notice)?;
+                verify_own(ctx, notice)?;
             }
-            settle_device_set_through(ctx, ctx.principal()?, u64::MAX)?;
+            take_on(ctx, principal, &notices, (0, u64::MAX))?;
+            for notice in &notices {
+                deliver(ctx, notice, None)?;
+            }
             crate::identity_recovery::announced_elsewhere(ctx, &notices)?;
             settle(ctx).map(drop)
         })
@@ -1883,46 +1648,8 @@ impl Endpoint {
     /// device's own spaces.
     pub async fn sync_identity(&self, client: &BrokerClient) -> Result<IdentityState> {
         let principal = self.run(|ctx| ctx.principal()).await?;
-        for _ in 0..MAX_LOG_PAGES {
-            let after = self
-                .run(|ctx| Ok(ctx.tx.get::<u64>(kind::SINGLETON, CURSOR)?.unwrap_or(0)))
-                .await?;
-            let page: IdentityLog = client
-                .request(
-                    &IdentityLogRead {
-                        principal,
-                        after,
-                        authority: None,
-                        space: None,
-                        org: None,
-                    },
-                    SUBMIT_TIMEOUT,
-                )
-                .await?;
-            let done = self
-                .run_changed(move |ctx| {
-                    let through = page_through(ctx, principal, after, &page)?;
-                    let done = page.entries.is_empty() && through == after;
-                    ctx.tx.put(kind::SINGLETON, CURSOR, &through)?;
-                    for entry in page.entries {
-                        accept_own(
-                            ctx,
-                            &IdentityNotice {
-                                receipt: entry.receipt,
-                                event: entry.event,
-                            },
-                        )?;
-                    }
-                    Ok(done)
-                })
-                .await?;
-            if done {
-                break;
-            }
-        }
+        self.read_journal(client, principal, None).await?;
         self.run_changed(move |ctx| {
-            settle_device_set(ctx, principal)?;
-            crate::credential_renewal::settle_due(ctx, principal)?;
             let state = settle(ctx)?;
             keep_in_force(ctx, principal, false)?;
             crate::declaration::catch_up(ctx, principal)?;
@@ -1979,36 +1706,63 @@ impl Endpoint {
         if principal == self.run(|ctx| ctx.principal()).await? {
             return Err(Outcome::PolicyDenied.into());
         }
+        match self.read_journal(client, principal, Some(access)).await? {
+            (through, true) => Ok(through),
+            _ => Err(Outcome::Overloaded.into()),
+        }
+    }
+
+    /// Read `principal`'s journal on, at most [`MAX_LOG_PAGES`] pages of it, and record them. Returns
+    /// the position read through and whether nothing follows. Where a page cannot be read, those
+    /// before it are recorded all the same.
+    async fn read_journal(
+        &self,
+        client: &BrokerClient,
+        principal: PrincipalId,
+        authority: Option<AuthorityAccess>,
+    ) -> Result<(u64, bool)> {
+        let mut reading = self.run(move |ctx| Reading::begin(ctx, principal)).await?;
+        let mut more = Ok(true);
         for _ in 0..MAX_LOG_PAGES {
-            let after = self
-                .run(move |ctx| {
-                    Ok(ctx
-                        .tx
-                        .get::<u64>(kind::AUTHORITY_CURSOR, principal.as_bytes())?
-                        .unwrap_or(0))
-                })
-                .await?;
-            let page: IdentityLog = client
-                .request(
-                    &IdentityLogRead {
-                        principal,
-                        after,
-                        authority: Some(access.clone()),
-                        space: None,
-                        org: None,
-                    },
-                    SUBMIT_TIMEOUT,
-                )
-                .await?;
-            let empty = page.entries.is_empty();
-            let through = self
-                .run_changed(move |ctx| record_read(ctx, principal, after, page))
-                .await?;
-            if empty && through == after {
-                return Ok(through);
+            more = self
+                .read_page(client, &mut reading, authority.clone(), None)
+                .await;
+            if !matches!(more, Ok(true)) {
+                break;
             }
         }
-        Err(Outcome::Overloaded.into())
+        if reading.is_empty() {
+            more = Ok(more?);
+        }
+        let through = self.run_changed(|ctx| reading.finish(ctx)).await?;
+        Ok((through, !more?))
+    }
+
+    /// Read the next page behind `reading`, with the access of `authority` or as a member of `space`.
+    /// Whether more may follow it. A member's read names the principal's org, so a space's sequencer
+    /// that does not home the principal reaches the broker that does (§18.1).
+    async fn read_page(
+        &self,
+        client: &BrokerClient,
+        reading: &mut Reading,
+        authority: Option<AuthorityAccess>,
+        space: Option<SpaceId>,
+    ) -> Result<bool> {
+        let (key, principal, after) = (reading.key, reading.principal, reading.through);
+        let read = IdentityLogRead {
+            principal,
+            after,
+            authority,
+            space,
+            org: space.and(reading.org),
+        };
+        let page: IdentityLog = client.request(&read, SUBMIT_TIMEOUT).await?;
+        let (through, notices) = self
+            .run(move |_| checked(&key, principal, after, page))
+            .await?;
+        reading.notices.extend(notices);
+        reading.through = through;
+        Ok(through > after)
     }
 
     /// Upgrade existing native memberships before device loss (§4.6, §18.2). Each pass
@@ -2111,19 +1865,32 @@ impl Endpoint {
                 Ok((members, from))
             })
             .await?;
-        let mut turn = member_turns(&members, from);
+        let turn = member_turns(&members, from).into_iter();
+        let mut turn: std::collections::VecDeque<_> = turn
+            .map(|(principal, space)| (principal, space, None))
+            .collect();
         let mut last = None;
         for _ in 0..MEMBER_READ_PAGES {
-            let Some((principal, space)) = turn.pop_front() else {
+            let Some((principal, space, reading)) = turn.pop_front() else {
                 break;
             };
             last = Some(principal);
-            match self.read_member_page(client, principal, space).await {
-                Ok(true) => turn.push_back((principal, space)),
-                Ok(false) => {}
+            match self
+                .read_member_page(client, principal, space, reading)
+                .await
+            {
+                Ok(None) => {}
+                Ok(reading) => turn.push_back((principal, space, reading)),
                 Err(error) => {
                     tracing::info!(target: "rtk_sdk", %principal, outcome = %rtk_types::HasOutcome::outcome(&error), "a member's identity journal was not read");
                 }
+            }
+        }
+        for (principal, _, reading) in turn {
+            if let Some(reading) = reading
+                && let Err(error) = self.finish_member(reading).await
+            {
+                tracing::info!(target: "rtk_sdk", %principal, outcome = %rtk_types::HasOutcome::outcome(&error), "a member's identity journal was not read");
             }
         }
         if let Some(last) = last {
@@ -2133,47 +1900,38 @@ impl Endpoint {
         Ok(())
     }
 
-    /// Read one page of `principal`'s identity journal after where this endpoint read it
-    /// through, as a member of `space`; `true` when more may follow it. The read names the
-    /// principal's org, so a space's sequencer that does not home the principal reaches the
-    /// broker that does (§18.1).
+    /// Read one more page of `principal`'s identity journal behind `reading`, or behind where this
+    /// endpoint read it through, as a member of `space`. Returns what was read where more may follow,
+    /// and records it otherwise.
     async fn read_member_page(
         &self,
         client: &BrokerClient,
         principal: PrincipalId,
         space: SpaceId,
-    ) -> Result<bool> {
-        let (after, org) = self
-            .run(move |ctx| {
-                journal_key(ctx, principal)?;
-                Ok((
-                    ctx.tx
-                        .get::<u64>(kind::AUTHORITY_CURSOR, principal.as_bytes())?
-                        .unwrap_or(0),
-                    crate::facts::load(ctx.tx, principal)?
-                        .map(|facts| facts.credential.statement.org),
-                ))
-            })
-            .await?;
-        let page: IdentityLog = client
-            .request(
-                &IdentityLogRead {
-                    principal,
-                    after,
-                    authority: None,
-                    space: Some(space),
-                    org,
-                },
-                SUBMIT_TIMEOUT,
-            )
-            .await?;
-        let more = !page.entries.is_empty();
+        reading: Option<Reading>,
+    ) -> Result<Option<Reading>> {
+        let mut reading = match reading {
+            Some(reading) => reading,
+            None => self.run(move |ctx| Reading::begin(ctx, principal)).await?,
+        };
+        let more = self
+            .read_page(client, &mut reading, None, Some(space))
+            .await;
+        match more {
+            Ok(true) => return Ok(Some(reading)),
+            Err(error) if reading.is_empty() => return Err(error),
+            _ => self.finish_member(reading).await?,
+        }
+        more.map(|_| None)
+    }
+
+    async fn finish_member(&self, reading: Reading) -> Result<()> {
+        let principal = reading.principal;
         self.run_changed(move |ctx| {
-            record_read(ctx, principal, after, page)?;
+            reading.finish(ctx)?;
             crate::declaration::catch_up(ctx, principal)
         })
-        .await?;
-        Ok(more)
+        .await
     }
 
     /// As the org identity authority of `access`'s principal, journal its own `record` there:
@@ -2222,10 +1980,7 @@ impl Endpoint {
         let held = notice.clone();
         self.run_changed(move |ctx| {
             verify(ctx, &held)?;
-            if record(ctx.tx, kind::IDENTITY_NOTICE, &held)? {
-                learn(ctx, &held)?;
-            }
-            Ok(())
+            take_on_one(ctx, principal, &held).map(drop)
         })
         .await?;
         Ok(notice)

@@ -3320,11 +3320,23 @@ fn void(c: &Contested, devices: &DeviceSet, entries: &[(u64, IdentityEvent)]) ->
             event: event.clone(),
         })
         .collect();
-    let root = Some(&c.p.root);
-    void_changes(&entries, c.p.id, devices, root, WINDOW, at(30 * HOUR))
-        .unwrap()
-        .into_iter()
-        .collect()
+    let index = JournalIndex::of(&entries);
+    let mut contested = ContestedDevices::default();
+    Objections::of(&index, c.p.id, WINDOW)
+        .read(
+            entries.len() - 1,
+            true,
+            &mut devices.clone(),
+            &mut contested,
+        )
+        .unwrap();
+    let void = entries.iter().filter(|entry| match &entry.event {
+        IdentityEvent::Record(IdentityRecord::DeviceSet(change)) => {
+            contested.void(change, entry.position, devices)
+        }
+        _ => false,
+    });
+    void.map(|entry| entry.position).collect()
 }
 
 /// From the objection on, whom the recovery brought removes, links and replaces nothing. What it did
