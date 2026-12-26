@@ -2166,7 +2166,10 @@ where
     let result = if frame.cap.as_str() == AUTHORITY_CAP {
         Box::pin(dispatch_authority(shared, sessions, session, caller, frame)).await
     } else {
-        Box::pin(dispatch_here(shared, sessions, router, session, caller, frame, held)).await
+        Box::pin(dispatch_here(
+            shared, sessions, router, session, caller, frame, held,
+        ))
+        .await
     };
     match local {
         Some((asker, space)) => unless_elsewhere(shared, &asker, space, result).await,
