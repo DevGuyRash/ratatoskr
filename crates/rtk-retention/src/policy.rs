@@ -46,7 +46,9 @@ pub fn live_retention(
     } else {
         ceiling
     };
-    RetentionClass::new(floor, ceiling).ok_or(Error::Refused(Outcome::BurnConflictsRetentionFloor))
+    RetentionClass::new(floor, ceiling)
+        .map(|class| class.with_attachment_deadline(sent.attachment_deadline()))
+        .ok_or(Error::Refused(Outcome::BurnConflictsRetentionFloor))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,8 +299,12 @@ impl AcceptanceContract {
         let end = self.retain_until()?;
         let conflict = || Error::Refused(Outcome::BurnConflictsAcceptanceContract);
         if envelope
-            .ceiling_at(sequenced_at)?
+            .retention
+            .attachment_deadline()
             .is_some_and(|at| at < end)
+            || envelope
+                .ceiling_at(sequenced_at)?
+                .is_some_and(|at| at < end)
         {
             return Err(conflict());
         }
