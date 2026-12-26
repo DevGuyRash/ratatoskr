@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
 pub use rtk_identity::RecoveryBinding;
 use rtk_identity::{
-    CommitterAdmission, DeviceSet, IdentityAuthorityKeyCertificate, KtAdmissionEvidence, OrgRoot,
+    CommitterAdmission, DeviceSet, DeviceSetChange, IdentityAuthorityKeyCertificate,
+    KtAdmissionEvidence, OrgRoot,
 };
 use rtk_proto::{
     BurnNotice, DeviceCertificate, FeedHead, KeyPackageRef, KtTreeHead, PrincipalCredential,
@@ -18,6 +19,7 @@ use rtk_proto::{
 use rtk_types::{DeviceId, Generation, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
+use crate::device_changes::{ByCertificate, KeysOfRemoved};
 use crate::endpoint::{Ctx, TrustAnchors};
 use crate::error::{Result, SdkError};
 use crate::sequencer::Partner;
@@ -654,9 +656,13 @@ impl PrincipalFacts {
         {
             return Err(Outcome::PolicyInputStale.into());
         }
-        let mut of_removed = crate::device_changes::KeysOfRemoved::new();
+        let mut of_removed = KeysOfRemoved::new();
+        // What `held` has too came before what is new.
+        let mut changes = ByCertificate::since(self, held);
         for position in 1..=self.chain.len() {
-            crate::device_changes::apply(self, held, position, &mut set, &mut of_removed)?;
+            for changes in &mut changes {
+                changes.apply(position, &mut set, &mut of_removed)?;
+            }
             if let Some(entry) = rest.get(position - 1) {
                 set.admit_certificate(entry.certificate.clone(), &entry.signer, now)?;
             }
@@ -793,10 +799,46 @@ impl PrincipalFacts {
         let lists = [
             self.chain.len(),
             self.removals.len(),
-            self.rotations.len(),
             self.recovery_changes.len(),
         ];
-        lists.iter().any(|steps| *steps > LONGEST)
+        lists.iter().any(|steps| *steps > LONGEST) || self.rotations.len() > 2 * LONGEST
+    }
+
+    /// Whether this history has room for `change` behind it. One that has none counts for nothing, and
+    /// what comes behind it does.
+    ///
+    /// Everybody who reads a journal checks all of it, so whoever writes one could keep them busy. But
+    /// somebody who stole a device can write to the journal of its owner too. So a removal always has
+    /// room: there is at most one for each device. A list that is full still takes one new key from each
+    /// device, because a device may have changed its key before it read that the list is full, and what
+    /// it removes with that key has to count. And recoveries have room of their own.
+    pub(crate) fn has_room(&self, change: &DeviceSetChange) -> bool {
+        // Each recovery has one place in the chain and one among the codes.
+        let recovered = || {
+            let admitted = (self.chain.iter()).map(|held| held.certificate.statement.admitted_by);
+            admitted
+                .filter(|by| matches!(by, rtk_proto::Admitter::RecoverySigner(_)))
+                .count()
+        };
+        let other = |held: usize| {
+            held < LONGEST - RECOVERIES || held - recovered().min(held) < LONGEST - RECOVERIES
+        };
+        match change {
+            DeviceSetChange::Admitted { certificate, .. } => {
+                match certificate.statement.admitted_by {
+                    rtk_proto::Admitter::RecoverySigner(_) => recovered() < RECOVERIES,
+                    _ => other(self.chain.len()),
+                }
+            }
+            DeviceSetChange::RecoveryRotated { .. } => other(self.recovery_changes.len()),
+            DeviceSetChange::KeyRotated { rotation, .. } => {
+                let beyond = self.rotations.iter().skip(LONGEST);
+                self.rotations.len() < LONGEST
+                    || (beyond.map(|held| held.rotation.device))
+                        .all(|device| device != rotation.device)
+            }
+            DeviceSetChange::Removed { .. } | DeviceSetChange::RecoveryBound { .. } => true,
+        }
     }
 
     /// The date of a change this device adds to this history at `now`: after everything the history
@@ -1166,8 +1208,11 @@ pub(crate) fn handles_of(entry: &rtk_kt::KtEntry) -> impl Iterator<Item = &str> 
         })
 }
 
-/// The most entries that one list of a principal's facts has.
+/// The most entries that one list of a principal's facts has, but for new keys
+/// ([`PrincipalFacts::has_room`]).
 const LONGEST: usize = 4096;
+/// How many recoveries with the recovery code count. Each uses up a code that a person wrote down.
+const RECOVERIES: usize = 32;
 /// How many principal lookups the facts of one principal keep (the newest by head).
 const PRINCIPAL_LOOKUPS_KEPT: usize = 8;
 /// The longest `kt-max-staleness` a space may set (§3.9).
