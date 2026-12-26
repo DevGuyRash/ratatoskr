@@ -1155,3 +1155,116 @@ async fn a_daemon_reads_a_mail_encryption_binding_fresh_from_witnessed_kt() {
     drop(runtime);
     broker.stop().await;
 }
+
+/// §19, AT-JNL-9. A late partner receives both chains, resumes after losing the link
+/// and can verify the sealed entries without the owner's recovery key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partner_keeps_both_journals_through_the_witnessed_positions() {
+    use common::peers::{PeerCa, Site, wait_peered};
+    use rtk_types::{EffectClass, Generation};
+    let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
+        .await
+        .unwrap();
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let independent = tempfile::tempdir().unwrap();
+    let ca = PeerCa::new();
+    let other = Org::new(false);
+    let home = Site::main(&env, &ca, "owner.peers.test", env.org.id, "owner.example");
+    let remote = Site::other(&env, &ca, "holder.peers.test", other.id, "holder.example").await;
+    let keys = rtk_broker::BrokerKeys::from_seed(&env.seed, "rtk.broker.kt").unwrap();
+    let log = WitnessLogRegistration {
+        origin: "owner.example/journals".into(),
+        key: keys.transparency_key(),
+    };
+    let (_one, s1, w1, a1) = witness(&binary, 81, log.clone(), &env.ca).await;
+    let (_two, s2, w2, a2) = witness(&binary, 82, log.clone(), &env.ca).await;
+    let excluded = IndependenceStatement {
+        controlling_entity: "owner".into(),
+        administrators: vec!["owner-admin".into()],
+        hosting_account: "owner-account".into(),
+        state_backend: "owner-state".into(),
+        infrastructure: vec!["owner-infra".into()],
+    };
+    let configuration = rtk_broker::witnessing::JournalWitnessing {
+        origin: log.origin.clone(),
+        policy: WitnessPolicy::new(2, vec![w1, w2], excluded).unwrap(),
+        retained_heads: independent.path().join("heads.rce"),
+        network: rtk_broker::witnessing::WitnessNetwork {
+            ca: vec![env.ca.cert_der().as_ref().to_vec()],
+            internal_destinations: vec![
+                (format!("https://{a1}"), vec![a1.ip()]),
+                (format!("https://{a2}"), vec![a2.ip()]),
+            ],
+        },
+    };
+    let options = || Start {
+        trust: Some(vec![env.org.anchor.clone(), other.anchor.clone()]),
+        ..Start::default()
+    };
+    let owner = home
+        .start(
+            &env,
+            vec![remote.as_peer(&ca)],
+            Start {
+                witnessing: Some(configuration.clone()),
+                ..options()
+            },
+        )
+        .await;
+    let laptop = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(owner.addr, &env.ca, &laptop).await;
+    let mut bob = Client::connect(owner.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let mut previous = 0;
+    for _ in 0..2 {
+        let request = request_and_claim(&mut bob, space, EffectClass::E3).await;
+        let attempt = attempt(&bob_id, space, request, Generation(1), EffectClass::E3);
+        open_or_refusal::<rtk_proto::AttemptAck>(&bob.call(&attempt).await).unwrap();
+        let snapshot = owner.running.checkpoint_journals().await.unwrap();
+        let authority: u64 = snapshot
+            .authority
+            .iter()
+            .map(|h| h.journal_head.position)
+            .sum();
+        let evidence: u64 = snapshot
+            .evidence
+            .iter()
+            .map(|h| h.journal_head.position)
+            .sum();
+        assert!(authority > 0 && evidence > previous);
+        previous = evidence;
+        let mut pin = home.as_peer(&ca);
+        pin.kt.insert(
+            env.org.id,
+            rtk_broker::PeerKt {
+                origin: log.origin.clone(),
+                log_key: keys.transparency_key(),
+                witnesses: configuration.policy.clone(),
+                checkpoint: snapshot.evidence[0].checkpoint.clone(),
+                source: None,
+            },
+        );
+        let holder = remote.start(&env, vec![pin], options()).await;
+        wait_peered(&holder, home.id()).await;
+        let state = env.path(&remote.stores.state);
+        tokio::time::timeout(WAIT, async {
+            while rtk_broker::mirror::inspect(&state, &home.key).ok() != Some([authority, evidence])
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("both journals retained");
+        holder.stop().await;
+        assert_eq!(
+            rtk_broker::mirror::inspect(&state, &home.key).unwrap(),
+            [authority, evidence]
+        );
+    }
+    alice.close().await;
+    bob.close().await;
+    owner.stop().await;
+    s1.shutdown().await.unwrap();
+    s2.shutdown().await.unwrap();
+}

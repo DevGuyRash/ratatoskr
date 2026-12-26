@@ -88,6 +88,7 @@ mod limits;
 mod links;
 mod member_hook;
 pub mod metadata;
+pub mod mirror;
 pub mod mls;
 mod object_store;
 mod org_root;

@@ -403,6 +403,20 @@ pub enum PeerMessage {
     },
     /// A heartbeat.
     Ping,
+    /// The retained checkpoint is durable. This does not acknowledge any entries.
+    JournalStored([u8; 32]),
+    /// Ask for one committed successor, never beyond the advertised head.
+    JournalNext {
+        evidence: bool,
+        after: rtk_proto::JournalHead,
+    },
+    /// Part of one signed, sealed entry. A new first part discards a partial retry.
+    JournalPart {
+        first: bool,
+        last: bool,
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+    },
 }
 
 impl PeerMessage {
@@ -1898,7 +1912,7 @@ where
             Link {
                 ready: ready.clone(),
                 priority: priority.clone(),
-                normal: normal.clone(),
+                normal,
                 epoch,
                 reset: reset.clone(),
             },
@@ -2035,47 +2049,24 @@ where
             }
         }
     });
-    if let Some(publisher) = shared.publisher.clone() {
-        let broker = shared.clone();
-        let gate = ready.clone();
-        let stop = reset.clone();
-        let links = federation.clone();
-        shared.tracker.spawn(async move {
-            let send = async {
-                loop {
-                    gate.offer.notified().await;
-                    loop {
-                        let source = publisher.clone();
-                        match crate::space::run_compute(&broker, move || source.retained_heads())
-                            .await
-                        {
-                            Ok(Some(heads)) => {
-                                if links.require_trust(peer).is_err() {
-                                    return;
-                                }
-                                // Wait here alone for room. A newer checkpoint coalesces into
-                                // another notification while this one is being handed over.
-                                if normal
-                                    .send(PeerMessage::JournalHeads(Box::new(heads)))
-                                    .await
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                                break;
-                            }
-                            Ok(None) => break,
-                            Err(error) => {
-                                tracing::warn!(?peer,%error,"retrying retained journal heads")
-                            }
-                        }
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
+    let (mirror_tx, mirror_rx) = mpsc::channel(2);
+    let mut parts = crate::mirror::Parts::default();
+    let (out, mut mirrored) = mpsc::channel(1);
+    let broker = shared.clone();
+    let links = federation.clone();
+    let stop = reset.clone();
+    let gate = ready.clone();
+    shared.tracker.spawn(async move {
+        tokio::select! {
+            result=mirror_link(broker,links,peer,gate,mirror_rx,out) => {
+                if let Err(error)=result {
+                    tracing::warn!(?peer,%error,"peer journal protocol refused");
+                    stop.cancel();
                 }
-            };
-            tokio::select! { () = send => {}, () = stop.cancelled() => {} }
-        });
-    }
+            }
+            ()=stop.cancelled()=>{}
+        }
+    });
     let budget = Arc::new(Semaphore::new(IN_FLIGHT + AGREEMENT));
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     let mut last_heard = tokio::time::Instant::now();
@@ -2105,6 +2096,19 @@ where
                     if sender.send(positions).is_err() { break; }
                     continue;
                 }
+                if let PeerMessage::JournalPart{first,last,bytes}=message {
+                    match parts.add(first,last,bytes) {
+                        Ok(Some(bytes))=>{let _=mirror_tx.try_send(PeerMessage::JournalPart{first:true,last:true,bytes});}
+                        Ok(None)=>{},
+                        Err(_)=>break,
+                    }
+                    continue;
+                }
+                if matches!(message, PeerMessage::JournalHeads(_) | PeerMessage::JournalStored(_) | PeerMessage::JournalNext{..}) {
+                    // Saturation loses only an offer or a pull. Both are retried until durable.
+                    let _ = mirror_tx.try_send(message);
+                    continue;
+                }
                 let handled = tokio::select! {
                     result = handle(&shared, &federation, peer, message, &budget, &authority, &ready) => result,
                     () = reset.cancelled() => break,
@@ -2113,6 +2117,9 @@ where
                     tracing::warn!(?peer, "peer protocol refused; link reset");
                     break;
                 }
+            }
+            Some(message)=mirrored.recv()=>{
+                if federation.require_trust(peer).is_err() || !send_or_reset(&mut wire,&message,&reset).await {break;}
             }
             _ = heartbeat.tick() => {
                 if federation.require_trust(peer).is_err() || last_heard.elapsed() > HEARTBEAT * 4
@@ -2254,39 +2261,10 @@ where
                 drop(permit);
             });
         }
-        PeerMessage::JournalHeads(heads) => {
-            let Some(configured) = federation.peers.get(&peer) else {
-                return false;
-            };
-            let Some(pinned) = configured.kt.values().find(|p| p.log_key == heads.log_key) else {
-                return false;
-            };
-            if pinned.witnesses != heads.policy {
-                return false;
-            }
-            let snapshot = *heads;
-            let now = shared.now();
-            let path = shared.mirror_directory.join(format!(
-                "{}.rce",
-                data_encoding::HEXLOWER.encode(peer.as_bytes())
-            ));
-            // Await this bounded storage job; an arbitrary peer cannot create detached tasks.
-            let result = crate::space::run_compute(shared, move || {
-                let old = if path.exists() {
-                    Some(crate::wire::decode::<crate::WitnessedHeads>(
-                        &std::fs::read(&path).map_err(|e| BrokerError::Config(e.to_string()))?,
-                    )?)
-                } else {
-                    None
-                };
-                snapshot.check_extension(old.as_ref(), now)?;
-                crate::witnessing::persist(&path, &rtk_codec::to_vec(&snapshot)?)
-            })
-            .await;
-            if result.is_err() {
-                return false;
-            }
-        }
+        PeerMessage::JournalHeads(_)
+        | PeerMessage::JournalStored(_)
+        | PeerMessage::JournalNext { .. }
+        | PeerMessage::JournalPart { .. } => return false,
         PeerMessage::Hello(_) | PeerMessage::Ping => {}
         PeerMessage::Located { id, .. }
         | PeerMessage::Response { id, .. }
@@ -3037,6 +3015,187 @@ async fn pump<P, J>(
                     session: home,
                 },
             );
+        }
+    }
+}
+
+/// One worker per authenticated link (§19). Journal reads, signatures and durable writes
+/// never run in the connection loop. At most one entry is being assembled in either direction.
+async fn mirror_link<P, J>(
+    shared: Arc<Shared<P, J>>,
+    federation: Arc<Federation>,
+    peer: BrokerId,
+    gate: Arc<LinkReady>,
+    mut incoming: mpsc::Receiver<PeerMessage>,
+    out: mpsc::Sender<PeerMessage>,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    use crate::mirror;
+    let Some(pin) = federation.peers.get(&peer) else {
+        return Ok(());
+    };
+    if federation
+        .cluster
+        .get()
+        .is_some_and(|members| members.contains(&peer))
+    {
+        return Ok(());
+    }
+    let mut replica = mirror::Replica::new(&shared.mirror_directory, pin.key);
+    let mut offered = BTreeMap::new();
+    let mut waiting = None;
+
+    let mut retry = tokio::time::interval(Duration::from_secs(5));
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut request = None;
+    loop {
+        let message = tokio::select! {
+            ()=gate.offer.notified()=>None,
+            _=retry.tick()=>{
+                if waiting.is_some() {gate.offer.notify_one();}
+                if replica.want().is_some() && gate.outgoing.load(Ordering::Acquire) {
+                    request=None;
+
+                } else {continue;}
+                Some(PeerMessage::Ping)
+            }
+            message=incoming.recv()=>Some(message.ok_or(BrokerError::Failed("mirror link ended"))?),
+        };
+        federation.require_trust(peer)?;
+        match message {
+            None => {
+                let Some(source) = shared.publisher.clone() else {
+                    continue;
+                };
+                let heads =
+                    match crate::space::run_compute(&shared, move || source.retained_heads()).await
+                    {
+                        Ok(Some(heads)) => heads,
+                        Ok(None) => continue,
+                        Err(error) => {
+                            tracing::warn!(?peer,%error,"retrying retained journal heads");
+                            waiting = Some([0; 32]);
+                            continue;
+                        }
+                    };
+                let bytes = crate::wire::encode(&heads)?;
+                if bytes.len() + 64 > MAX_MESSAGE {
+                    tracing::warn!(?peer, "journal checkpoint exceeds federation frame");
+                    continue;
+                }
+                offered = mirror::streams(&heads)
+                    .map(|(kind, h)| ((kind, h.scope), h.position))
+                    .collect();
+                waiting = Some(rtk_crypto::sha256(&bytes));
+                if out
+                    .send(PeerMessage::JournalHeads(Box::new(heads)))
+                    .await
+                    .is_err()
+                {
+                    return Ok(());
+                }
+            }
+            Some(PeerMessage::JournalStored(digest)) => {
+                if waiting == Some(digest) {
+                    waiting = None;
+                }
+            }
+            Some(PeerMessage::JournalHeads(heads)) => {
+                if !gate.incoming.load(Ordering::Acquire)
+                    || !pin
+                        .kt
+                        .values()
+                        .any(|p| p.log_key == heads.log_key && p.witnesses == heads.policy)
+                {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+                let now = shared.now();
+                let digest = rtk_crypto::sha256(&crate::wire::encode(&heads)?);
+                let (state, result) = tokio::task::spawn_blocking(move || {
+                    let result = replica.begin(&heads, now);
+                    (replica, result)
+                })
+                .await
+                .map_err(|_| BrokerError::Failed("mirror checkpoint worker"))?;
+                replica = state;
+                match result {
+                    Ok(()) => {}
+                    Err(error @ BrokerError::Config(_)) | Err(error @ BrokerError::Failed(_)) => {
+                        tracing::warn!(?peer,%error,"mirror checkpoint unavailable");
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+                if out.send(PeerMessage::JournalStored(digest)).await.is_err() {
+                    return Ok(());
+                }
+            }
+            Some(PeerMessage::JournalNext { evidence, after }) => {
+                if offered
+                    .get(&(evidence, after.scope))
+                    .is_none_or(|n| *n <= after.position)
+                    || shared.journals.require_not_fail_closed().is_err()
+                {
+                    continue;
+                }
+                let journal = if evidence {
+                    &shared.journals.evidence
+                } else {
+                    &shared.journals.authority
+                };
+                let Ok(mut entries) = journal.read_from(after.scope, after.position + 1, 1).await
+                else {
+                    continue;
+                };
+                let Some(entry) = entries.pop() else { continue };
+                if entry.prev_hash() != after.hash || entry.position() != after.position + 1 {
+                    continue;
+                }
+                let keys = shared.keys.clone();
+                let sealed =
+                    tokio::task::spawn_blocking(move || mirror::seal(&keys, evidence, &entry))
+                        .await
+                        .map_err(|_| BrokerError::Failed("mirror sealing worker"))??;
+                for part in mirror::fragments(&sealed) {
+                    if out.send(part).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+            Some(PeerMessage::JournalPart { bytes: entry, .. }) => {
+                if request.is_none() {
+                    continue;
+                }
+                let (state, result) = tokio::task::spawn_blocking(move || {
+                    let result = replica.keep(&entry);
+                    (replica, result)
+                })
+                .await
+                .map_err(|_| BrokerError::Failed("mirror storage worker"))?;
+                replica = state;
+                if let Err(error) = result {
+                    tracing::warn!(?peer,%error,"mirror entry not retained; retrying");
+                    continue;
+                }
+                request = None;
+            }
+            _ => {}
+        }
+        if gate.outgoing.load(Ordering::Acquire)
+            && let Some((evidence, after)) = replica.want()
+            && request != Some((evidence, after))
+        {
+            request = Some((evidence, after));
+            if out
+                .send(PeerMessage::JournalNext { evidence, after })
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
         }
     }
 }
