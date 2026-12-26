@@ -31,8 +31,8 @@ use rtk_store::{
     SequencedTxn, SequencerLease, StoreError,
 };
 use rtk_types::{
-    DeviceId, DurationMs, EffectClass, Generation, HasOutcome, OpClass, Outcome, RequestId, Seq,
-    SpaceId, WakeLevel,
+    DeviceId, DurationMs, EffectClass, Generation, HasOutcome, MessageRef, OpClass, Outcome,
+    RequestId, Seq, SpaceId, WakeLevel,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -159,6 +159,7 @@ struct Inner<P, J> {
     busy: StdMutex<BTreeMap<SpaceId, u64>>,
     /// Reports to refuse, by the space they are about.
     unreported: StdMutex<BTreeMap<SpaceId, (u64, Outcome)>>,
+    denial_refusals: StdMutex<BTreeMap<MessageRef, u64>>,
     /// The messages whose receipts were taken.
     reported: StdMutex<BTreeSet<(SpaceId, Seq)>>,
     send_attempts: AtomicU64,
@@ -275,6 +276,7 @@ where
                 unreadable: StdMutex::default(),
                 busy: StdMutex::default(),
                 unreported: StdMutex::default(),
+                denial_refusals: StdMutex::default(),
                 reported: StdMutex::default(),
                 send_attempts: AtomicU64::new(0),
                 hold_overloads: AtomicBool::new(false),
@@ -743,6 +745,19 @@ where
         self.inner.busy.lock().unwrap().insert(space, count);
     }
 
+    /// Refuse the first two denials of this message independently of receipt traffic.
+    pub fn refuse_two_denials(&self, message: MessageRef) {
+        self.inner
+            .denial_refusals
+            .lock()
+            .unwrap()
+            .insert(message, 0);
+    }
+
+    pub fn denials_refused(&self, message: MessageRef) -> u64 {
+        self.inner.denial_refusals.lock().unwrap()[&message]
+    }
+
     /// Refuse the next `count` frames of receipts or denials that name `space` with `outcome`.
     pub fn refuse_reports(&self, space: SpaceId, count: u64, outcome: Outcome) {
         let mut unreported = self.inner.unreported.lock().unwrap();
@@ -975,6 +990,23 @@ where
             }
         }
         (frames, through)
+    }
+
+    /// When `message` burns at the latest, by its header and the server's date.
+    pub async fn ends(&self, message: MessageRef) -> Option<rtk_types::Timestamp> {
+        let log = self.log(message.space).await;
+        let item = log
+            .iter()
+            .find(|item| item.annotation.statement.message_ref() == message);
+        let item = item.unwrap();
+        let sent = item.annotation.statement.delivered_at;
+        let triggers = &item.header.statement.burn_class.triggers;
+        let ends = triggers.triggers().iter().map(|trigger| match trigger {
+            rtk_types::BurnTrigger::AtTime { at } => *at,
+            rtk_types::BurnTrigger::AfterDuration { after } => sent.saturating_add(*after),
+            other => panic!("{other:?}"),
+        });
+        ends.min()
     }
 
     /// The messages and commits sequenced in a space, in order.
@@ -1719,6 +1751,20 @@ where
         }
         if frame.is::<Denial>() {
             let denial: Denial = frame.open().ok()?;
+            if let Some(count) = self
+                .inner
+                .denial_refusals
+                .lock()
+                .unwrap()
+                .get_mut(&denial.message)
+                && *count < 2
+            {
+                *count += 1;
+                let refused = Refused {
+                    outcome: Outcome::Overloaded,
+                };
+                return Some(vec![Frame::wrap(frame.corr, &refused).ok()?]);
+            }
             if let Some(outcome) = self.report_refused([denial.message.space]) {
                 return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).ok()?]);
             }

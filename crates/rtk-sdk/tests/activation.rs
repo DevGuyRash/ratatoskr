@@ -300,6 +300,7 @@ async fn a_failing_agent_is_retried_with_backoff_and_then_quarantined() {
     );
     let message = t.wakes("work").await;
     let bob = &t.bob.endpoint;
+    t.broker.refuse_two_denials(message);
     for failed in 1..=POISON_AFTER {
         let (run, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
         assert_eq!(messages(&wakes), [message], "attempt {failed}");
@@ -317,13 +318,12 @@ async fn a_failing_agent_is_retried_with_backoff_and_then_quarantined() {
     t.clock.advance(DurationMs::from_mins(30));
     assert!(bob.prepare_activation(16).await.unwrap().is_none());
     // The sender is told, although the broker was busy at first; the message is still there to read.
-    t.broker
-        .refuse_reports(message.space, 2, Outcome::Overloaded);
     t.b.flush();
     eventually(&t.alice.endpoint, || async {
         t.alice.endpoint.denial(message).await.unwrap() == Some(Outcome::Failed)
     })
     .await;
+    assert_eq!(t.broker.denials_refused(message), 2);
     assert_eq!(bob.unread(16).await.unwrap().messages.len(), 1);
     t.close().await;
 }
