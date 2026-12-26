@@ -3534,6 +3534,14 @@ fn an_entry_dated_a_year_ahead_moves_no_window_to_object() {
     };
     let ahead = IdentityEvent::Record(IdentityRecord::DeviceSet(linked));
     let ahead = (365 * 24 * HOUR, ahead);
+    // The device linked by it objects like any other, for whoever counts devices and controllers.
+    let recovery = (10 * HOUR, recovered.clone());
+    let objected = (12 * HOUR, object(&p, digest, &desk));
+    let entries = [ahead.clone(), recovery, objected];
+    let (devices, contested) = followed(&p, &p.devices, &set, &entries);
+    assert!(contested);
+    let state = p.replay_with(&devices, &set, &entries, &[], 83 * HOUR);
+    assert!(state.contested_recovery().is_some());
     for (last, counts) in [(82 * HOUR - 1, true), (82 * HOUR, false)] {
         // The recovered device removes the first one: that stands where nobody objected.
         let objected = (last, object(&p, digest, &p.device));

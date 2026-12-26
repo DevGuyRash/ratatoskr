@@ -129,7 +129,8 @@ pub struct CodeChangeRequest {
     pub device: DeviceId,
     /// The recovery signer in force, by which the client tells a code that no longer counts.
     pub signer: VerifyingKey,
-    /// No change of the code dated before this can follow what the principal's devices changed last.
+    /// The first date for it that is behind all that the device holds of the principal. A change of the
+    /// code dated no later than the last one never counts.
     pub not_before: Timestamp,
 }
 

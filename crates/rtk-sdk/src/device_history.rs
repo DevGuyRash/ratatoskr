@@ -7,8 +7,8 @@
 //!
 //! 1. The entries that were read, in their order, from the principal's first device on. An entry that
 //!    does not check is tried again once a later one brought the one thing it waits for, and counts
-//!    there. No date decides that order. What a device that came through a contested recovery signs after the
-//!    objection counts for nothing. Everybody who read as far has this alike.
+//!    there. No date decides that order. What a device that came through a contested recovery signs
+//!    after the objection counts for nothing. Everybody who read as far has this alike.
 //! 2. Behind that, as if the journal had it next, what this endpoint was told and no entry says: by a
 //!    card, by a space, or by this device itself. It counts as long as it checks there. It never makes
 //!    an entry count that the journal alone refuses. With it come the entries heard of ahead of what

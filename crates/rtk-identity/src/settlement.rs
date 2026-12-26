@@ -11,7 +11,8 @@
 //!   used one in the same act ([`RecoverySettlement`]). Whoever stole a phone has no code, and whoever
 //!   stole the code has no such device.
 //! - A device that holds the controllers in force removes the recovered one. The code that recovery
-//!   brought is then void.
+//!   brought is then void, and so is one that whom it let in put in force. From there on the code
+//!   settles nothing, also not with a settlement that was journaled before and waited.
 //! - The identity authority re-establishes the controller set.
 
 use crate::core::{
@@ -35,7 +36,8 @@ pub struct SettlementRequest {
     pub device: DeviceId,
     /// The device to remove.
     pub removed: DeviceId,
-    /// No change of the code dated before this can follow what the principal's devices changed last.
+    /// The first date for it that is behind all that the device holds of the principal. A change of the
+    /// code dated no later than the last one never counts.
     pub not_before: rtk_types::Timestamp,
 }
 

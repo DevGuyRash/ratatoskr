@@ -4439,30 +4439,41 @@ async fn a_settlement_that_waited_is_judged_by_the_code_where_it_would_count() {
     assert_eq!(held, (j.own().into(), Some(theirs.verifying_key())));
 }
 
-/// §4.3, §4.11: the server's clock was ahead and was set right, and any device of Alice's has a
-/// settlement journaled that counts for nothing, or somebody objected. Whom she removes afterwards is
-/// gone for everybody.
+/// §4.3, §4.11: the server's clock was ahead and was set right. In between somebody journaled a new key,
+/// a settlement or an objection that counts for nothing. Whom Alice removes afterwards is gone for
+/// everybody, also where a recovery was objected to before and the code may be void.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_server_clock_that_was_set_back_stops_no_removal() {
     let mut j = Journal::new(30_280, |_| vec![]).await;
     let principal = j.met.alice.principal;
-    let lost = Device::new(101).recovered(principal, &other_code(9_990), j.at(1));
+    let lost = Device::new(101);
+    let certificate = lost.recovered(principal, &j.code, j.at(3));
+    let next = other_code(30_283);
+    let recovered = [
+        (6, lost.announcement_with(&certificate, &j.code, &next)),
+        (7, objection(&certificate, j.at(6), &j.phone.key)),
+    ];
     let foreign = other_code(30_281);
-    let middle = [
+    let ahead = [
         IdentityRecord::DeviceSet(j.rekeyed(j.tablet.id, &j.tablet.key, 151, 10)),
         j.settled(&j.phone, &j.phone.key, (&foreign, 30_282), 5),
-        objection(&lost, j.at(1), &j.phone.key),
+        objection(&certificate, j.at(6), &j.key),
     ];
-    for middle in middle {
-        let entries = j.taken_at(vec![
-            (365 * 24 * 3_600_000, middle),
+    let own = BTreeSet::from([j.met.alice.device, j.tablet.id]);
+    let mut with_lost = own.clone();
+    with_lost.insert(lost.id);
+    for ahead in ahead {
+        let after = [
+            (365 * 24 * 3_600_000, ahead),
             (
                 21,
                 IdentityRecord::DeviceSet(j.removed(&j.phone, &j.key, 20)),
             ),
-        ]);
+        ];
+        let entries = j.taken_at(after.to_vec());
+        assert_eq!(j.agreed(&entries, &[]).await, (own.clone(), None));
+        let entries = j.taken_at([&recovered[..], &after].concat());
         let held = j.agreed(&entries, &[]).await;
-        let own = [j.met.alice.device, j.tablet.id];
-        assert_eq!(held, (own.into(), None));
+        assert_eq!(held, (with_lost.clone(), Some(next.verifying_key())));
     }
 }
