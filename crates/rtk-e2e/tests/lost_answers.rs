@@ -127,6 +127,16 @@ impl World {
         client.wait_accepted(id, sdk::WAIT).await.unwrap();
     }
 
+    async fn alice_epoch(&self) -> u64 {
+        self.people[0]
+            .member
+            .endpoint
+            .space_info(self.space)
+            .await
+            .unwrap()
+            .epoch
+    }
+
     async fn held(&self) -> i64 {
         self.env
             .query_count(
@@ -139,7 +149,11 @@ impl World {
 
     /// The server is told to stop when what `act` sends is on its disk and nothing says so yet, and
     /// is started again.
-    async fn stopped_in_the_gap(&mut self, act: impl AsyncFnOnce(&Self) -> OutboxId) -> OutboxId {
+    async fn stopped_in_the_gap(
+        &mut self,
+        sender: usize,
+        act: impl AsyncFnOnce(&Self) -> OutboxId,
+    ) -> OutboxId {
         let before = self.held().await;
         let gap = Held::at(STORED, 1_500);
         let id = act(self).await;
@@ -148,6 +162,15 @@ impl World {
             assert!(tokio::time::Instant::now() < deadline, "nothing was stored");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+        assert_eq!(
+            self.people[sender]
+                .member
+                .endpoint
+                .outbox_status(id)
+                .await
+                .unwrap(),
+            rtk_sdk::OutboxStatus::Queued
+        );
         self.broker.take().unwrap().stop().await;
         drop(gap);
         assert_eq!(self.held().await, before + 1);
@@ -319,21 +342,42 @@ async fn remove_carol(world: &World) -> OutboxId {
 }
 
 /// Carol's removal took effect once. Alice and Bob are in the same epoch, and both write.
-async fn is_made_once(world: World, id: OutboxId) {
+async fn is_made_once(world: World, id: OutboxId, starting_epoch: u64) {
     let alice = &world.people[0].client;
     alice.wait_accepted(id, PATIENCE).await.unwrap();
     world.says(0, "without her").await;
     world.says(1, "yes").await;
     let expected = ["0 is here", "1 is here", "2 is here", "without her", "yes"];
     world.all_have(&[0, 1], &expected).await;
-    let mut states = Vec::new();
+    let [a, b] = [&world.people[0].member, &world.people[1].member];
     for person in 0..2 {
         let endpoint = &world.people[person].member.endpoint;
         let info = endpoint.space_info(world.space).await.unwrap();
         assert_eq!(info.state, rtk_sdk::SpaceState::Active);
-        states.push((info.epoch, info.devices));
+        assert_eq!(info.epoch, starting_epoch + 1);
+        assert_eq!(info.devices, [a.device, b.device].into());
+        assert_eq!(info.members, [a.principal, b.principal].into());
     }
-    assert_eq!(states[0], states[1]);
+    let carol = &world.people[2].member.endpoint;
+    sdk::eventually(carol, || async {
+        carol.space_info(world.space).await.unwrap().state == rtk_sdk::SpaceState::Removed
+    })
+    .await;
+    let visible = world.texts(2).await;
+    assert!(
+        !visible
+            .iter()
+            .any(|text| text == "without her" || text == "yes")
+    );
+    let thread = carol.space_info(world.space).await.unwrap().main_thread;
+    let refused = carol
+        .send_text(world.space, thread, "still here?".into())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        rtk_types::HasOutcome::outcome(&refused),
+        rtk_types::Outcome::PolicyDenied
+    );
     world.close().await;
 }
 
@@ -341,7 +385,7 @@ async fn is_made_once(world: World, id: OutboxId) {
 async fn a_message_stored_while_the_server_stops_is_there_once() {
     let _alone = ONE_AT_A_TIME.lock().await;
     let mut world = World::new(Env::new(Backend::Sqlite).await.unwrap()).await;
-    let sent = world.stopped_in_the_gap(async |world| world.send(1, ONCE).await);
+    let sent = world.stopped_in_the_gap(1, async |world| world.send(1, ONCE).await);
     let id = sent.await;
     is_there_once(world, id).await;
 }
@@ -350,8 +394,9 @@ async fn a_message_stored_while_the_server_stops_is_there_once() {
 async fn a_commit_stored_while_the_server_stops_is_made_once() {
     let _alone = ONE_AT_A_TIME.lock().await;
     let mut world = World::new(Env::new(Backend::Sqlite).await.unwrap()).await;
-    let id = world.stopped_in_the_gap(remove_carol).await;
-    is_made_once(world, id).await;
+    let epoch = world.alice_epoch().await;
+    let id = world.stopped_in_the_gap(0, remove_carol).await;
+    is_made_once(world, id, epoch).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -373,6 +418,7 @@ async fn a_commit_stored_while_the_database_restarts_is_made_once() {
         return;
     };
     let mut world = World::new(env).await;
+    let epoch = world.alice_epoch().await;
     let id = world.database_restarted_in_the_gap(remove_carol).await;
-    is_made_once(world, id).await;
+    is_made_once(world, id, epoch).await;
 }
