@@ -74,6 +74,7 @@ pub struct Counting<S> {
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
     register_failure: Arc<Mutex<Option<SpaceId>>>,
     refused_fences: Arc<Mutex<Vec<SpaceId>>>,
+    begun_stall: Arc<Mutex<Option<ScopeStall>>>,
 }
 
 impl<S> Counting<S> {
@@ -96,6 +97,7 @@ impl<S> Counting<S> {
             apply_stall: Arc::default(),
             register_failure: Arc::default(),
             refused_fences: Arc::default(),
+            begun_stall: Arc::default(),
         }
     }
 
@@ -114,6 +116,10 @@ impl<S> Counting<S> {
 
     pub fn refuse_standing(&self, scope: Scope) {
         *self.unavailable.lock().unwrap() = Some(scope);
+    }
+
+    pub fn allow_standing(&self) {
+        *self.unavailable.lock().unwrap() = None;
     }
 
     pub fn standing_reads(&self, scope: Scope) -> usize {
@@ -234,6 +240,17 @@ impl<S> Counting<S> {
             released,
         });
         (seen, release)
+    }
+
+    /// Whoever next begins a transaction about `scope` has it, and does nothing until released.
+    pub fn hold_begun(
+        &self,
+        scope: Scope,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        hold_scope(&self.begun_stall, scope)
     }
 
     pub fn fail_next_apply(&self, scope: Scope) -> tokio::sync::oneshot::Receiver<()> {
@@ -507,7 +524,17 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
             }
             return Err(StoreError::Refused(outcome));
         }
-        self.inner.begin_apply(kind, scope, lease).await
+        let begun = self.inner.begin_apply(kind, scope, lease).await?;
+        let stall = self
+            .begun_stall
+            .lock()
+            .unwrap()
+            .take_if(|pending| pending.scope == scope);
+        if let Some(stall) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
+        Ok(begun)
     }
 
     fn applied_head(
