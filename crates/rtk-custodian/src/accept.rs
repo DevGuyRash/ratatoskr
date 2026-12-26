@@ -575,6 +575,7 @@ impl Custodian {
                                 let mut held = old.clone();
                                 held.state = state;
                                 txn.put_handle(policy.handle, held);
+                                txn.close_ended_debits(self, &durable.state)?;
                                 return Err(e.into());
                             }
                             if lineage == old.lineage {
@@ -589,6 +590,9 @@ impl Custodian {
                                 // R-IND′: the old lineage is frozen; none of its versions is used again.
                                 l.freeze()?;
                             }
+                            old.display_name.clone_from(&display_name);
+                            old.origin = facts.origin;
+                            old.importer = policy.creator;
                             old.state = state;
                             old.bundle = bundle.clone();
                             old.authority = payload.authority.clone();
@@ -654,6 +658,7 @@ impl Custodian {
                         },
                     };
                     txn.put_handle(policy.handle, record.clone());
+                    txn.close_ended_debits(self, &durable.state)?;
                     match watch {
                         Some(watch) => txn.put_authority_watch(policy.handle, watch),
                         None if txn.authority_watch(&policy.handle).is_some() => {

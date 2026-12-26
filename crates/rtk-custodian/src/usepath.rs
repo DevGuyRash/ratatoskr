@@ -123,6 +123,50 @@ fn debit_key(request: &UseRequest) -> Result<[u8; 32]> {
 }
 
 impl Txn<'_> {
+    /// A retryable admission may outlive its owner. Once its generation
+    /// ends, close it in the same transaction without refunding the ordinal.
+    pub(crate) fn close_ended_debits(
+        &mut self,
+        custodian: &Custodian,
+        state: &crate::state::State,
+    ) -> Result<()> {
+        for (key, entry) in &state.open_uses {
+            if entry.attempt.is_none() || self.open_use(key).is_none() {
+                continue;
+            }
+            if self.handle(&entry.handle).is_some_and(|record| {
+                !record.revoked
+                    && record.envelope.is_some()
+                    && entry
+                        .scope
+                        .is_some_and(|scope| scope.generation == record.state.held_generation())
+            }) {
+                continue;
+            }
+            let Some((external, binding)) = state.attempts.iter().find(|(external, binding)| {
+                binding.handle == entry.handle && rtk_crypto::sha256(*external) == *key
+            }) else {
+                continue;
+            };
+            // An admitted call still running owns its own final result.
+            if custodian
+                .inner
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(external)
+            {
+                continue;
+            }
+            let outcome = match binding.stage {
+                AttemptStage::Journaled => Outcome::SecretUseDenied { reason: None },
+                _ => Outcome::OutcomeUnknown { reason: None },
+            };
+            self.finalize_debit(custodian, *key, Some(outcome), false)?;
+        }
+        Ok(())
+    }
+
     fn finalize_debit(
         &mut self,
         custodian: &Custodian,
@@ -226,7 +270,7 @@ impl Custodian {
                     false,
                 )?;
             }
-            Ok(())
+            txn.close_ended_debits(self, &durable.state)
         })
         .await
     }
@@ -1612,6 +1656,7 @@ impl Custodian {
                         &prepared.clause.destination,
                         value,
                         request.handle,
+                        record.bundle.policy.generation,
                         received,
                     ))
                     .await;

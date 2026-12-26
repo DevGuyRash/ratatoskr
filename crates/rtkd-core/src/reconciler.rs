@@ -363,7 +363,8 @@ async fn exchanges(
     endpoint: &Arc<EndpointRuntime>,
     waits: &mut Waits,
 ) -> Result<()> {
-    for (handle, request) in crate::secret_state::all_exchanging(&context.state_dir)? {
+    for entry in crate::secret_state::all_exchanging(&context.state_dir) {
+        let (handle, request) = entry?;
         if waits.due(request) {
             let settled =
                 secret::finish_exchange(handle, request, waits.may_ask(request), context, endpoint)

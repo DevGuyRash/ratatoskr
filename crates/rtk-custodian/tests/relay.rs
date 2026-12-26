@@ -852,6 +852,46 @@ async fn a_retired_generation_is_gone_and_only_a_later_one_comes_in() {
     assert_eq!(unknown.outcome, Outcome::NotFound);
 }
 
+/// §8.4. Expiry after a real use removes custody but keeps the signed spend.
+#[tokio::test]
+async fn a_used_expired_generation_stays_erased_on_reopen() {
+    let creator = Creator::new(1);
+    let mut holder = Party::new(3).await;
+    let mut policy = policy_for(&creator, &[(&holder, 2)], &[], 0);
+    policy.expires = holder.env.now().saturating_add(DurationMs::from_mins(10));
+    let payload = seal(&creator, &policy, &[&holder]).await;
+    holder
+        .custodian
+        .accept(payload, holder.facts(&creator, &[]))
+        .await
+        .unwrap();
+    let cell = holder.cell().await;
+    done(
+        &holder
+            .custodian
+            .use_secret(holder.call(&cell, &policy))
+            .await,
+    );
+    holder.env.clock.advance(DurationMs::from_mins(10));
+    holder
+        .custodian
+        .retire(policy.handle, policy.generation)
+        .await
+        .unwrap();
+    drop(holder.custodian);
+    holder.custodian = Party::open(&holder.env).await;
+    let held = holder.custodian.explain(policy.handle).await.unwrap();
+    assert!(held.burned && !held.revoked);
+    let ledger = holder.custodian.ledger(policy.handle, 0).await.unwrap();
+    assert_eq!(
+        ledger
+            .iter()
+            .filter(|entry| entry.statement.stamp.is_some())
+            .count(),
+        1
+    );
+}
+
 /// SEC-7.11-BUDGET-RESTORE: a custodian that had a secret and lost its store with what was spent of
 /// it gets no counted share again, and an uncounted secret comes back without leakage budget.
 #[tokio::test]

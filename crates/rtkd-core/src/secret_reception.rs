@@ -530,9 +530,7 @@ pub(crate) fn at_first_use(
 /// Read the revocation feed, where a received secret still counts on it, or this device's word on one
 /// it gave.
 async fn refresh(context: &DispatchContext, endpoint: &EndpointRuntime) -> Result<()> {
-    if secret_state::all_received(&context.state_dir)?
-        .iter()
-        .all(|received| received.payload.is_none())
+    if !secret_state::has_received_payload(&context.state_dir)?
         && !endpoint.endpoint().vouching_waits().await.map_err(domain)?
     {
         return Ok(());

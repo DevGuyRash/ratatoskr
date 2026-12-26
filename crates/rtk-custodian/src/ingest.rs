@@ -539,7 +539,7 @@ impl Custodian {
         grants: &[Signed<ControllerGrant>],
         evidence: &[crate::KeyEvidence],
     ) -> Result<IngestAnswer> {
-        let pending = self
+        let mut pending = self
             .read(|state, _| {
                 state
                     .pending
@@ -584,90 +584,125 @@ impl Custodian {
                 self.named_recipient(recipient, evidence).await?;
             }
         }
-        if pending.origin == IngestOrigin::ImportFromDevice {
-            // Registered where it will be used, never here.
-            if !ceremony {
-                return Err(Error::new(
-                    Outcome::CeremonyRequired,
-                    "activation confirmation binding",
-                ));
-            }
-            return self.seal_pending(handle).await;
-        }
-        // A value the register knew stays in its lineage, whatever this policy proposes (CI-3′):
-        // the secret is used at once, on that lineage's one budget.
-        self.transact_v(
-            |state, _| {
-                Self::register_current(state)?;
-                Ok(vec![(
-                    state
-                        .registry
-                        .activation_command(pending.version, creator.principal)?,
-                    None,
-                )])
-            },
-            |txn, durable, grants| {
-                let mut verifier = txn
-                    .verifier
-                    .take()
-                    .unwrap_or_else(|| durable.verifier.clone());
-                let (authorization, proof) = crate::verifier::next_grant(grants)?;
-                txn.registry_mut().activate(
-                    pending.version,
-                    creator.principal,
-                    ceremony,
-                    &mut verifier,
-                    &authorization,
-                    Some(&proof),
-                )?;
-                txn.verifier = Some(verifier);
-                Ok(())
-            },
+        let activation = rtk_proto::tagged_digest(
+            "ratatoskr.secret.import-confirmation",
+            &(confirmation, device_key, grants),
         )
-        .await?;
-        self.seal_pending(handle).await
-    }
-
-    async fn seal_pending(&self, handle: SecretHandleId) -> Result<IngestAnswer> {
-        let pending = self
-            .read(|state, _| {
-                state
-                    .pending
-                    .get(&handle)
-                    .cloned()
-                    .ok_or_else(|| Error::new(Outcome::NotFound, "no pending import"))
-            })
-            .await?;
-        let staged_policy = staging(&pending.bundle.policy);
-        let value = self
-            .open_envelope(pending.staged.clone(), staged_policy)
-            .await?;
-        let version = pending.version;
-        let importer = self
-            .read(move |state, _| Ok(state.registry.version(version).map(|v| v.importer)))
-            .await?
-            .unwrap_or(pending.principal);
-        let payload = self
-            .seal_payload(
-                &value,
-                &pending.bundle,
-                &pending.recipients,
-                &pending.display_name,
-                pending.origin,
-                importer,
+        .map_err(|_| Error::malformed("import confirmation"))?;
+        if !ceremony
+            || creator.root != pending.creator_root
+            || pending.activation.is_some_and(|saved| saved != activation)
+        {
+            return Err(Error::new(
+                Outcome::CeremonyRequired,
+                "activation confirmation binding",
+            ));
+        }
+        let local = pending.origin != IngestOrigin::ImportFromDevice;
+        if local && pending.activation.is_none() {
+            // A crash after redeeming the authorization may resume sealing, but only
+            // for the exact confirmation committed with the registry transition.
+            self.transact_v(
+                |state, _| {
+                    Self::register_current(state)?;
+                    if state.pending.get(&handle) != Some(&pending) {
+                        return Err(Outcome::EpochStale.into());
+                    }
+                    Ok(vec![(
+                        state
+                            .registry
+                            .activation_command(pending.version, creator.principal)?,
+                        None,
+                    )])
+                },
+                |txn, durable, grants| {
+                    let mut verifier = txn
+                        .verifier
+                        .take()
+                        .unwrap_or_else(|| durable.verifier.clone());
+                    let (authorization, proof) = crate::verifier::next_grant(grants)?;
+                    txn.registry_mut().activate(
+                        pending.version,
+                        creator.principal,
+                        ceremony,
+                        &mut verifier,
+                        &authorization,
+                        Some(&proof),
+                    )?;
+                    txn.verifier = Some(verifier);
+                    let mut confirmed = pending.clone();
+                    confirmed.activation = Some(activation);
+                    txn.put_pending(handle, confirmed);
+                    Ok(())
+                },
             )
             .await?;
-        self.transact(|txn, _| {
-            txn.remove_pending(handle);
-            Ok(())
-        })
-        .await?;
+            pending.activation = Some(activation);
+            rtk_env::failpoint!("custodian.ingest.after_activation")?;
+        }
+        let now = self.now();
+        pending.bundle.policy.validate(now)?;
+        let importer = self
+            .read(|state, _| {
+                if state.pending.get(&handle) != Some(&pending) {
+                    return Err(Outcome::EpochStale.into());
+                }
+                if local {
+                    Self::register_current(state)?;
+                    Ok(state.registry.usable(pending.version, now)?.importer)
+                } else {
+                    Ok(pending.principal)
+                }
+            })
+            .await?;
+        let payload = match pending.sealed.take() {
+            Some(payload) => payload,
+            None => {
+                let payload = self.seal_pending(&pending, importer).await?;
+                self.transact(|txn, _| {
+                    // A burn, rotation or another confirmation may have won while sealing.
+                    if txn.pending(&handle) != Some(&pending) {
+                        return Err(Outcome::EpochStale.into());
+                    }
+                    let mut confirmed = pending.clone();
+                    confirmed.activation = Some(activation);
+                    confirmed.staged = None;
+                    confirmed.sealed = Some(payload.clone());
+                    txn.put_pending(handle, confirmed);
+                    Ok(())
+                })
+                .await?;
+                payload
+            }
+        };
         Ok(IngestAnswer::Sealed {
             payload,
             exposure: pending.exposure,
             public: None,
             twin: None,
         })
+    }
+
+    async fn seal_pending(
+        &self,
+        pending: &PendingImport,
+        importer: rtk_types::PrincipalId,
+    ) -> Result<SecretPayload> {
+        let staged = pending
+            .staged
+            .clone()
+            .ok_or_else(|| Error::failed("missing staged import"))?;
+        let staged_policy = staging(&pending.bundle.policy);
+        let value = self.open_envelope(staged, staged_policy).await?;
+        self.seal_payload(
+            &value,
+            &pending.bundle,
+            &pending.recipients,
+            &pending.display_name,
+            pending.origin,
+            importer,
+        )
+        .await
     }
 
     /// Validate, register and seal one value the creator supplies or has made.
@@ -725,7 +760,10 @@ impl Custodian {
         let (pending, registered) = self
             .read(move |state, _| {
                 Ok((
-                    state.pending.contains_key(&handle),
+                    state
+                        .pending
+                        .get(&handle)
+                        .is_some_and(|import| import.activation.is_none()),
                     state.registry.version(version).is_some(),
                 ))
             })
@@ -888,7 +926,9 @@ impl Custodian {
             origin: request.origin,
             bundle: bundle.clone(),
             recipients: request.recipients.clone(),
-            staged,
+            staged: Some(staged),
+            activation: None,
+            sealed: None,
             exposure: exposure.clone(),
         };
         let staged = if matches!(

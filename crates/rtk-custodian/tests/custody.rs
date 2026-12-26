@@ -493,9 +493,8 @@ async fn long_history_pages_over_the_real_gate() {
     let service = env.open().await;
     let creator = Creator::new(1);
     let key = service.identity().custodian_key;
-    let mut first = policy_for_token(&creator, key, env.now());
+    let first = policy_for_token(&creator, key, env.now());
     let other = policy_for_token(&creator, key, env.now());
-    first.uses[0].name = "operation".repeat(256);
     for policy in [&first, &other] {
         import(&service, &creator, policy, &bearer(), env.now()).await;
     }
@@ -1411,6 +1410,222 @@ async fn revoke_and_burn_are_recorded_and_burn_deletes_the_envelope() {
     );
 }
 
+#[tokio::test]
+async fn burning_twice_also_removes_the_staged_rotation_on_reopen() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let mut policy = policy_for_token(&creator, key, env.now());
+    import(
+        &custodian,
+        &creator,
+        &policy,
+        &Zeroizing::new(bearer()),
+        env.now(),
+    )
+    .await;
+    policy.generation.0 += 1;
+    let value = Zeroizing::new(bearer());
+    let request = creator.request(&policy, IngestOrigin::Import, key, value.len(), env.now());
+    assert!(matches!(
+        custodian.put(&creator.context(), request, value).await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+    let pending = || {
+        rusqlite::Connection::open(env.db())
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM custodian_records WHERE key LIKE 'pending/%'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(pending(), 1);
+    custodian.burn(policy.handle).await.unwrap();
+    custodian.burn(policy.handle).await.unwrap();
+    drop(custodian);
+    let custodian = env.open().await;
+    assert_eq!(pending(), 0);
+    assert!(custodian.explain(policy.handle).await.unwrap().burned);
+    let device = device_key();
+    let confirmation = creator.confirm(&device, policy.handle, policy.generation, env.now());
+    assert!(matches!(
+        custodian
+            .activate(
+                &creator.context(),
+                policy.handle,
+                &confirmation,
+                &device.verifying_key(),
+                &[]
+            )
+            .await,
+        IngestAnswer::Refused(Outcome::NotFound)
+    ));
+}
+
+#[tokio::test]
+async fn acceptance_replaces_the_import_label_with_the_new_generation_origin() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let mut policy = policy_for_token(&creator, key, env.now());
+    import(
+        &custodian,
+        &creator,
+        &policy,
+        &Zeroizing::new(bearer()),
+        env.now(),
+    )
+    .await;
+    policy.generation.0 += 1;
+    policy.lineage = rtk_types::LineageId::from_bytes(random16());
+    let mut request = creator.request(&policy, IngestOrigin::Generate, key, 0, env.now());
+    request.display_name = "generated successor".into();
+    let payload = sealed(
+        custodian
+            .generate(
+                &creator.context(),
+                request,
+                GenerateSpec::Token { bytes: 32 },
+            )
+            .await,
+    );
+    custodian
+        .accept(payload, creator.facts(IngestOrigin::Generate))
+        .await
+        .unwrap();
+    drop(custodian);
+    let held = env.open().await.explain(policy.handle).await.unwrap();
+    assert_eq!(held.creation, IngestOrigin::Generate);
+    assert_eq!(held.handle.display_name(), "generated successor");
+}
+
+#[tokio::test]
+async fn only_the_same_device_import_confirmation_recovers_the_sealed_reply_until_install() {
+    let env = Env::new();
+    let creator = Creator::new(1);
+    let custodian = env.open().await;
+    let target = rtk_crypto::X25519Secret::generate(&mut OsRng).public_key();
+    custodian.vouch_for_recipients();
+    let policy = policy_for_token(&creator, target, env.now());
+    let value = Zeroizing::new(bearer());
+    let request = creator.request(
+        &policy,
+        IngestOrigin::ImportFromDevice,
+        target,
+        value.len(),
+        env.now(),
+    );
+    assert!(matches!(
+        custodian.put(&creator.context(), request, value).await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+    let device = device_key();
+    let confirm = creator.confirm(&device, policy.handle, policy.generation, env.now());
+    let first = sealed(
+        custodian
+            .activate(
+                &creator.context(),
+                policy.handle,
+                &confirm,
+                &device.verifying_key(),
+                &[],
+            )
+            .await,
+    );
+    drop(custodian);
+    let custodian = env.open().await;
+    custodian.vouch_for_recipients();
+    let different = creator.confirm(&device, policy.handle, policy.generation, env.now());
+    assert!(matches!(
+        custodian
+            .activate(
+                &creator.context(),
+                policy.handle,
+                &different,
+                &device.verifying_key(),
+                &[]
+            )
+            .await,
+        IngestAnswer::Refused(Outcome::CeremonyRequired)
+    ));
+    let retry = async || {
+        custodian
+            .activate(
+                &creator.context(),
+                policy.handle,
+                &confirm,
+                &device.verifying_key(),
+                &[],
+            )
+            .await
+    };
+    assert!(sealed(retry().await) == first);
+    custodian
+        .finish_import(policy.handle, policy.generation)
+        .await
+        .unwrap();
+    assert!(matches!(
+        retry().await,
+        IngestAnswer::Refused(Outcome::NotFound)
+    ));
+}
+
+#[tokio::test]
+async fn retiring_the_expired_generation_keeps_a_newer_upload() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let mut policy = policy_for_token(&creator, key, env.now());
+    policy.expires = env.now().saturating_add(DurationMs::from_mins(2));
+    import(
+        &custodian,
+        &creator,
+        &policy,
+        &Zeroizing::new(bearer()),
+        env.now(),
+    )
+    .await;
+    let first = policy.generation;
+    policy.generation.0 += 1;
+    policy.expires = env.now().saturating_add(DurationMs::from_days(1));
+    let value = Zeroizing::new(bearer());
+    let request = creator.request(&policy, IngestOrigin::Import, key, value.len(), env.now());
+    assert!(matches!(
+        custodian.put(&creator.context(), request, value).await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+    env.clock.advance(DurationMs::from_mins(2));
+    custodian.retire(policy.handle, first).await.unwrap();
+    drop(custodian);
+    let custodian = env.open().await;
+    let held = custodian.explain(policy.handle).await.unwrap();
+    assert!(held.burned && !held.revoked);
+    let device = device_key();
+    let confirm = creator.confirm(&device, policy.handle, policy.generation, env.now());
+    let payload = sealed(
+        custodian
+            .activate(
+                &creator.context(),
+                policy.handle,
+                &confirm,
+                &device.verifying_key(),
+                &[],
+            )
+            .await,
+    );
+    custodian
+        .accept(payload, creator.facts(IngestOrigin::Import))
+        .await
+        .unwrap();
+    custodian.retire(policy.handle, first).await.unwrap();
+    assert!(!custodian.explain(policy.handle).await.unwrap().burned);
+}
+
 mod untrusted_input {
     use proptest::prelude::*;
     use rtk_custodian::PolicyBundle;
@@ -1607,18 +1822,56 @@ async fn dotted_bearers_estimate_only_the_secret_part() {
 /// creator controller's reveal grant. The reveal makes the secret S3 and is in the use ledger.
 #[tokio::test]
 async fn a_reveal_is_sealed_to_the_confirming_devices_key_only() {
-    use rtk_custodian::protocol::{GrantFacts, RevealCall};
-    use rtk_proto::{CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision};
-    use rtk_secrets::policy::{ControllerGrant, ControllerGrantKind, Destination, Reveal};
+    use rtk_custodian::serve::gate;
     let env = Env::new();
     let custodian = env.open().await;
     let key = custodian.identity().custodian_key;
     let creator = Creator::new(1);
     let now = env.now();
     let mut policy = policy_for_token(&creator, key, now);
-    policy.reveal = Reveal::Controller;
-    let value = bearer();
-    let payload = import_payload(&custodian, &creator, &policy, &value, now).await;
+    policy.reveal = rtk_secrets::policy::Reveal::Controller;
+    reveal_generation(&custodian, &creator, &policy, now).await;
+    policy.generation.0 += 1;
+    reveal_generation(&custodian, &creator, &policy, now).await;
+
+    // Neither reply reached the endpoint. Replacing the first policy and
+    // burning the second must leave both signed records ready for delivery.
+    custodian.burn(policy.handle).await.unwrap();
+    drop(custodian);
+    let sockets = serve(&env, env.open().await, &creator).await;
+    let GateAnswer::Ledger(entries) = gate(
+        &sockets.gate,
+        &sockets.gate_token,
+        &GateCall::Unposted {
+            principal: principal(AGENT),
+            after: 0,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("unposted reveals")
+    };
+    let generations: Vec<_> = entries
+        .iter()
+        .filter(|e| matches!(e.statement.event, rtk_custodian::LedgerEvent::Reveal { .. }))
+        .map(|e| e.statement.scope.unwrap().generation.0)
+        .collect();
+    assert_eq!(generations, [1, 2]);
+    sockets.shutdown.send(()).unwrap();
+    sockets.task.await.unwrap().unwrap();
+}
+
+async fn reveal_generation(
+    custodian: &Custodian,
+    creator: &Creator,
+    policy: &rtk_secrets::policy::UsePolicy,
+    now: rtk_types::Timestamp,
+) {
+    use rtk_custodian::protocol::{GrantFacts, RevealCall};
+    use rtk_proto::{CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision};
+    use rtk_secrets::policy::{ControllerGrant, ControllerGrantKind, Destination};
+    let value = Zeroizing::new(bearer());
+    let payload = import_payload(custodian, creator, policy, &value, now).await;
     let recipient = principal(AGENT);
     let device = device_key();
     let device_id = rtk_types::DeviceId::from_bytes([3; 16]);
@@ -1658,7 +1911,7 @@ async fn a_reveal_is_sealed_to_the_confirming_devices_key_only() {
         recipient,
         device: device_id,
         reveal_key: reveal_key.public_key(),
-        token: creator.token(&policy, &holder.verifying_key(), now),
+        token: creator.token(policy, &holder.verifying_key(), now),
         holder: holder.verifying_key().to_bytes(),
         facts: gate_facts(now),
         grants: grant.into_iter().collect(),
@@ -1680,32 +1933,34 @@ async fn a_reveal_is_sealed_to_the_confirming_devices_key_only() {
     };
     let digest = |grants: &[_]| {
         rtk_custodian::reveal::reveal_digest(
-            &policy,
+            policy,
             recipient,
             device_id,
             &reveal_key.public_key(),
             grants,
         )
     };
-    // Whose key the confirming device's is, only the endpoint says: a custodian apart from it
-    // reveals nothing on that word, however well the call fits together.
-    assert_eq!(
-        custodian
-            .reveal(call(
-                Some(facts.clone()),
-                digest(std::slice::from_ref(&grant))
-            ))
-            .await
-            .unwrap_err()
-            .outcome,
-        Outcome::CapabilityAbsent
-    );
-    custodian.vouch_for_recipients();
+    if policy.generation.0 == 1 {
+        // Whose key the confirming device's is, only the endpoint says: a custodian apart from it
+        // reveals nothing on that word, however well the call fits together.
+        assert_eq!(
+            custodian
+                .reveal(call(
+                    Some(facts.clone()),
+                    digest(std::slice::from_ref(&grant))
+                ))
+                .await
+                .unwrap_err()
+                .outcome,
+            Outcome::CapabilityAbsent
+        );
+        custodian.vouch_for_recipients();
+    }
     // A confirmation of a reveal to another key, or without the controller's grant, opens
     // nothing.
     let other = rtk_crypto::X25519Secret::generate(&mut OsRng).public_key();
     let elsewhere = rtk_custodian::reveal::reveal_digest(
-        &policy,
+        policy,
         recipient,
         device_id,
         &other,
@@ -1745,11 +2000,11 @@ async fn a_reveal_is_sealed_to_the_confirming_devices_key_only() {
     let shown = rtk_crypto::hpke_open(
         &reveal_key,
         rtk_custodian::reveal::REVEAL_INFO,
-        &rtk_custodian::reveal::reveal_aad(&policy, recipient, device_id),
+        &rtk_custodian::reveal::reveal_aad(policy, recipient, device_id),
         &sealed.envelope,
     )
     .unwrap();
-    assert_eq!(shown.as_slice(), value.as_slice());
+    assert!(shown.as_slice() == value.as_slice());
     assert!(matches!(
         ledger.statement.event,
         rtk_custodian::LedgerEvent::Reveal { device, .. } if device == device_id
@@ -1762,6 +2017,7 @@ async fn a_reveal_is_sealed_to_the_confirming_devices_key_only() {
             .any(|advice| advice.starts_with(rtk_custodian::lifecycle::ROTATE_AT_SOURCE)),
         "a revealed secret is S3: rotate it at its source"
     );
+    assert_eq!(explained.policy.generation, policy.generation);
 }
 
 /// §7.11 "Backups": a restore replaces the custodian's whole store. The custodian stops for it

@@ -47,7 +47,26 @@ async fn a_secret_stands_though_its_holders_clock_is_a_little_behind() {
     let (creators, agents) = (world.client(&creator).await, world.client(&agent).await);
     let from: (&Member, &BrokerClient) = (&creator, &creators);
     let space = world.team(from, &[(&agent, &agents)]).await;
+    // A policy deadline must fit the space's retention floor before activation.
+    assert_eq!(
+        creator
+            .endpoint
+            .secret_burn(space, rtk_types::Timestamp::from_millis(1))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BurnConflictsRetentionFloor
+    );
     let (_, gift) = give(from, space, 1, 1, &[&agent]).await;
+    let burn = creator
+        .endpoint
+        .secret_burn(space, gift.expires)
+        .await
+        .unwrap();
+    assert_eq!(
+        burn.triggers.triggers(),
+        &[rtk_types::BurnTrigger::AtTime { at: gift.expires }]
+    );
     read((&agent, &agents), &creator, space).await;
     for client in [creators, agents] {
         close_broker_client(client).await;

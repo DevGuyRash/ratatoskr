@@ -1320,12 +1320,54 @@ async fn reveal_on_the_confirming_device(backend: common::Backend) {
         .unwrap();
     assert_eq!(sealed.custodian_key.to_bytes(), reveal_key);
     secret::scan_endpoint(&scanner, endpoint_pid);
-    let shown = tokio::task::block_in_place(move || device.show(&sealed));
-    assert_eq!(
-        shown["value"].as_str().unwrap().as_bytes(),
-        canary.value(),
-        "the confirming device shows the value"
+    let shown = tokio::task::block_in_place(|| device.show(&sealed));
+    assert!(shown["value"].as_str().unwrap().as_bytes() == canary.value());
+    let (runtime, client) = fixture.offline().await;
+    let message = runtime
+        .endpoint()
+        .secret_given(handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .message;
+    let payload = runtime.endpoint().sealed_secret(message).await.unwrap();
+    let record = fixture
+        .daemon
+        .state
+        .path()
+        .join("secret-policies")
+        .join(format!("{}.rce", handle.to_bare_string()));
+    let copies = [
+        rtk_codec::to_vec(&payload.envelopes[0]).unwrap(),
+        rtk_codec::to_vec(&sealed).unwrap(),
+    ];
+    let retained = || {
+        let bytes = std::fs::read(&record).unwrap();
+        copies.each_ref().map(|copy| {
+            bytes
+                .windows(copy.len())
+                .any(|window| window == copy.as_slice())
+        })
+    };
+    assert_eq!(retained(), [true, true]);
+    fixture.online(runtime, client).await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Burn>(&BurnRequest {
+                message,
+                preserve_for_report: Some(false),
+            })
+            .await,
     );
+    fixture.restart(None).await;
+    tokio::time::timeout(support::WAIT, async {
+        while retained() != [false, false] {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("both envelopes must be removed");
     fixture.stop().await;
     let mut files = 0;
     scan_files(&scanner, fixture.daemon.state.path(), &mut files);
@@ -1976,13 +2018,139 @@ async fn a_generated_key_signs_in_custody_and_exports_only_its_public_part_postg
     generated_key(common::Backend::Postgres).await;
 }
 
+#[cfg(target_os = "linux")]
+async fn use_import(fixture: &secret::Fixture, handle: rtk_types::SecretHandleId) {
+    let origin = fixture.api.origin();
+    let mount = format!("CREDENTIAL={handle}@{origin}");
+    let (status, response) = fixture.daemon.cli(&[
+        "run", "--secret", &mount, "--", "/usr/bin/sh", "-c",
+        r#"curl --fail --silent -H "Authorization: Bearer $CREDENTIAL" "$1/resource" >/dev/null"#,
+        "tool", &origin,
+    ], None).await;
+    assert!(status.success());
+    assert_eq!(response["reply"]["result"]["exit"], 0);
+    assert_eq!(fixture.api.authorized(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lapsed_local_upload_does_not_block_the_next_rotation() {
+    use rtk_env::{Clock, SystemClock};
+    let replacement = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &replacement).await;
+    let (handle, proposal) = fixture
+        .import(&Canary::generate(&mut rand_core::OsRng))
+        .await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+
+    for lapse in [true, false] {
+        let abandoned = Canary::generate(&mut rand_core::OsRng);
+        let value = if lapse {
+            abandoned.value()
+        } else {
+            replacement.value()
+        };
+        let metadata = fixture.metadata(value.len(), |metadata| {
+            if lapse {
+                metadata["policy"]["expiry"] = serde_json::json!(
+                    SystemClock
+                        .now()
+                        .saturating_add(rtk_types::DurationMs::from_secs(8))
+                );
+            }
+        });
+        let request = serde_json::json!({"metadata":metadata, "rotates":handle});
+        let (_, answer) = fixture
+            .daemon
+            .cli(
+                &["secret", "put", "--metadata", &request.to_string()],
+                Some(value),
+            )
+            .await;
+        assert_eq!(answer["reply"]["outcome"], "imported, pending-activation");
+        let (same, proposal) = fixture.proposal(&answer).await;
+        assert_eq!(same, handle);
+        if lapse {
+            let wait = proposal.expiry.saturating_since(SystemClock.now());
+            tokio::time::sleep(std::time::Duration::from_millis(wait.as_millis() + 1)).await;
+            fixture.restart(None).await;
+        } else {
+            let committed = completed(
+                fixture
+                    .daemon
+                    .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+                    .await,
+            );
+            assert_eq!(committed.generation, rtk_types::Generation(3));
+        }
+    }
+    use_import(&fixture, handle).await;
+    fixture.stop().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn import_confirmation_resumes_on_both_sides_of_sealing() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let (handle, proposal) = fixture.import(&canary).await;
+    let confirm = fixture.confirm(&proposal).await;
+    fixture
+        .restart(Some("custodian.ingest.after_activation=error"))
+        .await;
+    assert_eq!(
+        confirm_refusal(&fixture, &confirm).await.0,
+        rtk_types::Outcome::Failed
+    );
+    fixture.restart(Some("secret.before_install=crash")).await;
+    assert!(
+        fixture
+            .daemon
+            .client
+            .call::<ops::Confirm>(&confirm, support::WAIT)
+            .await
+            .is_err()
+    );
+    assert!(
+        String::from_utf8_lossy(&fixture.daemon.process.as_ref().unwrap().stderr())
+            .contains("rtk failpoint secret.before_install: crash")
+    );
+    fixture.restart(None).await;
+    let committed = completed(fixture.daemon.call::<ops::Confirm>(&confirm).await);
+    assert_eq!(committed.generation, rtk_types::Generation(1));
+    fixture.restart(None).await;
+    use_import(&fixture, handle).await;
+    let (runtime, client) = fixture.offline().await;
+    let mut published = Vec::new();
+    for entry in runtime
+        .endpoint()
+        .history(fixture.up.solo.space)
+        .await
+        .unwrap()
+    {
+        if let Ok(payload) = runtime.endpoint().sealed_secret(entry.message).await
+            && payload.handle.id() == handle
+        {
+            published.push(entry.message.seq);
+        }
+    }
+    assert_eq!(published, [committed.seq]);
+    client.stop().await.unwrap();
+    fixture.stop().await;
+}
+
 /// §7.11 "rotate": a new value under the same handle ID, with the next policy generation;
 /// custodians use the newest generation they hold. While the rotation waits for its activation
 /// the active generation keeps signing; once activated, the same handle signs with the new key,
 /// shows the new public part and the new generation's policy before its first use, and nothing
 /// signs with the old key again. Only the creator's active secret rotates.
 #[cfg(target_os = "linux")]
-async fn rotated_key(backend: common::Backend) {
+async fn rotated_key(backend: common::Backend, interrupt: bool) {
     use ed25519_dalek::Verifier;
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::with_features(backend, &canary, TYPED_FEATURES).await;
@@ -2076,6 +2244,36 @@ async fn rotated_key(backend: common::Backend) {
         .verify(signed.as_bytes(), &signature)
         .expect("the active generation signs while the rotation waits");
     assert_eq!(public_key(&fixture, handle).await, first);
+    if interrupt {
+        let confirm = fixture.confirm(&rotation).await;
+        fixture.restart(Some("secret.before_install=crash")).await;
+        assert!(
+            fixture
+                .daemon
+                .client
+                .call::<ops::Confirm>(&confirm, support::WAIT)
+                .await
+                .is_err()
+        );
+        assert!(
+            String::from_utf8_lossy(&fixture.daemon.process.as_ref().unwrap().stderr())
+                .contains("rtk failpoint secret.before_install: crash")
+        );
+        fixture.restart(None).await;
+        assert_eq!(public_key(&fixture, handle).await, first);
+        let view = completed(
+            fixture
+                .daemon
+                .call::<ops::SecretGet>(&SecretRequest { handle })
+                .await,
+        );
+        assert_eq!(
+            view.handle.decode().unwrap().display_name(),
+            "pinned e2e credential"
+        );
+        fixture.stop().await;
+        return;
+    }
     completed(
         fixture
             .daemon
@@ -2104,6 +2302,22 @@ async fn rotated_key(backend: common::Backend) {
         first.verify(signed.as_bytes(), &signature).is_err(),
         "the old key never signs again"
     );
+    for restart in [false, true] {
+        if restart {
+            fixture.restart(None).await;
+        }
+        let view = completed(
+            fixture
+                .daemon
+                .call::<ops::SecretGet>(&SecretRequest { handle })
+                .await,
+        );
+        assert_eq!(
+            view.handle.decode().unwrap().display_name(),
+            "rotated active policy"
+        );
+        assert_eq!(public_key(&fixture, handle).await, second);
+    }
     let mut audit = rtk_secrets::budget::SpendAudit::default();
     let mut spends = Vec::new();
     for entry in fixture.ledger(handle).await {
@@ -2130,12 +2344,17 @@ async fn rotated_key(backend: common::Backend) {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rotation_keeps_the_handle_and_uses_the_newest_generation_sqlite() {
-    rotated_key(common::Backend::Sqlite).await;
+    rotated_key(common::Backend::Sqlite, false).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_rotation_still_shows_the_old_key_and_policy() {
+    rotated_key(common::Backend::Sqlite, true).await;
 }
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rotation_keeps_the_handle_and_uses_the_newest_generation_postgres() {
-    rotated_key(common::Backend::Postgres).await;
+    rotated_key(common::Backend::Postgres, false).await;
 }
 
 /// §4.5: `rtk custodian rotate` replaces the key every held secret is sealed to. The custodian is

@@ -136,7 +136,12 @@ impl Custodian {
             return Err(Error::new(Outcome::PolicyDenied, "reveal gate facts"));
         }
         let held = self
-            .read(|state, _| Ok(state.handles.contains_key(&call.handle)))
+            .read(|state, _| {
+                Ok(state
+                    .handles
+                    .get(&call.handle)
+                    .is_some_and(|held| held.bundle.policy.generation >= policy.generation))
+            })
             .await?;
         if !held {
             self.accept_for_reveal(call.payload.clone(), call.accept.clone())
@@ -171,6 +176,10 @@ impl Custodian {
                     .handle(&call.handle)
                     .cloned()
                     .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+                // A concurrent acceptance or retirement can change custody since the read.
+                if record.bundle.policy != policy || record.envelope.is_none() {
+                    return Err(Error::new(Outcome::EpochStale, "reveal generation changed"));
+                }
                 let signers = record.signers();
                 let (credential, root) =
                     record.credential(call.token.clone(), call.recipient, &call.facts.revoked)?;
@@ -223,12 +232,13 @@ impl Custodian {
                     now,
                 )?;
                 record.state = state;
+                let scope = record.scope(call.recipient);
                 txn.put_handle(call.handle, record);
-                txn.record(
+                let signed = txn.record(
                     keys,
                     UseLedgerEntry {
                         readers: crate::state::ledger_readers(&policy),
-                        scope: None,
+                        scope: Some(scope),
                         seq: 0,
                         use_class: None,
                         handle: call.handle,
@@ -246,7 +256,11 @@ impl Custodian {
                         attempt: None,
                         on_behalf_of: None,
                     },
-                )
+                )?;
+                // The reply can be lost before the endpoint records its own
+                // duty. Both paths enqueue by the same signed record.
+                txn.put_unposted(signed.statement.seq, scope.principal);
+                Ok(signed)
             })
             .await?;
         let policy = record.bundle.policy.clone();

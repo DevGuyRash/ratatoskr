@@ -134,20 +134,45 @@ impl Custodian {
         self.lifecycle(handle, LedgerEvent::Burn).await
     }
 
-    /// Retire: delete the envelope of `generation`, or of an older one, whose value is over for
-    /// this holder alone (its creator rotated without it, or a stay in the space ended). Unlike a
-    /// burn this leaves the handle open to a later generation. Another generation, or none held,
-    /// changes nothing.
+    /// The creator installed or abandoned this import. Its registration and spending stay.
+    pub async fn finish_import(
+        &self,
+        handle: SecretHandleId,
+        generation: Generation,
+    ) -> Result<()> {
+        self.transact(|txn, _| {
+            if txn
+                .pending(&handle)
+                .is_some_and(|pending| pending.bundle.policy.generation == generation)
+            {
+                txn.remove_pending(handle);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Retire every envelope through `generation`, including an import still awaiting
+    /// installation. Expiry, replacement and departure leave later generations open.
     pub async fn retire(&self, handle: SecretHandleId, generation: Generation) -> Result<()> {
         let now = self.now();
         let keys = &self.inner.keys;
-        self.transact(|txn, _| {
-            let Some(record) = txn.handle_mut(&handle).filter(|record| {
-                record.envelope.is_some() && record.bundle.policy.generation <= generation
-            }) else {
+        self.transact(|txn, durable| {
+            if txn
+                .pending(&handle)
+                .is_some_and(|pending| pending.bundle.policy.generation <= generation)
+            {
+                txn.remove_pending(handle);
+            }
+            if txn.handle(&handle).is_none_or(|record| {
+                record.envelope.is_none() || record.bundle.policy.generation > generation
+            }) {
                 return Ok(());
-            };
-            record.envelope = None;
+            }
+            if let Some(record) = txn.handle_mut(&handle) {
+                record.envelope = None;
+            }
+            txn.close_ended_debits(self, &durable.state)?;
             txn.record(
                 keys,
                 UseLedgerEntry {
@@ -172,22 +197,30 @@ impl Custodian {
         })
         .await?;
         #[cfg(feature = "adapter-platform")]
-        self.inner.platform_sessions.retire(handle).await?;
+        self.inner
+            .platform_sessions
+            .retire(handle, generation)
+            .await?;
         Ok(())
     }
 
     async fn lifecycle(&self, handle: SecretHandleId, event: LedgerEvent) -> Result<()> {
         let now = self.now();
         let keys = &self.inner.keys;
-        self.transact(|txn, _| {
+        self.transact(|txn, durable| {
+            // Staging is independent of custody: a replacement can be waiting alongside a
+            // held generation, even on a retry of an end already recorded for that generation.
+            let staged = txn.pending(&handle).is_some();
+            if staged {
+                txn.remove_pending(handle);
+            }
             let Some(record) = txn.handle_mut(&handle) else {
-                // The staged value of a pending import is its only envelope here. An activated
-                // import not held yet has its envelope at its creator's endpoint: the revocation
-                // or burn is recorded as terminal, so that envelope is never accepted here.
-                if txn.pending(&handle).is_some() {
-                    txn.remove_pending(handle);
-                } else if txn.registry().slot_terminated(handle) {
+                if txn.registry().slot_terminated(handle) {
                     return Ok(());
+                }
+                if staged {
+                    // A device-to-device import need not have a local registration.
+                    txn.registry_mut().retire_slot(handle);
                 } else {
                     txn.registry_mut().terminate_slot(handle)?;
                 }
@@ -213,23 +246,21 @@ impl Custodian {
                 )?;
                 return Ok(());
             };
-            // Asked again, as its daemon may, it is over already and there is nothing to record.
-            if match event {
-                LedgerEvent::Burn => record.envelope.is_none(),
-                _ => record.revoked,
-            } {
-                return Ok(());
-            }
             match event {
                 LedgerEvent::Burn => {
+                    // Even a previously retired generation must now block all successors.
                     record.state.burn();
-                    record.envelope = None;
+                    if record.envelope.take().is_none() {
+                        return Ok(());
+                    }
                 }
+                _ if record.revoked => return Ok(()),
                 _ => {
                     record.state.revoke();
                     record.revoked = true;
                 }
             }
+            txn.close_ended_debits(self, &durable.state)?;
             txn.record(
                 keys,
                 UseLedgerEntry {
@@ -254,7 +285,10 @@ impl Custodian {
         })
         .await?;
         #[cfg(feature = "adapter-platform")]
-        self.inner.platform_sessions.retire(handle).await?;
+        self.inner
+            .platform_sessions
+            .retire(handle, Generation(u64::MAX))
+            .await?;
         Ok(())
     }
 

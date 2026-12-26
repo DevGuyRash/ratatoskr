@@ -137,8 +137,17 @@ impl Custodian {
                     }
                 }
                 for import in pending.values_mut() {
-                    let policy = crate::ingest::staging(&import.bundle.policy);
-                    import.staged = reseal(keys, &import.staged, &policy, next)?;
+                    if let Some(staged) = &mut import.staged {
+                        let policy = crate::ingest::staging(&import.bundle.policy);
+                        *staged = reseal(keys, staged, &policy, next)?;
+                    }
+                    if let Some(payload) = &mut import.sealed {
+                        for envelope in &mut payload.envelopes {
+                            if envelope.custodian_key == old {
+                                *envelope = reseal(keys, envelope, &import.bundle.policy, next)?;
+                            }
+                        }
+                    }
                 }
                 for issued in issuance.pending.values_mut() {
                     let policy = PolicyBundle::decode(&issued.payload.policy)?.policy;
