@@ -251,13 +251,18 @@ async fn an_approved_join_survives_a_restart_of_either_side_at_every_step() {
     let (mut carol, mut carol_client) = stranger(&world, 333).await;
     let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
     let redemption = redeem(&world, &carol, &url).await.unwrap();
+    let waits = |at: Endpoint| async move {
+        let exchange = at.join_progress(redemption.request).await.unwrap();
+        exchange.is_some_and(|exchange| exchange.waiting.is_some())
+    };
     let mut decided = false;
+    let mut cut_off = false;
     let mut steps = 0;
     while status(&carol.endpoint, &redemption).await != JoinStatus::Admitted {
         steps += 1;
         assert!(steps < 40, "the join does not end");
-        // What a restart cut off while it was being sent goes again after five seconds at most, and
-        // the broker takes 30 sessions of a device in a minute.
+        // What a restart cut off once while it was being sent goes again after ten seconds at most,
+        // and the broker takes 30 sessions of a device in a minute.
         clock.advance(DurationMs::from_secs(5));
         common::stopped(&carol_client).await;
         carol.reopen(&world.pki).await;
@@ -269,7 +274,7 @@ async fn an_approved_join_survives_a_restart_of_either_side_at_every_step() {
             .await
             .unwrap();
 
-        world.client.stop().await.ok();
+        common::stopped(&world.client).await;
         world.alice.reopen(&world.pki).await;
         world.client = connect(&world, &world.alice);
         world.client.connected(WAIT).await.unwrap();
@@ -278,6 +283,17 @@ async fn an_approved_join_survives_a_restart_of_either_side_at_every_step() {
         if !decided && !alice.link_redeemers(link).await.unwrap().is_empty() {
             decide(&world, link, &redemption, CeremonyDecision::Confirm).await;
             decided = true;
+        }
+        // Each time it is cut off, the Add waits longer before it goes again (§10.1), and restarts
+        // that come faster than the broker answers keep it back for good. So only one cuts it off.
+        if waits(alice.clone()).await && std::mem::replace(&mut cut_off, true) {
+            let deadline = tokio::time::Instant::now() + WAIT;
+            while waits(alice.clone()).await {
+                assert!(tokio::time::Instant::now() < deadline, "the Add goes again");
+                clock.advance(DurationMs::from_secs(5));
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                alice.drive_pending_joins(&world.client).await.unwrap();
+            }
         }
     }
     let alice = &world.alice.endpoint;
