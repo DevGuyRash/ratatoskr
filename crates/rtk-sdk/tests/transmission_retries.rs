@@ -340,6 +340,63 @@ fn pin_route(member: &Member, space: rtk_types::SpaceId, old: &Pki, new: &Pki) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_restart_a_push_reads_only_the_pinging_servers_spaces() {
+    let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let mut next = Pki::new(Arc::new(clock));
+    next.broker = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_seed([72; 32]),
+        rtk_crypto::KeyClass::Broker,
+    );
+    let home = pki.sqlite_broker();
+    let other = next.sqlite_broker();
+    let mut member = Member::enroll(&pki, 8914, PrincipalKind::Human).await;
+    let make = async || {
+        member
+            .endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Solo),
+                SpaceKind::Solo,
+            )
+            .await
+            .unwrap()
+    };
+    let (stayed, moved) = (make().await, make().await);
+    pin_route(&member, moved, &pki, &next);
+    member
+        .reopen_with_wake(
+            &pki,
+            rtk_sdk::WakeLimits {
+                per_sender: 8,
+                per_recipient: 8,
+                window: DurationMs::from_secs(60),
+            },
+        )
+        .await;
+    let local = BrokerClient::start(member.endpoint.clone(), home.connector());
+    let successor =
+        BrokerClient::start_successor(member.endpoint.clone(), other.connector(), moved);
+    local.connected(WAIT).await.unwrap();
+    successor.connected(WAIT).await.unwrap();
+    // Force the first explicit cursor read on each responsible server to
+    // fail. A path that silently skips either fetch cannot pass.
+    home.refuse_reads(stayed, 1);
+    other.refuse_reads(moved, 1);
+    for client in [&local, &successor] {
+        assert_eq!(
+            client.receive_push_ping(WAIT).await.unwrap_err().outcome(),
+            Outcome::TargetUnavailable
+        );
+        assert_eq!(
+            client.receive_push_ping(WAIT).await.unwrap(),
+            rtk_sdk::PingDecision::Fetch
+        );
+    }
+    local.close().await;
+    successor.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unanswered_live_send_can_be_redriven_after_its_horizon() {
     let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
     let pki = Pki::new(Arc::new(clock.clone()));

@@ -61,7 +61,21 @@ impl BrokerClient {
             return Ok(decision);
         }
         tokio::time::timeout(timeout, async {
-            for space in self.endpoint.spaces().await? {
+            // A ping names a broker. Resolve its scope from the persisted
+            // appointments, including after the app has been restarted.
+            let only = self.successor_space;
+            let spaces = self
+                .endpoint
+                .run(move |ctx| {
+                    let (route, _) = crate::succession::Route::load(ctx, only)?;
+                    Ok(crate::space::all(ctx.tx)?
+                        .into_iter()
+                        .map(|record| record.space)
+                        .filter(|space| route.serves(*space))
+                        .collect::<Vec<_>>())
+                })
+                .await?;
+            for space in spaces {
                 self.read_through(space, timeout).await?;
             }
             Ok(decision)

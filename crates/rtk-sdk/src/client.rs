@@ -283,6 +283,8 @@ pub struct BrokerClient {
     flush: Arc<tokio::sync::Notify>,
     status: watch::Receiver<ClientStatus>,
     pub(crate) endpoint: Endpoint,
+    /// A dedicated connection to one successor, or the home connection.
+    pub(crate) successor_space: Option<SpaceId>,
     native: bool,
     tasks: JoinSet<()>,
 }
@@ -435,6 +437,7 @@ impl BrokerClient {
             flush,
             status,
             endpoint,
+            successor_space: space,
             native,
             tasks,
         }
