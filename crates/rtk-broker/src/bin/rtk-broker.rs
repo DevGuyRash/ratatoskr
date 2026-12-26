@@ -2,6 +2,10 @@
 //!
 //! ```text
 //! rtk-broker [--restore] [--parent-stdin] <config.toml>
+//! rtk-broker --recover-journals <peer> <config.toml>
+//! rtk-broker --import-journals <file> <config.toml>
+//! rtk-broker --mirror-status <owner> <config.toml>
+//! rtk-broker --export-mirror <owner> <new-file> <config.toml>
 //! rtk-broker --export-journal-key <state-dir> <new-file>
 //! ```
 //!
@@ -20,6 +24,10 @@ use rtk_types::HasOutcome;
 fn usage() -> ExitCode {
     eprintln!(
         "usage: rtk-broker [--restore] [--parent-stdin] <config.toml>\n       \
+         rtk-broker --recover-journals <peer> <config.toml>\n       \
+         rtk-broker --import-journals <file> <config.toml>\n       \
+         rtk-broker --mirror-status <owner> <config.toml>\n       \
+         rtk-broker --export-mirror <owner> <new-file> <config.toml>\n       \
          rtk-broker --export-journal-key <state-dir> <new-file>"
     );
     ExitCode::from(2)
@@ -47,9 +55,25 @@ fn serve() -> ExitCode {
     if args.next_if(|arg| arg == "--export-journal-key").is_some() {
         return export_journal_key(args);
     }
+    let action = args.next_if(|arg| {
+        matches!(
+            arg.to_str(),
+            Some(
+                "--recover-journals" | "--import-journals" | "--mirror-status" | "--export-mirror"
+            )
+        )
+    });
     let mut restore = false;
     let mut parent_stdin = false;
     let mut path: Option<PathBuf> = None;
+    let mut operands = Vec::new();
+    if let Some(option) = &action {
+        let count = if option == "--export-mirror" { 2 } else { 1 };
+        operands.extend(args.by_ref().take(count));
+        if operands.len() != count || args.len() != 1 {
+            return usage();
+        }
+    }
     for arg in args {
         if arg == "--restore" {
             restore = true;
@@ -89,6 +113,30 @@ fn serve() -> ExitCode {
                 return ExitCode::from(2);
             }
         };
+        if let Some(action) = action {
+            use rtk_broker::mirror::{self, Source};
+            let Some(input) = operands.first() else { return usage() };
+            let result = match (action.to_str(), input.to_str(), operands.get(1)) {
+                (Some("--recover-journals"), Some(name), None) => mirror::recover(&config, Source::Partner(name)).await,
+                (Some("--import-journals"), _, None) => mirror::recover(&config, Source::File(input.as_ref())).await,
+                (Some("--mirror-status"), Some(name), None) => mirror::status(&config, name),
+                (Some("--export-mirror"), Some(name), Some(file)) => mirror::export(&config, name, file.as_ref()),
+                _ => return usage(),
+            };
+            return match result {
+                Ok([authority,evidence]) => {
+                    println!("Verified through witnessed positions, authority={authority} evidence={evidence}");
+                    if action == "--recover-journals" || action == "--import-journals" {
+                        println!("Later activity is unknown. Run the ordinary --restore checks before serving.");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("rtk-broker: {error} ({})",error.outcome());
+                    ExitCode::FAILURE
+                }
+            };
+        }
         let broker = match rtk_broker::launch(&config, restore).await {
             Ok(broker) => broker,
             Err(error) => {

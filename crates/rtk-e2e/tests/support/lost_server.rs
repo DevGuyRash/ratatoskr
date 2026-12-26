@@ -398,3 +398,132 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     }
     drop(witnesses);
 }
+
+#[test]
+fn a_partner_returns_the_journals_after_both_disk_and_bucket_are_lost() {
+    let store = ObjectStore::serve();
+    store.readable_by(0o600);
+    let tables = store.tables();
+    let mut owner = Server::set_up_with(
+        Machine::partner(),
+        rtk_testkit::free_port(),
+        "example.org",
+        &["--journals", text(&tables), "--backup-retention-days", "21"],
+    );
+    let mut holder =
+        Server::set_up_for(Machine::partner(), rtk_testkit::free_port(), "example.net");
+    let _watching = [watched(&mut owner), watched(&mut holder)];
+    peer_servers(&owner, &holder);
+    let holding = holder.run();
+    let running = owner.run();
+    let away = tempfile::tempdir().unwrap();
+    let backup = away.path().join("backup");
+    let heads = away.path().join("heads");
+    succeeds(
+        &owner.machine,
+        "backup",
+        &owner.directory,
+        &["--to", text(&backup)],
+    );
+    // Compare the holding server's verified count to the independently
+    // copied witnessed positions, waiting for publication after enrollment.
+    let wait_for_mirror = |server: &Server, previous: u64, file: &str| {
+        let deadline = Instant::now() + Duration::from_secs(180);
+        loop {
+            let (copied, why) = step(
+                &server.machine,
+                "heads",
+                &server.directory,
+                &["--to", text(&heads)],
+            );
+            let (ok, said) = step(
+                &holder.machine,
+                "mirror",
+                &holder.directory,
+                &["--owner", "peer.example.org"],
+            );
+            if copied && ok && heads.join(file).is_file() {
+                let snapshot: rtk_broker::WitnessedHeads =
+                    rtk_codec::from_slice(&std::fs::read(heads.join(file)).unwrap()).unwrap();
+                let count = snapshot
+                    .authority
+                    .iter()
+                    .map(|h| h.journal_head.position)
+                    .sum::<u64>();
+                if count > previous && said.contains(&format!("authority={count} ")) {
+                    return count;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "previous={previous} {said} {why}"
+            );
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    };
+    let before = wait_for_mirror(&owner, 0, "heads.rce");
+    let (_member, daemon, _, _) = owner.enroll_person();
+    daemon.stop();
+    let after = wait_for_mirror(&owner, before, "heads.rce");
+    let package = away.path().join("sealed");
+    succeeds(
+        &holder.machine,
+        "mirror",
+        &holder.directory,
+        &["--owner", "peer.example.org", "--to", text(&package)],
+    );
+    running.lose();
+    store.fake.objects.lock().unwrap().clear();
+    let mut machine = Machine::partner();
+    let directory = machine.disk.path().join("server");
+    machine.state = directory.join("operator");
+    succeeds(
+        &machine,
+        "restore",
+        &directory,
+        &["--from", text(&backup), "--witnessed", text(&heads)],
+    );
+    let (ok, said) = step(
+        &machine,
+        "resume",
+        &directory,
+        &["--from-peer", "peer.example.net"],
+    );
+    assert!(!ok && said.contains("--original-is-gone"), "{said}");
+    let n = std::fs::metadata(&package).unwrap().len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&package)
+        .unwrap()
+        .set_len(n - 1)
+        .unwrap();
+    let (ok, said) = step(
+        &machine,
+        "resume",
+        &directory,
+        &["--original-is-gone", "--from-mirror", text(&package)],
+    );
+    assert!(!ok && said.contains("position"), "{said}");
+    assert!(store.fake.objects.lock().unwrap().is_empty());
+    let said = succeeds(
+        &machine,
+        "resume",
+        &directory,
+        &["--original-is-gone", "--from-peer", "peer.example.net"],
+    );
+    assert!(said.contains("Enrolled after the backup: 1."), "{said}");
+    assert!(said.contains("witnessed positions"), "{said}");
+    assert!(!store.fake.objects.lock().unwrap().is_empty());
+    let restored = Server {
+        machine,
+        directory,
+        fingerprint: owner.fingerprint,
+    };
+    let running = restored.run();
+    let (_other, daemon, _, _) = restored.enroll_person();
+    daemon.stop();
+    // The same partner continues from the old copy after the owner changes log origin.
+    wait_for_mirror(&restored, after, "heads-2.rce");
+    running.stop();
+    holding.stop();
+}

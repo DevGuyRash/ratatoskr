@@ -412,7 +412,7 @@ pub enum PeerMessage {
         evidence: bool,
         after: rtk_proto::JournalHead,
     },
-    /// Part of one signed, sealed entry. A new first part discards a partial retry.
+    /// Part of a checkpoint bundle or sealed entry. A new first part replaces a partial retry.
     JournalPart {
         checkpoint: bool,
         first: bool,
@@ -2086,13 +2086,13 @@ where
     let gate = ready.clone();
     shared.tracker.spawn(async move {
         tokio::select! {
-            result=mirror_link(broker,links,peer,gate,mirror_rx,out) => {
-                if let Err(error)=result {
-                    tracing::warn!(?peer,%error,"peer journal protocol refused");
+            result = mirror_link(broker, links, peer, gate, mirror_rx, out) => {
+                if let Err(error) = result {
+                    tracing::warn!(?peer, %error, "peer journal protocol refused");
                     stop.cancel();
                 }
             }
-            ()=stop.cancelled()=>{}
+            () = stop.cancelled() => {}
         }
     });
     let budget = Arc::new(Semaphore::new(IN_FLIGHT + AGREEMENT));
@@ -2124,11 +2124,15 @@ where
                     if sender.send(positions).is_err() { break; }
                     continue;
                 }
-                if let PeerMessage::JournalPart{checkpoint,first,last,bytes}=message {
-                    match parts[usize::from(checkpoint)].add(first,last,bytes,checkpoint) {
-                        Ok(Some(bytes))=>{let _=mirror_tx.try_send(PeerMessage::JournalPart{checkpoint,first:true,last:true,bytes});}
-                        Ok(None)=>{},
-                        Err(_)=>break,
+                if let PeerMessage::JournalPart { checkpoint, first, last, bytes } = message {
+                    match parts[usize::from(checkpoint)].add(first, last, bytes, checkpoint) {
+                        Ok(Some(bytes)) => {
+                            let _ = mirror_tx.try_send(PeerMessage::JournalPart {
+                                checkpoint, first: true, last: true, bytes
+                            });
+                        }
+                        Ok(None) => {},
+                        Err(_) => break,
                     }
                     continue;
                 }
@@ -2146,8 +2150,11 @@ where
                     break;
                 }
             }
-            Some(message)=mirrored.recv()=>{
-                if federation.require_trust(peer).is_err() || !send_or_reset(&mut wire,&message,&reset).await {break;}
+            Some(message) = mirrored.recv() => {
+                if federation.require_trust(peer).is_err()
+                    || !send_or_reset(&mut wire, &message, &reset).await {
+                    break;
+                }
             }
             _ = heartbeat.tick() => {
                 if federation.require_trust(peer).is_err() || last_heard.elapsed() > HEARTBEAT * 4
@@ -3081,16 +3088,19 @@ where
     let mut request = None;
     loop {
         let message = tokio::select! {
-            ()=gate.offer.notified()=>None,
-            _=retry.tick()=>{
-                if waiting.is_some() {gate.offer.notify_one();}
-                if replica.want().is_some() && gate.outgoing.load(Ordering::Acquire) {
-                    request=None;
-
-                } else {continue;}
+            () = gate.offer.notified() => None,
+            _ = retry.tick() => {
+                if waiting.is_some() {
+                    gate.offer.notify_one();
+                }
+                if replica.want().is_none() || !gate.outgoing.load(Ordering::Acquire) {
+                    continue;
+                }
+                // Run the same pull scheduling as after an incoming frame.
+                request = None;
                 Some(PeerMessage::Ping)
             }
-            message=incoming.recv()=>Some(message.ok_or(BrokerError::Failed("mirror link ended"))?),
+            message = incoming.recv() => Some(message.ok_or(BrokerError::Failed("mirror link ended"))?),
         };
         federation.require_trust(peer)?;
         let mut history = Vec::new();
@@ -3217,6 +3227,10 @@ where
                     tokio::task::spawn_blocking(move || mirror::seal(&keys, evidence, &entry))
                         .await
                         .map_err(|_| BrokerError::Failed("mirror sealing worker"))??;
+                if sealed.len() > mirror::MAX_SEALED {
+                    tracing::warn!(?peer, "journal entry exceeds mirror allocation");
+                    continue;
+                }
                 for part in mirror::fragments(&sealed, false) {
                     if out.send(part).await.is_err() {
                         return Ok(());

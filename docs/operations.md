@@ -358,6 +358,25 @@ rtk confirm PROPOSAL                                                         # s
 
 **If the old machine turns up again,** its server refuses to start and says that the journals went on without it. If it still runs somewhere, it stops accepting anything within about ten seconds, and what it accepted in that time is lost. It learns this from the object store: one that cannot reach the store does not notice. So `--original-is-gone` remains your word. Switch the old machine off if you can.
 
+### Get both journals back from a partner
+
+A witnessed server with federation enabled sends each current partner sealed journal entries up to the witnessed heads. Partners can check the signatures, order and final hashes. Only your broker can open the entries with the seed in its backup. Keep that backup and keep running `rtkd server heads` to a separate disk. A partner may have missed the latest checkpoint or may still be catching up. The journals contain no ordinary messages or attachments. They cannot tell you which events happened after the last checkpoint.
+
+If the original is permanently gone and its journal store is lost too, restore your backup with the latest independent heads as above. Use a backup that includes the partner and the current witness configuration. In the restored `broker/broker.toml`, point the journal configuration at an empty replacement object store meeting the [same independence and locking requirements](../crates/rtk-broker/README.md#journals-in-an-object-store). Keep the original keys. Check the partner name in `[[federation.peers]]` and run the following in place of the usual resume command.
+
+```sh
+rtkd server resume --dir DIR --original-is-gone --from-peer peer.example.net
+```
+
+If either side can no longer verify a current transparency checkpoint or reach the other, the holding operator can check what arrived and make a file while the owner is offline. Use the owner's federation name on that side. Send the file only to the verified operator over a private channel. Discard any file from a failed export.
+
+```sh
+rtkd server mirror --dir THEIR_DIR --owner peer.example.org
+rtkd server mirror --dir THEIR_DIR --owner peer.example.org --to NEW_FILE
+```
+
+On the replacement machine, use `rtkd server resume --dir DIR --original-is-gone --from-mirror NEW_FILE`. Both paths verify every entry against your own heads before filling the store. Allow up to 1 GiB for staging. If the returned journals stop short, the error gives the affected journal, scope and first missing position. Check the latest independent heads and try another partner. Never replace your heads with an older set to get a match. A local-only journal still cannot qualify a backup for service. The usual restore checks and the steps for reconciling missing work still apply. Leave uncertain E2 and E3 attempts at `outcome-unknown: evidence-gap`. Look up E2 by its external key and send E3 to the reconciler. Never repeat an attempt to discover its outcome.
+
 ### Move to another machine or another disk
 
 Only a final backup moves the server. **If you change the disk or the machine without one, the server is a copy from then on and closes for good.** As long as the old disk still exists there is a way back: run the server from it on its old machine and make the final backup there.
@@ -442,6 +461,10 @@ Append `,address=IP` or `,authority=FILE` to a record when the witness has no pu
 **This version does not offer it:** the commands below answer `capability-absent`, because the test across two servers has not passed ([what is open](FOLLOWUPS.md#spaces-and-members)). The steps are for a version that does.
 
 People of two organizations can share spaces once their servers peer and each organization lists the other as a partner (PRD §18.1). Both operators do the same steps. Each server needs [independent witnesses](#add-independent-witnesses) first: servers peer only over a log that somebody else watches too.
+
+**What you disclose to each partner.** With journal witnessing enabled, each partner gets a sealed copy of both complete journals, including scopes outside your shared spaces. The partner learns the broker, the journal kind, space, principal and organization IDs or deployment scope, positions and counts, generations, chain hashes, encrypted lengths, log origins and changes, checkpoint proofs and witness details. It sees when checkpoints arrive (normally checked every minute), how much changed, outages, retries and recovery requests. These reveal patterns of activity. Entries carry no readable body or deduplication key. Anyone who also has the original broker seed can open them. Protect the seed separately.
+
+**Space and retention.** Budget 1 GiB for entries per pinned broker plus up to 256 MiB for its heads and room for temporary writes and SQLite rollback. If the allocation fills, the partner keeps the prefix and retries. Check the logs for storage errors and use [the mirror command](#get-both-journals-back-from-a-partner) before relying on a copy. Removing a partner and restarting ends transfer. It cannot erase copies already made. Agree on retention and deletion, including exports and backups, before peering. With the broker stopped, the holding operator can retire that broker's files in `broker/peer-heads` after removal. Match the basename to the broker ID, never to a shared domain name.
 
 1. Choose a port for the partner's server, and an address it reaches yours at:
 

@@ -1552,24 +1552,16 @@ fn step(machine: &Machine, args: &[&str]) {
     assert!(child.wait().unwrap().success(), "rtkd {args:?}");
 }
 
-/// Two operators peer their servers and list each other's organization (§18.1), with nothing but
-/// the commands and the files they send each other. Then a person of one writes to a person of the
-/// other by their name there.
-#[test]
-fn people_of_two_servers_talk_once_their_operators_peered() {
-    let mut here = Server::set_up_on(Machine::partner(), rtk_testkit::free_port());
-    let there = Machine::partner();
-    let mut there = Server::set_up_for(there, rtk_testkit::free_port(), "example.net");
-    let _watching = [watched(&mut here), watched(&mut there)];
+fn peer_servers(here: &Server, there: &Server) {
     let running = [here.run(), there.run()];
-    for server in [&here, &there] {
+    for server in [here, there] {
         let dir = server.directory.to_str().unwrap();
         let place = format!("127.0.0.1:{}", rtk_testkit::free_port());
         let open = ["server", "peer", "open", "--dir", dir];
         let at = ["--listen", &place, "--address", &place];
         step(&server.machine, &[&open[..], &at].concat());
     }
-    for (server, partner) in [(&here, &there), (&there, &here)] {
+    for (server, partner) in [(here, there), (there, here)] {
         let dir = server.directory.to_str().unwrap();
         let sent = |file: &str| {
             let name = format!("their-{file}");
@@ -1584,6 +1576,18 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
     for service in running {
         service.stop();
     }
+}
+
+/// Two operators peer their servers and list each other's organization (§18.1), with nothing but
+/// the commands and the files they send each other. Then a person of one writes to a person of the
+/// other by their name there.
+#[test]
+fn people_of_two_servers_talk_once_their_operators_peered() {
+    let mut here = Server::set_up_on(Machine::partner(), rtk_testkit::free_port());
+    let there = Machine::partner();
+    let mut there = Server::set_up_for(there, rtk_testkit::free_port(), "example.net");
+    let _watching = [watched(&mut here), watched(&mut there)];
+    peer_servers(&here, &there);
     let list = |server: &Server| server.machine.disk.path().join("partners.rce");
     for server in [&here, &there] {
         let theirs = server.machine.disk.path().join("their-connection.toml");
