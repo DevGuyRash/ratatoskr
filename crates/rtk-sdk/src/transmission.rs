@@ -136,7 +136,8 @@ impl Admission {
     /// Both silence and an explicit unknown answer leave the attempt
     /// charged. Check the log before allowing a later transmission.
     pub fn reconcile(self, ctx: &Ctx<'_>) -> Result<Option<(SpaceId, rtk_types::Seq)>> {
-        if self.latest(ctx.tx)? && ctx.tx.exists(RETRY, &self.id.0)?
+        if self.latest(ctx.tx)?
+            && ctx.tx.exists(RETRY, &self.id.0)?
             && let Some(record) = crate::space::find(ctx.tx, self.space)?
             && (record.is_followed() || record.state == crate::SpaceState::Leaving)
         {

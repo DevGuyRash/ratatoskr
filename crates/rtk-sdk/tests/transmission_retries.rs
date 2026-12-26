@@ -1357,11 +1357,14 @@ async fn recover_acceptance(explicit: bool) {
         .unwrap();
     let client = BrokerClient::start(ep.clone(), broker.connector());
     eventually(ep, || async { broker.accepted() == 1 }).await;
-    if !explicit { clock.advance(DurationMs::from_secs(2)); }
+    clock.advance(DurationMs::from_secs(2));
     client.flush();
     eventually(ep, || async { ep.sent_ref(id).await.is_ok() }).await;
     assert_eq!(broker.send_attempts(), 1);
-    let next = ep.send_text(space, thread, "behind it".into()).await.unwrap();
+    let next = ep
+        .send_text(space, thread, "behind it".into())
+        .await
+        .unwrap();
     assert!(client.wait_accepted(next, WAIT).await.unwrap() > ep.sent_ref(id).await.unwrap().seq);
     assert_eq!(broker.readers(space), 1);
     assert_eq!(broker.send_attempts(), 2);

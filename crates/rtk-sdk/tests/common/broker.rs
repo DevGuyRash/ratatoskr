@@ -87,6 +87,12 @@ struct State {
 /// What a broker that lost or changed part of a space's record says instead of what it sequenced.
 #[derive(Default)]
 struct Told {
+    omit_resume: bool,
+    resumes: usize,
+    omit_report: Option<Seq>,
+    kept_reads: Vec<u64>,
+    silent_kept: bool,
+    kept_denial: Option<Denial>,
     silent_reads: bool,
     omit_next_read: bool,
     readers: BTreeSet<u64>,
@@ -946,6 +952,75 @@ where
         }
     }
 
+    pub fn omit_resume(&self, space: SpaceId) {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .omit_resume = true;
+    }
+
+    pub fn resumes(&self, space: SpaceId) -> usize {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .get(&space)
+            .map_or(0, |t| t.resumes)
+    }
+
+    pub fn omit_report(&self, space: SpaceId, seq: Seq) {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .omit_report = Some(seq);
+    }
+
+    pub fn report_omitted(&self, space: SpaceId) -> bool {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .get(&space)
+            .is_some_and(|t| t.omit_report.is_none())
+    }
+
+    pub fn silence_kept(&self, space: SpaceId) {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .silent_kept = true;
+    }
+
+    pub fn keep_denial(&self, denial: Denial) {
+        let space = denial.message.space;
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .kept_denial = Some(denial);
+    }
+
+    pub fn kept_reads(&self, space: SpaceId) -> Vec<u64> {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .get(&space)
+            .map(|t| t.kept_reads.clone())
+            .unwrap_or_default()
+    }
+
     pub fn omit_next_read(&self, space: SpaceId) {
         self.inner
             .told
@@ -1638,7 +1713,11 @@ where
             {
                 return Some(Vec::new());
             }
-            if self.inner.told.lock().unwrap()
+            if self
+                .inner
+                .told
+                .lock()
+                .unwrap()
                 .get_mut(&read.space)
                 .is_some_and(|t| std::mem::take(&mut t.omit_next_read))
             {
@@ -1721,8 +1800,45 @@ where
             out.push(Frame::wrap(frame.corr, &end).ok()?);
             return Some(out);
         }
+        if frame.is::<rtk_broker::wire::ReportsRead>() {
+            use rtk_broker::wire::{KeptReports, Report, ReportsRead};
+            let ReportsRead { space, taken } = frame.open().ok()?;
+            let mut told = self.inner.told.lock().unwrap();
+            let state = told.entry(space).or_default();
+            state.kept_reads.push(taken);
+            if state.silent_kept {
+                return None;
+            }
+            let reports: Vec<_> = state
+                .kept_denial
+                .clone()
+                .filter(|_| taken == 0)
+                .map(Report::Denial)
+                .into_iter()
+                .collect();
+            let through = taken + reports.len() as u64;
+            return Some(vec![
+                Frame::wrap(
+                    frame.corr,
+                    &KeptReports {
+                        space,
+                        reports,
+                        through,
+                    },
+                )
+                .ok()?,
+            ]);
+        }
         if frame.is::<SessionResume>() {
             let resume: SessionResume = frame.open().ok()?;
+            for cursor in &resume.cursors {
+                let mut told = self.inner.told.lock().unwrap();
+                let state = told.entry(cursor.space).or_default();
+                state.resumes += 1;
+                if std::mem::take(&mut state.omit_resume) {
+                    return None;
+                }
+            }
             if !resume.cursors.is_empty()
                 && let Some(probe) = self.inner.resume_probe.lock().unwrap().as_mut()
             {
@@ -1776,6 +1892,16 @@ where
                 };
                 out.push(Frame::wrap(0, &end).ok()?);
             }
+            out.push(
+                Frame::wrap(
+                    frame.corr,
+                    &rtk_broker::wire::Accepted {
+                        seq: None,
+                        data: None,
+                    },
+                )
+                .ok()?,
+            );
             return Some(out);
         }
         // A commit that says whom it adds and removes is sequenced like any other: who may make it
@@ -2027,6 +2153,16 @@ where
                     }
                 });
                 let about: Vec<_> = about.collect();
+                if about.iter().any(|(space, seq)| {
+                    self.inner
+                        .told
+                        .lock()
+                        .unwrap()
+                        .get_mut(space)
+                        .is_some_and(|t| t.omit_report.take_if(|target| *target == *seq).is_some())
+                }) {
+                    return None;
+                }
                 let spaces = about.iter().map(|(space, _)| *space);
                 if let Some(outcome) = self.report_refused(spaces) {
                     return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).ok()?]);

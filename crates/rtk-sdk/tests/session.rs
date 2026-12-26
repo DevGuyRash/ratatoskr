@@ -1321,3 +1321,101 @@ async fn a_loss_ends_only_when_every_position_is_accounted_for() {
         w.stop().await;
     }
 }
+
+/// Thirty-two unanswered lookups must not keep the next space from
+/// receiving a stored denial. Only acknowledge the page after applying it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silent_report_reads_release_the_window_for_another_space() {
+    let clock = rtk_env::ManualClock::new(rtk_types::Timestamp::from_millis(1_800_000_000_000));
+    let pki = common::Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9761, PrincipalKind::Human).await;
+    let ep = &alice.endpoint;
+    let mut silent = Vec::new();
+    for _ in 0..32 {
+        let space = ep
+            .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+            .await
+            .unwrap();
+        broker.silence_kept(space);
+        silent.push(space);
+    }
+    let a = BrokerClient::start(ep.clone(), broker.connector());
+    eventually(ep, || async {
+        silent.iter().all(|space| broker.kept_reads(*space) == [0])
+    })
+    .await;
+    let space = ep
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let thread = ep.space_position(space).await.unwrap().main_thread;
+    let id = ep
+        .send_text(space, thread, "reported".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = ep.sent_ref(id).await.unwrap();
+    assert!(broker.kept_reads(space).is_empty());
+    broker.keep_denial(rtk_proto::Denial {
+        message,
+        outcome: Outcome::PolicyDenied,
+    });
+    clock.advance(DurationMs::from_secs(31));
+    eventually(ep, || async {
+        ep.denial(message).await.unwrap() == Some(Outcome::PolicyDenied)
+    })
+    .await;
+    eventually(ep, || async { broker.kept_reads(space) == [0, 1] }).await;
+    assert_eq!(broker.readers(space), 1);
+    a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_subscription_and_receipt_recover_on_the_same_session() {
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let clock = rtk_env::ManualClock::new(now.checked_sub(DurationMs::from_secs(90)).unwrap());
+    let pki = common::Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9762, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9763, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let space = direct_space(&pki, &alice, &a, &bob).await;
+    let thread = alice
+        .endpoint
+        .space_position(space)
+        .await
+        .unwrap()
+        .main_thread;
+    a.read_through(space, WAIT).await.unwrap();
+    let resumes = broker.resumes(space);
+    broker.omit_resume(space);
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async { broker.resumes(space) > resumes }).await;
+    let session = b.status().borrow().clone();
+    clock.advance(DurationMs::from_secs(31));
+    eventually(&bob.endpoint, || async {
+        broker.resumes(space) >= resumes + 2
+    })
+    .await;
+    b.read_through(space, WAIT).await.unwrap();
+    let expected = Seq(alice.endpoint.space_position(space).await.unwrap().cursor.0 + 1);
+    broker.omit_report(space, expected);
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "acknowledge".into())
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    assert_eq!(seq, expected);
+    eventually(&bob.endpoint, || async { broker.report_omitted(space) }).await;
+    assert!(!broker.reported(space, seq));
+    clock.advance(DurationMs::from_secs(31));
+    eventually(&bob.endpoint, || async { broker.reported(space, seq) }).await;
+    assert_eq!(*b.status().borrow(), session);
+    a.close().await;
+    b.close().await;
+}

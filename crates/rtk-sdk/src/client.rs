@@ -62,7 +62,7 @@ use rtk_proto::{
     Overloaded, Receipts, Refused, SendAccepted, SessionClose, SessionId, SessionProof,
     SessionProve, SessionReady, SessionResume, Signed, caps,
 };
-use rtk_types::{CapabilityId, DurationMs, HasOutcome, Outcome, Seq, SpaceId};
+use rtk_types::{CapabilityId, DurationMs, HasOutcome, Outcome, Seq, SpaceId, Timestamp};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
@@ -1582,6 +1582,39 @@ async fn handshake<T: FrameTransport>(
     }))
 }
 
+// A session-owned request occupies its place until the first of an
+// answer and expiry. Remove the correlation before retrying so a late
+// answer cannot settle the replacement. Callers own their own timeouts.
+struct Window<T>(BTreeMap<u64, (T, Timestamp)>);
+
+impl<T> Default for Window<T> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl<T> Window<T> {
+    fn insert(&mut self, corr: u64, value: T, now: Timestamp) {
+        self.0
+            .insert(corr, (value, now.saturating_add(RESPONSE_LIMIT)));
+    }
+
+    fn remove(&mut self, corr: &u64) -> Option<T> {
+        self.0.remove(corr).map(|(value, _)| value)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &T> {
+        self.0.values().map(|(value, _)| value)
+    }
+
+    fn expired(&mut self, now: Timestamp) -> Vec<T> {
+        self.0
+            .extract_if(.., |_, (_, until)| *until <= now)
+            .map(|(_, (value, _))| value)
+            .collect()
+    }
+}
+
 /// Where a queued report is stored: its kind and key.
 type ReportKey = (&'static str, Vec<u8>);
 
@@ -1645,11 +1678,11 @@ struct Inflight {
     /// Last durable admission when this session began reading each space.
     before_read: BTreeMap<SpaceId, u64>,
     /// The space each cursor read under way is about.
-    reads: BTreeMap<u64, (SpaceId, rtk_types::Timestamp)>,
+    reads: Window<SpaceId>,
     /// Spaces this session resumed, and where the stay in each began: one that was left and joined again is resumed anew.
     subscribed: BTreeMap<SpaceId, Seq>,
     /// The spaces each resume under way is about.
-    resumes: BTreeMap<u64, Vec<SpaceId>>,
+    resumes: Window<Vec<SpaceId>>,
     /// Start and length of the pause before each individual retry. Keeping them
     /// separate avoids overflowing an instant with a broker-supplied delay.
     resume_later: BTreeMap<SpaceId, (tokio::time::Instant, Duration, Backoff)>,
@@ -1670,14 +1703,14 @@ struct Inflight {
     /// Only a transport refusal calls for a new subscription alongside the retry.
     resubscribe: BTreeSet<SpaceId>,
     /// The reports under way, and for which space. Each space has those of one pass at a time.
-    reports: BTreeMap<u64, (Option<SpaceId>, Vec<ReportKey>)>,
+    reports: Window<(Option<SpaceId>, Vec<ReportKey>)>,
     /// Spaces whose reports the broker did not take for now: when to send them again, and the delays
     /// between the tries.
     report_later: BTreeMap<Option<SpaceId>, (tokio::time::Instant, Backoff)>,
     /// Spaces whose kept reports are to be read next, and the last of them this device has.
     kept: BTreeMap<SpaceId, u64>,
     /// The space, and the last report this device had, of each such read under way.
-    kept_reads: BTreeMap<u64, (SpaceId, u64)>,
+    kept_reads: Window<(SpaceId, u64)>,
     /// Those the broker could not answer now, and when they are asked for again.
     kept_later: BTreeMap<SpaceId, (tokio::time::Instant, u64)>,
     push: crate::push::Presented,
@@ -1686,6 +1719,11 @@ struct Inflight {
 }
 
 impl Inflight {
+    fn defer_kept(&mut self, space: SpaceId, taken: u64) {
+        let due = tokio::time::Instant::now() + KEPT_RETRY;
+        self.kept_later.insert(space, (due, taken));
+    }
+
     // A repair can find an acceptance. It does not renew the budget
     // of a send admitted on this session, even if it finds nothing.
     fn repair(&mut self, endpoint: &Endpoint, space: SpaceId, after: Seq) {
@@ -1749,7 +1787,7 @@ impl Inflight {
         let now = tokio::time::Instant::now();
         for (space, (due, _)) in &self.read_later {
             if *due <= now
-                && !self.reads.values().any(|(asked, _)| asked == space)
+                && !self.reads.values().any(|asked| asked == space)
                 && let Some(after) = self.read_after.get(space)
             {
                 self.read_next.entry(*space).or_insert(*after);
@@ -1951,16 +1989,14 @@ async fn run_session<T: FrameTransport>(
             if inflight.resubscribe.remove(&space) && !inflight.resume_waiting(&space) {
                 let cursors = vec![Cursor { space, after }];
                 let corr = session.corr();
-                inflight.resumes.insert(corr, vec![space]);
+                inflight.resumes.insert(corr, vec![space], endpoint.now());
                 reads.push(Frame::wrap(corr, &SessionResume { cursors })?);
             }
             let corr = session.corr();
             // A fresh resume or a dropped-item repair supersedes any
             // outstanding read of the earlier prefix.
-            inflight.reads.retain(|_, (asked, _)| *asked != space);
-            inflight
-                .reads
-                .insert(corr, (space, endpoint.now().saturating_add(RESPONSE_LIMIT)));
+            inflight.reads.0.retain(|_, (asked, _)| *asked != space);
+            inflight.reads.insert(corr, space, endpoint.now());
             reads.push(Frame::wrap(
                 corr,
                 &CursorRead {
@@ -1972,11 +2008,13 @@ async fn run_session<T: FrameTransport>(
         }
         // What recipients reported while this device was away (§6.4, §9.2). The broker keeps it
         // until the next read says that it is stored here.
-        while inflight.kept_reads.len() < SEND_WINDOW
+        while inflight.kept_reads.0.len() < SEND_WINDOW
             && let Some((space, taken)) = inflight.kept.pop_first()
         {
             let corr = session.corr();
-            inflight.kept_reads.insert(corr, (space, taken));
+            inflight
+                .kept_reads
+                .insert(corr, (space, taken), endpoint.now());
             let read = rtk_broker::wire::ReportsRead { space, taken };
             reads.push(Frame::wrap(corr, &read)?);
         }
@@ -2085,12 +2123,17 @@ async fn run_session<T: FrameTransport>(
                 maintenance_timer = Box::pin(tokio::time::sleep(MAINTENANCE_TICK));
                 endpoint.run(receive::retry_early).await?;
                 let now = endpoint.now();
-                let mut expired = Vec::new();
-                inflight.reads.retain(|_, (space, until)| {
-                    if *until <= now { expired.push(*space); }
-                    *until > now
-                });
-                for space in expired {
+                for spaces in inflight.resumes.expired(now) {
+                    inflight.not_resumed(spaces, jitter(endpoint).await, Duration::ZERO);
+                }
+                for (space, _) in inflight.reports.expired(now) {
+                    // The signed receipts and denials remain in durable storage.
+                    inflight.not_reported(space, jitter(endpoint).await);
+                }
+                for (space, taken) in inflight.kept_reads.expired(now) {
+                    inflight.defer_kept(space, taken);
+                }
+                for space in inflight.reads.expired(now) {
                     inflight.resubscribe.insert(space);
                     inflight.unread(space, jitter(endpoint).await);
                 }
@@ -2210,7 +2253,12 @@ async fn resume<T: FrameTransport>(
     // The first one says that this session listens, also when it names nothing.
     let first = !std::mem::replace(&mut inflight.resumed, true);
     for (cursor, (held, joined_at, generation), _) in &cursors {
-        inflight.before_read.insert(cursor.space, *generation);
+        // Retrying a silent subscription is still the same connection.
+        // Only a new session may renew an exhausted transmission.
+        inflight
+            .before_read
+            .entry(cursor.space)
+            .or_insert(*generation);
         endpoint
             .inner
             .read_to_end
@@ -2231,7 +2279,7 @@ async fn resume<T: FrameTransport>(
     for cursors in together.into_iter().chain(alone.map(|cursor| vec![cursor])) {
         let corr = session.corr();
         let spaces = cursors.iter().map(|cursor| cursor.space).collect();
-        inflight.resumes.insert(corr, spaces);
+        inflight.resumes.insert(corr, spaces, endpoint.now());
         frames.push(Frame::wrap(corr, &SessionResume { cursors })?);
     }
     session.send(frames).await
@@ -2434,13 +2482,13 @@ async fn flush_reports<T: FrameTransport>(
     for (space, (keys, receipts)) in by_space {
         let corr = session.corr();
         frames.push(Frame::wrap(corr, &Receipts { receipts })?);
-        inflight.reports.insert(corr, (space, keys));
+        inflight.reports.insert(corr, (space, keys), endpoint.now());
     }
     for (key, denial) in denials {
         let corr = session.corr();
         frames.push(Frame::wrap(corr, &denial)?);
         let about = (Some(denial.message.space), vec![(kind::DENIAL_OUT, key)]);
-        inflight.reports.insert(corr, about);
+        inflight.reports.insert(corr, about, endpoint.now());
     }
     session.send(frames).await?;
     Ok(more)
@@ -2632,7 +2680,9 @@ async fn handle_frame(
             let id = admission.id;
             if matches!(outcome, Outcome::OutcomeUnknown { reason: None }) {
                 inflight.ids.remove(&id);
-                if let Some((space, after)) = endpoint.run(move |ctx| admission.reconcile(ctx)).await? {
+                if let Some((space, after)) =
+                    endpoint.run(move |ctx| admission.reconcile(ctx)).await?
+                {
                     inflight.repair(endpoint, space, after);
                 }
                 return Ok(None);
@@ -2668,7 +2718,7 @@ async fn handle_frame(
                 };
                 inflight.not_resumed(spaces, draw, minimum);
             }
-        } else if let Some((space, _)) = inflight.reads.remove(&frame.corr) {
+        } else if let Some(space) = inflight.reads.remove(&frame.corr) {
             if outcome != Outcome::NotFound {
                 tracing::info!(target: "rtk_sdk", %space, %outcome, "a space can't be read now");
                 let draw = jitter(endpoint).await;
@@ -2713,8 +2763,7 @@ async fn handle_frame(
             // A space this device is no member of any more has nothing left for it, and an older
             // broker keeps nothing.
             if report_waits(&outcome) {
-                let due = tokio::time::Instant::now() + KEPT_RETRY;
-                inflight.kept_later.insert(space, (due, taken));
+                inflight.defer_kept(space, taken);
             }
         } else if let Some(id) = inflight.quorums.remove(&frame.corr) {
             endpoint
@@ -2739,7 +2788,7 @@ async fn handle_frame(
         let space = end.space;
         // An unrelated (or already timed-out) caller can also read this
         // space. Its last page says nothing about the session's own read.
-        let Some((asked, _)) = inflight.reads.remove(&frame.corr) else {
+        let Some(asked) = inflight.reads.remove(&frame.corr) else {
             return Ok(None);
         };
         if asked != space {
