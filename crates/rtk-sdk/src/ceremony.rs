@@ -361,6 +361,19 @@ fn render_disputed(members: &BTreeSet<PrincipalId>) -> String {
     text
 }
 
+fn invitation_route(text: &mut String, inviter: &crate::Who, foreign: Option<rtk_proto::BrokerId>) {
+    if let Some(id) = foreign {
+        text.push_str(&crate::operator_labels::exposure(true, id));
+        text.push('\n');
+    } else if !inviter.same_org && inviter.credential.is_some() {
+        // The inviter can live across the link even when this server
+        // sequences the space. Two organizations can also share one server.
+        text.push_str("When sharing across servers, both operators handle traffic. ");
+        text.push_str(crate::PARTNER_EXPOSURE);
+        text.push('\n');
+    }
+}
+
 fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<String> {
     let mut text = String::new();
     match decision {
@@ -509,10 +522,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             }
         }
         TypedDecision::AirlockAsk(airlock) => {
-            if let Some(id) = airlock.foreign_sequencer {
-                text.push_str(&crate::operator_labels::exposure(true, id));
-                text.push('\n');
-            }
+            invitation_route(&mut text, &airlock.inviter, airlock.foreign_sequencer);
             if let crate::SpaceKind::BridgedPair {
                 bridge,
                 platform,
@@ -562,10 +572,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             text.push_str(&format!("Invitation digest: {}\nConfidentiality: {:?}; visibility: {:?}; minimum label: {:?}. Retention floor: {} milliseconds; ceiling: {:?}; auditor: {:?}.\n", hex(&airlock.invitation_digest), airlock.policy.policy.confidentiality, airlock.policy.policy.discoverability, airlock.policy.policy.min_label, airlock.policy.retention_floor.as_millis(), airlock.policy.retention_ceiling, airlock.policy.auditor));
         }
         TypedDecision::IntroductionAccept(intro) => {
-            if let Some(id) = intro.foreign_sequencer {
-                text.push_str(&crate::operator_labels::exposure(true, id));
-                text.push('\n');
-            }
+            invitation_route(&mut text, &intro.sender, intro.foreign_sequencer);
             text.push_str(&format!(
                 "Who asks: {}.\nThey share no space with you, and propose a direct space {} with \
                  you, locked to you and them.\nAccept the introduction?\n",

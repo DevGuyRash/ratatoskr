@@ -300,6 +300,9 @@ async fn equal_platform_names_keep_their_organizations_at_confirmation() {
             .unwrap();
         let decision = rtk_sdk::TypedDecision::AirlockAsk(Box::new(rtk_sdk::AirlockDecision {
             space,
+            // The rendering must also cover a foreign inviter at the
+            // recipient's own sequencer (no foreign broker ID).
+            foreign_sequencer: (seed == 2).then_some(invitation.statement.sequencer.unwrap()),
             inviter: alice.endpoint.who(bridge.principal).await.unwrap(),
             direct: false,
             invitation_digest: rtk_proto::tagged_digest("ratatoskr.sdk.invitation", &invitation)
@@ -318,6 +321,8 @@ async fn equal_platform_names_keep_their_organizations_at_confirmation() {
             text.contains("Operations") && text.contains(&bridge.principal.to_string()),
             "{text}"
         );
+        assert!(text.contains("cursor positions"), "{text}");
+        assert!(text.contains("revocation identifiers"), "{text}");
         assert!(text.contains(&org.org.to_string()), "{text}");
         assert!(!text.contains(&other.org.to_string()), "{text}");
     }

@@ -230,15 +230,17 @@ pub(crate) fn observations(
     Ok(statements.into_values().collect())
 }
 
+/// What the operators and the people they invite are told before
+/// sharing a space (§18.7), also shown on the space label.
+pub const PARTNER_EXPOSURE: &str = "The sequencer sees metadata for the entire space, including membership, who writes and when. Each member's home broker and any forwarding broker see the headers of traffic they handle, including sealed control messages. Both servers see the space and device named in a feed query, cursor positions, revocation identifiers and timing. The sequencer sees these for the whole space. Feed queries carry no secret values.";
+
 pub(crate) fn exposure(foreign: bool, id: BrokerId) -> String {
     let who = if foreign {
         "Another organization's broker"
     } else {
         "Your home broker"
     };
-    format!(
-        "{who} runs this space as sequencer {id:?}. It sees metadata for the entire space, including membership, who writes and when. Each member's home broker and any forwarding broker see the headers of traffic they handle, including sealed control messages."
-    )
+    format!("{who} runs this space as sequencer {id:?}. {PARTNER_EXPOSURE}")
 }
 
 pub(crate) fn record(

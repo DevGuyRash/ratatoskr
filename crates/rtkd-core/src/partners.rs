@@ -147,8 +147,9 @@ fn rendered(list: &PartnerList) -> Result<String> {
         ));
     }
     let mut text = format!(
-        "The organization {} trusts these partner organizations, and no others. Compare each fingerprint with what its operator tells you in person or by phone. In each shared space the sequencer sees metadata for the entire space, including membership, who writes and when. The home and forwarding brokers see the headers of traffic they handle, including sealed controls.",
-        list.org
+        "The organization {} trusts these partner organizations, and no others. Compare each fingerprint with what its operator tells you in person or by phone. {}",
+        list.org,
+        rtk_sdk::PARTNER_EXPOSURE
     );
     for partner in &list.partners {
         text.push_str(&format!("\n{}", line(partner)?));

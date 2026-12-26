@@ -199,6 +199,15 @@ impl Org {
             decision.contains("membership, who writes and when"),
             "{decision}"
         );
+        for detail in [
+            "space and device",
+            "cursor positions",
+            "revocation identifiers",
+            "timing",
+            "no secret values",
+        ] {
+            assert!(decision.contains(detail), "{decision}");
+        }
         assert!(decision.contains(who), "{decision}");
         let (_, code) = decision.rsplit_once("Code: ").unwrap();
         let said = self.reply(&["confirm", proposal, "--code", code]).await;

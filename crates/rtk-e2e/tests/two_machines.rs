@@ -1734,7 +1734,9 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
             })
             .expect("confirmation before signing a partner list");
         assert!(prompt.contains("metadata for the entire space"), "{prompt}");
-        assert!(prompt.contains("home and forwarding brokers"), "{prompt}");
+        assert!(prompt.contains("home broker"), "{prompt}");
+        assert!(prompt.contains("forwarding broker"), "{prompt}");
+        assert!(prompt.contains("revocation identifiers"), "{prompt}");
         let install = ["install", "--partner-orgs", files[0]];
         server.machine.done(&install);
     }

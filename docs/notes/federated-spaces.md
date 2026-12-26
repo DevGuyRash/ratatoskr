@@ -41,6 +41,8 @@ Not chosen: each person comparing a partner's fingerprint, which would make ever
 
 Both servers peer, and both organizations install each other's connection file in their list. A broker trusts a peer only with a witnessed head of each of its orgs' logs that is less than an hour old. It reads those heads itself from the address in the `kt` file (`LogSource`), every ten minutes. Without an address somebody has to bring them, and the broker does not start with an old one.
 
+The partner list confirmation, invitation from a foreign sequencer and space label explain the route (§18.7). The sequencer sees membership and timing for the whole space. Both servers see headers for traffic they handle and the space, device, cursor positions, revocation identifiers and timing of feed queries. These queries carry no secret values. The label links to each operator's statement.
+
 ## What is left
 
 - **Introductions reach only a direct peer.** A space works through a forwarding broker, an invitation does not: the forwarding broker knows no such recipient.
@@ -49,5 +51,4 @@ Both servers peer, and both organizations install each other's connection file i
 - **A partner that changes its broker's key** ends the spaces joined under the old one. They stay readable.
 - **The list counts from the start of a session.** A partner taken off it while a session runs is followed until the next one.
 - **A space has people of two orgs at most.** A member can check the people of a third org only if its own administrator lists that org too, and whoever invites them cannot know. The invitation is refused with `capability-absent`.
-- **Nobody is told at the consent** that another organization's server runs the space and sees its metadata (§18.7).
 - **Offline bundles between members of two orgs** carry the head of the sender's own log, which the receiver compares with that of its own. Nobody has tried what comes of it.
