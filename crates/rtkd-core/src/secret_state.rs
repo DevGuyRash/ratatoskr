@@ -45,6 +45,9 @@ pub(crate) struct Record {
     pub policy: UsePolicy,
     pub issuer: HpkeEnvelope,
     pub proposal: Proposal,
+    /// §7.11 Generate. Only the active record can bind a public key to its policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public: Option<Vec<u8>>,
     pub payload: Option<SecretPayload>,
     pub activation: Option<Signed<CeremonyConfirmation>>,
     pub grants: Vec<GrantFacts>,
@@ -729,43 +732,4 @@ pub(crate) fn policy_bundle(
     }
     .encode()
     .map_err(super::custody::domain)
-}
-/// The public part of a generated value, kept for `secret.get` (§7.11 "generate": only the
-/// public part leaves the custodian). Stored beside, never inside, the policy records.
-/// `None` removes a previous generation's.
-pub(crate) fn save_public(
-    state: &Path,
-    handle: SecretHandleId,
-    public: Option<&[u8]>,
-) -> Result<()> {
-    let directory = state.join("secret-public");
-    let Some(public) = public else {
-        return match std::fs::remove_file(
-            directory.join(format!("{}.pub", handle.to_bare_string())),
-        ) {
-            Ok(()) => Ok(rtk_crypto::private_fs::sync_directory(directory)?),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
-        };
-    };
-    rtk_ipc::ensure_secure_socket_dir(&directory)?;
-    let mut file = tempfile::NamedTempFile::new_in(&directory)?;
-    file.write_all(public)?;
-    file.as_file().sync_all()?;
-    file.persist(directory.join(format!("{}.pub", handle.to_bare_string())))
-        .map_err(|error| Error::Io(error.error))?;
-    rtk_crypto::private_fs::sync_directory(directory)?;
-    Ok(())
-}
-pub(crate) fn load_public(state: &Path, handle: SecretHandleId) -> Result<Option<Vec<u8>>> {
-    match std::fs::read(
-        state
-            .join("secret-public")
-            .join(format!("{}.pub", handle.to_bare_string())),
-    ) {
-        Ok(bytes) if bytes.len() <= 4096 => Ok(Some(bytes)),
-        Ok(_) => Err(Error::malformed("secret public part")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
 }

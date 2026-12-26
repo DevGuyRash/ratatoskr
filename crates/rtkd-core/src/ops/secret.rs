@@ -666,7 +666,7 @@ async fn prepare_put(
             return crate::api::completed(
                 OperationId::SecretPut,
                 rtk_api::dto::SecretPutResult::Created(rtk_api::dto::SecretCreated {
-                    secret: view(&context.state_dir, &handle)?,
+                    secret: view(record.public.as_deref(), &handle)?,
                     generation: record.policy.generation,
                     message,
                 }),
@@ -981,6 +981,7 @@ async fn plan_record(
         creator,
         policy,
         issuer: wrapped,
+        public: None,
         proposal,
         payload: None,
         activation: None,
@@ -1607,7 +1608,7 @@ async fn explain(
                 };
                 return crate::api::completed(
                     operation,
-                    noted_view(&context, &endpoint, &shown).await?,
+                    noted_view(&context, &endpoint, &shown, record.public.as_deref()).await?,
                 );
             }
             // One another device of this person's sent here waits for its first use the same way.
@@ -1617,7 +1618,7 @@ async fn explain(
             {
                 return crate::api::completed(
                     operation,
-                    noted_view(&context, &endpoint, &payload.handle).await?,
+                    noted_view(&context, &endpoint, &payload.handle, None).await?,
                 );
             }
             return crate::api::reported(operation, Outcome::NotFound, None, None);
@@ -1636,17 +1637,24 @@ async fn explain(
             // use delivers the new one. The panel then shows the newest generation this endpoint
             // published, so its policy fields and its public part are one generation's (§7.11
             // "rotate": a new value under the same handle, with a new policy generation).
-            let shown = match crate::secret_state::load(&context.state_dir, handle) {
-                Ok(record)
-                    if record.creator.principal == endpoint.principal()
-                        && record.policy.generation > explanation.policy.generation =>
+            let mut shown = explanation.handle;
+            let mut public = None;
+            if let Ok(record) = crate::secret_state::load(&context.state_dir, handle)
+                && record.creator.principal == endpoint.principal()
+            {
+                if record.policy.generation == explanation.policy.generation {
+                    public = record.public;
+                } else if record.policy.generation > explanation.policy.generation
+                    && let Some(payload) = record.payload
                 {
-                    record.payload.map(|payload| payload.handle)
+                    shown = payload.handle;
+                    public = record.public;
                 }
-                _ => None,
-            };
-            let shown = shown.unwrap_or(explanation.handle);
-            crate::api::completed(operation, noted_view(&context, &endpoint, &shown).await?)
+            }
+            crate::api::completed(
+                operation,
+                noted_view(&context, &endpoint, &shown, public.as_deref()).await?,
+            )
         }
         rtk_custodian::protocol::GateAnswer::Refused(outcome) => {
             crate::api::reported(operation, outcome, None, None)
@@ -1672,11 +1680,16 @@ fn given_away(handle: &rtk_types::SecretHandle) -> rtk_types::SecretHandle {
 }
 
 /// A handle as the API shows it: never a value, and for a generated key its public part.
-fn view(state: &Path, handle: &rtk_types::SecretHandle) -> Result<rtk_api::dto::SecretView> {
+fn view(
+    public: Option<&[u8]>,
+    handle: &rtk_types::SecretHandle,
+) -> Result<rtk_api::dto::SecretView> {
+    if public.is_some_and(|bytes| bytes.len() > 4096) {
+        return Err(Error::malformed("secret public part"));
+    }
     Ok(rtk_api::dto::SecretView {
         handle: rtk_api::dto::Rce::new(handle).map_err(|_| Error::malformed("secret handle"))?,
-        public_key: crate::secret_state::load_public(state, handle.id())?
-            .map(|public| data_encoding::HEXLOWER.encode(&public)),
+        public_key: public.map(|public| data_encoding::HEXLOWER.encode(public)),
     })
 }
 
@@ -1685,14 +1698,15 @@ async fn noted_view(
     context: &DispatchContext,
     endpoint: &crate::endpoint::EndpointRuntime,
     handle: &rtk_types::SecretHandle,
+    public: Option<&[u8]>,
 ) -> Result<rtk_api::dto::SecretView> {
     let Some(note) = crate::secret_ends::note(context, endpoint, handle.id()).await? else {
-        return view(&context.state_dir, handle);
+        return view(public, handle);
     };
     let mut labels = handle.labels().to_vec();
     labels.insert(0, note.text);
     view(
-        &context.state_dir,
+        public,
         &rtk_types::SecretHandle::new(
             handle.id(),
             handle.display_name().to_owned(),
@@ -2138,12 +2152,7 @@ async fn install(
         rtk_custodian::protocol::IngestAnswer::Sealed {
             payload, public, ..
         } => {
-            // The public part shown is always the active generation's, or none.
-            crate::secret_state::save_public(
-                &context.state_dir,
-                record.policy.handle,
-                public.as_deref(),
-            )?;
+            record.public = public;
             payload
         }
         // A ceremony refusal keeps its proposal ID: the ceremony wrapper attaches it.
@@ -2171,6 +2180,8 @@ async fn install(
     // Every member reads from it whose secret and which generation this is.
     payload.authority = record.authority.clone();
     record.payload = Some(payload);
+    rtk_env::failpoint!("secret.before_install")
+        .map_err(|_| Error::refused(Outcome::Failed, "secret installation"))?;
     // An activated rotation becomes the active record (§7.11 "rotate").
     crate::secret_state::save(&context.state_dir, &record)?;
     crate::secret_state::remove_rotation(&context.state_dir, record.policy.handle)?;

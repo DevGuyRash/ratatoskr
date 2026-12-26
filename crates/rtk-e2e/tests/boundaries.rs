@@ -1805,7 +1805,7 @@ async fn a_generated_key_signs_in_custody_and_exports_only_its_public_part_postg
 /// shows the new public part and the new generation's policy before its first use, and nothing
 /// signs with the old key again. Only the creator's active secret rotates.
 #[cfg(target_os = "linux")]
-async fn rotated_key(backend: common::Backend) {
+async fn rotated_key(backend: common::Backend, interrupt: bool) {
     use ed25519_dalek::Verifier;
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::with_features(backend, &canary, TYPED_FEATURES).await;
@@ -1899,6 +1899,36 @@ async fn rotated_key(backend: common::Backend) {
         .verify(signed.as_bytes(), &signature)
         .expect("the active generation signs while the rotation waits");
     assert_eq!(public_key(&fixture, handle).await, first);
+    if interrupt {
+        let confirm = fixture.confirm(&rotation).await;
+        fixture.restart(Some("secret.before_install=crash")).await;
+        assert!(
+            fixture
+                .daemon
+                .client
+                .call::<ops::Confirm>(&confirm, support::WAIT)
+                .await
+                .is_err()
+        );
+        assert!(
+            String::from_utf8_lossy(&fixture.daemon.process.as_ref().unwrap().stderr())
+                .contains("rtk failpoint secret.before_install: crash")
+        );
+        fixture.restart(None).await;
+        assert_eq!(public_key(&fixture, handle).await, first);
+        let view = completed(
+            fixture
+                .daemon
+                .call::<ops::SecretGet>(&SecretRequest { handle })
+                .await,
+        );
+        assert_eq!(
+            view.handle.decode().unwrap().display_name(),
+            "pinned e2e credential"
+        );
+        fixture.stop().await;
+        return;
+    }
     completed(
         fixture
             .daemon
@@ -1932,12 +1962,17 @@ async fn rotated_key(backend: common::Backend) {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rotation_keeps_the_handle_and_uses_the_newest_generation_sqlite() {
-    rotated_key(common::Backend::Sqlite).await;
+    rotated_key(common::Backend::Sqlite, false).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_rotation_still_shows_the_old_key_and_policy() {
+    rotated_key(common::Backend::Sqlite, true).await;
 }
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rotation_keeps_the_handle_and_uses_the_newest_generation_postgres() {
-    rotated_key(common::Backend::Postgres).await;
+    rotated_key(common::Backend::Postgres, false).await;
 }
 
 /// §4.5: `rtk custodian rotate` replaces the key every held secret is sealed to. The custodian is
