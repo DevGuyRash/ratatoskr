@@ -312,6 +312,7 @@ async fn locate_and_resolve_use_the_endpoint_locator_pipeline() {
     let interrupt = client
         .call::<ops::Interrupt>(
             &InterruptRequest {
+                target: endpoint.principal(),
                 space,
                 interrupt: rtk_proto::InterruptPayload {
                     request: None,
@@ -326,7 +327,7 @@ async fn locate_and_resolve_use_the_endpoint_locator_pipeline() {
     assert!(matches!(
         interrupt.reply,
         Reply::Reported {
-            outcome: rtk_types::Outcome::DurablyQueued,
+            outcome: rtk_types::Outcome::TargetUnavailable,
             ..
         }
     ));

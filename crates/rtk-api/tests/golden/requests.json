@@ -546,7 +546,8 @@
       "reason": "",
       "request": null
     },
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "target": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "introduction.send": {
     "recipient": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
