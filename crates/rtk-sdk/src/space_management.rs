@@ -196,10 +196,29 @@ pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPol
     }
     Ok(())
 }
+/// Keep the disclosure across unrelated revisions. A new floor must describe
+/// the actual transition from its signed predecessor, not an author's assertion.
+fn lowered_from(
+    now: &SpacePolicy,
+    next: &SpacePolicy,
+) -> Option<(rtk_types::ControllerSeparation, u8)> {
+    let old = &now.policy.floor;
+    let new = &next.policy.floor;
+    if old.max_separation == new.max_separation
+        && old.min_controller_keys == new.min_controller_keys
+    {
+        now.lowered_from
+    } else {
+        (!new.is_at_least(old)).then_some((old.max_separation, old.min_controller_keys))
+    }
+}
+
 /// Only groups label a lowered separation floor (§25 F1). Policy shape still
 /// requires every covered right and two keys. Product checks are independent.
 fn check_floor_change(now: &SpacePolicy, next: &SpacePolicy) -> Result<()> {
-    if now.kind != SpaceKind::Group && !next.policy.floor.is_at_least(&now.policy.floor) {
+    if next.lowered_from != lowered_from(now, next)
+        || (now.kind != SpaceKind::Group && next.lowered_from.is_some())
+    {
         return Err(Outcome::PolicyDenied.into());
     }
     Ok(())
@@ -691,6 +710,7 @@ impl Endpoint {
                     ctx.operational()?.burn_ceiling,
                 );
             }
+            next.lowered_from = lowered_from(&record.policy, &next);
             policy_shape(ctx, &next, &group)?;
             check_floor_change(&record.policy, &next)?;
             crate::auto_admit::choose(ctx, &record, &next, stated)?;

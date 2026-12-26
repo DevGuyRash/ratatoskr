@@ -547,7 +547,10 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                     "Messages sent before you join may be shown to you, and later members may be shown yours."
                 }
             ));
-            if !airlock.direct && airlock.policy.policy.floor.without_separation() {
+            if airlock.policy.kind == crate::SpaceKind::Group {
+                text.push_str(&crate::space::controller_label(&airlock.policy));
+                text.push('\n');
+            } else if !airlock.direct && airlock.policy.policy.floor.without_separation() {
                 text.push_str(crate::space::WITHOUT_SEPARATION);
                 text.push('\n');
             }

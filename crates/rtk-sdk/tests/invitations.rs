@@ -1886,6 +1886,75 @@ async fn two_members_may_invite_the_same_person_at_once() {
     team.close().await;
 }
 
+/// F1: a lowering is visible even when separation is still required.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_and_invitees_see_both_reduced_controller_requirements() {
+    use rtk_types::ControllerSeparation::{Cc1, Cc2};
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7891, 3).await;
+    team.invite(ALICE, BOB).await;
+    assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
+    let space = team.space;
+    let alice = &team.members[ALICE].endpoint;
+    let bob = &team.members[BOB].endpoint;
+    let revise = async |class, keys| {
+        let base = alice.managed_policy(space).await.unwrap();
+        let mut policy = base.policy;
+        policy.floor.max_separation = class;
+        policy.floor.min_controller_keys = keys;
+        let (id, revision) = alice
+            .change_space_policy(
+                space,
+                base.generation,
+                rtk_sdk::space_management::PolicyChange {
+                    policy: Some(policy),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        team.clients[ALICE]
+            .wait_accepted(id, sdk::WAIT)
+            .await
+            .unwrap();
+        team.until("Bob reads the new floor", async || {
+            bob.managed_policy(space).await.unwrap().generation == revision
+        })
+        .await;
+        let applied = bob.managed_policy(space).await.unwrap();
+        assert_eq!(applied.policy.floor.max_separation, class);
+        assert_eq!(applied.policy.floor.min_controller_keys, keys);
+        bob.space_info(space).await.unwrap().label_text
+    };
+    let raised = revise(Cc1, 3).await;
+    assert!(
+        raised.contains("at least 3 controller keys and separation CC-1"),
+        "{raised}"
+    );
+    let lowered = revise(Cc2, 2).await;
+    let check = |text: &str| {
+        assert!(
+            text.contains("at least 2 controller keys and separation CC-2"),
+            "{text}"
+        );
+        assert!(text.contains("lowered from CC-1 to CC-2"), "{text}");
+        assert!(text.contains("lowered from 3 to 2"), "{text}");
+        assert!(!text.contains("without controller separation"), "{text}");
+    };
+    check(&lowered);
+    team.answer(CAROL, ConsentAction::Admission, ConsentDecision::Ask)
+        .await;
+    team.invite(ALICE, CAROL).await;
+    team.until("Carol's invitation", async || team.is_asked(CAROL).await)
+        .await;
+    let carol = &team.members[CAROL].endpoint;
+    let invitation = carol.airlock().await.unwrap().remove(0);
+    check(&carol.proposal(invitation.proposal).await.unwrap().text);
+    team.close().await;
+}
+
 /// The space's terms change after Bob consented: he is asked again, about what it is now, and
 /// nobody is added on the old answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2516,5 +2585,147 @@ async fn a_bundle_introduces_members_whose_cards_did_not_fit_the_network_welcome
     let report = bob.import_bundle(files[0].clone()).await.unwrap();
     assert_eq!(report.items[0].outcome, None);
     assert_eq!(team.size(BOB).await, 6);
+    team.close().await;
+}
+
+/// Pause Alice's first signed policy write after her read. All frames, including
+/// the stale-generation refusal, come from the real client and broker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_administrator_publishes_between_the_writers_read_and_write() {
+    use rtk_broker::retention_policy::{Current, Read};
+    use rtk_proto::{Frame, FrameTransport, TransportError};
+    use rtk_sdk::{Connector, WssConnector, WssTransport};
+    use rtk_types::Discoverability::Unlisted;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Race {
+        ready: Notify,
+        release: Notify,
+        stale: AtomicBool,
+        reads: AtomicUsize,
+        writes: AtomicUsize,
+    }
+    struct Paused<T> {
+        inner: T,
+        race: Arc<Race>,
+        pending: Option<u64>,
+    }
+    impl Connector for Paused<WssConnector> {
+        type Transport = Paused<WssTransport>;
+        async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
+            let (inner, exporter) = self.inner.connect().await?;
+            Ok((
+                Paused {
+                    inner,
+                    race: self.race.clone(),
+                    pending: None,
+                },
+                exporter,
+            ))
+        }
+    }
+    impl FrameTransport for Paused<WssTransport> {
+        fn max_frame_len(&self) -> usize {
+            self.inner.max_frame_len()
+        }
+        async fn send(&mut self, frame: Frame) -> Result<(), TransportError> {
+            if let Ok(batch) = rtk_sdk::SessionBatch::open(&frame) {
+                for sent in batch.statement.frames {
+                    if sent.is::<Read>() {
+                        self.race.reads.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if sent.op == "retention.policy"
+                        && self.race.writes.fetch_add(1, Ordering::SeqCst) == 0
+                    {
+                        self.pending = Some(sent.corr);
+                        self.race.ready.notify_one();
+                        self.race.release.notified().await;
+                    }
+                }
+            }
+            self.inner.send(frame).await
+        }
+        async fn recv(&mut self) -> Result<Frame, TransportError> {
+            let frame = self.inner.recv().await?;
+            if self.pending == Some(frame.corr) {
+                self.pending = None;
+                let stale = frame
+                    .open::<rtk_proto::Refused>()
+                    .is_ok_and(|reply| reply.outcome == Outcome::PolicyInputStale);
+                self.race.stale.store(stale, Ordering::SeqCst);
+            }
+            Ok(frame)
+        }
+    }
+
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7895, 2).await;
+    team.invite(ALICE, BOB).await;
+    assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
+    team.give(BOB, &["space:admin"]).await;
+    let space = team.space;
+    let alice = &team.members[ALICE].endpoint;
+    let bob = &team.members[BOB].endpoint;
+    let base = alice.managed_policy(space).await.unwrap().generation;
+    let (id, revision) = alice
+        .change_space_policy(
+            space,
+            base,
+            rtk_sdk::space_management::PolicyChange {
+                discoverability: Some(Unlisted),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    team.clients[ALICE]
+        .wait_accepted(id, sdk::WAIT)
+        .await
+        .unwrap();
+    team.until("Bob reads Alice's decision", async || {
+        bob.managed_policy(space).await.unwrap().generation == revision
+    })
+    .await;
+
+    close_broker_client(team.clients.remove(ALICE)).await;
+    let race = Arc::new(Race::default());
+    let connector = Paused {
+        inner: team.world.connector(),
+        race: race.clone(),
+        pending: None,
+    };
+    let hers = BrokerClient::start_bootstrap(alice.clone(), connector);
+    hers.connected(sdk::WAIT).await.unwrap();
+    hers.flush();
+    hers.read_through(space, sdk::WAIT).await.unwrap();
+    team.clients.insert(ALICE, Arc::new(hers));
+    let his = &team.clients[BOB];
+    let read = Read { space };
+    let before: Current = his.request(&read, sdk::WAIT).await.unwrap();
+    let competing = async {
+        race.ready.notified().await;
+        assert_eq!(race.reads.load(Ordering::SeqCst), 1);
+        bob.publish_managed_policy(his, space).await.unwrap();
+        race.release.notify_one();
+    };
+    let writer = alice.publish_managed_policy(&team.clients[ALICE], space);
+    let (answer, ()) = tokio::time::timeout(sdk::WAIT, async { tokio::join!(writer, competing) })
+        .await
+        .unwrap();
+    assert!(race.stale.load(Ordering::SeqCst));
+    answer.unwrap();
+    assert_eq!(race.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(race.writes.load(Ordering::SeqCst), 1);
+    let after: Current = his.request(&read, sdk::WAIT).await.unwrap();
+    assert_eq!(
+        after.policy.generation,
+        before.policy.generation.next().unwrap()
+    );
+    assert_eq!(after.policy.visibility, Unlisted);
+    assert!(!alice.published_visibility_differs(space).await.unwrap());
     team.close().await;
 }

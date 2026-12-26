@@ -282,6 +282,9 @@ pub struct SpacePolicy {
     pub auto_admit: Option<crate::AutoAdmitRule>,
     /// Who was declared to receive reports (§9.4), once anybody or nobody was.
     pub reporting: Option<crate::ReportingPolicy>,
+    /// Previous separation and key count when the last change to these
+    /// requirements lowered either of them (§25 F1). Covered by the policy signature.
+    pub lowered_from: Option<(rtk_types::ControllerSeparation, u8)>,
 }
 
 /// Who may write a restricted register (§6.13): the holders of the named roles and the named
@@ -367,6 +370,8 @@ struct SpacePolicyFieldsV2 {
     auto_admit: Option<crate::AutoAdmitRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reporting: Option<crate::ReportingPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lowered_from: Option<(rtk_types::ControllerSeparation, u8)>,
 }
 #[derive(Serialize)]
 struct SpacePolicyRef<'a>(#[serde(with = "SpacePolicyFieldsV2")] &'a SpacePolicy);
@@ -2554,6 +2559,34 @@ pub(crate) fn require_creator_floor(ctx: &Ctx<'_>, policy: &SpacePolicy) -> Resu
     )
 }
 
+/// Members and invitees see the same terms of the signed group policy (§25 F1).
+pub(crate) fn controller_label(policy: &SpacePolicy) -> String {
+    let floor = &policy.policy.floor;
+    let mut text = format!(
+        "Administrative rights require at least {} controller keys and separation {} or stronger.",
+        floor.min_controller_keys, floor.max_separation
+    );
+    if let Some((class, keys)) = policy.lowered_from {
+        if floor.max_separation > class {
+            text.push_str(&format!(
+                " Required separation was lowered from {class} to {}.",
+                floor.max_separation
+            ));
+        }
+        if floor.min_controller_keys < keys {
+            text.push_str(&format!(
+                " The minimum controller key count was lowered from {keys} to {}.",
+                floor.min_controller_keys
+            ));
+        }
+    }
+    if floor.without_separation() {
+        text.push('\n');
+        text.push_str(WITHOUT_SEPARATION);
+    }
+    text
+}
+
 /// What every member and invitee reads where the space lowered F1's floor.
 pub(crate) const WITHOUT_SEPARATION: &str =
     "Members may hold administrative rights without controller separation.";
@@ -2605,6 +2638,7 @@ fn initial_policy(
         issuers: BTreeMap::new(),
         join_links: Default::default(),
         reporting: None,
+        lowered_from: None,
     };
     crate::transparent::require(&policy, &mut group)?;
     for principal in principals {
@@ -2835,8 +2869,9 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         label_text.push('\n');
         label_text.push_str(&line);
     }
-    if record.policy.kind == SpaceKind::Group && record.policy.policy.floor.without_separation() {
-        label_text = format!("{label_text}\n{WITHOUT_SEPARATION}");
+    if record.policy.kind == SpaceKind::Group {
+        label_text.push('\n');
+        label_text.push_str(&controller_label(&record.policy));
     }
     if roster
         .iter()
