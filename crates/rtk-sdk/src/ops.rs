@@ -2362,6 +2362,15 @@ impl Endpoint {
                     expiry.saturating_since(ctx.now),
                 )?;
                 if let SdkError::CeremonyRequired(proposal) = &refused {
+                    // Identical decisions in one clock tick have the same proposal ID.
+                    // Roll back the proposal write too if confirmation would be redirected.
+                    if let Some(previous) = ctx
+                        .tx
+                        .get::<Audience>(crate::approval::PROPOSED_AUDIENCE, proposal.as_bytes())?
+                        && previous != audience
+                    {
+                        return Err(Outcome::CasConflict.into());
+                    }
                     ctx.tx.put(
                         crate::approval::PROPOSED_AUDIENCE,
                         proposal.as_bytes(),
@@ -2501,10 +2510,11 @@ impl Endpoint {
                 }),
             );
             proof.audience = audience.clone();
-            outbox::queue(ctx, proof)?;
+            let proof = outbox::queue(ctx, proof)?;
             let mut answer = Compose::new(space, thread, Payload::Approval(signed));
             answer.audience = audience;
             let id = outbox::queue(ctx, answer)?;
+            ctx.tx.put(crate::approval::REQUIRED_PROOF, &id.0, &proof)?;
             ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
             ctx.tx
                 .delete(crate::approval::PROPOSED_AUDIENCE, proposal.as_bytes())?;

@@ -17,7 +17,6 @@ use std::time::Duration;
 use common::{
     DEPLOY_E2, Member, PAYOUT_E2, Pki, WAIT, eventually, introduce, loopback_network, port_of,
 };
-use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_net::Limits;
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{
@@ -32,11 +31,11 @@ use rtk_sdk::{
 use rtk_testkit::{ExternalFake, ExternalMode, TestCa};
 use rtk_types::{
     DurationMs, Generation, HasOutcome, MessageRef, Outcome, ProposalId, RequestId, Seq, SpaceId,
-    ThreadId, Timestamp, WakeLevel,
+    ThreadId, WakeLevel,
 };
 
-struct World {
-    clock: ManualClock,
+struct World<C> {
+    clock: C,
     pki: Pki,
     broker: common::SqliteBroker,
     alice: Member,
@@ -67,9 +66,12 @@ fn rights(of: &[&str]) -> BTreeSet<Right> {
     of.iter().map(|right| Right::new(*right).unwrap()).collect()
 }
 
-async fn world(seed: u64) -> World {
-    let start = SystemClock.now().as_millis() - DurationMs::from_mins(30).as_millis();
-    let clock = ManualClock::new(Timestamp::from_millis(start));
+async fn world(seed: u64) -> World<common::OffClock> {
+    // Stay behind MLS time while letting sends retry after an epoch change.
+    with_clock(seed, common::OffClock::new(-1_800_000)).await
+}
+
+async fn with_clock<C: rtk_env::Clock + Clone + 'static>(seed: u64, clock: C) -> World<C> {
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
@@ -153,7 +155,7 @@ async fn world(seed: u64) -> World {
     w
 }
 
-impl World {
+impl<C> World<C> {
     async fn rule(
         &self,
         member: &Member,
@@ -386,7 +388,7 @@ fn done(ran: Result<EffectOutcome, SdkError>) {
 }
 
 /// An approver who joins the space now, with a client of their own.
-async fn joins(w: &World, seed: u64) -> (Member, BrokerClient) {
+async fn joins<C>(w: &World<C>, seed: u64) -> (Member, BrokerClient) {
     let erin = Member::enroll(&w.pki, seed, PrincipalKind::Human).await;
     for member in [&w.alice, &w.bob, &w.carol, &w.dave, &w.robot] {
         introduce(member, &erin).await;
@@ -402,7 +404,7 @@ async fn joins(w: &World, seed: u64) -> (Member, BrokerClient) {
 
 /// Bob starts nothing after a header that nobody signed, until the members have compared what they
 /// hold. They do that when somebody joins.
-async fn goes_on(w: &World, seed: u64) -> (Member, BrokerClient) {
+async fn goes_on(w: &World<common::OffClock>, seed: u64) -> (Member, BrokerClient) {
     let bob = &w.bob.endpoint;
     assert!(bob.space_info(w.space).await.unwrap().agents_held);
     let joined = joins(w, seed).await;
@@ -890,5 +892,251 @@ async fn preview_binds_the_question_and_status_follows_signed_answers() {
     assert_eq!(status.answers.len(), 1);
     assert_eq!(status.answers[0].decision, ApprovalDecisionView::Reject);
     assert_eq!(status.answers[0].message, w.at(seq).await);
+    w.close().await;
+}
+
+/// A terminal refusal of the proof must leave a way to finish the decision (§6.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delivery_review_refused_proof_keeps_the_question_open() {
+    let mut w = world(8700).await;
+    w.asks_for_payout(id(1), 5).await;
+    let question = w.bob_asks(id(1)).await;
+    let message = w.at(question).await;
+    let carol = &w.carol.endpoint;
+    let ask = carol.approval_ask(message).await.unwrap();
+    let proposal = propose(&w.carol, ask).await.unwrap();
+    let signed = common::confirmed(&w.carol, proposal).await;
+    w.c.close().await;
+    let answer_id = carol.approve_with_ceremony(proposal, signed).await.unwrap();
+    let batch = carol.outbox_batch(1).await.unwrap();
+    let proof = batch[0].0;
+    assert_ne!(proof, answer_id);
+    assert_eq!(batch[0].1.header.statement.kind, rtk_types::Kind::Control);
+    w.broker.refuse_sends(1, Outcome::PolicyDenied);
+    w.c = BrokerClient::start(carol.clone(), w.broker.connector());
+    w.c.connected(WAIT).await.unwrap();
+    let refused = w.c.wait_accepted(proof, WAIT).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    let result = w.c.wait_accepted(answer_id, WAIT).await;
+    if let Ok(seq) = &result {
+        w.through(*seq).await;
+    }
+    let seen = shown(&w.carol, w.space).await;
+    let sent = w.said(&w.carol).await;
+    assert_eq!(
+        result.as_ref().unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    assert!(sent.is_empty(), "{sent:?}");
+    let ran = w.runs(id(1), &w.system).await;
+    assert!(ran.is_err(), "{ran:?}");
+    assert_eq!(w.fake.counts().performed, 0);
+    assert_eq!(
+        seen,
+        [question],
+        "answer {result:?}, sent {sent:?}, run {ran:?}"
+    );
+    w.clock.advance(DurationMs::from_secs(1));
+    let sent = answer(&w.carol, &w.c, message).await;
+    w.through(sent).await;
+    done(w.runs(id(1), &w.system).await);
+    assert_eq!(w.fake.counts().performed, 1);
+    w.close().await;
+}
+
+/// A device back online reads the whole exchange before it tries to act (§6.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delivery_review_executor_returns_after_revocation() {
+    let mut w = world(8800).await;
+    w.asks_for_payout(id(1), 5).await;
+    let question = w.bob_asks(id(1)).await;
+    let message = w.at(question).await;
+    w.b.close().await;
+    let carol = &w.carol.endpoint;
+    let ask = carol.approval_ask(message).await.unwrap();
+    let proposal = propose(&w.carol, ask).await.unwrap();
+    let signed = common::confirmed(&w.carol, proposal).await;
+    let first = carol.approve_with_ceremony(proposal, signed).await.unwrap();
+    w.c.wait_accepted(first, WAIT).await.unwrap();
+    let answer_ref = carol.sent_ref(first).await.unwrap();
+    assert!(
+        w.carol
+            .endpoint
+            .revoke_approval(answer_ref, &w.c)
+            .await
+            .unwrap()
+    );
+    w.c.read_through(w.space, WAIT).await.unwrap();
+    w.b = BrokerClient::start(w.bob.endpoint.clone(), w.broker.connector());
+    w.b.connected(WAIT).await.unwrap();
+    w.b.read_through(w.space, WAIT).await.unwrap();
+    let sent = w.said(&w.carol).await;
+    let kinds: Vec<_> = sent.iter().map(|item| item.0).collect();
+    assert_eq!(kinds, ["proof", "answer", "revocation"]);
+    for (_, reference, _) in sent {
+        w.bob.endpoint.body(reference).await.unwrap();
+    }
+    let refused = w.runs(id(1), &w.system).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    assert_eq!(w.fake.counts().performed, 0);
+    w.clock.advance(DurationMs::from_secs(1));
+    let second = answer(&w.carol, &w.c, message).await;
+    w.through(second).await;
+    done(w.runs(id(1), &w.system).await);
+    assert_eq!(w.fake.counts().performed, 1);
+    w.close().await;
+}
+
+/// A new approver joins and Bob asks again. Opening both questions in the same
+/// clock tick must leave the later question answerable for everyone asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delivery_review_repeated_questions_keep_their_own_recipients() {
+    use rtk_env::{Clock, ManualClock};
+    let frozen = ManualClock::new(common::OffClock::new(-1_800_000).now());
+    let w = with_clock(8900, frozen).await;
+    w.asks_for_payout(id(1), 5).await;
+    let earlier = w.bob_asks(id(1)).await;
+    let (erin, e) = joins(&w, 8910).await;
+    let later = w.bob_asks(id(1)).await;
+    read_to(&erin, w.space, later).await;
+    let expected = only(&[&w.alice, &w.bob, &w.carol, &erin]);
+    assert_eq!(w.told(earlier).await, only(&[&w.alice, &w.bob, &w.carol]));
+    assert_eq!(w.told(later).await, expected);
+    let carol = &w.carol.endpoint;
+    let current = carol.approval_ask(w.at(later).await).await.unwrap();
+    let previous = carol.approval_ask(w.at(earlier).await).await.unwrap();
+    let pending = propose(&w.carol, current).await.unwrap();
+    let same = carol.approval_ask(w.at(later).await).await.unwrap();
+    assert_eq!(propose(&w.carol, same).await.unwrap(), pending);
+    let other = propose(&w.carol, previous).await;
+    assert_eq!(other.as_ref().unwrap_err().outcome(), Outcome::CasConflict);
+    let seq = confirm(&w.carol, &w.c, pending).await;
+    read_to(&erin, w.space, seq).await;
+    w.through(seq).await;
+    let sent = w.said(&w.carol).await;
+    assert_eq!(sent.len(), 2);
+    for (kind, reference, audience) in sent {
+        assert_eq!(
+            audience, expected,
+            "{kind}, pending {pending:?}, other {other:?}"
+        );
+        erin.endpoint.body(reference).await.unwrap();
+    }
+    done(w.runs(id(1), &w.system).await);
+    e.close().await;
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delivery_review_excludes_the_requester_not_the_worker() {
+    let w = world(9100).await;
+    let alice = &w.alice.endpoint;
+    let mut rights: BTreeSet<_> = alice
+        .authority_view(w.space, w.alice.principal)
+        .await
+        .unwrap()
+        .rights
+        .into_iter()
+        .collect();
+    rights.insert(Right::new("approval:sign").unwrap());
+    w.rule(&w.alice, rights, Vec::new()).await;
+    w.asks(
+        id(1),
+        PAYOUT_E2,
+        rtk_codec::to_vec(&5u32).unwrap(),
+        &[&w.carol],
+    )
+    .await;
+    let carol = &w.carol.endpoint;
+    let ask = carol.approval_request(w.space, id(1)).await.unwrap();
+    let sent = carol.request_approval(ask).await.unwrap();
+    let seq = w.c.wait_accepted(sent, WAIT).await.unwrap();
+    w.through(seq).await;
+    let question = w.at(seq).await;
+    let listed = (
+        shown(&w.alice, w.space).await,
+        shown(&w.carol, w.space).await,
+    );
+    let direct = (
+        alice.approval_ask(question).await,
+        carol.approval_ask(question).await,
+    );
+    assert_eq!(
+        listed,
+        (vec![], vec![seq]),
+        "direct access: {:?}",
+        (direct.0.is_ok(), direct.1.is_ok())
+    );
+    assert_eq!(direct.0.unwrap_err().outcome(), Outcome::PolicyDenied);
+    let pending = propose(&w.carol, direct.1.unwrap()).await.unwrap();
+    let signed = confirm(&w.carol, &w.c, pending).await;
+    w.through(signed).await;
+    assert!(shown(&w.carol, w.space).await.is_empty());
+
+    #[cfg(feature = "surface")]
+    {
+        use rtk_api::dto::{ApprovalDecisionRequest, ApprovalDecisionView, RequestRef};
+        let target = RequestRef {
+            space: w.space,
+            request: id(2),
+        };
+        w.asks(
+            target.request,
+            DEPLOY_E2,
+            rtk_codec::to_vec(&6u32).unwrap(),
+            &[&w.carol],
+        )
+        .await;
+        let preview = carol.approval_status(target.clone()).await.unwrap();
+        assert!(preview.approvers.contains(&w.carol.principal));
+        assert!(!preview.approvers.contains(&w.alice.principal));
+        let queued = carol.ask_approval(preview.ask).await.unwrap();
+        let asked = w.c.wait_accepted(queued, WAIT).await.unwrap();
+        w.through(asked).await;
+        let decision = ApprovalDecisionRequest {
+            message: w.at(asked).await,
+            decision: ApprovalDecisionView::Reject,
+        };
+        let refused = alice.decide_approval(decision.clone()).await.unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+        let queued = carol.decide_approval(decision).await.unwrap();
+        w.through(w.c.wait_accepted(queued, WAIT).await.unwrap())
+            .await;
+        let observed = alice.approval_status(target).await.unwrap();
+        assert_eq!(observed.answers.len(), 1);
+        assert_eq!(observed.answers[0].approver, w.carol.principal);
+        assert_eq!(observed.answers[0].decision, ApprovalDecisionView::Reject);
+    }
+    w.close().await;
+}
+
+/// An older sender could sequence the answer alone. Missing evidence leaves the work visible.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delivery_review_answer_without_evidence_is_still_open() {
+    let w = world(9200).await;
+    w.asks_for_payout(id(1), 5).await;
+    let question = w.bob_asks(id(1)).await;
+    let seq = answer(&w.carol, &w.c, w.at(question).await).await;
+    w.through(seq).await;
+    assert!(shown(&w.carol, w.space).await.is_empty());
+    let Payload::Approval(signed) = w
+        .carol
+        .endpoint
+        .body(w.at(seq).await)
+        .await
+        .unwrap()
+        .payload
+    else {
+        panic!("expected answer")
+    };
+    let lost = damage::DamagedBody::taken_out(
+        &w.carol,
+        "ceremony-evidence",
+        signed.digest().unwrap().0.to_vec(),
+    );
+    let open = shown(&w.carol, w.space).await;
+    lost.lift();
+    assert_eq!(open, [question]);
+    assert!(shown(&w.carol, w.space).await.is_empty());
     w.close().await;
 }

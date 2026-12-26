@@ -33,6 +33,8 @@ use crate::request::RequestRecord;
 use crate::space::SpaceRecord;
 use crate::store::{Tx, kind};
 
+/// Proof that must be sequenced before a human answer leaves, by answer outbox ID.
+pub(crate) const REQUIRED_PROOF: &str = "approval-required-proof";
 pub(crate) const CEREMONY_CONTROL: &str = "rtk-sdk.ceremony";
 pub(crate) const REVOKE_CONTROL: &str = "rtk-sdk.approval-revoke";
 /// Who hears a proposed approval once its person confirms it, by the proposal's ID.
@@ -443,7 +445,8 @@ pub(crate) fn decided(
 ) -> Result<bool> {
     let operation = rtk_proto::operation_digest(&request.op, &request.args)?;
     let scope = request.scope.digest()?;
-    for (held, _) in held_for(ctx, record.space, request.request, None, |_| true)? {
+    let schema = ctx.inner.registry.resolve(&request.op).args_schema_id;
+    for (held, evidence) in held_for(ctx, record.space, request.request, None, |_| true)? {
         let approval = &held.approval.statement;
         if held.principal == approver
             && approval.op_digest == operation
@@ -453,7 +456,26 @@ pub(crate) fn decided(
             && crate::receive::message(ctx.tx, record.space, held.message.seq)?
                 .is_some_and(|answer| reaches(&answer.header.statement.audience, asked))
         {
-            return Ok(true);
+            // An older sender could deliver an answer alone. A rejection also
+            // completes the question, so check the ceremony independently of a grant.
+            let Some(evidence) = evidence else { continue };
+            let Some(person) = facts::load(ctx.tx, approver)? else {
+                continue;
+            };
+            let Ok(devices) = person.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)
+            else {
+                continue;
+            };
+            if ceremony_matches(
+                &evidence,
+                &held.approval,
+                &devices,
+                &schema,
+                &request.args,
+                ctx.now,
+            )? {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
