@@ -1951,6 +1951,11 @@ where
         let mut txn = self.begin(lease).await?;
         let state = self.sync(&mut txn).await?;
         self.member(&caller)?;
+        // Ordinary messages can be acknowledged under the deployment's
+        // weaker label. An explicit E1 demand or ledger reservation cannot.
+        if header.effect_class == Some(EffectClass::E1) || header.budget_claim.is_some() {
+            txn.require_e1().await?;
+        }
         let key = SendKey {
             sender_device: caller.device,
             space: self.space,
@@ -2219,6 +2224,7 @@ where
         let shared = self.shared.clone();
         let now = self.now();
         let mut tx = self.begin(lease).await?;
+        tx.require_e1().await?;
         let mut state = self.sync(&mut tx).await?;
         let before_state = encode(&state)?;
         let before_ledger = tx
@@ -2557,6 +2563,20 @@ where
             .is_ok();
         let max_hops = self.policy.max_hops.min(self.shared.limits.max_hops);
         validate_header_ancestry(header, parent, root_authorized, max_hops)?;
+        // §19 restore must also find requests first claimed *after* the backup.
+        // Generation zero records eligibility only. The coordinator allocates from one.
+        if let Some(effect_class @ (EffectClass::E2 | EffectClass::E3)) = header.effect_class {
+            txn.put_claim(SeqClaim {
+                request: header.request_id,
+                generation: Generation(0),
+                executor: caller.device,
+                executor_key: caller.key,
+                effect_class,
+                claimable_at: now,
+                closed_at: None,
+            })
+            .await?;
+        }
         let record = RequestRecord {
             digest: header.ancestry_digest,
             hop_count: header.hop_count,
@@ -2646,6 +2666,9 @@ where
         else {
             return Err(BrokerError::not_found());
         };
+        if request_record.effect_class == Some(EffectClass::E1) {
+            txn.require_e1().await?;
+        }
         let mut record: ClaimRecord =
             match txn.get(StateTable::Registers, claim_key(request)).await? {
                 Some(bytes) => decode(&bytes)?,
@@ -2753,6 +2776,25 @@ where
         txn.put(StateTable::Registers, claim_key(request), encode(&record)?)
             .await?;
         let effect_class = request_record.effect_class.unwrap_or(EffectClass::E1);
+        // Journal appends take this same fence. A strictly later witnessed
+        // position proves the request was already closed. Without an observation
+        // leave it uncertain rather than making closure depend on journal uptime.
+        if closed
+            && effect_class != EffectClass::E1
+            && let Ok(head) = self
+                .shared
+                .journals
+                .evidence
+                .head(Scope::Space(self.space))
+                .await
+        {
+            txn.put(
+                StateTable::Registers,
+                rtk_store::closed_after_id(request),
+                head.position.to_be_bytes().to_vec(),
+            )
+            .await?;
+        }
         let executor = record.claim.map_or(caller.device, |claim| claim.holder);
         let executor_key = self
             .roster
@@ -2760,6 +2802,13 @@ where
             .get(&executor)
             .map_or(caller.key, RosterEntry::key);
         let previous = txn.get_claim(request).await?;
+        // A decline or cancellation before any lease leaves the original identity intact.
+        let (executor, executor_key) = match &previous {
+            Some(old) if record.last_generation == Generation(0) => {
+                (old.executor, old.executor_key)
+            }
+            _ => (executor, executor_key),
+        };
         txn.put_claim(SeqClaim {
             request,
             generation: record.last_generation,

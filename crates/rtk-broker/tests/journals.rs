@@ -406,7 +406,7 @@ async fn broken_authority_chain(env: Env) {
 /// An execution-evidence journal that lost its tail cannot be shown complete (§19 steps 3 and 4,
 /// AT-RST-6): the broker starts fail-closed like for the authority journal, and every open
 /// E2/E3 request is marked `outcome-unknown: evidence-gap` in the restore report (and no E1
-/// request); attempts and sends are refused `journal-unavailable`, cursor reads are served.
+/// request). Attempts and sends are refused with the evidence gap, cursor reads are served.
 async fn evidence_gap(env: Env) {
     let broker = env.start(Start::default()).await;
     let alice_id = env.org.identity();
@@ -414,6 +414,23 @@ async fn evidence_gap(env: Env) {
     let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
     let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
     let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+    let closed = request_and_claim(&mut bob, space, EffectClass::E3).await;
+    let done = Spec::claim(closed, rtk_proto::StateChange::Complete, Generation(1));
+    open_or_refusal::<rtk_proto::SendAccepted>(
+        &bob.call(&message(&bob_id, space, 1, &done, b"done")).await,
+    )
+    .unwrap();
+    let open = Spec::request(EffectClass::E3);
+    open_or_refusal::<rtk_proto::SendAccepted>(
+        &bob.call(&message(&bob_id, space, 1, &open, b"open")).await,
+    )
+    .unwrap();
+    // An entry after the first closure establishes its order. A witness
+    // signs that head only after another request has closed.
+    let before = request_and_claim(&mut bob, space, EffectClass::E3).await;
+    let first = attempt(&bob_id, space, before, Generation(1), EffectClass::E3);
+    open_or_refusal::<AttemptAck>(&bob.call(&first).await).unwrap();
+    let head = env.journal_head(Db::Evidence, Scope::Space(space)).await;
     let attempted = request_and_claim(&mut bob, space, EffectClass::E3).await;
     let reply = bob
         .call(&attempt(
@@ -425,7 +442,15 @@ async fn evidence_gap(env: Env) {
         ))
         .await;
     let ack: AttemptAck = open_or_refusal(&reply).unwrap();
-    assert_eq!(ack.position, 1, "acknowledged once durable in the journal");
+    assert_eq!(ack.position, 2, "acknowledged once durable in the journal");
+    let late = Spec::claim(attempted, rtk_proto::StateChange::Complete, Generation(1));
+    open_or_refusal::<rtk_proto::SendAccepted>(
+        &bob.call(&message(&bob_id, space, 1, &late, b"late")).await,
+    )
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let mut anchors = witnessed(&[head], &log_key(7));
+    anchors.evidence = std::mem::take(&mut anchors.authority);
     let claimed = request_and_claim(&mut bob, space, EffectClass::E2).await;
     let e1 = request_and_claim(&mut bob, space, EffectClass::E1).await;
     alice.close().await;
@@ -435,13 +460,18 @@ async fn evidence_gap(env: Env) {
     let removed = env
         .execute(
             Db::Evidence,
-            "DELETE FROM journal_entries WHERE scope = $1",
+            "DELETE FROM journal_entries WHERE scope = $1 AND position = 2",
             &[scope_bytes(Scope::Space(space))],
         )
         .await;
     assert_eq!(removed, 1, "the evidence journal lost its tail");
 
-    let broker = env.start(Start::default()).await;
+    let broker = env
+        .start(Start {
+            witnessed: Some(anchors),
+            ..Start::default()
+        })
+        .await;
     assert_eq!(broker.mode, ServingMode::FailClosed);
     let gap = Outcome::OutcomeUnknown {
         reason: Some(UnknownReason::EvidenceGap),
@@ -458,7 +488,7 @@ async fn evidence_gap(env: Env) {
         })
         .collect();
     marked.sort();
-    let mut expected = vec![attempted, claimed];
+    let mut expected = vec![before, attempted, claimed, open.request];
     expected.sort();
     assert_eq!(marked, expected, "every open E2/E3 request, and no E1 one");
     assert!(!marked.contains(&e1));

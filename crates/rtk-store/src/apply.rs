@@ -27,6 +27,12 @@ pub type ApplyFuture<'a> = Pin<Box<dyn Future<Output = StoreResult<()>> + Send +
 
 /// Cancelling an in-flight operation invalidates this transaction.
 pub trait ApplyTxn: Send {
+    /// Verify the primary again when a new E1 settlement reacquires the fence
+    /// for approval consumption. Replaying committed evidence never invokes this.
+    fn require_e1(&mut self) -> impl Future<Output = StoreResult<()>> + Send {
+        async { Ok(()) }
+    }
+
     /// Reads this space's recorded claims after acquiring its fence.
     fn claims(&mut self) -> impl Future<Output = StoreResult<Vec<crate::SeqClaim>>> + Send;
     /// Reads and writes the actual sequenced domain tables in the same apply transaction.
@@ -445,7 +451,7 @@ async fn verify_evidence<T: ApplyTxn>(
         if matches!(event, EvidenceEvent::Attempt(_)) && claim.closed_at.is_some() {
             return Err(StoreError::Fenced);
         }
-        if claim.generation != generation || claim.executor != executor {
+        if generation.0 == 0 || claim.generation != generation || claim.executor != executor {
             return Err(StoreError::Fenced);
         }
         // §10.2: an external contract may downgrade a registered E2 operation to E3. It cannot

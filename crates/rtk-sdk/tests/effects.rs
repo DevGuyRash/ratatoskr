@@ -4355,6 +4355,30 @@ async fn a_clock_set_back_hides_no_second_unknown() {
         .set(Timestamp::from_millis(first.time.as_millis() - 1));
     let second = attempt().await;
     assert!(second.time < first.time && second.attempt_id != first.attempt_id);
+    // Carol has only sealed copies. She must see the second attempt even
+    // without the journal positions Alice can read.
+    let carol = EffectRunner::new(t.carol.endpoint.clone());
+    eventually(&t.carol.endpoint, || async {
+        carol.known_attempts(t.space, request).await.unwrap().len() == 2
+    })
+    .await;
+    t.clock.advance(DurationMs::from_mins(11));
+    for member in [&t.alice, &t.bob, &t.carol] {
+        member.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+    }
+    let sealed = t
+        .carol
+        .endpoint
+        .unknown_effects(Some(t.space))
+        .await
+        .unwrap();
+    assert!(
+        sealed
+            .effects
+            .iter()
+            .any(|entry| entry.attempt == Some(second.attempt_id)),
+        "{sealed:?}"
+    );
     t.a.synchronize_evidence(t.space).await.unwrap();
     let inbox = t.alice.endpoint.unknown_effects(None).await.unwrap();
     assert_eq!(
@@ -4364,6 +4388,39 @@ async fn a_clock_set_back_hides_no_second_unknown() {
             .map(|effect| effect.attempt)
             .collect::<Vec<_>>(),
         [Some(second.attempt_id)]
+    );
+    // The longer replacement retains the latest attempt but drops the
+    // earlier one. A token alone cannot settle this history.
+    unknown_effect(&t, 31).await;
+    unknown_effect(&t, 32).await;
+    t.broker
+        .omit(t.space, |_, id| id == Some(first.attempt_id))
+        .await;
+    t.a.synchronize_evidence(t.space).await.unwrap();
+    let inbox = t
+        .alice
+        .endpoint
+        .unknown_effects(Some(t.space))
+        .await
+        .unwrap();
+    assert!(
+        inbox
+            .effects
+            .iter()
+            .any(|row| row.attempt == Some(second.attempt_id) && row.evidence_gap)
+    );
+    let by_token = EffectRunner::new(t.alice.endpoint.clone())
+        .reconcile(
+            &t.a,
+            t.space,
+            request,
+            Resolution::ConfirmedNotDone,
+            String::new(),
+        )
+        .await;
+    assert!(
+        matches!(by_token, Err(SdkError::CeremonyRequired(_))),
+        "{by_token:?}"
     );
     t.a.close().await;
     t.b.close().await;

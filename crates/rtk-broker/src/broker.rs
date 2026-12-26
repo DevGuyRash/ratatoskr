@@ -326,6 +326,8 @@ where
 
     /// Repair and check the journals, then serve.
     pub async fn start(mut self) -> BrokerResult<Broker<P, J>> {
+        let durability = self.primary.primary_durability().await?;
+        log_durability(durability);
         if let Some(configuration) = &self.witnessing {
             match std::fs::read(&configuration.retained_heads) {
                 Ok(bytes) => {
@@ -649,6 +651,31 @@ where
                 .tracker
                 .spawn(sessions.clone().watch_authority(shared.clone()));
         }
+        if durability != rtk_store::Durability::Local {
+            // Announce idle topology changes too. Admission, status and signed
+            // offers read the store directly, never this monitor's last sample.
+            let primary = shared.journals.primary.clone();
+            let cancel = shared.cancel.clone();
+            shared.tracker.spawn(async move {
+                let mut last = Some(durability);
+                loop {
+                    let observed = tokio::select! {
+                        () = cancel.cancelled() => return,
+                        result = async {
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                            primary.primary_durability().await
+                        } => result.ok(),
+                    };
+                    if last != observed {
+                        match observed {
+                            Some(current) => log_durability(current),
+                            None => tracing::warn!("primary durability unknown"),
+                        }
+                        last = observed;
+                    }
+                }
+            });
+        }
         shared.tracker.spawn(serve(server, listener));
         let federation_addr = match peer_listener {
             Some((peer_listener, addr)) => {
@@ -665,6 +692,14 @@ where
             federation_addr,
             report,
         })
+    }
+}
+
+fn log_durability(durability: rtk_store::Durability) {
+    if durability.supports_e1() {
+        tracing::info!(e1 = true, "{}", durability.label());
+    } else {
+        tracing::warn!(e1 = false, "{}", durability.label());
     }
 }
 
@@ -883,6 +918,11 @@ where
     /// What the startup repair and restore check found (the restore report, §19).
     pub fn restore_report(&self) -> &RestoreReport {
         &self.report
+    }
+
+    /// Current primary durability. Independent journal qualification is separate.
+    pub async fn primary_durability(&self) -> BrokerResult<rtk_store::Durability> {
+        Ok(self.shared.journals.primary.primary_durability().await?)
     }
 
     /// The serving mode.

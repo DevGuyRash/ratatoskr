@@ -13,7 +13,7 @@ use crate::{
     wire::{self, PingHook, PingHookAction, PingHookStatus},
 };
 use rtk_crypto::OsRng;
-use rtk_proto::{DedupKey, RegistrationKind};
+use rtk_proto::{DedupKey, RegistrationKind, Scope};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{
     Generation, HasOutcome, Kind as MessageKind, Outcome, PrincipalId, RegistrationId, Seq,
@@ -80,7 +80,111 @@ struct Ping {
     due: Timestamp,
 }
 
+/// §10.6 has no member request or lease for a ping. The broker signs for
+/// itself under the sequencer fence. No sink address, payload or response is
+/// copied to the evidence stream that members synchronize.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Evidence {
+    pub space: SpaceId,
+    pub registration: RegistrationId,
+    event: EventId,
+    through: Seq,
+    pub generation: Generation,
+    commitment: [u8; 32],
+    possible_duplicates: u64,
+    at: Timestamp,
+    status: Status,
+    executor: rtk_crypto::VerifyingKey,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Status {
+    Started,
+    Delivered,
+    Unknown,
+}
+
+impl rtk_proto::Statement for Evidence {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.broker.ping-evidence/1",
+            rtk_crypto::KeyClass::Broker,
+        )
+    }
+}
+
+impl Evidence {
+    pub(crate) fn dedup(&self) -> BrokerResult<DedupKey> {
+        Ok(wire::state_key(
+            "ping-evidence",
+            &wire::encode(&(
+                self.registration,
+                &self.event,
+                self.possible_duplicates,
+                self.status == Status::Started,
+            ))?,
+        ))
+    }
+
+    pub(crate) fn from_entry(entry: &rtk_proto::JournalEntry) -> BrokerResult<Option<Self>> {
+        let Ok(signed) = wire::decode::<rtk_proto::Signed<Self>>(entry.body()) else {
+            return Ok(None);
+        };
+        let record = signed.verify(&signed.statement.executor)?;
+        if entry.scope() != Scope::Space(record.space)
+            || entry.dedup_key() != record.dedup()?
+            || entry.generation() != record.generation
+        {
+            return Err(BrokerError::refused(Outcome::Malformed));
+        }
+        Ok(Some(signed.statement))
+    }
+}
+
+pub(crate) fn report_key(id: RegistrationId) -> DedupKey {
+    wire::state_key("ping-report", id.as_bytes())
+}
+
 impl Hook {
+    fn delivered(&mut self, evidence: &Evidence, broker: rtk_types::BrokerId, key: &rtk_crypto::SigningKey) -> BrokerResult<()> {
+        rtk_env::failpoint!("broker.after_ping_evidence")
+            .map_err(|_| BrokerError::refused(Outcome::OutcomeUnknown { reason: None }))?;
+        let receipt = rtk_proto::Receipt::new(
+            rtk_proto::ReceiptKind::WebhookDelivered,
+            rtk_proto::ReceiptSubject::Ping {
+                registration: evidence.registration,
+                event: evidence.event.as_str().to_owned(),
+            },
+            rtk_proto::Issuer::Broker(broker),
+            evidence.at,
+        )?;
+        self.last_delivery = Some(rtk_proto::Signed::sign(receipt, key)?);
+        self.cursor = evidence.through;
+        self.pending = None;
+        Ok(())
+    }
+
+
+    fn dead_letter(
+        &mut self,
+        registration: RegistrationId,
+        event: &FrozenEvent,
+        at: Timestamp,
+        possible_duplicates: u64,
+        through: Seq,
+    ) {
+        self.dead.push(DeadLettered {
+            registration,
+            event: event.id().clone(),
+            at,
+            possible_duplicates,
+        });
+        self.dead
+            .drain(..self.dead.len().saturating_sub(DEAD_LETTERS));
+        self.cursor = through;
+        self.pending = None;
+    }
+
     async fn save<P, J>(
         &self,
         shared: &Arc<Shared<P, J>>,
@@ -558,8 +662,26 @@ where
     let Some(pending) = hook.pending.as_mut().filter(|ping| ping.due <= now) else {
         return Ok(true);
     };
-    // Everything it was about has burned: retrying it would only tell the sink of that.
     let through = pending.through;
+    let event = FrozenEvent::restore(&pending.event, pending.digest).map_err(mapped)?;
+    let scope = Scope::Space(space);
+    let previous = shared
+        .journals
+        .primary
+        .state(rtk_store::JournalKind::Evidence, scope, report_key(id))
+        .await?
+        .as_deref()
+        .map(wire::decode::<Evidence>)
+        .transpose()?;
+    if let Some(prior) = &previous
+        && prior.status == Status::Delivered && prior.through >= through
+    {
+        // Recover the receipt even if the activity has since burned.
+        hook.delivered(prior, shared.broker_id(), shared.keys.signing())?;
+        hook.save(shared, Some(stored), false).await?;
+        return Ok(true);
+    }
+    // Everything it was about has burned: retrying it would only tell the sink of that.
     if pending.failures > 0
         && activity(shared, space, hook.cursor, Some(through))
             .await?
@@ -571,29 +693,80 @@ where
         hook.save(shared, Some(stored), false).await?;
         return Ok(true);
     }
-    let event = FrozenEvent::restore(&pending.event, pending.digest).map_err(mapped)?;
+    let duplicates = previous
+        .filter(|prior| &prior.event == event.id())
+        .map_or(u64::from(pending.failures), |prior| {
+            prior.possible_duplicates.saturating_add(1)
+        });
+    let created = pending.created;
+    if now >= created.saturating_add(defaults::RETRY_HORIZON) {
+        hook.dead_letter(id, &event, now, duplicates.saturating_sub(1), through);
+        hook.save(shared, Some(stored), false).await?;
+        return Ok(true);
+    }
+    // A recovered pending ping may be the first write since startup. Acquire
+    // through the space actor, just like the initial freeze.
+    if shared.leases.held(scope).is_none() {
+        stored = hook.save(shared, Some(stored), false).await?;
+    }
+    let lease = shared
+        .leases
+        .held(scope)
+        .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?;
+    let effect =
+        rtk_types::EffectId::from_bytes(rtk_crypto::sha256(event.id().as_str().as_bytes()));
+    let mut evidence = Evidence {
+        space,
+        registration: id,
+        event: event.id().clone(),
+        through,
+        generation: lease.generation,
+        commitment: rtk_crypto::args_commitment(
+            &shared.keys.ping_effect_key()?,
+            "webhook.ping",
+            &(event.id(), event.digest()),
+            &hook.registration.config().sink_url,
+            &effect,
+        )?,
+        possible_duplicates: duplicates,
+        at: shared.now(),
+        status: Status::Started,
+        executor: shared.keys.verifying_key(),
+    };
+    let sign = async |record: Evidence| {
+        let key = shared.keys.signing().clone();
+        let signed = shared
+            .journals
+            .compute()
+            .submit(move || rtk_proto::Signed::sign(record, &key))?
+            .await??;
+        Ok::<_, BrokerError>(signed)
+    };
+    shared
+        .journals
+        .commit_ping(lease, sign(evidence.clone()).await?, Some(stored.clone()))
+        .await?;
     let status = send(shared, &hook, &event).await;
     let now = shared.now();
+    let delivered = status
+        .as_ref()
+        .is_ok_and(|status| (200..300).contains(status));
+    evidence.at = now;
+    evidence.status = if delivered {
+        Status::Delivered
+    } else {
+        Status::Unknown
+    };
+    shared
+        .journals
+        .commit_ping(lease, sign(evidence.clone()).await?, None)
+        .await?;
     let Some(pending) = hook.pending.as_mut() else {
         return Ok(true);
     };
-    if status
-        .as_ref()
-        .is_ok_and(|status| (200..300).contains(status))
-    {
-        // §7.10: broker-observed. A 2xx says the sink took it, and nothing follows from that.
-        let receipt = rtk_proto::Receipt::new(
-            rtk_proto::ReceiptKind::WebhookDelivered,
-            rtk_proto::ReceiptSubject::Ping {
-                registration: id,
-                event: event.id().as_str().to_owned(),
-            },
-            rtk_proto::Issuer::Broker(shared.broker_id()),
-            now,
-        )?;
-        hook.last_delivery = Some(rtk_proto::Signed::sign(receipt, shared.keys.signing())?);
-        hook.cursor = through;
-        hook.pending = None;
+    if delivered {
+        tracing::info!(registration = %id, possible_duplicates = duplicates, "webhook-delivered");
+        hook.delivered(&evidence, shared.broker_id(), shared.keys.signing())?;
     } else {
         pending.failures = pending.failures.saturating_add(1);
         match rtk_delivery::retry_after(
@@ -607,16 +780,7 @@ where
         {
             rtk_delivery::RetryDecision::RetryAt(at) => pending.due = at,
             _ => {
-                hook.dead.push(DeadLettered {
-                    registration: id,
-                    event: event.id().clone(),
-                    at: now,
-                    possible_duplicates: u64::from(pending.failures.saturating_sub(1)),
-                });
-                let excess = hook.dead.len().saturating_sub(DEAD_LETTERS);
-                hook.dead.drain(..excess);
-                hook.cursor = through;
-                hook.pending = None;
+                hook.dead_letter(id, &event, now, duplicates, through);
             }
         }
     }
