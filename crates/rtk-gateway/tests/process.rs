@@ -1171,7 +1171,7 @@ async fn scenario(mut env: Env) {
     // Verify the displaced snapshots were actually reclaimed.
     {
         let database = rusqlite::Connection::open(state.path().join("gateway.db")).unwrap();
-        let retained: usize = database
+        let retained: i64 = database
             .query_row(
                 "SELECT count(*) FROM inbox_checkpoints WHERE principal=?1",
                 [bearer_principal.as_bytes()],
