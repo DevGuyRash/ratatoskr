@@ -176,7 +176,12 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     assert!(said.contains("private credentials file"), "{said}");
     assert!(!said.contains(&store.secret));
     store.readable_by(0o600);
+    let missing = Server::init(&machine, port, "example.org", &journals[..2]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("--backup-retention-days"));
     let mut old = Server::set_up_with(machine, port, "example.org", &journals);
+    let config = std::fs::read_to_string(old.directory.join("broker/broker.toml")).unwrap();
+    assert!(config.contains("backup_retention_days = 21"));
     let witnesses = watched(&mut old);
     let running = old.run();
 
