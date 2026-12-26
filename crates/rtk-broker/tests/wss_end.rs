@@ -4,7 +4,9 @@
 mod common;
 
 use common::*;
+use rtk_broker::wire::{SpaceCreate, SpaceCreated};
 use rtk_proto::SendAccepted;
+use rtk_store::{PrimaryStore, SequencerLease};
 use std::sync::{Arc, Mutex, mpsc};
 use tokio::sync::oneshot;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
@@ -13,7 +15,7 @@ use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 struct Pause {
     point: &'static str,
     entered: oneshot::Sender<()>,
-    release: mpsc::Receiver<()>,
+    release: Option<mpsc::Receiver<()>>,
 }
 
 #[derive(Clone, Default)]
@@ -33,10 +35,32 @@ impl<S: tracing::Subscriber> Layer<S> for Gates {
         }
         let pause = self.pause.lock().unwrap().take_if(|p| p.point == name);
         if let Some(pause) = pause {
-            tokio::task::block_in_place(|| {
-                pause.entered.send(()).unwrap();
-                pause.release.recv_timeout(WAIT).unwrap();
-            });
+            pause.entered.send(()).unwrap();
+            if let Some(release) = pause.release {
+                tokio::task::block_in_place(|| release.recv_timeout(WAIT).unwrap());
+            }
+        }
+    }
+}
+
+// A separate transaction owns the fence before the send even leaves the client.
+async fn hold_fence(env: &Env, broker: &TestBroker, made: &SpaceCreated) -> Box<dyn Send> {
+    let lease = SequencerLease {
+        generation: made.generation,
+        holder: broker.id,
+    };
+    let db = Stores::main(env).primary;
+    match env.backend {
+        Backend::Sqlite => {
+            let primary = rtk_store::SqlitePrimaryStore::open(env.path(&db)).unwrap();
+            Box::new(primary.sequenced(made.space, lease).await.unwrap())
+        }
+        Backend::Postgres => {
+            let pg = env.pg.as_ref().unwrap();
+            let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&db, 4))
+                .await
+                .unwrap();
+            Box::new(primary.sequenced(made.space, lease).await.unwrap())
         }
     }
 }
@@ -52,12 +76,24 @@ async fn transport_loss_cancels_only_sends_not_yet_admitted() {
         };
         let broker = env.start(Start::default()).await;
         for (point, admitted) in [
+            ("broker.send_fence", false),
             ("broker.checking_send_session", false),
             ("broker.send_admitted", true),
         ] {
             let id = env.org.identity();
             let mut client = Client::connect(broker.addr, &env.ca, &id).await;
-            let space = create_space(&mut client).await;
+            let space = rtk_types::SpaceId::from_bytes(random16());
+            let create = SpaceCreate {
+                space,
+                epoch: 0,
+                policy: rtk_broker::SpacePolicy::new_private(id.principal),
+            };
+            let made = open_or_refusal::<SpaceCreated>(&client.call(&create).await).unwrap();
+            let held = if point == "broker.send_fence" {
+                Some(hold_fence(&env, &broker, &made).await)
+            } else {
+                None
+            };
             let send = message(&id, space, 0, &Spec::text(), b"once");
             let frame = client.frame(&send);
             let (entered, waiting) = oneshot::channel();
@@ -65,7 +101,7 @@ async fn transport_loss_cancels_only_sends_not_yet_admitted() {
             *gates.pause.lock().unwrap() = Some(Pause {
                 point,
                 entered,
-                release,
+                release: held.is_none().then_some(release),
             });
             client.send_frames(vec![frame]).await;
             tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
@@ -77,7 +113,11 @@ async fn transport_loss_cancels_only_sends_not_yet_admitted() {
                 .await
                 .unwrap()
                 .unwrap();
-            proceed.send(()).unwrap();
+            if let Some(fence) = held {
+                drop(fence);
+            } else {
+                proceed.send(()).unwrap();
+            }
 
             // The subscription queues behind the original at this actor.
             let mut next = Client::connect(broker.addr, &env.ca, &id).await;

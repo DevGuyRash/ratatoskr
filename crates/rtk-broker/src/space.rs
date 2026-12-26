@@ -2365,6 +2365,7 @@ where
         let mut retry = false;
         let (txn, state, prior, now) = loop {
             let session = self.command_session.clone();
+            tracing::trace!(name: "broker.send_fence", space = %self.space);
             let mut tx = self.begin(lease).await?;
             let state = self.sync(&mut tx).await?;
             self.member(caller)?;
