@@ -20,6 +20,7 @@ on_both! {
     editors_cannot_extend_a_projected_right => editor;
     publication_rechecks_an_already_closed_request => resume_request;
     deletions_wait_for_the_sealed_hold_across_role_publication => hold;
+    held_joined_wake_resumes_as_header_then_progresses => held_join;
     a_raise_without_publication_still_expires_and_withholds => abandoned;
     expired_authority_cannot_burn_or_close => ends;
     a_clock_step_back_does_not_predate_the_message => rollback;
@@ -606,6 +607,71 @@ async fn hold(env: Env) {
         Outcome::BurnConflictsRetentionFloor
     );
     assert_eq!(burned(&mut owner, &broker.key, target).await, None);
+    owner.close().await;
+    broker.stop().await;
+}
+
+// PRD §8.3 and §11.5. First prove the stored row carries a joined wake.
+// A trigger during the floor must still allow the cursor to move past it.
+async fn held_join(env: Env) {
+    use rtk_types::WakeLevel;
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let id = env.org.identity();
+    let reader = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    add_members(&mut owner, space, 0, &[&reader]).await;
+    let wake = || Spec::text().wake(WakeLevel::Urgent, [reader.principal]);
+    let first = post(&mut owner, space, 1, &wake(), |_| {}).await.unwrap();
+    let second = post(&mut owner, space, 1, &wake(), |header| {
+        burns_on(
+            header,
+            BurnTrigger::AfterDuration {
+                after: DurationMs::from_secs(5),
+            },
+        )
+    })
+    .await
+    .unwrap();
+    let mut change = close_statement();
+    change.claim = Some((
+        StateChange::RaiseRetentionFloor(DurationMs::from_secs(10)),
+        Generation(0),
+    ));
+    let marker = post(&mut owner, space, 1, &change, |_| {}).await.unwrap();
+    let extra = [rtk_types::capabilities::WAKE_JOIN.parse().unwrap()];
+    let mut client = Client::connect_offering(broker.addr, &env.ca, &reader, &extra).await;
+    let after = sequenced(&first).0.seq;
+    let read = rtk_proto::CursorRead {
+        space,
+        after,
+        max: 1,
+    };
+    let proof: rtk_proto::JoinedDelivery = client.call(&read).await.open().unwrap();
+    assert_eq!(
+        proof.join.verify(&broker.key).unwrap().message,
+        sequenced(&second).0
+    );
+    clock.advance(DurationMs::from_secs(8));
+    resume(&mut client, space, after.0).await;
+    let hidden: rtk_proto::Deliver = client.next(WAIT).await.unwrap().open().unwrap();
+    assert_eq!(
+        hidden.annotation.statement.message_ref(),
+        sequenced(&second).0
+    );
+    assert!(hidden.mls.is_empty());
+    let next: rtk_proto::Deliver = client.next(WAIT).await.unwrap().open().unwrap();
+    assert_eq!(
+        next.annotation.statement.message_ref(),
+        sequenced(&marker).0
+    );
+    client.close().await;
     owner.close().await;
     broker.stop().await;
 }

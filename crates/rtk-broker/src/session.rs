@@ -1592,7 +1592,11 @@ impl Outbox {
                         // A frame may already be queued when its trigger fires under a hold.
                         // Keep the authenticated position, never the held ciphertext.
                         let ready = &mut self.ready[index];
-                        let mut delivery = ready.frame.open::<rtk_proto::Deliver>()?;
+                        let mut delivery = if ready.frame.is::<rtk_proto::JoinedDelivery>() {
+                            ready.frame.open::<rtk_proto::JoinedDelivery>()?.delivery
+                        } else {
+                            ready.frame.open::<rtk_proto::Deliver>()?
+                        };
                         delivery.mls.clear();
                         ready.frame = Frame::wrap(ready.frame.corr, &delivery)?;
                     }
