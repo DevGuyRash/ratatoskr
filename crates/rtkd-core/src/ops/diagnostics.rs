@@ -157,9 +157,8 @@ async fn evaluate_preflight(
     input: rtk_api::dto::PreflightRequest,
     context: &DispatchContext,
 ) -> Result<Value> {
-    let endpoint = context.endpoint()?;
     if matches!(input.action, rtk_api::dto::PreflightAction::Send(_)) {
-        preflight_endpoint(operation, input, endpoint.endpoint()).await
+        preflight_endpoint(operation, input, context).await
     } else {
         preflight_other(operation, input, context).await
     }
@@ -169,7 +168,7 @@ async fn evaluate_preflight(
 async fn preflight_endpoint(
     operation: OperationId,
     input: rtk_api::dto::PreflightRequest,
-    endpoint: &rtk_sdk::Endpoint,
+    context: &DispatchContext,
 ) -> Result<Value> {
     if operation != OperationId::Preflight {
         return Err(Error::malformed("preflight operation"));
@@ -178,33 +177,38 @@ async fn preflight_endpoint(
     let rtk_api::dto::PreflightAction::Send(send) = input.action else {
         return unavailable(operation, "preflight action mismatch");
     };
-    let (preview, evaluated) = endpoint
-        .preview_message(
-            rtk_sdk::SendPreviewInput {
-                attachment_deadlines: send
-                    .attachments
-                    .iter()
-                    .filter_map(|a| a.expires_at)
-                    .collect(),
-                space: send.space,
-                thread: send.thread,
-                wake: send.wake,
-                wake_targets: send.wake_targets.into_iter().collect(),
-                burn: send.burn.map(|burn| rtk_proto::HeaderBurnClass {
-                    triggers: rtk_types::BurnClass::new(burn.triggers),
-                    hide_until_floor: burn.hide_until_floor,
-                }),
-                reply_to: send.reply_to,
-                quote: send.quote.map(super::message::quote).transpose()?,
-            },
-            send.text,
-            super::message::mentions(send.mentions, send.role_mentions),
-            send.automatic,
-            send.retention,
+    let runtime = context.endpoint()?;
+    let draft = super::message::draft(context, &runtime, send, true).await?;
+    let copying = !draft.copies.is_empty();
+    let Some((preview, evaluated)) = runtime
+        .endpoint()
+        .preview_submission(
+            draft.compose,
+            draft.copies,
+            super::message::MAX_ATTACHMENT_BYTES,
+            draft.deadlines,
+            draft.idempotency_key,
+            draft.intent,
         )
         .await
-        .map_err(domain)?;
+        .map_err(domain)?
+    else {
+        return crate::api::reported(
+            operation,
+            Outcome::Unknown,
+            None,
+            Some("this retry reuses an existing submission whose final delivery is unknown"),
+        );
+    };
     let mut result = evaluated_preflight(&evaluated.report)?;
+    if draft.has_attachments {
+        result.unknown.push("attachment transfer".into());
+    }
+    if copying {
+        result
+            .unknown
+            .push("stored attachment remote view authorization".into());
+    }
     result.ceremony_required |= preview.ceremony_required;
     result.burn_conflicts = preview.burn_conflicts;
     result.destinations.extend(preview.destinations);
