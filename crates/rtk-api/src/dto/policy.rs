@@ -131,6 +131,9 @@ pub struct SubscriptionRequest {
 pub struct ReputationInput {
     #[schemars(with = "Via<PrincipalId>")]
     pub subject: PrincipalId,
+    /// Who observed it. Only observations that reached this endpoint are represented.
+    #[schemars(with = "Via<PrincipalId>")]
+    pub observer_principal: PrincipalId,
     /// The device whose endpoint observed it.
     #[schemars(with = "Via<DeviceId>")]
     pub observer: DeviceId,
@@ -143,6 +146,8 @@ pub struct ReputationInput {
     pub weight_permille: u16,
     /// Without its evidence a signal counts only as its observer's word.
     pub evidence_available: bool,
+    /// The observer reports an answer. Only its intended readers get the response reference.
+    pub answered: bool,
     #[schemars(with = "Option<Via<MessageRef>>")]
     pub response: Option<MessageRef>,
 }

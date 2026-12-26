@@ -1159,9 +1159,9 @@
   },
   "reputation.inspect": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
-    "request": "d43179496cfe4149afedfdb3a4b4dcb10858e56ec4fae1f526de49091e0cdfa2",
-    "response": "b664041534228d3a98ebf5d52df69963dba81dd2e487e902dbdf74ee2b78db7e",
-    "schema": "cli.json.reputation.inspect/3"
+    "request": "faf1af8db41f77293e30e78fec523ad49ebac548a4405cc2cffd2b083f1a9f41",
+    "response": "24ed2a7258acf645e9d1981b5437e33f703d7dcff8c9d6c7cbba92fcc46239d5",
+    "schema": "cli.json.reputation.inspect/4"
   },
   "reputation.respond": {
     "outcomes": "261c9583f22845ccc432d4ef9e3c407104c84a74cff93f6f18b234a55f305fcf",

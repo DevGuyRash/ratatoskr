@@ -9487,6 +9487,8 @@
       "result": {
         "items": [
           {
+            "answered": true,
+            "observer_principal": "principal:baaaaaaaaaaaaaaaaaaaaaaaaa",
             "evidence": {
               "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
               "seq": 7,
@@ -9509,7 +9511,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.reputation.inspect/3"
+    "schema": "cli.json.reputation.inspect/4"
   },
   "reputation.respond": {
     "operation": "reputation.respond",
