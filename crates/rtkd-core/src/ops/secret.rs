@@ -17,7 +17,7 @@ use rtk_types::{EffectClass, Generation, LineageId, MraClass, SecretHandleId, Us
 use std::{collections::BTreeMap, io::Write, path::Path};
 
 mod creation;
-mod recipients;
+pub(crate) mod recipients;
 mod relay;
 pub(crate) use creation::finish_exchange;
 pub(crate) use creation::origin as creation_origin;

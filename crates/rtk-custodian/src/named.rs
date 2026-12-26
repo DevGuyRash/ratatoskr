@@ -83,7 +83,7 @@ impl Custodian {
     }
 
     /// The device `evidence` names for `principal`, checked against what root pinned.
-    async fn named_device(
+    pub(crate) async fn named_device(
         &self,
         principal: PrincipalId,
         evidence: &KeyEvidence,

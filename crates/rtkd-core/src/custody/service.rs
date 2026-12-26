@@ -327,7 +327,7 @@ impl ServicePeer {
     pub fn installation(&self) -> &Installation {
         &self.installation
     }
-    pub(super) fn checks_keys(&self) -> bool {
+    pub(crate) fn checks_keys(&self) -> bool {
         self.checks_keys
     }
     pub(super) fn custodian_uid(&self) -> u32 {

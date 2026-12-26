@@ -644,6 +644,14 @@ enum Command {
     },
     #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
     Proxy(crate::secret_proxy::ProxyRequest),
+    /// Provisioning is separate from signing a rotation. An installed
+    /// custodian requires independent evidence of the current certificate.
+    Provision {
+        device: rtk_types::DeviceId,
+        key: rtk_crypto::VerifyingKey,
+        rotations: Vec<rtk_identity::DeviceKeyRotation>,
+        evidence: Option<Box<rtk_custodian::KeyEvidence>>,
+    },
     /// Make the custodian key that will follow the one in force (§4.5).
     NextKey,
     /// Put it in force, on the certifying device's word.
@@ -1141,6 +1149,44 @@ impl CustodianPeer {
             _ => Err(Error::malformed("custody backup reply")),
         }
     }
+    /// Pin the installation's device before exposing its local API. The
+    /// service installation also verifies its authority and log declaration.
+    pub async fn provision(&self, runtime: &crate::endpoint::EndpointRuntime) -> Result<()> {
+        #[cfg(feature = "remote-custodian")]
+        if matches!(self, Self::Remote(_)) {
+            return Ok(());
+        }
+        let endpoint = runtime.endpoint();
+        let evidence = if self.stands_apart() {
+            self.checks_named_keys()?;
+            Some(Box::new(
+                crate::ops::secret::recipients::evidence(
+                    runtime,
+                    runtime.principal(),
+                    runtime.device(),
+                )
+                .await?,
+            ))
+        } else {
+            None
+        };
+        let rotations = endpoint
+            .device_rotations(runtime.principal())
+            .await
+            .map_err(domain)?;
+        let command = Command::Provision {
+            device: runtime.device(),
+            key: endpoint.device_key(),
+            rotations,
+            evidence,
+        };
+        match decode(&self.command(encode(&command)?).await?)? {
+            Answer::Description(_) => Ok(()),
+            Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian certifying device")),
+            _ => Err(Error::malformed("custodian provisioning reply")),
+        }
+    }
+
     /// Rotate this custodian's key (§4.5): it makes the next one, `endpoint`'s device certifies
     /// it, and the custodian seals everything it holds again to it and destroys the old one.
     /// Repeating it after a lost answer rotates once more, which loses nothing.
@@ -1768,6 +1814,30 @@ impl Calls {
     async fn answer(&self, bytes: &[u8]) -> Result<Answer> {
         Ok(match decode::<Command>(bytes) {
             Ok(Command::Describe) => Answer::Description(Box::new((*self.info()).clone())),
+            Ok(Command::Provision {
+                device,
+                key,
+                rotations,
+                evidence,
+            }) => {
+                let provisioned = if self.restores.replaceable {
+                    self.custodian
+                        .provision_device(device, key, &rotations)
+                        .await
+                } else if let Some(evidence) = evidence.filter(|proof| {
+                    proof.named.statement.device == device && proof.named.statement.key == key
+                }) {
+                    self.custodian
+                        .provision_named_device(&evidence, &rotations)
+                        .await
+                } else {
+                    return Ok(Answer::Refused(Outcome::PolicyInputStale));
+                };
+                match provisioned {
+                    Ok(()) => Answer::Description(Box::new((*self.info()).clone())),
+                    Err(error) => Answer::Refused(error.outcome),
+                }
+            }
             Ok(Command::NextKey) => match self.custodian.next_key().await {
                 Ok(next) => Answer::NextKey(next),
                 Err(error) => Answer::Refused(error.outcome),
