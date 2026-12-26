@@ -94,6 +94,23 @@ fn progress_key(bundle: &[u8; 32], index: usize) -> Vec<u8> {
     key
 }
 
+/// A gap can mean the receiver kept the delivery, or that it was too far
+/// ahead to keep. Only a buffered or already consumed position is durable.
+/// Check old progress rows too, since earlier imports recorded both cases.
+fn missing_delivery(ctx: &Ctx<'_>, item: &BundleItem, outcome: Option<&Outcome>) -> Result<bool> {
+    let (BundleItem::Sequenced(delivery), Some(Outcome::DependencyMissing)) = (item, outcome)
+    else {
+        return Ok(false);
+    };
+    let at = &delivery.annotation.statement;
+    Ok(
+        space::find(ctx.tx, at.space)?.is_some_and(|record| at.seq > record.cursor)
+            && !ctx
+                .tx
+                .exists(kind::AHEAD, &crate::store::seq_key(at.space, at.seq))?,
+    )
+}
+
 pub(crate) fn zero_head() -> FeedHead {
     FeedHead {
         position: 0,
@@ -483,7 +500,9 @@ impl Endpoint {
             let outcome = self
                 .run_changed(move |ctx| {
                     let key = progress_key(&id, index);
-                    if let Some(progress) = ctx.tx.get::<Progress>(kind::IMPORT_PROGRESS, &key)? {
+                    if let Some(progress) = ctx.tx.get::<Progress>(kind::IMPORT_PROGRESS, &key)?
+                        && !missing_delivery(ctx, &item, progress.outcome.as_ref())?
+                    {
                         // Older imports marked expired items complete without taking
                         // their header. Repair a missing position on replay, even if
                         // the clock or policy has since changed.
@@ -520,6 +539,9 @@ impl Endpoint {
                         Err(error) if receive::item_error(&error) => Some(error.outcome()),
                         Err(error) => return Err(error),
                     };
+                    if missing_delivery(ctx, &item, outcome.as_ref())? {
+                        return Ok(outcome);
+                    }
                     if matches!(
                         item,
                         BundleItem::Welcome { .. }

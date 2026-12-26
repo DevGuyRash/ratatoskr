@@ -505,3 +505,58 @@ async fn expired_content_leaves_no_gap_before_the_next_live_message() {
         report.items
     );
 }
+
+/// The first pass has no room for the last file. No session can supply a
+/// missing message here: only replay of the same file can finish the history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_beyond_the_receive_window_can_be_retried_after_its_prefix() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 6811, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 6812, PrincipalKind::Human).await;
+    let (space, sent) = offline_history(&pki, &alice, &bob, 1025).await;
+    let files = alice
+        .endpoint
+        .export_bundle_with_options(
+            space,
+            Seq(sent[0].seq.0 - 1),
+            rtk_proto::MAX_BUNDLE_LEN,
+            1024,
+            false,
+        )
+        .await
+        .unwrap();
+    let [prefix, tail] = files.as_slice() else {
+        panic!("one full file and one final message")
+    };
+    let last = sent[1024];
+    let first = bob.endpoint.import_bundle(tail.clone()).await.unwrap();
+    assert_eq!(first.items[0].outcome, Some(Outcome::DependencyMissing));
+    bob.endpoint.import_bundle(prefix.clone()).await.unwrap();
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().cursor,
+        sent[1023].seq
+    );
+    assert!(bob.endpoint.inbox_entry(last).await.unwrap().is_none());
+    let retried = bob.endpoint.import_bundle(tail.clone()).await.unwrap();
+    assert_eq!(retried.items[0].outcome, None);
+    assert_eq!(
+        bob.endpoint
+            .import_bundle(tail.clone())
+            .await
+            .unwrap()
+            .items,
+        retried.items
+    );
+    assert_eq!(text_of(&bob, last).await, "offline 1024");
+    assert_eq!(
+        bob.endpoint
+            .history(space)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.message == last)
+            .count(),
+        1
+    );
+}
