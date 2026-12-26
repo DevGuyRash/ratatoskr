@@ -964,7 +964,14 @@ async fn a_wake_reaches_the_agent_over_each_binding() {
         let initial = ["0 is here", "1 is here", "2 is here"];
         world.all_have(&[2], &initial).await;
         let Seat { member, client } = world.people.pop().unwrap();
-        client.close().await;
+        // Daemon replacement drops the last handle as soon as stop returns.
+        // An unretired HTTPS session would quarantine this device on restart.
+        tokio::time::timeout(sdk::WAIT, client.stop())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*client.status().borrow(), rtk_sdk::ClientStatus::Closed);
+        drop(client);
         world.says(0, "while away").await;
         let client = BrokerClient::start_bootstrap(
             member.endpoint.clone(),

@@ -133,7 +133,7 @@ pub trait Connector: Send + 'static {
         None
     }
 
-    /// Connect.
+    /// Connect. Stopping the client drops a pending connection future.
     fn connect(
         &mut self,
     ) -> impl Future<Output = Result<(Self::Transport, Option<[u8; 32]>)>> + Send;
@@ -272,12 +272,45 @@ enum Command {
     },
     /// End the session and authenticate a new one: the device key changed (§4.5).
     Reconnect,
-    Close,
+}
+
+impl Command {
+    /// A request that never reached a session has a definite answer.
+    fn offline(self) {
+        match self {
+            Self::Evidence { reply, .. } => {
+                let _ = reply.send(Err(Outcome::JournalUnavailable.into()));
+            }
+            Self::Control { reply, .. } | Self::Domain { reply, .. } => {
+                let _ = reply.send(Err(Outcome::TargetUnavailable.into()));
+            }
+            Self::Reconnect => {}
+        }
+    }
+}
+
+/// Stop has its own slot so even a full queue cannot keep a dial alive.
+/// In a session, finish commands already accepted before sending session.close.
+struct Commands {
+    queue: mpsc::Receiver<Command>,
+    stop: Arc<tokio::sync::Notify>,
+}
+
+impl Commands {
+    async fn recv(&mut self) -> Option<Command> {
+        tokio::select! {
+            biased;
+            () = self.stop.notified() => self.queue.close(),
+            command = self.queue.recv() => return command,
+        }
+        self.queue.recv().await
+    }
 }
 
 /// The broker client: a handle on one owned driver task. Dropping it aborts the task.
 pub struct BrokerClient {
     commands: mpsc::Sender<Command>,
+    stop: Arc<tokio::sync::Notify>,
     /// Holds at most one request to send the outbox, however many callers ask: it never takes
     /// a place in the bounded command queue from a request that needs an answer.
     flush: Arc<tokio::sync::Notify>,
@@ -407,13 +440,17 @@ impl BrokerClient {
         native: bool,
     ) -> BrokerClient {
         let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
+        let stop = Arc::new(tokio::sync::Notify::new());
         let flush = Arc::new(tokio::sync::Notify::new());
         let (status_tx, status) = watch::channel(ClientStatus::Connecting);
         let mut tasks = JoinSet::new();
         tasks.spawn(drive(
             endpoint.clone(),
             connector,
-            receiver,
+            Commands {
+                queue: receiver,
+                stop: stop.clone(),
+            },
             flush.clone(),
             status_tx,
             sending,
@@ -421,6 +458,7 @@ impl BrokerClient {
         ));
         BrokerClient {
             commands,
+            stop,
             flush,
             status,
             endpoint,
@@ -900,21 +938,22 @@ impl BrokerClient {
         matches!(*self.status.borrow(), ClientStatus::BrokerRegressed { .. })
     }
 
-    /// Close the session and stop the driver.
+    /// Cancel a pending dial or close the established session, then wait for the driver to end.
     pub async fn stop(&self) -> Result<()> {
-        self.commands
-            .send(Command::Close)
-            .await
-            .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
-        // Dropping the last handle aborts the driver. Let it finish session.close
-        // first, as an HTTPS session can outlive the socket that carried a request.
-        self.commands.closed().await;
+        if self.commands.is_closed() {
+            return Err(Outcome::TargetUnavailable.into());
+        }
+        self.stop.notify_one();
+        // Closing admission precedes sending session.close. Wait for the driver
+        // to drop its status sender before the last handle can abort it.
+        let mut status = self.status();
+        while status.changed().await.is_ok() {}
         Ok(())
     }
 
     /// Close the session and observe the driver ending.
     pub async fn close(mut self) {
-        let _ = self.commands.send(Command::Close).await;
+        self.stop.notify_one();
         while self.tasks.join_next().await.is_some() {}
     }
 }
@@ -1136,7 +1175,7 @@ async fn jitter(endpoint: &Endpoint) -> Option<u64> {
 async fn drive<C: Connector>(
     endpoint: Endpoint,
     mut connector: C,
-    mut commands: mpsc::Receiver<Command>,
+    mut commands: Commands,
     flush: Arc<tokio::sync::Notify>,
     status: watch::Sender<ClientStatus>,
     mut sending: bool,
@@ -1160,7 +1199,26 @@ async fn drive<C: Connector>(
             return;
         }
         status.send_replace(ClientStatus::Connecting);
-        let end = match connector.connect().await {
+        // A cancelled dial has no established session to retire. Never poll
+        // the command queue here: a successful dial must see its queued work.
+        let connected = if commands.queue.is_closed() {
+            None
+        } else {
+            tokio::select! {
+                biased;
+                () = commands.stop.notified() => None,
+                result = connector.connect() => Some(result),
+            }
+        };
+        let Some(connected) = connected else {
+            commands.queue.close();
+            while let Some(command) = commands.queue.recv().await {
+                command.offline();
+            }
+            status.send_replace(ClientStatus::Closed);
+            return;
+        };
+        let end = match connected {
             Ok((transport, exporter)) => {
                 let rotated =
                     !rotated_refused && endpoint.rotation_journaled().await.unwrap_or(false);
@@ -1254,18 +1312,12 @@ async fn drive<C: Connector>(
                 _ = &mut wait => break,
                 () = flush.notified() => { sending = true; }
                 command = commands.recv() => match command {
-                    None | Some(Command::Close) => {
+                    None => {
                         status.send_replace(ClientStatus::Closed);
                         return;
                     }
-                    Some(Command::Evidence { reply, .. }) => {
-                        let _ = reply.send(Err(SdkError::Outcome(Outcome::JournalUnavailable)));
-                    }
-                    Some(Command::Control { reply, .. }) => { let _ = reply.send(Err(Outcome::TargetUnavailable.into())); }
                     Some(Command::Reconnect) => break,
-                    Some(Command::Domain { reply, .. }) => {
-                        let _ = reply.send(Err(SdkError::Outcome(Outcome::TargetUnavailable)));
-                    }
+                    Some(command) => command.offline(),
                 },
             }
         }
@@ -1681,7 +1733,7 @@ async fn run_session<T: FrameTransport>(
     endpoint: &Endpoint,
     transport: T,
     exporter: Option<[u8; 32]>,
-    commands: &mut mpsc::Receiver<Command>,
+    commands: &mut Commands,
     status: &watch::Sender<ClientStatus>,
     mode: SessionMode<'_>,
 ) -> Result<SessionEnd> {
@@ -1882,7 +1934,7 @@ async fn run_session<T: FrameTransport>(
                 }
             }
             command = commands.recv() => match command {
-                None | Some(Command::Close) => {
+                None => {
                     let _ = session.send(vec![Frame::wrap(0, &SessionClose { reason: None })?]).await;
                     fail_evidence(&mut inflight);
                     return Ok(SessionEnd::Closed);
