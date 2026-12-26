@@ -1553,6 +1553,8 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    // A read straddling the deadline cannot prove there was no later veto.
+    let read_at = shared.now();
     let read = read_page(shared, principal, after).await?;
     let through = read.through;
     let entries = read
@@ -1569,6 +1571,7 @@ where
     // no reader on through it, nor hold back an entry it covers.
     let progress = Signed::sign(
         IdentityLogProgress {
+            read_at: Some(read_at),
             principal,
             after,
             through,

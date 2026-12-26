@@ -827,3 +827,44 @@ async fn a_damaged_copy_cannot_preempt_a_valid_signed_manifest() {
     assert!(refuses(&two.desk, bob).await);
     two.close().await;
 }
+
+/// A complete read is dated by the sequencer. A fast device cannot skip
+/// the end of the veto window, and a slow one can use its signed completion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reset_waits_for_the_brokers_window_on_both_sides_of_clock_skew() {
+    for ahead in [true, false] {
+        let start = SystemClock.now();
+        let broker_time = Arc::new(ManualClock::new(start));
+        let device_time = Arc::new(ManualClock::new(start));
+        let mut pki = Pki::new(broker_time.clone());
+        let broker = pki.sqlite_broker();
+        pki.clock = device_time.clone();
+        broker.serve_journal_pages(JournalPage::Kept);
+        let desk = Member::enroll(&pki, 8_841, PrincipalKind::Human).await;
+        let client = online(&broker, &desk).await;
+        let bob = person(95);
+        let mut reset = reset_now(&desk, &denies(bob)).await;
+        reset.signatures.truncate(1);
+        let written = desk
+            .endpoint
+            .submit_controller_statement(&client, reset)
+            .await
+            .unwrap();
+        assert!(matches!(written, ControllerWrite::Pending(_)));
+        client.close().await;
+        let before = DurationMs::from_secs(72 * 3600 - 10);
+        let after = DurationMs::from_secs(72 * 3600 + 10);
+        broker_time.advance(if ahead { before } else { after });
+        device_time.advance(if ahead { after } else { before });
+        desk.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+        let client = online(&broker, &desk).await;
+        desk.endpoint.sync_identity(&client).await.unwrap();
+        assert_eq!(refuses(&desk, bob).await, !ahead);
+        if ahead {
+            broker_time.advance(DurationMs::from_secs(20));
+            desk.endpoint.sync_identity(&client).await.unwrap();
+            assert!(refuses(&desk, bob).await);
+        }
+        client.close().await;
+    }
+}

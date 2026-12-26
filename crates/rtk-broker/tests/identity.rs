@@ -198,6 +198,7 @@ async fn identity_journal(env: Env) {
     assert_eq!(log.entries[0].receipt.statement, sequenced);
     assert_eq!(log.entries[1].event, veto);
     log.entries[1].receipt.verify(&broker.key).unwrap();
+    let reading = now();
     let rest: IdentityLog = open_or_refusal(
         &laptop
             .call(&IdentityLogRead {
@@ -210,6 +211,15 @@ async fn identity_journal(env: Env) {
             .await,
     )
     .unwrap();
+    let read_at = rest
+        .progress
+        .as_ref()
+        .unwrap()
+        .verify(&broker.key)
+        .unwrap()
+        .read_at
+        .unwrap();
+    assert!(reading <= read_at && read_at <= now());
     assert!(rest.entries.is_empty());
     assert_eq!(rest.through, log.through);
     // The home authenticates both device keys before either leaf upgrades its journal

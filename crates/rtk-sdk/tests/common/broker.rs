@@ -581,6 +581,7 @@ where
             .map_or(after, |last| last.receipt.statement.position);
         let progress = Signed::sign(
             rtk_broker::wire::IdentityLogProgress {
+                read_at: Some(self.inner.clock.now()),
                 principal,
                 after,
                 through,
@@ -2101,6 +2102,7 @@ where
             let progress = |through: u64, signer: &SigningKey| {
                 Signed::sign(
                     rtk_broker::wire::IdentityLogProgress {
+                        read_at: Some(self.inner.clock.now()),
                         principal: read.principal,
                         after: read.after,
                         through,

@@ -69,9 +69,18 @@ const MAX_LOG_PAGES: usize = 64;
 const MEMBER_READ_PAGES: usize = MAX_LOG_PAGES;
 /// The principal after which the next round's member reads start.
 const MEMBER_NEXT: &[u8] = b"member-identity-next";
-/// When this device last read its own journal to its end.
-const READ_AT: &[u8] = b"identity-read-at";
-const PEER_READ: &str = "member-journal-read-at";
+/// Signed sequencer times of complete reads. Older entries dated by
+/// the observing device cannot prove that an objection window ended.
+const READ_AT: &[u8] = b"identity-sequencer-read-at";
+const PEER_READ: &str = "member-journal-sequencer-read-at";
+
+fn completed_at(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<Timestamp>> {
+    if principal == ctx.principal()? {
+        ctx.tx.get(kind::SINGLETON, READ_AT)
+    } else {
+        ctx.tx.get(PEER_READ, principal.as_bytes())
+    }
+}
 
 /// A high-risk decision that relied on silence needs a completed read
 /// through the end of its window. Broadcast proposals alone cannot prove it.
@@ -81,12 +90,9 @@ pub(crate) fn unopposed(
     by: Timestamp,
 ) -> Result<bool> {
     let principal = decision.statement.principal;
-    let read: Option<Timestamp> = if principal == ctx.principal()? {
-        ctx.tx.get(kind::SINGLETON, READ_AT)?
-    } else {
-        ctx.tx.get(PEER_READ, principal.as_bytes())?
+    let Some(read) = completed_at(ctx, principal)? else {
+        return Ok(false);
     };
-    let Some(read) = read else { return Ok(false) };
     let through = read_through(ctx, principal)?;
     let digest = decision.digest()?;
     let Ok(state) = crate::receive::verdict(state_of(ctx, principal))? else {
@@ -223,6 +229,16 @@ fn page_through(
     // A journal behind the position held here.
     if progress.through < after {
         return Err(Outcome::PolicyInputStale.into());
+    }
+    if page.entries.is_empty()
+        && progress.through == after
+        && let Some(at) = progress.read_at
+    {
+        if principal == ctx.principal()? {
+            ctx.tx.put(kind::SINGLETON, READ_AT, &at)?;
+        } else {
+            ctx.tx.put(PEER_READ, principal.as_bytes(), &at)?;
+        }
     }
     Ok(progress.through)
 }
@@ -764,7 +780,7 @@ fn journal_known(
     record: &StatementRecord,
     at: Timestamp,
 ) -> Result<bool> {
-    let read_at: Option<Timestamp> = ctx.tx.get(kind::SINGLETON, READ_AT)?;
+    let read_at = completed_at(ctx, principal)?;
     if at > record.sequenced_at && read_at.is_none_or(|read_at| read_at < at) {
         return Ok(false);
     }
@@ -1603,7 +1619,12 @@ fn replay(
             event: event.clone(),
         });
     }
+    // A signed end-of-log read can be newer than the last entry on a
+    // quiet journal. Give it the same bounded lead as a signed receipt.
     let now = present(&entries, ctx.now);
+    let now = completed_at(ctx, principal)?
+        .filter(|at| *at <= ctx.now.saturating_add(JOURNAL_LEAD))
+        .map_or(now, |read| now.max(read));
     let through = read_through(ctx, principal)?;
     let trust = &ctx.inner.trust;
     let shown =
@@ -2310,7 +2331,6 @@ impl Endpoint {
         }
         self.run_changed(move |ctx| {
             if ended {
-                ctx.tx.put(kind::SINGLETON, READ_AT, &ctx.now)?;
                 crate::derivation::reconsider(ctx, principal)?;
             }
             settle_device_set(ctx, principal)?;
@@ -2578,11 +2598,10 @@ impl Endpoint {
                 SUBMIT_TIMEOUT,
             )
             .await?;
-        let more = !page.entries.is_empty();
+        let more = !page.entries.is_empty() || page.through != after;
         self.run_changed(move |ctx| {
             record_read(ctx, principal, after, page)?;
             if !more {
-                ctx.tx.put(PEER_READ, principal.as_bytes(), &ctx.now)?;
                 crate::derivation::reconsider(ctx, principal)?;
             }
             crate::declaration::catch_up(ctx, principal)
