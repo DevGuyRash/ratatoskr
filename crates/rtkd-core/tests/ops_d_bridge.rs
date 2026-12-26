@@ -1971,3 +1971,59 @@ async fn expired_attachment() {
     world::vouched_as(&s.bob, s.space, "in time", &bridges).await;
     daemon.close().await;
 }
+
+/// The journal answers before Alice has heard the bridge declare its destination.
+#[test]
+fn delayed_delivery_does_not_end_a_joined_bridge() {
+    world::on_large_stack(delayed_delivery);
+}
+
+async fn delayed_delivery() {
+    let _serial = SERIAL.lock().await;
+    let clock = world::OffsetClock::default();
+    let mut base = Base::build(Arc::new(clock.clone())).await;
+    let state = tempfile::tempdir().unwrap();
+    let at = state.path().to_owned();
+    let daemon =
+        Daemon::start_in(&base, &base.alice, base.a.clone(), at.clone(), false, None).await;
+    let (space, bridge) = (base.space, base.member.principal);
+    let view = approved(&base, &daemon).await;
+    base.bridge.serve_handoffs(space).await.unwrap();
+    daemon.worker_pass().await;
+    for human in [&base.bob, &base.carol] {
+        world::acknowledge_growth(human, space, bridge).await;
+    }
+    daemon.worker_pass().await;
+    held_by(&base.alice, space, &[view.registration]).await;
+    daemon.close().await;
+    base.a.stop().await.unwrap();
+    let endpoint = &base.alice.endpoint;
+    let heard = async || endpoint.heard_from(space, bridge).await.unwrap();
+    let before = heard().await;
+    assert!(base.bridge.serve_handoffs(space).await.unwrap().joined);
+    let adopted = sdk_until(&base, || async {
+        let found = base.bridge.adopt().await.unwrap();
+        (!found.is_empty()).then_some(found)
+    })
+    .await;
+    assert_eq!(adopted, [Adoption::Adopted(view.registration)]);
+
+    base.world.held.send_replace(deployment::Held {
+        spaces: vec![space],
+        from_commit: false,
+    });
+    base.a = base.world.client(&base.alice).await;
+    base.pass_time(&clock, rtk_types::DurationMs::from_hours(25))
+        .await;
+    let daemon = Daemon::start_in(&base, &base.alice, base.a.clone(), at, false, None).await;
+    assert_eq!(heard().await, before);
+    daemon.worker_pass().await;
+    assert!(!journal_ended(&base, view.registration).await);
+    base.world.held.send_replace(Default::default());
+    base.a.read_through(space, sdk::WAIT).await.unwrap();
+    daemon.worker_pass().await;
+    let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
+    assert_eq!(listed[0].state, Some(BridgeState::Joined));
+    assert!(!journal_ended(&base, view.registration).await);
+    daemon.close().await;
+}

@@ -765,8 +765,8 @@ pub async fn note_from_before(
 }
 const NOTED: &str = "attachment-noted";
 
-/// Whether the bridge of `registration` was let in and will not come any more: it said nothing, and
-/// the broker keeps its Welcome no longer.
+/// Whether the Welcome has expired without this device hearing from the bridge.
+/// Before detaching, read through the space and check [`has_come`] again.
 pub async fn never_came(endpoint: &rtk_sdk::Endpoint, registration: &Registration) -> Result<bool> {
     let Some(welcomed) = registration.get::<Welcomed>(WELCOMED).await? else {
         return Ok(false);
