@@ -211,10 +211,13 @@ impl VerifierState {
         }
         Ok(())
     }
+    /// The exact transition the current quorum must authorize before the next commit.
+    pub fn epoch_command(&self, counter: u64) -> Result<[u8; 32]> {
+        rtk_proto::tagged_digest("ratatoskr.secret.epoch", &(self.epoch, counter))
+            .map_err(|_| Error::malformed("epoch"))
+    }
     pub fn advance_epoch(&mut self, counter: u64, proof: Option<&QuorumEvidence>) -> Result<()> {
-        let digest = rtk_proto::tagged_digest("ratatoskr.secret.epoch", &(self.epoch, counter))
-            .map_err(|_| Error::malformed("epoch"))?;
-        self.check_quorum(proof, digest)?;
+        self.check_quorum(proof, self.epoch_command(counter)?)?;
         if self.transition.is_some() || counter <= self.epoch.counter {
             return Err(Outcome::EpochStale.into());
         }

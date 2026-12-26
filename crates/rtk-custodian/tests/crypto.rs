@@ -2226,3 +2226,124 @@ async fn an_interrupted_key_rotation_leaves_one_whole_custodian() {
         "the old key is destroyed with its wrapping key"
     );
 }
+
+/// §7.11 and §13.5. A box and a local import spend the same allowance. A retry of
+/// an import already staged by the custodian does not spend it again.
+#[tokio::test]
+async fn deposited_imports_survive_restart_and_share_each_verifier_epoch() {
+    let env = Env::new();
+    let creator = Creator::new(1);
+    let other = Creator::new(7);
+    let service = open(&env).await;
+    let key = service.identity().custodian_key;
+    let box_id = random32();
+    let target: age::x25519::Recipient = service
+        .drop_box_recipient(&box_id)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let request = |who: &Creator| {
+        let clause = bound(
+            "acme-http",
+            "create_order",
+            "acme",
+            executable(),
+            MraClass::Mra3,
+            EffectClass::E3,
+        );
+        let p = policy(who, key, SecretKind::Token, vec![clause], None, env.now());
+        who.request(&p, IngestOrigin::Import, key, 64, env.now())
+    };
+    let value = || data_encoding::HEXLOWER.encode(&random32()).into_bytes();
+    let first = request(&creator);
+    let first_policy = rtk_custodian::PolicyBundle::decode(&first.policy)
+        .unwrap()
+        .policy;
+    let ciphertext = age::encrypt(&target, &value()).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            service
+                .import_deposit(
+                    &creator.context(),
+                    first.clone(),
+                    &box_id,
+                    principal(3),
+                    &ciphertext
+                )
+                .await
+                .unwrap(),
+            IngestAnswer::PendingActivation { .. }
+        ));
+    }
+    for _ in 1..rtk_types::defaults::N_IMPORT {
+        assert!(matches!(
+            service
+                .put(
+                    &other.context(),
+                    request(&other),
+                    zeroize::Zeroizing::new(value())
+                )
+                .await,
+            IngestAnswer::PendingActivation { .. }
+        ));
+    }
+    drop(service);
+    let service = open(&env).await;
+    let waiting = request(&creator);
+    let next = age::encrypt(&target, &value()).unwrap();
+    let blocked = service
+        .import_deposit(
+            &creator.context(),
+            waiting.clone(),
+            &box_id,
+            principal(3),
+            &next,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        blocked.outcome,
+        Outcome::BoundViolated {
+            parameter: rtk_types::Param::NImport
+        }
+    );
+    env.clock.advance(rtk_types::DurationMs::from_hours(1));
+    for (request, bytes) in [(waiting, next), (first, ciphertext)] {
+        assert!(matches!(
+            service
+                .import_deposit(&creator.context(), request, &box_id, principal(3), &bytes)
+                .await
+                .unwrap(),
+            IngestAnswer::PendingActivation { .. }
+        ));
+    }
+    assert!(matches!(
+        service
+            .put(
+                &other.context(),
+                request(&other),
+                zeroize::Zeroizing::new(value())
+            )
+            .await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+    let device = device_key();
+    let confirmation = creator.confirm(
+        &device,
+        first_policy.handle,
+        first_policy.generation,
+        env.now(),
+    );
+    let activated = sealed(
+        service
+            .activate(
+                &creator.context(),
+                first_policy.handle,
+                &confirmation,
+                &device.verifying_key(),
+                &[],
+            )
+            .await,
+    );
+    assert_eq!(activated.handle.id(), first_policy.handle);
+}
