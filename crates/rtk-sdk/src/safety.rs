@@ -697,7 +697,7 @@ impl Endpoint {
                 compose.request = Some(crate::outbox::RequestHeader {
                     request_id: request,
                     parent: None,
-                    op_class: rtk_types::OpClass::Inform,
+                    op_class: rtk_types::OpClass::Control,
                     effect_class: None,
                     capability: None,
                     effect_key: None,
