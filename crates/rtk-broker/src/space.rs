@@ -4040,6 +4040,32 @@ where
                 Some(bytes) => decode(&bytes)?,
                 None => Default::default(),
             };
+        // Bind the saved result to the owner and every field of the original question.
+        // Store only positions in its ordered participant set. A burn removes the presence
+        // row, so the saved positions can no longer answer a question about that message.
+        let fired_key = |owner: PrincipalId, watch: &crate::quorum::QuorumWatch| {
+            encode(&(owner, watch)).map(|bytes| state_key("quorum-fired", &bytes))
+        };
+        if now >= asked.deadline
+            && !presence.watches.contains_key(&asked.id)
+            && !presence.arrived.is_empty()
+            && let Some(bytes) = txn
+                .get(StateTable::Registers, fired_key(caller.principal, &asked)?)
+                .await?
+        {
+            let counted: Vec<bool> = decode(&bytes)?;
+            return Ok(crate::quorum::QuorumState {
+                space: self.space,
+                id: asked.id,
+                decision: crate::quorum::QuorumDecision::Fired,
+                arrived: asked
+                    .participants
+                    .iter()
+                    .zip(counted)
+                    .filter_map(|(p, yes)| yes.then_some(*p))
+                    .collect(),
+            });
+        }
         if let Some(watch) = presence.watches.get(&asked.id) {
             if watch.owner != caller.principal || watch.asked != asked {
                 return Err(BrokerError::refused(Outcome::CasConflict));
@@ -4050,7 +4076,21 @@ where
             {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
-            if !presence.has_room(caller.principal, now) {
+            for watch in presence.retire(now) {
+                let counted: Vec<_> = watch
+                    .asked
+                    .participants
+                    .iter()
+                    .map(|p| watch.condition.arrived().contains(p))
+                    .collect();
+                txn.put(
+                    StateTable::Registers,
+                    fired_key(watch.owner, &watch.asked)?,
+                    encode(&counted)?,
+                )
+                .await?;
+            }
+            if !presence.has_room(caller.principal) {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             let known = match &asked.target {

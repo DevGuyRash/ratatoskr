@@ -1444,6 +1444,21 @@ async fn quorums(env: Env) {
     };
     state(&mut second, &after).await.unwrap();
 
+    // Registering another watch reclaimed the old slots while the watcher was away.
+    let late = state(&mut second, &claimed).await.unwrap();
+    assert_eq!(late.decision, QuorumDecision::Fired);
+    assert_eq!(late.arrived, [ids[2].principal].into());
+    assert_eq!(
+        state(&mut second, &unclaimed).await.unwrap().decision,
+        QuorumDecision::ExpiredUnmet
+    );
+    let another = QuorumWatch {
+        deadline: after.deadline,
+        ..watch(19, QuorumTarget::Message(message), 1)
+    };
+    state(&mut owner, &another).await.unwrap();
+    assert_eq!(state(&mut owner, &both).await.unwrap(), fired);
+
     // A burn takes the count with it: nobody can ask who acknowledged the message.
     let burn = rtk_proto::Signed::sign(
         rtk_proto::BurnRequest {
