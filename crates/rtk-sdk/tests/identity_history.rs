@@ -3908,6 +3908,13 @@ async fn review_full_code_list_is_checked_before_settlement() {
             &from,
         ),
     };
+    // The last accepted rotation is idempotent even though a new one has no room.
+    let last = before.recovery_changes.last().unwrap().rotation.clone();
+    alice.change_recovery_code(&j.met.a, last).await.unwrap();
+    let ordinary = alice
+        .change_recovery_code(&j.met.a, proof.rotation.clone())
+        .await;
+    assert_eq!(ordinary.unwrap_err().outcome(), Outcome::NotAdmitted);
     let result = alice.settle_recovery(&j.met.a, proof).await;
     alice.sync_identity(&j.met.a).await.unwrap();
     let after = alice.identity_facts(principal).await.unwrap();

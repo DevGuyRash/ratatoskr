@@ -652,6 +652,8 @@ impl Endpoint {
                     rotation: proof.rotation,
                 };
                 settlement.check(&set, &code)?;
+                let [rotation, _] = settlement.changes();
+                facts.require_room(&rotation)?;
                 // Both changes are tried together before anything is journaled.
                 let mut tried = facts;
                 let after_certificates = tried.chain.len();
