@@ -110,14 +110,14 @@ mod a_large_snapshot_is_backpressured_and_resumed {
     #[tokio::test]
     async fn sqlite() {
         if let Some(env) = super::Env::new(super::Backend::Sqlite).await {
-            rtk_testkit::with_paused_time(super::large_snapshot(env)).await;
+            rtk_testkit::with_paused_time(rtk_testkit::boxed(|| super::large_snapshot(env))).await;
         }
     }
 
     #[tokio::test]
     async fn postgres() {
         if let Some(env) = super::Env::new(super::Backend::Postgres).await {
-            rtk_testkit::with_paused_time(super::large_snapshot(env)).await;
+            rtk_testkit::with_paused_time(rtk_testkit::boxed(|| super::large_snapshot(env))).await;
         }
     }
 }

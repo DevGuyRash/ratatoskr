@@ -534,7 +534,7 @@ async fn handover_round_trip<P: JournalApplier, J: JournalStore>(
     fresh_p: Arc<P>,
     fresh_j: Arc<J>,
 ) {
-    let mut h = prepare_handover(p.clone(), j.clone(), false).await;
+    let h = rtk_testkit::boxed(|| prepare_handover(p.clone(), j.clone(), false)).await;
     let old_epoch = h.pending.statement.authorization.epoch;
     let old_configuration = configuration(
         &h.f.verifier_keys
@@ -697,15 +697,27 @@ async fn handover_round_trip<P: JournalApplier, J: JournalStore>(
         .await
         .unwrap();
     assert_eq!(second_beacon.statement, beacon.statement);
+    assert_eq!(beacon.statement.epoch.counter, 0);
+    assert_ne!(beacon.statement.epoch.config, old_epoch.config);
+    assert!(!beacon.statement.bootstrap);
+    rtk_testkit::boxed(|| successors_commit(h, (p, j), beacon, fresh, second, (fresh_p, fresh_j)))
+        .await;
+}
+/// Both members of the next set decide what its first commit is, and find it after a restart.
+async fn successors_commit<P: JournalApplier, J: JournalStore>(
+    mut h: Handover<P, J>,
+    stores: (Arc<P>, Arc<J>),
+    beacon: Signed<EpochBeacon>,
+    mut fresh: Fixture,
+    second: Authority<P, J, rtk_crypto::MemoryKeyStore>,
+    fresh_stores: (Arc<P>, Arc<J>),
+) {
     assert!(
         second
             .redeem_commit(h.pending.clone(), vec![h.grant.clone()])
             .await
             .is_err()
     );
-    assert_eq!(beacon.statement.epoch.counter, 0);
-    assert_ne!(beacon.statement.epoch.config, old_epoch.config);
-    assert!(!beacon.statement.bootstrap);
     assert!(
         h.a.redeem_commit(h.pending.clone(), vec![h.grant.clone()])
             .await
@@ -803,13 +815,13 @@ async fn handover_round_trip<P: JournalApplier, J: JournalStore>(
         second_receipt.statement.authorization
     );
     drop(second);
-    let second = fresh.open(fresh_p, fresh_j).await;
+    let second = fresh.open(fresh_stores.0, fresh_stores.1).await;
     assert_eq!(
         second.verifier_epoch().await.unwrap().statement.epoch,
         beacon.statement.epoch
     );
     assert!(!receipt.statement.bootstrap);
-    h.a = h.f.open(p, j).await;
+    h.a = h.f.open(stores.0, stores.1).await;
     assert_eq!(
         h.a.verifier_epoch().await.unwrap().statement.epoch,
         beacon.statement.epoch
@@ -862,7 +874,7 @@ async fn postgres_witnessed_handover_expires_old_authorizations_and_resumes() {
         .await
         .unwrap(),
     );
-    handover_round_trip(p, j, fresh_p, fresh_j).await;
+    rtk_testkit::boxed(|| handover_round_trip(p, j, fresh_p, fresh_j)).await;
 }
 #[tokio::test]
 async fn conflicting_witnessed_freezes_halt_persistently() {

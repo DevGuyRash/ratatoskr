@@ -69,7 +69,7 @@ pub use external::{
 pub use pg::{PgCluster, PgNode, Skip};
 pub use port::free_port;
 pub use sink::{Delivery, Reply, WebhookSink};
-pub use time::{assert_pending, with_paused_time};
+pub use time::{assert_pending, boxed, with_paused_time};
 pub use tls::{ServerCert, TestCa};
 
 /// Private per-test state for fixtures that store identity or service keys (§4.4).
