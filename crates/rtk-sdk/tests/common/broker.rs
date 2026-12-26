@@ -96,16 +96,33 @@ struct Told {
     instead: BTreeMap<Seq, Option<NoticeDeliver>>,
     /// The positions whose message is sent as its header alone.
     bare: BTreeSet<Seq>,
+    /// Preserve signed joins on cursor reads as well as live delivery.
+    joined: BTreeSet<Seq>,
 }
 
-/// A stored item as `principal` receives it.
-fn stored(bytes: &[u8], principal: Option<rtk_types::PrincipalId>) -> Frame {
-    if let Ok(notice) = rtk_codec::from_slice::<NoticeDeliver>(bytes) {
-        return Frame::wrap(0, &notice).unwrap();
+/// Route the same signed decision on live delivery and replay.
+fn delivery_frame(
+    deliver: &Deliver,
+    recipient: rtk_types::PrincipalId,
+    joined: bool,
+    key: &SigningKey,
+) -> Frame {
+    let delivery = routed(deliver, recipient);
+    let header = &delivery.header.statement;
+    if joined && header.wake_targets.contains(&recipient) {
+        let join = Signed::sign(
+            rtk_proto::WakeJoin {
+                message: delivery.annotation.statement.message_ref(),
+                recipient,
+                level: header.wake_requested,
+            },
+            key,
+        )
+        .unwrap();
+        Frame::wrap(0, &rtk_proto::JoinedDelivery { delivery, join }).unwrap()
+    } else {
+        Frame::wrap(0, &delivery).unwrap()
     }
-    let deliver: Deliver = rtk_codec::from_slice(bytes).unwrap();
-    let deliver = principal.map_or_else(|| deliver.clone(), |to| routed(&deliver, to));
-    Frame::wrap(0, &deliver).unwrap()
 }
 
 type BlobChunkKey = (SpaceId, [u8; 32], u32);
@@ -1087,12 +1104,23 @@ where
                 Some(None) => {}
                 Some(Some(notice)) => frames.push(Frame::wrap(0, notice).unwrap()),
                 None => {
-                    let mut frame = stored(&item.ciphertext, principal);
-                    if told.is_some_and(|told| told.bare.contains(&item.seq)) {
-                        let mut deliver: Deliver = frame.open().unwrap();
-                        deliver.mls.clear();
-                        frame = Frame::wrap(0, &deliver).unwrap();
+                    if let Ok(notice) = rtk_codec::from_slice::<NoticeDeliver>(&item.ciphertext) {
+                        frames.push(Frame::wrap(0, &notice).unwrap());
+                        continue;
                     }
+                    let mut deliver: Deliver = rtk_codec::from_slice(&item.ciphertext).unwrap();
+                    if told.is_some_and(|told| told.bare.contains(&item.seq)) {
+                        deliver.mls.clear();
+                    }
+                    let frame = match principal {
+                        Some(to) => delivery_frame(
+                            &deliver,
+                            to,
+                            told.is_some_and(|told| told.joined.contains(&item.seq)),
+                            &self.inner.key,
+                        ),
+                        None => Frame::wrap(0, &deliver).unwrap(),
+                    };
                     frames.push(frame);
                 }
             }
@@ -2467,31 +2495,21 @@ where
             log.epoch += 1;
         }
         log.senders.insert(acceptance.seq, device);
+        if joined {
+            self.inner
+                .told
+                .lock()
+                .unwrap()
+                .entry(header.space)
+                .or_default()
+                .joined
+                .insert(acceptance.seq);
+        }
         self.inner.accepted.fetch_add(1, Ordering::SeqCst);
         for (number, handle) in &state.sessions {
             if Some(*number) != session && handle.spaces.contains(&header.space) {
-                let routed = routed(&deliver, handle.principal);
-                let frame = if joined && header.wake_targets.contains(&handle.principal) {
-                    let join = Signed::sign(
-                        rtk_proto::WakeJoin {
-                            message: annotation.statement.message_ref(),
-                            recipient: handle.principal,
-                            level: header.wake_requested,
-                        },
-                        &self.inner.key,
-                    )
-                    .unwrap();
-                    Frame::wrap(
-                        0,
-                        &rtk_proto::JoinedDelivery {
-                            delivery: routed,
-                            join,
-                        },
-                    )
-                } else {
-                    Frame::wrap(0, &routed)
-                };
-                let _ = handle.outbound.try_send(frame.unwrap());
+                let frame = delivery_frame(&deliver, handle.principal, joined, &self.inner.key);
+                let _ = handle.outbound.try_send(frame);
             }
         }
         let receipt = self.accepted_receipt(&deliver, now);
