@@ -118,6 +118,20 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
     }
     Ok(result)
 }
+pub(crate) fn last_issue(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    device: DeviceId,
+) -> Result<Option<rtk_types::Timestamp>> {
+    Ok(ctx
+        .tx
+        .get::<(Seq, Signed<EgressDeclaration>)>(
+            "egress-sequenced",
+            &[space.as_bytes().as_slice(), device.as_bytes()].concat(),
+        )?
+        .map(|(_, old)| old.statement.issued_at))
+}
+
 pub(crate) fn check_publication(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -137,11 +151,7 @@ pub(crate) fn check_publication(
     if let Some(approved) = &record.policy.labels.approved_destinations {
         verified.check_admission(approved).map_err(error)?;
     }
-    if let Some((_, old)) = ctx.tx.get::<(Seq, Signed<EgressDeclaration>)>(
-        "egress-sequenced",
-        &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),
-    )? && old.statement.issued_at > d.issued_at
-    {
+    if last_issue(ctx, space, d.device)?.is_some_and(|old| old > d.issued_at) {
         return Err(Outcome::PolicyInputStale.into());
     }
     let host = crate::label_state::host_parties(ctx, space, &record.policy)?;

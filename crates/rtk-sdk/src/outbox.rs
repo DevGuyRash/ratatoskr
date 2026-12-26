@@ -1556,6 +1556,7 @@ pub(crate) fn prepare_queued(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> 
     if record.pending_commit.is_some() || !record.is_operational() {
         return Ok(false);
     }
+    let mut prior_issue = Timestamp::UNIX_EPOCH;
     let mut after = None;
     loop {
         let page =
@@ -1566,7 +1567,7 @@ pub(crate) fn prepare_queued(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> 
         }
         for (key, ()) in page {
             if let Some(entry) = ctx.tx.get(kind::OUTBOX, &key)?
-                && !prepare_entry(ctx, &mut record, entry)?
+                && !prepare_in_order(ctx, &mut record, entry, &mut prior_issue)?
             {
                 space::store(ctx.tx, &record)?;
                 return Ok(false);
@@ -1618,10 +1619,35 @@ fn defer_held_prepared(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 pub(crate) fn prepare_entry(
     ctx: &mut Ctx<'_>,
     record: &mut SpaceRecord,
+    entry: OutboxEntry,
+) -> Result<bool> {
+    if !matches!(entry.state, EntryState::Queued) {
+        return Ok(true);
+    }
+    let mut prior_issue = Timestamp::UNIX_EPOCH;
+    prepare_in_order(ctx, record, entry, &mut prior_issue)
+}
+
+fn prepare_in_order(
+    ctx: &mut Ctx<'_>,
+    record: &mut SpaceRecord,
     mut entry: OutboxEntry,
+    prior_issue: &mut Timestamp,
 ) -> Result<bool> {
     let space = record.space;
     if !matches!(entry.state, EntryState::Queued) {
+        // A previous export may have sealed the prefix before later drafts arrived.
+        if matches!(entry.state, EntryState::Prepared { .. })
+            && entry.meta.kind == Kind::Control
+            && matches!(entry.kind, EntryKind::Message)
+            && let Some(bytes) = body(ctx.tx, &entry)?
+            && let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
+                crate::store::stored_body(&bytes)?.payload
+            && name == crate::gateway_inventory::CONTROL
+        {
+            let signed: Signed<crate::GatewayInventory> = rtk_codec::from_slice(&body)?;
+            *prior_issue = (*prior_issue).max(signed.statement.declaration.statement.issued_at);
+        }
         return Ok(true);
     }
     if ctx.tx.exists(
@@ -1664,7 +1690,12 @@ pub(crate) fn prepare_entry(
         &mut body.payload
         && name == crate::gateway_inventory::CONTROL
     {
-        match verdict(crate::gateway_inventory::prepare(ctx, record, bytes))? {
+        match verdict(crate::gateway_inventory::prepare(
+            ctx,
+            record,
+            bytes,
+            prior_issue,
+        ))? {
             Ok(Some(updated)) => {
                 *bytes = updated;
                 // Own acceptance and an epoch retry must read the same bytes we commit to.

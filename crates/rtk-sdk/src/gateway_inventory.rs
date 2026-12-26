@@ -356,6 +356,7 @@ pub(crate) fn prepare(
     ctx: &Ctx<'_>,
     record: &crate::space::SpaceRecord,
     bytes: &[u8],
+    prior: &mut rtk_types::Timestamp,
 ) -> Result<Option<Vec<u8>>> {
     let signed: Signed<GatewayInventory> = rtk_codec::from_slice(bytes)?;
     let keys = ctx.inner.keys();
@@ -368,10 +369,15 @@ pub(crate) fn prepare(
     if d.device != ctx.inner.device || d.member != ctx.principal()? || d.space != record.space {
         return Err(Outcome::PolicyDenied.into());
     }
-    let renew = verified.freshness(record.policy.generation, ctx.now.max(d.issued_at))
-        != rtk_labels::inventory::DeclarationFreshness::Current;
+    // A preceding draft can have been renewed after this one was written.
+    // It may already be sequenced or just sealed ahead of us in the same batch.
+    let floor = crate::egress::last_issue(ctx, record.space, d.device)?
+        .map_or(*prior, |old| old.max(*prior));
+    let renew = d.issued_at < floor
+        || verified.freshness(record.policy.generation, ctx.now.max(d.issued_at))
+            != rtk_labels::inventory::DeclarationFreshness::Current;
     if renew {
-        if inventory.org_attestation.is_some() {
+        if inventory.org_attestation.is_some() || ctx.now < floor {
             return Err(Outcome::PolicyInputStale.into());
         }
         inventory.declaration = Signed::sign(
@@ -384,6 +390,7 @@ pub(crate) fn prepare(
         )?;
     }
     crate::egress::check_publication(ctx, record.space, &inventory.declaration)?;
+    *prior = inventory.declaration.statement.issued_at;
     if !renew {
         return Ok(None);
     }
