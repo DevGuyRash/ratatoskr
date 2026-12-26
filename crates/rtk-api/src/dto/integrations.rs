@@ -683,6 +683,9 @@ pub enum PingField {
 /// Public registration state. A signing secret appears once, in the answer that made it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WebhookView {
+    /// The ping registrant's latest broker-signed sink acceptance (§9.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ping_delivery: Option<Rce<rtk_proto::Signed<rtk_proto::Receipt>>>,
     #[schemars(with = "Via<RegistrationId>")]
     pub registration: RegistrationId,
     #[schemars(with = "Via<SpaceId>")]
@@ -1215,9 +1218,12 @@ pub struct CallView {
     pub announcement: MessageRef,
     #[schemars(with = "Via<ThreadId>")]
     pub thread: ThreadId,
-    /// The device that started the call; its daemon runs the forwarder.
+    /// The device that started the call. Its daemon runs the forwarder, or names who does.
     #[schemars(with = "Via<DeviceId>")]
     pub starter: DeviceId,
+    /// Who runs the forwarder if the starter's daemon does not, by the starter's word. They see
+    /// which devices join, their network addresses and when they send, and hear nothing.
+    pub forwarded_by: Option<String>,
     #[schemars(with = "Vec<Via<DeviceId>>")]
     pub participants: Vec<DeviceId>,
     /// Participants that muted themselves or were muted.

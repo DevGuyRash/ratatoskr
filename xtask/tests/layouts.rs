@@ -1,0 +1,232 @@
+//! `xtask layouts` accepts exactly the changes after which a build reads what the release wrote.
+
+use std::collections::BTreeMap;
+use xtask::layouts::{self, Change, Layouts};
+use xtask::workspace;
+
+fn changes(released: &str, now: &str) -> Vec<Change> {
+    let read = |text: &str| {
+        let mut layouts = Layouts::default();
+        layouts.add("rtk-example", "lib.rs", text).unwrap();
+        layouts
+    };
+    read(now).changes(&read(released))
+}
+
+const RELEASED: &str = "
+    #[derive(Clone, Serialize, Deserialize)]
+    pub struct Record { pub name: String, pub at: rtk_types::Timestamp }
+    #[derive(Serialize, Deserialize)]
+    enum State { Open { since: u64 }, Moved(u64, String), Closed }
+";
+
+fn with(record: &str, state: &str) -> String {
+    format!(
+        "#[derive(Clone, Serialize, Deserialize)] pub struct Record {{ {record} }}
+         #[derive(Serialize, Deserialize)] enum State {{ {state} }}"
+    )
+}
+const RECORD: &str = "pub name: String, pub at: Timestamp,";
+const STATE: &str = "Open { since: u64 }, Moved(u64, String), Closed,";
+
+#[test]
+fn a_previously_omitted_field_must_still_read_as_absent() {
+    let now = r#"#[derive(Default, Serialize, Deserialize)]
+    struct Record {
+        #[serde(skip_serializing_if = "Vec::is_empty")] labels: Vec<String>
+    }"#;
+    // The release could leave out empty labels. Only the source of the read default differs.
+    let field = now.replace("skip_serializing_if", "default, skip_serializing_if");
+    let container = now.replace("struct Record", "#[serde(default)] struct Record");
+    for (released, at) in [
+        (field, "rtk-example::Record.labels"),
+        (container, "rtk-example::Record"),
+    ] {
+        assert!(changes(&released, &released).is_empty());
+        let found = changes(&released, now);
+        assert_eq!(found.len(), 1, "{released}");
+        assert_eq!(found[0].at, at);
+    }
+}
+
+#[test]
+fn what_leaves_old_records_readable_is_accepted() {
+    for (record, state) in [
+        // Declared in another order, imported otherwise, boxed.
+        ("at: Box<Timestamp>, name: String", STATE),
+        (
+            "name: String, at: Timestamp,
+             #[serde(default, skip_serializing_if = \"Vec::is_empty\")] labels: Vec<String>",
+            STATE,
+        ),
+        // Serde reads an absent `Option` as `None` of itself.
+        (
+            "name: String, at: Timestamp,
+             #[serde(skip_serializing_if = \"Option::is_none\")] owner: Option<u64>",
+            STATE,
+        ),
+        // Never written.
+        (
+            "name: String, at: Timestamp, #[serde(skip)] cache: u64",
+            STATE,
+        ),
+        (
+            RECORD,
+            "Archived, Open { since: u64 }, Moved(u64, String), Closed",
+        ),
+    ] {
+        assert_eq!(
+            changes(RELEASED, &with(record, state)),
+            [],
+            "{record} {state}"
+        );
+    }
+    let new_type = format!("{RELEASED} #[derive(Serialize)] struct New {{ any: u8 }}");
+    assert_eq!(changes(RELEASED, &new_type), []);
+}
+
+#[test]
+fn what_makes_old_records_unreadable_is_named() {
+    for (record, state, at) in [
+        (
+            "name: String, at: Timestamp, more: u64",
+            STATE,
+            "Record.more",
+        ),
+        (
+            "name: String, at: Timestamp, more: Option<u64>",
+            STATE,
+            "Record.more",
+        ),
+        (
+            "name: String, at: Timestamp, #[serde(default)] more: Option<u64>",
+            STATE,
+            "Record.more",
+        ),
+        (
+            "name: String, at: Timestamp,
+             #[serde(skip_serializing_if = \"Vec::is_empty\")] more: Vec<u8>",
+            STATE,
+            "Record.more",
+        ),
+        (
+            "name: String, at: Timestamp,
+             #[serde(with = \"hex\", skip_serializing_if = \"Option::is_none\")] more: Option<u8>",
+            STATE,
+            "Record.more",
+        ),
+        ("name: String", STATE, "Record.at"),
+        ("name: Vec<u8>, at: Timestamp", STATE, "Record.name"),
+        (
+            "#[serde(rename = \"title\")] name: String, at: Timestamp",
+            STATE,
+            "Record.name",
+        ),
+        (
+            "#[serde(default, skip_serializing_if = \"String::is_empty\")] name: String,
+             at: Timestamp",
+            STATE,
+            "Record.name",
+        ),
+        (
+            RECORD,
+            "Open { since: u64 }, Moved(u64, String)",
+            "State::Closed",
+        ),
+        (
+            RECORD,
+            "Open { since: u64 }, Moved(u64), Closed",
+            "State::Moved",
+        ),
+        (
+            RECORD,
+            "Open { since: u64, urgent: bool }, Moved(u64, String), Closed",
+            "State::Open.urgent",
+        ),
+    ] {
+        let found = changes(RELEASED, &with(record, state));
+        let found: Vec<&str> = found.iter().map(|change| change.at.as_str()).collect();
+        assert_eq!(found, [format!("rtk-example::{at}")], "{record} {state}");
+    }
+    assert_eq!(changes(RELEASED, "")[0].at, "rtk-example::Record");
+    let renamed = format!("#[serde(rename_all = \"kebab-case\")] {}", RELEASED.trim());
+    assert_eq!(changes(RELEASED, &renamed)[0].at, "rtk-example::Record");
+}
+
+/// The usual pair: a type that derives only its writing, and the fields its reading declares.
+#[test]
+fn a_type_read_by_hand_is_checked_through_its_fields() {
+    let source = |written: &str, read: &str| {
+        format!(
+            "#[derive(Serialize)] struct Meta {{ id: u64, {written} }}
+             impl<'de> Deserialize<'de> for Meta {{
+                 fn deserialize<D>(d: D) -> Result<Self, D::Error> {{
+                     #[derive(Deserialize)] struct Fields {{ id: u64, {read} }}
+                     todo!()
+                 }}
+             }}
+             #[cfg(test)] mod tests {{ #[derive(Serialize)] struct Meta {{ {written} }} }}"
+        )
+    };
+    let released = source("", "");
+    let omitted = "#[serde(skip_serializing_if = \"Option::is_none\")] head: Option<u64>";
+    let defaulted = "#[serde(default)] head: Newer<Option<u64>>";
+    assert_eq!(changes(&released, &source(omitted, defaulted)), []);
+    let at = |now: String| changes(&released, &now).remove(0).at;
+    assert_eq!(at(source("head: u64", defaulted)), "rtk-example::Meta.head");
+    assert_eq!(
+        at(source(omitted, "head: u64")),
+        "rtk-example::Meta::deserialize::Fields.head"
+    );
+}
+
+#[test]
+fn the_predicate_must_omit_the_default_and_both_must_stay_the_same() {
+    let record = |attributes: &str| {
+        with(
+            &format!("{RECORD} #[serde({attributes})] owner: Option<u64>"),
+            STATE,
+        )
+    };
+    let good = record(r#"default, skip_serializing_if = "Option::is_none""#);
+    for bad in [
+        r#"default, skip_serializing_if = "Option::is_some""#,
+        r#"default = "owner", skip_serializing_if = "Option::is_none""#,
+        r#"default, skip_serializing_if = "unknown""#,
+    ] {
+        for old in [RELEASED, &good] {
+            let found = changes(old, &record(bad));
+            assert_eq!(found.len(), 1, "{bad} against {old}");
+            assert_eq!(found[0].at, "rtk-example::Record.owner");
+        }
+    }
+}
+
+#[test]
+fn an_exception_is_for_one_change_only() {
+    let accepted = BTreeMap::from([(
+        "lib.rs rtk-example::Record.at: Timestamp -> u64".to_owned(),
+        "never stored".to_owned(),
+    )]);
+    let judge = |fields| layouts::judge(&changes(RELEASED, &with(fields, STATE)), &accepted);
+    assert!(judge("name: String, at: u64").is_empty());
+    assert!(!judge("name: String, at: u32").is_empty());
+    assert!(!judge("name: String").is_empty());
+    assert!(!judge(RECORD).is_empty());
+    let found = changes(RELEASED, &with("name: String, at: u64", STATE));
+    let location_only = BTreeMap::from([(
+        "rtk-example::Record.at".to_owned(),
+        "never stored".to_owned(),
+    )]);
+    assert!(!layouts::judge(&found, &location_only).is_empty());
+    let mut blank = accepted;
+    blank.values_mut().next().unwrap().clear();
+    assert!(!layouts::judge(&found, &blank).is_empty());
+}
+
+/// The gate itself: this tree reads what the last release wrote.
+#[test]
+fn this_tree_reads_what_the_release_wrote() {
+    let problems = layouts::check(&workspace::root()).unwrap();
+    assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+}

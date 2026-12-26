@@ -197,6 +197,15 @@ pub struct Deliver {
     pub mls: Vec<u8>,
 }
 
+/// A negotiated §11.5 delivery. Peers without wake.join receive an ordinary Deliver.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinedDelivery {
+    /// The usual delivery, with no independent wake grant.
+    pub delivery: Deliver,
+    /// Evidence of the broker decision, separate from the sender's header.
+    pub join: crate::Signed<crate::WakeJoin>,
+}
+
 impl From<Deliver> for UnvalidatedMessage {
     fn from(deliver: Deliver) -> Self {
         UnvalidatedMessage::new(deliver.annotation, deliver.header, deliver.mls)
@@ -228,13 +237,17 @@ pub struct CursorRead {
     pub space: SpaceId,
     /// Everything after this sequence number.
     pub after: Seq,
-    /// At most this many items.
+    /// At most this many items. Zero requests the authorized end position and live E1 status without deliveries.
     pub max: u32,
 }
 
 /// The end of a cursor read or catch-up for a space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CursorEnd {
+    /// Only a zero-item preview read reports live session E1 availability (§19, §21.5).
+    /// An older peer or an unavailable observation supplies no evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e1_available: Option<bool>,
     /// The space.
     pub space: SpaceId,
     /// The last sequence number sent.
@@ -254,7 +267,7 @@ pub struct AttemptAppend {
 /// The broker's acknowledgment that an evidence append is durable: the commit point after which
 /// an executor may make the external call. Refusals (`fenced`, `journal-unavailable`) come as
 /// [`Refused`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct AttemptAck {
     /// The attempt acknowledged.
     pub attempt_id: AttemptId,
@@ -262,6 +275,30 @@ pub struct AttemptAck {
     pub position: u64,
     /// Whether the append had already landed (a retry with the same dedup key).
     pub deduplicated: bool,
+    /// For a reconciliation, the broker's signature on its ReconciliationCommit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reconciliation: Option<rtk_crypto::Signature>,
+}
+
+impl<'de> Deserialize<'de> for AttemptAck {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            attempt_id: AttemptId,
+            position: u64,
+            deduplicated: bool,
+            #[serde(default)]
+            reconciliation: crate::compat::Newer<Option<rtk_crypto::Signature>>,
+        }
+        let fields: Fields = crate::compat::fields(deserializer)?;
+        Ok(Self {
+            attempt_id: fields.attempt_id,
+            position: fields.position,
+            deduplicated: fields.deduplicated,
+            reconciliation: fields.reconciliation.0,
+        })
+    }
 }
 
 /// A typed refusal of the request with the same `corr`.
@@ -289,6 +326,11 @@ macro_rules! frame_body {
 
 frame_body!(SendMessage, caps::SIGNATURE_BINDING, ops::SEND);
 frame_body!(SendAccepted, caps::SIGNATURE_BINDING, ops::SEND_ACCEPTED);
+frame_body!(
+    JoinedDelivery,
+    rtk_types::capabilities::WAKE_JOIN,
+    "deliver.joined"
+);
 frame_body!(Deliver, caps::SIGNATURE_BINDING, ops::DELIVER);
 frame_body!(Receipts, caps::SIGNATURE_BINDING, ops::RECEIPTS);
 frame_body!(Denial, caps::SIGNATURE_BINDING, ops::DENIAL);

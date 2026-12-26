@@ -3,7 +3,7 @@
 //! broker, the space or a pending confirmation is doing; their voice goes no further than a
 //! message of theirs would; they learn of a call without being handed a reference; and nobody is
 //! left in, or told they are connected to, a call whose starter is gone.
-#![cfg(all(unix, feature = "calls"))]
+#![cfg(feature = "calls")]
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod common;
 #[path = "../../rtk-sdk/tests/common/calls.rs"]
@@ -388,21 +388,20 @@ async fn a_start_asks_after_the_starter_of_the_call_in_its_way() {
         let session = t.b.endpoint.call_session(request.announcement).await;
         session.unwrap().checked
     };
+    // Hold delivery to A so even a fast answer cannot hide the pending question from B.
+    t.gate.hold();
     assert!(reported(
         &b.call::<api_ops::CallEnd>(&request).await,
         Outcome::PolicyDenied
     ));
-    // A's daemon answers by itself, so waiting does not end the call.
-    let asked = t.b.device;
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while t.sequenced_by(asked).await.is_empty() || checked().await.is_some() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("asked and answered");
-    clock.advance(rtk_sdk::calls::SERVING_ANSWER);
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    common::eventually(&t.b.endpoint, || async { checked().await.is_some() }).await;
+    // Give A the last second to answer. Status runs B's call reconciliation while A is slow.
+    let remaining = DurationMs::from_secs(1);
+    clock.advance(rtk_sdk::calls::SERVING_ANSWER.saturating_sub(remaining));
+    assert!(status(&b, &request).await.call.active);
+    t.gate.release();
+    common::eventually(&t.b.endpoint, || async { checked().await.is_none() }).await;
+    clock.advance(remaining);
     assert!(status(&b, &request).await.call.active);
     a.crash().await;
     assert!(reported(
@@ -490,7 +489,8 @@ async fn an_address_that_cannot_carry_the_call_is_refused_with_its_reason() {
             } => reason,
             reply => panic!("{reply:?}"),
         };
-    assert!(reason(&unset).await.contains("configure calls.bind_ip"));
+    let said = reason(&unset).await;
+    assert!(said.contains("configure calls.bind_ip"), "{said}");
     unset.close().await;
     let elsewhere = Socket::provisioned(&t.b, t.bc.clone(), &t.pki, |components| {
         format!(

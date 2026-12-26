@@ -77,7 +77,47 @@ async fn production_blob_transport_seals_uploads_and_the_router_reads_authentica
             ..
         }
     ));
+    let mut copy = send(
+        space,
+        93,
+        "copy",
+        vec![AttachmentInput {
+            expires_at: None,
+            name: "copy.bin".into(),
+            media_type: "application/octet-stream".into(),
+            source: AttachmentSource::Stored { message, index: 0 },
+        }],
+    );
+    let preview = |send: &MessageSendRequest| PreflightRequest {
+        action: PreflightAction::Send(send.clone()),
+        cached_only: true,
+    };
+    copy.attachments[0].name.push('\n');
+    assert!(matches!(
+        api.call::<ops::Preflight>(&preview(&copy)).await.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::Malformed,
+            ..
+        }
+    ));
+    copy.attachments[0].name.pop();
+    copy.attachments.resize(65, copy.attachments[0].clone());
+    assert!(matches!(
+        api.call::<ops::Preflight>(&preview(&copy)).await.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::Malformed,
+            ..
+        }
+    ));
+    copy.attachments.truncate(1);
     runtime.endpoint().burn_local(message).await.unwrap();
+    assert!(matches!(
+        api.call::<ops::Preflight>(&preview(&copy)).await.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::TargetBurned,
+            ..
+        }
+    ));
     assert!(matches!(
         api.call::<ops::AttachmentRead>(&AttachmentReadRequest {
             message,
@@ -210,20 +250,54 @@ async fn staged_uploads_and_same_space_stored_copies_are_sent_under_fresh_keys()
             .await,
         );
     }
-    queued(
-        api.call::<ops::MessageSend>(&send(
-            space,
-            1,
-            "staged upload",
-            vec![AttachmentInput {
-                name: "staged.bin".into(),
-                media_type: "application/octet-stream".into(),
-                source: AttachmentSource::Staged { upload },
-            }],
-        ))
-        .await,
+    let staged = send(
+        space,
+        1,
+        "staged upload",
+        vec![AttachmentInput {
+            expires_at: None,
+            name: "staged.bin".into(),
+            media_type: "application/octet-stream".into(),
+            source: AttachmentSource::Staged { upload },
+        }],
     );
+    let first = api.call::<ops::MessageSend>(&staged).await;
     let original = delivered(&api, space, "staged upload").await;
+    completed(api.call::<ops::BlobRemove>(&BlobRequest { upload }).await);
+    let replay = completed(api.call::<ops::MessageSend>(&staged).await);
+    assert_eq!(replay.message, original.message);
+    assert_eq!(replay.idempotency_key, Some(staged.idempotency_key));
+    assert_eq!(replay.requested, rtk_types::WakeLevel::None);
+    assert_eq!(replay.granted, rtk_types::WakeLevel::None);
+    if let Reply::Completed { result } = &first.reply {
+        assert_eq!(&replay, result);
+    }
+    queued(first);
+    let preview = |send: &MessageSendRequest| PreflightRequest {
+        action: PreflightAction::Send(send.clone()),
+        cached_only: true,
+    };
+    assert!(
+        matches!(api.call::<ops::Preflight>(&preview(&staged)).await.reply,
+        Reply::Reported { outcome: rtk_types::Outcome::Unknown, reason: Some(reason), .. }
+            if reason.contains("reuses an existing submission"))
+    );
+    let mut changed = staged.clone();
+    changed.attachments[0].name.push('x');
+    assert!(matches!(
+        api.call::<ops::Preflight>(&preview(&changed)).await.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::CasConflict,
+            ..
+        }
+    ));
+    assert!(matches!(
+        api.call::<ops::MessageSend>(&changed).await.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::CasConflict,
+            ..
+        }
+    ));
     assert_eq!(original.attachments[0].name, "staged.bin");
     assert_eq!(original.attachments[0].size, bytes.len() as u64);
     assert_eq!(
@@ -237,6 +311,7 @@ async fn staged_uploads_and_same_space_stored_copies_are_sent_under_fresh_keys()
             2,
             "stored copy",
             vec![AttachmentInput {
+                expires_at: None,
                 name: "copy.bin".into(),
                 media_type: "application/octet-stream".into(),
                 source: AttachmentSource::Stored {
@@ -277,6 +352,7 @@ async fn staged_uploads_and_same_space_stored_copies_are_sent_under_fresh_keys()
             4,
             "copy of a burned file",
             vec![AttachmentInput {
+                expires_at: None,
                 name: "burned.bin".into(),
                 media_type: "application/octet-stream".into(),
                 source: AttachmentSource::Stored {
@@ -305,6 +381,7 @@ async fn staged_uploads_and_same_space_stored_copies_are_sent_under_fresh_keys()
             3,
             "copy from another space",
             vec![AttachmentInput {
+                expires_at: None,
                 name: "other.bin".into(),
                 media_type: "application/octet-stream".into(),
                 source: AttachmentSource::Stored {
@@ -323,6 +400,73 @@ async fn staged_uploads_and_same_space_stored_copies_are_sent_under_fresh_keys()
         reply => panic!("another space's attachment is not copied by a send: {reply:?}"),
     }
     api.close().await;
+    drop(runtime);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn message_send_expires_one_attachment_at_the_broker_and_in_the_local_cache() {
+    use rtk_sdk::BlobTransport;
+    use rtk_types::{DurationMs, HasOutcome, Outcome};
+
+    let (state, runtime, server, space, _) = support::broker_runtime().await;
+    let api = Api::start(state.path(), runtime.clone()).await;
+    let client = runtime.sequencer().await.unwrap();
+    let deadline = runtime
+        .endpoint()
+        .now()
+        .saturating_add(DurationMs::from_secs(10));
+    let text = "keep this message";
+    queued(
+        api.call::<ops::MessageSend>(&send(
+            space,
+            46,
+            text,
+            vec![AttachmentInput {
+                expires_at: Some(deadline),
+                name: "brief.txt".into(),
+                media_type: "text/plain".into(),
+                source: AttachmentSource::Inline {
+                    data: b"brief".to_vec(),
+                },
+            }],
+        ))
+        .await,
+    );
+    let before = delivered(&api, space, text).await;
+    assert_eq!(before.attachments[0].expires_at, Some(deadline));
+    assert!(!before.attachments[0].erased);
+    let message = before.message;
+    let hash = runtime.endpoint().body(message).await.unwrap().attachments[0].ciphertext_hash;
+    assert_eq!(read_all(&api, message, 5).await, b"brief");
+    let remaining = deadline
+        .as_millis()
+        .saturating_sub(runtime.endpoint().now().as_millis());
+    tokio::time::sleep(std::time::Duration::from_millis(remaining + 1)).await;
+    assert_eq!(
+        client.get(space, hash, 0).await.unwrap_err().outcome(),
+        Outcome::NotFound
+    );
+    let after = delivered(&api, space, text).await;
+    assert_eq!(after.message, message);
+    assert_eq!(after.attachments[0].name, "brief.txt");
+    assert!(after.attachments[0].erased);
+    assert!(matches!(
+        api.call::<ops::AttachmentRead>(&AttachmentReadRequest {
+            message,
+            index: 0,
+            offset: 0,
+            length: 5
+        })
+        .await
+        .reply,
+        Reply::Reported {
+            outcome: Outcome::TargetBurned,
+            ..
+        }
+    ));
+    api.close().await;
+    drop(client);
     drop(runtime);
     server.shutdown().await;
 }

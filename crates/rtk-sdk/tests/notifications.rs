@@ -530,11 +530,30 @@ async fn a_space_can_forbid_notify_even_when_the_recipient_allows_its_posture() 
 /// may happen in the space before the deadline, an hour away here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_quorum_wake_outlasts_a_busy_sequencer() {
+    poll_quorum(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_quorum_poll_honors_the_sequencers_fired_decision() {
+    poll_quorum(true).await;
+}
+
+async fn poll_quorum(late: bool) {
     use rtk_wake::QuorumDecision::{Fired, Pending};
-    let t = Team::new(Arc::new(SystemClock), 471).await;
+    let clock = ManualClock::new(SystemClock.now());
+    let time: Arc<dyn Clock> = if late {
+        Arc::new(clock.clone())
+    } else {
+        Arc::new(SystemClock)
+    };
+    let t = Team::new(time, 471).await;
     let message = t.alice_sends(text(t.space, t.thread, "please read")).await;
-    t._broker
-        .answer_quorums([Ok(Pending), Err(Outcome::Overloaded), Ok(Fired)]);
+    if late {
+        t._broker.answer_quorums([Ok(Pending), Ok(Fired)]);
+    } else {
+        t._broker
+            .answer_quorums([Ok(Pending), Err(Outcome::Overloaded), Ok(Fired)]);
+    }
     let spec = |targets: BTreeSet<PrincipalId>| rtk_sdk::QuorumWakeSpec {
         space: t.space,
         id: rtk_types::RequestId::from_bytes([1; 16]),
@@ -560,6 +579,9 @@ async fn a_quorum_wake_outlasts_a_busy_sequencer() {
         .await
         .unwrap();
     assert_eq!(arranged.progress, rtk_sdk::QuorumProgress::Pending);
+    if late {
+        clock.advance(DurationMs::from_days(2));
+    }
     eventually(&t.alice.endpoint, || async {
         let quorums = t.alice.endpoint.quorums(Some(t.space)).await.unwrap();
         matches!(quorums[0].progress, rtk_sdk::QuorumProgress::Fired(_))
@@ -585,4 +607,28 @@ async fn a_wake_for_somebody_outside_the_space_is_refused() {
     }
     let id = send(&[t.bob.principal]).await.unwrap();
     t.a.wait_accepted(id, WAIT).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_and_over_budget_replies_stay_visible_without_another_badge() {
+    let clock = ManualClock::new(SystemClock.now());
+    let t = Team::new(Arc::new(clock.clone()), 447).await;
+    for n in 0..9 {
+        let original = t.alice_sends(text(t.space, t.thread, "status?")).await;
+        for repeat in 0..=usize::from(n == 0) {
+            let mut answer = text(t.space, t.thread, "ready");
+            answer.reply_to = Some(original);
+            let reply = t.bob_sends(answer).await;
+            let entry = t.alice.endpoint.inbox_entry(reply).await.unwrap().unwrap();
+            assert_eq!(entry.replied_to, n < 8 && repeat == 0);
+        }
+        assert_eq!(t.alice.endpoint.replied_to(original).await.unwrap(), n < 8);
+    }
+    clock.advance(DurationMs::from_secs(61));
+    let original = t.alice_sends(text(t.space, t.thread, "again?")).await;
+    let mut answer = text(t.space, t.thread, "yes");
+    answer.reply_to = Some(original);
+    t.bob_sends(answer).await;
+    assert!(t.alice.endpoint.replied_to(original).await.unwrap());
+    t.close().await;
 }

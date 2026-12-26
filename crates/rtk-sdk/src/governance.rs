@@ -614,8 +614,11 @@ impl Endpoint {
             rtk_policy::validate_narrowing(&old, &manifest)?;
             publish_narrowing(ctx, Some(&old), &manifest)?;
             crate::identity_bindings::retain_manifest(ctx, &old)?;
-            crate::consent_review::denied_here(ctx, Some(&old), &manifest)?;
-            ctx.tx.put(kind::SINGLETON, b"consent-manifest", &manifest)
+            let denied = crate::consent_review::denied_here(ctx, Some(&old), &manifest)?;
+            crate::blocks::decided(ctx, &denied)?;
+            ctx.tx
+                .put(kind::SINGLETON, b"consent-manifest", &manifest)?;
+            crate::blocks::tell(ctx, None)
         })
         .await?;
         self.reconsider_airlock().await;
@@ -885,6 +888,16 @@ fn audit_key(space: SpaceId, role: &str, version: Generation) -> Vec<u8> {
     .concat()
 }
 
+/// The sequenced edit itself, where this member saw it rather than joining later.
+pub(crate) fn binding_seq(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    name: &str,
+    version: Generation,
+) -> Result<Option<Seq>> {
+    tx.get("role-binding-seq", &audit_key(space, name, version))
+}
+
 /// A role's current version.
 pub(crate) fn current_role(
     ctx: &Ctx<'_>,
@@ -1128,6 +1141,11 @@ pub(crate) fn apply_role_edit(
     // What an issuer stopped holding before this position (a role that expired) is cut first.
     prune_grants(ctx, &mut record.policy, ctx.now)?;
     keep_audit(ctx.tx, edit, &audit)?;
+    ctx.tx.put(
+        "role-binding-seq",
+        &audit_key(space, &edit.role, edit.version),
+        &seq,
+    )?;
     if edit.mutation == RoleMutation::ReplaceAuthority {
         let mut stop = record
             .policy
@@ -1912,9 +1930,11 @@ pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         ControllerStatementBody::BridgeOptIn { target, expiry, .. } => {
             crate::consent_review::bounded_opt_in(ctx, target, *expiry)?;
         }
-        // It is decided in the order of its space, not in the identity journal
-        // ([`Endpoint::widen_derivative_consent`]).
-        ControllerStatementBody::DerivativeLoosen { .. } => {
+        // The one is decided in the order of its space, the other at this endpoint alone, and neither
+        // in the identity journal ([`Endpoint::widen_derivative_consent`],
+        // [`Endpoint::accept_mention_pull`]).
+        ControllerStatementBody::DerivativeLoosen { .. }
+        | ControllerStatementBody::MentionPull { .. } => {
             return Err(Outcome::PolicyDenied.into());
         }
         _ => {}
@@ -1988,6 +2008,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         | ControllerStatementBody::Veto { .. }
         | ControllerStatementBody::AskAnswer { .. }
         | ControllerStatementBody::DerivativeLoosen { .. }
+        | ControllerStatementBody::MentionPull { .. }
         | ControllerStatementBody::Reveal { .. } => {}
     }
     Ok(())

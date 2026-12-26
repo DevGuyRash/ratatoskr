@@ -11,11 +11,11 @@ mod sdk;
 use common::{Backend, Env, Start, Stores, WAIT};
 use rtk_proto::{PrincipalKind, Resolution, Scope};
 use rtk_sdk::{BrokerClient, EffectOutcome, EffectRunner, SdkError};
-use rtk_store::JournalStore;
 use rtk_types::{DurationMs, Generation, RequestId, SpaceId, WakeLevel};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// An outside system whose answer never says whether it acted.
-struct NoAnswer;
+struct NoAnswer(AtomicUsize);
 impl rtk_sdk::ExternalSystem for NoAnswer {
     fn declaration(&self) -> rtk_sdk::ExternalDeclaration {
         rtk_sdk::ExternalDeclaration {
@@ -29,6 +29,7 @@ impl rtk_sdk::ExternalSystem for NoAnswer {
         "https://pager.invalid/notify"
     }
     async fn call(&self, _: &rtk_sdk::EffectPermit, _: &str, _: &[u8]) -> rtk_sdk::CallResult {
+        self.0.fetch_add(1, Ordering::SeqCst);
         rtk_sdk::CallResult::Ambiguous(rtk_sdk::ExternalResponse {
             status: None,
             body: vec![],
@@ -50,7 +51,7 @@ struct Pair {
 impl Pair {
     /// The executor's one attempt at an effect whose outcome stays unknown. The owner's device made
     /// none, and holds the executor's sealed copy.
-    async fn unknown_effect(&self) -> RequestId {
+    async fn submit(&self) -> RequestId {
         let owner = &self.owner.endpoint;
         let capability = owner
             .grant_capability(
@@ -82,13 +83,18 @@ impl Pair {
             inbox.iter().any(|entry| entry.message.seq == seq)
         })
         .await;
+        request
+    }
+
+    async fn execute(&self, request: RequestId, sink: &NoAnswer) {
+        let owner = &self.owner.endpoint;
         let runner = EffectRunner::new(self.executor.endpoint.clone());
         runner
             .claim(&self.worker, self.space, request, Generation(1))
             .await
             .unwrap();
         let outcome = runner
-            .run(&self.worker, self.space, request, &NoAnswer)
+            .run(&self.worker, self.space, request, sink)
             .await
             .unwrap();
         assert_eq!(outcome, EffectOutcome::OutcomeUnknown { reason: None });
@@ -98,7 +104,6 @@ impl Pair {
             known.unwrap().len() == 1
         })
         .await;
-        request
     }
 
     /// The owner's device settles `request` with nothing but its token.
@@ -131,7 +136,23 @@ impl Pair {
 /// gap from the broker alone: with its token it gets a proposal, and nothing is recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_token_settles_no_effect_the_restored_broker_marked() {
-    let env = Env::new(Backend::Sqlite).await.unwrap();
+    boundary(Backend::Sqlite, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn post_backup_attempt_sqlite() {
+    boundary(Backend::Sqlite, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn post_backup_attempt_postgres() {
+    boundary(Backend::Postgres, true).await;
+}
+
+async fn boundary(backend: Backend, rollback: bool) {
+    let Some(env) = Env::new(backend).await else {
+        return;
+    };
     let (pki, anchor) = pki::broker_pki(&env);
     let owner = sdk::Member::enroll(&pki, 7901, PrincipalKind::Human).await;
     let executor = sdk::Member::enroll(&pki, 7902, PrincipalKind::Agent).await;
@@ -201,21 +222,85 @@ async fn a_token_settles_no_effect_the_restored_broker_marked() {
         space,
     };
     let journaled = async || {
-        rtk_store::SqliteJournalStore::open(env.path(&Stores::main(&env).evidence))
-            .unwrap()
-            .head(Scope::Space(space))
+        env.journal_head(common::Db::Evidence, Scope::Space(space))
             .await
-            .unwrap()
             .position
     };
-    let request = pair.unknown_effect().await;
-    broker.stop().await;
+    let sink = NoAnswer(AtomicUsize::new(0));
+    let request = pair.submit().await;
+    let main = Stores::main(&env);
+    let missing = if rollback {
+        broker.stop().await;
+        let snapshot = async |source: &str, name: &str| {
+            match backend {
+                Backend::Sqlite => {
+                    rusqlite::Connection::open(env.path(source))
+                        .unwrap()
+                        .execute("VACUUM INTO ?1", [env.path(name).to_str().unwrap()])
+                        .unwrap();
+                }
+                Backend::Postgres => {
+                    env.pg
+                        .as_ref()
+                        .unwrap()
+                        .execute(
+                            "postgres",
+                            &format!("CREATE DATABASE {name} TEMPLATE {source}"),
+                        )
+                        .await;
+                }
+            }
+            name.to_owned()
+        };
+        let complete = Stores {
+            primary: snapshot(&main.primary, "before_complete").await,
+            ..main.clone()
+        };
+        let missing = Stores {
+            primary: snapshot(&main.primary, "before_gap").await,
+            evidence: snapshot(&main.evidence, "without_attempt").await,
+            ..main.clone()
+        };
+        let broker = env.start(options.clone()).await;
+        pair.reads_the_journal().await;
+        pair.worker.connected(WAIT).await.unwrap();
+        pair.execute(request, &sink).await;
+        broker.stop().await;
 
+        let recovered = env
+            .start_with(&complete, env.seed, options.clone(), None)
+            .await;
+        assert_eq!(recovered.mode, rtk_broker::ServingMode::Serving);
+        assert!(recovered.report.evidence_gaps.is_empty());
+        pair.reads_the_journal().await;
+        assert!(
+            pair.owner
+                .endpoint
+                .unknown_effects(Some(space))
+                .await
+                .unwrap()
+                .effects
+                .iter()
+                .any(|e| e.request == request)
+        );
+        recovered.stop().await;
+        missing
+    } else {
+        pair.execute(request, &sink).await;
+        broker.stop().await;
+        main.clone()
+    };
+    assert_eq!(sink.0.load(Ordering::SeqCst), 1);
     let restored = env
-        .start(Start {
-            restored: true,
-            ..options.clone()
-        })
+        .start_with(
+            &missing,
+            env.seed,
+            Start {
+                restored: true,
+                ..options.clone()
+            },
+            None,
+        )
         .await;
     let marked = &restored.report.evidence_gaps;
     assert!(
@@ -223,7 +308,12 @@ async fn a_token_settles_no_effect_the_restored_broker_marked() {
         "{marked:?}"
     );
     restored.stop().await;
-    let broker = env.start(options).await;
+    // The operator recovers the actual journal. The request's mark survives.
+    let repaired = Stores {
+        evidence: main.evidence,
+        ..missing
+    };
+    let broker = env.start_with(&repaired, env.seed, options, None).await;
     assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
 
     pair.reads_the_journal().await;
@@ -235,10 +325,29 @@ async fn a_token_settles_no_effect_the_restored_broker_marked() {
     );
     assert_eq!(journaled().await, before, "nothing was recorded");
 
-    // Nothing but the mark stood in its way: what is attempted now has no gap.
-    let later = pair.unknown_effect().await;
-    pair.settles(later).await.unwrap();
-    assert!(journaled().await > before);
+    let retried = EffectRunner::new(pair.executor.endpoint.clone())
+        .run(&pair.worker, space, request, &sink)
+        .await;
+    assert!(
+        matches!(
+            retried,
+            Ok(EffectOutcome::OutcomeUnknown { .. })
+                | Err(SdkError::Outcome(
+                    rtk_types::Outcome::BrokerRecordRegressed
+                        | rtk_types::Outcome::OutcomeUnknown { .. }
+                        | rtk_types::Outcome::Fenced
+                ))
+        ),
+        "{retried:?}"
+    );
+    assert_eq!(sink.0.load(Ordering::SeqCst), 1);
+    if !rollback {
+        // An unrelated effect on the intact primary still settles normally.
+        let later = pair.submit().await;
+        pair.execute(later, &sink).await;
+        pair.settles(later).await.unwrap();
+        assert!(journaled().await > before);
+    }
 
     pair.author.close().await;
     pair.worker.close().await;

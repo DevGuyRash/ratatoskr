@@ -277,6 +277,13 @@ pub(crate) fn require_whole(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     }
     Ok(())
 }
+/// Whether this device's human took the loss of the broker's record of `space`, so that nobody
+/// waits for the space to go on.
+pub(crate) fn given_up(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(tx
+        .get::<Regressed>(REGRESSION, &regression_key(Some(space)))?
+        .is_some_and(|regressed| regressed.acknowledged.is_some()))
+}
 /// Where the broker's record of `space` was found to end, while that is short.
 pub(crate) fn lost_from(tx: &Tx<'_>, space: SpaceId) -> Result<Option<u64>> {
     Ok(tx
@@ -442,6 +449,24 @@ fn separation(ctx: &Ctx<'_>, space: Option<SpaceId>) -> Result<crate::Separation
 }
 
 impl Endpoint {
+    /// The broker's loss that holds what waits in the outbox as `id`, when one does.
+    pub async fn loss_holding(&self, id: crate::OutboxId) -> Result<Option<Regression>> {
+        self.run(move |ctx| {
+            let Some(entry) = crate::outbox::load(ctx.tx, id)? else {
+                return Ok(None);
+            };
+            let of_space = ctx
+                .tx
+                .get::<Regressed>(REGRESSION, &regression_key(Some(entry.space)))?;
+            let of_device = ctx
+                .tx
+                .get::<Regressed>(REGRESSION, &regression_key(None))?
+                .filter(|regressed| regressed.acknowledged.is_none());
+            Ok(of_space.or(of_device).map(|regressed| regressed.of))
+        })
+        .await
+    }
+
     /// What stands in the way of work in `space`, and what its human knows of it.
     pub async fn trouble(&self, space: SpaceId) -> Result<Trouble> {
         self.run(move |ctx| {

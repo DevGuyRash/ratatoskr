@@ -75,6 +75,7 @@ async fn lifecycle(visibility: Discoverability) {
                 discoverability: None,
                 retention: None,
                 required_capabilities: None,
+                required_proven: Vec::new(),
                 policy: Some(policy),
                 profile: None,
                 history_policy: None,

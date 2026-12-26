@@ -55,7 +55,12 @@ pub(crate) fn matrix(seed: u64) -> Result<Checks, Error> {
                         };
                         let expected_sc = match (os, install, sc, x) {
                             (_, _, Sc::Sc1, _) => Sc::Sc1,
-                            (Platform::Linux, InstallType::System, Sc::Sc2, _)
+                            (
+                                Platform::Linux | Platform::MacOs | Platform::Windows,
+                                InstallType::System,
+                                Sc::Sc2,
+                                _,
+                            )
                             | (Platform::Linux, InstallType::User, _, X::X2) => Sc::Sc2,
                             _ => Sc::Sc3,
                         };

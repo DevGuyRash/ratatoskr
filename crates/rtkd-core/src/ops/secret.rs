@@ -468,6 +468,10 @@ async fn prepare_put(
     if metadata.origin == IngestOrigin::Import && !local {
         metadata.origin = IngestOrigin::ImportFromDevice;
     }
+    // Who makes a secret for itself is held to the same rule as whoever receives one.
+    if local {
+        crate::bound_use::require_member(endpoint.endpoint(), metadata.space).await?;
+    }
     let others: Vec<_> = metadata
         .recipients
         .iter()
@@ -496,18 +500,27 @@ async fn prepare_put(
             ));
         }
     };
-    if !others.is_empty() {
+    let releases = if others.is_empty() {
+        Ok(())
+    } else {
         match metadata.origin {
             // It waits at this custodian until its creator confirms whom it goes to.
             IngestOrigin::Import | IngestOrigin::ImportFromDevice => {
-                recipients::checkable(&endpoint, peer(&context)?).await?;
+                recipients::checkable(&endpoint, peer(&context)?).await
             }
             IngestOrigin::Generate | IngestOrigin::Exchange => {
-                peer(&context)?.releases_to_named_keys()?;
+                peer(&context)?.releases_to_named_keys()
             }
         }
-    }
-    let others = recipients::custodians(&endpoint, metadata.space, &others).await?;
+    };
+    let found = recipients::custodians(&endpoint, metadata.space, &others).await;
+    let others = match (releases, found) {
+        (Ok(()), found) => found?,
+        // Another agent of this installation has the same custodian, which needs nobody's word on
+        // whose key its own is.
+        (Err(_), Ok(found)) if recipients::own_custodian(peer(&context)?, &found).await? => found,
+        (Err(refused), _) => return Err(refused),
+    };
     // The slot this put fills: a new handle, or the next generation of an active secret the
     // caller created in this space (§7.11 "rotate"). A rotation by import keeps its lineage
     // (R-CONT); a generated value is independent and starts its own (R-IND′).
@@ -823,6 +836,22 @@ async fn plan_record(
             ))
         })
         .unzip();
+    // A custodian holds each secret for one of its principals: agents of one installation share a
+    // custodian, and the end of a secret for one of them would be its end for the other.
+    let present = info.identity.custodian_key;
+    let keepers: std::collections::BTreeSet<_> = custodians
+        .iter()
+        .map(|recipient| match recipient.custodian_key {
+            key if info.identity.earlier.contains(&key) => present.to_bytes(),
+            key => key.to_bytes(),
+        })
+        .collect();
+    if keepers.len() != custodians.len() {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "two of these recipients keep their secrets with the same custodian, as agents of one installation do: put the value once for each of them, and it still counts as one",
+        ));
+    }
     if *local
         && !metadata.policy.veiled_uses.is_empty()
         && let Some(reason) = info.veiled_unavailable()
@@ -842,7 +871,13 @@ async fn plan_record(
         let client = endpoint.sequencer().await?;
         recipients::admit(&client, metadata.space, &policy, slot.nonce, others).await?;
     }
-    if let Some(provision) = crate::custody::network_provision(&context.state_dir)? {
+    // Every agent of the installation uses its custodian, whose destinations the operator pinned
+    // in the installation's own directory.
+    let installation = context.agents.installation_of(endpoint).await;
+    let provisioned = installation
+        .as_ref()
+        .map_or(context.state_dir.as_path(), |owner| owner.state_directory());
+    if let Some(provision) = crate::custody::network_provision(provisioned)? {
         for clause in &mut policy.uses {
             // A verdict is given where the key is, and nothing is sent.
             if clause.name == "bound:webhook-verify:verify" {
@@ -2114,12 +2149,6 @@ async fn install(
         // A ceremony refusal keeps its proposal ID: the ceremony wrapper attaches it.
         rtk_custodian::protocol::IngestAnswer::Refused(outcome) => {
             return Err(Error::refused(outcome, "custodian activation"));
-        }
-        rtk_custodian::protocol::IngestAnswer::NeedsPolicy { .. } => {
-            return Err(Error::refused(
-                Outcome::PolicyDenied,
-                "activation requires lineage policy reconciliation",
-            ));
         }
         _ => return Err(Error::malformed("secret activation reply")),
     };

@@ -648,6 +648,7 @@ pub fn start_command() -> CallCommand {
     CallCommand::Start {
         id: CallId([7; 16]),
         forwarder: "127.0.0.1:41001".parse().unwrap(),
+        forwarded_by: None,
         bandwidth: Bandwidth {
             downlink_bps: 160_000,
             stream_bps: 80_000,

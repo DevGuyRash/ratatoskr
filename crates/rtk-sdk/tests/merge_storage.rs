@@ -283,6 +283,7 @@ async fn workflow_evidence(kind: &'static str, seed: u64) {
             resolution: rtk_proto::Resolution::ConfirmedDone,
             reconciler: member.device,
             time: pki.now(),
+            ceremony: None,
             next_attempt_epoch: None,
         },
         &signer,

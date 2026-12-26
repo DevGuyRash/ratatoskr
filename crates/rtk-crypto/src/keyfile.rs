@@ -169,6 +169,45 @@ impl MachineKey {
             Err(error) => Err(error),
         }
     }
+
+    /// As [`Self::load_or_create`], with the key in the file under this account's own data
+    /// protection (`CryptProtectData`, §17.5): whoever gets the file without being able to act as
+    /// the account cannot open it. For an account that has no password somebody could reset,
+    /// because a reset takes the protection's keys with it.
+    #[cfg(windows)]
+    pub fn load_or_create_protected(path: &Path) -> Result<Self, KeyStoreError> {
+        use windows_dpapi::{Scope, decrypt_data, encrypt_data};
+        const PURPOSE: Option<&[u8]> = Some(b"ratatoskr.machine-key");
+        // More than any protected form of 32 bytes.
+        const LIMIT: u64 = 4096;
+        let refused = |_| {
+            KeyStoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "this account's data protection refused the machine key",
+            ))
+        };
+        private_files_supported(path)?;
+        let mut key = Zeroizing::new([0u8; 32]);
+        match open_private(path) {
+            Ok(file) => {
+                let mut held = Vec::new();
+                file.take(LIMIT).read_to_end(&mut held)?;
+                let opened =
+                    Zeroizing::new(decrypt_data(&held, Scope::User, PURPOSE).map_err(refused)?);
+                if opened.len() != key.len() {
+                    return Err(KeyStoreError::Malformed);
+                }
+                key.copy_from_slice(&opened);
+            }
+            Err(KeyStoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                OsRng.fill_bytes(key.as_mut());
+                let held = encrypt_data(key.as_ref(), Scope::User, PURPOSE).map_err(refused)?;
+                write_atomically(path, &held)?;
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(MachineKey(key))
+    }
 }
 
 /// The secret a key file is wrapped under.

@@ -18,13 +18,31 @@ struct ApplyStall {
     released: tokio::sync::oneshot::Receiver<()>,
 }
 
-struct StandingStall {
+struct ScopeStall {
     scope: Scope,
     observed: tokio::sync::oneshot::Sender<()>,
     released: tokio::sync::oneshot::Receiver<()>,
 }
 
+fn hold_scope(
+    stall: &Mutex<Option<ScopeStall>>,
+    scope: Scope,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (observed, entered) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    *stall.lock().unwrap() = Some(ScopeStall {
+        scope,
+        observed,
+        released,
+    });
+    (entered, release)
+}
+
 struct PageStall {
+    before: bool,
     space: SpaceId,
     from: Seq,
     observed: tokio::sync::oneshot::Sender<()>,
@@ -46,7 +64,10 @@ pub struct Counting<S> {
     scopes_before_failure: Arc<Mutex<Option<usize>>>,
     unavailable: Arc<Mutex<Option<Scope>>>,
     standing_reads: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
-    standing_stall: Arc<Mutex<Option<StandingStall>>>,
+    standing_stall: Arc<Mutex<Option<ScopeStall>>>,
+    head_stall: Arc<Mutex<Option<ScopeStall>>>,
+    generation_task: Arc<Mutex<Option<tokio::task::Id>>>,
+    generation_stall: Arc<Mutex<Option<ScopeStall>>>,
     page_stall: Arc<Mutex<Option<PageStall>>>,
     register_stall: Arc<Mutex<Option<RegisterStall>>>,
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
@@ -64,6 +85,9 @@ impl<S> Counting<S> {
             unavailable: Arc::default(),
             standing_reads: Arc::default(),
             standing_stall: Arc::default(),
+            head_stall: Arc::default(),
+            generation_task: Arc::default(),
+            generation_stall: Arc::default(),
             page_stall: Arc::default(),
             register_stall: Arc::default(),
             apply_stall: Arc::default(),
@@ -91,14 +115,17 @@ impl<S> Counting<S> {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
-        let (observed, entered) = tokio::sync::oneshot::channel();
-        let (release, released) = tokio::sync::oneshot::channel();
-        *self.standing_stall.lock().unwrap() = Some(StandingStall {
-            scope,
-            observed,
-            released,
-        });
-        (entered, release)
+        hold_scope(&self.standing_stall, scope)
+    }
+
+    pub fn hold_head(
+        &self,
+        scope: Scope,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        hold_scope(&self.head_stall, scope)
     }
 
     pub fn take_reads(&self) -> Vec<(Scope, u64)> {
@@ -113,6 +140,18 @@ impl<S> Counting<S> {
         *self.register_failure.lock().unwrap() = Some(space);
     }
 
+    /// Pause after the lease generation has been chosen and before any
+    /// store advances, so a second broker can acquire the same generation.
+    pub fn hold_generation(
+        &self,
+        space: SpaceId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        hold_scope(&self.generation_stall, Scope::Space(space))
+    }
+
     pub fn hold_page(
         &self,
         space: SpaceId,
@@ -124,12 +163,26 @@ impl<S> Counting<S> {
         let (observed, seen) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         *self.page_stall.lock().unwrap() = Some(PageStall {
+            before: false,
             from,
             space,
             observed,
             released,
         });
         (seen, release)
+    }
+
+    pub fn hold_before_page(
+        &self,
+        space: SpaceId,
+        from: Seq,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let pair = self.hold_page(space, from);
+        self.page_stall.lock().unwrap().as_mut().unwrap().before = true;
+        pair
     }
 
     pub fn hold_next_register_read(
@@ -240,6 +293,10 @@ pub async fn start_with(
 impl<S: PrimaryStore> PrimaryStore for Counting<S> {
     type Txn = S::Txn;
 
+    async fn primary_durability(&self) -> StoreResult<rtk_store::Durability> {
+        self.inner.primary_durability().await
+    }
+
     fn claims_since(
         &self,
         since: Timestamp,
@@ -251,13 +308,27 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
         self.inner.ensure_space(space)
     }
 
-    fn advance_generation(
+    async fn advance_generation(
         &self,
         space: SpaceId,
         generation: Generation,
         holder: BrokerId,
-    ) -> impl Future<Output = StoreResult<()>> + Send {
-        self.inner.advance_generation(space, generation, holder)
+    ) -> StoreResult<()> {
+        let stall = self
+            .generation_stall
+            .lock()
+            .unwrap()
+            .take_if(|pending| pending.scope == Scope::Space(space));
+        if let Some(stall) = stall {
+            // The audit collector can read the same page as the actor.
+            // Only the actor that acquired the lease should stop there.
+            *self.generation_task.lock().unwrap() = Some(tokio::task::id());
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
+        self.inner
+            .advance_generation(space, generation, holder)
+            .await
     }
 
     async fn read_space_from(
@@ -270,12 +341,22 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
             .lock()
             .unwrap()
             .push((Scope::Space(space), from.0));
-        let page = self.inner.read_space_from(space, from, max).await?;
-        let stall = self
+        let before = self
             .page_stall
             .lock()
             .unwrap()
-            .take_if(|s| s.space == space && s.from == from);
+            .take_if(|s| s.before && s.space == space && s.from == from);
+        if let Some(stall) = before {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
+        let page = self.inner.read_space_from(space, from, max).await?;
+        let actor = *self.generation_task.lock().unwrap();
+        let stall = self.page_stall.lock().unwrap().take_if(|s| {
+            !s.before && s.space == space
+                && s.from == from
+                && actor.is_none_or(|id| Some(id) == tokio::task::try_id())
+        });
         if let Some(stall) = stall {
             let _ = stall.observed.send(());
             let _ = stall.released.await;
@@ -422,8 +503,17 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         self.inner.scopes().await
     }
 
-    fn head(&self, scope: Scope) -> impl Future<Output = StoreResult<JournalHead>> + Send {
-        self.inner.head(scope)
+    async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
+        let stall = self
+            .head_stall
+            .lock()
+            .unwrap()
+            .take_if(|pending| pending.scope == scope);
+        if let Some(stall) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
+        self.inner.head(scope).await
     }
 
     fn read_from(

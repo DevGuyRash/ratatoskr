@@ -51,6 +51,18 @@ pub(super) async fn custodians(
     Ok(found)
 }
 
+/// Whether every one of `recipients` has `custodian` for its own.
+pub(super) async fn own_custodian(
+    custodian: &crate::custody::CustodianPeer,
+    recipients: &[SecretRecipient],
+) -> Result<bool> {
+    let own = custodian.describe().await?.identity;
+    Ok(recipients.iter().all(|recipient| {
+        recipient.custodian_key == own.custodian_key
+            || own.earlier.contains(&recipient.custodian_key)
+    }))
+}
+
 /// Whether `recipient` meets the custody floor of every use of
 /// `policy`: `unsupported-for-recipient` otherwise (§7.11: never to X0 or SC-3).
 fn floor(policy: &UsePolicy, recipient: &SecretRecipient) -> Result<()> {

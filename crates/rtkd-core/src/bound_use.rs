@@ -13,7 +13,7 @@ use rtk_custodian::{
 use rtk_proto::{Signed, UseEffect, UseRequest};
 use rtk_secrets::policy::UseClause;
 use rtk_types::{DurationMs, HasOutcome, Outcome, SecretHandleId, Timestamp};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A cell attestation lasts this long and is renewed a minute before it lapses.
 const CELL_LIFETIME: DurationMs = DurationMs::from_mins(15);
@@ -45,17 +45,61 @@ pub(crate) async fn usable(
     .await
 }
 
+/// Refuse a use of `clause` where the space asks for a higher enforcement class than this device
+/// declares, or than `path`, the class this one use really has: a tool that `rtk run` confined has
+/// X2, and a use this daemon makes for an unconfined caller or a worker X1 (§6.15, §12.6).
+pub(crate) async fn require_path(
+    endpoint: &rtk_sdk::Endpoint,
+    space: rtk_types::SpaceId,
+    clause: &UseClause,
+    path: rtk_types::EnforcementClass,
+) -> Result<()> {
+    require_member(endpoint, space).await?;
+    let limits = endpoint
+        .secret_delivery_constraints(space)
+        .await
+        .map_err(|error| Error::refused(error.outcome(), "the space's limits on secrets"))?;
+    limits
+        .admits(path, &clause.name, clause.class)
+        .map_err(|outcome| {
+            let reason = if outcome == Outcome::PolicyDenied {
+                "this space allows a contained use only where its authority names it for the member"
+            } else {
+                "this space takes secrets only where what uses them is confined"
+            };
+            Error::refused(outcome, reason)
+        })
+}
+
+/// Refuse a space that takes secrets only for members of a higher enforcement class than this
+/// device declares (§6.15, §12.6): nothing of it could use one there.
+pub(crate) async fn require_member(
+    endpoint: &rtk_sdk::Endpoint,
+    space: rtk_types::SpaceId,
+) -> Result<()> {
+    endpoint
+        .require_secret_enforcement(space)
+        .await
+        .map_err(|error| {
+            Error::refused(
+                error.outcome(),
+                "this space takes secrets only for members whose agents are confined, and this device does not declare that",
+            )
+        })
+}
+
 struct Cell {
     key: SigningKey,
     attestation: Vec<u8>,
     valid_until: Timestamp,
 }
 
-/// One endpoint process's bound uses: its execution cell, and the handles it has handed the
-/// custodian. It holds nothing of the daemon, which every call is given.
+/// One process's bound uses: the execution cell of each agent it acts for, and the handles it has
+/// handed the custodian. It holds nothing of the daemon, which every call is given.
 #[derive(Default)]
 pub(crate) struct BoundUses {
-    cell: tokio::sync::Mutex<Option<Cell>>,
+    /// A cell is registered for one principal, whose uses alone it performs.
+    cells: tokio::sync::Mutex<BTreeMap<rtk_types::PrincipalId, Cell>>,
     /// The generations the custodian was handed in this process; it keeps them across restarts.
     held: tokio::sync::Mutex<BTreeSet<(SecretHandleId, rtk_types::Generation)>>,
     /// The uses whose controller's grant is on the custodian's record (PRD §7.11 D4).
@@ -125,19 +169,19 @@ impl BoundUses {
         gate: &impl UseGate,
         now: Timestamp,
     ) -> Result<(SigningKey, Vec<u8>)> {
-        let mut slot = self.cell.lock().await;
-        if let Some(cell) = slot.as_ref()
+        let principal = context.endpoint()?.principal();
+        let mut cells = self.cells.lock().await;
+        if let Some(cell) = cells.get(&principal)
             && now.saturating_add(DurationMs::from_mins(1)) < cell.valid_until
         {
             return Ok((cell.key.clone(), cell.attestation.clone()));
         }
-        let runtime = context.endpoint()?;
         let key = SigningKey::generate(&mut OsRng, KeyClass::Session);
         let valid_until = now.saturating_add(CELL_LIFETIME);
         let answer = gate
             .ask(GateCall::RegisterCell {
                 kind: CellKind::Execution,
-                principal: runtime.principal(),
+                principal,
                 key: key.verifying_key(),
                 valid_until,
                 need_bits: 0,
@@ -150,11 +194,14 @@ impl BoundUses {
                 _ => Error::malformed("execution cell reply"),
             });
         };
-        *slot = Some(Cell {
-            key: key.clone(),
-            attestation: attestation.clone(),
-            valid_until,
-        });
+        cells.insert(
+            principal,
+            Cell {
+                key: key.clone(),
+                attestation: attestation.clone(),
+                valid_until,
+            },
+        );
         Ok((key, attestation))
     }
 
@@ -188,6 +235,7 @@ impl BoundUses {
             matches!(clause.form, rtk_secrets::policy::UseForm::Bound { .. }),
         )?;
         crate::secret_ends::require_standing(&runtime, record.gift).await?;
+        require_path(endpoint, record.space, clause, context.classes.enforcement).await?;
         self.hold(gate, handle, &record).await?;
         // Once: the lock it takes may be held while something waits for the broker.
         if !record.facts.held_before {

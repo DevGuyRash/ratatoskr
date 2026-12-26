@@ -635,6 +635,7 @@ async fn two_member_spaces_enforce_administration_invitation_projection_and_thre
     assert_eq!(b.space_info(space.space).await.unwrap().members.len(), 2);
     let thread = complete(
         bob.call::<ops::ThreadCreate>(&ThreadCreateRequest {
+            default_burn: None,
             space: space.space,
             title: "member thread".into(),
             retention: None,
@@ -738,6 +739,7 @@ async fn two_member_spaces_enforce_administration_invitation_projection_and_thre
     receipts.drain(a, Some(b)).await;
     refuse(
         bob.call::<ops::ThreadCreate>(&ThreadCreateRequest {
+            default_burn: None,
             space: space.space,
             title: "unauthorized".into(),
             retention: None,
@@ -1263,6 +1265,7 @@ pub(crate) fn support_create() -> SpaceCreateRequest {
         confidentiality: rtk_types::Confidentiality::Sealed,
         discoverability: rtk_types::Discoverability::Private,
         required_capabilities: vec![],
+        required_proven: Vec::new(),
         retention: None,
         policy: None,
         profile: CryptoProfile::Standard,

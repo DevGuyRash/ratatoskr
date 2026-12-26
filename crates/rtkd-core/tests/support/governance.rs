@@ -192,32 +192,54 @@ impl Fixture {
     /// [`Fixture::new`] with a community space, whose holders of `admit` answer join requests.
     pub async fn community() -> Self {
         let template = rtk_policy::SpaceTemplate::Community;
-        Self::build(3, &[], Arc::new(SystemClock), false, template).await
+        Self::build(3, &[], Arc::new(SystemClock), |_, _| true, template).await
     }
     /// [`Self::community`], where the first member is a person.
     pub async fn community_of_a_person() -> Self {
         let template = rtk_policy::SpaceTemplate::Community;
-        Self::build(3, &[0], Arc::new(SystemClock), false, template).await
+        Self::build(3, &[0], Arc::new(SystemClock), |_, _| true, template).await
     }
     /// The fixture with `count` member daemons, those at `humans` enrolled as human principals.
     /// Every other member is an agent.
     pub async fn with_humans(count: usize, humans: &[usize]) -> Self {
-        Self::build(count, humans, Arc::new(SystemClock), false, TEAM).await
+        Self::build(count, humans, Arc::new(SystemClock), |_, _| true, TEAM).await
     }
     /// The fixture with `count` member daemons whose broker reads `clock`.
     pub async fn with_broker_clock(count: usize, clock: Arc<dyn Clock>) -> Self {
-        Self::build(count, &[], clock, false, TEAM).await
+        Self::build(count, &[], clock, |_, _| true, TEAM).await
     }
     /// The fixture whose last member the others never met: no identity facts of it are held
     /// anywhere but at itself, and it holds none of theirs.
     pub async fn with_stranger(count: usize) -> Self {
-        Self::build(count, &[], Arc::new(SystemClock), true, TEAM).await
+        Self::build(
+            count,
+            &[],
+            Arc::new(SystemClock),
+            |i, j| (i == count - 1) == (j == count - 1),
+            TEAM,
+        )
+        .await
+    }
+    /// W4 uses pairwise spaces. Each sender knows its own recipients and vice versa.
+    pub async fn storm(groups: usize, width: usize) -> Self {
+        Self::build(
+            groups * width,
+            &[],
+            Arc::new(SystemClock),
+            |i, j| {
+                i == j
+                    || (i / width == j / width
+                        && (i.is_multiple_of(width) || j.is_multiple_of(width)))
+            },
+            TEAM,
+        )
+        .await
     }
     async fn build(
         count: usize,
         humans: &[usize],
         clock: Arc<dyn Clock>,
-        stranger: bool,
+        acquainted: impl Fn(usize, usize) -> bool,
         template: rtk_policy::SpaceTemplate,
     ) -> Self {
         // A failing test shows its members' log as `RUST_LOG` selects it.
@@ -404,7 +426,7 @@ impl Fixture {
         };
         for (index, member) in members.iter().enumerate() {
             for (other, (facts, posture)) in facts.iter().zip(&postures).enumerate() {
-                if stranger && (index == count - 1) != (other == count - 1) {
+                if !acquainted(index, other) {
                     continue;
                 }
                 member

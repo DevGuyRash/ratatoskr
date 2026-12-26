@@ -28,7 +28,7 @@ adapter-postgres = ["dep:pbkdf2", "dep:sha2", "dep:stringprep", "dep:subtle"]
 adapter-platform = ["dep:url"]
 adapter-platform-email = ["adapter-platform"]
 adapter-platform-slack = ["adapter-platform"]
-adapter-platform-github = ["adapter-platform"]
+adapter-platform-github = ["adapter-platform", "dep:rustls"]
 adapter-platform-discord = ["adapter-platform"]
 adapter-platform-sms = ["adapter-platform"]
 adapter-platform-teams = ["adapter-platform"]
@@ -114,6 +114,7 @@ toml.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
 futures = { workspace = true, features = ["std", "async-await"] }
 tokio-tungstenite.workspace = true
 x509-parser.workspace = true

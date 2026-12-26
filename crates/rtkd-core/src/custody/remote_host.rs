@@ -126,7 +126,7 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn load<T: Serialize + DeserializeOwned>(path: &Path, what: &'static str) -> Result<T> {
-    rtk_codec::from_slice(&std::fs::read(path)?).map_err(|_| Error::malformed(what))
+    rtk_codec::from_slice(&std::fs::read(path)?).map_err(Error::unreadable(what))
 }
 
 fn certificate(error: rcgen::Error) -> Error {

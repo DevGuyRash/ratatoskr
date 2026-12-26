@@ -22,7 +22,8 @@ mod spaces;
 mod store;
 mod webhooks;
 
-pub use spaces::SPACE_TRANSPARENT;
+pub use spaces::{SPACE_BRIDGED_PAIR, SPACE_CONTROLS, SPACE_TRANSPARENT, WAKE_JOIN};
+pub use store::STORE_E1;
 
 use crate::defaults::Param;
 use crate::error::ParseError;

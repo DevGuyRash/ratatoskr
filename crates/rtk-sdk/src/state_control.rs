@@ -38,6 +38,8 @@ pub(crate) fn require_room(ctx: &Ctx<'_>, space: rtk_types::SpaceId) -> Result<(
 }
 
 /// Whether `name` is a control whose effect is part of the state members agree on.
+/// Additions or changed effects require a new space.controls identifier (§23.4,
+/// docs/ARCHITECTURE.md §4.1). Declare new names as constants ending in CONTROL.
 fn is_named(name: &str) -> bool {
     [
         crate::newcomer::ANCHOR_CONTROL,
@@ -55,8 +57,8 @@ fn is_named(name: &str) -> bool {
         crate::join_link::ENDED_CONTROL,
         crate::reporting::CONTROL,
         crate::permission::ENDED_CONTROL,
-        crate::bridge_approval::ATTACHMENT,
-        crate::bridge_approval::DETACHED,
+        crate::bridge_approval::ATTACHMENT_CONTROL,
+        crate::bridge_approval::DETACHED_CONTROL,
     ]
     .contains(&name)
         || is_call_control(name)
@@ -220,8 +222,8 @@ pub(crate) fn apply(
         | crate::capability::CONTROL
         | crate::join_link::CREATED_CONTROL
         | crate::join_link::ENDED_CONTROL
-        | crate::bridge_approval::ATTACHMENT
-        | crate::bridge_approval::DETACHED => false,
+        | crate::bridge_approval::ATTACHMENT_CONTROL
+        | crate::bridge_approval::DETACHED_CONTROL => false,
         _ => true,
     };
     let seq = annotation.statement.seq;
@@ -255,7 +257,13 @@ pub(crate) fn apply(
             Effect::Bounded
         }
         crate::space_management::CONTROL => {
-            crate::space_management::apply(ctx, space, &author, bytes)?;
+            crate::space_management::apply(
+                ctx,
+                space,
+                &author,
+                bytes,
+                header.statement.claimed_state_change,
+            )?;
             Effect::Bounded
         }
         crate::join_link::CREATED_CONTROL => {
@@ -269,11 +277,11 @@ pub(crate) fn apply(
             crate::reporting::apply(ctx, space, &author, &roster, bytes)?;
             Effect::Bounded
         }
-        crate::bridge_approval::ATTACHMENT => {
+        crate::bridge_approval::ATTACHMENT_CONTROL => {
             crate::bridge_approval::apply_announced(ctx, space, &roster, &author, seq, bytes)?;
             Effect::Added
         }
-        crate::bridge_approval::DETACHED => {
+        crate::bridge_approval::DETACHED_CONTROL => {
             crate::bridge_approval::apply_detached(ctx, space, &author, seq, bytes)?;
             Effect::Bounded
         }

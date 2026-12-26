@@ -54,6 +54,250 @@ async fn declaration(
         unknown_paths: Vec::new(),
     }
 }
+fn attest(
+    pki: &Pki,
+    managed: &EgressDeclaration,
+) -> Signed<rtk_labels::inventory::OrgEgressAttestation> {
+    Signed::sign(
+        rtk_labels::inventory::OrgEgressAttestation {
+            org: pki.org,
+            org_managed_policy: true,
+            declaration_digest: rtk_proto::tagged_digest("ratatoskr.egress-declaration", managed)
+                .unwrap(),
+        },
+        &pki.root,
+    )
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_declarations_follow_the_sequenced_policy_and_report_refusals() {
+    let _serial = SERIAL.lock().await;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 10803, PrincipalKind::Human).await;
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let allowed = destination("approved model");
+    let denied = destination("removed model");
+    // All drafts are made offline at generation one. Only the first changes policy.
+    let (policy, _) = alice
+        .endpoint
+        .change_space_policy(
+            space,
+            Generation(1),
+            rtk_sdk::space_management::PolicyChange {
+                labels: Some(SpaceLabelPolicy {
+                    approved_destinations: Some(BTreeSet::from([allowed.id])),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let refused = alice
+        .endpoint
+        .publish_egress_declaration(declaration(&alice, space, vec![denied]).await, None)
+        .await
+        .unwrap();
+    let managed = declaration(&alice, space, vec![allowed.clone()]).await;
+    let attestation = attest(&pki, &managed);
+    let expired = alice
+        .endpoint
+        .publish_egress_declaration(managed, Some(attestation))
+        .await
+        .unwrap();
+    let accepted = alice
+        .endpoint
+        .publish_egress_declaration(
+            declaration(&alice, space, vec![allowed.clone()]).await,
+            None,
+        )
+        .await
+        .unwrap();
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    a.wait_accepted(policy, WAIT).await.unwrap();
+    assert_eq!(
+        a.wait_accepted(refused, WAIT).await.unwrap_err().outcome(),
+        Outcome::NotAdmitted
+    );
+    assert_eq!(
+        a.wait_accepted(expired, WAIT).await.unwrap_err().outcome(),
+        Outcome::PolicyInputStale
+    );
+    let seq = a.wait_accepted(accepted, WAIT).await.unwrap();
+    let inventory = alice.endpoint.space_inventories(space).await.unwrap();
+    assert_eq!(inventory.declarations.len(), 1);
+    let (published, signed) = &inventory.declarations[0];
+    assert_eq!(*published, seq);
+    assert_eq!(signed.statement.policy_generation, Generation(2));
+    assert_eq!(
+        signed.statement.destinations.as_slice(),
+        std::slice::from_ref(&allowed)
+    );
+    alice
+        .endpoint
+        .authorize_egress_destination(space, allowed.id)
+        .await
+        .unwrap();
+    a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renewing_an_older_draft_preserves_the_later_declaration() {
+    queued_order(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bundle_prepares_renewed_and_later_declarations_in_order() {
+    queued_order(true).await;
+}
+
+async fn queued_order(bundle: bool) {
+    let _serial = SERIAL.lock().await;
+    let clock = Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 10805, PrincipalKind::Human).await;
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let mut first = declaration(&alice, space, vec![destination("old provider")]).await;
+    first.refresh_interval = DurationMs::from_secs(2);
+    let first = alice
+        .endpoint
+        .publish_egress_declaration(first, None)
+        .await
+        .unwrap();
+    clock.advance(DurationMs::from_secs(1));
+    let latest = destination("current provider");
+    let second = declaration(&alice, space, vec![latest.clone()]).await;
+    let managed = bundle.then(|| (second.clone(), attest(&pki, &second)));
+    let second = alice
+        .endpoint
+        .publish_egress_declaration(second, None)
+        .await
+        .unwrap();
+    clock.advance(DurationMs::from_secs(2));
+    if let Some((managed, signature)) = managed {
+        // Prepare both before either has a broker sequence.
+        let exported = common::exported_messages(&alice, space).await;
+        let ids: Vec<_> = exported
+            .iter()
+            .map(|send| send.header.statement.idempotency_key.0)
+            .collect();
+        assert_eq!(ids, [first.0, second.0]);
+
+        // A second export sees an already sealed prefix. A co-signature obtained
+        // before that renewal cannot follow it under a new issue time.
+        let stale = alice
+            .endpoint
+            .publish_egress_declaration(managed, Some(signature))
+            .await
+            .unwrap();
+        let again = common::exported_messages(&alice, space).await;
+        assert_eq!(again, exported);
+        assert_eq!(
+            alice.endpoint.outbox_status(stale).await.unwrap(),
+            rtk_sdk::OutboxStatus::Failed(Outcome::PolicyInputStale)
+        );
+    }
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    a.wait_accepted(first, WAIT).await.unwrap();
+    let result = a.wait_accepted(second, WAIT).await;
+    let inventory = alice.endpoint.space_inventories(space).await.unwrap();
+    a.close().await;
+    let seq = result.unwrap();
+    assert_eq!(inventory.declarations.len(), 1);
+    let (published, signed) = &inventory.declarations[0];
+    assert_eq!(*published, seq);
+    assert_eq!(signed.statement.destinations, vec![latest]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_declaration_is_renewed_once_and_then_ages_by_its_own_interval() {
+    use rtk_labels::inventory::DeclarationFreshness::{Current, Stale};
+    let _serial = SERIAL.lock().await;
+    let clock = Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 10804, PrincipalKind::Human).await;
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let model = destination("local model");
+    let mut draft = declaration(&alice, space, vec![model.clone()]).await;
+    draft.refresh_interval = DurationMs::from_secs(2);
+    let id = alice
+        .endpoint
+        .publish_egress_declaration(draft, None)
+        .await
+        .unwrap();
+    clock.advance(DurationMs::from_secs(3));
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    clock.advance(DurationMs::from_secs(2));
+    assert_eq!(
+        alice
+            .endpoint
+            .space_inventories(space)
+            .await
+            .unwrap()
+            .plaintext
+            .members[0]
+            .freshness,
+        Current
+    );
+    clock.advance(DurationMs::from_secs(1));
+    assert_eq!(
+        alice
+            .endpoint
+            .space_inventories(space)
+            .await
+            .unwrap()
+            .plaintext
+            .members[0]
+            .freshness,
+        Stale
+    );
+    assert_eq!(
+        alice
+            .endpoint
+            .authorize_egress_destination(space, model.id)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    let refresh = alice
+        .endpoint
+        .refresh_egress_declaration(space)
+        .await
+        .unwrap();
+    a.wait_accepted(refresh, WAIT).await.unwrap();
+    alice
+        .endpoint
+        .authorize_egress_destination(space, model.id)
+        .await
+        .unwrap();
+    a.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn declarations_wait_for_sequence_and_destination_growth_holds_content_until_exact_confirmation()
  {
@@ -591,6 +835,16 @@ async fn approved_destinations_are_checked_before_add_and_forged_join_declaratio
     a.wait_accepted(change, WAIT).await.unwrap();
     let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
     let generation = invitation.statement.policy.generation;
+    // A personal invitation predates this publication. The Welcome must include it.
+    let published = alice
+        .endpoint
+        .publish_egress_declaration(
+            declaration(&alice, space, vec![allowed.clone()]).await,
+            None,
+        )
+        .await
+        .unwrap();
+    let published_at = a.wait_accepted(published, WAIT).await.unwrap();
     let declaration = |destinations| EgressDeclaration {
         space,
         member: bob.principal,
@@ -661,6 +915,27 @@ async fn approved_destinations_are_checked_before_add_and_forged_join_declaratio
             .unwrap()
             .freshness,
         rtk_labels::inventory::DeclarationFreshness::Current
+    );
+    let joined = bob.endpoint.space_inventories(space).await.unwrap();
+    assert_eq!(joined.declarations.len(), 2);
+    assert!(
+        joined
+            .declarations
+            .iter()
+            .any(|(seq, d)| *seq == published_at && d.statement.device == alice.device)
+    );
+    let own = inventory
+        .declarations
+        .iter()
+        .find(|(_, d)| d.statement.device == bob.device)
+        .unwrap();
+    assert!(joined.declarations.contains(own));
+    assert!(
+        joined
+            .plaintext
+            .members
+            .iter()
+            .all(|m| m.freshness == rtk_labels::inventory::DeclarationFreshness::Current)
     );
     a.close().await;
     b.close().await;
@@ -959,6 +1234,7 @@ async fn host_sink_probe(target: String, unauthorized_retraction: bool) {
                 resolution: rtk_proto::Resolution::ConfirmedNotDone,
                 reconciler: bob.device,
                 time: pki.now(),
+                ceremony: None,
                 next_attempt_epoch: Some(1),
             },
             &bob.keystore
@@ -1202,42 +1478,82 @@ async fn enabling_burns_uses_the_configured_ceiling() {
         })
         .await
         .unwrap();
-    let space = alice
-        .endpoint
-        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
-        .await
-        .unwrap();
+    use rtk_sdk::space_management::{PolicyChange, RetentionOptions, TriggerKind};
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
-    let (id, _) = alice
-        .endpoint
-        .change_space_policy(
-            space,
-            Generation(1),
-            rtk_sdk::space_management::PolicyChange {
-                retention: Some(rtk_types::RetentionClass::new(DurationMs::ZERO, None).unwrap()),
-                retention_options: Some(rtk_sdk::space_management::RetentionOptions {
-                    allowed_triggers: BTreeSet::from([
-                        rtk_sdk::space_management::TriggerKind::ViewOnce,
-                    ]),
-                    compact_tombstones: false,
-                    force_mls_update: false,
-                    reporting: false,
-                }),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    a.wait_accepted(id, WAIT).await.unwrap();
-    assert_eq!(
-        alice
+    for trigger in [
+        TriggerKind::ViewOnce,
+        TriggerKind::AfterAck,
+        TriggerKind::OnOperationalClose,
+        TriggerKind::OnDisputeClose,
+    ] {
+        let space = alice
             .endpoint
-            .managed_policy(space)
+            .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
             .await
-            .unwrap()
-            .retention_ceiling,
-        Some(DurationMs::from_days(12))
-    );
+            .unwrap();
+        let (id, generation) = alice
+            .endpoint
+            .change_space_policy(
+                space,
+                Generation(1),
+                PolicyChange {
+                    retention: Some(
+                        rtk_types::RetentionClass::new(DurationMs::ZERO, None).unwrap(),
+                    ),
+                    retention_options: Some(RetentionOptions {
+                        allowed_triggers: BTreeSet::from([trigger]),
+                        compact_tombstones: false,
+                        force_mls_update: false,
+                        reporting: false,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        let policy = alice.endpoint.managed_policy(space).await.unwrap();
+        assert_eq!(
+            policy.retention_ceiling,
+            Some(DurationMs::from_days(12)),
+            "{trigger:?}"
+        );
+        assert_eq!(
+            policy.retention_options.unwrap().allowed_triggers,
+            BTreeSet::from([trigger])
+        );
+
+        // A floor above the configured ceiling leaves only ViewOnce eligible without one.
+        let floor = DurationMs::from_days(13);
+        let change = |ceiling| PolicyChange {
+            retention: Some(rtk_types::RetentionClass::new(floor, ceiling).unwrap()),
+            ..Default::default()
+        };
+        let raised = alice
+            .endpoint
+            .change_space_policy(space, generation, change(None))
+            .await;
+        let (id, expected) = if trigger == TriggerKind::ViewOnce {
+            (raised.unwrap().0, None)
+        } else {
+            assert_eq!(
+                raised.unwrap_err().outcome().to_string(),
+                "prohibited-combination:PC-11",
+                "{trigger:?}"
+            );
+            let explicit = Some(DurationMs::from_days(14));
+            let (id, _) = alice
+                .endpoint
+                .change_space_policy(space, generation, change(explicit))
+                .await
+                .unwrap();
+            (id, explicit)
+        };
+        a.wait_accepted(id, WAIT).await.unwrap();
+        let policy = alice.endpoint.managed_policy(space).await.unwrap();
+        assert_eq!(policy.retention_floor, floor);
+        assert_eq!(policy.retention_ceiling, expected, "{trigger:?}");
+    }
     a.close().await;
 }

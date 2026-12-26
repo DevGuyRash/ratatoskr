@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use rtk_broker::config::{Rate, RateLimits};
 use rtk_broker::{LinkAnswer, LinkRequest, LinkService};
-use rtk_proto::{CursorRead, Frame};
+use rtk_proto::{Cursor, CursorEnd, CursorRead, Frame, SessionResume};
 use rtk_types::{Outcome, Seq, SpaceId};
 
 const SAMPLES: usize = 60;
@@ -90,6 +90,10 @@ impl LinkService for Expiring {
     fn serve(&self, request: LinkRequest) -> Pin<Box<dyn Future<Output = LinkAnswer> + Send + '_>> {
         Box::pin(async move {
             self.entered.notify_one();
+            if request.id == "stalled" {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                panic!("stalled read ran beyond its deadline");
+            }
             if request.id == "expired" {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -97,6 +101,59 @@ impl LinkService for Expiring {
             LinkAnswer::NotFound
         })
     }
+}
+
+#[tokio::test]
+async fn a_queued_member_read_does_not_report_lost_history() {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut other = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut owner).await;
+    let kept = send_text(&mut owner, space, 0, b"kept").await;
+    let after = kept.annotation.statement.seq;
+    assert!(after.0 > 0);
+    let pg = env.pg.as_ref().unwrap();
+    let pool = pg.pool(&pg.primary, 1);
+    let mut db = pool.get().await.unwrap();
+    let lock = db.transaction().await.unwrap();
+    lock.batch_execute("LOCK TABLE registers IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let read = CursorRead {
+        space,
+        after,
+        max: 0,
+    };
+    let resume = SessionResume {
+        cursors: vec![Cursor { space, after }],
+    };
+    // Keep the lock until all replies have arrived. In the old implementation
+    // the stranger blocked the actor's departure read ahead of the member.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for client in [&mut other, &mut owner] {
+            assert_eq!(
+                refused(&client.call(&read).await),
+                Outcome::TargetUnavailable
+            );
+            assert_eq!(
+                refused(&client.call(&resume).await),
+                Outcome::TargetUnavailable
+            );
+        }
+    })
+    .await
+    .expect("membership waits must be bounded");
+    lock.rollback().await.unwrap();
+    assert_eq!(refused(&other.call(&read).await), Outcome::NotFound);
+    let end = owner.call(&read).await.open::<CursorEnd>().unwrap();
+    assert_eq!((end.space, end.through), (space, after));
+    assert!(owner.call(&resume).await.is::<rtk_broker::wire::Accepted>());
+    owner.close().await;
+    other.close().await;
+    broker.stop().await;
 }
 
 async fn measure(env: Env) {
@@ -143,11 +200,36 @@ async fn measure(env: Env) {
     }
     inseparable(&format!("{:?} cursor read", env.backend), &wss[0], &wss[1]);
 
+    // Private and absent spaces both require the same visibility check.
+    // Keep its table locked until the reply, so a floor without a deadline fails.
+    if let Some(pg) = &env.pg {
+        let pool = pg.pool(&pg.primary, 1);
+        let mut db = pool.get().await.unwrap();
+        let lock = db.transaction().await.unwrap();
+        lock.batch_execute("LOCK TABLE registers IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        for space in [private, SpaceId::from_bytes(random16())] {
+            let read = CursorRead {
+                space,
+                after: Seq(0),
+                max: 8,
+            };
+            let reply = tokio::time::timeout(Duration::from_secs(2), prober.call(&read))
+                .await
+                .expect("a locked table must not hold the refusal");
+            assert_eq!(refused(&reply), Outcome::TargetUnavailable);
+        }
+        lock.rollback().await.unwrap();
+    }
+
+    owner.close().await;
+    prober.close().await;
     let https = Https::new(broker.addr, &env.ca);
     rtk_testkit::with_paused_time(async {
         for _ in 0..SAMPLES {
             let unknown = format!("/l/{}", data_encoding::HEXLOWER.encode(&random16()));
-            for path in ["/l/expired", unknown.as_str()] {
+            for path in ["/l/expired", unknown.as_str(), "/l/stalled"] {
                 let started = tokio::time::Instant::now();
                 let reply = https.request("GET", path, Vec::new(), &[]);
                 tokio::pin!(reply);
@@ -158,9 +240,11 @@ async fn measure(env: Env) {
                     _ = &mut reply => panic!("reply bypassed the link service"),
                 }
                 tokio::time::advance(Duration::from_millis(6)).await;
-                tokio::select! {
-                    _ = service.finished.notified() => {},
-                    _ = &mut reply => panic!("not-found escaped before padding"),
+                if path != "/l/stalled" {
+                    tokio::select! {
+                        _ = service.finished.notified() => {},
+                        _ = &mut reply => panic!("not-found escaped before padding"),
+                    }
                 }
                 // A successful request gives the real TLS/HTTP drivers an I/O round trip
                 // while time stays frozen, so a missing delay cannot hide behind scheduling.
@@ -169,7 +253,7 @@ async fn measure(env: Env) {
                     200
                 );
                 rtk_testkit::assert_pending(&mut reply).await;
-                tokio::time::advance(Duration::from_millis(18)).await;
+                tokio::time::advance(Duration::from_millis(243)).await;
                 assert_eq!(
                     https.request("GET", "/r", Vec::new(), &[]).await.status,
                     200
@@ -179,14 +263,12 @@ async fn measure(env: Env) {
                 let reply = reply.await;
                 assert_eq!(reply.status, 404);
                 assert_eq!(reply.body, b"not-found");
-                assert_eq!(started.elapsed(), Duration::from_millis(26));
+                assert_eq!(started.elapsed(), Duration::from_millis(251));
             }
         }
     })
     .await;
 
-    owner.close().await;
-    prober.close().await;
     broker.stop().await;
 }
 
@@ -232,4 +314,29 @@ async fn private_and_unknown_identifiers_take_the_same_time() {
             measure(env).await;
         }
     }
+}
+
+/// More simultaneous refusals than the alignment pool can accept. Freeze the
+/// runtime after the floor, before the extra alignment interval has elapsed.
+/// All answers must still complete on the same independent clock.
+#[tokio::test]
+async fn saturation_does_not_switch_refusals_to_the_runtime_clock() {
+    rtk_testkit::with_paused_time(async {
+        let floor = tokio::time::Instant::now() + Duration::from_millis(25);
+        let replies = futures::future::join_all((0..256).map(|_| rtk_broker::hold_refusal(floor)));
+        tokio::pin!(replies);
+        rtk_testkit::assert_pending(&mut replies).await;
+        tokio::time::advance(Duration::from_millis(26)).await;
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        let mut watchdog =
+            tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(2)));
+        tokio::select! {
+            _ = &mut replies => {
+                done.send(()).unwrap();
+                watchdog.await.unwrap().unwrap();
+            }
+            _ = &mut watchdog => panic!("refusals waited for another runtime tick"),
+        }
+    })
+    .await;
 }

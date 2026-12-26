@@ -46,13 +46,21 @@ pub fn live_retention(
     } else {
         ceiling
     };
-    RetentionClass::new(floor, ceiling).ok_or(Error::Refused(Outcome::BurnConflictsRetentionFloor))
+    RetentionClass::new(floor, ceiling)
+        .map(|class| class.with_attachment_deadline(sent.attachment_deadline()))
+        .ok_or(Error::Refused(Outcome::BurnConflictsRetentionFloor))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Envelope {
     pub retention: RetentionClass,
     pub generation: Generation,
+}
+
+/// A configured default cannot shorten a mandatory retention floor (§8.3).
+/// Explicit finite ceilings are validated separately and never discarded.
+pub fn default_ceiling(floor: DurationMs, configured: DurationMs) -> Option<DurationMs> {
+    (configured >= floor).then_some(configured)
 }
 
 impl Envelope {
@@ -63,7 +71,7 @@ impl Envelope {
         generation: Generation,
     ) -> Result<Self, Error> {
         let ceiling = match ceiling {
-            Ceiling::Default if burn_enabled => Some(defaults::BURN_CEILING),
+            Ceiling::Default if burn_enabled => default_ceiling(floor, defaults::BURN_CEILING),
             Ceiling::Default | Ceiling::Infinite => None,
             Ceiling::Finite(c) => Some(c),
         };
@@ -185,6 +193,17 @@ pub fn trigger_deadline(
     }
 }
 
+/// Check the signed attachment limit at the sequencer's timestamp (§8.3).
+/// A later read or retry uses the original stamp, never its local clock.
+pub fn check_attachment_floor(class: RetentionClass, sequenced_at: Timestamp) -> Result<(), Error> {
+    if let Some(at) = class.attachment_deadline()
+        && at < add(sequenced_at, class.floor())?
+    {
+        return Err(Error::Refused(Outcome::BurnConflictsRetentionFloor));
+    }
+    Ok(())
+}
+
 /// Pure preflight: it never claims a read or writes any record.
 pub fn check_send(
     envelope: &Envelope,
@@ -286,8 +305,12 @@ impl AcceptanceContract {
         let end = self.retain_until()?;
         let conflict = || Error::Refused(Outcome::BurnConflictsAcceptanceContract);
         if envelope
-            .ceiling_at(sequenced_at)?
+            .retention
+            .attachment_deadline()
             .is_some_and(|at| at < end)
+            || envelope
+                .ceiling_at(sequenced_at)?
+                .is_some_and(|at| at < end)
         {
             return Err(conflict());
         }
@@ -325,6 +348,8 @@ pub enum BurnCause {
     SecretExpiry,
     Explicit,
     OwnCopy,
+    /// The local source of a managed copy burned (§8.8).
+    SourceBurn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,7 +362,7 @@ impl BurnCause {
     pub fn scope(self) -> BurnScope {
         match self {
             Self::Trigger(t) if t.is_per_principal() => BurnScope::RecipientLocal,
-            Self::OwnCopy => BurnScope::RecipientLocal,
+            Self::OwnCopy | Self::SourceBurn => BurnScope::RecipientLocal,
             _ => BurnScope::Global,
         }
     }
@@ -373,6 +398,30 @@ impl TriggerFacts {
             ..Self::default()
         }
     }
+    /// The endpoint verified the loss of a source of this local copy (§8.8).
+    pub fn source_burn(target: rtk_types::MessageRef, principal: PrincipalId) -> Self {
+        Self {
+            target: Some(target),
+            principal: Some(principal),
+            event: Some(BurnCause::SourceBurn),
+            ..Self::default()
+        }
+    }
+
+    /// The local counter or the broker confirmed that no further views remain (§8.4).
+    pub fn consumed(
+        target: rtk_types::MessageRef,
+        principal: PrincipalId,
+        class: &HeaderBurnClass,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            target: Some(target),
+            principal: Some(principal),
+            read_attempts: read_limit(class).ok_or(Error::Invalid("no per-principal trigger"))?,
+            ..Self::default()
+        })
+    }
+
     /// `principal` chose to burn its own copy (§8.2).
     pub fn own_copy(
         target: rtk_types::MessageRef,
@@ -397,7 +446,7 @@ impl TriggerFacts {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum BurnDecision {
     Keep,
     Hide {

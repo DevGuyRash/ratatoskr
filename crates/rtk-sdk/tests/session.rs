@@ -194,6 +194,10 @@ async fn an_endpoint_ahead_of_a_restored_broker_reports_broker_record_regressed(
     .await
     .expect("broker-record-regressed");
     assert!(alice.endpoint.broker_regressed());
+    // It shows nothing of the space, as if she had never been in it. No member signed that.
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.state, SpaceState::Active);
+    assert_eq!(info.removal, Some(rtk_sdk::Removal::BrokerSays));
 
     // No authority action is resent blindly: nothing goes out in that space, and no E2/E3 work
     // starts.
@@ -238,7 +242,9 @@ async fn an_endpoint_ahead_of_a_restored_broker_reports_broker_record_regressed(
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     a.wait_accepted(queued, WAIT).await.unwrap();
     assert!(!alice.endpoint.broker_regressed());
-    let held = alice.endpoint.space_info(space).await.unwrap().cursor;
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.removal, None);
+    let held = info.cursor;
     a.close().await;
 
     // It ends as well when Alice's human takes the loss as it is, and only for that loss.
@@ -402,6 +408,87 @@ async fn a_brokers_uncertain_send_reply_retries_without_resealing_or_duplicating
     b.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_can_cancel_an_unfinished_dial() {
+    struct Dial(Arc<tokio::sync::Notify>);
+    impl Connector for Dial {
+        type Transport = rtk_proto::MemoryTransport;
+        async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 9184, PrincipalKind::Human).await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    for consume in [false, true] {
+        let client = BrokerClient::start(member.endpoint.clone(), Dial(started.clone()));
+        tokio::time::timeout(WAIT, started.notified())
+            .await
+            .unwrap();
+        let status = client.status();
+        if consume {
+            // Fill the bounded command queue before closing the owned handle.
+            for _ in 0..1024 {
+                client.reconnect();
+            }
+            tokio::time::timeout(WAIT, client.close()).await.unwrap();
+        } else {
+            tokio::time::timeout(WAIT, client.stop())
+                .await
+                .expect("there is no live session to drain")
+                .unwrap();
+        }
+        assert_eq!(*status.borrow(), ClientStatus::Closed);
+    }
+}
+
+/// A reconnect queued before the first dial completes must survive that dial.
+/// Hold the second dial to prove shutdown observes it, too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_reconnect_survives_the_dial_and_stop_cancels_the_next_one() {
+    struct Gated<C> {
+        inner: C,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    impl<C: Connector> Connector for Gated<C> {
+        type Transport = C::Transport;
+        async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.inner.connect().await
+        }
+    }
+
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 9185, PrincipalKind::Human).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let client = BrokerClient::start(
+        member.endpoint.clone(),
+        Gated {
+            inner: broker.connector(),
+            entered: entered.clone(),
+            release: release.clone(),
+        },
+    );
+    tokio::time::timeout(WAIT, entered.notified())
+        .await
+        .unwrap();
+    client.reconnect();
+    release.notify_one();
+    tokio::time::timeout(WAIT, entered.notified())
+        .await
+        .expect("queued reconnect");
+    tokio::time::timeout(WAIT, client.stop())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*client.status().borrow(), ClientStatus::Closed);
+}
+
 /// A connector that never reaches a broker, and notes when each attempt is made.
 struct Unreachable(Arc<Mutex<Vec<Instant>>>);
 
@@ -458,6 +545,82 @@ async fn clients_that_lose_their_broker_together_do_not_reconnect_in_step() {
     for client in clients {
         client.close().await;
     }
+}
+
+/// A subscription retry queues another read. It must honor the outstanding
+/// cursor delay even when the subscription's own pause is shorter (§15.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_faster_resume_does_not_shorten_an_overloaded_cursor_read() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 7611, PrincipalKind::Human).await;
+    let space = member
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let mut resumes = broker.overload_resume(DurationMs::from_millis(100));
+    let mut reads = broker.overload_read(space, DurationMs::from_millis(3_123));
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        let (first, read) = reads.recv().await.unwrap();
+        let (_, group) = resumes.recv().await.unwrap();
+        assert!(group.cursors.iter().any(|cursor| cursor.space == space));
+        let (resumed, retry) = resumes.recv().await.unwrap();
+        assert_eq!(retry.cursors[0].space, space);
+        let (at, again) = reads.recv().await.unwrap();
+        assert_eq!(again, read);
+        assert!(resumed < at);
+        let elapsed = at.duration_since(first);
+        assert!(
+            elapsed >= Duration::from_millis(3_123),
+            "read again after {elapsed:?}"
+        );
+    })
+    .await
+    .expect("both requests are retried");
+    client.close().await;
+}
+
+/// A refused read can be retried independently, but it cannot carry an
+/// early subscription past the delay on the original group (§15.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overloaded_resume_waits_for_the_broker_before_each_individual_retry() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 7611, PrincipalKind::Human).await;
+    let mut spaces = BTreeSet::new();
+    for _ in 0..2 {
+        let space = member
+            .endpoint
+            .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+            .unwrap();
+        spaces.insert(space);
+    }
+    broker.refuse_reads(*spaces.first().unwrap(), 1);
+    let mut attempts = broker.overload_resume(DurationMs::from_millis(3_123));
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        let (first, group) = attempts.recv().await.unwrap();
+        let named: BTreeSet<_> = group.cursors.iter().map(|cursor| cursor.space).collect();
+        assert_eq!(named, spaces);
+        for _ in 0..2 {
+            let (at, retry) = attempts.recv().await.unwrap();
+            let elapsed = at.duration_since(first);
+            assert!(
+                elapsed >= Duration::from_millis(3_123),
+                "retried after {elapsed:?}"
+            );
+            assert_eq!(retry.cursors.len(), 1);
+            assert!(spaces.remove(&retry.cursors[0].space));
+        }
+    })
+    .await
+    .expect("each space resumes separately");
+    client.close().await;
 }
 
 /// A busy space refuses to be streamed and answers the read all the same. The device looks caught up
@@ -698,6 +861,45 @@ async fn a_space_that_cannot_be_read_holds_only_its_own_messages() {
 /// to copies there (§8.8). Spaces that have nothing to do with it go on meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_copy_waits_until_its_source_space_was_read() {
+    copy_waits(
+        SpaceTemplate::Team,
+        rtk_types::Confidentiality::Sealed,
+        false,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transparent_copy_waits_for_its_private_source() {
+    copy_waits(
+        SpaceTemplate::Forum,
+        rtk_types::Confidentiality::Transparent,
+        false,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_waits_for_consent_on_a_separate_live_route() {
+    for withdraw in [false, true] {
+        copy_waits(
+            SpaceTemplate::Team,
+            rtk_types::Confidentiality::Sealed,
+            true,
+            withdraw,
+        )
+        .await;
+    }
+}
+
+async fn copy_waits(
+    template: SpaceTemplate,
+    confidentiality: rtk_types::Confidentiality,
+    split: bool,
+    withdraw: bool,
+) {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 7585, PrincipalKind::Human).await;
@@ -710,7 +912,7 @@ async fn a_copy_waits_until_its_source_space_was_read() {
     // Alice may copy out of the space, and Bob allows copies of messages from Bob.
     let source = alice
         .endpoint
-        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .create_space(pki.template(template), SpaceKind::Group)
         .await
         .unwrap();
     common::join(&pki, &alice, &a, &bob, source).await;
@@ -723,6 +925,7 @@ async fn a_copy_waits_until_its_source_space_was_read() {
     rights.extend(["project", "declassify"].map(|right| rtk_policy::Right::new(right).unwrap()));
     let rules = rtk_sdk::AuthorityRules {
         rights: Some(rights),
+        host_exports: confidentiality == rtk_types::Confidentiality::Transparent,
         ..Default::default()
     };
     let granted = alice
@@ -761,23 +964,25 @@ async fn a_copy_waits_until_its_source_space_was_read() {
     })
     .await;
     a.close().await;
-    let withdrawn = bob
-        .endpoint
-        .publish_derivative_consent(source, rtk_proto::DerivativeValue::Deny)
-        .await
-        .unwrap();
-    b.wait_accepted(withdrawn, WAIT).await.unwrap();
+    if withdraw {
+        let withdrawn = bob
+            .endpoint
+            .publish_derivative_consent(source, rtk_proto::DerivativeValue::Deny)
+            .await
+            .unwrap();
+        b.wait_accepted(withdrawn, WAIT).await.unwrap();
+    }
 
     // Alice copies the message while away, and can't read its space when back.
     let destination = alice
         .endpoint
         .fork_space(
             vec![message],
-            pki.template(SpaceTemplate::Team),
+            pki.template(template),
             rtk_sdk::space_management::CreationOptions {
                 name: "copy".into(),
                 policy: None,
-                confidentiality: rtk_types::Confidentiality::Sealed,
+                confidentiality,
                 discoverability: rtk_types::Discoverability::Private,
                 retention: None,
                 group: rtk_mls::GroupPolicy::default(),
@@ -790,7 +995,12 @@ async fn a_copy_waits_until_its_source_space_was_read() {
         .await
         .unwrap();
     broker.refuse_reads(source, u64::MAX);
-    let a = BrokerClient::start_bootstrap(alice.endpoint.clone(), broker.connector());
+    let destination_route = if split {
+        broker.connector().except(source)
+    } else {
+        broker.connector()
+    };
+    let a = BrokerClient::start_bootstrap(alice.endpoint.clone(), destination_route);
     a.connected(WAIT).await.unwrap();
     let mut sent = Vec::new();
     for space in [destination, solo] {
@@ -819,8 +1029,21 @@ async fn a_copy_waits_until_its_source_space_was_read() {
     assert!(!copied().await);
 
     broker.refuse_reads(source, 0);
+    let source_route = split.then(|| {
+        BrokerClient::start(
+            alice.endpoint.clone(),
+            broker.connector().except(destination),
+        )
+    });
     a.wait_accepted(sent[0], WAIT).await.unwrap();
-    assert!(!copied().await, "Bob no longer allows the copy");
+    assert_eq!(
+        copied().await,
+        !withdraw,
+        "the source route supplied the current consent"
+    );
+    if let Some(route) = source_route {
+        route.close().await;
+    }
     a.close().await;
     b.close().await;
 }
@@ -942,6 +1165,46 @@ fn settled(request: u8) -> Notice {
         ledger: "tokens".into(),
         settlement: rtk_broker::budget::Settlement::Usage { actual: 0 },
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_end_cannot_release_an_unanswered_read() {
+    let mut w = TwoSpaces::new(7611).await;
+    let [space, other] = w.spaces;
+    w.stop().await;
+    let log = w.broker.log(space).await.len();
+    let later = w.broker.sequence_notice(space, settled(16), None).await;
+    let waiting = w.queues(space, "only after the last page").await;
+    w.broker.refuse_reads(space, u64::MAX);
+    // The first page repeats the last held item. A different read
+    // ends there while the real second page (the notice) is unavailable.
+    w.broker.unrelated_end(space);
+    w.start();
+    w.says(other, "an independent round trip").await;
+    assert_eq!(
+        w.alice.endpoint.outbox_status(waiting).await.unwrap(),
+        OutboxStatus::Queued
+    );
+    assert!(!w.alice.endpoint.broker_regressed());
+    assert_eq!(w.broker.log(space).await.len(), log);
+    w.broker.refuse_reads(space, 0);
+    assert!(w.client().wait_accepted(waiting, WAIT).await.unwrap() > later);
+    w.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_last_look_applies_the_first_item_of_its_own_page() {
+    let mut w = TwoSpaces::new(7612).await;
+    let space = w.spaces[0];
+    w.stop().await;
+    let first = w.broker.sequence_notice(space, settled(17), None).await;
+    w.broker.append_after_page(space, settled(18));
+    // No live subscription or automatic resume to mask a discarded first response.
+    let client = BrokerClient::start_bootstrap(w.alice.endpoint.clone(), w.broker.connector());
+    client.connected(WAIT).await.unwrap();
+    client.read_through(space, WAIT).await.unwrap();
+    assert_eq!(w.info(space).await.cursor, Seq(first.0 + 1));
+    client.close().await;
 }
 
 /// PRD §4.6, §18.5, §19: the last item a device read was a notice. The broker comes back with
@@ -1093,4 +1356,102 @@ async fn a_loss_ends_only_when_every_position_is_accounted_for() {
         }
         w.stop().await;
     }
+}
+
+/// Thirty-two unanswered lookups must not keep the next space from
+/// receiving a stored denial. Only acknowledge the page after applying it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silent_report_reads_release_the_window_for_another_space() {
+    let clock = rtk_env::ManualClock::new(rtk_types::Timestamp::from_millis(1_800_000_000_000));
+    let pki = common::Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9761, PrincipalKind::Human).await;
+    let ep = &alice.endpoint;
+    let mut silent = Vec::new();
+    for _ in 0..32 {
+        let space = ep
+            .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+            .await
+            .unwrap();
+        broker.silence_kept(space);
+        silent.push(space);
+    }
+    let a = BrokerClient::start(ep.clone(), broker.connector());
+    eventually(ep, || async {
+        silent.iter().all(|space| broker.kept_reads(*space) == [0])
+    })
+    .await;
+    let space = ep
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let thread = ep.space_position(space).await.unwrap().main_thread;
+    let id = ep
+        .send_text(space, thread, "reported".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = ep.sent_ref(id).await.unwrap();
+    assert!(broker.kept_reads(space).is_empty());
+    broker.keep_denial(rtk_proto::Denial {
+        message,
+        outcome: Outcome::PolicyDenied,
+    });
+    clock.advance(DurationMs::from_secs(31));
+    eventually(ep, || async {
+        ep.denial(message).await.unwrap() == Some(Outcome::PolicyDenied)
+    })
+    .await;
+    eventually(ep, || async { broker.kept_reads(space) == [0, 1] }).await;
+    assert_eq!(broker.readers(space), 1);
+    a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_subscription_and_receipt_recover_on_the_same_session() {
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let clock = rtk_env::ManualClock::new(now.checked_sub(DurationMs::from_secs(90)).unwrap());
+    let pki = common::Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9762, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9763, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let space = direct_space(&pki, &alice, &a, &bob).await;
+    let thread = alice
+        .endpoint
+        .space_position(space)
+        .await
+        .unwrap()
+        .main_thread;
+    a.read_through(space, WAIT).await.unwrap();
+    let resumes = broker.resumes(space);
+    broker.omit_resume(space);
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async { broker.resumes(space) > resumes }).await;
+    let session = b.status().borrow().clone();
+    clock.advance(DurationMs::from_secs(31));
+    eventually(&bob.endpoint, || async {
+        broker.resumes(space) >= resumes + 2
+    })
+    .await;
+    b.read_through(space, WAIT).await.unwrap();
+    let expected = Seq(alice.endpoint.space_position(space).await.unwrap().cursor.0 + 1);
+    broker.omit_report(space, expected);
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "acknowledge".into())
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    assert_eq!(seq, expected);
+    eventually(&bob.endpoint, || async { broker.report_omitted(space) }).await;
+    assert!(!broker.reported(space, seq));
+    clock.advance(DurationMs::from_secs(31));
+    eventually(&bob.endpoint, || async { broker.reported(space, seq) }).await;
+    assert_eq!(*b.status().borrow(), session);
+    a.close().await;
+    b.close().await;
 }

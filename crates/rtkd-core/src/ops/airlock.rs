@@ -19,6 +19,7 @@ pub(super) async fn dispatch(
             crate::api::completed(
                 operation,
                 AirlockView {
+                    unsupported: sdk.unsupported_invitations().await.map_err(domain)?,
                     held: held
                         .into_iter()
                         .map(|item| AirlockItemView {

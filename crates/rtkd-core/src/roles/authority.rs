@@ -419,12 +419,13 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
         loop {
             let left = lapses.saturating_since(rtk_env::Clock::now(&rtk_env::SystemClock));
             if left <= RENEWAL_NOTICE {
-                tracing::warn!(target: "rtk_service", lapses = %lapses.rfc3339(), "the authority's certificate lapses soon, and nobody of the org can connect after that: rotate the org's root (`rtkd org-root rotate`)");
+                tracing::warn!(target: "rtk_service", lapses = %lapses.rfc3339(), "the authority's certificate lapses soon, and nobody of the org can connect after that: certify it again with the org's root (`rtkd org-root renew`) and install what that prints");
             }
             tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
         }
     });
     let mut sessions = opaque::Sessions::default();
+    let mut journals = enrollment::Journals::default();
     context.ready()?;
     let result = loop {
         let received = context.channel.recv_secret(MAX_FRAME);
@@ -441,7 +442,7 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
         let reply = tokio::select! {
             biased;
             () = context.cancellation.cancelled() => break Ok(()),
-            reply = answer(&service, &mut sessions, requester, request) => reply,
+            reply = answer(&service, &mut sessions, &mut journals, requester, request) => reply,
         };
         let sent = match reply_frame(&reply.0, reply.1.as_deref().map(|secret| secret.as_slice())) {
             Ok(bytes) => context.channel.send(&bytes).await.map_err(Error::from),
@@ -461,6 +462,7 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
 async fn answer<P: JournalApplier, J: JournalStore>(
     service: &Authority<P, J, FileKeyStore>,
     sessions: &mut opaque::Sessions,
+    journals: &mut enrollment::Journals,
     requester: RequesterKey,
     request: Zeroizing<Vec<u8>>,
 ) -> (Reply, Option<Secret>) {
@@ -478,8 +480,15 @@ async fn answer<P: JournalApplier, J: JournalStore>(
         };
         return (reply, None);
     }
+    if let Some(step) = request.strip_prefix(&[enrollment::JOURNAL]) {
+        let reply = match enrollment::journal(service, journals, step).await {
+            Ok(answer) => Reply::Completed(answer),
+            Err(error) => Reply::Refused(error),
+        };
+        return (reply, None);
+    }
     if let Some(remote) = request.strip_prefix(&[enrollment::BROKER]) {
-        return match enrollment::answer(service, sessions, remote).await {
+        return match enrollment::answer(service, sessions, journals, remote).await {
             Ok((reply, secret)) => (Reply::Completed(reply), secret),
             Err(error) => (Reply::Refused(error), None),
         };

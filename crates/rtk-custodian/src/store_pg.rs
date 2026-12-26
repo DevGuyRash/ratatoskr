@@ -175,10 +175,7 @@ pub(crate) async fn head(pool: &deadpool_postgres::Pool) -> Result<Option<HeadRe
         .query_opt("SELECT head FROM custodian_head WHERE id = 1", &[])
         .await
         .map_err(pg("read custodian head"))?
-        .map(|row| {
-            rtk_codec::from_slice(&row.get::<_, Vec<u8>>(0))
-                .map_err(|_| Error::malformed("custodian head"))
-        })
+        .map(|row| rtk_codec::from_slice(&row.get::<_, Vec<u8>>(0)).map_err(Error::unreadable))
         .transpose()
 }
 
@@ -191,7 +188,7 @@ pub(crate) async fn load(pool: &deadpool_postgres::Pool) -> Result<Loaded> {
         .map_err(pg("read custodian head"))?
         .map(|row| rtk_codec::from_slice::<HeadRecord>(&row.get::<_, Vec<u8>>(0)))
         .transpose()
-        .map_err(|_| Error::malformed("custodian head"))?;
+        .map_err(Error::unreadable)?;
     let records = client
         .query(
             "SELECT key, sealed FROM custodian_records ORDER BY key",

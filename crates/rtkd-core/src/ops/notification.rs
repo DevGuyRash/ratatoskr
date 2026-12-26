@@ -68,14 +68,16 @@ pub(super) async fn dispatch(
                 .await
             {
                 Ok(()) => crate::api::completed(operation, rtk_api::dto::Empty {}),
-                Err(error) if error.outcome() == Outcome::CapabilityAbsent => crate::api::reported(
-                    operation,
-                    Outcome::CapabilityAbsent,
-                    None,
-                    Some(
-                        "PRD §12.9: only an agent's controller can allow this, and no controller statement carries it yet; follow the thread instead",
-                    ),
-                ),
+                Err(error) if error.outcome() == Outcome::SeparationRequired => {
+                    crate::api::reported(
+                        operation,
+                        Outcome::SeparationRequired,
+                        None,
+                        Some(
+                            "only the person who controls this agent allows this, with `rtk consent allow-pull` and `--agent NAME` for it; or follow the thread",
+                        ),
+                    )
+                }
                 Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
                     crate::api::reported(operation, Outcome::CeremonyRequired, Some(proposal), None)
                 }
@@ -148,6 +150,7 @@ pub(super) async fn dispatch(
                 use rtk_api::dto::ReputationObservation as Observation;
                 items.push(rtk_api::dto::ReputationInput {
                     subject: view.signal.subject,
+                    observer_principal: view.observer_principal,
                     observer: view.signal.observer,
                     evidence: view.signal.evidence,
                     observation: match view.signal.kind {
@@ -161,6 +164,7 @@ pub(super) async fn dispatch(
                         .checked_shr(u32::try_from(view.half_lives).unwrap_or(u32::MAX))
                         .unwrap_or(0),
                     evidence_available: !view.evidence_unavailable,
+                    answered: view.answered,
                     response: endpoint
                         .reputation_response_ref(view.signal.evidence)
                         .await

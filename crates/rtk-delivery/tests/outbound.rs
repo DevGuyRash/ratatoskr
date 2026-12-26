@@ -573,6 +573,7 @@ fn dead_letter_reconciliation_exposes_terminal_results() {
                         resolution,
                         reconciler: d(1),
                         time: now,
+                        ceremony: None,
                         next_attempt_epoch: (resolution == Resolution::ConfirmedNotDone)
                             .then_some(1),
                     },
@@ -713,6 +714,7 @@ fn restored_holds_survive_recovery_lookup_and_late_journal_acknowledgements() {
                         resolution: Resolution::ConfirmedNotDone,
                         reconciler: d(1),
                         time: t(3),
+                        ceremony: None,
                         next_attempt_epoch: Some(1),
                     },
                     &key,
@@ -1142,6 +1144,7 @@ fn reconciled_not_done_keeps_ledger_not_occurred_until_new_attempt() {
             resolution: Resolution::ConfirmedNotDone,
             reconciler: d(1),
             time: t(4),
+            ceremony: None,
             next_attempt_epoch: Some(1),
         },
         &key,

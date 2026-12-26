@@ -13,7 +13,7 @@ use rtk_types::{DurationMs, Timestamp};
 
 const ORIGIN: &str = "release.test/log";
 
-fn signer(seed: u8, class: KeyClass) -> SigningKey {
+pub fn signer(seed: u8, class: KeyClass) -> SigningKey {
     SigningKey::generate(&mut SeededRng::from_seed([seed; 32]), class)
 }
 

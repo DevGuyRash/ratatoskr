@@ -147,7 +147,7 @@ where
                 continue;
             };
             if let Some(at) = rtk_retention::policy::next_deadline(
-                &retention_envelope(&message.header.statement, policy)?,
+                &retention_envelope(&message.header.statement, policy, None)?,
                 &message.header.statement.burn_class,
                 message.accepted_at,
                 None,
@@ -195,11 +195,12 @@ where
     }
 }
 
-fn retention_envelope(
+pub(super) fn retention_envelope(
     header: &rtk_proto::PublicHeader,
     policy: Option<(Generation, rtk_types::RetentionClass)>,
+    pending: Option<(Seq, DurationMs)>,
 ) -> BrokerResult<Envelope> {
-    Ok(match policy {
+    let mut envelope = match policy {
         Some((generation, retention)) => Envelope {
             retention: rtk_retention::policy::live_retention(retention, header.retention_class)
                 .map_err(|e| BrokerError::from_outcome(&e))?,
@@ -209,7 +210,15 @@ fn retention_envelope(
             retention: header.retention_class,
             generation: header.policy_generation,
         },
-    })
+    };
+    // A role or listing publication leaves the ordered floor in force.
+    if let Some((_, floor)) = pending {
+        let hold = rtk_types::RetentionClass::new(floor, None)
+            .ok_or(BrokerError::refused(Outcome::Malformed))?;
+        envelope.retention = rtk_retention::policy::live_retention(hold, envelope.retention)
+            .map_err(|e| BrokerError::from_outcome(&e))?;
+    }
+    Ok(envelope)
 }
 
 /// What the event triggers of one message have come to.
@@ -240,7 +249,7 @@ where
         sequenced_at: Timestamp,
     ) -> BrokerResult<Option<Timestamp>> {
         let deadline = rtk_retention::policy::next_deadline(
-            &retention_envelope(header, self.retention_policy)?,
+            &retention_envelope(header, self.retention_policy, self.state.pending_floor)?,
             &header.burn_class,
             sequenced_at,
             None,
@@ -346,6 +355,10 @@ where
                     None,
                 )
                 .await?;
+                // The replacement itself keeps its own lifetime (§6.13).
+                if !triggers.contains(&BurnTrigger::AfterAck) {
+                    return Ok(Fired { event: None, due });
+                }
                 return Ok(Fired::now(
                     TriggerFacts::sequenced(target, BurnTrigger::AfterAck, now, generation),
                     BurnAuthorization::AcknowledgmentBased {
@@ -357,33 +370,55 @@ where
         Ok(Fired { event: None, due })
     }
 
+    /// A stale scan must leave the new durable deadline alone. Force another
+    /// pass on this actor too, even if its cached deadline was much later.
+    pub(super) fn require_scan_version(
+        &mut self,
+        version: (Generation, Option<u64>),
+    ) -> BrokerResult<()> {
+        if self.state.retention_version() != version {
+            self.retention_next = Some(Timestamp::UNIX_EPOCH);
+            return Err(BrokerError::refused(Outcome::CasConflict));
+        }
+        Ok(())
+    }
+
     /// A handoff checks only its requested rows; maintenance visits the full retained log.
     /// Both paths use the same sequenced burn decision and journal commit (PRD §8.5).
+    /// During delivery, return positions retained under a floor as headers only.
     pub(super) async fn expire_content(
         &mut self,
         targets: Option<BTreeSet<Seq>>,
-    ) -> BrokerResult<()> {
+    ) -> BrokerResult<BTreeSet<Seq>> {
+        let mut hidden = BTreeSet::new();
         if !self.exists() {
-            return Ok(());
+            return Ok(hidden);
         }
         let shared = self.shared.clone();
-        let now = self.now();
         let full_scan = targets.is_none();
-        if full_scan && self.retention_next.is_none_or(|at| at > now) {
-            return Ok(());
+        if full_scan && self.retention_next.is_none_or(|at| at > self.now()) {
+            return Ok(hidden);
         }
-        self.retention_policy = shared
-            .journals
-            .authority_state(Scope::Space(self.space), crate::retention_policy::key())
+        // Maintenance publishes independently of the scan result. A targeted
+        // handoff still needs notice publication before it can release content.
+        self.notices_pending |= full_scan;
+        // A storage fence can be shared by two actors. Snapshot the inputs
+        // together, but never keep a writer while walking the retained log.
+        let lease = self.writable().await?;
+        let mut tx = self.begin(lease).await?;
+        let version = self.sync(&mut tx).await?.retention_version();
+        self.closure = tx
+            .get(StateTable::Registers, crate::closure::key())
             .await?
-            .map(|bytes| decode::<(Generation, rtk_types::RetentionClass)>(&bytes))
+            .map(|bytes| decode(&bytes))
             .transpose()?;
+        drop(tx);
+        let now = self.now();
         let mut next_deadline = None;
 
         let mut from = Seq(1);
         let mut requested = targets;
-        // Each page is bounded. The space actor owns the full scan so sends, delivery and
-        // burns cannot interleave between a decision and its journal-first commit.
+        // Individual burns revalidate their inputs at journal commit too.
         loop {
             let page = match requested.as_mut() {
                 Some(requested) => {
@@ -446,7 +481,8 @@ where
                     seq: item.seq,
                     header_digest: message.header.digest()?,
                 };
-                let envelope = retention_envelope(header, self.retention_policy)?;
+                let envelope =
+                    retention_envelope(header, self.retention_policy, self.state.pending_floor)?;
                 let mut copy = RecipientCopy::new(
                     target,
                     self.roster
@@ -458,6 +494,8 @@ where
                 let fired = self
                     .fired(target, &record, envelope.generation, now)
                     .await?;
+                // Sequencing acknowledgment notices may have refreshed the actor.
+                self.require_scan_version(version)?;
                 let facts = fired
                     .event
                     .as_ref()
@@ -467,7 +505,9 @@ where
                     .map_err(|e| BrokerError::from_outcome(&e))?;
                 let authorization = match (decision.burn, fired.event) {
                     (BurnDecision::Delete(BurnCause::Ceiling), _) => BurnAuthorization::Ceiling {
-                        policy_generation: envelope.generation,
+                        // A rights-only publication carries the same envelope forward.
+                        // A newcomer can verify the generation it joined under.
+                        policy_generation: self.policy.generation,
                     },
                     (
                         BurnDecision::Delete(BurnCause::Trigger(
@@ -483,7 +523,12 @@ where
                     (decision, _) => {
                         // A trigger that fired inside the floor deletes at the floor (§8.3).
                         let pending = match decision {
-                            BurnDecision::Hide { cause, .. } => Some(cause),
+                            BurnDecision::Hide { cause, .. } => {
+                                if !full_scan {
+                                    hidden.insert(item.seq);
+                                }
+                                Some(cause)
+                            }
                             _ => None,
                         };
                         let at = rtk_retention::policy::next_deadline(
@@ -517,7 +562,37 @@ where
                 )?;
                 let event = rtk_proto::AuthorityEvent::Burn(tombstone.statement.notice()?);
                 let mut tx = self.begin(lease).await?;
-                let (inputs, history) = crate::delivery_outcome::for_burn(&mut tx, target).await?;
+                let (inputs, mut history) =
+                    crate::delivery_outcome::for_burn(&mut tx, target, self.state).await?;
+                let ceiling = if matches!(
+                    tombstone.statement.burn_authorization,
+                    BurnAuthorization::Ceiling { .. }
+                ) {
+                    let deadline = envelope
+                        .ceiling_at(record.accepted_at())
+                        .map_err(|e| BrokerError::from_outcome(&e))?
+                        .ok_or_else(|| BrokerError::refused(Outcome::Malformed))?;
+                    let audience = match tx
+                        .get(
+                            StateTable::Registers,
+                            crate::delivery_outcome::audience_key(item.seq),
+                        )
+                        .await?
+                    {
+                        Some(bytes) => decode(&bytes)?,
+                        // Older messages have only the current membership and join positions.
+                        None => crate::acknowledgment::principals(
+                            &self.roster,
+                            &crate::acknowledgment::audience(&record, item.seq, &self.roster),
+                            header.sender_device,
+                        ),
+                    };
+                    Some((deadline, audience))
+                } else {
+                    None
+                };
+                history.wake_denied = record.wake_denied();
+                history.sign_burn(header.sender_device, now, shared.keys.signing(), ceiling)?;
                 drop(tx);
                 shared
                     .journals
@@ -533,29 +608,32 @@ where
                         move |tx| inputs.validate(tx),
                     )
                     .await?;
+                self.state.stamp(now);
                 self.burns.burn(item.seq);
             }
         }
-        if full_scan && self.retention_next != next_deadline {
-            let lease = self.writable().await?;
+        if full_scan {
             let mut tx = self.begin(lease).await?;
-            tx.put(
-                StateTable::Registers,
-                crate::retention_policy::deadline_key(),
-                encode(&next_deadline)?,
-            )
-            .await?;
-            tx.commit().await?;
+            self.sync(&mut tx).await?;
+            self.require_scan_version(version)?;
+            let key = crate::retention_policy::deadline_key();
+            let value = encode(&next_deadline)?;
+            if tx.get(StateTable::Registers, key).await?.as_ref() != Some(&value) {
+                tx.put(StateTable::Registers, key, value).await?;
+                tx.commit().await?;
+            }
             self.retention_next = next_deadline;
         }
-        self.publish_notices().await?;
-        if full_scan {
+        if !full_scan {
+            self.publish_notices().await?;
+            self.require_scan_version(version)?;
+        } else {
             shared
                 .retention_retry_delay
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&self.space);
         }
-        Ok(())
+        Ok(hidden)
     }
 }

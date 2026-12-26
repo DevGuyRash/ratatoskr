@@ -15,6 +15,7 @@ pub use auth::{
     AuthStore, Authenticated, DelegateRegistration, DelegateService, parse_authorization,
 };
 
+mod cursor;
 mod server;
 pub use server::{Gateway, parse_rpc};
 

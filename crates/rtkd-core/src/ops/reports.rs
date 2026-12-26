@@ -269,6 +269,7 @@ async fn report_to(
     crate::api::completed(
         OperationId::Report,
         rtk_api::dto::SendResult {
+            idempotency_key: None,
             message,
             requested: rtk_types::WakeLevel::None,
             granted: rtk_types::WakeLevel::None,

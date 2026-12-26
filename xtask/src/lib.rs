@@ -8,7 +8,7 @@
 //!
 //! Commands: `ci` runs formatting, linting, tests, cargo-deny and the workspace gates, in the
 //! parts [`ci`] defines, so that machines can share the work;
-//! `tiers`, `unsafe`, `deps`, `secrets`, `license`, `sans-io`, `src`, `minimal`, `vendor`,
+//! `tiers`, `unsafe`, `deps`, `secrets`, `license`, `sans-io`, `layouts`, `src`, `minimal`, `vendor`,
 //! `vet`, `inventory`, and `auditable` run individual gates. `evidence` signs a manifest
 //! from explicit build-bound result artifacts; `release-archive` packages sources and
 //! verified license inputs. `dco <baseline>` checks an explicit baseline; `cargo xtask ci` uses
@@ -23,6 +23,7 @@ pub mod deps;
 pub mod evidence;
 pub mod forbid_unsafe;
 pub mod inventory;
+pub mod layouts;
 pub mod license;
 pub mod minimal;
 pub mod notices;

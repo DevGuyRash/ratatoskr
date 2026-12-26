@@ -322,17 +322,22 @@ impl<'de> de::Deserializer<'de> for &mut Decoder<'de> {
         fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Error> {
+        // A field the type can do without may be absent: a build from before the field existed
+        // wrote the value, or it holds its default. `from_slice` settles whether it had to be there.
         let found = self.uvarint(64)?;
-        if found != fields.len() as u128 {
-            return Err(Error::FieldCount {
-                expected: fields.len(),
-                found: u64::try_from(found).unwrap_or(u64::MAX),
-            });
-        }
+        let remaining = match usize::try_from(found) {
+            Ok(found) if found <= fields.len() => found,
+            _ => {
+                return Err(Error::FieldCount {
+                    expected: fields.len(),
+                    found: u64::try_from(found).unwrap_or(u64::MAX),
+                });
+            }
+        };
         self.nested(|de| {
             let mut access = MapAccess {
                 de,
-                remaining: fields.len(),
+                remaining,
                 previous_key: None,
                 fields: Some(fields),
             };

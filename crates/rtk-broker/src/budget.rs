@@ -150,6 +150,7 @@ pub(crate) async fn reserve<T: SequencedTxn>(
     header: &PublicHeader,
     owner: PrincipalId,
     now: Timestamp,
+    trace: Option<&dyn rtk_env::TraceSink>,
 ) -> BrokerResult<()> {
     let Some(claim) = &header.budget_claim else {
         return Ok(());
@@ -178,7 +179,28 @@ pub(crate) async fn reserve<T: SequencedTxn>(
         };
     }
     let mut ledger = ledger(slice, &rows)?;
-    let reservation = ledger.reserve(id, operation, maximum(claim.amount)?, Ok(()), now)?;
+    let maximum = maximum(claim.amount)?;
+    let observation = trace.map(|sink| {
+        (
+            sink,
+            rtk_delivery::trace::Input::Reserve {
+                ledger: ledger.clone(),
+                attempt: id,
+                effect: operation,
+                maximum,
+            },
+        )
+    });
+    let result = ledger.reserve(id, operation, maximum, Ok(()), now);
+    if let Some((sink, input)) = observation {
+        sink.record(rtk_env::TraceRecord::new(
+            input.machine(),
+            rtk_codec::to_vec(&input).unwrap_or_default(),
+            rtk_delivery::trace::encode(&result).unwrap_or_default(),
+            now,
+        ));
+    }
+    let reservation = result?;
     if rows.rows.iter().any(|row| row.id == id) {
         return Ok(());
     }

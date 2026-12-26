@@ -91,15 +91,22 @@ impl Monitor {
     pub(crate) fn start(
         endpoint: rtk_sdk::Endpoint,
         config: MonitoringConfiguration,
+        state: &Path,
     ) -> Result<Self> {
         let network = config.network()?;
-        Ok(Self::start_with(endpoint, config, network))
+        let channel = if config.release.is_some() {
+            crate::service::monitor_channel(state)?
+        } else {
+            None
+        };
+        Ok(Self::start_with(endpoint, config, channel, network))
     }
 
     /// [`Self::start`] over a network that is already made.
     pub(crate) fn start_with(
         endpoint: rtk_sdk::Endpoint,
         config: MonitoringConfiguration,
+        channel: Option<rtk_kt::channel::MonitorChannel>,
         network: rtk_net::Network,
     ) -> Self {
         let kt = rtk_sdk::KtSource {
@@ -121,10 +128,11 @@ impl Monitor {
                 // Finish each bounded cycle before stopping. Database jobs and HTTP requests
                 // are owned by this future and observed before the task reports termination.
                 let cycle = endpoint
-                    .refresh_transparency(
+                    .refresh_transparency_with_channel(
                         &network,
                         config.broker.trim_end_matches('/'),
                         config.release.clone(),
+                        channel.clone(),
                     )
                     .await;
                 if let Err(error) = cycle {

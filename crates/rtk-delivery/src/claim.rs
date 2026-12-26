@@ -94,6 +94,25 @@ impl ClaimCoordinator {
             quorum: QuorumStatus::Unknown,
         })
     }
+    /// Freeze the addressed workers at submission, before any decline. The broker and
+    /// recipients supply their authenticated roster and claim-right decisions (§6.6).
+    pub fn pool(
+        audience: &rtk_proto::Audience,
+        members: impl IntoIterator<Item = (DeviceId, rtk_types::PrincipalId)>,
+        may_claim: impl Fn(rtk_types::PrincipalId) -> bool,
+    ) -> BTreeSet<DeviceId> {
+        members
+            .into_iter()
+            .filter_map(|(device, principal)| {
+                let addressed = match audience {
+                    rtk_proto::Audience::Principals(targets) => targets.contains(&principal),
+                    rtk_proto::Audience::ThreadSubscribers => true,
+                };
+                (addressed && may_claim(principal)).then_some(device)
+            })
+            .collect()
+    }
+
     /// Role-addressed requests admit only these workers and remember declines.
     pub fn anycast(request: RequestId, eligible: BTreeSet<DeviceId>) -> Result<Self> {
         if eligible.is_empty() {

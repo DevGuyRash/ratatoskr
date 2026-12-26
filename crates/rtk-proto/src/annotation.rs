@@ -4,13 +4,19 @@
 //! (`wake_granted`, broker-signed) have separate authenticated representations (§11.2).
 
 use rtk_crypto::{FrankingTag, StatementClass};
-use rtk_types::{Generation, HeaderDigest, MessageRef, Seq, SpaceId, Timestamp, WakeLevel};
+use rtk_types::{
+    DurationMs, Generation, HeaderDigest, MessageRef, Seq, SpaceId, Timestamp, WakeLevel,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::sign::{Signed, Statement, classes};
 
 /// A delivery annotation with the sequencer's signature.
 pub type SignedAnnotation = Signed<DeliveryAnnotation>;
+
+/// By default, how long after a granted wake further ones for the same recipient join it (§11.5). A broker
+/// grants those no wake of their own.
+pub const WAKE_WINDOW: DurationMs = DurationMs::from_secs(2);
 
 /// What the sequencer attaches to a message it accepted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,5 +66,39 @@ impl DeliveryAnnotation {
 impl Statement for DeliveryAnnotation {
     fn statement_class(&self) -> StatementClass {
         classes::DELIVERY_ANNOTATION
+    }
+}
+
+/// Broker evidence that this message joined a recipient's existing wake (§11.5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeJoin {
+    /// The exact delivery this decision concerns.
+    pub message: MessageRef,
+    /// The principal whose briefing covers it.
+    pub recipient: rtk_types::PrincipalId,
+    /// Dispatch ceiling after the broker applied the recipient's and sender's limits.
+    pub level: WakeLevel,
+}
+
+impl Statement for WakeJoin {
+    fn statement_class(&self) -> StatementClass {
+        classes::WAKE_JOIN
+    }
+}
+
+impl Signed<WakeJoin> {
+    /// Whether this broker authorized a joined wake on this delivery to this recipient.
+    pub fn covers(
+        &self,
+        broker: &rtk_crypto::VerifyingKey,
+        recipient: rtk_types::PrincipalId,
+        header: &crate::PublicHeader,
+        annotation: &DeliveryAnnotation,
+    ) -> bool {
+        annotation.wake_granted == WakeLevel::None
+            && self.statement.message == annotation.message_ref()
+            && self.statement.recipient == recipient
+            && header.wake_targets.contains(&recipient)
+            && self.verify(broker).is_ok()
     }
 }

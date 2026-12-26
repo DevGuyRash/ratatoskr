@@ -29,20 +29,20 @@ use rtk_links::{
     machine::{ActionFacts, IpClass, State},
     serving::{BrokerSigner, LinkStore, Method, ServeRequest},
 };
-use rtk_policy::Right;
 use rtk_proto::{DedupKey, Frame, Refused, Scope, Signed};
-use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
+use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, StateTable};
 use rtk_types::{HasOutcome, LinkId, LinkLevel, Outcome, SpaceId};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, Weak};
 
 /// The capabilities ordinary links travel under (§4.1): one per level, so a session that did
 /// not negotiate a level cannot create or manage links of it.
 const CAPABILITIES: [&str; 3] = ["link.l0", "link.l1", "link.l2"];
-const OPS: [&str; 10] = [
+const OPS: [&str; 11] = [
     endpoint::CREATE,
     endpoint::GET,
     endpoint::LIST,
+    endpoint::INVENTORY,
     endpoint::REVOKE,
     endpoint::INVALIDATE,
     rtk_links::tickets::REDEEM,
@@ -90,6 +90,7 @@ where
     for op in [
         endpoint::GET,
         endpoint::LIST,
+        endpoint::INVENTORY,
         endpoint::REVOKE,
         endpoint::INVALIDATE,
     ]
@@ -231,42 +232,17 @@ where
         crate::wire::decode(&bytes)
     }
 
-    /// Load the space's actor (repairing its scope and acquiring its lease) and return the
-    /// rights of `caller` in it.
-    async fn rights(
-        &self,
-        shared: &Arc<Shared<P, J>>,
-        caller: &Caller,
-        space: SpaceId,
-    ) -> BrokerResult<BTreeSet<Right>> {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        crate::space::handle(shared, space).submit(
-            crate::space::Command::Rights {
-                caller: caller.clone(),
-                reply,
-            },
-            rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
-        )?;
-        response
-            .await
-            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
-    }
-
     /// Make the space's actor exist and hold its lease without any caller (public fetches).
     async fn warm(&self, shared: &Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<()> {
-        shared.journals.require_not_fail_closed()?;
-        let (reply, response) = tokio::sync::oneshot::channel();
-        crate::space::handle(shared, space).submit(
-            crate::space::Command::Exists { reply },
-            rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
-        )?;
-        if !response
-            .await
-            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??
-        {
+        if !self.served_space(shared, space).await? {
             return Err(BrokerError::not_found());
         }
         Ok(())
+    }
+
+    async fn served_space(&self, shared: &Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<bool> {
+        shared.journals.require_not_fail_closed()?;
+        crate::space::exists(shared, space).await
     }
 
     async fn process(&self, request: &ServiceRequest) -> BrokerResult<Frame> {
@@ -296,7 +272,7 @@ where
                     return Err(BrokerError::not_found());
                 }
                 let space = declaration.space;
-                let rights = self.rights(&shared, caller, space).await?;
+                let rights = crate::session::member_of(&shared, caller, space).await?;
                 if !crate::policy::holds(&rights, "read") {
                     return Err(BrokerError::not_found());
                 }
@@ -343,7 +319,7 @@ where
                     return Err(BrokerError::not_found());
                 }
                 let space = declaration.space;
-                let rights = self.rights(&shared, caller, space).await?;
+                let rights = crate::session::member_of(&shared, caller, space).await?;
                 if !crate::policy::holds(&rights, "read") {
                     return Err(BrokerError::not_found());
                 }
@@ -388,6 +364,72 @@ where
                 }
                 rtk_codec::to_vec(&row.info(shared.now()))?
             }
+            endpoint::INVENTORY => {
+                // Only the visibility decision belongs in the short window.
+                // A member may see the size of the inventory (§13.8).
+                let (query, store) = lookup_frame(async {
+                    let query = verified::<endpoint::InventoryQuery>(request)?;
+                    let store = self
+                        .member_store(&shared, caller, query.space, &restore)
+                        .await?;
+                    Ok((query, store))
+                })
+                .await?;
+                let mut scan = store
+                    .inventory_rows()
+                    .await
+                    .map_err(|e| BrokerError::from_outcome(&e))?;
+                let room = RoomFacts::load(&mut scan.tx).await?;
+                let mut candidates = Vec::new();
+                while let Some(row) = scan
+                    .next_candidate()
+                    .await
+                    .map_err(|e| BrokerError::from_outcome(&e))?
+                {
+                    let d = row.declaration();
+                    let facts = room.for_link(&mut scan.tx, d).await?;
+                    // The broker can attest an L3 registration, never the gateway's private
+                    // per-reader checks. Only check the public serving gate for other levels.
+                    let open = if d.level == LinkLevel::L3 {
+                        row.effective_state(&facts, scan.now) == State::Live
+                    } else {
+                        row.check(&facts, scan.now).is_ok()
+                    };
+                    if open {
+                        candidates.push((d.device, d.link, endpoint::LiveLink::from(d)));
+                    }
+                }
+                // Never acquire a principal fence while holding the space writer.
+                drop(scan);
+                let mut revoked = BTreeMap::new();
+                let mut live = BTreeMap::new();
+                for (device, id, item) in candidates {
+                    let key = (item.creator, device);
+                    let denied = match revoked.get(&key) {
+                        Some(value) => *value,
+                        None => {
+                            let value = shared.is_revoked(item.creator, device).await?;
+                            revoked.insert(key, value);
+                            value
+                        }
+                    };
+                    if !denied {
+                        live.insert(id, item);
+                    }
+                }
+                let inventory = endpoint::LinkInventory {
+                    space: query.space,
+                    nonce: query.nonce,
+                    live,
+                };
+                let key = shared.keys.signing().clone();
+                let signed = shared
+                    .journals
+                    .compute()
+                    .submit(move || Signed::sign(inventory, &key))?
+                    .await??;
+                rtk_codec::to_vec(&signed)?
+            }
             endpoint::LIST => {
                 let query = verified::<LinkListQuery>(request)?;
                 if query.limit == 0 || query.limit > MAX_PAGE {
@@ -405,7 +447,7 @@ where
             }
             endpoint::REVOKE => {
                 let query = verified::<LinkQuery>(request)?;
-                let rights = self.rights(&shared, caller, query.space).await?;
+                let rights = crate::session::member_of(&shared, caller, query.space).await?;
                 if !crate::policy::holds(&rights, "read") {
                     return Err(BrokerError::not_found());
                 }
@@ -526,10 +568,7 @@ where
         space: SpaceId,
         restore: &'a rtk_store::RestoreDecision,
     ) -> BrokerResult<LinkStore<'a, P, J>> {
-        let rights = self.rights(shared, caller, space).await?;
-        if !crate::policy::holds(&rights, "read") {
-            return Err(BrokerError::not_found());
-        }
+        check_read(shared, caller, space).await?;
         store(shared, space, restore)
     }
 
@@ -611,6 +650,31 @@ where
     }
 }
 
+/// Ordinary links and L3 share the same visibility and queueing rules.
+pub(crate) async fn check_read<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    space: SpaceId,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    // The actor's queue is private too. Rule out strangers with the
+    // same stored lookup for an absent space and for a private one.
+    if crate::space::listed(shared, (caller.principal, caller.device), space)
+        .await?
+        .is_none_or(|entry| entry.key() != caller.key)
+    {
+        return Err(BrokerError::not_found());
+    }
+    let rights = crate::session::member_of(shared, caller, space).await?;
+    if !crate::policy::holds(&rights, "read") {
+        return Err(BrokerError::not_found());
+    }
+    Ok(())
+}
+
 /// The link store of `space`, under the lease this broker holds for it.
 pub(crate) fn store<'a, P, J>(
     shared: &'a Shared<P, J>,
@@ -677,17 +741,115 @@ where
     J: JournalStore + Clone + 'static,
 {
     shared.journals.settle(Scope::Space(space)).await?;
-    let policy: crate::policy::SpacePolicy = crate::wire::decode(
-        &shared
-            .journals
-            .authority_state(Scope::Space(space), crate::journal::policy_key())
-            .await?
-            .ok_or_else(BrokerError::not_found)?,
-    )?;
-    if policy.visibility == rtk_types::Discoverability::Private {
+    let mut tx = shared
+        .journals
+        .primary
+        .begin_apply(JournalKind::Authority, Scope::Space(space), None)
+        .await?;
+    let policy = policy_in(&mut tx)
+        .await?
+        .ok_or_else(BrokerError::not_found)?;
+    admission_key(&mut tx, &policy).await
+}
+
+async fn policy_in(tx: &mut impl ApplyTxn) -> BrokerResult<Option<crate::policy::SpacePolicy>> {
+    tx.get(crate::journal::policy_key())
+        .await?
+        .map(|bytes| crate::wire::decode(&bytes))
+        .transpose()
+}
+
+async fn admission_key(
+    tx: &mut impl ApplyTxn,
+    policy: &crate::policy::SpacePolicy,
+) -> BrokerResult<Option<rtk_crypto::X25519Public>> {
+    if policy.visibility == rtk_types::Discoverability::Private
+        || crate::space::suspended(
+            policy,
+            tx.get_sequenced(StateTable::Registers, crate::space::withdrawn_key())
+                .await?,
+        )?
+    {
         return Ok(None);
     }
-    Ok(policy.card.and_then(|card| card.statement.admission_key))
+    Ok(policy
+        .card
+        .as_ref()
+        .and_then(|card| card.statement.admission_key))
+}
+
+/// Common serving inputs, read once per inventory under the space fence.
+struct RoomFacts {
+    roster: crate::wire::Roster,
+    policy: Option<crate::policy::SpacePolicy>,
+    closed: bool,
+}
+impl RoomFacts {
+    async fn load(tx: &mut impl ApplyTxn) -> BrokerResult<Self> {
+        let bytes = tx
+            .get_sequenced(StateTable::Registers, crate::space::roster_key())
+            .await?
+            .ok_or_else(BrokerError::not_found)?;
+        Ok(Self {
+            roster: crate::wire::decode(&bytes)?,
+            policy: policy_in(tx).await?,
+            closed: tx
+                .get_sequenced(StateTable::Registers, crate::closure::key())
+                .await?
+                .is_some(),
+        })
+    }
+
+    async fn for_link(
+        &self,
+        tx: &mut impl ApplyTxn,
+        d: &rtk_links::machine::Declaration,
+    ) -> BrokerResult<ActionFacts> {
+        let creator = self
+            .roster
+            .members
+            .get(&d.device)
+            .is_some_and(|member| member.principal == d.creator);
+        let inviting = !matches!(
+            d.verb,
+            rtk_links::LinkVerb::JoinGuest | rtk_links::LinkVerb::Enroll
+        ) || self.policy.as_ref().is_some_and(|policy| {
+            crate::policy::holds(&policy.rights_of(d.creator), crate::policy::rights::INVITE)
+        });
+        let ended = tx
+            .get(crate::journal::link_ended_key(d.link))
+            .await?
+            .is_some();
+        let mut burned = false;
+        if let rtk_proto::ApprovalScope::Resolved(sources) = &d.scope {
+            for batch in sources.chunks(128) {
+                let keys: Vec<_> = batch
+                    .iter()
+                    .map(|(seq, _)| crate::journal::burn_key(*seq))
+                    .collect();
+                if tx.get_many(&keys).await?.iter().any(Option::is_some) {
+                    burned = true;
+                    break;
+                }
+            }
+        }
+        let admission_key = if d.level == LinkLevel::L0 {
+            admission_key(tx, self.policy.as_ref().ok_or_else(BrokerError::not_found)?).await?
+        } else {
+            None
+        };
+        Ok(ActionFacts {
+            creator_authorized: creator && inviting && !ended && !self.closed,
+            revoked_capabilities: BTreeSet::new(),
+            visible: d.level != LinkLevel::L0 || admission_key.is_some(),
+            admission_key,
+            rate_allowed: true,
+            burned,
+            author_allows: true,
+            delegate_authorized: d.level != LinkLevel::L3,
+            burn_synchronized: true,
+        })
+    }
 }
 
 /// Current action-time facts for `d` (§13.8) from the broker's own authority state. Facts only
@@ -701,64 +863,31 @@ where
     J: JournalStore + Clone + 'static,
 {
     shared.journals.settle(Scope::Space(d.space)).await?;
-    let ended = shared
+    let mut tx = shared
         .journals
-        .authority_state(
-            Scope::Space(d.space),
-            crate::journal::link_ended_key(d.link),
-        )
-        .await?
-        .is_some();
-    let creator = crate::gateway::roster(shared, d.space)
-        .await?
-        .members
-        .get(&d.device)
-        .is_some_and(|member| member.principal == d.creator);
-    let revoked = shared.is_revoked(d.creator, d.device).await?;
-    // A closed space reaches nobody outside it any more (§8.4).
-    let closed = crate::closure::load(&shared.journals.primary, d.space)
-        .await?
-        .is_some();
-    // A ticket lets somebody in, which its creator must still be able to do (§4.7, §13.8). The
-    // rights only the endpoints know, they check at the Add.
-    let inviting = !matches!(
-        d.verb,
-        rtk_links::LinkVerb::JoinGuest | rtk_links::LinkVerb::Enroll
-    ) || shared
-        .journals
-        .authority_state(Scope::Space(d.space), crate::journal::policy_key())
-        .await?
-        .map(|bytes| crate::wire::decode::<crate::policy::SpacePolicy>(&bytes))
-        .transpose()?
-        .is_some_and(|policy| {
-            crate::policy::holds(&policy.rights_of(d.creator), crate::policy::rights::INVITE)
-        });
-    let mut burned = false;
-    if let rtk_proto::ApprovalScope::Resolved(sources) = &d.scope {
-        for (seq, _) in sources {
-            burned |= shared
-                .journals
-                .authority_state(Scope::Space(d.space), crate::journal::burn_key(*seq))
-                .await?
-                .is_some();
-        }
+        .primary
+        .begin_apply(JournalKind::Authority, Scope::Space(d.space), None)
+        .await?;
+    let mut facts = RoomFacts::load(&mut tx).await?.for_link(&mut tx, d).await?;
+    drop(tx);
+    facts.creator_authorized &= !shared.is_revoked(d.creator, d.device).await?;
+    Ok(facts)
+}
+
+/// Cover the whole authenticated lookup, including rights and actor startup.
+/// The store marks any handoff to commit. A timeout is never a verdict on a
+/// deposit that may have been submitted earlier.
+pub(crate) async fn lookup_frame<T>(
+    operation: impl Future<Output = BrokerResult<T>>,
+) -> BrokerResult<T> {
+    let release = tokio::time::Instant::now() + crate::server::LINK_LOOKUP;
+    let answer = rtk_links::serving::lookup_until(release, operation)
+        .await
+        .unwrap_or_else(|| Err(BrokerError::refused(Outcome::TargetUnavailable)));
+    if answer.is_err() {
+        crate::session::hold_refusal(release).await;
     }
-    let admission_key = if d.level == LinkLevel::L0 {
-        handle_key(shared, d.space).await?
-    } else {
-        None
-    };
-    Ok(ActionFacts {
-        creator_authorized: creator && inviting && !revoked && !ended && !closed,
-        revoked_capabilities: BTreeSet::new(),
-        visible: d.level != LinkLevel::L0 || admission_key.is_some(),
-        admission_key,
-        rate_allowed: true,
-        burned,
-        author_allows: true,
-        delegate_authorized: d.level != LinkLevel::L3,
-        burn_synchronized: true,
-    })
+    answer
 }
 
 impl<P, J> FrameService for Handler<P, J>
@@ -768,7 +897,24 @@ where
 {
     fn handle(&self, request: ServiceRequest) -> crate::Pending<'_, Vec<Frame>> {
         Box::pin(async move {
-            match self.process(&request).await {
+            use rtk_links::tickets;
+            let operation = self.process(&request);
+            let result = match request.frame.op.as_str() {
+                endpoint::GET
+                | endpoint::LIST
+                | tickets::POLL
+                | tickets::REDEEM
+                | tickets::CONSUME
+                | tickets::ANSWER => lookup_frame(operation).await,
+                // Leave room for the response inside the SDK's 30 s domain call.
+                endpoint::INVENTORY => {
+                    tokio::time::timeout(std::time::Duration::from_secs(10), operation)
+                        .await
+                        .unwrap_or_else(|_| Err(BrokerError::refused(Outcome::TargetUnavailable)))
+                }
+                _ => operation.await,
+            };
+            match result {
                 Ok(frame) => vec![frame],
                 Err(error) => Frame::wrap(
                     request.frame.corr,
@@ -789,21 +935,27 @@ where
     J: JournalStore + Clone + 'static,
 {
     fn serve(&self, request: crate::router::LinkRequest) -> crate::Pending<'_, LinkAnswer> {
+        // Start before the pool queues this future. The server pads refusals after
+        // releasing the worker. A deposit timeout is no verdict on an earlier try.
+        let deadline = tokio::time::Instant::now() + crate::server::LINK_LOOKUP;
         Box::pin(async move {
-            // Every outcome waits for the same floor, so an unknown identifier, a hidden one
-            // and a live one cannot be told apart by the time the answer takes (§13.4 rule 4).
-            let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
-            // Only a deposit has a body and an authorization: a ticket's credential is in the body.
-            let answer =
-                if request.post && !request.body.is_empty() && request.authorization.is_some() {
+            let deposit =
+                request.post && !request.body.is_empty() && request.authorization.is_some();
+            rtk_links::serving::lookup_until(deadline, async {
+                if deposit {
                     deposits::told(self.public_deposit(request).await)
                 } else {
                     self.public_fetch(request)
                         .await
                         .unwrap_or(LinkAnswer::NotFound)
-                };
-            tokio::time::sleep_until(release).await;
-            answer
+                }
+            })
+            .await
+            .unwrap_or(if deposit {
+                LinkAnswer::Busy
+            } else {
+                LinkAnswer::NotFound
+            })
         })
     }
 

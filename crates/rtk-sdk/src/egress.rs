@@ -12,8 +12,8 @@ const HOLD: &str = "egress-growth-hold";
 /// The declaration this device will join a space with, by space.
 const PREPARED: &str = "prepared-join-egress";
 /// The room's notice of a link its creator made (§13.5).
-pub(crate) const LINK_CREATED: &str = "link-created";
-pub(crate) const REATTEST: &str = "rtk-sdk.admission-reattest";
+pub(crate) const LINK_CREATED_CONTROL: &str = "link-created";
+pub(crate) const REATTEST_CONTROL: &str = "rtk-sdk.admission-reattest";
 /// A member's human took note of new destinations before it sends on.
 pub(crate) const ACKNOWLEDGED_CONTROL: &str = "rtk-sdk.egress-growth-acknowledged";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +118,20 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
     }
     Ok(result)
 }
+pub(crate) fn last_issue(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    device: DeviceId,
+) -> Result<Option<rtk_types::Timestamp>> {
+    Ok(ctx
+        .tx
+        .get::<(Seq, Signed<EgressDeclaration>)>(
+            "egress-sequenced",
+            &[space.as_bytes().as_slice(), device.as_bytes()].concat(),
+        )?
+        .map(|(_, old)| old.statement.issued_at))
+}
+
 pub(crate) fn check_publication(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -137,11 +151,7 @@ pub(crate) fn check_publication(
     if let Some(approved) = &record.policy.labels.approved_destinations {
         verified.check_admission(approved).map_err(error)?;
     }
-    if let Some((_, old)) = ctx.tx.get::<(Seq, Signed<EgressDeclaration>)>(
-        "egress-sequenced",
-        &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),
-    )? && old.statement.issued_at > d.issued_at
-    {
+    if last_issue(ctx, space, d.device)?.is_some_and(|old| old > d.issued_at) {
         return Err(Outcome::PolicyInputStale.into());
     }
     let host = crate::label_state::host_parties(ctx, space, &record.policy)?;
@@ -219,9 +229,13 @@ pub(crate) fn check_send(ctx: &mut Ctx<'_>, space: SpaceId, payload: &Payload) -
     }
     Ok(())
 }
+pub(crate) fn held(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    ctx.tx.exists(HOLD, space.as_bytes())
+}
+
 /// The proposal whose confirmation releases content held by a growth of declared destinations.
 pub(crate) fn hold(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<rtk_types::ProposalId>> {
-    if ctx.tx.exists(HOLD, space.as_bytes())? {
+    if held(ctx, space)? {
         hold_proposal(ctx, space).map(Some)
     } else {
         Ok(None)
@@ -414,7 +428,7 @@ impl Endpoint {
                     space,
                     record.main_thread,
                     Payload::Control(ControlPayload::Domain {
-                        name: REATTEST.into(),
+                        name: REATTEST_CONTROL.into(),
                         body: rtk_codec::to_vec(&record_signed)?,
                     }),
                 ),
@@ -736,14 +750,14 @@ pub(crate) fn record_link_declaration(
         .tx
         .get::<StandingPath>("standing-plaintext-path", &storage)?
     {
-        return if old == path {
-            Ok(())
-        } else {
-            Err(Outcome::PolicyDenied.into())
-        };
+        if old != path {
+            return Err(Outcome::PolicyDenied.into());
+        }
+    } else {
+        ctx.tx.put("standing-plaintext-path", &storage, &path)?;
     }
-    crate::links::note_declared(ctx, &declaration)?;
-    ctx.tx.put("standing-plaintext-path", &storage, &path)
+    // Equal paths can carry different source selections for the same disclosure.
+    crate::links::note_declared(ctx, &declaration)
 }
 
 /// The link no longer serves: its join path and destination stop counting (§13.8).

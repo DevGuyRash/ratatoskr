@@ -103,9 +103,12 @@ mod linux {
         request.workspace = Some(settings.workspace.clone());
 
         let installed = std::env::current_exe()?;
-        // The client the agent reaches the daemon with, where it is installed beside it.
-        let rtk = installed.with_file_name("rtk");
-        if rtk.is_file() {
+        // The client the agent reaches the daemon with: the one installed beside it, or, as a
+        // system install has none there, the operator's own.
+        let rtk = Some(installed.with_file_name("rtk"))
+            .filter(|rtk| rtk.is_file())
+            .or_else(|| resolve("rtk", environment.get("PATH")).ok());
+        if let Some(rtk) = rtk {
             request.tools.insert("rtk".into(), rtk);
         }
 

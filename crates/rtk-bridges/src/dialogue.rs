@@ -97,6 +97,12 @@ pub enum Dialogue {
         registration: RegistrationId,
         proposal: ProposalId,
     },
+    /// Bridge to the space: the platform accepted content or just a placeholder (§21.1).
+    Mirrored {
+        registration: RegistrationId,
+        message: MessageRef,
+        placeholder: bool,
+    },
     /// Bridge to everyone: what became of its copy of a burned message. The last one about a message
     /// counts.
     CopyBurned {
@@ -120,19 +126,34 @@ pub async fn send(
     space: rtk_types::SpaceId,
     dialogue: &Dialogue,
 ) -> Result<MessageRef> {
+    let outbox = queue(endpoint, space, dialogue, None).await?;
+    client.wait_accepted(outbox, WAIT).await.map_err(mapped)?;
+    endpoint.sent_ref(outbox).await.map_err(mapped)
+}
+
+pub(crate) async fn queue(
+    endpoint: &Endpoint,
+    space: SpaceId,
+    dialogue: &Dialogue,
+    once: Option<rtk_types::RequestId>,
+) -> Result<rtk_sdk::OutboxId> {
     let info = endpoint.space_info(space).await.map_err(mapped)?;
+    let body = rtk_codec::to_vec(dialogue).map_err(malformed)?;
+    let submission = once.map(|key| (key, rtk_crypto::sha256(&body)));
     let mut compose = Compose::new(
         space,
         info.main_thread,
         Payload::Control(ControlPayload::Domain {
             name: DIALOGUE.into(),
-            body: rtk_codec::to_vec(dialogue).map_err(malformed)?,
+            body,
         }),
     );
     compose.wake = WakeLevel::None;
-    let outbox = endpoint.send(compose).await.map_err(mapped)?;
-    client.wait_accepted(outbox, WAIT).await.map_err(mapped)?;
-    endpoint.sent_ref(outbox).await.map_err(mapped)
+    match submission {
+        Some((key, intent)) => endpoint.send_idempotent(compose, key, intent).await,
+        None => endpoint.send(compose).await,
+    }
+    .map_err(mapped)
 }
 
 /// What this endpoint holds of the dialogue in `space` after `after`: the message, its sender and
@@ -223,6 +244,7 @@ impl Dialogue {
             | Self::PairDeclined { registration, .. }
             | Self::PairJoined { registration, .. }
             | Self::OperationTaken { registration, .. }
+            | Self::Mirrored { registration, .. }
             | Self::CopyBurned { registration, .. } => *registration,
         }
     }
@@ -669,8 +691,9 @@ impl<T: PlatformTransport> Bridge<T> {
         let mut progress: Option<LinkProgress> = self.store.get(progress_key.clone()).await?;
         let planned = self
             .store
-            .get::<RequestId>(direct_key.clone())
+            .get::<Option<RequestId>>(direct_key)
             .await?
+            .flatten()
             .is_some();
         let mut text = None;
         if progress.as_ref().is_none_or(|p| !p.delivered && !planned) {
@@ -803,20 +826,37 @@ impl<T: PlatformTransport> Bridge<T> {
             return Ok(());
         }
         let runner = EffectRunner::new(self.endpoint.clone());
-        let held: Option<RequestId> = self.store.get(flight_key.clone()).await?;
+        let held = self
+            .store
+            .get::<Option<RequestId>>(flight_key.clone())
+            .await?
+            .flatten();
         let (delivery, request) = match held {
             Some(request) => {
-                match Delivery::restore_in(registration, &runner, self.carrier, request).await {
-                    Ok(delivery) => (delivery, request),
-                    // Planned but never stored: nothing was sent.
-                    Err(Error(Outcome::NotFound)) => {
-                        self.store
-                            .put(flight_key.clone(), None::<RequestId>)
-                            .await?;
+                if let Some(standing) = Delivery::settled(
+                    registration,
+                    &runner,
+                    &self.client,
+                    self.carrier,
+                    request,
+                    about,
+                )
+                .await?
+                {
+                    if standing == rtk_sdk::EffectStanding::Done {
+                        return self.store.put(done_key, true).await;
+                    }
+                    self.store.put(flight_key, None::<RequestId>).await?;
+                    // Retry the original dialogue step so even a lapsed link
+                    // challenge is generated afresh before planning.
+                    if standing == rtk_sdk::EffectStanding::NotDone {
                         return Err(Outcome::JournalUnavailable.into());
                     }
-                    Err(error) => return Err(error),
+                    return Err(Outcome::Failed.into());
                 }
+                let delivery =
+                    Delivery::restore_in(registration, &runner, self.carrier, request).await?;
+                (delivery, request)
             }
             None => {
                 let text = text.ok_or(Error(Outcome::JournalUnavailable))?;
@@ -853,6 +893,8 @@ impl<T: PlatformTransport> Bridge<T> {
         }
         match outcome? {
             EffectOutcome::Done { .. } | EffectOutcome::Recovered { .. } => {
+                rtk_env::failpoint!("bridge.direct.accepted")
+                    .map_err(|_| Error(Outcome::JournalUnavailable))?;
                 self.store.put(done_key, true).await
             }
             EffectOutcome::FailedDefinite { response, .. } => {

@@ -177,7 +177,11 @@ impl crate::BrokerClient {
                     ctx.tx
                         .delete(INTENT, &seq_key(message.space, message.seq))?;
                     if burned {
-                        crate::receive::burn_copy(ctx, message.space, message.seq)?;
+                        crate::dispatch::retire_local(
+                            ctx,
+                            message,
+                            crate::dispatch::LocalBurn::Consumed,
+                        )?;
                     }
                     Ok(())
                 })

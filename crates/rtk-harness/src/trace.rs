@@ -1,6 +1,7 @@
 //! Harness-local replay inputs for §15.4 machine probes. Shipped drivers cannot depend on
 //! these dev-crate DTOs; see README for the shared-schema handoff. Private material comes from
 //! the authorized local request store through `ReplaySecrets`; they never enter TraceRecord.
+mod runtime;
 use crate::{
     Error, TraceFailure,
     store::{RestoreInput, restore_decision},
@@ -18,6 +19,7 @@ use rtk_proto::{
     Signed,
 };
 use rtk_types::*;
+pub use runtime::check_runtime_trace;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -697,7 +699,7 @@ impl Machines {
                     valid_from: i.valid_from,
                     valid_until: i.valid_until,
                 };
-                Decision::Wake(rtk_wake::grant_wake(rtk_wake::WakeGrantInput {
+                let grant = rtk_wake::grant_wake(rtk_wake::WakeGrantInput {
                     now: at,
                     sender: i.sender,
                     recipient: i.recipient,
@@ -711,7 +713,11 @@ impl Machines {
                     role: None,
                     message_seq: i.message_seq,
                     cycles: &w.cycles,
-                })?)
+                })?;
+                if grant.granted != WakeLevel::None {
+                    let _ = w.cycles.record_edge(at, i.sender, i.recipient);
+                }
+                Decision::Wake(grant)
             }
             Input::Labels(i) => Decision::Label(rtk_labels::labels::evaluate(i, at)),
             Input::Restore(i) => restore_result(restore_decision(i.as_ref())?),
@@ -782,6 +788,12 @@ const LIMITS: rtk_codec::Limits = rtk_codec::Limits {
 /// Check every record, in order, and stop at the first divergence. This checks decisions,
 /// not authenticity or trace completeness: drivers must also retain their signed runtime evidence.
 pub fn check_trace(records: &[TraceRecord], private: &ReplaySecrets) -> Result<TraceCheck, Error> {
+    if records.is_empty() {
+        return Err(Error::Trace {
+            index: 0,
+            kind: TraceFailure::Missing,
+        });
+    }
     let mut machines = Machines::default();
     for (index, record) in records.iter().enumerate() {
         let fail = |kind| Error::Trace { index, kind };

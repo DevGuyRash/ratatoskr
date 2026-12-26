@@ -514,3 +514,348 @@ async fn an_archived_message_names_the_delegate_that_wrote_it() {
         close_broker_client(client).await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timed_key_disappears_on_both_devices_without_losing_text_or_sibling() {
+    use rtk_sdk::BlobTransport;
+    use rtk_types::{HasOutcome, Outcome};
+
+    let world = World::start(DurationMs::from_hours(12)).await;
+    let clock = &world.clock;
+    let [alice, bob] = world.members(7381).await;
+    let a = world.deployment.client(&alice).await;
+    let b = world.deployment.client(&bob).await;
+    let space = world.space((&alice, &a), &[&bob]).await;
+    world.join((&alice, &a), (&bob, &b), space).await;
+    alice
+        .endpoint
+        .acknowledge_membership(space, None)
+        .await
+        .unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut compose = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "keep this note".into(),
+            supersedes: None,
+        }),
+    );
+    let deadline = clock.now().saturating_add(DurationMs::from_secs(5));
+    let mut conflict = Compose::new(space, thread, compose.payload.clone());
+    conflict.retention = RetentionClass::new(DurationMs::from_secs(10), Some(WEEK));
+    let too_soon = alice
+        .endpoint
+        .prepare_attachment(
+            space,
+            std::io::Cursor::new(vec![1]),
+            "early".into(),
+            "text/plain".into(),
+            1,
+            a.as_ref(),
+        )
+        .await
+        .unwrap();
+    conflict
+        .attachments
+        .push(too_soon.expire_at(deadline, &a).await.unwrap());
+    assert_eq!(
+        alice.endpoint.send(conflict).await.unwrap_err().outcome(),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    for (name, data) in [("first", b"brief"), ("second", b"other")] {
+        let file = alice
+            .endpoint
+            .prepare_attachment(
+                space,
+                std::io::Cursor::new(data.to_vec()),
+                name.into(),
+                "text/plain".into(),
+                5,
+                a.as_ref(),
+            )
+            .await
+            .unwrap();
+        compose.attachments.push(if name == "first" {
+            file.expire_at(deadline, &a).await.unwrap()
+        } else {
+            file
+        });
+    }
+    let hash = compose.attachments[0].info().ciphertext_hash;
+    let id = alice.endpoint.send(compose).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+    })
+    .await;
+    // The custodian must pass over this entire signed body and still archive the next.
+    say((&alice, &a), space, "archive this", |_| {}).await;
+    archived(&bob, space, 1).await;
+    assert_eq!(texts(&bob, space).await, ["archive this"]);
+    clock.advance(DurationMs::from_millis(4999));
+    let (range, _) = bob
+        .endpoint
+        .read_attachment_range(message, 0, 0, 5, b.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(range.as_slice(), b"brief");
+    let copy = bob
+        .endpoint
+        .copy_stored_attachment(
+            message,
+            0,
+            space,
+            "other".into(),
+            "text/plain".into(),
+            5,
+            b.as_ref(),
+        )
+        .await;
+    assert_eq!(copy.err().unwrap().outcome(), Outcome::PolicyDenied);
+
+    clock.advance(DurationMs::from_millis(1));
+    assert_eq!(
+        b.get(space, hash, 0).await.unwrap_err().outcome(),
+        Outcome::NotFound
+    );
+    for (member, client) in [(&alice, a.as_ref()), (&bob, b.as_ref())] {
+        let view = member.endpoint.body(message).await.unwrap();
+        assert!(matches!(view.payload, Payload::Text(ref t) if t.text == "keep this note"));
+        assert_eq!(view.attachments.len(), 2);
+        assert_eq!(view.attachments[0].expires_at, Some(deadline));
+        assert!(view.attachments[0].erased);
+        assert!(!view.attachments[1].erased);
+        assert_eq!(
+            member
+                .endpoint
+                .read_attachment_range(message, 0, 0, 5, client)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::TargetBurned
+        );
+        assert_eq!(
+            member
+                .endpoint
+                .read_attachment(message, 0, 5, client)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::TargetBurned
+        );
+        assert_eq!(
+            member
+                .endpoint
+                .read_attachment(message, 1, 5, client)
+                .await
+                .unwrap()
+                .as_slice(),
+            b"other"
+        );
+    }
+    let dispatched = bob.endpoint.dispatch(message).await.unwrap();
+    assert!(
+        matches!(dispatched.message_value.payload(), rtk_proto::DispatchPayload::Content(Payload::Text(t)) if t.text == "keep this note")
+    );
+    close_broker_client(a).await;
+    close_broker_client(b).await;
+}
+
+/// Queue offline so only the sequencer can settle the race against the retention floor.
+async fn queued_attachment(
+    world: &World,
+    alice: &Member,
+    bob: &Member,
+) -> (SpaceId, rtk_sdk::OutboxId) {
+    let a = world.deployment.client(alice).await;
+    let b = world.deployment.client(bob).await;
+    let space = world.space((alice, &a), &[bob]).await;
+    world.join((alice, &a), (bob, &b), space).await;
+    alice
+        .endpoint
+        .acknowledge_membership(space, None)
+        .await
+        .unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut compose = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "queued note".into(),
+            supersedes: None,
+        }),
+    );
+    compose.retention = RetentionClass::new(DurationMs::from_secs(10), Some(WEEK));
+    // The second file, not the first, constrains acceptance.
+    for seconds in [30, 11] {
+        let at = world
+            .clock
+            .now()
+            .saturating_add(DurationMs::from_secs(seconds));
+        let file = alice
+            .endpoint
+            .prepare_attachment(
+                space,
+                std::io::Cursor::new(b"file".to_vec()),
+                format!("{seconds}.txt"),
+                "text/plain".into(),
+                4,
+                a.as_ref(),
+            )
+            .await
+            .unwrap();
+        compose
+            .attachments
+            .push(file.expire_at(at, &a).await.unwrap());
+    }
+    close_broker_client(b).await;
+    close_broker_client(a).await;
+    let id = alice.endpoint.send(compose).await.unwrap();
+    (space, id)
+}
+
+async fn sequencer_head(client: &BrokerClient, space: SpaceId) -> Seq {
+    let end: rtk_proto::CursorEnd = client
+        .request(
+            &rtk_proto::CursorRead {
+                space,
+                after: Seq(0),
+                max: 0,
+            },
+            WAIT,
+        )
+        .await
+        .unwrap();
+    end.through
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_attachment_send_is_refused_before_the_broker_appends_it() {
+    use rtk_types::{HasOutcome, Outcome};
+    let world = World::start(DurationMs::from_hours(12)).await;
+    let [alice, bob] = world.members(7391).await;
+    let (space, id) = queued_attachment(&world, &alice, &bob).await;
+    world.clock.advance(DurationMs::from_secs(2));
+    let a = world.deployment.client(&alice).await;
+    let before = sequencer_head(&a, space).await;
+    assert!(before.0 > 0, "the membership commit is already sequenced");
+    assert_eq!(
+        a.wait_accepted(id, WAIT).await.unwrap_err().outcome(),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    assert_eq!(sequencer_head(&a, space).await, before);
+    close_broker_client(a).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timely_attachment_acceptance_survives_late_delivery() {
+    let world = World::start(DurationMs::from_hours(12)).await;
+    let [alice, bob] = world.members(7393).await;
+    let (space, id) = queued_attachment(&world, &alice, &bob).await;
+    // Exactly ten seconds remain, so the signed floor fits.
+    let accepted = world.clock.advance(DurationMs::from_secs(1));
+    let a = world.deployment.client(&alice).await;
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    assert_eq!(message.space, space);
+    assert!(bob.endpoint.history_entry(message).await.unwrap().is_none());
+    world.clock.advance(DurationMs::from_secs(11));
+    let b = world.deployment.client(&bob).await;
+    b.flush();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.history_entry(message).await.unwrap().is_some()
+    })
+    .await;
+    for member in [&alice, &bob] {
+        assert_eq!(
+            member
+                .endpoint
+                .history_entry(message)
+                .await
+                .unwrap()
+                .unwrap()
+                .at,
+            accepted
+        );
+        let view = member.endpoint.body(message).await.unwrap();
+        assert!(matches!(view.payload, Payload::Text(t) if t.text == "queued note"));
+        assert!(!view.attachments[0].erased);
+        assert!(view.attachments[1].erased);
+    }
+    close_broker_client(a).await;
+    close_broker_client(b).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reproducible_request_rejects_short_lived_attachment() {
+    use rtk_types::{HasOutcome, Outcome, RequestId};
+    let world = World::start(DurationMs::from_hours(12)).await;
+    let [alice, bob] = world.members(7397).await;
+    let a = world.deployment.client(&alice).await;
+    let b = world.deployment.client(&bob).await;
+    let space = world.space((&alice, &a), &[&bob]).await;
+    world.join((&alice, &a), (&bob, &b), space).await;
+    let endpoint = &alice.endpoint;
+    endpoint.acknowledge_membership(space, None).await.unwrap();
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let now = world.clock.now();
+    let capability = endpoint
+        .request_capability(space, "send".into(), DurationMs::from_mins(5))
+        .await
+        .unwrap();
+    let make = |id| {
+        let mut compose = Compose::new(
+            space,
+            thread,
+            Payload::Request(rtk_proto::RequestPayload {
+                op: "send".into(),
+                args: rtk_codec::to_vec(&std::collections::BTreeMap::from([(
+                    "text",
+                    "test evidence",
+                )]))
+                .unwrap(),
+                deadline: now.saturating_add(DurationMs::from_mins(1)),
+                independently_reproducible_evidence: true,
+            }),
+        );
+        compose.request = Some(rtk_sdk::RequestHeader {
+            request_id: RequestId::from_bytes([id; 16]),
+            parent: None,
+            op_class: sdk::operations().resolve("send").op_class,
+            effect_class: Some(rtk_types::EffectClass::E1),
+            capability: Some(capability.clone()),
+            effect_key: None,
+        });
+        compose
+    };
+    let file = endpoint
+        .prepare_attachment(
+            space,
+            std::io::Cursor::new(b"pass".to_vec()),
+            "output.txt".into(),
+            "text/plain".into(),
+            4,
+            a.as_ref(),
+        )
+        .await
+        .unwrap();
+    let mut short = make(47);
+    short.attachments.push(
+        file.expire_at(now.saturating_add(DurationMs::from_hours(1)), &a)
+            .await
+            .unwrap(),
+    );
+    endpoint
+        .send(make(48))
+        .await
+        .expect("the enclosing policy permits reproducible evidence");
+    let result = endpoint.send(short).await;
+    close_broker_client(a).await;
+    close_broker_client(b).await;
+    assert_eq!(
+        result.unwrap_err().outcome(),
+        Outcome::BurnConflictsAcceptanceContract
+    );
+}

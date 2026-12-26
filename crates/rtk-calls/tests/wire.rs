@@ -147,14 +147,14 @@ fn command_response_and_key_handoff_golden_vectors() {
         Control::SetVoice(Voice::Speaking),
         Control::StartForwarder {
             bind: remote,
-            call: fixture.call.clone(),
+            call: (&fixture.call).into(),
         },
         Control::Join {
-            call: fixture.call.clone(),
+            call: (&fixture.call).into(),
             device: id,
             offer: "authenticated offer".into(),
         },
-        Control::SyncCall(fixture.call.clone()),
+        Control::SyncCall((&fixture.call).into()),
         Control::Stats,
         Control::Stop,
     ];

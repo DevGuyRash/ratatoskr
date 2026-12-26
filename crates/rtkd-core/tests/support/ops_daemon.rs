@@ -48,8 +48,24 @@ impl Daemon {
         binary: std::path::PathBuf,
         failpoints: Option<&str>,
     ) -> Self {
+        Self::configured_binary(state, binary, failpoints, false).await
+    }
+
+    pub async fn start_traced() -> Self {
+        let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
+            .await
+            .unwrap();
+        Self::configured_binary(rtk_testkit::private_tempdir().unwrap(), binary, None, true).await
+    }
+
+    async fn configured_binary(
+        state: tempfile::TempDir,
+        binary: PathBuf,
+        failpoints: Option<&str>,
+        trace: bool,
+    ) -> Self {
         let (child, client, authorization, authorization_seed) =
-            Self::launch(&binary, state.path(), failpoints);
+            Self::launch(&binary, state.path(), failpoints, trace);
         let mut fixture = Self {
             state,
             client,
@@ -66,6 +82,7 @@ impl Daemon {
         binary: &std::path::Path,
         state: &std::path::Path,
         failpoints: Option<&str>,
+        trace: bool,
     ) -> (
         Child,
         rtk_api::LocalClient,
@@ -85,6 +102,9 @@ impl Daemon {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        if trace {
+            command.env(rtk_env::JsonLinesSink::DECISION_TRACE, "1");
+        }
         if let Some(failpoints) = failpoints {
             command.env(rtk_env::failpoints::ENV_VAR, failpoints);
         }
@@ -173,7 +193,7 @@ impl Daemon {
     pub async fn restart(&mut self) {
         self.stop();
         let (child, client, authorization, authorization_seed) =
-            Self::launch(&self.binary, self.state.path(), None);
+            Self::launch(&self.binary, self.state.path(), None, false);
         self.child = Some(child);
         self.client = client;
         self.authorization = authorization;
@@ -282,6 +302,7 @@ pub fn solo() -> rtk_api::dto::SpaceCreateRequest {
         confidentiality: rtk_types::Confidentiality::Sealed,
         discoverability: rtk_types::Discoverability::Private,
         required_capabilities: Vec::new(),
+        required_proven: Vec::new(),
         retention: None,
         policy: None,
         profile: rtk_api::dto::CryptoProfile::Standard,

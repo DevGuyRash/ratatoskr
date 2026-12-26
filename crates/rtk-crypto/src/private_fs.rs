@@ -23,23 +23,37 @@ pub fn sync_directory(path: impl AsRef<Path>) -> io::Result<()> {
 /// waiting on a FIFO. Check the descriptor that will supply the bytes.
 #[cfg(unix)]
 pub fn open(path: impl AsRef<Path>) -> io::Result<File> {
-    open_key(path.as_ref()).map_err(|error| match error {
+    open_key(path.as_ref()).map_err(private_error)
+}
+
+#[cfg(unix)]
+fn private_error(error: crate::KeyStoreError) -> io::Error {
+    match error {
         crate::KeyStoreError::Io(error) => error,
         _ => io::Error::new(
             io::ErrorKind::PermissionDenied,
             "expected an owner-only regular file",
         ),
-    })
+    }
 }
 
 #[cfg(unix)]
 pub(crate) fn open_key(path: &Path) -> Result<File, crate::KeyStoreError> {
-    use std::os::unix::fs::OpenOptionsExt;
+    open_private(path, false)
+}
+
+#[cfg(unix)]
+fn open_private(path: &Path, append: bool) -> Result<File, crate::KeyStoreError> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let file = OpenOptions::new()
         .read(true)
+        .append(append)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(path)?;
     check_key(&file)?;
+    if append && file.metadata()?.nlink() != 1 {
+        return Err(crate::KeyStoreError::Malformed);
+    }
     Ok(file)
 }
 
@@ -59,6 +73,16 @@ pub(crate) fn check_key(file: &File) -> Result<(), crate::KeyStoreError> {
 
 #[cfg(not(any(unix, windows)))]
 pub fn open(_: impl AsRef<Path>) -> io::Result<File> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Reopen an owner-only regular file for append without following a final link.
+pub fn append(path: impl AsRef<Path>) -> io::Result<File> {
+    #[cfg(unix)]
+    return open_private(path.as_ref(), true).map_err(private_error);
+    #[cfg(windows)]
+    return windows::open_private(path.as_ref(), true);
+    #[cfg(not(any(unix, windows)))]
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -324,8 +348,13 @@ mod windows {
 
     /// Open a regular, owner-only file without following a reparse point.
     pub fn open(path: impl AsRef<Path>) -> io::Result<File> {
+        open_private(path.as_ref(), false)
+    }
+
+    pub(super) fn open_private(path: &Path, append: bool) -> io::Result<File> {
         let file = OpenOptions::new()
             .read(true)
+            .append(append)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         check_file(&file)?;

@@ -120,6 +120,31 @@ pub struct Call {
     active: bool,
 }
 
+/// What a call's forwarder is told of it: which devices are connected and how their streams are
+/// relayed (PRD §3.7, §6.14). Anybody may run a forwarder, so it learns neither the space nor its
+/// other members, nor who started the call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayedCall {
+    pub(crate) id: CallId,
+    pub(crate) mode: SpeakingMode,
+    pub(crate) cap: usize,
+    pub(crate) revision: u64,
+    pub(crate) participants: BTreeMap<DeviceId, StreamInstance>,
+    pub(crate) active: bool,
+}
+impl From<&Call> for RelayedCall {
+    fn from(call: &Call) -> Self {
+        Self {
+            id: call.id,
+            mode: call.mode,
+            cap: call.cap,
+            revision: call.revision,
+            participants: call.participants.clone(),
+            active: call.active,
+        }
+    }
+}
+
 /// Authenticated space snapshot and media policy for a typed call.start operation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StartCall {

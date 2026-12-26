@@ -268,7 +268,7 @@ impl Endpoint {
 }
 
 /// The control message that tells a space of a webhook.
-pub(crate) const INGEST_DECLARED: &str = "webhook-declared";
+pub(crate) const INGEST_DECLARED_CONTROL: &str = "webhook-declared";
 /// Who declared each ingest webhook of a space.
 const INGEST: &str = "ingest-declared";
 fn ingest_key(space: SpaceId, registration: RegistrationId) -> Vec<u8> {

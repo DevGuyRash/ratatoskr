@@ -17,8 +17,8 @@ use rtk_crypto::{
 use rtk_env::Clock;
 use rtk_kt::{
     DowngradeStatement, LogHead, MemoryStore, NoteRole, RecordLog, ReleaseArtifact, ReleaseChannel,
-    ReleaseLogLeaf, ReleaseSignature, ReleaseSignerSet, ReleaseUpdate, SqliteStore,
-    TransparencyPublicKey, TransparencySigningKey,
+    ReleaseLogLeaf, ReleaseSignature, ReleaseSignerSet, ReleaseTrust, ReleaseUpdate, SqliteStore,
+    TransparencyPublicKey, TransparencySigningKey, TrustChange,
 };
 use rtk_sdk::installation::{BuildConformance, ConformanceRecord};
 use rtk_types::{HasOutcome, Outcome, Timestamp};
@@ -33,6 +33,7 @@ const SIGNER_KEY: &str = "rtkd.release.signer";
 const LOG_KEY: &str = "rtkd.release.log-seed";
 const CURRENT: &str = "current.rce";
 const ROTATIONS: &str = "rotations.rce";
+const TRUST_CHANGES: &str = "trust-changes.rce";
 
 fn domain(error: impl HasOutcome) -> Error {
     Error::refused(error.outcome(), "release desk")
@@ -52,6 +53,17 @@ pub struct SignedRelease {
 #[serde(deny_unknown_fields)]
 pub struct SignedRotation {
     pub next: ReleaseSignerSet,
+    pub signature: ReleaseSignature,
+}
+
+/// One signer's part of a change of the log or its witnesses.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedTrustChange {
+    pub previous: ReleaseTrust,
+    pub next: ReleaseTrust,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviews: Vec<rtk_kt::CuratedPoolMember>,
     pub signature: ReleaseSignature,
 }
 
@@ -172,6 +184,43 @@ pub fn sign_rotation(
     let signature =
         rtk_kt::sign_release_signer_rotation(&signer(state)?, current, &next).map_err(domain)?;
     Ok(SignedRotation { next, signature })
+}
+
+/// Sign that installations which trust the channel file `previous` trust `next` from now on (§7.8,
+/// §25 A2): after a theft of the log key, or for other witnesses. `signers` is the set in force,
+/// where it is no longer the one that `previous` names.
+pub fn sign_trust_change(
+    state: &Path,
+    previous: &Path,
+    next: &Path,
+    signers: Option<ReleaseSignerSet>,
+    reviews: Vec<rtk_kt::CuratedPoolMember>,
+) -> Result<SignedTrustChange> {
+    let previous = read::<ReleaseConfiguration>(previous)?.trust;
+    let next = read::<ReleaseConfiguration>(next)?.trust;
+    check_trust(&next)?;
+    let key = signer(state)?;
+    let signers = signers.as_ref().unwrap_or(&previous.signers);
+    TrustChange::verify_new_witnesses(
+        &previous,
+        &next,
+        &reviews,
+        signers,
+        rtk_env::SystemClock.now(),
+    )
+    .map_err(domain)?;
+    if !signers.keys.contains(&key.verifying_key()) {
+        return Err(Error::denied("this key is not one of the signers in force"));
+    }
+    let signature = rtk_kt::sign_trust_change(&key, &previous, &next).map_err(|_| {
+        Error::malformed("the next channel needs the same signers, and a new log name with a new log key or neither")
+    })?;
+    Ok(SignedTrustChange {
+        reviews,
+        previous,
+        next,
+        signature,
+    })
 }
 
 /// What a passing `system_install` proof of exactly this `rtkd` supports (§25 F2), and of this
@@ -311,10 +360,13 @@ fn store_log_secret(keys: &impl KeyStore, seed: &[u8; 32]) -> Result<()> {
 /// Where a log and the release it serves are kept. Everything there is public, and apart from the
 /// key, so that the operator can copy it.
 fn line(state: &Path, origin: &str) -> Result<PathBuf> {
-    let name = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(origin.as_bytes())[..16]);
-    let directory = state.join("release-lines").join(name);
+    let directory = line_path(state, origin);
     std::fs::create_dir_all(&directory)?;
     Ok(directory)
+}
+fn line_path(state: &Path, origin: &str) -> PathBuf {
+    let name = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(origin.as_bytes())[..16]);
+    state.join("release-lines").join(name)
 }
 
 fn log_signer(state: &Path, origin: &str) -> Result<TransparencySigningKey> {
@@ -336,28 +388,104 @@ pub fn signers(keys: Vec<VerifyingKey>, threshold: u8) -> Result<ReleaseSignerSe
     ReleaseSignerSet::new(keys, threshold).map_err(domain)
 }
 
-/// Encode a channel an installation can pin, after checking it as the installation will.
-pub fn channel(configuration: &ReleaseConfiguration) -> Result<Vec<u8>> {
-    let set = &configuration.trust.signers;
+/// Refuse a trust under which a single party, or half of the witnesses, could decide.
+fn check_trust(trust: &ReleaseTrust) -> Result<()> {
+    let set = &trust.signers;
     signers(set.keys.clone(), set.threshold)?;
-    if configuration.trust.log_key.name() != configuration.trust.origin {
+    if trust.log_key.name() != trust.origin {
         return Err(Error::denied("the log key belongs to another line"));
     }
     // With half of the witnesses or fewer, the log's operator could show each half another log.
-    let witnesses = &configuration.trust.witnesses;
+    let witnesses = &trust.witnesses;
     if usize::from(witnesses.k) * 2 <= witnesses.witnesses.len() {
         return Err(Error::denied("a release needs a majority of the witnesses"));
     }
-    let scratch = tempfile::tempdir()?;
-    ReleaseChannel::open(scratch.path().join("check.db"), configuration.trust.clone())
-        .map_err(domain)?;
-    rtk_codec::to_vec(configuration).map_err(domain)
+    trust.validate().map_err(domain)
+}
+
+/// Check the exact list the installer will use, against the same line's keys and history.
+fn check_genesis(config: &ReleaseConfiguration, now: Timestamp) -> Result<()> {
+    let trust = &config.trust;
+    check_trust(trust)?;
+    let genesis = config
+        .genesis
+        .as_ref()
+        .ok_or_else(|| domain(rtk_kt::KtError::WitnessListInvalid))?;
+    let policy = &trust.witnesses;
+    policy.validate_genesis_pins().map_err(domain)?;
+    if genesis.list.k != policy.k
+        || genesis.list.witnesses != policy.witnesses
+        || genesis.members.len() != policy.witnesses.len()
+    {
+        return Err(domain(rtk_kt::KtError::WitnessListInvalid));
+    }
+    let pool = rtk_kt::WitnessPool::new(
+        genesis.members.clone(),
+        trust.signers.clone(),
+        &trust.origin,
+        trust.log_key.clone(),
+    )
+    .map_err(domain)?;
+    genesis.list.validate_genesis(now, &pool).map_err(domain)
+}
+
+/// Write only verified bytes to a new file. The verifier and channel come from outside the
+/// download. No broker, network request, persistent installation or signing key is involved.
+pub fn verify_first(
+    channel: &Path,
+    record: &Path,
+    artifact: &Path,
+    output: &Path,
+) -> Result<ReleaseArtifact> {
+    use std::io::{Read, Write};
+    let config: ReleaseConfiguration = read(channel)?;
+    let now = rtk_env::SystemClock.now();
+    check_genesis(&config, now)?;
+    let mut verifier = ReleaseChannel::open(":memory:", config.trust.clone()).map_err(domain)?;
+    if let Some(pin) = &config.installer_artifact {
+        verifier.pin_installer_artifact(pin).map_err(domain)?;
+    }
+    let record: ReleaseRecord = read(record)?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(artifact)?
+        .take(MAX_PACKAGE as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_PACKAGE {
+        return Err(Error::malformed("first package size"));
+    }
+    crate::release::accept(&mut verifier, &config.trust, &record, &bytes, now)?;
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut pending = tempfile::NamedTempFile::new_in(parent)?;
+    pending.write_all(&bytes)?;
+    pending.as_file().sync_all()?;
+    pending
+        .persist_noclobber(output)
+        .map_err(|error| error.error)?;
+    rtk_crypto::private_fs::sync_directory(parent)?;
+    Ok(record.update.artifact)
+}
+
+/// Encode a channel an installation can pin, after checking it as the installation will.
+pub fn channel(configuration: &ReleaseConfiguration) -> Result<Vec<u8>> {
+    if configuration.genesis.is_some() {
+        check_genesis(configuration, rtk_env::SystemClock.now())?;
+    } else {
+        check_trust(&configuration.trust)?;
+    }
+    let bytes = rtk_codec::to_vec(configuration).map_err(domain)?;
+    if bytes.len() > 256 * 1024 {
+        return Err(Error::malformed("release configuration size"));
+    }
+    Ok(bytes)
 }
 
 /// The trust in a channel file, or alone as `rtk install --system` pins it, in words: for a person
 /// to compare with the copy they keep. Who pins it trusts exactly these keys. Values that a party
 /// chose are quoted, so that none can imitate a line.
-fn describe_trust(trust: &rtk_kt::ReleaseTrust) -> String {
+fn describe_trust(trust: &ReleaseTrust) -> String {
     use std::fmt::Write;
     let hex = |bytes: &[u8]| data_encoding::HEXLOWER.encode(bytes);
     let mut text = String::new();
@@ -407,6 +535,14 @@ pub fn show_channel(channel: &Path) -> Result<String> {
     let channel: ReleaseConfiguration = read(channel)?;
     let hex = |bytes: &[u8]| data_encoding::HEXLOWER.encode(bytes);
     let mut text = describe_trust(&channel.trust);
+    if let Some(genesis) = &channel.genesis {
+        check_genesis(&channel, rtk_env::SystemClock.now())?;
+        let _ = writeln!(
+            text,
+            "Verified genesis: {}",
+            hex(&genesis.list.digest().map_err(domain)?)
+        );
+    }
     let _ = writeln!(text, "Served at: {:?}", channel.endpoint);
     for address in &channel.addresses {
         let _ = writeln!(text, "  at address {address}");
@@ -455,53 +591,23 @@ pub async fn publish(
     let trust = configuration.trust.clone();
     let directory = line(state, &trust.origin)?;
     let now = clock.now();
-    let (log, heads, checkpoint, index, current, rotations) = pool
+    let (log, heads, checkpoint, index, current, history) = pool
         .submit({
             let (trust, state) = (trust.clone(), state.to_owned());
             move || -> Result<_> {
-                let (public, _) = log_key(&state, &trust.origin, None)?;
-                if public != trust.log_key {
-                    return Err(Error::denied("this log's key is not the channel's"));
-                }
-                let key = log_signer(&state, &trust.origin)?;
-                let (current, rotations) = accept(&directory, &trust, release, rotation)?;
+                let key = own_log_key(&state, &trust)?;
+                let (current, history) = accept(&directory, &trust, release, rotation, now)?;
                 let (log, heads, index) = append(&directory, &trust.origin, &current, now)?;
                 let checkpoint = log.checkpoint(&key).map_err(domain)?;
-                Ok((log, heads, checkpoint, index, current, rotations))
+                Ok((log, heads, checkpoint, index, current, history))
             }
         })
         .map_err(domain)?
         .await
         .map_err(domain)??;
 
-    let endpoints = trust
-        .witnesses
-        .witnesses
-        .iter()
-        .map(|witness| witness.cosigning_endpoint.clone())
-        .collect::<Vec<_>>();
-    let network =
-        rtk_broker::witnessing::network(&network, &endpoints, clock.clone()).map_err(domain)?;
-    let log = Arc::new(Mutex::new(log));
-    let checkpoint = rtk_broker::witnessing::cosign(
-        &network,
-        &trust.witnesses,
-        &trust.log_key,
-        checkpoint,
-        || clock.now(),
-        || Ok(()),
-        |old| {
-            let log = log.clone();
-            async move {
-                Ok(log
-                    .lock()
-                    .map_err(|_| rtk_broker::BrokerError::refused(Outcome::Failed))?
-                    .consistency(&old)?)
-            }
-        },
-    )
-    .await
-    .map_err(domain)?;
+    let (log, checkpoint) =
+        cosign(network, &trust, &trust.log_key, log, checkpoint, &clock).await?;
 
     let output = output.to_owned();
     let now = clock.now();
@@ -527,22 +633,36 @@ pub async fn publish(
                 consistency_proof: Vec::new(),
                 downgrade: current.downgrade,
             },
-            rotations,
+            rotations: history.rotations,
+            trust_changes: history.trust_changes,
             consistency: heads
                 .iter()
                 .map(|head| Ok((head.size, log.consistency(head)?)))
                 .collect::<std::result::Result<_, rtk_kt::KtError>>()
                 .map_err(domain)?,
         };
-        // Exactly the rule an installation applies, on what it will be given.
+        // Exactly the rule an installation applies, on what it will be given: a new one, and one
+        // that has the trust this line began with.
         let scratch = tempfile::tempdir()?;
-        let mut channel =
-            ReleaseChannel::open(scratch.path().join("check.db"), trust).map_err(domain)?;
-        crate::release::accept(&mut channel, &record, &current.bytes, now)?;
+        for (name, first) in [
+            ("new.db", &trust),
+            (
+                "first.db",
+                record
+                    .trust_changes
+                    .first()
+                    .map_or(&trust, |change| &change.previous),
+            ),
+        ] {
+            let mut channel =
+                ReleaseChannel::open(scratch.path().join(name), first.clone()).map_err(domain)?;
+            crate::release::accept(&mut channel, &trust, &record, &current.bytes, now)?;
+        }
 
         let package = rtk_codec::to_vec(&ReleasePackage {
             update: record.update.clone(),
             rotations: record.rotations.clone(),
+            trust_changes: record.trust_changes.clone(),
             consistency: record.consistency.clone(),
             artifact: current.bytes,
         })
@@ -570,15 +690,234 @@ pub async fn publish(
     .map_err(domain)?
 }
 
+/// Every change that installations of this line may still have to follow.
+struct History {
+    rotations: Rotations,
+    trust_changes: Vec<TrustChange>,
+}
+impl History {
+    fn read(directory: &Path) -> Result<Self> {
+        Ok(Self {
+            rotations: stored(directory, ROTATIONS)?.unwrap_or_default(),
+            trust_changes: stored(directory, TRUST_CHANGES)?.unwrap_or_default(),
+        })
+    }
+}
+
+/// The signers after `rotations`, each of which the ones before it allowed.
+fn in_force(first: &ReleaseSignerSet, rotations: &Rotations) -> Result<ReleaseSignerSet> {
+    let mut signers = first.clone();
+    for (next, signatures) in rotations {
+        signers.accept_rotation(next, signatures).map_err(domain)?;
+        signers = next.clone();
+    }
+    Ok(signers)
+}
+
+/// This operator's key of the log that `trust` names.
+fn own_log_key(state: &Path, trust: &ReleaseTrust) -> Result<TransparencySigningKey> {
+    let (public, _) = log_key(state, &trust.origin, None)?;
+    if public != trust.log_key {
+        return Err(Error::denied("this log's key is not the channel's"));
+    }
+    log_signer(state, &trust.origin)
+}
+
+/// Have the witnesses of `trust` co-sign `checkpoint` of `log`, whose key is `log_key`.
+async fn cosign(
+    network: WitnessNetwork,
+    trust: &ReleaseTrust,
+    log_key: &TransparencyPublicKey,
+    log: RecordLog<SqliteStore>,
+    checkpoint: rtk_kt::CheckpointNote,
+    clock: &Arc<dyn Clock>,
+) -> Result<(Arc<Mutex<RecordLog<SqliteStore>>>, rtk_kt::CheckpointNote)> {
+    let endpoints = trust
+        .witnesses
+        .witnesses
+        .iter()
+        .map(|witness| witness.cosigning_endpoint.clone())
+        .collect::<Vec<_>>();
+    let network =
+        rtk_broker::witnessing::network(&network, &endpoints, clock.clone()).map_err(domain)?;
+    let log = Arc::new(Mutex::new(log));
+    let checkpoint = rtk_broker::witnessing::cosign(
+        &network,
+        &trust.witnesses,
+        log_key,
+        checkpoint,
+        || clock.now(),
+        || Ok(()),
+        |old| {
+            let log = log.clone();
+            async move {
+                Ok(log
+                    .lock()
+                    .map_err(|_| rtk_broker::BrokerError::refused(Outcome::Failed))?
+                    .consistency(&old)?)
+            }
+        },
+    )
+    .await
+    .map_err(domain)?;
+    Ok((log, checkpoint))
+}
+
+/// Log the change of trust that the signers in force signed, have the witnesses it replaces
+/// co-sign it, and keep it for every later [`publish`] (§7.8, §25 A2). `state` holds the next log.
+/// Where that is a new one, `previous_state` holds the log given up, or a copy of its
+/// `release-lines`: what is taken from it is public, and is checked again.
+///
+/// Run again it adds signatures to a change that is kept, which a change of signers can require.
+/// With `active_channel`, repair only that line's copy of a previously logged change.
+pub async fn change_trust(
+    state: &Path,
+    previous_state: Option<&Path>,
+    active_channel: Option<&Path>,
+    network: WitnessNetwork,
+    parts: Vec<SignedTrustChange>,
+) -> Result<()> {
+    let first = parts
+        .first()
+        .ok_or_else(|| Error::malformed("a change of trust without signatures"))?;
+    let (previous, next) = (first.previous.clone(), first.next.clone());
+    if parts
+        .iter()
+        .any(|part| part.previous != previous || part.next != next || part.reviews != first.reviews)
+    {
+        return Err(Error::malformed(
+            "signatures for different changes of trust",
+        ));
+    }
+    check_trust(&next)?;
+    let reviews = first.reviews.clone();
+    let mut signatures: Vec<_> = parts.into_iter().map(|part| part.signature).collect();
+    let active = active_channel
+        .map(read::<ReleaseConfiguration>)
+        .transpose()?;
+    let directory = match &active {
+        Some(channel) => line_path(state, &channel.trust.origin),
+        None => line(state, &next.origin)?,
+    };
+    let mut history = History::read(&directory)?;
+    if let Some(channel) = &active {
+        if history.trust_changes.last().map(|change| &change.next) != Some(&channel.trust) {
+            return Err(Error::denied(
+                "the selected channel does not match the saved history",
+            ));
+        }
+    } else if history.trust_changes.is_empty() && history.rotations.is_empty() {
+        // The line goes on from the log that is given up. Without it, changes that installations
+        // still have to follow would be lost.
+        let before = line_path(previous_state.unwrap_or(state), &previous.origin);
+        if !before.join("log.db").is_file() {
+            return Err(Error::refused(
+                Outcome::NotFound,
+                "the log that is given up; name the state directory that holds its `release-lines`",
+            ));
+        }
+        history = History::read(&before)?;
+    }
+    let signers = in_force(&previous.signers, &history.rotations)?;
+    let kept = history
+        .trust_changes
+        .iter_mut()
+        .find(|change| change.previous == previous && change.next == next);
+    let known = kept.is_some();
+    if let Some(change) = kept {
+        signatures.retain(|signature| !change.signatures.contains(signature));
+        change.signatures.append(&mut signatures);
+        change.reviews = reviews;
+        change
+            .verify(&signers, rtk_env::SystemClock.now())
+            .map_err(domain)?;
+    } else {
+        if active.is_some() {
+            return Err(Error::denied(
+                "the selected channel has no such change of trust",
+            ));
+        }
+        if history
+            .trust_changes
+            .last()
+            .is_some_and(|change| change.next != previous)
+        {
+            return Err(Error::denied(
+                "the change does not start from the trust in force",
+            ));
+        }
+        TrustChange::verify_signatures(&previous, &next, &signatures, &signers).map_err(domain)?;
+        TrustChange::verify_new_witnesses(
+            &previous,
+            &next,
+            &reviews,
+            &signers,
+            rtk_env::SystemClock.now(),
+        )
+        .map_err(domain)?;
+        let key = own_log_key(state, &next)?;
+        let leaf = TrustChange::leaf(&previous, &next).map_err(domain)?;
+        let (mut log, _, last) = replay(&directory, &next.origin)?;
+        let log_index = if last.as_ref() == Some(&leaf) {
+            log.head().size - 1
+        } else {
+            log.append(leaf).map_err(domain)?
+        };
+        let checkpoint = log.checkpoint(&key).map_err(domain)?;
+        let clock: Arc<dyn Clock> = Arc::new(rtk_env::SystemClock);
+        let (log, checkpoint) =
+            cosign(network, &previous, &next.log_key, log, checkpoint, &clock).await?;
+        let change = TrustChange {
+            reviews,
+            inclusion_proof: log
+                .lock()
+                .map_err(|_| Error::refused(Outcome::Failed, "release log lock"))?
+                .inclusion(log_index)
+                .map_err(domain)?,
+            previous,
+            next,
+            signatures,
+            log_index,
+            checkpoint,
+        };
+        change.verify(&signers, clock.now()).map_err(domain)?;
+        history.trust_changes.push(change);
+    }
+    if !known {
+        write(
+            &directory,
+            ROTATIONS,
+            &rtk_codec::to_vec(&history.rotations).map_err(domain)?,
+        )?;
+    }
+    write(
+        &directory,
+        TRUST_CHANGES,
+        &rtk_codec::to_vec(&history.trust_changes).map_err(domain)?,
+    )
+}
+
 /// Check what was handed over against the signers in force and keep it. Nothing the threshold did
 /// not sign is kept, and so nothing of the kind is ever logged.
 fn accept(
     directory: &Path,
-    trust: &rtk_kt::ReleaseTrust,
+    trust: &ReleaseTrust,
     release: Option<(Vec<u8>, Vec<SignedRelease>)>,
     rotation: Vec<SignedRotation>,
-) -> Result<(Current, Rotations)> {
-    let mut rotations: Rotations = stored(directory, ROTATIONS)?.unwrap_or_default();
+    now: Timestamp,
+) -> Result<(Current, History)> {
+    let History {
+        mut rotations,
+        trust_changes,
+    } = History::read(directory)?;
+    if trust_changes
+        .last()
+        .is_some_and(|change| change.next != *trust)
+    {
+        return Err(Error::denied(
+            "the trust of this channel file was replaced; publish with the file that replaced it",
+        ));
+    }
     let changed = !rotation.is_empty();
     if let Some(first) = rotation.first() {
         if rotation.iter().any(|part| part.next != first.next) {
@@ -593,10 +932,15 @@ fn accept(
             ));
         }
     }
-    let mut signers = trust.signers.clone();
-    for (next, signatures) in &rotations {
-        signers.accept_rotation(next, signatures).map_err(domain)?;
-        signers = next.clone();
+    let signers = in_force(&trust.signers, &rotations)?;
+    // Installations count only the signers in force, for an earlier change as well.
+    for change in &trust_changes {
+        change.verify(&signers, now)
+        .map_err(|_| {
+            Error::denied(
+                "an earlier change of trust or its witness reviews failed verification; repair it with `change-trust` first",
+            )
+        })?;
     }
 
     let fresh = release.is_some();
@@ -645,7 +989,13 @@ fn accept(
             &rtk_codec::to_vec(&current).map_err(domain)?,
         )?;
     }
-    Ok((current, rotations))
+    Ok((
+        current,
+        History {
+            rotations,
+            trust_changes,
+        },
+    ))
 }
 
 /// Join the signers' parts, which must all be about exactly these bytes.
@@ -695,20 +1045,9 @@ fn append(
     Vec<LogHead>,
     (u64, rtk_types::Timestamp),
 )> {
-    use rtk_kt::LogStore;
-    let store = SqliteStore::open(directory.join("log.db")).map_err(domain)?;
-    let mut replay = RecordLog::open(origin.to_owned(), MemoryStore::new()).map_err(domain)?;
-    let mut heads = Vec::new();
-    let mut last = None;
-    store
-        .visit_leaves(origin, &mut |leaf| {
-            replay.append(leaf.to_vec())?;
-            heads.push(replay.head());
-            last = Some(rtk_codec::from_slice::<ReleaseLogLeaf>(leaf)?);
-            Ok(())
-        })
-        .map_err(domain)?;
-    let mut log = RecordLog::open(origin.to_owned(), store).map_err(domain)?;
+    let (mut log, heads, last) = replay(directory, origin)?;
+    // An entry of another kind is a change of trust.
+    let last = last.and_then(|leaf| rtk_codec::from_slice::<ReleaseLogLeaf>(&leaf).ok());
     let entry = match last {
         Some(last) if last.artifact == current.artifact => (log.head().size - 1, last.logged_at),
         _ => {
@@ -725,6 +1064,29 @@ fn append(
     Ok((log, heads, entry))
 }
 
+/// Open the log, with every head it ever had and its last entry.
+#[allow(clippy::type_complexity)]
+fn replay(
+    directory: &Path,
+    origin: &str,
+) -> Result<(RecordLog<SqliteStore>, Vec<LogHead>, Option<Vec<u8>>)> {
+    use rtk_kt::LogStore;
+    let store = SqliteStore::open(directory.join("log.db")).map_err(domain)?;
+    let mut replay = RecordLog::open(origin.to_owned(), MemoryStore::new()).map_err(domain)?;
+    let mut heads = Vec::new();
+    let mut last = None;
+    store
+        .visit_leaves(origin, &mut |leaf| {
+            replay.append(leaf.to_vec())?;
+            heads.push(replay.head());
+            last = Some(leaf.to_vec());
+            Ok(())
+        })
+        .map_err(domain)?;
+    let log = RecordLog::open(origin.to_owned(), store).map_err(domain)?;
+    Ok((log, heads, last))
+}
+
 fn stored<T: Serialize + DeserializeOwned>(directory: &Path, name: &str) -> Result<Option<T>> {
     let path = directory.join(name);
     if path.try_exists()? {
@@ -734,8 +1096,13 @@ fn stored<T: Serialize + DeserializeOwned>(directory: &Path, name: &str) -> Resu
     }
 }
 fn read<T: Serialize + DeserializeOwned>(path: &Path) -> Result<T> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_PACKAGE as u64 + 1)
+        .read_to_end(&mut bytes)?;
     rtk_codec::from_slice_with_limits(
-        &std::fs::read(path)?,
+        &bytes,
         rtk_codec::Limits {
             max_size: MAX_PACKAGE,
             max_depth: 32,

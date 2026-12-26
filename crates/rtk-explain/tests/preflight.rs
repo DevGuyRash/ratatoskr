@@ -30,6 +30,35 @@ fn unpublished_is_unknown_and_snapshot_is_byte_identical() {
     assert_eq!(before, format!("{s:?}").into_bytes());
 }
 
+#[test]
+fn e1_requires_a_live_observation_but_ordinary_text_can_still_be_sent() {
+    let s = snapshot();
+    let mut a = action();
+    let descriptor = s.registry.resolve("send");
+    assert_eq!(descriptor.effect_class, EffectClass::E1);
+    let unknown = evaluate_operation(&s, &a, &descriptor, 0, None);
+    assert!(matches!(
+        unknown.effect.classification,
+        Err(Outcome::Unknown)
+    ));
+    assert_eq!(
+        unknown.decision,
+        Decision::Unknown(NotEvaluatedReason::MissingPrimaryDurability)
+    );
+    let lagging = evaluate_operation(&s, &a, &descriptor, 0, Some(false));
+    assert_eq!(
+        lagging.decision,
+        Decision::Refused(Outcome::CapabilityAbsent)
+    );
+    a.kind = ActionKind::Text(rtk_wake::WakeRequest::none());
+    let text = evaluate_operation(&s, &a, &descriptor, 0, Some(false));
+    assert_eq!(text.decision, Decision::Allowed);
+    assert!(matches!(
+        text.effect.classification,
+        Err(Outcome::CapabilityAbsent)
+    ));
+}
+
 proptest! {
     #[test]
     fn authority_and_consent_parity(granted in any::<bool>(), revoked in any::<bool>(), denied in any::<bool>(), published in any::<bool>(), at in 0u64..150_000) {
@@ -538,4 +567,47 @@ fn author_withholding_is_reported_without_rejecting_registration() {
         Ok(DerivativeExportDecision::Withheld)
     );
     assert_eq!(report.decision, Decision::Allowed);
+}
+
+#[test]
+fn keyed_extension_requires_lookup_evidence_and_retention_beyond_the_deployment_horizon() {
+    let mut a = action();
+    a.operation.op = "test.keyed".into();
+    a.kind = ActionKind::Operation;
+    a.recipients.clear();
+    a.effect.durable_external_keys = false;
+    a.effect.external_lookup = false;
+    let preview = |keyed, days| {
+        let mut s = snapshot();
+        let mut descriptor = OperationDescriptor::new(
+            "test.keyed",
+            "test/1",
+            [],
+            OpClass::Act,
+            EffectClass::E2,
+            E3Stance::AtMostOnce,
+            false,
+            false,
+        )
+        .unwrap();
+        descriptor.external_retention_window = Some(DurationMs::from_days(days));
+        descriptor.keyed_lookup = keyed;
+        s.registry.register(descriptor).unwrap();
+        evaluate(&s, &a)
+    };
+    assert_eq!(
+        preview(false, 30).effect.classification.unwrap().class(),
+        EffectClass::E3
+    );
+    assert_eq!(
+        preview(true, 30).effect.classification.unwrap().class(),
+        EffectClass::E2
+    );
+    // One day each for retry and redrive, plus skew.
+    assert_eq!(
+        preview(true, 2).decision,
+        Decision::Refused(Outcome::BoundViolated {
+            parameter: Param::DedupRetention,
+        })
+    );
 }

@@ -10,8 +10,8 @@ use rtk_links::{
     queue::{PostResult, Standing},
     serving::BrokerSigner,
 };
-use rtk_proto::{Frame, Refused, Scope, Signed, Statement};
-use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, StateTable};
+use rtk_proto::{Frame, Refused, Signed, Statement};
+use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{HasOutcome, Outcome, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock, Weak};
@@ -134,22 +134,7 @@ where
             }
             _ => return Err(BrokerError::refused(Outcome::CapabilityAbsent)),
         };
-        // Loading the ordinary space actor repairs its scope and acquires its lease; it also
-        // checks current membership. No independent gateway sequencer or policy is introduced.
-        let (reply, response) = tokio::sync::oneshot::channel();
-        crate::space::handle(&shared, space).submit(
-            crate::space::Command::Rights {
-                caller: request.caller.clone(),
-                reply,
-            },
-            rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
-        )?;
-        let rights = response
-            .await
-            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??;
-        if !crate::policy::holds(&rights, "read") {
-            return Err(BrokerError::not_found());
-        }
+        crate::links::check_read(&shared, &request.caller, space).await?;
         let restore = rtk_store::RestoreDecision::Serve;
         let store = crate::links::store(&shared, space, &restore)?;
         let signer = BrokerSigner {
@@ -313,25 +298,6 @@ where
         ),
     })
 }
-pub(crate) async fn roster<P, J>(
-    shared: &Shared<P, J>,
-    space: SpaceId,
-) -> BrokerResult<crate::wire::Roster>
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    let mut tx = shared
-        .journals
-        .primary
-        .begin_apply(JournalKind::Authority, Scope::Space(space), None)
-        .await?;
-    let bytes = tx
-        .get_sequenced(StateTable::Registers, crate::space::roster_key())
-        .await?
-        .ok_or_else(BrokerError::not_found)?;
-    crate::wire::decode(&bytes)
-}
 async fn facts<P, J>(
     shared: &Shared<P, J>,
     d: &rtk_links::machine::Declaration,
@@ -352,9 +318,11 @@ where
 {
     fn handle(&self, request: ServiceRequest) -> crate::Pending<'_, Vec<Frame>> {
         Box::pin(async move {
-            let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
-            let result = self.process(&request).await;
-            tokio::time::sleep_until(release).await;
+            let operation = self.process(&request);
+            let result = match request.frame.op.as_str() {
+                READ | INSPECT | POST | STANDING => crate::links::lookup_frame(operation).await,
+                _ => operation.await,
+            };
             match result {
                 Ok(frame) => vec![frame],
                 Err(error) => Frame::wrap(

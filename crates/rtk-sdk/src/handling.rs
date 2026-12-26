@@ -143,13 +143,7 @@ fn count_failure(
         });
     entry.failures = entry.failures.saturating_add(1);
     entry.reason = reason;
-    let decision = rtk_delivery::retry_after(
-        policy(ctx)?,
-        entry.failures,
-        ctx.now,
-        entry.started,
-        ctx.rng,
-    )?;
+    let decision = ctx.retry_after(policy(ctx)?, entry.failures, entry.started)?;
     match decision {
         RetryDecision::RetryAt(at) => {
             entry.due = at.max(ctx.now.saturating_add(DurationMs::from_millis(1)));
@@ -314,19 +308,27 @@ fn classification(
     held: &crate::request::RequestRecord,
 ) -> Result<rtk_delivery::EffectClassification> {
     let descriptor = ctx.inner.registry.resolve(&held.op);
-    Ok(classify_operation(Some(EffectDeclaration {
+    // This class describes the local transactional retry queue for an already
+    // sequenced request. The broker checks its own durability at each E1 commit.
+    let mut effect = delivery_effect(&descriptor);
+    effect.synchronous_durability = true;
+    Ok(classify_operation(Some(effect))?)
+}
+
+pub(crate) fn delivery_effect(descriptor: &rtk_policy::OperationDescriptor) -> EffectDeclaration {
+    EffectDeclaration {
         class: Some(descriptor.effect_class),
         stance: descriptor.e3_stance,
         duplicate_tolerant: descriptor.e3_stance == rtk_types::E3Stance::AtLeastOnce,
         internal_transaction_dedup_fence: true,
-        synchronous_durability: true,
+        synchronous_durability: false,
         durable_external_keys: false,
         external_lookup: false,
         external_retention: DurationMs::ZERO,
         retry_horizon: rtk_types::defaults::RETRY_HORIZON,
         redrive_horizon: rtk_types::defaults::REDRIVE_WINDOW,
         clock_skew: DurationMs::from_mins(5),
-    }))?)
+    }
 }
 fn checks(ctx: &mut Ctx<'_>, held: &crate::request::RequestRecord) -> Result<DeliveryChecks> {
     let record = ctx.tx.require(
@@ -511,6 +513,9 @@ impl Endpoint {
             }
             let held = crate::request::require(ctx.tx, space, request)?;
             if !begin(ctx, held.message())? {
+                if in_handling(ctx, held.message())? {
+                    return Err(SdkError::HandlingBegun);
+                }
                 return Err(Outcome::PolicyDenied.into());
             }
             Ok(())

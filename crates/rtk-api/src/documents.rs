@@ -21,11 +21,10 @@ pub struct McpAnnotations {
     pub read_only_hint: bool,
 }
 
-/// One tool per operation, including typed refusal contracts for build gates.
+/// One tool per daemon operation, including typed refusal contracts for build gates.
 /// Stream adapters deliver each response as structured output and forward cancellation.
 pub fn mcp_tools() -> Vec<McpTool> {
-    operations()
-        .iter()
+    crate::registry::mcp_operations()
         .map(|spec| McpTool {
             name: spec.mcp_name(),
             description: spec.description.to_owned(),

@@ -11,6 +11,8 @@ use rtk_types::{DeviceId, Generation, RequestId, Seq, SpaceId};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+mod reservation;
+use reservation::{Reservation, Reservations, admitted};
 mod shards;
 pub use shards::{SpacePlacement, SqliteShardRouter};
 use std::sync::{Arc, Mutex};
@@ -20,11 +22,29 @@ use std::sync::{Arc, Mutex};
 pub struct SqlitePrimaryStore {
     database: Database,
     path: Option<PathBuf>,
+    reservations: Reservations,
     weights: Arc<Mutex<BTreeMap<SpaceId, u16>>>,
 }
 impl SqlitePrimaryStore {
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
+        Self::check_layout(path.as_ref())?;
         Self::new(Some(path.as_ref()))
+    }
+
+    /// Check before WAL setup, or before consuming a server backup. A missing
+    /// database can be created on first start or rebuilt from journals.
+    pub fn check_layout(path: &Path) -> StoreResult<()> {
+        if !path
+            .try_exists()
+            .map_err(|e| StoreError::Backend(e.to_string()))?
+        {
+            return Ok(());
+        }
+        let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(sqlite_error)?;
+        let tx = db.transaction().map_err(sqlite_error)?;
+        has_layout(&tx)?;
+        Ok(())
     }
     pub fn in_memory() -> StoreResult<Self> {
         Self::new(None)
@@ -37,6 +57,10 @@ impl SqlitePrimaryStore {
             .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(Self {
             database,
+            reservations: match &path {
+                Some(path) => Reservations::File(path.clone()),
+                None => Reservations::Memory(Arc::default()),
+            },
             path,
             weights: Arc::default(),
         })
@@ -137,15 +161,28 @@ impl PrimaryStore for SqlitePrimaryStore {
         generation: Generation,
         holder: BrokerId,
     ) -> StoreResult<()> {
-        self.database.write(Scope::Space(space), move |db| {
-            check_active_space(db,space)?;
-            let current: Option<(i64, Vec<u8>)> = db.query_row("SELECT generation,holder_id FROM sequencer WHERE space_id=?1", [space.as_bytes()], |r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(sqlite_error)?;
-            if let Some((old, owner)) = current {
-                let old = Generation(i64_u64(old, "generation")?);
-                if generation < old || (generation == old && owner != holder.as_bytes()) { return Err(StoreError::Fenced); }
-            }
-            db.execute("INSERT INTO sequencer VALUES (?1,?2,?3,1) ON CONFLICT(space_id) DO UPDATE SET generation=excluded.generation,holder_id=excluded.holder_id WHERE sequencer.generation < excluded.generation", params![space.as_bytes(), u64_i64(generation.0,"generation")?, holder.as_bytes()]).map_err(sqlite_error)?;
-            Ok(())
+        admitted(|| {
+            let reservations = self.reservations.clone();
+            self.database.write(Scope::Space(space), move |db| {
+                reservations.check(Scope::Space(space))?;
+                check_active_space(db, space)?;
+                let current: Option<(i64, Vec<u8>)> = db.query_row(
+                    "SELECT generation,holder_id FROM sequencer WHERE space_id=?1",
+                    [space.as_bytes()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                ).optional().map_err(sqlite_error)?;
+                if let Some((old, owner)) = current {
+                    let old = Generation(i64_u64(old, "generation")?);
+                    if generation < old || (generation == old && owner != holder.as_bytes()) {
+                        return Err(StoreError::Fenced);
+                    }
+                }
+                db.execute(
+                    "INSERT INTO sequencer VALUES (?1,?2,?3,1) ON CONFLICT(space_id) DO UPDATE SET generation=excluded.generation,holder_id=excluded.holder_id WHERE sequencer.generation < excluded.generation",
+                    params![space.as_bytes(), u64_i64(generation.0, "generation")?, holder.as_bytes()],
+                ).map_err(sqlite_error)?;
+                Ok(())
+            })
         }).await
     }
     async fn read_space_from(
@@ -190,14 +227,18 @@ impl PrimaryStore for SqlitePrimaryStore {
             .map_err(|_| StoreError::Backend("SQLite primary unavailable".into()))?
             .get(&space)
             .unwrap_or(&1);
-        let session = self
-            .database
-            .session(Scope::Space(space), weight, move |db| {
-                check_fence(db, space, lease)?;
-                check_restore(db, false)
-            })
-            .await?;
+        let session = admitted(|| {
+            let reservations = self.reservations.clone();
+            self.database
+                .session(Scope::Space(space), weight, move |db| {
+                    reservations.check(Scope::Space(space))?;
+                    check_fence(db, space, lease)?;
+                    check_restore(db, false)
+                })
+        })
+        .await?;
         Ok(SqliteSequencedTxn {
+            principal_store: None,
             session,
             space,
             lease,
@@ -208,12 +249,31 @@ impl PrimaryStore for SqlitePrimaryStore {
 
 /// Owns the shard writer's actual transaction until commit or drop.
 pub struct SqliteSequencedTxn {
+    principal_store: Option<Database>,
     session: Session,
     space: SpaceId,
     lease: SequencerLease,
     items: Vec<SequencedItem>,
 }
 impl SequencedTxn for SqliteSequencedTxn {
+    async fn journal_values(
+        &mut self,
+        kind: JournalKind,
+        scope: Scope,
+        keys: &[DedupKey],
+    ) -> StoreResult<Vec<Option<Vec<u8>>>> {
+        let keys = keys.to_vec();
+        let read = move |db: &Connection| journal_values(db, kind, scope, &keys);
+        if let Scope::Space(space) = scope {
+            if space != self.space {
+                return Err(StoreError::Fenced);
+            }
+        } else if let Some(store) = &self.principal_store {
+            return self.session.read_from(store, read).await;
+        }
+        self.session.call(read).await
+    }
+
     async fn delete(&mut self, table: StateTable, key: DedupKey) -> StoreResult<()> {
         let space = self.space;
         self.session
@@ -495,6 +555,11 @@ fn check_lease(db: &Connection, space: SpaceId, lease: SequencerLease) -> StoreR
 }
 /// Transactional derived journal state and progress on the shard writer.
 pub struct SqliteApplyTxn {
+    database: Database,
+    lease: Option<SequencerLease>,
+    reservations: Reservations,
+    reservation: Option<Reservation>,
+    changes: u64,
     session: Session,
     kind: JournalKind,
     head: JournalHead,
@@ -519,6 +584,37 @@ fn journal_values(
         .collect()
 }
 
+async fn apply_session(
+    database: &Database,
+    scope: Scope,
+    lease: Option<SequencerLease>,
+) -> StoreResult<Session> {
+    database.isolated_session(scope, move |db| {
+        if let Scope::Space(space) = scope {
+            if lease.is_none() {
+                let retired: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM space_moves WHERE space_id=?1 AND phase='retired')",
+                    [space.as_bytes()], |r| r.get(0),
+                ).map_err(sqlite_error)?;
+                if retired {
+                    return Err(StoreError::Fenced);
+                }
+            }
+            db.execute(
+                "INSERT INTO sequencer VALUES (?1,0,?2,1) ON CONFLICT DO NOTHING",
+                params![space.as_bytes(), [0u8; 32]],
+            ).map_err(sqlite_error)?;
+            if let Some(lease) = lease {
+                check_fence(db, space, lease)?;
+            }
+        }
+        if lease.is_some() {
+            check_restore(db, true)?;
+        }
+        Ok(())
+    }).await
+}
+
 impl JournalApplier for SqlitePrimaryStore {
     type ApplyTxn = SqliteApplyTxn;
     async fn begin_apply(
@@ -527,36 +623,27 @@ impl JournalApplier for SqlitePrimaryStore {
         scope: Scope,
         lease: Option<SequencerLease>,
     ) -> StoreResult<Self::ApplyTxn> {
-        let mut session = self
-            .database
-            .session(scope, 1, move |db| {
-                if let Scope::Space(space) = scope {
-                    if lease.is_some() { check_active_space(db, space)?; }
-                    else {
-                        let retired: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM space_moves WHERE space_id=?1 AND phase='retired')", [space.as_bytes()], |r|r.get(0)).map_err(sqlite_error)?;
-                        if retired { return Err(StoreError::Fenced); }
-                    }
-                    db.execute(
-                        "INSERT INTO sequencer VALUES (?1,0,?2,1) ON CONFLICT DO NOTHING",
-                        params![space.as_bytes(), [0u8; 32]],
-                    )
-                    .map_err(sqlite_error)?;
-                }
-                if let (Scope::Space(space), Some(lease)) = (scope, lease) {
-                    check_fence(db, space, lease)?;
-                }
-                if lease.is_some() {
-                    check_restore(db, true)?;
-                }
-                Ok(())
+        admitted(|| async {
+            let mut session = apply_session(&self.database, scope, lease).await?;
+            let reservations = self.reservations.clone();
+            let (head, changes) = session
+                .call(move |db| {
+                    reservations.check(scope)?;
+                    Ok((applied(db, kind, scope)?, db.total_changes()))
+                })
+                .await?;
+            Ok(SqliteApplyTxn {
+                session,
+                kind,
+                head,
+                lease,
+                changes,
+                database: self.database.clone(),
+                reservations: self.reservations.clone(),
+                reservation: None,
             })
-            .await?;
-        let head = session.call(move |db| applied(db, kind, scope)).await?;
-        Ok(SqliteApplyTxn {
-            session,
-            kind,
-            head,
         })
+        .await
     }
     async fn applied_head(&self, kind: JournalKind, scope: Scope) -> StoreResult<JournalHead> {
         self.database
@@ -628,6 +715,54 @@ impl JournalApplier for SqlitePrimaryStore {
     }
 }
 impl ApplyTxn for SqliteApplyTxn {
+    fn staging_directory(&self) -> Option<PathBuf> {
+        match &self.reservations {
+            Reservations::File(path) => path.parent().map(Path::to_owned),
+            Reservations::Memory(_) => Some(std::env::temp_dir()),
+        }
+    }
+
+    async fn release_writer(&mut self) -> StoreResult<()> {
+        let changes = self.changes;
+        let scope = self.head.scope;
+        let reservations = self.reservations.clone();
+        self.reservation = Some(
+            self.session
+                .call(move |db| {
+                    if db.total_changes() != changes {
+                        return Err(StoreError::Invalid(
+                            "journal validation must be read-only".into(),
+                        ));
+                    }
+                    reservations.reserve(scope)
+                })
+                .await?,
+        );
+        // Roll back the read-only session. Hand the fence back only under BEGIN IMMEDIATE.
+        self.session.rollback();
+        Ok(())
+    }
+
+    async fn reacquire_writer(&mut self) -> StoreResult<()> {
+        let _held = self
+            .reservation
+            .take()
+            .ok_or_else(|| StoreError::Invalid("no suspended journal transaction".into()))?;
+        let head = self.head;
+        let kind = self.kind;
+        let mut session = apply_session(&self.database, head.scope, self.lease).await?;
+        self.changes = session
+            .call(move |db| {
+                if applied(db, kind, head.scope)? != head {
+                    return Err(StoreError::Fenced);
+                }
+                Ok(db.total_changes())
+            })
+            .await?;
+        self.session = session;
+        Ok(())
+    }
+
     async fn apply_sequenced(
         &mut self,
         item: SequencedItem,
@@ -884,11 +1019,44 @@ fn applied(db: &Connection, kind: JournalKind, scope: Scope) -> StoreResult<Jour
     .unwrap_or_else(|| Ok(JournalHead::genesis(scope)))
 }
 
+fn has_layout(db: &Connection) -> StoreResult<bool> {
+    if db
+        .table_exists(None, "rtk_primary_layout")
+        .map_err(sqlite_error)?
+    {
+        let current: bool = db
+            .query_row(
+                "SELECT count(*)=1 AND min(version)=?1 FROM rtk_primary_layout",
+                [crate::PRIMARY_LAYOUT],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_error)?;
+        return current
+            .then_some(true)
+            .ok_or(StoreError::IncompatiblePrimary);
+    }
+    if db.table_exists(None, "space_log").map_err(sqlite_error)? {
+        return Err(StoreError::IncompatiblePrimary);
+    }
+    Ok(false)
+}
+
 fn migrate(connection: &Connection) -> StoreResult<()> {
     let transaction =
         rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)
             .map_err(sqlite_error)?;
     let connection = &transaction;
+    if !has_layout(connection)? {
+        connection
+            .execute_batch("CREATE TABLE rtk_primary_layout(version INTEGER NOT NULL)")
+            .map_err(sqlite_error)?;
+        connection
+            .execute(
+                "INSERT INTO rtk_primary_layout VALUES (?1)",
+                [crate::PRIMARY_LAYOUT],
+            )
+            .map_err(sqlite_error)?;
+    }
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS shard_layout(id INTEGER PRIMARY KEY CHECK(id=1),fingerprint BLOB NOT NULL);
          CREATE TABLE IF NOT EXISTS space_moves(space_id BLOB PRIMARY KEY,source TEXT NOT NULL,target TEXT NOT NULL,phase TEXT NOT NULL CHECK(phase IN ('incoming','retired','active')));
@@ -1037,8 +1205,11 @@ impl crate::RestoreStore for SqlitePrimaryStore {
     async fn set_restore_decision(&self, decision: &crate::RestoreDecision) -> StoreResult<()> {
         let value = decision.refusal().map(|o| o.to_string());
         let local_only = decision.evidence_gap_only();
-        self.database
-            .write(Scope::Deployment, move |db| {
+        admitted(|| {
+            let reservations = self.reservations.clone();
+            let value = value.clone();
+            self.database.write(Scope::Deployment, move |db| {
+                reservations.check_restore_change()?;
                 db.execute(
                     "UPDATE restore_gate SET refusal=?1,local_only=?2 WHERE id=1",
                     params![value, local_only],
@@ -1046,7 +1217,8 @@ impl crate::RestoreStore for SqlitePrimaryStore {
                 .map_err(sqlite_error)?;
                 Ok(())
             })
-            .await
+        })
+        .await
     }
     async fn restore_refusal(&self) -> StoreResult<Option<rtk_types::Outcome>> {
         self.database

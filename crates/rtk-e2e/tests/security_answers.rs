@@ -101,6 +101,7 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     let space_id = space.to_string();
     let kept = send(&daemon, space, 1, "stays here").await;
     let shared = send(&daemon, space, 2, "leaves by a link").await;
+    let second = send(&daemon, space, 3, "another selected message").await;
     // PRD §12.9: nothing leaves a space before its author's decision about that is published there.
     completed(
         daemon
@@ -110,30 +111,31 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
             })
             .await,
     );
-    let link = completed(
-        daemon
-            .call::<ops::LinkCreate>(&LinkCreateRequest {
-                passphrase_transfer: None,
-                uses: None,
-                shortener: None,
-                space,
-                level: rtk_types::LinkLevel::L1,
-                verb: rtk_policy::LinkVerb::View,
-                mode: rtk_policy::RetrievalMode::Repeatable,
-                messages: vec![shared],
-                expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
-                    .saturating_add(DurationMs::from_hours(2)),
-                rights: vec![],
-                gateway: None,
-                approval: None,
-                gateway_endpoint: None,
-                secret_intake: None,
-                join: None,
-                enroll: None,
-            })
-            .await,
-    )
-    .link;
+    let mut creation = LinkCreateRequest {
+        passphrase_transfer: None,
+        uses: None,
+        shortener: None,
+        space,
+        level: rtk_types::LinkLevel::L1,
+        verb: rtk_policy::LinkVerb::View,
+        mode: rtk_policy::RetrievalMode::Repeatable,
+        messages: vec![shared, second],
+        expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
+            .saturating_add(DurationMs::from_hours(2)),
+        rights: vec![],
+        gateway: None,
+        approval: None,
+        gateway_endpoint: None,
+        secret_intake: None,
+        join: None,
+        enroll: None,
+    };
+    let link = completed(daemon.call::<ops::LinkCreate>(&creation).await).link;
+    // An inbound box in the same room exports none of its messages.
+    creation.messages.clear();
+    creation.verb = rtk_policy::LinkVerb::Post;
+    creation.uses = Some(3);
+    completed(daemon.call::<ops::LinkCreate>(&creation).await);
     let devices = completed(
         daemon
             .call::<ops::DeviceList>(&PrincipalPageRequest {
@@ -229,6 +231,46 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     };
     assert_eq!(ledger.declared.len(), 1, "{ledger:?}");
     assert_eq!(ledger.declared[0].path, "link L1");
+    assert_eq!(
+        ledger.declared[0].object,
+        format!("message {}", shared.seq.0)
+    );
+    assert!(!disclosed.text().contains("source selection is unavailable"));
+    assert!(disclosed.text().contains("Link holders who acquired"));
+    assert!(
+        disclosed
+            .text()
+            .contains("metadata encryption at rest: unknown")
+    );
+    assert!(
+        disclosed
+            .text()
+            .contains("backup retention after deletion: unknown")
+    );
+    for (message, linked) in [(kept, false), (shared, true), (second, true)] {
+        let id = serde_json::to_string(&message).unwrap();
+        let (status, reply) = asked.daemon.cli(&["explain", "message", &id], None).await;
+        assert!(status.success(), "{reply}");
+        let limits =
+            reply["reply"]["result"]["detail"]["message"]["disclosures"]["limits"].to_string();
+        assert!(
+            limits.contains("screenshots") && limits.contains("Broker backups"),
+            "{limits}"
+        );
+        assert_eq!(
+            limits.contains("Link holders who acquired"),
+            linked,
+            "{limits}"
+        );
+        for absent in [
+            "Webhook sinks",
+            "A secret value",
+            "Quoted excerpts",
+            "Content mirrored",
+        ] {
+            assert!(!limits.contains(absent), "{limits}");
+        }
+    }
     let quiet = completed(
         asked
             .daemon
@@ -375,6 +417,9 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
         TypedAnswer::Burn(answer) if answer.permitted == answer.outcome.is_none()
     ));
 
+    assert!(burn.text().contains("Link holders who acquired"));
+    assert!(burn.text().contains("link L1"));
+
     // `rtk device` alone answers what losing the recovery code costs; nobody saved it yet.
     let loss = asked
         .ask(&["device"], SecurityQuestion::RecoveryLoss {})
@@ -393,6 +438,11 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     );
     assert!(loss.text().starts_with(&recovery_loss("the recovery code")));
 
+    let (status, schema) = asked.daemon.cli(&["reconcile", "--schema"], None).await;
+    assert!(status.success(), "{schema}");
+    for field in ["request", "attempt", "resolution", "note"] {
+        assert!(schema["properties"][field].is_object(), "{field}: {schema}");
+    }
     let inbox = asked
         .ask(
             &["reconcile"],
@@ -484,6 +534,23 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
         assert!(!status.success(), "{reply}");
         assert_eq!(reply["reply"]["outcome"], "not-found", "{reply}");
     }
+    let burned = completed(
+        asked
+            .daemon
+            .call::<ops::Burn>(&BurnRequest {
+                message: shared,
+                preserve_for_report: Some(false),
+            })
+            .await,
+    );
+    let disclosure = burned.disclosures.expect("a readable message");
+    assert_eq!(disclosure.declared[0].path, "link L1");
+    assert!(
+        disclosure
+            .limits
+            .iter()
+            .any(|line| line.contains("Link holders who acquired"))
+    );
     asked.seen.sort();
     asked.seen.dedup();
     assert_eq!(asked.seen.len(), 16);

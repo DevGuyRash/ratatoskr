@@ -1,8 +1,8 @@
 //! Notify delivery in the recipient's own endpoint process (PRD §17.6 "Notify", §25 E3
 //! notify-egress, §7.11 bound uses, §17.5 process roles).
 //!
-//! A bounded task visits each live registration of the endpoint's principal, one destination
-//! at a time, and runs `rtk-bridges`' sender for it. The platform credential is a custodian
+//! A bounded pool runs `rtk-bridges`' sender concurrently across registrations and in
+//! order within each registration. The platform credential is a custodian
 //! handle: every notice is a bound `bridge-platform` use of that handle, authorized here from
 //! the secret's creator policy and sent through the managed custodian's gate. A fault in one
 //! registration is logged and never stops the pass, the daemon or another registration.
@@ -30,8 +30,9 @@ use rtk_webhooks::workers::{WorkerLimits, Workers};
 use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-/// How often registrations are visited. A due digest or an interrupted notice waits at most
-/// this long; the sender's own backoff governs retries after a refusal.
+/// All registrations belong to one principal. Admit no more than its transport limit.
+const PER_REGISTRANT: usize = 4;
+/// How often to look for more work when the previous scan has been admitted.
 const TICK: Duration = Duration::from_secs(5);
 const CLAUSE: &str = "bound:bridge-platform:";
 
@@ -55,7 +56,7 @@ impl NotifyWorker {
         let task = tokio::spawn(run(context, Arc::new(gate), stop.clone()));
         Self { stop, task }
     }
-    /// Stop admitting passes. A pass in progress finishes its current registration.
+    /// Stop admission and drain all destinations already in progress.
     pub async fn shutdown(self) {
         self.stop.cancel();
         let _ = self.task.await;
@@ -71,7 +72,7 @@ async fn run<G: Gate + 'static>(
     let workers = match Workers::new(WorkerLimits {
         total: 16,
         per_sink: 1,
-        per_registrant: 4,
+        per_registrant: PER_REGISTRANT,
         max_sinks: 256,
         requests_per_minute: 60,
         breaker_failures: 3,
@@ -85,55 +86,90 @@ async fn run<G: Gate + 'static>(
     };
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut active = BTreeMap::new();
     loop {
         tokio::select! {
             biased;
-            _ = stop.cancelled() => return,
+            _ = stop.cancelled() => break,
+            Some(done) = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                finished(&mut active, done);
+                continue;
+            }
             _ = ticker.tick() => {}
         }
-        if let Err(error) = pass(&context, &uses, &workers, &stop).await {
-            // No endpoint, broker or carrier yet is the normal state of a starting daemon.
-            tracing::debug!(outcome = %error.outcome(), "notify pass skipped");
+        let scan = async {
+            let runtime = context.endpoint()?;
+            let client = runtime.sequencer().await?;
+            let (carrier, _) = runtime.ensure_solo().await?;
+            let records = crate::ops::notify::enabled::records(&context.state_dir).await?;
+            Ok::<_, Error>((runtime, client, carrier, records))
         }
+        .await;
+        let (runtime, client, carrier, records) = match scan {
+            Ok(scan) => scan,
+            Err(error) => {
+                // No endpoint, broker or carrier yet is normal during startup.
+                tracing::debug!(outcome = %error.outcome(), "notify pass skipped");
+                continue;
+            }
+        };
+        for record in records {
+            let id = record.view.registration;
+            // A slow sink may span ticks. Never scan its cursor or flight twice concurrently.
+            if record.owner != runtime.principal()
+                || record.removed
+                || active.values().any(|running| *running == id)
+            {
+                continue;
+            }
+            if tasks.len() == PER_REGISTRANT
+                && let Some(done) = tasks.join_next_with_id().await
+            {
+                finished(&mut active, done);
+            }
+            if stop.is_cancelled() {
+                break;
+            }
+            let context = context.clone();
+            let uses = uses.clone();
+            let workers = workers.clone();
+            let runtime = runtime.clone();
+            let client = client.clone();
+            let stopping = stop.clone();
+            let task = tasks.spawn(async move {
+                // The spaces in one registration share a single sink permit.
+                for destination in &record.view.destinations {
+                    if stopping.is_cancelled() {
+                        break;
+                    }
+                    if let Err(error) = deliver(
+                        &context, &uses, &workers, &runtime, client.clone(), carrier, id, destination,
+                    ).await {
+                        tracing::warn!(outcome = %error.outcome(), "notify registration pass failed");
+                    }
+                }
+            });
+            active.insert(task.id(), id);
+        }
+    }
+    while let Some(done) = tasks.join_next_with_id().await {
+        finished(&mut active, done);
     }
 }
 
-async fn pass<G: Gate + 'static>(
-    context: &Arc<DispatchContext>,
-    uses: &Arc<SecretUse<G>>,
-    workers: &Workers,
-    stop: &CancellationToken,
-) -> Result<()> {
-    let runtime = context.endpoint()?;
-    let client = runtime.sequencer().await?;
-    let (carrier, _) = runtime.ensure_solo().await?;
-    let owner = runtime.principal();
-    let records = crate::ops::notify::enabled::records(&context.state_dir).await?;
-    for record in records
-        .into_iter()
-        .filter(|record| record.owner == owner && !record.removed)
-    {
-        for destination in &record.view.destinations {
-            if stop.is_cancelled() {
-                return Ok(());
-            }
-            let attempt = deliver(
-                context,
-                uses,
-                workers,
-                &runtime,
-                client.clone(),
-                carrier,
-                record.view.registration,
-                destination,
-            )
-            .await;
-            if let Err(error) = attempt {
-                tracing::warn!(outcome = %error.outcome(), "notify registration pass failed");
-            }
+fn finished(
+    active: &mut BTreeMap<tokio::task::Id, rtk_types::RegistrationId>,
+    done: std::result::Result<(tokio::task::Id, ()), tokio::task::JoinError>,
+) {
+    let id = match done {
+        Ok((id, ())) => id,
+        Err(error) => {
+            tracing::warn!("notify registration task failed");
+            error.id()
         }
-    }
-    Ok(())
+    };
+    active.remove(&id);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -393,7 +429,8 @@ impl<G: Gate> SecretUse<G> {
         if let Some(live) = &self.behalf {
             live.require_active()?;
         }
-        self.uses
+        let (mut call, record) = self
+            .uses
             .call(
                 &self.context,
                 &BridgeGate(self.gate.as_ref()),
@@ -406,7 +443,9 @@ impl<G: Gate> SecretUse<G> {
                 space,
                 self.behalf.as_ref().map(|live| live.delegate.principal),
             )
-            .await
+            .await?;
+        call.facts.model_reservation = wanted.model.clone();
+        Ok((call, record))
     }
 
     /// A reveal-equivalent use needs the controller's grant on the custodian's record before
@@ -467,12 +506,46 @@ impl<G: Gate> SecretUse<G> {
             .map(|_| ())
     }
 }
-/// One bound use as its adapter's grammar names it (PRD §7.11).
+/// One use as the secret's policy names it (PRD §7.11): a bound one with its adapter's parameters, a
+/// contained one with its request, or a veiled one, which takes nothing.
 #[derive(Clone)]
 pub(crate) struct BoundUse {
     name: String,
     parameters: rtk_custodian::adapter::ParamMap,
     content: Option<Vec<u8>>,
+    model: Option<rtk_custodian::ModelReservation>,
+    answers: Answers,
+}
+/// What the custodian's answer to a use is.
+#[derive(Clone, Copy)]
+enum Answers {
+    /// The adapter's projection.
+    Projection,
+    /// The destination's response, scrubbed.
+    #[cfg(feature = "egress-proxy")]
+    Response,
+    /// One charged symbol of the declared alphabet.
+    Symbol,
+}
+impl Answers {
+    fn read(self, output: &[u8]) -> Option<serde_json::Value> {
+        match self {
+            Self::Projection => serde_json::from_slice(output).ok(),
+            #[cfg(feature = "egress-proxy")]
+            Self::Response => {
+                let response: rtk_custodian::sidecar::HttpOutput =
+                    rtk_codec::from_slice(output).ok()?;
+                Some(serde_json::json!({
+                    "status": response.status,
+                    "headers": response.headers,
+                    "body_base64": data_encoding::BASE64.encode(&response.body),
+                }))
+            }
+            Self::Symbol => rtk_custodian::cells::released_symbol(output)
+                .ok()
+                .map(|symbol| serde_json::json!({ "symbol": symbol })),
+        }
+    }
 }
 impl BoundUse {
     pub(crate) fn new(
@@ -506,10 +579,36 @@ impl BoundUse {
             name,
             parameters,
             content,
+            model: None,
+            answers: Answers::Projection,
         }
     }
-    pub(crate) fn name(&self) -> &str {
-        &self.name
+    /// The contained use `name` with the request it makes (§7.11, MRA-4).
+    #[cfg(feature = "egress-proxy")]
+    pub(crate) fn contained(name: String, request: Vec<u8>) -> Self {
+        Self {
+            answers: Answers::Response,
+            ..Self::typed(name, Default::default(), Some(request))
+        }
+    }
+    /// The veiled use `name`: its program and arguments are the policy's.
+    pub(crate) fn veiled(name: String) -> Self {
+        Self {
+            answers: Answers::Symbol,
+            ..Self::typed(name, Default::default(), None)
+        }
+    }
+    /// The same provider call under the reservation of its maximum (§14.3), which it signs too.
+    pub(crate) fn under(mut self, reservation: rtk_custodian::ModelReservation) -> Result<Self> {
+        self.parameters.insert(
+            "reservation_sha256".into(),
+            Parameter::Text(reservation.digest().map_err(crate::ops::domain)?),
+        );
+        self.model = Some(reservation);
+        Ok(self)
+    }
+    pub(crate) fn content_digest(&self) -> Option<[u8; 32]> {
+        self.content.as_deref().map(rtk_crypto::sha256)
     }
     /// What the use signs: its parameters, a document by its digest.
     pub(crate) fn parameters(&self) -> &rtk_custodian::adapter::ParamMap {
@@ -558,52 +657,136 @@ impl<G: Gate> Custody for SecretUse<G> {
         wanted: BoundUse,
         permit: Option<&'a rtk_sdk::EffectPermit>,
     ) -> std::pin::Pin<Box<dyn Future<Output = Used> + Send + 'a>> {
-        Box::pin(async move {
-            let verdict = verifies(&wanted.name);
-            let call = match self.authorize(handle, &wanted, permit).await {
-                Ok(call) => call,
-                Err(error) => return Used::Refused(error.outcome()),
-            };
-            let answer = tokio::time::timeout(
-                Duration::from_secs(30),
-                self.gate.call(GateCall::Use(Box::new(call))),
-            )
-            .await;
-            let answer = match answer {
-                Ok(Ok(GateAnswer::Use(answer))) => answer,
-                Ok(Ok(GateAnswer::Refused(outcome))) => return Used::Refused(outcome),
-                _ => return Used::Unknown,
-            };
-            let in_doubt = answer.in_doubt();
-            let used = match answer.result {
-                rtk_proto::UseResult::Done { output, .. } => {
-                    serde_json::from_slice(&output).map_or(Used::Unknown, Used::Done)
+        Box::pin(async move { self.perform(handle, wanted, permit).await.used })
+    }
+}
+/// A use's end, with what it returned.
+pub(crate) struct Performed {
+    pub used: Used,
+    /// Nothing was sent for it to the destination, and it was charged to nobody there.
+    pub nothing_sent: bool,
+}
+impl Performed {
+    fn refused(outcome: Outcome) -> Self {
+        Self {
+            used: Used::Refused(outcome),
+            nothing_sent: true,
+        }
+    }
+}
+impl<G: Gate> SecretUse<G> {
+    /// Have the custodian perform `wanted`, and tell the secret's space of it.
+    pub(crate) async fn perform(
+        &self,
+        handle: SecretHandleId,
+        wanted: BoundUse,
+        permit: Option<&rtk_sdk::EffectPermit>,
+    ) -> Performed {
+        let verdict = verifies(&wanted.name);
+        let (call, sequenced) = match self.authorized(handle, &wanted, permit).await {
+            Ok(authorized) => authorized,
+            Err(error) => return Performed::refused(error.outcome()),
+        };
+        // A budget shared through the sequencer is spent before the use (§7.11 `sequenced`).
+        let refused = if sequenced {
+            match self.win_slot(&call).await {
+                Ok(refused) => refused,
+                Err(error) => return Performed::refused(error.outcome()),
+            }
+        } else {
+            None
+        };
+        let before = refused.is_some();
+        let answer = match refused {
+            Some(answer) => answer,
+            None => {
+                let answer = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    self.gate.call(GateCall::Use(Box::new(call))),
+                )
+                .await;
+                match answer {
+                    Ok(Ok(GateAnswer::Use(answer))) => answer,
+                    Ok(Ok(GateAnswer::Refused(outcome))) => return Performed::refused(outcome),
+                    _ => {
+                        return Performed {
+                            used: Used::Unknown,
+                            nothing_sent: false,
+                        };
+                    }
                 }
-                _ if in_doubt => Used::Unknown,
-                rtk_proto::UseResult::Refused(outcome) => Used::Refused(outcome),
-            };
-            let Some(ledger) = answer.ledger else {
-                return used;
-            };
+            }
+        };
+        let in_doubt = answer.in_doubt();
+        let nothing_sent = before || answer.before_call;
+        let mut used = match answer.result {
+            rtk_proto::UseResult::Done { output, .. } => wanted
+                .answers
+                .read(&output)
+                .map_or(Used::Unknown, Used::Done),
+            _ if in_doubt => Used::Unknown,
+            rtk_proto::UseResult::Refused(outcome) => Used::Refused(outcome),
+        };
+        if let Some(ledger) = answer.ledger {
             if verdict
                 && !matches!(&used, Used::Done(answer) if answer["valid"] == serde_json::json!(true))
             {
                 self.reject(ledger).await;
             } else if self.publish(&ledger, verdict).await.is_err() {
                 // The use is on the custodian's record; unpublished, the space was not told of it.
-                return Used::Unknown;
+                used = Used::Unknown;
             }
-            used
-        })
+        }
+        Performed { used, nothing_sent }
     }
-}
-impl<G: Gate> SecretUse<G> {
+
+    /// Win the next slot of the space's spend register for `call`, or the custodian's refusal of
+    /// the use itself.
+    async fn win_slot(&self, call: &UseCall) -> Result<Option<rtk_custodian::protocol::UseAnswer>> {
+        let gate = BridgeGate(self.gate.as_ref());
+        match gate
+            .ask(GateCall::PreflightReserve(Box::new(call.clone())))
+            .await?
+        {
+            // This use's winner, or its bound attempt, is already held in custody.
+            GateAnswer::Done => return Ok(None),
+            GateAnswer::Use(answer) if answer.reserve.is_none() => return Ok(Some(answer)),
+            GateAnswer::Use(_) => {}
+            GateAnswer::Refused(outcome) => {
+                return Err(Error::refused(outcome, "sequenced use preflight"));
+            }
+            _ => return Err(Error::malformed("sequenced use preflight")),
+        }
+        let runtime = self.context.endpoint()?;
+        let client = runtime.sequencer().await?;
+        crate::secret_register::win(
+            runtime.endpoint(),
+            &client,
+            &gate,
+            call.passport.statement.space,
+            &call.passport,
+        )
+        .await
+        .map(|()| None)
+    }
+
     async fn authorize(
         &self,
         handle: SecretHandleId,
         wanted: &BoundUse,
         permit: Option<&rtk_sdk::EffectPermit>,
     ) -> Result<UseCall> {
+        self.authorized(handle, wanted, permit)
+            .await
+            .map(|(call, _)| call)
+    }
+    /// The signed call for one use, and whether its budget is spent through the sequencer.
+    async fn authorized(
+        &self,
+        handle: SecretHandleId,
+        wanted: &BoundUse,
+        permit: Option<&rtk_sdk::EffectPermit>,
+    ) -> Result<(UseCall, bool)> {
         self.grant(handle, wanted).await?;
         let effect = permit.map_or(UseEffect::Internal, rtk_sdk::EffectPermit::custodian_effect);
         self.call(
@@ -613,7 +796,10 @@ impl<G: Gate> SecretUse<G> {
             permit.map(|permit| (permit.space, permit.request)),
         )
         .await
-        .map(|(call, _)| call)
+        .map(|(call, record)| {
+            let mode = record.policy.budget.mode;
+            (call, mode == rtk_secrets::budget::BudgetMode::Sequenced)
+        })
     }
 }
 impl<G: Gate> BoundUseAuthorizer for SecretUse<G> {
@@ -626,6 +812,8 @@ impl<G: Gate> BoundUseAuthorizer for SecretUse<G> {
     ) -> rtk_bridges::Result<UseCall> {
         let wanted = BoundUse {
             name: format!("{CLAUSE}{}", request.operation()),
+            model: None,
+            answers: Answers::Projection,
             parameters: profile
                 .parameters(request)
                 .map_err(|error| rtk_bridges::Error(error.outcome()))?,
