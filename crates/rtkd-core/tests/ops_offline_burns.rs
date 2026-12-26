@@ -401,7 +401,7 @@ async fn a_one_minute_space_keeps_its_own_state_for_a_member_that_was_away() {
 
 /// PRD §8.1, §7.7: the ceiling takes every message, a role change among them. A member that was
 /// away for longer knows that it misses one: it says so, vouches for nothing, and once another
-/// member answers with a different state it stops in this space instead of acting on the old role.
+/// member can readmit it, it stops in this space instead of acting on the old role.
 /// Nobody else is held up. While nobody can answer, it stays unconfirmed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_role_change_past_the_ceiling_is_missed_openly() {
@@ -437,7 +437,6 @@ async fn a_role_change_past_the_ceiling_is_missed_openly() {
     .await;
     let changed = away.endpoint(0).space_info(space).await.unwrap().cursor;
     tokio::time::sleep(std::time::Duration::from_secs(25)).await;
-    let owner_client = away.f.members[0].sequencer().await.unwrap();
     let after = away.send(away.compose("after").await).await;
     let client = away.come_back().await;
     away.reads(1, after).await;
@@ -453,32 +452,14 @@ async fn a_role_change_past_the_ceiling_is_missed_openly() {
     let why = shown.agents_held.expect("its agents are held");
     assert!(why.contains("never read something"), "{why}");
     member.close().await;
-    // The other member's daemon is gone: asking changes nothing, and nothing is assumed.
-    owner_client.stop().await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    let asked = away
-        .endpoint(1)
-        .request_state_confirmations()
-        .await
-        .unwrap();
-    assert_eq!(asked.len(), 1);
-    client.flush();
-    client.wait_accepted(asked[0], WAIT).await.unwrap();
-    assert_eq!(
-        away.endpoint(1).state_confirmation(space).await.unwrap(),
-        missed
-    );
-    // It returns and answers.
-    let owner_client = away.connect(0).await;
-    until(async || {
-        away.endpoint(1).space_info(space).await.unwrap().state == rtk_sdk::SpaceState::Contradicted
-    })
-    .await;
+    // The ceiling is proof that a copy may no longer be handed over.
+    let asked = away.endpoint(1).request_state_confirmations().await.unwrap();
+    assert!(asked.is_empty());
+    assert!(away.endpoint(1).awaits_return(space).await.unwrap());
     assert_eq!(
         away.endpoint(0).space_info(space).await.unwrap().state,
         rtk_sdk::SpaceState::Active
     );
-    owner_client.close().await;
     client.close().await;
     owner.close().await;
     away.f.close().await;

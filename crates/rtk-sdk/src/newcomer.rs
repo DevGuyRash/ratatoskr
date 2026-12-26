@@ -77,7 +77,7 @@ const PATIENCE: DurationMs = DurationMs::from_mins(5);
 const LIMITS: rtk_codec::Limits = rtk_codec::Limits {
     max_size: 4096,
     max_depth: 4,
-    max_seq_len: 32,
+    max_seq_len: missed::NAMED,
 };
 
 /// An admission no second holder has confirmed yet.
@@ -140,7 +140,7 @@ struct Handoff {
     roots: Vec<crate::trust::OrgRootStatement>,
     /// The controls the committer went on without: whatever they changed is missing in the state. None
     /// of them may have taken anything away, or it would have admitted nobody.
-    missed: missed::Handed,
+    missed: missed::Missed,
 }
 impl rtk_proto::Statement for Handoff {
     fn statement_class(&self) -> StatementClass {
@@ -148,13 +148,13 @@ impl rtk_proto::Statement for Handoff {
     }
 }
 
-/// The body of an anchor: the digest of the state at the start of `epoch`, and one of the controls
+/// The body of an anchor: the digest of the state at the start of `epoch`, and the controls
 /// before it that its sender went on without, if there are any ([`missed::stated`]).
 #[derive(Serialize, Deserialize)]
 struct Anchor {
     epoch: u64,
     digest: [u8; 32],
-    missed: Option<[u8; 32]>,
+    missed: missed::Missed,
 }
 
 /// This device's own bookkeeping, which no digest covers.
@@ -285,15 +285,6 @@ fn install(ctx: &mut Ctx<'_>, space: SpaceId, state: &State) -> Result<()> {
     record.policy_statement = state.statement.clone();
     space::store(ctx.tx, &record)
 }
-/// What this device took for the state at the starts after `epoch` lacked something.
-pub(crate) fn forget_starts(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<()> {
-    let mut view = view(tx, space)?;
-    view.starts.retain(|start, _| *start <= epoch);
-    tx.put(VIEW, space.as_bytes(), &view)
-}
-
-/// Whether nothing is left that the admission of `device` could be checked against: every other
-/// device in `roster`, the holders whose word counts ([`crate::join_link::holders`]), belongs to its source or is itself an open admission no older than it.
 fn sole(
     roster: &[DeviceCertificate],
     open: &BTreeMap<DeviceId, Admission>,
@@ -481,7 +472,7 @@ pub(crate) fn handoff(
             departed,
             labels,
             roots,
-            missed: missed::handed(ctx.tx, space)?,
+            missed: missed::stated(ctx.tx, space, u64::MAX)?,
         },
         ctx.inner.keys().signing(),
     )?;
@@ -565,7 +556,7 @@ pub(crate) fn accept(
         )? {
             return Err(Outcome::HeaderMismatch.into());
         }
-        stops = crate::andon::held(ctx.tx, space)?;
+        stops = crate::andon::known(ctx.tx, space)?;
         crate::approval::forget_unused(ctx.tx, space)?;
     }
 
@@ -683,14 +674,11 @@ pub(crate) fn receive_anchor(
     // for others still changes here as it does at every member.
     let own = view(ctx.tx, space)?.starts.get(&anchor.epoch).copied();
     let agrees = own.map(|own| own == anchor.digest);
-    let complete = anchor.missed.is_none();
+    let complete = anchor.missed.is_empty();
     let (device, sender) = (author.device, author.principal);
-    // Two statements that differ although both lack the same, if anything, conflict, whoever signed
-    // them. Whoever lacks something else than the other may owe the difference to that, and one with a
-    // hole accuses nobody.
+    // An unread control on either side may explain a difference.
     if agrees == Some(false)
-        && missed::stated(ctx.tx, space, anchor.epoch)? == anchor.missed
-        && missed::hole(ctx.tx, space)?.is_none()
+        && complete && !missed::any(ctx.tx, space)?
     {
         return conflict(ctx, space, sender, anchor.epoch);
     }
@@ -961,7 +949,7 @@ impl Endpoint {
             Ok(rtk_codec::to_vec(&Anchor {
                 epoch,
                 digest,
-                    missed: None,
+                    missed: missed::Missed::default(),
             })?)
         })
         .await

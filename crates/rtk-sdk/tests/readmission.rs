@@ -918,53 +918,16 @@ async fn a_device_removed_since_its_backup_can_give_the_space_up() {
     }
 }
 
-/// What `member` holds at `seq` of `space`, as a host delivers it that keeps the content back.
-fn without_content(member: &Member, space: SpaceId, seq: Seq) -> rtk_proto::Deliver {
-    // The record as the endpoint stores it. It is read only whole.
-    #[derive(serde::Serialize, serde::Deserialize)]
-    struct Held {
-        annotation: rtk_proto::SignedAnnotation,
-        header: rtk_proto::SignedHeader,
-        #[serde(with = "serde_bytes")]
-        mls: Vec<u8>,
-        sender: rtk_types::PrincipalId,
-        sender_certificate: Option<rtk_proto::DeviceCertificate>,
-        status: Status,
-        received_at: Timestamp,
-        superseded_by: Option<Seq>,
-        refused_at: Option<u8>,
-    }
-    #[derive(serde::Serialize, serde::Deserialize)]
-    enum Status {
-        Validated,
-        Denied(Outcome),
-        Own,
-    }
-    let key = [space.as_bytes().as_slice(), &seq.0.to_be_bytes()].concat();
-    let held = "SELECT value FROM sdk_records WHERE kind = 'message' AND key = ?1";
-    let bytes: Vec<u8> = rusqlite::Connection::open(&member.db)
-        .unwrap()
-        .query_row(held, [key], |row| row.get(0))
-        .unwrap();
-    let held: Held = rtk_codec::from_slice(&bytes).unwrap();
-    rtk_proto::Deliver {
-        annotation: held.annotation,
-        header: held.header,
-        mls: Vec::new(),
-    }
-}
-
-/// Bob never got a change of Carol's rights and nobody joins or leaves. His device finds out by itself
-/// that the members hold something else, stops, and asks the broker who may let it in again. It comes
-/// back with the change, is confirmed, and takes part as before. Nothing of that holds up the other
-/// space it is in.
+/// A change of Carol's rights is missing when a membership commit overtakes it.
+/// Bob rejoins with fresh state. The other space remains usable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_device_that_missed_a_change_for_good_comes_back_by_itself() {
     let world = Deployment::start().await;
     let alice = member(&world, 7201).await;
     let bob = member(&world, 7202).await;
     let carol = member(&world, 7203).await;
-    for (one, other) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
+    let dave = member(&world, 7204).await;
+    for (one, other) in [(&alice, &bob), (&alice, &carol), (&bob, &carol), (&alice, &dave), (&bob, &dave), (&carol, &dave)] {
         introduce(one, other).await;
     }
     let a = world.client(&alice).await;
@@ -990,13 +953,29 @@ async fn a_device_that_missed_a_change_for_good_comes_back_by_itself() {
         .endpoint
         .publish_authority(group, carol.principal, rules);
     let changed = a.wait_accepted(changed.await.unwrap(), WAIT).await.unwrap();
-    let withheld = without_content(&alice, group, changed);
-    bob.endpoint.process_delivery(withheld).await.unwrap();
+    let bundles = alice.endpoint.export_bundle_with_options(group, before, 1 << 20, 100, false).await.unwrap();
+    for bytes in bundles {
+        let bundle = rtk_proto::UnverifiedBundle::decode(&bytes).unwrap().verify(&alice.endpoint.device_key()).unwrap();
+        for item in bundle.into_items() {
+            if let rtk_proto::BundleItem::Sequenced(mut delivery) = item {
+                if delivery.annotation.statement.seq == changed {
+                    delivery.mls.clear();
+                }
+                bob.endpoint.process_delivery(delivery).await.unwrap();
+            }
+        }
+    }
     let info = bob.endpoint.space_info(group).await.unwrap();
     assert_eq!(info.cursor, changed, "nothing else was sequenced meanwhile");
     assert!(info.agents_held);
 
+    let d = world.client(&dave).await;
+    world.join(&alice, &a, &dave, group).await;
+    let epoch = alice.endpoint.space_info(group).await.unwrap().epoch;
     let b = resumed(&world, &bob).await;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(group).await.unwrap().epoch >= epoch
+    }).await;
     tokio::time::timeout(WAIT * 3, async {
         while state(&bob, group).await != SpaceState::Contradicted {
             bob.endpoint.request_state_confirmations().await.unwrap();
@@ -1026,7 +1005,7 @@ async fn a_device_that_missed_a_change_for_good_comes_back_by_itself() {
     for member in [&alice, &carol] {
         assert_eq!(state(member, group).await, SpaceState::Active);
     }
-    for client in [a, b, c] {
+    for client in [a, b, c, d] {
         close_broker_client(client).await;
     }
 }

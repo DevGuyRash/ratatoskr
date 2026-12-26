@@ -4421,6 +4421,8 @@ struct Staged {
     until: Timestamp,
 }
 fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Staged> {
+    // Both ordinary and link admissions hand over this device’s state.
+    crate::missed::require_no_hole(ctx.tx, offer.invitation.statement.space)?;
     // Admitting a device is never done on stale authority (§5.1).
     facts::require_fresh_in(ctx, offer.invitation.statement.space)?;
     // Nor while this principal's recovery window withholds `invite` and `admit` (§4.6).
@@ -4649,7 +4651,6 @@ pub(crate) fn link_grant(
         &staged.introduced,
     )?;
     crate::state_control::require_room(ctx, staged.record.space)?;
-    crate::missed::require_no_hole(ctx.tx, staged.record.space)?;
     let policy = admission_policy(&staged.record, &members, ctx.now);
     check_admission(
         ctx.tx,

@@ -761,16 +761,6 @@ pub(crate) fn receive_rejoin_notice(
 }
 
 impl Endpoint {
-    /// Whether `device` still holds a leaf in this endpoint's view of `space`.
-    async fn holds_leaf(&self, space: SpaceId, device: rtk_types::DeviceId) -> Result<bool> {
-        self.run(move |ctx| {
-            Ok(space::roster(ctx, space)?
-                .iter()
-                .any(|member| member.device == device))
-        })
-        .await
-    }
-
     /// Drive safe rejoin (§4.6 steps 4–5) on the side of a restored device, or of one that missed a
     /// change of a space for good and stopped there: ask a member that may to
     /// readmit it to each rejoining space with a fresh leaf through the broker's admission handoff,

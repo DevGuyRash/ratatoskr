@@ -119,25 +119,34 @@ pub(crate) fn apply(
         tracing::info!(target: "rtk_sdk", "ignored an andon from a principal without the right");
         return Ok(());
     }
+    let mut kept = kept(tx, record.space)?;
     let (scope, andon) = if name == LEGACY_ANDON_CONTROL {
-        rtk_codec::from_slice::<(AndonScope, Andon)>(body)?
+        let (scope, andon) = rtk_codec::from_slice::<(AndonScope, Andon)>(body)?;
+        kept.remove(&scope);
+        (scope, andon)
     } else {
         let (scope, control, raised): (AndonScope, AndonControl, bool) =
             rtk_codec::from_slice(body)?;
         let mut andon: Andon = tx
             .get(kind::ANDON, &key(record.space, scope))?
             .unwrap_or_default();
+        // A change to one control says nothing about the other (§14.5).
+        let known = kept.entry(scope).or_default();
         match control {
-            AndonControl::PauseDispatch => andon.pause_dispatch = raised,
-            AndonControl::StopExecution => andon.stop_execution = raised,
+            AndonControl::PauseDispatch => {
+                andon.pause_dispatch = raised;
+                known.pause_dispatch = false;
+            }
+            AndonControl::StopExecution => {
+                andon.stop_execution = raised;
+                known.stop_execution = false;
+            }
         }
+        if !known.engaged() { kept.remove(&scope); }
         (scope, andon)
     };
     // Read in the log, a stop or its end is no longer one member's word.
-    let mut kept = kept(tx, record.space)?;
-    if kept.remove(&scope).is_some() {
-        keep(tx, record.space, &kept)?;
-    }
+    keep(tx, record.space, &kept)?;
     let key = key(record.space, scope);
     // Only a member's work can be stopped: one for anybody else would stay in the state for good.
     if let AndonScope::Principal(principal) = scope
@@ -188,6 +197,17 @@ pub(crate) fn keep(
 }
 fn kept(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeMap<AndonScope, Andon>> {
     Ok(tx.get(KEPT, space.as_bytes())?.unwrap_or_default())
+}
+
+/// Include stops retained through an earlier, still unconfirmed return.
+pub(crate) fn known(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeMap<AndonScope, Andon>> {
+    let mut stops = held(tx, space)?;
+    for (scope, stop) in kept(tx, space)? {
+        let known = stops.entry(scope).or_default();
+        known.pause_dispatch |= stop.pause_dispatch;
+        known.stop_execution |= stop.stop_execution;
+    }
+    Ok(stops)
 }
 
 /// The andon on what this device itself starts or carries out in `space`: the one in force for its

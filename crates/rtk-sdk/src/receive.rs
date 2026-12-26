@@ -361,6 +361,10 @@ fn judge_item(
     sender: &DeviceCertificate,
     boundary: Boundary,
 ) -> std::result::Result<Judged, Rejection> {
+    if crate::state_control::takes_away(&opened.body().payload)
+        && opened.header().statement.op_class != OpClass::Control {
+        return Err(Rejection::Step(3, Outcome::HeaderMismatch));
+    }
     // A control of the space's own state is judged where it is applied, by the control and the
     // sequence alone. What the steps below read of this endpoint's own history, identity facts,
     // delegations or consents differs between members, and must not decide it.
@@ -2728,10 +2732,10 @@ pub(crate) fn open_copy(
     ctx: &mut Ctx<'_>,
     annotation: &SignedAnnotation,
     header: &SignedHeader,
-    body: &[u8],
+    body: Vec<u8>,
 ) -> Result<HeldCopy> {
     let statement = &header.statement;
-    let plaintext = as_sent(statement, body).ok_or(Outcome::HeaderMismatch)?;
+    let plaintext = Zeroizing::new(body);
     // The key its leaf holds, or one it held before, also of a member that left since.
     let mut signers = space::roster(ctx, statement.space)?;
     if let Some(principal) = facts::principal_of(ctx.tx, statement.sender_device)?
@@ -2805,6 +2809,7 @@ pub(crate) fn burn_copy_only(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<
             .tx
             .get_secret(kind::MESSAGE, &key)?
             .and_then(|plaintext| SealedBody::from_plaintext(&plaintext).ok());
+        if let Some(body) = &body { crate::missed::burned(ctx.tx, space, seq, body)?; }
         let original = record.clone();
         record.status = MessageStatus::Burned;
         record.mls.clear();

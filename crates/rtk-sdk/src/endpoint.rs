@@ -581,6 +581,7 @@ impl Endpoint {
                         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
                     let keys = DeviceKeys::load(keystore.as_ref(), &local.seed)?;
                     let startup = rejoin::startup(tx, keystore.as_ref(), &trust, now)?;
+                    crate::missed::upgrade(tx, now)?;
                     Ok((keys, local.device, startup))
                 })?;
                 Ok((db, keys, device, startup))
