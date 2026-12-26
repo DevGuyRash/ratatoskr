@@ -209,10 +209,12 @@ pub(crate) fn known(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeMap<AndonScope, 
 }
 
 /// Whether this device may be behind in `space`: it went on without what may have been a stop or have
-/// taken a right, or was let in again because of that and nobody else confirmed the state yet.
-fn in_doubt(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+/// taken a right, or was let in again because of that and nobody else confirmed the state yet, or
+/// members lack a control that whoever let it in did not mention.
+pub(crate) fn in_doubt(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
     Ok(crate::missed::hole(ctx.tx, space)?.is_some()
-        || crate::newcomer::returned_unconfirmed(ctx, space)?)
+        || crate::newcomer::returned_unconfirmed(ctx, space)?
+        || crate::newcomer::doubted(ctx, space)?)
 }
 /// The andon on what this device itself starts or carries out in `space`: the one in force for its
 /// principal with the stops it keeps to, and both controls while the device may be behind. It says

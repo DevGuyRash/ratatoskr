@@ -2127,6 +2127,7 @@ fn author_consent_at(
         &record,
         author,
         held.header.statement.thread,
+        !within_space,
     )?;
     let mut projections = rtk_policy::ProjectionStore::default();
     if let Some(projection) = ctx
@@ -2186,6 +2187,7 @@ pub(crate) fn quote_consent(
         &record,
         author,
         held.header.statement.thread,
+        false,
     )?;
     if let Some(projection) = ctx.tx.get::<rtk_policy::ConsentProjection>(
         CONSENT,

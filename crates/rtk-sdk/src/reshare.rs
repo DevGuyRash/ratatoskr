@@ -138,7 +138,7 @@ fn author_allows(
         return Err(Outcome::DeclinedByRecipientPolicy.into());
     }
     let record = space::load(ctx.tx, header.space)?;
-    crate::governance::derivative_narrowing_gate(ctx, &record, sender, header.thread)?;
+    crate::governance::derivative_narrowing_gate(ctx, &record, sender, header.thread, false)?;
     // A tightening stands however old it is. Without one the author's default applies.
     let published = crate::derivation::projection(ctx.tx, header.space, sender)?
         .map_or(DerivativeValue::WithinSpace, |projection| projection.value);

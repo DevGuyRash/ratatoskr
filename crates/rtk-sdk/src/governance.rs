@@ -2269,11 +2269,14 @@ pub(crate) fn consent_said(
     let newest = before.map_or(at.seq, |before| before.max(at.seq));
     ctx.tx.put(CONSENT_SAID, &key, &newest)
 }
+/// Whether the narrowing `author` published allows a copy of a message in `thread`, which `leaves` the
+/// space or stays in it.
 pub(crate) fn derivative_narrowing_gate(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     author: PrincipalId,
     thread: rtk_types::ThreadId,
+    leaves: bool,
 ) -> Result<()> {
     // The author may have narrowed it, and this device never read that. A later statement of theirs
     // says what counts since.
@@ -2281,7 +2284,7 @@ pub(crate) fn derivative_narrowing_gate(
         .tx
         .get(CONSENT_SAID, &rtk_codec::to_vec(&(record.space, author))?)?;
     let said = said.unwrap_or(Seq(0));
-    if crate::missed::may_have_taken_back(ctx.tx, record.space, author, said)? {
+    if crate::missed::may_have_forbidden_copies(ctx.tx, record.space, author, said, leaves)? {
         return Err(Outcome::PolicyInputStale.into());
     }
     if let Some(projection) = ctx.tx.get::<rtk_proto::Signed<ConsentManifest>>(

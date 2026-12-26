@@ -833,6 +833,7 @@ fn source_consent(
         &record,
         author,
         held.header.statement.thread,
+        true,
     )?;
     if ctx
         .tx

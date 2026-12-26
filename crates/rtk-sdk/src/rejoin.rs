@@ -1081,16 +1081,12 @@ impl Endpoint {
         };
         // Every step moves the phase forward, or ends this pass: at most two steps.
         loop {
-            if self.now() >= expiry {
-                // The device's consent lapsed: it asks again with a fresh one.
-                return self
-                    .run_changed(move |ctx| ctx.tx.delete(READMIT, &key))
-                    .await;
-            }
             match readmission.phase.clone() {
-                // A device that was removed meanwhile, or has to leave, is no member to readmit.
+                // Its consent lapsed: it asks again with a fresh one. Or it was removed meanwhile, or
+                // has to leave, and is no member to readmit.
                 ReadmitPhase::Commit
-                    if !self.run(move |ctx| may_return(ctx, space, device)).await? =>
+                    if self.now() >= expiry
+                        || !self.run(move |ctx| may_return(ctx, space, device)).await? =>
                 {
                     return self
                         .run_changed(move |ctx| ctx.tx.delete(READMIT, &key))
@@ -1129,8 +1125,10 @@ impl Endpoint {
                             return self.defer(&key, readmission, error).await;
                         }
                     }
+                    // The commit replaced the device's leaf. Its Welcome is owed to it from then on,
+                    // whether or not the consent still stands.
                     let welcome = self.welcome(pending).await?;
-                    client
+                    let handed = client
                         .join_request(
                             space,
                             readmission.request,
@@ -1139,7 +1137,14 @@ impl Endpoint {
                             Some(readmission.requester),
                             COMMIT_WAIT,
                         )
-                        .await?;
+                        .await;
+                    match handed {
+                        // The broker keeps a request some time past its end, and refuses for good then.
+                        Err(error) if self.now() >= expiry && settled(&error) => {
+                            tracing::warn!(target: "rtk_sdk", %space, outcome = %error.outcome(), "a readmitted device never took its Welcome");
+                        }
+                        handed => drop(handed?),
+                    }
                     return self
                         .run_changed(move |ctx| ctx.tx.delete(READMIT, &key))
                         .await;

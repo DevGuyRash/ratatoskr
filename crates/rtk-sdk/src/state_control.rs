@@ -103,8 +103,13 @@ pub(crate) fn takes_away(payload: &Payload) -> bool {
         .contains(&name.as_str())
         || is_call_control(name) && call_takes_away(body)
 }
+/// Whether whoever never read `payload` may be behind the members: it is of the space's state, or takes
+/// something away. Members hand each other copies of nothing else.
+pub(crate) fn leaves_behind(payload: &Payload) -> bool {
+    of(payload).is_some() || takes_away(payload)
+}
 /// Whether the state control `name` says only who confirms whose admission. No other one is judged by
-/// that, so one that is read late counts wherever it is read.
+/// that, and it is not judged again ([`crate::missed`]).
 pub(crate) fn stands_alone(name: &str) -> bool {
     [
         crate::newcomer::ANCHOR_CONTROL,
