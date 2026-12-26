@@ -169,6 +169,36 @@ async fn installed_quorum_controls_a_real_use() {
     fixture.stop().await;
 }
 
+/// PRD §7.11, A3. The installed set authorizes a commit that never reaches the custodian's store,
+/// as in a crash, a full disk or a refused database write. The custodian still stands on the head
+/// before it, and has to be able to go on from there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_authorized_commit_that_was_never_written_does_not_lock_the_custodian() {
+    let deployment = Deployment::new().await;
+    let bin = &deployment.bin;
+    let state = tempfile::tempdir().unwrap();
+    let (mut parties, plan) = deployment.plan("first", 0);
+    let init = run(bin, state.path(), "verifier-init", &plan, "").unwrap();
+    deployment.install(&mut parties, &plan, &Value::Null, &init["custodian"]);
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::with_verifiers(state, &canary).await;
+    let (handle, proposal) = fixture.import(&canary).await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    assert!(ran(&use_once(&fixture, handle).await));
+    fixture
+        .restart(Some("custodian.commit.after_v_authorization=error"))
+        .await;
+    assert!(!ran(&use_once(&fixture, handle).await));
+    assert_eq!(fixture.api.authorized(), 1);
+    // Every verifier is up and nothing is wrong with the store any more.
+    fixture.restart(None).await;
+    let used = use_once(&fixture, handle).await;
+    assert!(ran(&used), "{used}");
+    assert_eq!(fixture.api.authorized(), 2);
+    fixture.stop().await;
+}
+
 fn witnesses(deployment: &Deployment, state: &Path, plan: &mut Value) -> Vec<Party> {
     use rtkd_core::roles::{WitnessLogRegistration, configure_witness};
     let origin = "custody.example/transition";
