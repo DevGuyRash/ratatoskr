@@ -23,6 +23,9 @@ pub struct TrustChange {
     pub previous: ReleaseTrust,
     pub next: ReleaseTrust,
     pub signatures: Vec<ReleaseSignature>,
+    /// Independently threshold-signed reviews for the records newly admitted by this step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviews: Vec<crate::CuratedPoolMember>,
     /// Its place in the log of `next`, under a head that witnesses of `previous` co-signed.
     pub log_index: u64,
     #[serde(with = "serde_bytes")]
@@ -66,6 +69,43 @@ impl TrustChange {
         signers.verify(RELEASE_TRUST_CHANGE, &(previous, next), signatures)
     }
 
+    /// §25 A2. Before listing, a newcomer must already have co-signed the release line
+    /// in force. A replacement log may not even exist during that qualifying period.
+    /// Retain only exact records, since a name alone does not identify a key or operator.
+    pub fn verify_new_witnesses(
+        previous: &ReleaseTrust,
+        next: &ReleaseTrust,
+        reviews: &[crate::CuratedPoolMember],
+        signers: &ReleaseSignerSet,
+        at: Timestamp,
+    ) -> Result<(), KtError> {
+        next.witnesses.validate_pins()?;
+        let incoming = next
+            .witnesses
+            .witnesses
+            .iter()
+            .filter(|record| !previous.witnesses.witnesses.contains(record));
+        if incoming.clone().count() != reviews.len()
+            || next
+                .witnesses
+                .witnesses
+                .iter()
+                .any(|w| w.public_key.to_bytes() == next.log_key.to_bytes())
+        {
+            return Err(KtError::WitnessListInvalid);
+        }
+        if reviews.is_empty() {
+            return Ok(());
+        }
+        let pool = crate::WitnessPool::new(
+            reviews.to_vec(),
+            signers.clone(),
+            &previous.origin,
+            previous.log_key.clone(),
+        )?;
+        pool.require_eligible(incoming, at)
+    }
+
     /// Check the whole change. The co-signatures may be old, because an installation can come back
     /// after any time: they only have to be of one time, and not of the future. How recent the
     /// next log's head is, the release that follows has to show.
@@ -106,7 +146,9 @@ impl TrustChange {
                     &next.log_key,
                 )?
             {
-                return Ok(());
+                // A late installation must judge eligibility when the old quorum
+                // witnessed the change, even if later evidence is valid today.
+                return Self::verify_new_witnesses(previous, next, &self.reviews, signers, at);
             }
         }
         Err(KtError::ReleaseNotLogged)
