@@ -215,7 +215,7 @@ pub(crate) enum Command {
     Policy {
         caller: Caller,
         change: PolicyChange,
-        retention: Option<rtk_types::RetentionClass>,
+        retention: Option<(rtk_types::RetentionClass, Option<Seq>)>,
         reply: oneshot::Sender<BrokerResult<AuthorityAck>>,
     },
     Burn {
@@ -620,9 +620,14 @@ pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> Bro
         restored.next_seq = restored.next_seq.max(current.next_seq);
         restored.epoch = restored.epoch.max(current.epoch);
         restored.roster_version = restored.roster_version.max(current.roster_version);
+        restored.pending_floor = match restored.policy_generation.cmp(&current.policy_generation) {
+            std::cmp::Ordering::Less => current.pending_floor,
+            std::cmp::Ordering::Equal => restored.pending_floor.max(current.pending_floor),
+            std::cmp::Ordering::Greater => restored.pending_floor,
+        };
         restored.policy_generation = restored.policy_generation.max(current.policy_generation);
         restored.noticed_through = restored.noticed_through.max(current.noticed_through);
-        restored.pending_floor = restored.pending_floor.max(current.pending_floor);
+
         restored.last_at = restored.last_at.max(current.last_at);
         restored.wake_seq = current.wake_seq;
         let latest = |changes: &AuthorityChanges| changes.last.0;
@@ -1601,7 +1606,10 @@ where
                     .map(|_| crate::retention_policy::Current {
                         space: self.space,
                         policy: self.policy.clone(),
-                        retention: self.retention_policy.map(|(_, class)| class),
+                        retention: self
+                            .retention_policy
+                            .filter(|_| self.state.pending_floor.is_none())
+                            .map(|(_, class)| class),
                     });
                 let _ = reply.send(current);
             }
@@ -2573,13 +2581,9 @@ where
         advance_sender(&mut txn, state.next_seq, &message.header).await?;
         let mut next = state;
         if let Some(StateChange::RaiseRetentionFloor(floor)) = header.claimed_state_change {
-            let prior = state.pending_floor.filter(|(generation, _)| {
-                self.retention_policy
-                    .is_none_or(|(published, _)| published <= *generation)
-            });
             next.pending_floor = Some((
-                header.policy_generation,
-                prior.map_or(floor, |(_, old)| old.max(floor)),
+                acceptance.seq,
+                state.pending_floor.map_or(floor, |(_, old)| old.max(floor)),
             ));
         }
         let record = LogRecord::Message(MessageRecord {
@@ -5036,7 +5040,7 @@ where
         &mut self,
         caller: Caller,
         change: PolicyChange,
-        retention: Option<rtk_types::RetentionClass>,
+        retention: Option<(rtk_types::RetentionClass, Option<Seq>)>,
     ) -> BrokerResult<AuthorityAck> {
         self.change_policy_authorized(caller, change, None, retention)
             .await
@@ -5049,7 +5053,7 @@ where
             rtk_delivery::FloorAction,
             Option<rtk_delivery::FloorControl>,
         )>,
-        retention: Option<rtk_types::RetentionClass>,
+        retention: Option<(rtk_types::RetentionClass, Option<Seq>)>,
     ) -> BrokerResult<AuthorityAck> {
         self.member_write(&caller).await?;
         self.require_open()?;
@@ -5068,6 +5072,14 @@ where
         // Retention comes with every published policy; only an administrator's sets it.
         let retention =
             retention.filter(|_| holds(&current.rights_at(caller.principal, now), rights::ADMIN));
+        let pending = self.state.pending_floor;
+        if let (Some((class, through)), Some((position, floor))) = (retention, pending)
+            && class.floor() < floor
+            && through.is_none_or(|seen| seen < position || seen >= self.state.next_seq)
+        {
+            return Err(BrokerError::refused(Outcome::PolicyInputStale));
+        }
+        let retention = retention.map(|(class, _)| class);
         if policy.card.is_some()
             && (current.visibility != policy.visibility || policy.card != current.card)
         {
@@ -5120,6 +5132,23 @@ where
                         if generation != Some(expected) {
                             return Err(rtk_store::StoreError::Refused(Outcome::PolicyInputStale));
                         }
+                        if retention.is_some() {
+                            let state = rtk_store::ApplyTxn::get_sequenced(
+                                tx,
+                                StateTable::Registers,
+                                space_state_key(),
+                            )
+                            .await?
+                            .as_deref()
+                            .map(rtk_codec::from_slice::<SpaceState>)
+                            .transpose()
+                            .map_err(crate::journal::store_invalid)?;
+                            if state.and_then(|state| state.pending_floor) != pending {
+                                return Err(rtk_store::StoreError::Refused(
+                                    Outcome::PolicyInputStale,
+                                ));
+                            }
+                        }
                         crate::budget::validate_slices(tx, &budget_slices).await
                     })
                 },
@@ -5130,6 +5159,7 @@ where
             self.floor = floor;
         }
         if let Some(retention) = retention {
+            self.state.pending_floor = None;
             self.retention_policy = Some((self.policy.generation, retention));
             // apply_authority durably schedules the same event-aware scan.
             self.retention_next = Some(Timestamp::UNIX_EPOCH);

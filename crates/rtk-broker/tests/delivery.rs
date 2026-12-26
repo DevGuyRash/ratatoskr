@@ -2452,6 +2452,7 @@ async fn hold_before_automatic_expiry(env: Env) {
         rtk_types::RetentionClass::new(DurationMs::from_secs(10), Some(DurationMs::from_secs(10)))
             .unwrap();
     let change = rtk_broker::retention_policy::Change {
+        through: None,
         policy: rtk_broker::wire::PolicyChange { space, policy },
         retention: hold,
     };
@@ -3170,6 +3171,7 @@ async fn retention_restart(pre_schedule: bool) {
     let mut policy = rtk_broker::SpacePolicy::new_private(id.principal);
     policy.generation = rtk_types::Generation(2);
     let change = rtk_broker::retention_policy::Change {
+        through: None,
         policy: rtk_broker::wire::PolicyChange { space, policy },
         retention: rtk_types::RetentionClass::new(
             DurationMs::ZERO,

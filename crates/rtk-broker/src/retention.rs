@@ -198,7 +198,7 @@ where
 pub(super) fn retention_envelope(
     header: &rtk_proto::PublicHeader,
     policy: Option<(Generation, rtk_types::RetentionClass)>,
-    pending: Option<(Generation, DurationMs)>,
+    pending: Option<(Seq, DurationMs)>,
 ) -> BrokerResult<Envelope> {
     let mut envelope = match policy {
         Some((generation, retention)) => Envelope {
@@ -211,11 +211,8 @@ pub(super) fn retention_envelope(
             generation: header.policy_generation,
         },
     };
-    // A role or listing change can advance the broker generation without
-    // publishing an envelope. Only a newer retention publication lifts this fence.
-    if let Some((generation, floor)) = pending
-        && policy.is_none_or(|(published, _)| published <= generation)
-    {
+    // A role or listing publication leaves the ordered floor in force.
+    if let Some((_, floor)) = pending {
         let hold = rtk_types::RetentionClass::new(floor, None)
             .ok_or(BrokerError::refused(Outcome::Malformed))?;
         envelope.retention = rtk_retention::policy::live_retention(hold, envelope.retention)

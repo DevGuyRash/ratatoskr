@@ -592,6 +592,7 @@ async fn hold(env: Env) {
     );
     policy.generation = Generation(3);
     let change = rtk_broker::retention_policy::Change {
+        through: None,
         policy: PolicyChange { space, policy },
         retention: rtk_types::RetentionClass::new(DurationMs::from_secs(60), None).unwrap(),
     };
@@ -699,10 +700,27 @@ async fn resume_request(env: Env) {
     let mut policy = rtk_broker::SpacePolicy::new_private(id.principal);
     policy.generation = Generation(2);
     let change = rtk_broker::retention_policy::Change {
+        through: Some(sequenced(&end).0.seq),
         policy: PolicyChange { space, policy },
         retention: rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(2)))
             .unwrap(),
     };
+    // A concurrent publisher had read the earlier request, not the hold.
+    let stale = rtk_broker::retention_policy::Change {
+        through: Some(target.seq),
+        ..change.clone()
+    };
+    let frame = owner.corr_frame(Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "retention.policy".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&Signed::sign(stale, &id.key).unwrap()).unwrap(),
+    });
+    assert_eq!(
+        refused(&owner.call_frame(frame).await),
+        Outcome::PolicyInputStale
+    );
+    assert_eq!(burned(&mut owner, &broker.key, target).await, None);
     let frame = owner.corr_frame(Frame {
         cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
         op: "retention.policy".into(),

@@ -2602,7 +2602,7 @@ where
             let ack = ask_session(session, retry, space, |reply| Command::Policy {
                 caller,
                 change: change.policy,
-                retention: Some(change.retention),
+                retention: Some((change.retention, change.through)),
                 reply,
             })
             .await?;

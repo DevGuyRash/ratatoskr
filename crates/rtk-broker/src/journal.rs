@@ -1511,9 +1511,9 @@ pub(crate) struct SpaceState {
     /// ([`Self::stamp`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) last_at: Option<Timestamp>,
-    /// Higher floor ordered by a signed control, until its envelope is published (§8.3).
+    /// Latest signed raise position and the highest unpublished floor (§8.3).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) pending_floor: Option<(rtk_types::Generation, rtk_types::DurationMs)>,
+    pub(crate) pending_floor: Option<(rtk_types::Seq, rtk_types::DurationMs)>,
 }
 
 impl SpaceState {
@@ -1548,7 +1548,7 @@ impl<'de> Deserialize<'de> for SpaceState {
             wake_seq: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
             #[serde(default)]
             pending_floor:
-                crate::wire::compat::Newer<Option<(rtk_types::Generation, rtk_types::DurationMs)>>,
+                crate::wire::compat::Newer<Option<(rtk_types::Seq, rtk_types::DurationMs)>>,
         }
         let fields: Fields = crate::wire::compat::fields(deserializer)?;
         Ok(Self {
@@ -1799,6 +1799,9 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                     None => SpaceState::default(),
                 };
                 state.policy_generation = *generation;
+                if data.retention.is_some() {
+                    state.pending_floor = None;
+                }
                 crate::posts::policy_applied(tx, before.as_ref(), &policy, state.next_seq).await?;
                 tx.put_sequenced(
                     StateTable::Registers,

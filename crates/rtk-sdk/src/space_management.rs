@@ -967,10 +967,10 @@ impl Endpoint {
                 // The broker fences on its own generation, which a listing or floor change
                 // advances without a sealed policy revision: publish its successor.
                 policy.generation = stored.generation.next().ok_or(Outcome::PolicyDenied)?;
-                Ok(Some((policy, retention, revision)))
+                Ok(Some((policy, retention, revision, record.cursor)))
             })
             .await?;
-        let Some((policy, retention, change)) = prepared else {
+        let Some((policy, retention, change, through)) = prepared else {
             return Ok(());
         };
         let generation = policy.generation;
@@ -983,6 +983,7 @@ impl Endpoint {
                 rtk_broker::retention_policy::Change {
                     policy: rtk_broker::wire::PolicyChange { space, policy },
                     retention,
+                    through: Some(through),
                 },
             )
             .await?;

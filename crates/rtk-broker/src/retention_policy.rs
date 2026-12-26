@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 pub struct Change {
     pub policy: crate::wire::PolicyChange,
     pub retention: rtk_types::RetentionClass,
+    /// The last position the publisher applied when it chose this envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<rtk_types::Seq>,
 }
 impl Statement for Change {
     fn statement_class(&self) -> StatementClass {
@@ -34,8 +37,8 @@ impl rtk_proto::FrameBody for Read {
 
 pub(crate) const READ: &str = "retention.read";
 
-/// The broker's current settings. Before the first envelope publication only
-/// the retention carried with each message applies.
+/// The last fully published settings. A missing retention means the initial
+/// envelope or an ordered floor raise still needs publication.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Current {
     pub space: rtk_types::SpaceId,
