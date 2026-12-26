@@ -486,5 +486,5 @@ pub(super) async fn relay(
         .wait_accepted(outbox, ACCEPTANCE)
         .await
         .map_err(domain)?;
-    crate::api::completed(OperationId::SecretRelay, view(&context.state_dir, &handle)?)
+    crate::api::completed(OperationId::SecretRelay, view(None, &handle)?)
 }

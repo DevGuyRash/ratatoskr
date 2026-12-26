@@ -113,7 +113,9 @@ async fn shared_register(store: Option<StoreConfig>) {
     // recipient whose envelope this custodian actually holds.
     for (local, here, elsewhere) in [(&first, AGENT, 3), (&second, 3, AGENT)] {
         assert_eq!(
-            local.inventory(principal(here), None).await.unwrap()[0].id(),
+            local.inventory(principal(here), None).await.unwrap()[0]
+                .0
+                .id(),
             p.handle
         );
         assert!(
