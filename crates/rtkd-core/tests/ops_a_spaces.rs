@@ -53,11 +53,34 @@ async fn templates_spaces_and_supported_creation_round_trip_and_survive_restart(
         .into_iter()
         .collect()
     );
-    let second = completed(daemon.call::<SpaceCreate>(&solo()).await);
+    let mut edited = solo();
+    let mut expected = rtk_policy::SpaceTemplate::Solo.policy();
+    expected.notify_allowed = false;
+    expected.history_none = true;
+    edited.policy = Some(expected.clone());
+    // The explicit group history wins over the policy field.
+    edited.history_policy = HistoryPolicy::ReShare;
+    expected.history_none = false;
+    let preview = completed(
+        daemon
+            .call::<Preflight>(&PreflightRequest {
+                action: PreflightAction::Space(edited.clone()),
+                cached_only: true,
+            })
+            .await,
+    );
+    assert_eq!(preview.template_policy.as_ref(), Some(&expected));
+    let second = completed(daemon.call::<SpaceCreate>(&edited).await);
+    assert_eq!(second.template_policy, Some(expected));
+    assert_eq!(second.label, preview.label);
     let third = completed(
         daemon
             .call::<TemplateApply>(&TemplateApplyRequest { create: solo() })
             .await,
+    );
+    assert_eq!(
+        third.template_policy,
+        Some(rtk_policy::SpaceTemplate::Solo.policy())
     );
     assert_ne!(up.solo.space, second.space);
     assert_ne!(second.space, third.space);

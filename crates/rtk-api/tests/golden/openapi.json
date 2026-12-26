@@ -32528,6 +32528,17 @@
           "space": {
             "$ref": "#/components/schemas/SpaceId"
           },
+          "template_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TemplatePolicy"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Full applied template policy (§6.15). Older daemons omit it."
+          },
           "verification": {
             "$ref": "#/components/schemas/SpaceVerification"
           }

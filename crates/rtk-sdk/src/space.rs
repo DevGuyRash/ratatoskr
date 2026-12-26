@@ -1474,6 +1474,8 @@ pub struct SpaceInfo {
     pub kind: SpaceKind,
     /// Its template.
     pub template: SpaceTemplate,
+    /// Effective template policy after edits and group history selection (§6.15).
+    pub template_policy: TemplatePolicy,
     /// Its label.
     pub label: ConfidentialityLabel,
     /// Discoverability (Private by default).
@@ -2799,6 +2801,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         space,
         kind: record.policy.kind,
         template: record.policy.template,
+        template_policy: record.policy.policy.clone(),
         label: shown_label,
         discoverability: record.policy.policy.discoverability,
         confidentiality: record.policy.policy.confidentiality,

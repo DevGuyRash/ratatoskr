@@ -344,6 +344,27 @@ pub(crate) fn create_named(
 }
 
 impl Endpoint {
+    /// Plan exactly what creation would apply without materializing a group (§6.15).
+    pub async fn preview_named_space(
+        &self,
+        template: TemplateDocument,
+        kind: SpaceKind,
+        options: CreationOptions,
+    ) -> Result<rtk_policy::TemplatePreview> {
+        self.run(move |ctx| {
+            let planned = plan_named(ctx, template, kind, options)?;
+            let creator = ctx.identity()?.certificate.statement.clone();
+            let earned_label =
+                space::earned_label(ctx, planned.space, &planned.policy, &[creator], 0)?.label;
+            Ok(rtk_policy::TemplatePreview {
+                template: planned.policy.template,
+                policy: planned.policy.policy,
+                earned_label,
+            })
+        })
+        .await
+    }
+
     pub async fn check_space_administration(&self, space: SpaceId) -> Result<()> {
         self.run(move |ctx| require_admin(ctx, &space::load(ctx.tx, space)?))
             .await

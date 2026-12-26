@@ -1510,15 +1510,6 @@ async fn preflight_other(
     if let PreflightAction::Space(create)
     | PreflightAction::Template(TemplateApplyRequest { create }) = &input.action
     {
-        let document = super::space::template_for(&runtime, &create.template)?;
-        let mut document = document;
-        if let Some(policy) = &create.policy {
-            document.policy = policy.clone();
-        }
-        document
-            .policy
-            .set_axes(create.confidentiality, create.discoverability);
-        document.validate().map_err(domain)?;
         if create.profile == CryptoProfile::LongTermConfidential {
             return crate::api::reported(
                 operation,
@@ -1527,9 +1518,15 @@ async fn preflight_other(
                 Some("hybrid HPKE unavailable in this build (PRD §7.2)"),
             );
         }
-        let preview = document.preview();
+        let (document, kind, options) =
+            super::space::creation_plan(&runtime, create.clone()).await?;
+        let preview = endpoint
+            .preview_named_space(document, kind, options)
+            .await
+            .map_err(domain)?;
         let snapshot = rtk_crypto::sha256(
-            &rtk_codec::to_vec(&document).map_err(|_| Error::malformed("template preview"))?,
+            &rtk_codec::to_vec(&(create, &preview))
+                .map_err(|_| Error::malformed("template preview"))?,
         );
         let result = PreflightResult {
             snapshot: PolicySnapshotId(snapshot),

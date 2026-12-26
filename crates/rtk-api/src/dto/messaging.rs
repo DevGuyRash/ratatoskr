@@ -52,6 +52,10 @@ pub enum VerifiedWithinPolicy {
 /// Current visible space and its earned label.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpaceView {
+    /// Full applied template policy (§6.15). Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]
+    pub template_policy: Option<rtk_policy::TemplatePolicy>,
     /// Current claim followed by declared destinations, immutable history and exported objects.
     #[serde(default)]
     pub label_text: String,
