@@ -1891,3 +1891,71 @@ async fn a_start_given_up_on_rings_nowhere_later() {
     assert!(!t.contradicted(&t.a).await);
     t.close().await;
 }
+
+#[tokio::test]
+async fn external_forwarding_requires_a_durable_disclosure_before_connection() {
+    let t = Team::new().await;
+    let operator: rtk_types::OperatingParty = "outside relay".parse().unwrap();
+    let mut start = start_command();
+    let CallCommand::Start {
+        id, forwarded_by, ..
+    } = &mut start
+    else {
+        unreachable!()
+    };
+    *forwarded_by = Some(operator.clone());
+    let nonce = *id;
+    let endpoint = &t.a.endpoint;
+    let db = rusqlite::Connection::open(&t.a.db).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_forwarding BEFORE INSERT ON exposure_marks
+        BEGIN SELECT RAISE(ABORT, 'ledger unavailable'); END;",
+    )
+    .unwrap();
+    assert!(
+        endpoint
+            .prepare_call_forwarder(t.space, nonce, operator.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        endpoint
+            .call_command(t.space, t.thread, start.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        endpoint
+            .disclosures(t.space, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    db.execute_batch("DROP TRIGGER refuse_forwarding").unwrap();
+
+    endpoint
+        .prepare_call_forwarder(t.space, nonce, operator)
+        .await
+        .unwrap();
+    let before = endpoint.disclosures(t.space, None, 10).await.unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(
+        before[0].intent.statement.path,
+        rtk_proto::DisclosurePath::CallForwarding(nonce.0)
+    );
+    t.command(&t.a, &t.ac, start).await;
+    assert_eq!(
+        endpoint.disclosures(t.space, None, 10).await.unwrap(),
+        before
+    );
+    eventually(&t.b.endpoint, || async {
+        t.b.endpoint
+            .disclosures(t.space, None, 10)
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.intent == before[0].intent)
+    })
+    .await;
+    t.close().await;
+}
