@@ -279,7 +279,7 @@ pub(crate) struct SecretUse<G> {
     pub(crate) gate: Arc<G>,
     uses: Arc<BoundUses>,
     behalf: Option<Arc<crate::delegates::Live>>,
-    rejected: std::sync::Mutex<BTreeMap<SecretHandleId, Rejections>>,
+    rejected: std::sync::Mutex<BTreeMap<(SecretHandleId, rtk_types::Generation), Rejections>>,
 }
 /// Verification uses that found no valid signature, since the space was last told of any. Anyone who
 /// knows a callback's URL can cause one, so the space gets one message of a fixed size for an
@@ -308,6 +308,10 @@ impl Rejections {
 /// What a secret's space is told of the signatures refused under it.
 #[derive(serde::Serialize)]
 struct RejectedUses {
+    #[serde(skip)]
+    readers: std::collections::BTreeSet<rtk_types::PrincipalId>,
+    #[serde(skip)]
+    scope: rtk_custodian::LedgerScope,
     handle: SecretHandleId,
     use_name: String,
     count: u64,
@@ -382,14 +386,23 @@ impl<G: Gate> SecretUse<G> {
             let told = async {
                 let runtime = self.context.endpoint()?;
                 let record = usable(&self.context, uses.handle).await?;
-                crate::ops::secret::queue_rejections(runtime.endpoint(), record.space, &uses).await
+                if uses.scope.principal != runtime.principal() || uses.scope.space != record.space {
+                    return Err(Error::refused(Outcome::PolicyDenied, "use ledger owner"));
+                }
+                crate::ops::secret::queue_rejections(
+                    runtime.endpoint(),
+                    uses.scope.space,
+                    &uses.readers,
+                    &uses,
+                )
+                .await
             };
             if let Err(error) = told.await {
                 // Not told, so still owed, with what was refused meanwhile.
                 self.rejected
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .entry(uses.handle)
+                    .entry((uses.handle, uses.scope.generation))
                     .or_default()
                     .count(uses);
                 result = Err(error);
@@ -399,12 +412,15 @@ impl<G: Gate> SecretUse<G> {
     }
     async fn reject(&self, ledger: Signed<rtk_custodian::UseLedgerEntry>) {
         let entry = ledger.statement;
+        let Some(scope) = entry.scope else { return };
         self.rejected
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(entry.handle)
+            .entry((entry.handle, scope.generation))
             .or_default()
             .count(RejectedUses {
+                scope,
+                readers: entry.readers,
                 handle: entry.handle,
                 use_name: entry.use_name.clone(),
                 count: 1,

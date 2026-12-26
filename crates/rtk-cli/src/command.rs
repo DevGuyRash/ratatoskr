@@ -4400,7 +4400,15 @@ fn apply_ingest_answer(
 ) -> Result<(), SurfaceError> {
     match answer {
         IngestAnswer::Refused(outcome) => {
-            *value = reported(operation, outcome, Some("custodian ingestion"));
+            let message = match outcome {
+                Outcome::BoundViolated {
+                    parameter: rtk_types::Param::QL,
+                } => {
+                    "The value is too weak for the requested q_l or its existing ceiling is lower. Choose a stronger value or lower q_l."
+                }
+                _ => "custodian ingestion",
+            };
+            *value = reported(operation, outcome, Some(message));
         }
         IngestAnswer::Restored { custodian } => {
             let result = value
@@ -5877,6 +5885,15 @@ mod tests {
         .unwrap();
         assert_eq!(value["reply"]["outcome"], "policy-denied");
         assert_eq!(response_exit_code(&value), 3);
+        apply_ingest_answer(
+            OperationId::SecretPut,
+            &mut value,
+            IngestAnswer::Refused(Outcome::BoundViolated {
+                parameter: rtk_types::Param::QL,
+            }),
+        )
+        .unwrap();
+        assert!(value.to_string().contains("too weak"));
     }
 
     #[test]

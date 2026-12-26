@@ -267,6 +267,7 @@ impl Custodian {
                 let entry = txn.record(
                     keys,
                     UseLedgerEntry {
+                        readers: crate::state::ledger_readers(&record.bundle.policy),
                         scope: Some(record.scope(call.caller)),
                         seq: 0,
                         use_class: None,

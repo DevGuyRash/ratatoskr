@@ -679,7 +679,10 @@ async fn prepare_put(
             OperationId::SecretPut,
             Outcome::CeremonyRequired,
             Some(proposal.id),
-            Some("confirm the secret's activation; the custodian then generates its value"),
+            Some(&format!(
+                "Confirm activation to generate the secret. It expires by {} including the space's retention limit.",
+                policy.expires.rfc3339()
+            )),
         );
     }
     drop(_write);
@@ -858,15 +861,28 @@ async fn plan_record(
     {
         tracing::warn!(target: "rtk_service", %reason, "refused a secret with a veiled use");
     }
+    // The message burns at the retention ceiling (§8.5). Its sequencing time
+    // is not known yet, so sign the conservative deadline from proposal time.
+    let ceiling = endpoint
+        .endpoint()
+        .managed_policy(metadata.space)
+        .await
+        .map_err(domain)?
+        .retention_ceiling;
+    let created_at = endpoint.endpoint().now();
     let mut policy = policy_from_input(
         metadata,
         principal,
         recipients,
-        endpoint.endpoint().now(),
+        created_at,
         slot,
         // Whether another host builds the cell is for its custodian to say at the use.
         !local || !matches!(info.t_cell, rtk_custodian::TCellStatus::Unavailable { .. }),
     )?;
+    if let Some(limit) = ceiling {
+        policy.expires = policy.expires.min(created_at.saturating_add(limit));
+        policy.validate(created_at).map_err(domain)?;
+    }
     if !others.is_empty() {
         let client = endpoint.sequencer().await?;
         recipients::admit(&client, metadata.space, &policy, slot.nonce, others).await?;
@@ -971,10 +987,10 @@ async fn plan_record(
         class: rtk_proto::CeremonyClass::SecretActivation,
         principal,
         decision,
-        created_at: endpoint.endpoint().now(),
+        created_at,
         expiry: policy
             .expires
-            .min(endpoint.endpoint().now().saturating_add(proposal_lifetime)),
+            .min(created_at.saturating_add(proposal_lifetime)),
     };
     let record = crate::secret_state::Record {
         space: request.space,
@@ -1782,7 +1798,7 @@ pub fn render_activation(
         ));
     }
     text.push_str("If it is for another of your devices, compare the key with what `rtk custodian get` shows there.\n");
-    text.push_str("The uses below need no further confirmation until then. Revoking the secret ends them sooner.\n");
+    text.push_str("This deadline includes the space's retention ceiling at creation. A burn, revocation or shorter retention policy can end use sooner.\n");
     use std::fmt::Write;
     if shared(&policy) {
         let _ = writeln!(
@@ -2873,45 +2889,66 @@ pub(crate) async fn queue_ledger(
             .map_err(|_| Error::refused(Outcome::Failed, "use ledger queue"))?;
     }
     let body = rtk_codec::to_vec(ledger).map_err(domain)?;
-    queue_record(endpoint, space, "rtk.secret.use-ledger/1", body).await
+    if ledger
+        .statement
+        .scope
+        .is_some_and(|scope| scope.space != space)
+    {
+        return Err(Error::refused(Outcome::PolicyDenied, "use ledger space"));
+    }
+    queue_record(
+        endpoint,
+        space,
+        &ledger.statement.readers,
+        "rtk.secret.use-ledger/1",
+        body,
+    )
+    .await
 }
 /// The same for a summary of uses that judged a signature and refused it.
 #[cfg(all(any(unix, windows), feature = "notify"))]
 pub(crate) async fn queue_rejections(
     endpoint: &rtk_sdk::Endpoint,
     space: rtk_types::SpaceId,
+    readers: &std::collections::BTreeSet<rtk_types::PrincipalId>,
     uses: &impl serde::Serialize,
 ) -> Result<rtk_sdk::OutboxId> {
     let body = rtk_codec::to_vec(uses).map_err(domain)?;
-    queue_record(endpoint, space, "rtk.secret.uses-rejected/1", body).await
+    queue_record(endpoint, space, readers, "rtk.secret.uses-rejected/1", body).await
 }
 async fn queue_record(
     endpoint: &rtk_sdk::Endpoint,
     space: rtk_types::SpaceId,
+    readers: &std::collections::BTreeSet<rtk_types::PrincipalId>,
     name: &str,
     body: Vec<u8>,
 ) -> Result<rtk_sdk::OutboxId> {
+    if readers.is_empty() {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "missing use ledger audience",
+        ));
+    }
     let position = endpoint.space_position(space).await.map_err(domain)?;
-    let intent = rtk_proto::tagged_digest("ratatoskr.secret.use-ledger-post", &(space, &body))
-        .map_err(domain)?;
+    let intent =
+        rtk_proto::tagged_digest("ratatoskr.secret.use-ledger-post", &(space, readers, &body))
+            .map_err(domain)?;
     let key = rtk_types::RequestId::from_bytes(
         intent[..16]
             .try_into()
             .map_err(|_| Error::malformed("use-ledger post key"))?,
     );
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        position.main_thread,
+        rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+            name: name.into(),
+            body,
+        }),
+    );
+    compose.audience = rtk_proto::Audience::Principals(readers.clone());
     endpoint
-        .send_idempotent(
-            rtk_sdk::Compose::new(
-                space,
-                position.main_thread,
-                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                    name: name.into(),
-                    body,
-                }),
-            ),
-            key,
-            intent,
-        )
+        .send_idempotent(compose, key, intent)
         .await
         .map_err(domain)
 }

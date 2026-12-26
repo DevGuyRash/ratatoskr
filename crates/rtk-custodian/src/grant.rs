@@ -32,6 +32,7 @@ fn verify(
 
 fn grant_entry(
     space: SpaceId,
+    policy: &UsePolicy,
     grant: &ControllerGrant,
     reveal: bool,
     now: Timestamp,
@@ -43,6 +44,7 @@ fn grant_entry(
         }
     };
     Ok(UseLedgerEntry {
+        readers: crate::state::ledger_readers(policy),
         scope: Some(LedgerScope {
             space,
             principal: grant.creator,
@@ -108,7 +110,7 @@ impl Custodian {
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            let entry = grant_entry(space, grant, true, now)?;
+            let entry = grant_entry(space, policy, grant, true, now)?;
             if entries
                 .insert((grant.recipient, grant.use_name.clone()), entry)
                 .is_some()
@@ -204,7 +206,13 @@ impl Custodian {
                 }
                 ControllerGrantKind::Reveal => return Err(Outcome::PolicyDenied.into()),
             };
-            let entry = grant_entry(record.space, grant.grant(), reveal, now)?;
+            let entry = grant_entry(
+                record.space,
+                &record.bundle.policy,
+                grant.grant(),
+                reveal,
+                now,
+            )?;
             txn.put_handle(request.handle, record);
             // Deduplicate only after the fresh passport, policy, authority and
             // grant checks. A prior record confers no permission.
