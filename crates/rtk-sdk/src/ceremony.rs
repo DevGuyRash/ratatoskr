@@ -81,6 +81,8 @@ pub enum TypedDecision {
     /// CER-7c. Appoint a replacement at the verified tip (§18.4).
     Succession {
         previous: rtk_proto::BrokerId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inspected_at: Option<Timestamp>,
         statement: rtk_delivery::SuccessionStatement,
     },
     /// CER-7d: acknowledging an evidence-gap decision.
@@ -573,10 +575,15 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         }
         TypedDecision::Succession {
             previous,
+            inspected_at,
             statement,
         } => {
+            let inspected = match inspected_at {
+                Some(at) => format!("At {} the replacement reported checking the full sequence, both journals, the signed audit record and live sealed attachments. That inspection expires after five minutes. Installation checks the stores again.", at.rfc3339()),
+                None => "This proposal covers the ordering checkpoint only. No signed inspection of the journals, audit records or attachments was supplied.".into(),
+            };
             text.push_str(&format!(
-                "Appoint broker {} to sequence space {} in place of broker {} at generation {}.\nThis device checked every position it received through {} (checkpoint {}). The new server reports a complete sequence, both journals, the signed audit record and sealed attachments. Both people must agree. Once installed, the old server can never take this space back. This vote cannot be changed for this generation.\nAppoint it?\n",
+                "Appoint broker {} to sequence space {} in place of broker {} at generation {}.\nThis device checked every position it received through {} (checkpoint {}). {inspected} Both people must agree. Once installed, the old server can never take this space back. This vote cannot be changed for this generation.\nAppoint it?\n",
                 hex(statement.new_broker.as_bytes()), statement.space, hex(previous.as_bytes()),
                 statement.generation.0, statement.anchor.seq.0, hex(&statement.anchor.hash),
             ));

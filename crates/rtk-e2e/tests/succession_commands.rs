@@ -79,6 +79,7 @@ async fn approve(
     }
     assert!(words.contains(&format!("through {}", offer["through"])));
     assert!(words.contains("both journals"));
+    assert!(words.contains("expires after five minutes"));
     assert!(words.contains("can never take this space back"));
     let (_, code) = words.rsplit_once("Code: ").unwrap();
     let (_, shared) = person

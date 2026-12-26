@@ -13,6 +13,7 @@ use crate::endpoint::Ctx;
 use crate::store::{Tx, kind};
 use crate::{Endpoint, Result, SdkError, TypedDecision, ceremony, receive, sequencer, space};
 
+const INSPECTION_LIFETIME: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(5);
 const INSPECTED: &str = "succession-inspected";
 const VOTE: &str = "succession-vote";
 const OFFER: &str = "succession-review";
@@ -108,10 +109,7 @@ impl Endpoint {
             let inspection = offer.verify(&offer.statement.proposal.successor)?;
             // Do not present an old report as present readiness. A new inspection
             // of an unchanged checkpoint preserves both people's ballots.
-            if !inspection
-                .checked_at
-                .is_fresh(ctx.now, rtk_types::DurationMs::from_mins(5))
-            {
+            if !inspection.checked_at.is_fresh(ctx.now, INSPECTION_LIFETIME) {
                 return Err(Outcome::PolicyStaleSyncRequired.into());
             }
             let proposal = &inspection.proposal;
@@ -215,9 +213,7 @@ impl Endpoint {
             if let Some(report) = &report {
                 let inspection = report.verify(&proposal.successor)?;
                 if inspection.proposal != proposal
-                    || !inspection
-                        .checked_at
-                        .is_fresh(ctx.now, rtk_types::DurationMs::from_mins(5))
+                    || !inspection.checked_at.is_fresh(ctx.now, INSPECTION_LIFETIME)
                 {
                     return Err(Outcome::PolicyStaleSyncRequired.into());
                 }
@@ -225,17 +221,28 @@ impl Endpoint {
             } else {
                 require_ready(ctx, space)?;
             }
+            let inspected_at = report.as_ref().map(|r| r.statement.checked_at);
             let typed = TypedDecision::Succession {
                 previous: proposal.previous,
+                inspected_at,
                 statement: statement.clone(),
             };
-            let window = ctx.operational()?.airlock_window;
+            let window = inspected_at.map_or(INSPECTION_LIFETIME, |at| {
+                at.saturating_add(INSPECTION_LIFETIME)
+                    .saturating_since(ctx.now)
+            });
+            if window == rtk_types::DurationMs::ZERO {
+                return Err(Outcome::PolicyStaleSyncRequired.into());
+            }
             let Some(confirmation) = confirmation else {
                 let (id, _) = ceremony::require_once(ctx, typed, window)?;
                 ctx.tx.put(OFFER, id.as_bytes(), &proposal)?;
                 return Ok(Err(SdkError::CeremonyRequired(id)));
             };
             let id = ceremony::proposal(ctx.principal()?, &typed, ctx.now, ctx.now)?.id;
+            if confirmation.statement.proposal != id {
+                return Err(Outcome::PolicyStaleSyncRequired.into());
+            }
             let pending = ceremony::pending(ctx.tx, id)?
                 .ok_or(SdkError::Outcome(Outcome::CeremonyRequired))?;
             ceremony::complete_own(ctx, &pending, &confirmation, ceremony::Separation::Required)?;

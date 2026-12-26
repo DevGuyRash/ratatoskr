@@ -162,6 +162,8 @@ impl Seat {
         };
         let rendered = e.proposal(id).await.unwrap();
         assert!(rendered.text.contains("Appoint broker"));
+        assert!(rendered.text.contains("ordering checkpoint only"));
+        assert!(!rendered.text.contains("reported checking"));
         let yes = e
             .confirm_proposal(
                 rendered.proposal,
@@ -188,6 +190,7 @@ impl Seat {
 struct World<P, J> {
     env: Env,
     pki: sdk::Pki,
+    clock: sdk::OffClock,
     primary: P,
     authority: J,
     evidence: J,
@@ -208,13 +211,15 @@ impl World<SqlitePrimaryStore, SqliteJournalStore> {
 
 impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> World<P, J> {
     fn with_stores(primary: P, authority: J, evidence: J, env: Env) -> Self {
-        let mut pki = sdk::system_pki();
+        let clock = sdk::OffClock::default();
+        let mut pki = sdk::Pki::new(Arc::new(clock.clone()));
         pki.broker = signer(&env.seed);
         Self {
             primary,
             authority,
             evidence,
             env,
+            clock,
             pki,
         }
     }
@@ -342,6 +347,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     lose_quorum: bool,
 ) {
     let World {
+        clock,
         env,
         pki,
         primary,
@@ -653,6 +659,48 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
             .outcome(),
         Outcome::HeaderMismatch
     );
+    // Verification of one inspection does not extend to a confirmation
+    // after it expired, or to the ordering-only proposal for another server.
+    let other = world.propose(space, THIRD).await.unwrap();
+    let at = pki
+        .now()
+        .checked_sub(rtk_types::DurationMs::from_mins(4))
+        .unwrap();
+    let report = rtk_broker::succession::Offer {
+        checked_at: at,
+        epoch: 1,
+        generations: Default::default(),
+        proposal: other.clone(),
+    };
+    owner
+        .inspect_succession(rtk_proto::Signed::sign(report, &signer(&THIRD)).unwrap())
+        .await
+        .unwrap();
+    let Err(SdkError::CeremonyRequired(review)) = owner.approve_succession(other, None).await
+    else {
+        panic!("review required")
+    };
+    let displayed = owner.proposal(review).await.unwrap();
+    assert!(displayed.text.contains(&at.rfc3339()));
+    let approval = owner
+        .confirm_proposal(
+            displayed.proposal,
+            CeremonyDecision::Confirm,
+            CeremonyChannel::SeparateDevice,
+        )
+        .await
+        .unwrap();
+    clock.set(120_000);
+    assert_eq!(
+        owner
+            .confirm_succession(review, approval)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyStaleSyncRequired
+    );
+    clock.set(0);
+    assert!(owner.succession_vote(space).await.unwrap().is_none());
     let vote = a.vote(&proposal).await;
     let retry = owner
         .approve_succession(proposal.clone(), None)
