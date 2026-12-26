@@ -76,6 +76,7 @@ on_both! {
     remote_receipts_need_one_matching_confirmation => receipt_confirmation;
     a_refused_space_keeps_no_receipt_from_another => receipts_beside_a_refusal;
     journals_a_peer_does_not_send_leave_room_to_look_for_a_space => room_beside_journals;
+    a_real_partner_tells_no_private_space_from_a_missing_one => real_partner;
     the_next_answer_tells_no_private_space_from_a_missing_one => next_answer;
     a_removed_device_goes_on_at_once => removed_goes_on;
     answers_that_wait_for_a_device_are_bounded => answers_bounded;
@@ -1445,6 +1446,37 @@ async fn room_beside_journals(env: Env) {
     alice.close().await;
     drop(fake);
     a.stop().await;
+}
+
+/// A partner holds a miss of its own as well. The home server waits for that, so a private space there
+/// is answered like a missing one (§13.9).
+async fn real_partner(env: Env) {
+    let pair = Pair::new(&env).await;
+    let mut owner = Client::connect(pair.b.addr, &env.ca, &pair.b_org.identity()).await;
+    let mut outsider = Client::connect(pair.a.addr, &env.ca, &env.org.identity()).await;
+    let private = create_space(&mut owner).await;
+    for space in [private, SpaceId::from_bytes(random16())] {
+        let resume = SessionResume {
+            cursors: vec![Cursor {
+                space,
+                after: Seq(0),
+            }],
+        };
+        for request in [
+            Frame::wrap(0, &read(space)).unwrap(),
+            Frame::wrap(0, &JoinCardRead { space }).unwrap(),
+            Frame::wrap(0, &resume).unwrap(),
+        ] {
+            let what = (space == private, request.op.clone());
+            let request = outsider.corr_frame(request);
+            let answer = outsider.call_frame(request).await;
+            assert_eq!(refused(&answer), Outcome::NotFound, "{what:?}");
+        }
+    }
+    owner.close().await;
+    outsider.close().await;
+    pair.a.stop().await;
+    pair.b.stop().await;
 }
 
 /// How soon the server turns to the next request tells no more of a private space than of a missing one,

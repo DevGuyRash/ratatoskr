@@ -2246,6 +2246,13 @@ where
         NOT_FOUND_FLOOR
     };
     let budget = if partners { PEER_FLOOR } else { local_window };
+    // The home server of a proxied device holds the answer for its whole window, and waits one
+    // round for this one. A miss held here for a round would reach it too late to count as one.
+    let local_window = if session.origin.is_some() {
+        NOT_FOUND_FLOOR
+    } else {
+        local_window
+    };
     let result = if let Err(error) = current {
         Err(error)
     } else if shared.journals.mode() == crate::journal::ServingMode::FailClosed && !read {
