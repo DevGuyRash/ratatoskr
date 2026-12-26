@@ -18,6 +18,37 @@ Name the servers after assigning the administrators. Add `--quorum K` to require
 
 Use one vote file for each required administrator. Other members, including an administrator who did not vote, run `rtk space successors SPACE --follow --offer offer.json --vote first.json --vote second.json`, adjusting the number of votes to the threshold. This checks the approved checkpoint and the votes without giving another vote. Members can carry a complete decision after inspection expiry. They still need the same policy, roster and tip through the last position of their stay. The daemon checks the new server's signed installation before following it.
 
+## Bridged conversations
+
+A bridged conversation can change servers when its original server had dedicated storage and the bridge’s home survives independently. This procedure keeps the platform and operator as plaintext recipients. It grants no rights to invite, read, post, change consent or link an account. The platform identity has no MLS device. Opening a native direct conversation remains a separate decision and copies no messages.
+
+### Set up before creation
+
+1. Keep the home service, the bridge’s original private notebook, the introducing attachment and the credential service independently authorized and available. The home server must still supply current identity and authority records. Back up the bridge’s own state separately. A new notebook cannot prove what was already sent. Never attach these stores to the pair server.
+2. Use another standalone broker of the same organization with its own key, WSS address, storage, audit and journals. It will serve only this pair. Provide the organization trust and the verified bootstrap entries for the bridge, the counterpart and the linked voter if there is one. Prepare its successor keys as above. Keep the pair address and TLS trust across appointments. No partnership is needed.
+3. On the bridge and counterpart, and on the represented voter if linked, install the same operator-approved provision with `rtk --state-dir DIR operator write pair-service --from provision.json` and restart. Check with `rtk --state-dir DIR operator show pair-service`. Use the usual operator file envelope with `digest` set to null for first creation and `value` containing the fields below. Compare both broker keys and the named parties independently. This build supports one dedicated pair per endpoint. Other conversations retain their existing routes. The endpoint retains the binding across restarts and refuses reassignment.
+
+| Field | Value |
+| --- | --- |
+| `home` | The public signing key in the existing home provision |
+| `service` | A second `RemoteBrokerProvision` with the pair endpoint, CA, approved addresses, broker key and the same organization anchor |
+| `pair` | The exact `BridgedPair` space kind with `bridge`, `counterpart`, `platform`, `platform_user` (workspace/user) and `linked_principal` (null if unlinked) |
+| `successors` | One to eight distinct broker IDs, excluding the two original services |
+| `enrollment` | For a linked person, the device ID and public verifying key of the enrolled device that confirmed the account link, in a two-element array. Otherwise null |
+
+The file is the operator JSON representation of `rtk_sdk::pair_service::PairService`. The bridge creates the pair through its ordinary platform start request. Its first invitation and the counterpart’s answer, Welcome and confirmation of joining travel through the original attachment. The dedicated service sequences the conversation. The signed creation fixes its eligible list and voting rule. The bridge retains the first invitation and the account ceremony privately. An interrupted creation resumes the same reservation. After an interrupted join, bring both devices back on home so the counterpart can finish confirming through the attachment. Delivery of the Welcome alone cannot establish consent to move.
+
+### After losing the pair server
+
+1. Stop the old pair server. Use `rtk operator succession --config replacement.toml --space SPACE > inspection.json` on the original pair stores. Only members need the inspection file. It contains per-device generation records.
+2. The counterpart runs `rtk space successors SPACE --offer inspection.json`. The bridge operator runs `rtk --json space successors SPACE --offer inspection.json > continuity.json`. The bridge checks the complete history, creator, lock, sealed and published policies, current enrollment, completed join, original account ceremony, live home, carrier and attachment. Its signed report contains the checkpoint and public policy. The bridge never votes.
+3. The counterpart runs `rtk space approve-successor SPACE --offer continuity.json`, confirms separately as described below and saves `rtk --json space successors SPACE > counterpart.json`. This is the only vote for an originally unlinked account.
+4. A linked person with an enrolled device must also agree. Outside the group they use `rtk space approve-successor SPACE --offer counterpart.json`. They verify the counterpart’s vote and the bridge’s report over the same checkpoint, confirm separately and save `rtk --json space successors SPACE > represented.json`. They receive no history, membership or session. A linked member inspects the operator offer and uses the bridge report as the counterpart does.
+5. The bridge operator runs `rtk space successors SPACE --follow --offer inspection.json --vote counterpart.json`, adding `--vote represented.json` when linked. This rechecks home and the original link. Use the same vote files with `rtk operator succession --config replacement.toml` to install. Restart the dedicated server with the replacement configuration. The report expires five minutes after inspection. Refresh it for everyone together if necessary. Another loss requires another eligible key and fresh votes. The previous server’s signed installation receipt must match the represented person’s previous vote.
+6. Check delivery in both directions. The home notebook retains each outgoing request, platform receipt and target for later deletion. A completed request resumes its bookkeeping. An unfinished request follows its original retry rules. Keep an unverified platform effect unknown and check it before sending anything again. A burn requests deletion using the original post ID. The platform cannot guarantee erasure.
+
+An old pair without these creation records, a missing or changed link, unverifiable enrollment, an unclear roster or loss of the only home service stops the procedure before votes. Absence from MLS cannot establish that a linked person has no enrolled devices. This build accepts no claim of zero devices for a previously linked person. If the authority can no longer verify their original confirming device, restore that authority or start a new conversation with fresh consent. A signed report is a recent observation. It cannot detect changes that have not reached the verifier.
+
 ## After loss
 
 1. Keep the former process stopped. On the replacement run `rtk operator succession --config replacement.toml --space SPACE > offer.json`. The operator checks exclusive use, both journals, the complete sequence, the original member devices, signed audit history and every live sealed file. Carry the JSON to the voters outside the failed service.
@@ -48,7 +79,6 @@ Inspection and installation refuse a device already removed or revoked in the su
 - Discarded history, gaps, effects after the last common point and restoration from an older backup need the reconstruction below.
 - Two servers claiming the same space on independent copies need retirement and reconciliation. The shared fence only controls writers using that storage.
 - Changes of voting device and progress after losing a voting device still need separate work.
-- For a bridged pair, check the original creator against the MLS bridge and the two other parties against the linked lock. Absence from the roster cannot prove that the represented person lacks enrolled devices. The bridge needs a separate authorized route to its private notebook for pending posts, receipts and withdrawals. Giving the pair’s replacement that authority would expose unrelated work. This command refuses a bridged move before taking votes.
 - §7.7 and recovery from conflicting histories need a new MLS group. An endpoint holding the contradiction stays stopped.
 
 ## What a candidate can trust
