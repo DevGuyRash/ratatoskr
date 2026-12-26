@@ -471,25 +471,30 @@ async fn export(
         return Err(Error::malformed("bundle spaces"));
     }
     let endpoint = context.endpoint()?;
-    if !input.qr && input.qr_sequence != 0 {
-        return Err(Error::malformed("sequence without QR export"));
-    }
-    let mut files = Vec::new();
-    let mut sequence = input.qr_sequence as usize;
     let after = input.after.unwrap_or(rtk_types::Seq(0));
-    for space in input.spaces {
-        if input.qr {
-            let (count, parts) = endpoint
-                .endpoint()
-                .export_qr_sequence(space, after, input.include_outbox, sequence)
-                .await
-                .map_err(domain)?;
-            let Some(parts) = parts else {
-                sequence -= count;
-                continue;
-            };
-            files = parts;
-        } else {
+    let (files, next_cursor) = if input.qr {
+        let page = endpoint
+            .endpoint()
+            .export_qr_page(input.spaces, after, input.include_outbox, input.cursor)
+            .await
+            .map_err(|error| {
+                if error.outcome() == Outcome::BundleStale {
+                    Error::Explained {
+                        outcome: Outcome::BundleStale,
+                        reason: BundleExportRequest::RESTART_QR.into(),
+                    }
+                } else {
+                    domain(error)
+                }
+            })?;
+        check_export_quota(context, &page.0).await?;
+        page
+    } else {
+        if input.cursor.is_some() {
+            return Err(Error::malformed("cursor without QR export"));
+        }
+        let mut files = Vec::new();
+        for space in input.spaces {
             files.extend(
                 endpoint
                     .endpoint()
@@ -503,33 +508,27 @@ async fn export(
                     .await
                     .map_err(domain)?,
             );
+            check_export_quota(context, &files).await?;
         }
-        // Bound accumulated files across spaces. Dispatch holds TRANSFERS
-        // through preflight, publication and any rollback.
-        quota(
-            context,
-            files.len(),
-            files.iter().map(|file| file.len() as u64).sum(),
-        )
-        .await?;
-        if input.qr {
-            break;
-        }
-    }
-    let mut completed = Vec::new();
+        (files, None)
+    };
+    let mut page = rtk_api::dto::Page {
+        items: Vec::new(),
+        next_cursor,
+    };
     let result = async {
         for bytes in files {
-            completed.push(CompletedTransfer {
+            page.items.push(CompletedTransfer {
                 upload: stage(context, &bytes).await?,
                 size: bytes.len() as u64,
                 complete: true,
             });
         }
-        crate::api::completed(operation, &completed)
+        crate::api::completed(operation, &page)
     }
     .await;
     if result.is_err() {
-        for part in completed {
+        for part in page.items {
             let _ = remove(
                 OperationId::BlobRemove,
                 BlobRequest {
@@ -541,6 +540,16 @@ async fn export(
         }
     }
     result
+}
+
+// Dispatch holds TRANSFERS through preflight, publication and any rollback.
+async fn check_export_quota(context: &DispatchContext, files: &[Vec<u8>]) -> Result<()> {
+    quota(
+        context,
+        files.len(),
+        files.iter().map(|file| file.len() as u64).sum(),
+    )
+    .await
 }
 
 async fn import(

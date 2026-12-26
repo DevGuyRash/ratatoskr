@@ -240,7 +240,7 @@ fn staged_transfers_and_exports_are_bounded_and_path_free() {
     check("bundle.import", json!({"uploads":[id]}));
     check(
         "bundle.export",
-        json!({"spaces":[],"after":null,"include_outbox":false,"qr":false,"qr_sequence":0}),
+        json!({"spaces":[],"after":null,"include_outbox":false,"qr":false,"cursor":null}),
     );
     for length in [0, rtk_api::dto::MAX_BINARY_BYTES + 1] {
         assert!(
@@ -260,13 +260,13 @@ fn bundle_exports_preserve_numbering_and_qr_imports_are_bounded() {
     let export = operation("bundle.export").unwrap();
     check(
         "bundle.export",
-        json!({"spaces":[],"after":null,"include_outbox":false,"qr":true,"qr_sequence":1}),
+        json!({"spaces":[],"after":null,"include_outbox":false,"qr":true,"cursor":"next"}),
     );
-    let response = json!({"operation":export.id,"schema":export.schema_id(),"reply":{"status":"completed","result":[
+    let response = json!({"operation":export.id,"schema":export.schema_id(),"reply":{"status":"completed","result":{"items":[
         {"upload":"01".repeat(16),"size":100,"complete":true},
         {"upload":"02".repeat(16),"size":100,"complete":true},
         {"upload":"03".repeat(16),"size":50,"complete":true}
-    ]}});
+    ],"next_cursor":"next"}}});
     export
         .validate_response(&serde_json::to_vec(&response).unwrap())
         .unwrap();
@@ -631,7 +631,7 @@ fn exports_and_rehearsal_traces_require_completed_transfers() {
             let mut response = corpus[id].clone();
             response["schema"] = json!(spec.schema_id());
             let transfer = if id == "bundle.export" {
-                &mut response["reply"]["result"][0]
+                &mut response["reply"]["result"]["items"][0]
             } else {
                 &mut response["reply"]["result"]["scenarios"][0]["trace"]
             };

@@ -194,20 +194,18 @@ fn stamp(ctx: &Ctx<'_>, space: SpaceId) -> Result<FreshnessStamp> {
     })
 }
 
-fn export(
+fn export_items(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     after: Seq,
-    max_len: usize,
-    max_items: usize,
+    through: Seq,
     include_outbox: bool,
-) -> Result<Vec<Vec<u8>>> {
-    let stamp = stamp(ctx, space)?;
+) -> Result<Vec<BundleItem>> {
     let mut items = crate::contact::bundled_welcomes(ctx, space, after)?;
     let held: Vec<(Vec<u8>, receive::MessageRecord)> =
         ctx.tx.scan(kind::MESSAGE, space.as_bytes())?;
     for (_, message) in held {
-        if message.annotation.statement.seq <= after {
+        if message.annotation.statement.seq <= after || message.annotation.statement.seq > through {
             continue;
         }
         // Refused items travel too (the importer validates every item itself). A burned
@@ -269,8 +267,17 @@ fn export(
             ctx.inner.keys().signing(),
         )?));
     }
+    Ok(items)
+}
+
+fn split(
+    ctx: &Ctx<'_>,
+    items: Vec<BundleItem>,
+    max_len: usize,
+    max_items: usize,
+) -> Result<Vec<Vec<BundleItem>>> {
     let settings = ctx.operational()?;
-    let groups = split_export(
+    let mut groups = split_export(
         items,
         max_len
             .min(MAX_BUNDLE_LEN)
@@ -279,39 +286,206 @@ fn export(
             .min(MAX_BUNDLE_ITEMS)
             .min(usize::try_from(settings.bundle_max_items).unwrap_or(usize::MAX)),
     )?;
-    let count =
-        u32::try_from(groups.len().max(1)).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
-    let mut bundles = Vec::new();
+    // Even an empty space exports a signed manifest.
     if groups.is_empty() {
-        bundles.push(
-            Bundle::seal(
-                ctx.inner.keys().signing(),
-                ctx.inner.device,
-                space,
-                stamp,
-                1,
-                1,
-                Vec::new(),
-            )?
-            .encode()?,
-        );
+        groups.push(Vec::new());
     }
-    for (index, group) in groups.into_iter().enumerate() {
-        let number = u32::try_from(index + 1).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
-        bundles.push(
-            Bundle::seal(
-                ctx.inner.keys().signing(),
-                ctx.inner.device,
+    Ok(groups)
+}
+
+fn export(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    after: Seq,
+    max_len: usize,
+    max_items: usize,
+    include_outbox: bool,
+) -> Result<Vec<Vec<u8>>> {
+    let stamp = stamp(ctx, space)?;
+    let items = export_items(ctx, space, after, Seq(u64::MAX), include_outbox)?;
+    let groups = split(ctx, items, max_len, max_items)?;
+    let count = u32::try_from(groups.len()).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+    groups
+        .into_iter()
+        .zip(1..=count)
+        .map(|(items, number)| seal(ctx, space, stamp, number, count, items))
+        .collect()
+}
+
+fn seal(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    stamp: FreshnessStamp,
+    number: u32,
+    count: u32,
+    items: Vec<BundleItem>,
+) -> Result<Vec<u8>> {
+    Ok(Bundle::seal(
+        ctx.inner.keys().signing(),
+        ctx.inner.device,
+        space,
+        stamp,
+        number,
+        count,
+        items,
+    )?
+    .encode()?)
+}
+
+// The cursor retains positions and fingerprints only. Never cache ciphertext
+// across pages: the next export must pass the retention gate again.
+#[derive(Serialize, Deserialize)]
+struct Window {
+    space: SpaceId,
+    through: Seq,
+    number: u32,
+    first: Option<Position>,
+    remaining: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+enum Position {
+    Message(Seq),
+    // A Welcome, companion secret or outbound send may start its own page.
+    Other([u8; 32]),
+}
+
+fn position(item: &BundleItem) -> Result<Position> {
+    Ok(match item {
+        BundleItem::Sequenced(delivery) => Position::Message(delivery.annotation.statement.seq),
+        _ => Position::Other(rtk_proto::tagged_digest("rtk-sdk.qr.item", item)?),
+    })
+}
+
+fn fingerprint(groups: &[Vec<BundleItem>]) -> Result<[u8; 32]> {
+    // Bound each encoding by one QR sequence, even for a long history.
+    let mut hashes = Vec::new();
+    for group in groups {
+        hashes.extend(rtk_proto::tagged_digest("rtk-sdk.qr.group", group)?);
+    }
+    Ok(rtk_crypto::sha256(&hashes))
+}
+
+pub(crate) fn qr_page(
+    ctx: &mut Ctx<'_>,
+    spaces: &[SpaceId],
+    after: Seq,
+    include_outbox: bool,
+    cursor: Option<String>,
+) -> Result<(Vec<u8>, Option<String>)> {
+    let limit = crate::qr::file_limit(ctx.operational()?.bundle_max_qr_parts);
+    let stale = || SdkError::Outcome(Outcome::BundleStale);
+    let request = rtk_proto::tagged_digest(
+        "rtk-sdk.qr.request",
+        &(ctx.inner.device, spaces, after, include_outbox),
+    )?;
+    let resuming = cursor.is_some();
+    let mut windows = if let Some(text) = cursor {
+        let bytes = data_encoding::BASE64URL_NOPAD
+            .decode(text.as_bytes())
+            .map_err(|_| stale())?;
+        let (original, windows): ([u8; 32], Vec<Window>) =
+            rtk_codec::from_slice(&bytes).map_err(|_| stale())?;
+        if original != request || windows.is_empty() || windows.len() > spaces.len() {
+            return Err(stale());
+        }
+        windows
+    } else {
+        Vec::new()
+    };
+    let mut page = None;
+    // On the first request fix every space's end in this same transaction.
+    // On continuation only the first unfinished space needs to be read.
+    let start = if resuming {
+        spaces.len() - windows.len()
+    } else {
+        0
+    };
+    for &space in &spaces[start..] {
+        let previous = if resuming {
+            Some(windows.remove(0))
+        } else {
+            None
+        };
+        let (through, number) = if let Some(window) = &previous {
+            if window.space != space || window.number == 0 {
+                return Err(stale());
+            }
+            (window.through, window.number)
+        } else {
+            (space::load(ctx.tx, space)?.cursor, 1)
+        };
+        let first = previous.as_ref().and_then(|w| w.first.as_ref());
+        let resume_after = match first {
+            Some(Position::Message(seq)) => after.max(Seq(seq.0.saturating_sub(1))),
+            _ => after,
+        };
+        let mut items = export_items(ctx, space, resume_after, through, include_outbox)?;
+        if let Some(first) = first {
+            let mut index = 0;
+            while let Some(item) = items.get(index) {
+                if &position(item)? == first {
+                    break;
+                }
+                index += 1;
+            }
+            if index == items.len() {
+                return Err(stale());
+            }
+            items.drain(..index);
+        }
+        let mut groups = match split(ctx, items, limit, MAX_BUNDLE_ITEMS) {
+            Err(error) if resuming && matches!(error.outcome(), Outcome::BoundViolated { .. }) => {
+                return Err(stale());
+            }
+            result => result?,
+        };
+        if let Some(window) = previous
+            && fingerprint(&groups)? != window.remaining
+        {
+            return Err(stale());
+        }
+        let mut next_number = number;
+        if page.is_none() {
+            let count = number
+                .checked_add(u32::try_from(groups.len() - 1).map_err(|_| stale())?)
+                .ok_or_else(stale)?;
+            page = Some(seal(
+                ctx,
                 space,
-                stamp,
+                stamp(ctx, space)?,
                 number,
                 count,
-                group,
-            )?
-            .encode()?,
-        );
+                groups.remove(0),
+            )?);
+            if !groups.is_empty() {
+                next_number = number.checked_add(1).ok_or_else(stale)?;
+            }
+        }
+        if let Some(group) = groups.first() {
+            let window = Window {
+                space,
+                through,
+                number: next_number,
+                first: group.first().map(position).transpose()?,
+                remaining: fingerprint(&groups)?,
+            };
+            if resuming {
+                windows.insert(0, window);
+            } else {
+                windows.push(window);
+            }
+        }
+        if resuming {
+            break;
+        }
     }
-    Ok(bundles)
+    let cursor = if windows.is_empty() {
+        None
+    } else {
+        Some(data_encoding::BASE64URL_NOPAD.encode(&rtk_codec::to_vec(&(request, windows))?))
+    };
+    Ok((page.ok_or_else(stale)?, cursor))
 }
 
 /// Verify the bundle and decide its freshness against this endpoint's marks.

@@ -80,21 +80,19 @@ impl Endpoint {
         Ok(sequences)
     }
 
-    /// Return the number of sequences and only the requested sequence's parts.
-    /// A caller spanning spaces can skip a space without encoding its symbols.
-    pub async fn export_qr_sequence(
+    /// Export one sequence. Return the opaque continuation to the same request
+    /// until it is absent. A stale continuation requires a new export.
+    pub async fn export_qr_page(
         &self,
-        space: SpaceId,
+        spaces: Vec<SpaceId>,
         after: Seq,
         include_outbox: bool,
-        index: usize,
-    ) -> Result<(usize, Option<Vec<Vec<u8>>>)> {
-        let files = self.qr_files(space, after, include_outbox).await?;
-        let parts = match files.get(index) {
-            Some(bytes) => Some(self.encode_sequence(bytes).await?),
-            None => None,
-        };
-        Ok((files.len(), parts))
+        cursor: Option<String>,
+    ) -> Result<(Vec<Vec<u8>>, Option<String>)> {
+        let (bytes, next) = self
+            .run(move |ctx| crate::bundle::qr_page(ctx, &spaces, after, include_outbox, cursor))
+            .await?;
+        Ok((self.encode_sequence(&bytes).await?, next))
     }
 
     async fn qr_files(
@@ -104,13 +102,10 @@ impl Endpoint {
         include_outbox: bool,
     ) -> Result<Vec<Vec<u8>>> {
         let settings = self.operational_defaults().await?;
-        let max_parts = usize::try_from(settings.bundle_max_qr_parts)
-            .unwrap_or(usize::MAX)
-            .min(rtk_proto::MAX_QR_PARTS);
         self.export_bundle_with_options(
             space,
             after,
-            DATA_LEN * max_parts,
+            file_limit(settings.bundle_max_qr_parts),
             rtk_proto::MAX_BUNDLE_ITEMS,
             include_outbox,
         )
@@ -129,3 +124,10 @@ impl Endpoint {
 // A printable byte-mode symbol at error correction M fits 2,331 bytes.
 // Leave room for the RCE envelope, base64url and the scanner prefix.
 const DATA_LEN: usize = 1024;
+
+pub(crate) fn file_limit(parts: u64) -> usize {
+    DATA_LEN
+        * usize::try_from(parts)
+            .unwrap_or(usize::MAX)
+            .min(rtk_proto::MAX_QR_PARTS)
+}
