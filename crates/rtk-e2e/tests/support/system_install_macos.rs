@@ -430,6 +430,7 @@ impl Release {
 struct Proof {
     directory: PathBuf,
     build: String,
+    sip_status: String,
     /// What [`snapshot`] answered an agent on this machine.
     snapshot: Value,
     steps: Vec<String>,
@@ -454,6 +455,7 @@ impl Proof {
                 "passed": passed,
                 "steps": self.steps,
                 "snapshot": self.snapshot,
+                "system_integrity_protection": self.sip_status,
                 "macos": tool("/usr/bin/sw_vers", &["-productVersion"]).trim(),
                 "kernel": tool("/usr/bin/uname", &["-srm"]).trim(),
             }))
@@ -840,7 +842,10 @@ fn prove(directory: &Path) {
     // An installation somebody uses is never touched: this ends before anything changes.
     nothing_is_there();
     check_people();
+    let sip_status = tool("/usr/bin/csrutil", &["status"]).trim().to_owned();
+    println!("{sip_status}");
     let mut proof = Proof {
+        sip_status,
         directory: directory.to_owned(),
         build: data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(
             &fs::read(directory.join("rtkd")).unwrap(),
