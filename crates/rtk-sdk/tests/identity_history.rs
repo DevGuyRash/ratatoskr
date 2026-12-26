@@ -3146,9 +3146,9 @@ impl Journal {
         entries
     }
 
-    /// The most steps that Bob took to derive Alice's devices once since the last call, for each
-    /// entry about them that there was.
-    fn steps_per_entry(&self) -> f64 {
+    /// How many entries about Alice's devices there were, and how many steps Bob took, each time that
+    /// he derived her devices since the last call.
+    fn derived(&self) -> Vec<(f64, f64)> {
         let log = std::mem::take(&mut *logged().lock().unwrap());
         let log = String::from_utf8(log).unwrap();
         let principal = self.met.alice.principal.to_string();
@@ -3159,7 +3159,15 @@ impl Journal {
         };
         log.lines()
             .filter(|line| line.contains("derived the devices") && line.contains(&principal))
-            .map(|line| number(line, "steps=") / number(line, "entries="))
+            .map(|line| (number(line, "entries="), number(line, "steps=")))
+            .collect()
+    }
+
+    /// The most steps that he took at once for each entry.
+    fn steps_per_entry(&self) -> f64 {
+        let derived = self.derived().into_iter();
+        derived
+            .map(|(entries, steps)| steps / entries.max(1.0))
             .reduce(f64::max)
             .unwrap()
     }
@@ -3294,4 +3302,198 @@ impl Journal {
         self.met.broker.keep_journal(entries);
         self.met.read_by(0).await
     }
+}
+
+/// The device of that number of an identity that has very many.
+fn device_of_many(number: u64) -> Device {
+    let mut id = [77; 16];
+    id[..8].copy_from_slice(&number.to_be_bytes());
+    Device {
+        id: DeviceId::from_bytes(id),
+        key: one_of_many(1_000_000 + number),
+    }
+}
+
+/// How many devices an identity may have had, beside those that recoveries bring.
+const DEVICES: u64 = 4_064;
+/// How many recoveries of an identity count.
+const RECOVERIES: u8 = 32;
+
+/// §4.6, §4.7: whoever has a stolen phone fills every list of the identity with it. What protects the
+/// person still counts for Bob: the new key of their own device, the removal of the phone that this key
+/// signs, and a recovery. Only what the phone adds beyond the limits does not, and neither does another
+/// device or a second new key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_identity_still_takes_what_protects_a_person() {
+    let set = IdentityRecord::DeviceSet;
+    let journal = Journal::new(20_060, |_| Vec::new()).await;
+    let first = journal.met.alice.device;
+    let by_phone = (journal.phone.id, &journal.phone.key);
+    // The first device, the phone and the tablet are there already.
+    let mut records: Vec<_> = (0..DEVICES - 3 + 1)
+        .map(|number| {
+            set(admitted(journal.linked(
+                &device_of_many(number),
+                by_phone,
+                1,
+            )))
+        })
+        .collect();
+    records.extend(journal.many_keys(&journal.phone, 4_100));
+    let next = device_key(150);
+    let desk = Device::new(103);
+    let recovered = Device::new(104);
+    let certificate = recovered.recovered(
+        journal.met.alice.principal,
+        &journal.code,
+        journal.at(9_000),
+    );
+    records.extend([
+        set(journal.rekeyed(first, &journal.key, 150, 8_000)),
+        set(journal.rekeyed(first, &next, 151, 8_001)),
+        set(admitted(journal.linked(&desk, (first, &next), 8_002))),
+        set(journal.removed(&journal.phone, &next, 8_003)),
+        recovered.announcement(&certificate, &journal.code),
+    ]);
+    journal.met.broker.keep_journal(journal.listed(records));
+    let read = journal.met.read_by(0).await;
+    let there = devices(&read);
+    assert_eq!(there.len() as u64, DEVICES + 1);
+    assert_eq!(there.last(), Some(&recovered.id));
+    let own = read
+        .rotations
+        .iter()
+        .filter(|held| held.rotation.device == first);
+    assert_eq!(own.count(), 1);
+    // 4,096 keys, and one more of each device.
+    assert_eq!(read.rotations.len(), 4_098);
+    assert_eq!(gone(&read), [journal.phone.id]);
+}
+
+/// §4.6: one recovery too many counts for nobody, and a removal behind it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_so_many_recoveries_count() {
+    let journal = Journal::new(20_070, |_| Vec::new()).await;
+    let mut last = None;
+    let mut records = Vec::new();
+    for number in 0..=RECOVERIES {
+        let code = last.as_ref().unwrap_or(&journal.code);
+        let device = Device::new(110 + number);
+        let at = journal.at(10 + i64::from(number));
+        let certificate = device.recovered(journal.met.alice.principal, code, at);
+        let next = other_code(6_000 + u64::from(number));
+        records.push(device.announcement_with(&certificate, code, &next));
+        last = Some(next);
+    }
+    let removed = journal.removed(&journal.phone, &journal.key, 100);
+    records.push(IdentityRecord::DeviceSet(removed));
+    journal.met.broker.keep_journal(journal.listed(records));
+    let read = journal.met.read_by(0).await;
+    let last = Device::new(110 + RECOVERIES - 1);
+    assert_eq!(devices(&read).len(), 3 + usize::from(RECOVERIES));
+    assert_eq!(devices(&read).last(), Some(&last.id));
+    assert_eq!(gone(&read), [journal.phone.id]);
+}
+
+/// §4.6: a recovery to which somebody journals thousands of objections that no device signed counts as
+/// objected to, because nobody goes on checking them for ever: what its device links behind them counts
+/// for nothing. A few of them change nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flood_of_objections_ends_what_a_recovery_may_do() {
+    for (seed, objections, links) in [(20_080, 5, true), (20_090, 2_800, false)] {
+        let journal = Journal::new(seed, |_| Vec::new()).await;
+        let pki = &journal.met.pki;
+        let recovered = Device::new(104);
+        let desk = Device::new(103);
+        let certificate =
+            recovered.recovered(journal.met.alice.principal, &journal.code, journal.at(20));
+        let mut entries = journal.listed(vec![recovered.announcement(&certificate, &journal.code)]);
+        let at = entries.last().unwrap().receipt.statement.sequenced_at;
+        let nobody =
+            (0..objections).map(|number| objection(&certificate, at, &one_of_many(number)));
+        let linked = journal.linked(&desk, (recovered.id, &recovered.key), 30);
+        for record in nobody.chain([IdentityRecord::DeviceSet(admitted(linked))]) {
+            entries.push(journaled(pki, entries.len() as u64 + 1, pki.now(), record));
+        }
+        journal.met.broker.keep_journal(entries);
+        let there = devices(&journal.met.read_by(0).await);
+        assert!(there.contains(&recovered.id));
+        assert_eq!(there.contains(&desk.id), links);
+    }
+}
+
+/// §4.3: where an identity has room for no other device, the person's own device says so before it
+/// links one that nobody would count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_identity_links_no_device() {
+    let met = Met::new([20_100]).await;
+    met.declare(2, ControllerSeparation::Cc3).await;
+    let (key, since) = met.first_device();
+    let (alice, principal) = (&met.alice.endpoint, met.alice.principal);
+    let mut facts = alice.identity_facts(principal).await.unwrap();
+    let by = Admitter::Device(met.alice.device);
+    facts.chain.extend((1..DEVICES).map(|number| {
+        let device = device_of_many(number);
+        ChainEntry {
+            certificate: Signed::sign(device.certificate(principal, by, since), &key).unwrap(),
+            signer: key.verifying_key(),
+        }
+    }));
+    alice.record_principal(facts).await.unwrap();
+    let there = alice.identity_facts(principal).await.unwrap().chain.len();
+    assert_eq!(there as u64, DEVICES);
+
+    let place = tempfile::tempdir().unwrap();
+    let store = rtk_store::EndpointStore::open(place.path().join("endpoint.db")).unwrap();
+    let keystore = Arc::new(rtk_crypto::MemoryKeyStore::new());
+    let other = rtk_sdk::Endpoint::create(store, met.pki.config(keystore, 20_103)).await;
+    let invitation = alice.link_invitation().await.unwrap();
+    let offer = other.unwrap().link_offer(invitation.clone()).await;
+    let proposed = alice.propose_link(invitation, offer.unwrap().0).await;
+    let rtk_sdk::LinkProposal::Pending(proposal) = proposed.unwrap() else {
+        panic!("nobody confirmed the link yet");
+    };
+    let refused = met.confirm_in_shell(proposal).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::NotAdmitted);
+    let held = alice.identity_facts(principal).await.unwrap().chain.len();
+    assert_eq!(held, there);
+}
+
+/// §4.5: a device gets a new key, removes another device with it and gets the next key, all behind the
+/// same certificate. Each of the three counts, and so does what the last key signs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_new_key_signed_counts_beside_the_one_after_it() {
+    let journal = Journal::new(20_110, |_| Vec::new()).await;
+    let first = journal.met.alice.device;
+    let (one, two) = (device_key(150), device_key(151));
+    let desk = Device::new(103);
+    let changes = vec![
+        journal.rekeyed(first, &journal.key, 150, 10),
+        journal.removed(&journal.phone, &one, 11),
+        journal.rekeyed(first, &one, 151, 12),
+        journal.recoded(&journal.code, 9_970, &two, 13),
+        admitted(journal.linked(&desk, (first, &two), 14)),
+    ];
+    let read = journal.read(changes).await;
+    assert_eq!(gone(&read), [journal.phone.id]);
+    assert_eq!((read.rotations.len(), read.recovery_changes.len()), (2, 1));
+    assert_eq!(devices(&read).last(), Some(&desk.id));
+}
+
+/// Deriving somebody's devices goes through all of their journal. Bob does it once for all the pages
+/// that are there, not once for each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_pages_of_a_journal_are_taken_on_together() {
+    logged();
+    let journal = Journal::new(20_120, |_| Vec::new()).await;
+    let records = journal.many_keys(&journal.phone, 1_000);
+    journal.met.broker.keep_journal(journal.listed(records));
+    journal.derived();
+    assert_eq!(journal.met.read_by(0).await.rotations.len(), 1_000);
+    let entries: Vec<_> = journal
+        .derived()
+        .iter()
+        .map(|(entries, _)| *entries)
+        .collect();
+    assert_eq!(entries, [1_002.0]);
 }
