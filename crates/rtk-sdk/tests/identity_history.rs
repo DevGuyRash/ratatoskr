@@ -3927,29 +3927,54 @@ async fn review_full_code_list_is_checked_before_settlement() {
     );
 }
 
-/// §4.6, §4.7. A later certificate can release a dated code change.
-/// The removal takes effect immediately and counts only once.
+/// §4.6, §4.7, §4.11: the journal's order decides what follows what, and no date does. A settlement
+/// that its signers dated before another removal counts whole where it stands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_settlement_removes_now_and_retries_its_code_at_the_next_certificate() {
+async fn a_settlement_counts_where_it_stands_whatever_its_date() {
     let j = Journal::new(20_260, |_| vec![]).await;
-    let desk = Device::new(97);
-    let entries = j.listed(vec![
+    j.met.broker.keep_journal(j.listed(vec![
         IdentityRecord::DeviceSet(j.removed(&j.tablet, &j.key, 30)),
         j.settled(&j.phone, &j.key, (&j.code, 51_111), 20),
-        IdentityRecord::DeviceSet(admitted(j.linked(&desk, (j.met.alice.device, &j.key), 40))),
-    ]);
-    j.met.broker.keep_journal(entries[..4].to_vec());
-    let before = j.met.read_by(0).await;
-    assert_eq!(gone(&before), [j.tablet.id, j.phone.id]);
-    assert!(before.recovery_changes.is_empty());
-    j.met.broker.keep_journal(entries);
-    let after = j.met.read_by(0).await;
-    assert_eq!(after.removals, before.removals);
-    assert_eq!(after.recovery_changes.len(), 1);
-    assert_eq!(
-        after.recovery_changes[0].rotation.statement.new_key,
-        other_code(51_111).verifying_key()
-    );
+    ]));
+    let held = j.met.read_by(0).await;
+    assert_eq!(gone(&held), [j.tablet.id, j.phone.id]);
+    let [change] = &held.recovery_changes[..] else {
+        panic!("{:?}", held.recovery_changes);
+    };
+    let next = other_code(51_111).verifying_key();
+    assert_eq!(change.rotation.statement.new_key, next);
+}
+
+/// §4.3, §4.6: a removed device signed a change of the code while it was there, and somebody kept a
+/// code that was used up since and signed another next one with it. Whatever they dated it, brought
+/// into the journal behind the removal or behind the next code it changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_of_the_code_brought_late_counts_for_nothing_whatever_its_date() {
+    let j = Journal::new(20_265, |_| vec![]).await;
+    let good = other_code(51_113);
+    let mut late = Vec::new();
+    for (n, at) in [10, 25, 90].into_iter().enumerate() {
+        let to = 51_114 + 10 * n as u64;
+        late.extend([
+            // The removed device, with the code in force and with the one before.
+            j.recoded(&good, to, &j.tablet.key, at),
+            j.recoded(&j.code, to + 1, &j.tablet.key, at),
+            // A device that is still there, with the code before.
+            j.recoded(&j.code, to + 2, &j.key, at),
+        ]);
+    }
+    let mut changes = vec![
+        j.removed(&j.tablet, &j.key, 20),
+        j.recoded(&j.code, 51_113, &j.key, 30),
+    ];
+    changes.extend(late);
+    j.met.broker.keep_journal(j.entries(changes));
+    let held = j.met.read_by(0).await;
+    assert_eq!(gone(&held), [j.tablet.id]);
+    let [change] = &held.recovery_changes[..] else {
+        panic!("{:?}", held.recovery_changes);
+    };
+    assert_eq!(change.rotation.statement.new_key, good.verifying_key());
 }
 
 /// §4.6. A different removal cannot authorize this settlement's code change.

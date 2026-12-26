@@ -70,20 +70,6 @@ pub struct DeviceLists {
     pub recovery_changes: Vec<RecoveryChange>,
 }
 impl DeviceLists {
-    /// Whether the recovery code may change behind this history, where that change follows
-    /// `after_certificates` certificates and is dated `at`: later than every removal and every change
-    /// of the code before it. A removal may be dated before the last change, by a device that did not
-    /// know of it or whose clock is behind: it follows that one all the same.
-    pub fn code_may_change_at(&self, after_certificates: usize, at: Timestamp) -> bool {
-        let removed = (self.removals.iter())
-            .map(|held| (held.after_certificates, held.removal.statement.removed_at));
-        let changed = (self.recovery_changes.iter())
-            .map(|held| (held.after_certificates, held.rotation.statement.rotated_at));
-        removed
-            .chain(changed)
-            .all(|earlier| earlier < (after_certificates, at))
-    }
-
     /// Whether one of its lists is longer than anything that is recorded.
     pub fn too_long(chain: usize, removals: usize, codes: usize, keys: usize) -> bool {
         chain > LONGEST || removals > LONGEST || codes > LONGEST || keys > 2 * LONGEST
@@ -290,9 +276,6 @@ enum Awaits {
     Key(VerifyingKey),
     /// This device is there.
     Device(DeviceId),
-    /// Any other device is there: a change of the recovery code has to be dated after what follows the
-    /// same certificate.
-    Certificate,
     /// Another recovery code is in force. Nothing says which one a change of the code was signed with.
     Code,
     /// This recovery code is in force.
@@ -399,11 +382,7 @@ pub struct History<'a> {
     /// Applied changes in replay order, including their source journal positions.
     pub applied: Vec<(u64, DeviceSetChange)>,
     position: u64,
-    /// Latest removal or code change in certificate order, then by date.
-    latest: Option<(usize, Timestamp)>,
     ignored: BTreeSet<u64>,
-    /// Settlement positions whose removal counted but whose code still waits.
-    pending_codes: HashSet<u64>,
     pub facts: DeviceLists,
     /// Where `facts` have what.
     known: Known,
@@ -452,9 +431,7 @@ impl<'a> History<'a> {
             came: Vec::new(),
             applied: Vec::new(),
             position: 0,
-            latest: None,
             ignored: BTreeSet::new(),
-            pending_codes: HashSet::new(),
         }
     }
 
@@ -752,8 +729,8 @@ impl<'a> History<'a> {
         }
     }
 
-    /// Verify the joint decision first. Its code can only change with its own removal.
-    /// A delay or refusal of the code change does not undo that removal.
+    /// Verify the joint decision first. Its code can only change with its own removal, which stands
+    /// also where the code cannot change any more.
     fn settle(&mut self, settlement: &RecoverySettlement) -> Tried {
         // Nobody who came in through a recovery settles anything.
         let by = self.set.active_with(&settlement.signer);
@@ -767,9 +744,6 @@ impl<'a> History<'a> {
             return Tried::Awaits(Awaits::Code);
         }
         let [rotation, removal] = settlement.changes();
-        if self.pending_codes.contains(&self.position) {
-            return self.change(&rotation, None);
-        }
         let target = settlement.removed();
         match self.set.device(target) {
             None => return Tried::Awaits(Awaits::Device(target)),
@@ -778,13 +752,8 @@ impl<'a> History<'a> {
         }
         // The signed removal is now applicable. Code changes precede removals
         // at the same certificate and leave device membership and keys intact.
-        let rotated = self.change(&rotation, None);
-        let removed = self.change(&removal, None);
-        if let Tried::Awaits(why) = rotated {
-            self.pending_codes.insert(self.position);
-            return Tried::Awaits(why);
-        }
-        removed
+        self.change(&rotation, None);
+        self.change(&removal, None)
     }
 
     /// Let in the device that the recovery `record` brings, and put the next code in force with it.
@@ -910,7 +879,6 @@ impl<'a> History<'a> {
                 self.came.extend([
                     Awaits::Device(device.device),
                     Awaits::Key(device.device_key),
-                    Awaits::Certificate,
                 ]);
             }
             DeviceSetChange::Removed { removal, signer } => {
@@ -931,8 +899,6 @@ impl<'a> History<'a> {
                     removal: removal.clone(),
                     signer: *signer,
                 });
-                let at = removal.statement.removed_at;
-                self.latest = self.latest.max(Some((after_certificates, at)));
                 self.gave_up(last);
             }
             DeviceSetChange::RecoveryRotated {
@@ -940,7 +906,6 @@ impl<'a> History<'a> {
                 device_signature,
                 signer,
             } => {
-                let at = rotation.statement.rotated_at;
                 if self.set.active_with(signer).is_none() {
                     return Tried::Awaits(Awaits::Key(*signer));
                 }
@@ -949,17 +914,11 @@ impl<'a> History<'a> {
                 {
                     return Tried::Never;
                 }
-                let order = (after_certificates, at);
-                self.index.step();
-                if self.latest.is_some_and(|last| last >= order) {
-                    return Tried::Awaits(Awaits::Certificate);
-                }
                 let changed =
                     (self.set).rotate_recovery_key(rotation.clone(), *device_signature, signer);
                 if changed.is_err() {
                     return Tried::Awaits(Awaits::Code);
                 }
-                self.latest = Some(order);
                 self.facts.recovery_changes.push(RecoveryChange {
                     after_certificates,
                     signer: *signer,

@@ -54,8 +54,8 @@ impl<'a> JournalIndex<'a> {
         entries.map(|index| self.entries[*index])
     }
 
-    /// Indexed entries, replay visits and date checks. This does not measure
-    /// time spent verifying signatures or the cost of a map lookup.
+    /// Indexed entries and replay visits. This does not measure time spent
+    /// verifying signatures or the cost of a map lookup.
     pub fn steps(&self) -> usize {
         self.steps.get()
     }

@@ -780,8 +780,7 @@ impl PrincipalFacts {
 
     /// The date of a change this device adds to this history at `now`: after everything the history
     /// holds, also what a clock that ran ahead dated. A later change of the code or of a device's key is
-    /// refused with an earlier date, and earlier versions of this program order by date all the
-    /// changes made between the same two certificates.
+    /// refused with an earlier date.
     pub(crate) fn next_change_at(&self, now: Timestamp) -> Timestamp {
         self.chain
             .iter()
@@ -1342,13 +1341,7 @@ fn record_verified(
                 .recovery_changes
                 .iter()
                 .skip(old.recovery_changes.len())
-                .any(|r| {
-                    r.after_certificates < old.chain.len()
-                        || !old.device_lists().code_may_change_at(
-                            r.after_certificates,
-                            r.rotation.statement.rotated_at,
-                        )
-                })
+                .any(|r| r.after_certificates < old.chain.len())
         {
             return Err(Outcome::PolicyInputStale.into());
         }
