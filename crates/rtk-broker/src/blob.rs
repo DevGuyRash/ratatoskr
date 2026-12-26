@@ -13,7 +13,9 @@
 //! Chunks live in files under the broker's state directory: one directory per space and blob,
 //! written to a temporary file and renamed, so a crash never leaves a torn chunk.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::wire::{decode, encode, state_key};
 use rtk_proto::FrameBody;
@@ -117,7 +119,7 @@ frame_body!(BlobExpire, ops::BLOB_EXPIRE);
 /// Chunk files under a directory.
 pub(crate) struct BlobStore {
     dir: PathBuf,
-    pub(crate) deadlines: tokio::sync::Mutex<()>,
+    deadlines: Mutex<HashMap<SpaceId, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 const OWNER: &str = "owner";
@@ -230,8 +232,24 @@ impl BlobStore {
     pub(crate) fn new(dir: PathBuf) -> Self {
         Self {
             dir,
-            deadlines: tokio::sync::Mutex::new(()),
+            deadlines: Mutex::default(),
         }
+    }
+
+    /// Sequence a hold against binding, shortening and deleting files in
+    /// its space. Only holders and waiters own the lock. The table itself
+    /// is never held across an await or any work on disk.
+    pub(crate) fn deadlines(&self, space: SpaceId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.deadlines.lock().unwrap_or_else(|e| e.into_inner());
+        if locks.len() == locks.capacity() {
+            locks.retain(|_, gate| gate.strong_count() != 0);
+        }
+        let slot = locks.entry(space).or_default();
+        slot.upgrade().unwrap_or_else(|| {
+            let gate = Arc::default();
+            *slot = Arc::downgrade(&gate);
+            gate
+        })
     }
 
     fn path(&self, space: SpaceId, blob: &BlobName) -> PathBuf {
@@ -439,7 +457,7 @@ impl BlobStore {
         expire: &BlobExpire,
     ) -> BrokerResult<()> {
         // Concurrent retries may shorten a deadline, never extend one already acknowledged.
-        let _guard = self.deadlines.lock().await;
+        let _guard = self.deadlines(expire.space).lock_owned().await;
         if self.owner(expire.space, &expire.blob).await? != Some(device) {
             return Err(BrokerError::not_found());
         }
@@ -474,11 +492,17 @@ impl BlobStore {
             let Some(id) = directory_id(&space).map(SpaceId::from_bytes) else {
                 continue;
             };
+            let deadlines = self.deadlines(id);
             for blob in entries(&space).await? {
                 let Some(hash) = directory_id(&blob) else {
                     continue;
                 };
-                let _guard = self.deadlines.lock().await;
+                // Don't queue every later space behind a stalled journal.
+                // Reads enforce expiry even if physical cleanup must wait
+                // for the next sweep in this space.
+                let Ok(_guard) = deadlines.try_lock() else {
+                    break;
+                };
                 match self.ended(primary, id, &hash, now).await {
                     Ok(true) => {
                         if let Err(error) = tokio::fs::remove_dir_all(blob).await {
@@ -502,7 +526,7 @@ impl BlobStore {
         blob: &BlobName,
         now: Timestamp,
     ) -> BrokerResult<()> {
-        let _guard = self.deadlines.lock().await;
+        let _guard = self.deadlines(space).lock_owned().await;
         if let Some(until) = deadline(&self.path(space, blob)).await?
             && self.lifetime(primary, space, blob, until).await?.1 > now
         {

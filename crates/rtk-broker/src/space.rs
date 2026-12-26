@@ -2582,7 +2582,7 @@ where
                     header.claimed_state_change,
                     Some(StateChange::RaiseRetentionFloor(_))
                 )) {
-            Some(shared.blobs.deadlines.lock().await)
+            Some(shared.blobs.deadlines(self.space).lock_owned().await)
         } else {
             None
         };
@@ -5416,7 +5416,7 @@ where
         let lease = self.writable().await?;
         let shared = self.shared.clone();
         let blob_guard = if retention.is_some() {
-            Some(shared.blobs.deadlines.lock().await)
+            Some(shared.blobs.deadlines(self.space).lock_owned().await)
         } else {
             None
         };

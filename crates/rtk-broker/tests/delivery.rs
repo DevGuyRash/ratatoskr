@@ -43,6 +43,7 @@ on_both! {
     what_recipients_report_waits_for_a_sender_that_is_away => reports_while_away;
     attachments_move_as_encrypted_chunks => attachments;
     timed_blob_holds_need_authority_and_a_live_file => timed_blob_holds;
+    a_stalled_hold_leaves_other_spaces_timed_blobs_available => independent_deadlines;
     a_burst_past_the_fan_out_limit_gets_overloaded => fan_out_limit;
 }
 
@@ -4143,33 +4144,7 @@ async fn timed_blob_holds(env: Env) {
         let until = clock.now().saturating_add(DurationMs::from_secs(5));
         let mut uploads = vec![];
         for _ in 0..2 {
-            let (chunks, file) =
-                rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, b"timed file").unwrap();
-            let blob = file.ciphertext_hash;
-            open_or_refusal::<Accepted>(
-                &a.call(&BlobPut {
-                    space,
-                    blob,
-                    index: 0,
-                    chunk: chunks[0].clone(),
-                })
-                .await,
-            )
-            .unwrap();
-            open_or_refusal::<Accepted>(
-                &a.call(&BlobSeal {
-                    space,
-                    blob,
-                    chunks: 1,
-                })
-                .await,
-            )
-            .unwrap();
-            open_or_refusal::<Accepted>(
-                &a.call(&rtk_broker::blob::BlobExpire { space, blob, until })
-                    .await,
-            )
-            .unwrap();
+            let blob = upload_timed(&mut a, space, until).await;
             uploads.push(blob);
         }
         let header = altered_header(&owner, space, &Spec::text(), b"note", |h| {
@@ -4186,19 +4161,7 @@ async fn timed_blob_holds(env: Env) {
             .saturating_add(floor);
         clock.advance(DurationMs::from_millis(offset));
         if publish {
-            let mut policy = rtk_broker::SpacePolicy::new_private(owner.principal);
-            policy.generation = Generation(2);
-            let change = rtk_broker::retention_policy::Change {
-                through: None,
-                policy: rtk_broker::wire::PolicyChange { space, policy },
-                retention: rtk_types::RetentionClass::new(floor, None).unwrap(),
-            };
-            let frame = Frame {
-                cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
-                op: "retention.policy".into(),
-                corr: 901,
-                body: rtk_codec::to_vec(&Signed::sign(change, &owner.key).unwrap()).unwrap(),
-            };
+            let frame = floor_frame(&owner, space, floor);
             open_or_refusal::<AuthorityAck>(&a.call_frame(frame).await).unwrap();
         } else {
             let spec = Spec {
@@ -4258,5 +4221,116 @@ async fn timed_blob_holds(env: Env) {
         assert_eq!(refused(&a.call(&read).await), Outcome::NotFound);
     }
     a.close().await;
+    broker.stop().await;
+}
+
+async fn upload_timed(
+    a: &mut Client,
+    space: rtk_types::SpaceId,
+    until: rtk_types::Timestamp,
+) -> [u8; 32] {
+    let (chunks, file) =
+        rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, b"timed file").unwrap();
+    let blob = file.ciphertext_hash;
+    open_or_refusal::<Accepted>(
+        &a.call(&BlobPut {
+            space,
+            blob,
+            index: 0,
+            chunk: chunks[0].clone(),
+        })
+        .await,
+    )
+    .unwrap();
+    open_or_refusal::<Accepted>(
+        &a.call(&BlobSeal {
+            space,
+            blob,
+            chunks: 1,
+        })
+        .await,
+    )
+    .unwrap();
+    open_or_refusal::<Accepted>(
+        &a.call(&rtk_broker::blob::BlobExpire { space, blob, until })
+            .await,
+    )
+    .unwrap();
+
+    blob
+}
+
+fn floor_frame(owner: &Identity, space: rtk_types::SpaceId, floor: DurationMs) -> Frame {
+    let mut policy = rtk_broker::SpacePolicy::new_private(owner.principal);
+    policy.generation = Generation(2);
+    let change = rtk_broker::retention_policy::Change {
+        through: None,
+        policy: rtk_broker::wire::PolicyChange { space, policy },
+        retention: rtk_types::RetentionClass::new(floor, None).unwrap(),
+    };
+    Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "retention.policy".into(),
+        corr: 901,
+        body: rtk_codec::to_vec(&Signed::sign(change, &owner.key).unwrap()).unwrap(),
+    }
+}
+
+async fn independent_deadlines(env: Env) {
+    match env.backend {
+        Backend::Sqlite => {
+            let (broker, primary, _) = counting::start(&env, Start::default()).await;
+            stalled_hold(&env, broker, primary).await;
+        }
+        Backend::Postgres => {
+            let (broker, primary, _) = counting::start_pg(&env, Start::default(), 8).await;
+            stalled_hold(&env, broker, primary).await;
+        }
+    }
+}
+
+async fn stalled_hold<S>(env: &Env, broker: TestBroker, primary: counting::Counting<S>) {
+    let owner = env.org.identity();
+    let other = env.org.identity();
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let mut b = Client::connect(broker.addr, &env.ca, &other).await;
+    let slow = create_space(&mut a).await;
+    let space = create_space(&mut b).await;
+    let (entered, release) = primary.hold_next_authority_append(slow);
+    let independent = async {
+        tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+        // Both setting the deadline and sequencing the upload must finish
+        // before A's journal resumes. Deletion must observe B's floor only.
+        let until = now().saturating_add(DurationMs::from_mins(5));
+        let blob = upload_timed(&mut b, space, until).await;
+        let header = altered_header(&other, space, &Spec::text(), b"note", |h| {
+            h.retention_class = h.retention_class.with_attachment_deadline(Some(until));
+        });
+        let mut send = message_with(header, space, 0, b"note");
+        send.timed_blobs.push(blob);
+        open_or_refusal::<SendAccepted>(&b.call(&send).await).unwrap();
+        open_or_refusal::<Accepted>(&b.call(&BlobDelete { space, blob }).await).unwrap();
+        assert_eq!(
+            refused(
+                &b.call(&BlobGet {
+                    space,
+                    blob,
+                    index: 0
+                })
+                .await
+            ),
+            Outcome::NotFound
+        );
+        release.send(()).unwrap();
+    };
+    let frame = floor_frame(&owner, slow, DurationMs::from_secs(60));
+    let (reply, ()) = tokio::time::timeout(WAIT, async {
+        tokio::join!(a.call_frame(frame), independent)
+    })
+    .await
+    .expect("another space blocked on the held journal");
+    open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    a.close().await;
+    b.close().await;
     broker.stop().await;
 }
