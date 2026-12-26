@@ -973,6 +973,38 @@ async fn silent_beside_another(env: Env) {
         () = story => {}
         () = refuse_from_afar(&mut fake, Duration::ZERO, &[], false) => {}
     }
+
+    // The first read established the route. Now fill a whole partner's
+    // allowance with distinct spaces, all actually forwarded before the probe.
+    let seen = tokio::sync::watch::Sender::new(0);
+    let saturated = async {
+        ask_about(&mut bob, 64).await;
+        reaches(&seen, 64).await;
+        let excess = ask_about(&mut bob, 1).await[0];
+        let published =
+            tokio::time::timeout(PROMPT, send_text(&mut bob, space, 1, b"another peer"))
+                .await
+                .expect("a second partner still has room");
+        resume(&mut alice, space, 0).await;
+        let delivered = items_through(&mut alice, published.annotation.statement.seq.0, WAIT).await;
+        let item = delivered.last().unwrap();
+        assert_eq!(item.body().unwrap(), b"another peer");
+        let retry = bob
+            .response(excess)
+            .await
+            .unwrap()
+            .open::<Overloaded>()
+            .unwrap();
+        assert_eq!(
+            retry.retry_after.as_millis(),
+            rtk_broker::config::Limits::default().retry_after_ms
+        );
+        assert_eq!(*seen.borrow(), 64);
+    };
+    tokio::select! {
+        () = saturated => {}
+        () = answer_no_request(&mut fake, space, &seen) => {}
+    }
     alice.close().await;
     bob.close().await;
     drop(fake);
@@ -1648,10 +1680,15 @@ async fn silent_peer(env: Env) {
     let mut alice = Client::connect(a.addr, &env.ca, &alice_id).await;
     let mut bob = Client::connect(a.addr, &env.ca, &bob_id).await;
     let (home, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let private = create_space(&mut alice).await;
+    let missing = SpaceId::from_bytes(random16());
     let seen = tokio::sync::watch::Sender::new(0);
     let story = async {
         let mut asked = Vec::new();
-        for open in [1, 3, 70] {
+        for open in [1, 3, 60, 10] {
+            if asked.len() == 64 {
+                reaches(&seen, 64).await;
+            }
             asked.extend(ask_about(&mut bob, open).await);
             let began = std::time::Instant::now();
             send_text(&mut bob, home, 1, b"to a space at home").await;
@@ -1669,14 +1706,23 @@ async fn silent_peer(env: Env) {
                 began.elapsed()
             );
         }
-        for corr in asked.split_off(64) {
-            assert!(bob.response(corr).await.unwrap().is::<Overloaded>());
+        // A busy route must not distinguish a space at the partner
+        // from a private local one or a missing identifier (§13.9).
+        let mut excess = asked.split_off(64);
+        let probes = [private, missing].map(|space| bob.frame(&read(space)));
+        excess.extend(bob.send_frames(probes.into()).await);
+        for corr in excess {
+            let reply = bob.response(corr).await.unwrap();
+            assert_eq!(
+                retry_after(&reply).unwrap().as_millis(),
+                Start::default().limits.retry_after_ms
+            );
         }
-        reaches(&seen, 64).await;
+        assert_eq!(*seen.borrow(), 64);
     };
     tokio::select! {
         () = story => {}
-        () = answer_no_request(&mut fake, home, &seen) => {}
+        () = answer_no_request(&mut fake, missing, &seen) => {}
     }
     alice.close().await;
     bob.close().await;

@@ -739,7 +739,8 @@ where
     let retry_after = rtk_types::DurationMs::from_millis(server.shared.limits.retry_after_ms);
     let mut size = 0usize;
     // A signed opt-in preserves synchronous answers for request-only clients.
-    let lanes = ((server.shared.federation.is_some() || server.shared.metadata.is_some())
+    // Recovery suppresses the live channel, so keep its cursor answers in the POST.
+    let lanes = (server.shared.journals.mode() != crate::journal::ServingMode::FailClosed
         && query_value(&parts.uri, "live") == Some("1"))
     .then(|| {
         session
@@ -2083,21 +2084,15 @@ where
     let idle = Duration::from_millis(limits.idle_timeout_ms);
     let mut last_heard = tokio::time::Instant::now();
     let mut probes: Probes = Vec::new();
-    let mut delivery_changed = session.delivery_changed.subscribe();
     let mut lanes = Lanes::default();
+    // Keep a partially consumed page across socket and request wins, even
+    // when delivery is waiting for a space actor.
+    let delivery = next_page(&shared, session);
+    tokio::pin!(delivery);
     loop {
         if session.ended(shared.now()).is_some() {
             return Ok(());
         }
-        delivery_changed.borrow_and_update();
-        let frames = session.ready_frames(&shared, limits.catch_up_page).await?;
-        let empty = frames.is_empty();
-        for frame in frames {
-            ws_send(ws, &frame, write_timeout).await?;
-        }
-        // Drain buffered pages before accepting more live items. When
-        // standing is unavailable the retry must still respect idle expiry.
-        let pending = session.delivery_pending().await;
         let expires_in =
             Duration::from_millis(session.expires.saturating_since(shared.now()).as_millis());
         tokio::select! {
@@ -2111,17 +2106,12 @@ where
                     ws_send(ws, &answer, write_timeout).await?;
                 }
             }
-            _ = delivery_changed.changed() => {}
-            () = async {
-                if empty {
-                    tokio::time::sleep(crate::session::DELIVERY_RETRY).await;
+            page = &mut delivery => {
+                let Some(frames) = page? else { return Ok(()) };
+                for frame in frames {
+                    ws_send(ws, &frame, write_timeout).await?;
                 }
-            }, if pending => {}
-            live = session.next_live(), if !pending => {
-                match live {
-                    Some(live) => session.absorb(live).await,
-                    None => return Ok(()),
-                }
+                delivery.set(next_page(&shared, session));
             }
             Some(probe) = probe_rx.recv() => {
                 ping(ws, &mut probes, probe, write_timeout).await?;
@@ -2135,6 +2125,36 @@ where
                 return Ok(());
             }
             () = shared.cancel.cancelled() => return Ok(()),
+        }
+    }
+}
+
+/// Only the connection ending cancels a delivery in progress.
+async fn next_page<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    session: &Session,
+) -> BrokerResult<Option<Vec<Frame>>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let mut delivery_changed = session.delivery_changed.subscribe();
+    loop {
+        delivery_changed.borrow_and_update();
+        let frames = session
+            .ready_frames(shared, shared.limits.catch_up_page)
+            .await?;
+        if !frames.is_empty() {
+            return Ok(Some(frames));
+        }
+        let pending = session.delivery_pending().await;
+        tokio::select! {
+            _ = delivery_changed.changed() => {}
+            () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}
+            live = session.next_live(), if !pending => {
+                let Some(live) = live else { return Ok(None) };
+                session.absorb(live).await;
+            }
         }
     }
 }
@@ -2198,7 +2218,7 @@ where
                 if session.ended(shared.now()).is_some() {
                     return Ok(());
                 }
-                let responses = match lanes.place(server, session, frame).await {
+                let responses = match lanes.place(server, session, frame) {
                     Placed::Here(frame) => {
                         dispatch(shared, &server.sessions, &server.router, session, frame).await
                     }

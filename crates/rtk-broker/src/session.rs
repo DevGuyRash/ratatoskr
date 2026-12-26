@@ -265,6 +265,8 @@ pub(crate) struct Session {
     nonces: Mutex<NonceWindow>,
     /// The subscriptions and the frames ready to send.
     pub(crate) outbox: tokio::sync::Mutex<Outbox>,
+    /// One partner cannot hold every request slot of a device (§15.2).
+    peer_slots: crate::lanes::PeerSlots,
     /// Places for questions to the homes of devices that this session adds.
     pub(crate) questions: tokio::sync::Semaphore,
     /// The session's bounded live channel. Whoever pumps deliveries holds this lock while it
@@ -537,6 +539,7 @@ impl Sessions {
             batch: AtomicU64::new(0),
             nonces: Mutex::new((BTreeSet::new(), HashSet::new())),
             outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone())),
+            peer_slots: Default::default(),
             questions: tokio::sync::Semaphore::new(crate::identity_admission::QUESTIONS),
             live: tokio::sync::Mutex::new(rx),
             http_lanes: Default::default(),
@@ -684,6 +687,7 @@ impl Sessions {
             batch: AtomicU64::new(0),
             nonces: Mutex::new((BTreeSet::new(), HashSet::new())),
             outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone())),
+            peer_slots: Default::default(),
             questions: tokio::sync::Semaphore::new(crate::identity_admission::QUESTIONS),
             live: tokio::sync::Mutex::new(rx),
             http_lanes: Default::default(),
@@ -1214,12 +1218,6 @@ impl Session {
 
     /// Whether something is still to be sent: catch-up work, or live frames that a page's byte
     /// limit or unavailable standing left buffered.
-    /// Whether the session is subscribed to `space` at this broker and was not seen to leave it.
-    pub(crate) async fn follows(&self, space: SpaceId) -> bool {
-        let outbox = self.outbox.lock().await;
-        outbox.spaces.get(&space).is_some_and(|sub| !sub.removed)
-    }
-
     pub(crate) async fn delivery_pending(&self) -> bool {
         let outbox = self.outbox.lock().await;
         !outbox.ready.is_empty() || outbox.catching_up()
@@ -1837,7 +1835,9 @@ where
                 })
         }
     };
-    if hidden {
+    // Refuse missing and private spaces alike while a peer is saturated.
+    let saturated = partners && held.abroad && session.peer_slots.full();
+    if hidden || (saturated && matches!(&result, Err(BrokerError::Overloaded { .. }))) {
         hold_refusal(started + window).await;
     }
     let mut frames = match result {
@@ -1845,6 +1845,13 @@ where
         Err(error) => vec![refusal(&error)],
     };
     for response in &mut frames {
+        if saturated
+            && response
+                .open::<Refused>()
+                .is_ok_and(|f| f.outcome == Outcome::NotFound)
+        {
+            *response = refusal(&crate::lanes::overloaded(&shared.limits));
+        }
         response.corr = corr;
     }
     frames
@@ -3219,6 +3226,13 @@ where
         }
         (AUTHORITY_CAP, wire::ops::IDENTITY_LOG) => {
             let read: wire::IdentityLogRead = frame.open()?;
+            // A journal can need a partner even when its authorizing space is local.
+            let _place = read
+                .org
+                .filter(|_| read.authority.is_none())
+                .and_then(|org| shared.federation.as_ref()?.home_of(org))
+                .map(|peer| session.peer_slots.take(peer, &shared.limits))
+                .transpose()?;
             let log = crate::identity::log(shared, &caller, read).await?;
             Ok(vec![Frame::wrap(0, &log)?])
         }
@@ -3324,6 +3338,7 @@ where
         .federation
         .as_ref()
         .ok_or_else(|| BrokerError::refused(Outcome::TargetUnavailable))?;
+    let _place = session.peer_slots.take(peer, &shared.limits)?;
     let authorities = crate::org_root::trust(shared, session.caller.org)
         .await?
         .authorities()

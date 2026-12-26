@@ -366,7 +366,36 @@ async fn broken_authority_chain(env: Env) {
     unavailable(&bob.call_frame(service).await, "a service frame");
     bob.close().await;
 
-    let https = Https::new(broker.addr, &env.ca);
+    // Live delivery is suppressed in recovery. Even a live client
+    // must get its requested cursor page in the POST itself.
+    let mut https = Https::new(broker.addr, &env.ca);
+    https.establish(&alice_id).await.unwrap();
+    let cursor = CursorRead {
+        space,
+        after: Seq(added),
+        max: 16,
+    };
+    let batch = vec![rtk_proto::Frame::wrap(7, &cursor).unwrap()];
+    let reply = https
+        .authed(
+            "POST",
+            "/v1/frames?live=1",
+            rtk_codec::to_vec(&batch).unwrap(),
+        )
+        .await;
+    assert_eq!(reply.status, 200);
+    let page: Vec<rtk_proto::Frame> = rtk_codec::from_slice(&reply.body).unwrap();
+    assert!(page.iter().all(|frame| frame.corr == 7));
+    assert!(
+        page.iter()
+            .filter_map(Item::from_frame)
+            .any(|item| item.body().as_deref() == Some(b"before the damage"))
+    );
+    assert_eq!(
+        page.last().unwrap().open::<CursorEnd>().unwrap().space,
+        space
+    );
+
     for path in [
         "/l/anything",
         "/v1/directory?q=",

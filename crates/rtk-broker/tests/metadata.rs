@@ -202,21 +202,24 @@ async fn https_delivery(env: Env) {
         assert_eq!(reply.status, 200);
         let answers: Vec<Frame> = rtk_codec::from_slice(&reply.body).unwrap();
         running.await.unwrap();
-        assert_eq!(answers.len(), 1);
-        assert_eq!(answers[0].corr, 12);
-        let accepted: SendAccepted = open_or_refusal(&answers[0]).unwrap();
+        assert!(answers.is_empty());
+        let (mut accepted, mut delivered) = (None, None);
         loop {
             for frame in client.poll(500).await {
-                if let Some(item @ Item::Message(_)) = Item::from_frame(&frame) {
+                if frame.corr == 12 {
+                    accepted = Some(open_or_refusal::<SendAccepted>(&frame).unwrap());
+                } else if let Some(item @ Item::Message(_)) = Item::from_frame(&frame) {
                     item.annotation().verify(&broker.key).unwrap();
                     assert_eq!(item.space(), elsewhere);
                     assert_eq!(item.body().unwrap(), b"other");
-                    assert_eq!(
-                        item.annotation().statement.message_ref(),
-                        accepted.annotation.statement.message_ref()
-                    );
-                    return accepted;
+                    delivered = Some(item.annotation().statement.message_ref());
                 }
+            }
+            if let Some(reference) = &delivered
+                && let Some(ack) = accepted.take()
+            {
+                assert_eq!(&ack.annotation.statement.message_ref(), reference);
+                return ack;
             }
         }
     })
