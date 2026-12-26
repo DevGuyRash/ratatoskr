@@ -1070,3 +1070,142 @@ async fn wss_returns_after_broker_expiry_when_the_https_route_is_gone() {
     world.all_have(&[0, 1, 2], &expected).await;
     world.close().await;
 }
+
+/// The requester comes back between operational closure and the raised floor.
+/// The server still holds the progress body but must deliver only its header.
+async fn held_progress(backend: Backend) {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let Some(env) = Env::new(backend).await else {
+        eprintln!("Skipped held progress on {backend:?}: backend unavailable");
+        return;
+    };
+    let mut world = World::new(env).await;
+    let space = world.space;
+    for seat in &world.people {
+        sdk::confirm_growth(&seat.member, space).await;
+        seat.member
+            .endpoint
+            .acknowledge_membership(space, None)
+            .await
+            .unwrap();
+    }
+    let Seat {
+        member: requester,
+        client,
+    } = world.people.pop().unwrap();
+    let admin = &world.people[0];
+    let worker = &world.people[1];
+    let owner = &admin.member.endpoint;
+    let sender = &requester.endpoint;
+    let hour = DurationMs::from_hours(1);
+    let capability = owner
+        .grant_capability(
+            space,
+            sender.device_key(),
+            [rtk_policy::Right::new(sdk::NOTIFY_E3).unwrap()].into(),
+            hour,
+        )
+        .await
+        .unwrap();
+    let (id, request) = sender
+        .request(rtk_sdk::RequestSpec {
+            space,
+            thread: sender.space_info(space).await.unwrap().main_thread,
+            op: sdk::NOTIFY_E3.into(),
+            args: Vec::new(),
+            capability,
+            deadline: sender.now().saturating_add(hour),
+            parent: None,
+            audience: Audience::Principals([worker.member.principal].into()),
+            wake: WakeLevel::None,
+            wake_targets: Default::default(),
+        })
+        .await
+        .unwrap();
+    client.wait_accepted(id, PATIENCE).await.unwrap();
+    client.close().await;
+    let bob = &worker.member.endpoint;
+    sdk::eventually(bob, || async {
+        bob.request_snapshot(space, request)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    let runner = rtk_sdk::EffectRunner::new(bob.clone());
+    runner
+        .claim(&worker.client, space, request, Generation(1))
+        .await
+        .unwrap();
+    let claim = bob
+        .history(space)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.kind == Kind::Progress)
+        .unwrap()
+        .message;
+    sdk::eventually(owner, || async {
+        owner.space_info(space).await.unwrap().cursor >= claim.seq
+    })
+    .await;
+    let base = owner.space_info(space).await.unwrap().policy_generation;
+    let (change, _) = owner
+        .change_space_policy(
+            space,
+            base,
+            rtk_sdk::space_management::PolicyChange {
+                retention: rtk_types::RetentionClass::new(hour, Some(DurationMs::from_days(30))),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let seq = admin.client.wait_accepted(change, PATIENCE).await.unwrap();
+    sdk::eventually(bob, || async {
+        bob.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let answers = Answers(AtomicUsize::new(0));
+    let rtk_sdk::EffectOutcome::Done { result, .. } = runner
+        .run(&worker.client, space, request, &answers)
+        .await
+        .unwrap()
+    else {
+        panic!("request did not complete")
+    };
+    let next = say(&worker.member, &worker.client, space, "past the held claim").await;
+    let client = resume(&requester, connector(&world.env, &world.pki, world.address));
+    reads(&requester, next, "past the held claim").await;
+    let snapshot = sender
+        .request_snapshot(space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.result, Some((ResultStatus::Completed, result)));
+    assert_eq!(
+        snapshot.claim.map(|(who, generation, _)| (who, generation)),
+        Some((worker.member.device, Generation(1)))
+    );
+    assert_eq!(
+        sender.history_entry(claim).await.unwrap().unwrap().status,
+        rtk_sdk::HistoryStatus::Withheld
+    );
+    assert!(sender.body(claim).await.is_err());
+    assert!(sender.message_tombstones(claim).await.unwrap().is_empty());
+    assert_eq!(world.env.query_count(Db::Primary,
+        "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2 AND burned=0 AND length(ciphertext)>0",
+        &[SqlParam::Bytes(space.as_bytes().to_vec()), SqlParam::Int(claim.seq.0.try_into().unwrap())]).await, 1);
+    client.close().await;
+    world.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_progress_on_sqlite() {
+    held_progress(Backend::Sqlite).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_progress_on_postgres() {
+    held_progress(Backend::Postgres).await;
+}

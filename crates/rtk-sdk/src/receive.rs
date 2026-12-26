@@ -1167,8 +1167,8 @@ enum Step {
 /// What processing one delivery produced.
 enum Processed {
     Done(DeliveryReport),
-    /// An addressed progress header with evidence of erasure. Its fence can
-    /// still be checked in log order, before the result that triggered the burn.
+    /// An addressed progress header without a body. Its fence can still be
+    /// checked in log order before the result that triggered the burn.
     RetiredProgress(DeliveryReport),
     Wait,
     WaitUntil(Timestamp),
@@ -2072,7 +2072,17 @@ fn header_only(
         receipts: Vec::new(),
         denial: None,
     };
-    Ok(if (burned || proven) && progress {
+    // A live sequencer withholds expired progress under a retention floor.
+    // No erasure proof exists yet. Project only the signed transition, after
+    // the same party, generation and lease checks as an erased progress item.
+    let withheld = !bundled
+        && header
+            .statement
+            .burn_class
+            .triggers
+            .triggers()
+            .contains(&rtk_types::BurnTrigger::OnOperationalClose);
+    Ok(if (burned || proven || withheld) && progress {
         Processed::RetiredProgress(report)
     } else {
         Processed::Done(report)
