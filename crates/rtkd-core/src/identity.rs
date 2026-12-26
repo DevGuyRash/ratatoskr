@@ -154,23 +154,11 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
         feature = "remote-custodian"
     ))]
     if let Some(custodian) = custodian {
-        let current: KtCurrent = client
-            .request(
-                &KtRead {
-                    principal: runtime.principal(),
-                },
-                REQUEST_TIMEOUT,
-            )
+        let carried = runtime
+            .endpoint()
+            .custodian_in_log(&client)
             .await
             .map_err(domain)?;
-        let carried = match current.entry {
-            Some(entry) => runtime
-                .endpoint()
-                .custodian_published(entry)
-                .await
-                .map_err(domain)?,
-            None => false,
-        };
         custodian.publication(carried);
         custodian_published = carried;
     }

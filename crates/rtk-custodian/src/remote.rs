@@ -17,7 +17,7 @@ use rtk_identity::HostMark;
 use rtk_net::tls::{ClientTls, SpkiPin, SpkiPins, TlsIdentity, TrustRoots};
 use rtk_net::{Destination, Limits, Network, SendProgress};
 use rtk_proto::Signed;
-use rtk_types::{Outcome, PrincipalId, Timestamp, defaults};
+use rtk_types::{CustodianClass, Outcome, PrincipalId, Timestamp, defaults};
 use serde::{Deserialize, Serialize};
 use std::{future::Future, sync::Arc};
 use tokio::task::JoinSet;
@@ -59,6 +59,29 @@ pub struct Seen {
     /// Whether its clock and this machine's differ by more than what is dated by the one may be
     /// ahead of the other.
     pub clocks_apart: bool,
+}
+
+impl Seen {
+    /// Whether what an exchange showed earns SC-1 from here, once published.
+    pub fn accepted_digest(&self) -> std::result::Result<[u8; 32], &'static str> {
+        let statement = &self.statement.statement;
+        if !self.separate {
+            return Err(
+                "the custodian runs on this machine, or the two cannot be told apart: that separates nothing from an agent here",
+            );
+        }
+        if statement.claimed != CustodianClass::Sc1
+            || statement.earned_once_published != CustodianClass::Sc1
+            || statement.constructions != [crate::REMOTE]
+        {
+            return Err(
+                "the custodian does not state SC-1: it has no release-signed conformance record for its build",
+            );
+        }
+        statement
+            .digest()
+            .map_err(|_| "the custodian's conformance statement")
+    }
 }
 
 fn apart(one: Timestamp, other: Timestamp) -> bool {

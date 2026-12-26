@@ -227,21 +227,7 @@ pub fn parse<T: DeserializeOwned + Serialize>(text: &str, what: &'static str) ->
 }
 
 /// The marks of the machine this process runs on, for `principal` (§12.9).
-pub fn host_mark(principal: PrincipalId) -> HostMark {
-    let machine = rtk_crypto::MachineId::detect()
-        .ok()
-        .map(|machine| machine.binding());
-    let boot = if cfg!(target_os = "linux") {
-        std::fs::read("/proc/sys/kernel/random/boot_id").ok()
-    } else {
-        None
-    };
-    HostMark::new(
-        principal,
-        machine.as_ref().map(<[u8; 32]>::as_slice),
-        boot.as_deref(),
-    )
-}
+pub use rtk_custodian::host_mark;
 
 /// Refuse to serve an agent from a person's second device.
 pub fn require_not_second_device(state: &Path) -> Result<()> {

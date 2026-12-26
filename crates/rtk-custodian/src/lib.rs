@@ -91,6 +91,8 @@ mod named;
 mod net;
 pub use model::ModelReservation;
 pub mod protocol;
+mod remote_config;
+pub use remote_config::{REMOTE, RemoteConfig, host_mark};
 mod relay;
 #[cfg(feature = "remote-custodian")]
 pub mod remote;

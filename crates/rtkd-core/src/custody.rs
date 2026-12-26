@@ -1250,7 +1250,7 @@ impl CustodianPeer {
     }
 }
 /// The §17.5 row a custodian on another machine constructs, as `rtk_labels::platform` names it.
-pub const REMOTE: &str = "remote-use-api";
+pub use rtk_custodian::REMOTE;
 
 /// A custodian that a stronger class than SC-3 is claimed for. The class is in force only once
 /// this device's principal publishes the custodian's statement in KT (§25 F2), so each identity
@@ -1333,59 +1333,7 @@ impl RemoteCustodian {
         Ok(remote)
     }
     fn open(config: &crate::config::RemoteCustodian) -> Result<Self> {
-        let read = |path: &Path| std::fs::read(path).map_err(Error::from);
-        let target = rtk_net::Destination::parse(&config.endpoint).map_err(domain)?;
-        let origin = rtk_net::Origin::parse(&config.endpoint).map_err(domain)?;
-        let mut policy = rtk_net::NetworkPolicy::default();
-        policy
-            .allowed_ports
-            .insert((target.protocol(), target.port()));
-        policy.allowed_origins.insert(origin.clone());
-        policy
-            .internal_destinations
-            .push(rtk_net::InternalDestination {
-                origin,
-                addresses: config.addresses.iter().copied().collect(),
-            });
-        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let network = rtk_custodian::NetworkConfig {
-            policy,
-            dns: Arc::new(rtk_net::SystemDns::new().map_err(domain)?),
-            roots: rtk_net::tls::TrustRoots::Private(vec![read(&config.ca)?.into()]),
-            clock,
-        };
-        let identity = rtk_net::tls::TlsIdentity::from_pkcs8(
-            vec![read(&config.client_certificate)?.into()],
-            Zeroizing::new(read(&config.client_key)?),
-        )
-        .map_err(domain)?;
-        let pin = |hex: &str| -> Result<rtk_net::tls::SpkiPin> {
-            let bytes: [u8; 32] = data_encoding::HEXLOWER_PERMISSIVE
-                .decode(hex.as_bytes())
-                .ok()
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or_else(|| Error::malformed("remote custodian SPKI pin"))?;
-            Ok(rtk_net::tls::SpkiPin(bytes))
-        };
-        let (active, backups) = config
-            .spki
-            .split_first()
-            .ok_or_else(|| Error::malformed("remote custodian SPKI pins"))?;
-        let pins = rtk_net::tls::SpkiPins::new(
-            pin(active)?,
-            backups.iter().map(|hex| pin(hex)).collect::<Result<_>>()?,
-        )
-        .map_err(domain)?;
-        let expected = config.identity()?;
-        let client = rtk_custodian::remote::RemoteClient::new(
-            network,
-            &config.endpoint,
-            &identity,
-            pins,
-            expected.clone(),
-            crate::second_device::host_mark,
-        )
-        .map_err(domain)?;
+        let (client, expected) = config.open().map_err(domain)?;
         Ok(Self {
             client,
             identity: expected,
@@ -1420,32 +1368,12 @@ impl RemoteCustodian {
             .call(call, published)
             .await
             .map_err(|error| Error::refused(error.outcome(), "the remote custodian"))?;
-        let accepted = Self::accept(&seen);
+        let accepted = seen.accepted_digest();
         let mut standing = self.standing();
         standing.accepted = accepted;
         standing.clocks_apart = seen.clocks_apart;
         drop(standing);
         Ok((answer, seen))
-    }
-    /// Whether what an exchange showed earns SC-1 from here, once published.
-    fn accept(seen: &rtk_custodian::remote::Seen) -> std::result::Result<[u8; 32], &'static str> {
-        let statement = &seen.statement.statement;
-        if !seen.separate {
-            return Err(
-                "the custodian runs on this machine, or the two cannot be told apart: that separates nothing from an agent here",
-            );
-        }
-        if statement.claimed != CustodianClass::Sc1
-            || statement.earned_once_published != CustodianClass::Sc1
-            || statement.constructions != [REMOTE]
-        {
-            return Err(
-                "the custodian does not state SC-1: it has no release-signed conformance record for its build",
-            );
-        }
-        statement
-            .digest()
-            .map_err(|_| "the custodian's conformance statement")
     }
     /// The digest of a statement that is accepted and published, if they are one.
     fn established(&self) -> Option<[u8; 32]> {
