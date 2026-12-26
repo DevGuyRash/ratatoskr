@@ -2057,7 +2057,7 @@ async fn leaving(env: Env) {
     // She comes back, and what she asked in her last stay is over.
     let mut owner = Client::connect(broker.addr, &env.ca, owner_id).await;
     let back = commit(owner_id, space, 2, Generation(1), &[carol_id], &[]);
-    open_or_refusal::<SendAccepted>(&owner.call(&back).await).unwrap();
+    let first = open_or_refusal::<SendAccepted>(&owner.call(&back).await).unwrap();
     let again = bob.call(&takes_out(bob_id, 3, &[carol_id.device])).await;
     assert_eq!(refused(&again), Outcome::PolicyDenied);
     // Nor does it count when it arrives only now.
@@ -2071,6 +2071,18 @@ async fn leaving(env: Env) {
     let out = bob.call(&takes_out(bob_id, 3, &[owner_id.device])).await;
     open_or_refusal::<SendAccepted>(&out).unwrap();
     assert_eq!(refused(&owner.call(&leave).await), Outcome::NotFound);
+    // The owner lost its answer to the Add and is itself out now. Only the exact
+    // old request has an answer. It cannot change the space again.
+    let again = open_or_refusal::<SendAccepted>(&owner.call(&back).await).unwrap();
+    assert!(again.deduplicated);
+    assert_eq!(
+        again.annotation.statement.seq,
+        first.annotation.statement.seq
+    );
+    assert_eq!(
+        refused(&owner.call(&takes_out(owner_id, 4, &[bob_id.device])).await),
+        Outcome::NotFound
+    );
     for client in [owner, bob, carol] {
         client.close().await;
     }

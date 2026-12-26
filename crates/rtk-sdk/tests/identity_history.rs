@@ -1262,6 +1262,83 @@ async fn a_first_code_signed_by_a_key_that_may_not_is_none() {
     assert_eq!(devices(&held), [met.alice.device]);
 }
 
+/// §4.7: Bob has no administrative rights. Carol never reads the revocation journal,
+/// and must be able to verify Bob's Remove from the sealed sequence alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revocation_takes_the_only_administrator_and_a_direct_peer_out() {
+    let mut met = Met::new([9_781, 9_782, 9_783]).await;
+    let (bob, b) = &met.others[0];
+    let carol = &met.others[1].0;
+    introduce(bob, carol).await;
+    let direct = bob.endpoint.spaces().await.unwrap()[0];
+    let team = met
+        .alice
+        .endpoint
+        .create_space(met.pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    for member in [bob, carol] {
+        join(&met.pki, &met.alice, &met.a, member, team).await;
+    }
+    b.read_through(team, WAIT).await.unwrap();
+    common::confirm_growth(bob, team).await;
+    for space in [direct, team] {
+        assert_eq!(
+            bob.endpoint
+                .remove_device(space, met.alice.device)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+    }
+    let phone = met.link(9_784).await;
+    let signer = rtk_crypto::KeyStore::signing_key(&*phone.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let removal = rtk_identity::DeviceSetRemoval {
+        principal: met.alice.principal,
+        device: met.alice.device,
+        removed_at: met.pki.now(),
+    };
+    met.submit(IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+        removal: Signed::sign(removal, &signer).unwrap(),
+        signer: phone.endpoint.device_key(),
+    }))
+    .await;
+    met.read_by(0).await;
+    let (bob, b) = &met.others[0];
+    bob.endpoint.remove_departed(b).await.unwrap();
+    let info = bob.endpoint.space_info(direct).await.unwrap();
+    assert!(!info.devices.contains(&met.alice.device));
+    // Regardless of turn order, Bob can also act immediately.
+    if bob
+        .endpoint
+        .space_info(team)
+        .await
+        .unwrap()
+        .devices
+        .contains(&met.alice.device)
+    {
+        let id = bob
+            .endpoint
+            .remove_device(team, met.alice.device)
+            .await
+            .unwrap();
+        b.wait_accepted(id, WAIT).await.unwrap();
+    }
+    let carol = &met.others[1].0.endpoint;
+    eventually(carol, || async {
+        let info = carol.space_info(team).await.unwrap();
+        info.state == rtk_sdk::SpaceState::Active && !info.devices.contains(&met.alice.device)
+    })
+    .await;
+    for (_, client) in met.others {
+        client.close().await;
+    }
+    met.a.close().await;
+}
+
 /// §4.6: Alice's first device is stolen when she has a second one and never made a code. The thief
 /// signs a first code with it and dates it before the second device. It counts for nobody, whether it
 /// is journaled before the device is removed or after, for whoever was there and for whoever was not.

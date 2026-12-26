@@ -188,6 +188,7 @@ pub(crate) fn guest_says(payload: &Payload) -> Result<()> {
         crate::newcomer::REQUEST_CONTROL,
         crate::space_management::LEAVE_CONTROL,
         crate::verification::CONTROL,
+        crate::departure::CONTROL,
         crate::identity_journal::IDENTITY_CONTROL,
         crate::identity_link::DEVICE_SET_CONTROL,
         crate::device_rotation::DEVICE_ROTATION_CONTROL,
