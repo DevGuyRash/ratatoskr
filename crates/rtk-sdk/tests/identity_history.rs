@@ -1371,6 +1371,9 @@ async fn revocation_takes_the_only_administrator_and_a_direct_peer_out() {
     bob.endpoint.remove_departed(b).await.unwrap();
     let info = bob.endpoint.space_info(direct).await.unwrap();
     assert!(!info.devices.contains(&met.alice.device));
+    // Nobody reads it on her side any more, so Bob does not write to her there (§4.6, §6.11).
+    let open = bob.endpoint.direct_space(met.alice.principal).await;
+    assert_eq!(open.unwrap(), None);
     // Regardless of turn order, Bob can also act immediately.
     if bob
         .endpoint
