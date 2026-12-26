@@ -109,6 +109,7 @@ pub(crate) fn derived(
             }
             for (key, proposal) in page {
                 tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
+                tx.delete(crate::approval::PROPOSED_AUDIENCE, proposal.as_bytes())?;
                 tx.delete("proposal-request", &key)?;
             }
         }
