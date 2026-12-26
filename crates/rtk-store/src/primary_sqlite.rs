@@ -27,7 +27,24 @@ pub struct SqlitePrimaryStore {
 }
 impl SqlitePrimaryStore {
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
+        Self::check_layout(path.as_ref())?;
         Self::new(Some(path.as_ref()))
+    }
+
+    /// Check before WAL setup, or before consuming a server backup. A missing
+    /// database can be created on first start or rebuilt from journals.
+    pub fn check_layout(path: &Path) -> StoreResult<()> {
+        if !path
+            .try_exists()
+            .map_err(|e| StoreError::Backend(e.to_string()))?
+        {
+            return Ok(());
+        }
+        let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(sqlite_error)?;
+        let tx = db.transaction().map_err(sqlite_error)?;
+        has_layout(&tx)?;
+        Ok(())
     }
     pub fn in_memory() -> StoreResult<Self> {
         Self::new(None)
@@ -1002,11 +1019,44 @@ fn applied(db: &Connection, kind: JournalKind, scope: Scope) -> StoreResult<Jour
     .unwrap_or_else(|| Ok(JournalHead::genesis(scope)))
 }
 
+fn has_layout(db: &Connection) -> StoreResult<bool> {
+    if db
+        .table_exists(None, "rtk_primary_layout")
+        .map_err(sqlite_error)?
+    {
+        let current: bool = db
+            .query_row(
+                "SELECT count(*)=1 AND min(version)=?1 FROM rtk_primary_layout",
+                [crate::PRIMARY_LAYOUT],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_error)?;
+        return current
+            .then_some(true)
+            .ok_or(StoreError::IncompatiblePrimary);
+    }
+    if db.table_exists(None, "space_log").map_err(sqlite_error)? {
+        return Err(StoreError::IncompatiblePrimary);
+    }
+    Ok(false)
+}
+
 fn migrate(connection: &Connection) -> StoreResult<()> {
     let transaction =
         rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)
             .map_err(sqlite_error)?;
     let connection = &transaction;
+    if !has_layout(connection)? {
+        connection
+            .execute_batch("CREATE TABLE rtk_primary_layout(version INTEGER NOT NULL)")
+            .map_err(sqlite_error)?;
+        connection
+            .execute(
+                "INSERT INTO rtk_primary_layout VALUES (?1)",
+                [crate::PRIMARY_LAYOUT],
+            )
+            .map_err(sqlite_error)?;
+    }
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS shard_layout(id INTEGER PRIMARY KEY CHECK(id=1),fingerprint BLOB NOT NULL);
          CREATE TABLE IF NOT EXISTS space_moves(space_id BLOB PRIMARY KEY,source TEXT NOT NULL,target TEXT NOT NULL,phase TEXT NOT NULL CHECK(phase IN ('incoming','retired','active')));

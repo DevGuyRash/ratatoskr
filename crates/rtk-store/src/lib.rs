@@ -89,10 +89,19 @@ pub enum AppendOutcome {
     Deduplicated(JournalEntry),
 }
 
+/// Primary records include signed retention controls. Unmarked development
+/// databases predate their current representation (§19).
+pub const PRIMARY_LAYOUT: i32 = 1;
+
 /// Errors shared by the storage traits. Backend details are intentionally reduced to a stable
 /// typed outcome; callers must never infer success from an unavailable or ambiguous write.
 #[derive(Debug, Error)]
 pub enum StoreError {
+    /// Never upgrade an old primary by initializing missing tables.
+    #[error(
+        "This server comes from an incompatible development build. Set it up anew with an empty primary database and a new state directory."
+    )]
+    IncompatiblePrimary,
     /// The lease generation or holder is no longer current.
     #[error("fenced")]
     Fenced,
@@ -149,7 +158,9 @@ impl HasOutcome for StoreError {
             Self::Refused(outcome) => outcome.clone(),
             Self::Burned => Outcome::BurnedBeforeDelivery,
             Self::Compute(error) => error.outcome(),
-            Self::E1Unavailable | Self::Newer(_) => Outcome::CapabilityAbsent,
+            Self::IncompatiblePrimary | Self::E1Unavailable | Self::Newer(_) => {
+                Outcome::CapabilityAbsent
+            }
             Self::DedupTooOld => Outcome::PolicyInputStale,
             Self::EvidenceGap => Outcome::OutcomeUnknown {
                 reason: Some(rtk_types::UnknownReason::EvidenceGap),
@@ -166,7 +177,7 @@ impl HasOutcome for StoreError {
     }
 
     fn explanation(&self) -> Option<String> {
-        matches!(self, Self::Newer(_)).then(|| self.to_string())
+        matches!(self, Self::IncompatiblePrimary | Self::Newer(_)).then(|| self.to_string())
     }
 }
 
