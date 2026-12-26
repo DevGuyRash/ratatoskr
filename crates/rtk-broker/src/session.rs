@@ -264,7 +264,7 @@ pub(crate) struct Session {
     nonces: Mutex<NonceWindow>,
     /// The subscriptions and the frames ready to send.
     pub(crate) outbox: tokio::sync::Mutex<Outbox>,
-    /// One partner cannot hold every request slot of a device (§15.2).
+    /// Reserve home capacity against all partner waits together (§15.2).
     peer_slots: crate::lanes::PeerSlots,
     /// Places for questions to the homes of devices that this session adds.
     pub(crate) questions: tokio::sync::Semaphore,
@@ -2117,7 +2117,7 @@ where
         Some((Reach::Here, space)) => {
             let result =
                 dispatch_here(shared, sessions, router, session, caller, frame, held).await;
-            unless_elsewhere(shared, &asker, space, result).await
+            unless_elsewhere(shared, session, &asker, space, result).await
         }
         Some((Reach::Nowhere, _)) | None => {
             dispatch_here(shared, sessions, router, session, caller, frame, held).await
@@ -2290,6 +2290,7 @@ where
                     let adds = adds.map(|(added, permission)| {
                         (permission.statement.org, added.clone(), permission.clone())
                     });
+                    let _place = session.peer_slots.reserve(&shared.limits)?;
                     Vouched::by_homes(shared, session, adds.collect()).await
                 } else {
                     Vouched::default()
@@ -3174,6 +3175,7 @@ where
             let vouched = match entry {
                 Some(entry) => {
                     let asked = (caller.org, entry.certificate, upgrade.permission.clone());
+                    let _place = session.peer_slots.reserve(&shared.limits)?;
                     Vouched::by_homes(shared, session, vec![asked]).await
                 }
                 None => Vouched::default(),
@@ -3380,7 +3382,7 @@ where
     })
     .await;
     match reach {
-        Reach::Here => unless_elsewhere(shared, caller, space, result).await,
+        Reach::Here => unless_elsewhere(shared, session, caller, space, result).await,
         _ => result,
     }
 }
@@ -3426,7 +3428,7 @@ where
         outbox.subscribe(shared, session, cursor).await
     };
     if matches!(reach, Reach::Here) {
-        result = unless_elsewhere(shared, caller, space, result).await;
+        result = unless_elsewhere(shared, session, caller, space, result).await;
     }
     match result {
         Ok(()) => Ok(Resumed::Yes),
@@ -3468,6 +3470,7 @@ where
     if crate::space::exists(shared, space).await.unwrap_or(true) {
         return Ok(Reach::Here);
     }
+    let _place = session.peer_slots.reserve(&shared.limits)?;
     Ok(match federation.locate(space).await? {
         Some(peer) => Reach::Peer(peer),
         None => Reach::Nowhere,
@@ -3478,6 +3481,7 @@ where
 /// space stands only if every peer can be asked ([`all_peers_answer`]).
 async fn unless_elsewhere<P, J, T>(
     shared: &Arc<Shared<P, J>>,
+    session: &Session,
     caller: &Caller,
     space: SpaceId,
     result: BrokerResult<T>,
@@ -3489,6 +3493,7 @@ where
     if let Err(BrokerError::Refused(Outcome::NotFound)) = &result
         && member_of(shared, caller, space).await.is_err()
     {
+        let _place = session.peer_slots.reserve(&shared.limits)?;
         all_peers_answer(shared).await?;
     }
     result
