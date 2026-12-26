@@ -4131,19 +4131,11 @@ async fn an_effect_whose_answer_a_busy_cell_cannot_take_is_unknown() {
         None,
         env.now(),
     );
-    let free = custodian.explain(p.handle).await.unwrap().remaining_bits;
-    // The release stays open until the answer to the order is there. The time is a hang guard only.
-    rtk_env::failpoints::set(
-        "custodian.release.after_reserve",
-        rtk_env::failpoints::Action::Sleep(120_000),
-    );
+    let pause = rtk_env::failpoints::set_sleep("custodian.release.after_reserve", 120_000);
     let running = paused_use(&custodian, charged);
-    // Bounded waits are hang guards only.
-    tokio::time::timeout(Duration::from_secs(120), async {
-        // An open release holds its charge in reserve; it is spent only when the release closes.
-        while custodian.explain(p.handle).await.unwrap().remaining_bits == free {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    let pause = tokio::task::spawn_blocking(move || {
+        assert!(pause.wait_until_held(Duration::from_secs(120)));
+        pause
     })
     .await
     .expect("the charged use opens its release");
@@ -4158,6 +4150,10 @@ async fn an_effect_whose_answer_a_busy_cell_cannot_take_is_unknown() {
             env.now(),
         ))
         .await;
+    assert!(
+        pause.is_held(),
+        "the charged release must still be paused when the order answers"
+    );
     rtk_env::failpoints::remove("custodian.release.after_reserve");
     assert!(
         fake.seen().iter().any(|seen| seen.path == "/v1/orders"),
