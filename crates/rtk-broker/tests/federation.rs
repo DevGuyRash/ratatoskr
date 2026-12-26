@@ -73,6 +73,7 @@ on_both! {
     the_time_tells_no_private_space_at_a_peer_from_a_missing_one => partners_distance;
     a_commit_is_judged_when_the_partner_has_answered => judged_after_the_answer;
     a_space_goes_on_while_a_partner_is_asked_about_an_addition => space_goes_on;
+    remote_receipts_need_one_matching_confirmation => receipt_confirmation;
     a_refused_space_keeps_no_receipt_from_another => receipts_beside_a_refusal;
     journals_a_peer_does_not_send_leave_room_to_look_for_a_space => room_beside_journals;
     the_next_answer_tells_no_private_space_from_a_missing_one => next_answer;
@@ -1263,6 +1264,82 @@ fn receipt_in(
         now(),
     );
     Signed::sign(receipt.unwrap(), &id.key).unwrap()
+}
+
+/// An outer peer response alone cannot retire a device's signed report (§9.2).
+async fn receipt_confirmation(env: Env) {
+    let org = Org::new(false);
+    let (_, broker, mut fake) = with_fake_peer(&env, &org, None).await;
+    let device = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &device).await;
+    let home = create_space(&mut owner).await;
+    let sent = send_text(&mut owner, home, 0, b"read").await;
+    let away = SpaceId::from_bytes(random16());
+    let report = rtk_proto::Receipts {
+        receipts: vec![receipt_in(
+            &device,
+            away,
+            sent.annotation.statement.message_ref(),
+        )],
+    };
+    let story = async {
+        for _ in 0..5 {
+            assert_eq!(
+                refused(&owner.call(&report).await),
+                Outcome::TargetUnavailable
+            );
+        }
+        assert_eq!(refused(&owner.call(&report).await), Outcome::Malformed);
+        open_or_refusal::<Accepted>(&owner.call(&report).await).unwrap();
+    };
+    let replies = async {
+        let mut attempt = 0;
+        loop {
+            match fake.recv(WAIT).await.expect("partner link stays open") {
+                PeerMessage::Locate { id, space, .. } => {
+                    fake.send(&PeerMessage::Located {
+                        id,
+                        relays: (space == away).then_some(0),
+                    })
+                    .await;
+                }
+                PeerMessage::Request { id, frame, .. } => {
+                    assert!(frame.is::<rtk_proto::Receipts>());
+                    let accepted = Accepted {
+                        seq: None,
+                        data: None,
+                    };
+                    let corr = frame.corr;
+                    let ok = Frame::wrap(corr, &accepted).unwrap();
+                    let refusal = Refused {
+                        outcome: Outcome::Malformed,
+                    };
+                    let frames = match attempt {
+                        0 => vec![],
+                        1 => vec![
+                            Frame::wrap(corr, &rtk_proto::SessionClose { reason: None }).unwrap(),
+                        ],
+                        2 => vec![Frame::wrap(corr + 1, &accepted).unwrap()],
+                        3 => vec![ok.clone(), ok],
+                        4 => vec![Frame::wrap(corr + 1, &refusal).unwrap()],
+                        5 => vec![Frame::wrap(corr, &refusal).unwrap()],
+                        6 => vec![ok],
+                        _ => panic!("unexpected extra request"),
+                    };
+                    attempt += 1;
+                    fake.send(&PeerMessage::Response { id, frames }).await;
+                }
+                _ => {}
+            }
+        }
+    };
+    tokio::select! {
+        () = story => {}
+        () = replies => unreachable!(),
+    }
+    owner.close().await;
+    drop(fake);
+    broker.stop().await;
 }
 
 /// Receipts for several spaces go on to the others when one of them refuses.

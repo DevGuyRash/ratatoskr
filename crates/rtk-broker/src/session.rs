@@ -3623,6 +3623,25 @@ fn passes(error: &BrokerError) -> bool {
     )
 }
 
+/// A receipt group or subscription needs one unambiguous answer from its sequencer.
+fn confirmation(answers: &[Frame], corr: u64) -> BrokerResult<()> {
+    let [answer] = answers else {
+        return Err(BrokerError::refused(Outcome::TargetUnavailable));
+    };
+    if answer.corr == corr {
+        if answer.open::<wire::Accepted>().is_ok() {
+            return Ok(());
+        }
+        if let Ok(Overloaded { retry_after }) = answer.open() {
+            return Err(BrokerError::Overloaded { retry_after });
+        }
+        if let Ok(Refused { outcome }) = answer.open() {
+            return Err(BrokerError::refused(outcome));
+        }
+    }
+    Err(BrokerError::refused(Outcome::TargetUnavailable))
+}
+
 /// Take the receipts for `space`, here or through the peer toward its sequencer.
 async fn take_receipts<P, J>(
     shared: &Arc<Shared<P, J>>,
@@ -3640,15 +3659,7 @@ where
     if let Reach::Peer(peer) = reach {
         let frame = Frame::wrap(corr, &Receipts { receipts })?;
         let answers = forward(shared, peer, space, session, frame, caller.probationary).await?;
-        for answer in &answers {
-            if let Ok(Overloaded { retry_after }) = answer.open() {
-                return Err(BrokerError::Overloaded { retry_after });
-            }
-            if let Ok(Refused { outcome }) = answer.open() {
-                return Err(BrokerError::refused(outcome));
-            }
-        }
-        return Ok(());
+        return confirmation(&answers, corr);
     }
     let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
     let result = ask_session(session, retry, handle(shared, space), |reply| {
@@ -3691,22 +3702,7 @@ where
         let cursors = vec![cursor];
         let frame = Frame::wrap(corr, &SessionResume { cursors })?;
         let answers = forward(shared, peer, space, session, frame, caller.probationary).await?;
-        // A missing or unrelated peer reply cannot attest to a subscription.
-        let [answer] = answers.as_slice() else {
-            return Err(BrokerError::refused(Outcome::TargetUnavailable));
-        };
-        if answer.corr == corr {
-            if answer.open::<wire::Accepted>().is_ok() {
-                return Ok(());
-            }
-            if let Ok(Overloaded { retry_after }) = answer.open() {
-                return Err(BrokerError::Overloaded { retry_after });
-            }
-            if let Ok(Refused { outcome }) = answer.open() {
-                return Err(BrokerError::refused(outcome));
-            }
-        }
-        return Err(BrokerError::refused(Outcome::TargetUnavailable));
+        return confirmation(&answers, corr);
     }
     // Decide a miss before submitting the subscription, which may outlive
     // its waiter. Subscribe itself checks again under actor serialization.
