@@ -665,6 +665,7 @@ fn keep_in_force(ctx: &Ctx<'_>, principal: PrincipalId, changed: bool) -> Result
     let Ok(state) = crate::receive::verdict(state_of(ctx, principal))? else {
         return Ok(());
     };
+    crate::identity_ticket::discard_vetoed_grant(ctx, principal, &state)?;
     let Some(set) = state.controller_set else {
         return Ok(());
     };

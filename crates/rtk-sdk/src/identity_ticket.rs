@@ -201,12 +201,15 @@ impl Endpoint {
             let pending = ctx
                 .tx
                 .get::<PendingReissue>(kind::PENDING_REISSUE, previous.as_bytes())?;
-            let mut replacement = None;
-            let mut original = announcement;
-            let mut acknowledged = false;
-            if let Some(pending) = &pending {
-                let ticket = &pending.grant.ticket;
-                if pending.recipient != recipient
+            let (original, grant) = if let Some(pending) = pending {
+                let bytes = ctx
+                    .tx
+                    .get_secret(kind::PENDING_REISSUE, previous.as_bytes())?
+                    .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+                let saved: TicketGrant = rtk_codec::from_slice(&bytes)?;
+                let ticket = &saved.ticket;
+                if pending.ticket != ticket.id
+                    || pending.recipient != recipient
                     || pending.kind != principal_kind
                     || ticket.custody != custody
                     || !ctx.tx.exists(kind::ENROLLMENT_TICKET, &ticket.id.0)?
@@ -218,15 +221,17 @@ impl Endpoint {
                 if owner != previous {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                original = held;
-                replacement = Some(ticket.principal.ok_or_else(not_usable)?);
-            }
+                (held, Some(saved))
+            } else {
+                (announcement, None)
+            };
+            let mut acknowledged = false;
             // A terminal identity permits only delivery of the replacement
             // authorized by this exact event. No second window or new recipient.
             for record in
                 crate::identity_journal::held_recoveries(ctx.tx, trust, ctx.now, previous)?
             {
-                if record.announcement == original && replacement.is_some() {
+                if record.announcement == original && grant.is_some() {
                     if !matches!(
                         record.state,
                         RecoveryState::WindowOpen { .. } | RecoveryState::Applied { .. }
@@ -244,14 +249,17 @@ impl Endpoint {
                     return Err(Outcome::PolicyDenied.into());
                 }
             }
-            if let Some(pending) = pending {
-                let ticket = &pending.grant.ticket;
+            let replacement = if let Some(saved) = grant {
+                let ticket = &saved.ticket;
                 if ctx.now < ticket.expiry {
-                    return Ok(pending.grant);
+                    return Ok(saved);
                 }
                 ctx.tx.delete(kind::ENROLLMENT_TICKET, &ticket.id.0)?;
                 ctx.tx.delete(kind::REISSUE_TICKET, &ticket.id.0)?;
-            }
+                Some(ticket.principal.ok_or_else(not_usable)?)
+            } else {
+                None
+            };
             let mut lifetime = rtk_types::defaults::TICKET_LIFETIME;
             if !acknowledged {
                 lifetime = DurationMs::from_millis(
@@ -276,11 +284,15 @@ impl Endpoint {
             let pending = PendingReissue {
                 recipient,
                 kind: principal_kind,
-                grant,
+                ticket: grant.ticket.id,
             };
-            ctx.tx
-                .put(kind::PENDING_REISSUE, previous.as_bytes(), &pending)?;
-            Ok(pending.grant)
+            ctx.tx.put_with_secret(
+                kind::PENDING_REISSUE,
+                previous.as_bytes(),
+                &pending,
+                Some(&rtk_codec::to_vec(&grant)?),
+            )?;
+            Ok(grant)
         })
         .await
     }
@@ -294,12 +306,38 @@ impl Endpoint {
     }
 }
 
-/// A bearer token sealed to the operator's key, never the token itself.
+/// The reservation survives a veto so repeating the request cannot open a new
+/// objection window. The sealed grant lives in the separately erasable column.
 #[derive(Serialize, Deserialize)]
 struct PendingReissue {
     recipient: X25519Public,
     kind: PrincipalKind,
-    grant: TicketGrant,
+    ticket: EnrollmentTicketId,
+}
+
+/// Only a verified veto of this exact announcement ends delivery.
+pub(crate) fn discard_vetoed_grant(
+    ctx: &Ctx<'_>,
+    previous: PrincipalId,
+    state: &rtk_identity::IdentityState,
+) -> Result<()> {
+    for record in &state.recoveries {
+        if record.state == rtk_identity::RecoveryState::Vetoed
+            && record.announcement.statement.kind
+                == rtk_identity::RecoveryEventKind::IdentityReissued
+            && record.announcement.statement.device.is_none()
+            && let Some(pending) = ctx
+                .tx
+                .get::<PendingReissue>(kind::PENDING_REISSUE, previous.as_bytes())?
+            && let Some((_, announcement)) = reissue_for(ctx, pending.ticket)?
+            && announcement == record.announcement
+        {
+            return ctx
+                .tx
+                .clear_secret(kind::PENDING_REISSUE, previous.as_bytes());
+        }
+    }
+    Ok(())
 }
 
 fn reissue_for(
@@ -314,7 +352,7 @@ fn forget_grant(ctx: &Ctx<'_>, ticket: EnrollmentTicketId) -> Result<()> {
         && let Some(pending) = ctx
             .tx
             .get::<PendingReissue>(kind::PENDING_REISSUE, previous.as_bytes())?
-        && pending.grant.ticket.id == ticket
+        && pending.ticket == ticket
     {
         ctx.tx.delete(kind::PENDING_REISSUE, previous.as_bytes())?;
     }

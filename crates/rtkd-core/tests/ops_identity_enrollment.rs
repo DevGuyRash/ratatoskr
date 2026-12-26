@@ -1010,6 +1010,19 @@ async fn a_re_issuance_waits_out_its_window_and_a_surviving_device_vetoes_it() {
         Outcome::PolicyDenied,
     );
 
+    // Refusal alone cannot show whether the authority discarded the sealed grant.
+    let retained = || {
+        rusqlite::Connection::open_with_flags(
+            f.dirs[0].path().join("endpoint.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ).unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM sdk_records WHERE key=?1 AND (instr(value, ?2)>0 OR instr(secret, ?2)>0))",
+            rusqlite::params![principal.as_bytes(), rtk_codec::to_vec(&ticket.sealed_token).unwrap()],
+            |row| row.get::<_, bool>(0),
+        ).unwrap()
+    };
+    assert!(retained());
+
     // The surviving device vetoes the re-issuance: it never takes effect.
     reported(
         d.call::<ops::IdentityVeto>(&IdentityVetoRequest {
@@ -1022,6 +1035,10 @@ async fn a_re_issuance_waits_out_its_window_and_a_surviving_device_vetoes_it() {
     reported(
         a.call::<ops::Enroll>(&redeem()).await,
         Outcome::PolicyDenied,
+    );
+    assert!(
+        !retained(),
+        "the verified veto ends delivery of the sealed grant"
     );
     reported(
         a.call::<ops::Enroll>(&enroll(EnrollLink::Reissue {
