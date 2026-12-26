@@ -329,6 +329,7 @@ where
             GateAnswer::Done => return Ok(()),
             GateAnswer::Feed(query) => {
                 call = GateCall::ApplyFeed {
+                    admission: None,
                     handle,
                     snapshot: fetch(query).await?,
                 }

@@ -81,6 +81,7 @@ pub(crate) struct Inner {
     pub(crate) apart: std::sync::atomic::AtomicBool,
     /// Installed by the process owner before serving the daemon.
     pub feed_key: std::sync::OnceLock<rtk_crypto::VerifyingKey>,
+    pub partners: std::sync::OnceLock<crate::feed::Partners>,
     bridge: std::sync::atomic::AtomicBool,
     /// Approved locally for wrapping remote custody backups.
     #[cfg(feature = "remote-custodian")]
@@ -231,6 +232,7 @@ impl Custodian {
                     remote_backup: Default::default(),
                     pins: Default::default(),
                     feed_key: Default::default(),
+                    partners: Default::default(),
                     #[cfg(feature = "test-support")]
                     recipients_vouched: Default::default(),
                     cells,
@@ -291,6 +293,7 @@ impl Custodian {
             remote_backup: Default::default(),
             pins: Default::default(),
             feed_key: Default::default(),
+            partners: Default::default(),
             #[cfg(feature = "test-support")]
             recipients_vouched: Default::default(),
             cells,

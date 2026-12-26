@@ -465,6 +465,13 @@ enum RemoteStep {
         #[arg(long)]
         fingerprint: String,
     },
+    /// On the custodian machine, replace the signed partner list and restart to apply.
+    Partners {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        partner_orgs: PathBuf,
+    },
     /// On the custodian's machine: serve the use API.
     Serve {
         #[arg(long)]
@@ -1954,6 +1961,10 @@ async fn remote_custodian(step: RemoteStep) -> Result<()> {
             key_file,
         } => remote_host::restore(&state_dir, &backup, &key_file),
         RemoteStep::Disconnect { state_dir } => remote_host::disconnect(&state_dir),
+        RemoteStep::Partners {
+            state_dir,
+            partner_orgs,
+        } => remote_host::partners(&state_dir, &partner_orgs),
         RemoteStep::Trust {
             state_dir,
             connection,

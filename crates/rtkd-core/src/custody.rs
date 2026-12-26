@@ -2279,11 +2279,17 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
     if context.bridge {
         custodian.serve_bridge();
     }
-    let broker = match crate::endpoint::load_remote_provision(&state)? {
-        Some(provision) => provision.broker,
-        None => rtk_sdk::local_broker::key(&state.join("broker")).map_err(domain)?,
-    };
-    custodian.pin_feed(broker).map_err(domain)?;
+    match crate::endpoint::load_remote_provision(&state)? {
+        Some(provision) => {
+            custodian.pin_feed(provision.broker).map_err(domain)?;
+            if let Some(list) = crate::partners::installed(&state) {
+                crate::partners::pin_custodian(&custodian, &provision, list)?;
+            }
+        }
+        None => custodian
+            .pin_feed(rtk_sdk::local_broker::key(&state.join("broker")).map_err(domain)?)
+            .map_err(domain)?,
+    }
     let (failed, mut failures) = mpsc::unbounded_channel();
     let calls = Calls {
         custodian: custodian.clone(),

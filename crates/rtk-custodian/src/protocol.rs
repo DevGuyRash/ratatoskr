@@ -618,6 +618,8 @@ pub enum GateCall {
     /// Obtain or repeat this delivery's challenge. Only a signed reply advances it.
     Feed { handle: SecretHandleId },
     ApplyFeed {
+        /// Required for a partner page, absent for home.
+        admission: Option<Box<Signed<rtk_proto::admission::AdmissionReceipt>>>,
         handle: SecretHandleId,
         #[serde(with = "serde_bytes")]
         snapshot: Vec<u8>,

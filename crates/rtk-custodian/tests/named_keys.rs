@@ -819,6 +819,13 @@ async fn remote_reveal(
 /// A share needs the named recipient's own answer to this offer (§7.11, §12.9).
 #[tokio::test]
 async fn import_to_another_principal_requires_its_devices_signed_consent() {
+    share(false).await;
+}
+#[tokio::test]
+async fn partner_consent_uses_its_own_log_and_cannot_name_the_deciding_device() {
+    share(true).await;
+}
+async fn share(across: bool) {
     let env = Env::new();
     let now = env.now();
     let custodian = env.open().await;
@@ -830,7 +837,34 @@ async fn import_to_another_principal_requires_its_devices_signed_consent() {
     let desk = Device::new(67, Some(target));
     let mut org = Org::new();
     org.publish(creator.principal, &[&phone], &controller, now);
-    org.publish(other, &[&desk], &key(KeyClass::Controller), now);
+    let mut partner = Org::new();
+    partner.id = OrgId::from_bytes([8; 16]);
+    if across {
+        let other_device = Device::new(68, Some(custodian.identity().custodian_key));
+        partner.publish(
+            other,
+            &[&desk, &other_device],
+            &key(KeyClass::Controller),
+            now,
+        );
+        custodian
+            .pin_feed(key(KeyClass::Broker).verifying_key())
+            .unwrap();
+        custodian
+            .pin_partners(
+                org.id,
+                vec![(key(KeyClass::Broker).verifying_key(), partner.pins())],
+            )
+            .unwrap();
+        assert!(
+            custodian
+                .provision_named_device(&partner.names(other, &other_device, &[], now), &[])
+                .await
+                .is_err()
+        );
+    } else {
+        org.publish(other, &[&desk], &key(KeyClass::Controller), now);
+    }
     custodian.pin_keys(org.pins());
     let mut policy = own_policy(&creator, target, now);
     policy.recipients[0].principal = other;
@@ -872,7 +906,7 @@ async fn import_to_another_principal_requires_its_devices_signed_consent() {
     ));
     let signed = creator.confirm_with_grants(&phone.key, &policy, &[], now);
     let activate = async |acceptance| {
-        let mut recipient = org.names(other, &desk, &[], now);
+        let mut recipient = (if across { &partner } else { &org }).names(other, &desk, &[], now);
         recipient.acceptance = acceptance;
         custodian
             .activate_named(
@@ -1166,4 +1200,129 @@ async fn generation_for_another_device_requires_the_exact_activation() {
     let payload = sealed(generate(&policy).await);
     assert_eq!(payload.envelopes.len(), 1);
     assert_eq!(payload.envelopes[0].custodian_key, target);
+}
+
+/// A signed snapshot from a listed server is insufficient without the two brokers'
+/// completed admission for the device and space inside this delivery.
+#[tokio::test]
+async fn only_the_admitted_sequencer_can_refresh_a_partner_gift() {
+    use rtk_custodian::{
+        protocol::{GateAnswer, GateCall},
+        serve::answer_gate,
+    };
+    use rtk_proto::admission::{AdmissionReceipt, JournalPermission, ValidatedAdmission};
+    let env = Env::new();
+    let c = env.open().await;
+    let creator = Creator::new(1);
+    let mut policy = own_policy(&creator, c.identity().custodian_key, env.now());
+    policy.recipients[0].principal = principal(AGENT);
+    let handle = policy.handle;
+    let payload = import_payload(&c, &creator, &policy, &token(), env.now()).await;
+    let home = key(KeyClass::Broker);
+    let peer = key(KeyClass::Broker);
+    let org = OrgId::from_bytes([2; 16]);
+    c.pin_feed(home.verifying_key()).unwrap();
+    c.pin_partners(org, vec![(peer.verifying_key(), Org::new().pins())])
+        .unwrap();
+    let mut facts = creator.facts(IngestOrigin::Import);
+    facts.sequencer = Some(peer.verifying_key());
+    c.accept(payload, facts).await.unwrap();
+    let GateAnswer::Feed(q) = answer_gate(&c, GateCall::Feed { handle }).await else {
+        panic!("missing query")
+    };
+    let proof = |space, device, validator: &SigningKey, sequencer: &SigningKey| {
+        let signer = device_key();
+        let principal = principal(AGENT);
+        let certificate = Signed::sign(
+            DeviceCertificate {
+                device,
+                principal,
+                device_key: signer.verifying_key(),
+                client_class: ClientClass::Native,
+                key_custody: KeyCustody::PrincipalHeld,
+                admitted_by: Admitter::Device(device),
+                issued_at: START,
+            },
+            &signer,
+        )
+        .unwrap();
+        let permission = Signed::sign(
+            JournalPermission {
+                device,
+                principal,
+                org,
+                space,
+                sequencer: rtk_proto::BrokerId::from_key(&sequencer.verifying_key()),
+                expires: START.saturating_add(DurationMs::from_hours(1)),
+                consent: None,
+            },
+            &signer,
+        )
+        .unwrap();
+        let validation = Signed::sign(
+            ValidatedAdmission {
+                certificate,
+                permission,
+            },
+            validator,
+        )
+        .unwrap();
+        Box::new(
+            Signed::sign(
+                AdmissionReceipt {
+                    validation,
+                    generation: rtk_types::Generation(1),
+                    joined_at: rtk_types::Seq(1),
+                    accepted_at: START,
+                },
+                sequencer,
+            )
+            .unwrap(),
+        )
+    };
+    let apply = |admission, signer: &SigningKey| GateCall::ApplyFeed {
+        handle,
+        snapshot: fixture_snapshot(q.clone(), signer, env.now()),
+        admission,
+    };
+    for invalid in [
+        apply(None, &peer),
+        apply(None, &home),
+        apply(Some(proof(space(), q.device, &peer, &peer)), &peer),
+        apply(Some(proof(space(), q.device, &home, &home)), &peer),
+        apply(
+            Some(proof(
+                rtk_types::SpaceId::from_bytes([99; 16]),
+                q.device,
+                &home,
+                &peer,
+            )),
+            &peer,
+        ),
+        apply(
+            Some(proof(space(), DeviceId::from_bytes([99; 16]), &home, &peer)),
+            &peer,
+        ),
+        apply(Some(proof(space(), q.device, &home, &peer)), &home),
+    ] {
+        assert!(matches!(
+            answer_gate(&c, invalid).await,
+            GateAnswer::Refused(_)
+        ));
+    }
+    assert_eq!(
+        answer_gate(
+            &c,
+            apply(Some(proof(space(), q.device, &home, &peer)), &peer)
+        )
+        .await,
+        GateAnswer::Done
+    );
+    drop(c);
+    let reopened = env.open().await;
+    reopened.pin_feed(home.verifying_key()).unwrap();
+    assert_eq!(
+        answer_gate(&reopened, GateCall::Feed { handle }).await,
+        GateAnswer::Refused(Outcome::NotAdmitted)
+    );
 }

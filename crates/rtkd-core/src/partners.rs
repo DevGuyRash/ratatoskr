@@ -44,7 +44,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Signed<PartnerList>> {
     Ok(list)
 }
 
-fn read(path: &Path) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     use std::io::Read;
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -217,4 +217,46 @@ pub(crate) async fn trust(endpoint: &Endpoint, list: Option<Signed<PartnerList>>
     }
     tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "the installed list of partner organizations does not count: nobody of another organization is trusted");
     Ok(())
+}
+
+/// The custodian host has its own connection file. A daemon's judgment
+/// of the list or of changes to the home root never replaces this check.
+pub(crate) fn verify_custodian_list(
+    home: &crate::endpoint::RemoteBrokerProvision,
+    list: &Signed<PartnerList>,
+) -> Result<()> {
+    let root = home.anchor.org_root().map_err(domain)?;
+    if root.org() != list.statement.org || root.is_compromised() {
+        return Err(Error::denied(
+            "the partner list must be signed by this custodian's organization",
+        ));
+    }
+    let signed = list.verify(&root.key()).map_err(domain)?;
+    signed.validate().map_err(domain)?;
+    for partner in &signed.partners {
+        require_own_domain(partner, root.namespace(), &signed.partners)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn pin_custodian(
+    custodian: &rtk_custodian::Custodian,
+    home: &crate::endpoint::RemoteBrokerProvision,
+    list: Signed<PartnerList>,
+) -> Result<()> {
+    verify_custodian_list(home, &list)?;
+    let pins = list
+        .statement
+        .partners
+        .into_iter()
+        .map(|p| {
+            Ok((
+                p.broker.broker,
+                crate::connection::recipient_pins(&p.broker, p.kt)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    custodian
+        .pin_partners(home.anchor.org, pins)
+        .map_err(domain)
 }

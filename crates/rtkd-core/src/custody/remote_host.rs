@@ -515,6 +515,18 @@ pub fn trust(state: &Path, connection: &Path, fingerprint: &str) -> Result<()> {
     )
 }
 
+/// Replace the entire list, including with a signed empty list.
+pub fn partners(state: &Path, file: &Path) -> Result<()> {
+    let files = directory(state);
+    let pins = crate::connection::read(&files.join("recipients.toml"))?;
+    let bytes = crate::partners::read(file)?
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "partner list"))?;
+    let list = crate::partners::decode(&bytes)?;
+    crate::partners::verify_custodian_list(&pins.broker, &list)?;
+    write(&files.join(crate::partners::FILE), &bytes)?;
+    print(&serde_json::json!({"partners":list.statement.partners.len(),"restart_required":true}))
+}
+
 /// The recovery key is public. Compare its name on the separate deciding device.
 pub fn backup_key(state: &Path, file: &Path, name: &str) -> Result<()> {
     let files = directory(state);
@@ -626,6 +638,9 @@ pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
         let pins = crate::connection::read(&path)?;
         custodian.pin_feed(pins.broker.broker).map_err(domain)?;
         custodian.pin_keys(crate::connection::recipient_pins(&pins.broker, pins.kt)?);
+        if let Some(list) = crate::partners::installed(&files) {
+            crate::partners::pin_custodian(&custodian, &pins.broker, list)?;
+        }
     }
     let key = files.join("backup-key.rce");
     if key.try_exists()? {
