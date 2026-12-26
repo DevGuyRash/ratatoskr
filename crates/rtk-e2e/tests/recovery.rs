@@ -26,7 +26,8 @@ use std::{
 use support::{Daemon, completed};
 
 /// What a person who recovers reads of the people they had blocked (§12.9).
-const BLOCKS_GONE: &str = "If you have neither, your blocks are gone: people you had blocked can reach you again";
+const BLOCKS_GONE: &str =
+    "If you have neither, your blocks are gone: people you had blocked can reach you again";
 
 /// The admission of `daemon`'s device with `code`, and the code that replaces it. Nothing signed
 /// with the old code is out before the new one was shown.

@@ -356,6 +356,7 @@ fn the_authority_journal_covers_section_19_and_operator_force_close() {
     for (name, event) in authority_events(&keys) {
         let expected = match name {
             "controller-set-change"
+            | "consent-change"
             | "controller-veto"
             | "device-removal"
             | "custodian-key-revocation"
@@ -584,7 +585,10 @@ fn an_opening_that_does_not_fit_is_refused() {
     };
     assert!(!held.open(opening(&other)));
     assert!(held.opening().is_none(), "the wrong one does not stick");
-    assert!(held.open(opening(&one)), "nor does it keep out the right one");
+    assert!(
+        held.open(opening(&one)),
+        "nor does it keep out the right one"
+    );
 
     // Nor is a text read that puts the wrong one beside a commitment.
     let json = serde_json::to_value(&one).unwrap();

@@ -979,7 +979,15 @@ async fn an_undone_start_anew_leaves_nothing_wider_and_a_way_on() {
         confirm_binding(
             &a,
             &daemon,
-            &binding_request(principal, &external, &daemon.working, &both, &[], start, day),
+            &binding_request(
+                principal,
+                &external,
+                &daemon.working,
+                &both,
+                &[],
+                start,
+                day,
+            ),
         )
         .await,
     );
@@ -1061,13 +1069,21 @@ async fn an_undone_start_anew_leaves_nothing_wider_and_a_way_on() {
     let undone = consent_of(&daemon).await;
     assert!(undone.rules.contains(&block) && !undone.rules.contains(&wide));
     for rule in &undone.rules {
-        assert!(before.rules.contains(rule), "{rule:?} came with the undoing");
+        assert!(
+            before.rules.contains(rule),
+            "{rule:?} came with the undoing"
+        );
     }
 
     // The way on names the last statement in the journal, which is the one that was undone.
     let last = endpoint.last_consent_statement().await.unwrap();
     assert_eq!(last, Some(taken.digest().unwrap()));
-    apply(&controller_request(&daemon, anew(last, vec![block.clone()]), &both)).await;
+    apply(&controller_request(
+        &daemon,
+        anew(last, vec![block.clone()]),
+        &both,
+    ))
+    .await;
     assert_eq!(consent_of(&daemon).await.rules, vec![block]);
     a.close().await;
     drop(daemon.runtime);
@@ -1097,6 +1113,10 @@ async fn a_start_anew_names_the_last_statement_also_when_it_was_vetoed() {
             .await,
         Outcome::DurablyQueued,
     );
+    // A key that signed a change signs no second one before the time to object to the first is over.
+    daemon.clock.advance(DurationMs::from_hours(73));
+    maintain_clocked(&daemon).await;
+    assert_eq!(consent_of(&daemon).await, first);
     let last = endpoint.last_consent_statement().await.unwrap();
     assert_eq!(last, Some(digest));
     let both = [&daemon.working, &daemon.recovery];

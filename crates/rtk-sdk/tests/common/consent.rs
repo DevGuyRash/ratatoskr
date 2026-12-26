@@ -8,7 +8,11 @@ use rtk_proto::{
 use rtk_sdk::{BrokerClient, ControllerWrite, SpaceKind};
 use rtk_types::{PrincipalId, SpaceId};
 
-pub fn rule(subject: ConsentSubject, action: ConsentAction, decision: ConsentDecision) -> ConsentRule {
+pub fn rule(
+    subject: ConsentSubject,
+    action: ConsentAction,
+    decision: ConsentDecision,
+) -> ConsentRule {
     let scope = ConsentScope::Global;
     ConsentRule::new(
         subject, action, decision, None, scope, None, false, None, None,
@@ -55,7 +59,12 @@ pub async fn online(broker: &SqliteBroker, member: &Member) -> BrokerClient {
 }
 
 /// The note-to-self that `desk` makes and lets `phone` into.
-pub async fn note_to_self(pki: &Pki, desk: &Member, client: &BrokerClient, phone: &Member) -> SpaceId {
+pub async fn note_to_self(
+    pki: &Pki,
+    desk: &Member,
+    client: &BrokerClient,
+    phone: &Member,
+) -> SpaceId {
     let template = pki.template(SpaceTemplate::Solo);
     let made = desk.endpoint.create_space(template, SpaceKind::Solo).await;
     let space = made.unwrap();

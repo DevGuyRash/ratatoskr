@@ -530,8 +530,8 @@ pub(crate) fn settle(ctx: &Ctx<'_>) -> Result<IdentityState> {
             {
                 let refused = refused(crate::governance::apply_effect(ctx, &record.statement));
                 if !awaits_input(&refused) {
-                    changed |=
-                        refused.is_none() && matches!(body, ControllerStatementBody::RoleBinding(_));
+                    changed |= refused.is_none()
+                        && matches!(body, ControllerStatementBody::RoleBinding(_));
                     ctx.tx
                         .put(kind::IDENTITY_EFFECT, &record.digest, &refused)?;
                 }
@@ -561,10 +561,7 @@ fn refused(applied: Result<()>) -> Option<Outcome> {
 }
 
 fn awaits_input(refused: &Option<Outcome>) -> bool {
-    matches!(
-        refused,
-        Some(Outcome::NotFound | Outcome::PolicyInputStale)
-    )
+    matches!(refused, Some(Outcome::NotFound | Outcome::PolicyInputStale))
 }
 
 /// The consent statements of `state` in effect, in the order they came into it. What was signed by
@@ -627,8 +624,7 @@ fn settle_consent(ctx: &Ctx<'_>, principal: PrincipalId, state: &IdentityState) 
                     let overtaken = earlier
                         .iter()
                         .any(|(_, earlier)| earlier.position > record.position);
-                    if overtaken
-                        || *follows != last_consent(ctx, principal, Some(record.position))?
+                    if overtaken || *follows != last_consent(ctx, principal, Some(record.position))?
                     {
                         Some(Outcome::CasConflict)
                     } else {
@@ -704,9 +700,7 @@ pub(crate) fn last_consent(
         .rev()
         .filter(|entry| before.is_none_or(|before| entry.position < before))
         .find_map(|entry| match entry.event {
-            IdentityEvent::Statement(statement)
-                if statement.statement.body.is_consent_change() =>
-            {
+            IdentityEvent::Statement(statement) if statement.statement.body.is_consent_change() => {
                 Some(statement)
             }
             _ => None,
@@ -1888,19 +1882,17 @@ impl Endpoint {
                 Ok((statement, None))
             })
             .await?;
-        if let Some(known) = known {
+        let write = if let Some(known) = known {
             self.reconsider_airlock().await;
-            return Ok(known);
-        }
-        let submitted = self
-            .submit_identity(
-                client,
-                IdentityEvent::Statement(statement),
-                Submission::Statement(digest),
-                None,
-            )
-            .await?;
-        let write = write_of(&submitted, digest)?;
+            known
+        } else {
+            let event = IdentityEvent::Statement(statement);
+            let submission = Submission::Statement(digest);
+            let submitted = self
+                .submit_identity(client, event, submission, None)
+                .await?;
+            write_of(&submitted, digest)?
+        };
         if write != ControllerWrite::Applied {
             return Ok(write);
         }

@@ -2043,7 +2043,10 @@ pub(crate) async fn enroll_link(
             };
             let (handover, note) = if own_device {
                 let (handover, note) = crate::recovery::admitted(runtime, &approval).await?;
-                (Some(handover), format!("{ANNOUNCED} {} {note}", crate::recovery::BLOCKS_GONE))
+                (
+                    Some(handover),
+                    format!("{ANNOUNCED} {} {note}", crate::recovery::BLOCKS_GONE),
+                )
             } else {
                 (
                     None,

@@ -24,7 +24,8 @@ use rtk_proto::{
 };
 use rtk_sdk::{BackupPlan, BrokerClient, ChainEntry, ConsentRefused, ControllerWrite, SdkError};
 use rtk_types::{
-    ClientClass, DurationMs, HasOutcome, KeyCustody, Outcome, PrincipalId, RegistrationId, SpaceId,
+    ClientClass, DurationMs, HasOutcome, KeyCustody, Outcome, PrincipalId, RegistrationId, Seq,
+    SpaceId,
 };
 use std::sync::Arc;
 
@@ -273,9 +274,8 @@ async fn both_ways_out_of_a_statement_that_a_device_cannot_read() {
     assert_eq!(rules.len(), 2);
     assert!(refuses(&two.phone, dave).await);
     // They go on from the same number, whatever each had counted before.
-    let numbers = [&two.desk, &two.phone].map(async |device| manifest(device).await.version);
-    let [desk, phone] = numbers;
-    assert_eq!(desk.await, phone.await);
+    let version = manifest(&two.desk).await.version;
+    assert_eq!(version, manifest(&two.phone).await.version);
     let third = decided(&two.desk, based(&two.desk, &denies(bob)).await);
     submits(&two.desk, &two.d, third.clone()).await;
     submits(&two.phone, &two.p, third).await;
@@ -383,14 +383,14 @@ async fn a_wrong_opening_neither_sticks_nor_stands_in_the_way() {
         reset(desk, Some([9; 32]), &[]),
     ]
     .map(|body| decided(desk, body));
-    let before = sorted(desk).await;
+    let before = sorted(&two.phone).await;
     for statement in &bad {
         journals(&two.broker, statement);
     }
 
     let notes = two.note_to_self().await;
     let thread = desk.endpoint.space_info(notes).await.unwrap().main_thread;
-    let mut said = 0.into();
+    let mut said = Seq(0);
     for statement in bad.iter().chain([&other]) {
         let control = Payload::Control(ControlPayload::Domain {
             name: "rtk-sdk.consent-openings/1".into(),
@@ -413,12 +413,16 @@ async fn a_wrong_opening_neither_sticks_nor_stands_in_the_way() {
     two.phone.endpoint.sync_identity(&two.p).await.unwrap();
     assert_eq!(sorted(&two.phone).await, before);
 
-    // The desk itself never kept its own word, so it cannot read them and takes the texts.
+    // Who hands their texts in hears that they came to nothing.
     for statement in &bad {
         let written = desk
             .endpoint
             .submit_controller_statement(&two.d, statement.clone());
-        assert_eq!(written.await.unwrap(), ControllerWrite::Applied);
+        let refused = written.await.unwrap_err().outcome();
+        assert!(
+            matches!(refused, Outcome::PolicyDenied | Outcome::CasConflict),
+            "{refused:?}"
+        );
     }
     submits(desk, &two.d, first).await;
     comes_to_refuse(&two.phone, bob).await;
@@ -610,7 +614,9 @@ async fn whoever_lost_every_device_starts_their_rules_anew() {
         certificate: admission.certificate.clone(),
         signer: code.verifying_key(),
     });
-    facts.kt.push(pki.kt(admission.certificate.statement.clone()));
+    facts
+        .kt
+        .push(pki.kt(admission.certificate.statement.clone()));
     let new = made
         .install(&pki, facts, admission.certificate, code.verifying_key())
         .await;
