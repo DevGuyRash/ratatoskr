@@ -1,4 +1,3 @@
-#![cfg(target_os = "linux")]
 //! The Linux system install, proved where it can be: root, real accounts, systemd, socket peer
 //! credentials and file permissions in a disposable guest (PRD §17.5, §7.11, §20.1, §25 F2).
 //!
@@ -17,22 +16,29 @@
 //! proved and the steps it passed. `release-records sign` takes it to sign that build's
 //! conformance record. It also names what it does not cover: [`system_install::OPEN`] lists the parts
 //! that do not pass yet, which run only when they are named.
+#[cfg(target_os = "linux")]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[cfg(target_os = "linux")]
 #[path = "support/guest.rs"]
 mod guest;
+#[cfg(target_os = "linux")]
 #[path = "../examples/release-records.rs"]
 mod release_records;
+#[cfg(target_os = "linux")]
 #[path = "support/mod.rs"]
 mod support;
+#[cfg(target_os = "linux")]
 #[path = "support/system_install.rs"]
 mod system_install;
 
+#[cfg(target_os = "linux")]
 use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
 
+#[cfg(target_os = "linux")]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
@@ -45,6 +51,7 @@ fn main() {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn host(arguments: &[&str]) {
     let named: Vec<&str> = arguments
         .iter()
@@ -191,6 +198,7 @@ fn host(arguments: &[&str]) {
 
 /// Put `built` at `to` without its symbols. They are nearly half of it, and the guest reads, hashes
 /// and copies each program many times.
+#[cfg(target_os = "linux")]
 fn stage(built: &Path, to: &Path) {
     let stripped = std::process::Command::new("strip")
         .arg("--strip-all")
@@ -202,6 +210,7 @@ fn stage(built: &Path, to: &Path) {
 }
 
 /// The directory the guest of `part` sees at `/proof`: the builds, and what the base left.
+#[cfg(target_os = "linux")]
 fn share(work: &Path, part: &str, base: Option<&Path>) -> PathBuf {
     let share = work.join(part);
     std::fs::create_dir_all(share.join("bin")).unwrap();
@@ -217,6 +226,7 @@ fn share(work: &Path, part: &str, base: Option<&Path>) -> PathBuf {
 }
 
 /// Run `part` in a guest of its own, print what it said, and give its report.
+#[cfg(target_os = "linux")]
 fn ran(share: &Path, part: &str) -> serde_json::Value {
     let console = guest::boot(share, Duration::from_secs(90 * 60));
     let log = std::fs::read_to_string(share.join("log")).unwrap_or_default();
@@ -230,6 +240,7 @@ fn ran(share: &Path, part: &str) -> serde_json::Value {
 
 /// Whoever ships the build turns this proof into the records an installer verifies, and cannot
 /// with a proof of other bytes.
+#[cfg(target_os = "linux")]
 fn signs_records(share: &Path, proof: &Path) {
     let desk = share.join("release-desk");
     let output = share.join("records");
@@ -273,3 +284,6 @@ fn signs_records(share: &Path, proof: &Path) {
         .is_err()
     );
 }
+
+#[cfg(not(target_os = "linux"))]
+fn main() {}
