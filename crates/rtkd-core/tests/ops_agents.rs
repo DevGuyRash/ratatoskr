@@ -4,6 +4,8 @@
 //!
 //! The agent is a shell script of the test. No model runs.
 #![cfg(target_os = "linux")]
+#[path = "support/ops_l_api.rs"]
+mod api;
 #[path = "support/ops_daemon.rs"]
 mod daemon;
 #[path = "support/governance.rs"]
@@ -49,7 +51,7 @@ struct World {
     daemon: Option<Daemon>,
     state: Option<tempfile::TempDir>,
     workspace: tempfile::TempDir,
-    _sender_state: tempfile::TempDir,
+    sender_state: tempfile::TempDir,
     _broker: rtk_sdk::local_broker::LocalSequencer,
 }
 
@@ -71,7 +73,7 @@ impl World {
             daemon: None,
             state: Some(state),
             workspace: rtk_testkit::private_tempdir().unwrap(),
-            _sender_state: fixture.dirs.remove(0),
+            sender_state: fixture.dirs.remove(0),
             _broker: fixture.broker,
         }
     }
@@ -1312,4 +1314,192 @@ async fn two_agents_of_one_daemon_share_its_activation_bound() {
         .unwrap();
     assert!(!completed(again).embedded_broker);
     assert!(!daemon.state.path().join("broker/primary.db").exists());
+}
+
+/// The command's cooperative boundaries (§14.6). Only the command learns the incoming
+/// references from its hook and answers them, using its own run's local API access.
+fn busy_command(rtk: &std::ffi::OsStr) {
+    use rtk_delivery::{InterruptState, SafetyCommand, SafetyView};
+
+    let call = |operation: [&str; 2], args: Value| {
+        let output = std::process::Command::new(rtk)
+            .arg("--json")
+            .args(operation)
+            .arg("--args")
+            .arg(args.to_string())
+            .output()
+            .unwrap();
+        let response: Response<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        completed(response)
+    };
+    let briefing = std::io::read_to_string(std::io::stdin()).unwrap();
+    assert!(briefing.contains("long task"));
+    std::fs::write("busy", std::process::id().to_string()).unwrap();
+    for cannot in [false, true] {
+        let hook: InboxHookResult = loop {
+            // The next tool boundary, while the original task is still running.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let result: InboxHookResult = serde_json::from_value(call(
+                ["inbox", "hook"],
+                json!({"event": "Stop", "stop_hook_active": false}),
+            ))
+            .unwrap();
+            if result.briefing.is_some() {
+                break result;
+            }
+        };
+        assert!(hook.briefing.unwrap().contains("yield at the boundary"));
+        let [interrupt] = hook.shown.as_slice() else {
+            panic!("one new interrupt")
+        };
+        let interrupt = *interrupt;
+        let space = interrupt.space;
+        let view: Rce<SafetyView> = serde_json::from_value(call(
+            ["safety", "get"],
+            json!({"space": space, "interrupt": interrupt}),
+        ))
+        .unwrap();
+        assert!(
+            matches!(view.decode().unwrap(), SafetyView::Interrupt(state) if state.state() == InterruptState::Notified)
+        );
+        call(
+            ["inbox", "presented"],
+            json!({"messages": hook.shown, "named": hook.named}),
+        );
+        let report = |command: SafetyCommand| {
+            call(
+                ["safety", "apply"],
+                json!({"space": space, "command": Rce::new(&command).unwrap()}),
+            );
+        };
+        if cannot {
+            report(SafetyCommand::CouldNotInterrupt { interrupt });
+        } else {
+            report(SafetyCommand::AcknowledgeInterrupt { interrupt });
+            while !Path::new("safe").exists() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            report(SafetyCommand::SafePoint { interrupt });
+        }
+    }
+    while !Path::new("release").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_busy_command_reports_interrupts_before_it_exits() {
+    use rtk_delivery::InterruptState;
+    // Re-enter only this test as the daemon's child so the command can encode typed
+    // safety reports without a separate test binary or a channel to the sender.
+    if let Some(rtk) = std::env::var_os("RTK_TEST_BUSY_CLI") {
+        busy_command(&rtk);
+        return;
+    }
+    let mut w = World::new().await;
+    let sdk = w.sender.endpoint();
+    let principal = w.sender.principal();
+    let mut rights = sdk.authority_view(w.space, principal).await.unwrap().rights;
+    rights.insert(rtk_policy::Right::new("interrupt").unwrap());
+    let id = sdk
+        .publish_authority(
+            w.space,
+            principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let broker = w.sender.sequencer().await.unwrap();
+    broker.wait_accepted(id, governance::WAIT).await.unwrap();
+    governance::until(async || sdk.align_broker_rights(&broker, w.space).await.is_ok()).await;
+    let sender = api::Api::start(w.sender_state.path(), w.sender.clone()).await;
+    let script = format!(
+        "echo $$ >> launches\nexport RTK_TEST_BUSY_CLI={:?}\nexec {:?} --exact one_busy_command_reports_interrupts_before_it_exits",
+        rtk_testkit::bin_path("rtk-cli", "rtk"),
+        std::env::current_exe().unwrap()
+    );
+    let config = w
+        .tier_d(&script, "confined = false")
+        .replace("wake = \"urgent\"", "wake = \"interrupt\"");
+    w.start(&config, None).await;
+    w.send("long task", WakeLevel::Normal).await;
+    until(async || !w.read("busy").is_empty()).await;
+    let pid = w.read("busy");
+    let mut interrupts = Vec::new();
+    for terminal in [
+        InterruptState::SafePointReached,
+        InterruptState::ReportedCouldNot,
+    ] {
+        let deadline = w
+            .sender
+            .endpoint()
+            .now()
+            .saturating_add(rtk_types::DurationMs::from_secs(60));
+        let sent = completed(
+            sender
+                .call::<ops::Interrupt>(&InterruptRequest {
+                    space: w.space,
+                    target: w.agent,
+                    interrupt: rtk_proto::InterruptPayload {
+                        request: None,
+                        reason: "yield at the boundary".into(),
+                        deadline,
+                    },
+                })
+                .await,
+        );
+        assert_eq!(sent.granted, WakeLevel::Interrupt);
+        let observe = async |expected: InterruptState| {
+            governance::until(async || {
+                let reports = completed(
+                    sender
+                        .call::<ops::InterruptReports>(&MessageRequest {
+                            message: sent.message,
+                        })
+                        .await,
+                );
+                reports.iter().any(|report| {
+                    let report = report.decode().unwrap();
+                    report.recipient == w.agent && report.interrupt.state() == expected
+                })
+            })
+            .await;
+            assert!(w.sender.endpoint().now() < deadline);
+            assert!(runs(&pid));
+            assert_eq!(
+                w.read("launches").lines().collect::<Vec<_>>(),
+                [pid.as_str()]
+            );
+            let activation = w.status().await.activation.unwrap();
+            assert_eq!(activation.state, ActivationState::Running);
+            assert!(activation.last.is_none());
+        };
+        if terminal == InterruptState::SafePointReached {
+            observe(InterruptState::Acknowledged).await;
+            std::fs::write(w.file("safe"), "").unwrap();
+        }
+        observe(terminal).await;
+        interrupts.push(sent.message);
+    }
+    std::fs::write(w.file("release"), "").unwrap();
+    until(async || w.last_run().await.is_some()).await;
+    for interrupt in interrupts {
+        until(async || {
+            w.told(interrupt)
+                .await
+                .contains(&(ReceiptKind::InjectedIntoContext, WakeTier::B))
+        })
+        .await;
+    }
+    next_wake_window().await;
+    let last = w.last_run().await.unwrap();
+    assert_eq!((last.wakes, last.outcome), (1, None));
+    assert_eq!(
+        w.read("launches").lines().collect::<Vec<_>>(),
+        [pid.as_str()]
+    );
+    sender.close().await;
 }
