@@ -1789,18 +1789,24 @@ impl EndpointRuntime {
                 Some(child) => child.try_wait()?.is_none(),
                 None => true,
             };
+            if running && session.remote.is_none() {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "an embedded broker is already running",
+                ));
+            }
             if running
                 && session
                     .remote
                     .as_ref()
-                    .is_none_or(|route| route.endpoint == endpoint)
+                    .is_some_and(|route| route.endpoint == endpoint)
             {
                 let connected = session
                     .client
                     .connected(std::time::Duration::from_secs(15))
                     .await;
                 // A sequencer on the LAN may have moved since this session found it (§5.1).
-                if connected.is_ok() || session.remote.is_none() || lan.is_none() {
+                if connected.is_ok() || lan.is_none() {
                     let context = crate::renewal::unanswered(&session.client);
                     return connected.map_err(|error| assembly(error, context));
                 }
