@@ -369,6 +369,71 @@ where
     Ok(entry.filter(|entry| entry.principal == principal))
 }
 
+/// A negative visibility check independent of the space mailbox (§13.9).
+/// A positive result alone never authorizes a delivery. Missing rosters go
+/// through the same departure lookup as private ones.
+pub(crate) async fn stored_reader(
+    primary: &impl PrimaryStore,
+    caller: &Caller,
+    space: SpaceId,
+    after: Seq,
+) -> BrokerResult<()> {
+    let roster = primary
+        .read_register(space, roster_key())
+        .await?
+        .map(|bytes| decode::<Roster>(&bytes))
+        .transpose()?
+        .unwrap_or_default();
+    reader_in(primary, space, &roster, caller, after)
+        .await
+        .map(|_| ())
+}
+
+async fn reader_in(
+    primary: &impl PrimaryStore,
+    space: SpaceId,
+    roster: &Roster,
+    caller: &Caller,
+    after: Seq,
+) -> BrokerResult<Recipient> {
+    let is_caller = |entry: &RosterEntry| {
+        entry.principal == caller.principal
+            && (entry.key() == caller.key || entry.rotated_from == Some(caller.key))
+    };
+    let member = roster
+        .members
+        .get(&caller.device)
+        .filter(|entry| is_caller(entry));
+    // A member that asks for nothing from before its stay needs no look at an earlier one.
+    let earlier = member.is_none_or(|entry| after.0.saturating_add(1) < entry.joined_at.0);
+    let left = match roster.departed.get(&caller.device) {
+        Some(left) => Some(left.clone()),
+        None if earlier => primary
+            .read_register(space, crate::wire::departure_key(caller.device))
+            .await?
+            .map(|bytes| decode::<crate::wire::Departure>(&bytes))
+            .transpose()?,
+        None => None,
+    };
+    let left = left
+        .as_ref()
+        .filter(|left| after < left.until && is_caller(&left.entry))
+        .filter(|left| {
+            after.0.saturating_add(1) != left.until.0
+                || member.is_none_or(|entry| entry.joined_at != left.until)
+        });
+    let (entry, until) = match left {
+        Some(left) => (&left.entry, Some(left.until)),
+        None => (member.ok_or_else(BrokerError::not_found)?, None),
+    };
+    Ok(Recipient {
+        device: caller.device,
+        principal: entry.principal,
+        joined_at: entry.joined_at,
+        until,
+    })
+}
+
 /// Start (or find) the actor of `space`.
 pub(crate) fn handle<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId) -> SpaceHandle
 where
@@ -1905,46 +1970,14 @@ where
         if !self.exists() {
             return Err(BrokerError::not_found());
         }
-        let is_caller = |entry: &RosterEntry| {
-            entry.principal == caller.principal
-                && (entry.key() == caller.key || entry.rotated_from == Some(caller.key))
-        };
-        let member = self
-            .roster
-            .members
-            .get(&caller.device)
-            .filter(|entry| is_caller(entry));
-        // A member that asks for nothing from before its stay needs no look at an earlier one.
-        let earlier = member.is_none_or(|entry| after.0.saturating_add(1) < entry.joined_at.0);
-        let left = match self.roster.departed.get(&caller.device) {
-            Some(left) => Some(left.clone()),
-            None if earlier => self
-                .shared
-                .journals
-                .primary
-                .read_register(self.space, crate::wire::departure_key(caller.device))
-                .await?
-                .map(|bytes| decode::<crate::wire::Departure>(&bytes))
-                .transpose()?,
-            None => None,
-        };
-        let left = left
-            .as_ref()
-            .filter(|left| after < left.until && is_caller(&left.entry))
-            .filter(|left| {
-                after.0.saturating_add(1) != left.until.0
-                    || member.is_none_or(|entry| entry.joined_at != left.until)
-            });
-        let (entry, until) = match left {
-            Some(left) => (&left.entry, Some(left.until)),
-            None => (member.ok_or_else(BrokerError::not_found)?, None),
-        };
-        Ok(Recipient {
-            device: caller.device,
-            principal: entry.principal,
-            joined_at: entry.joined_at,
-            until,
-        })
+        reader_in(
+            &self.shared.journals.primary,
+            self.space,
+            &self.roster,
+            caller,
+            after,
+        )
+        .await
     }
 
     /// The checks every write by a member passes first.
