@@ -1042,6 +1042,13 @@ async fn unnamed_operator() {
     let attachment = rtk_codec::from_slice(&ask.request.args).unwrap();
     let (shown, _) = base.decide(&base.bob, &attachment).await;
     assert!(shown.contains("host"), "{shown}");
+    // Preflight checks independent witnesses as well as the broker's feeds.
+    let proof = base.world.pki.kt_current(base.alice.principal);
+    base.alice
+        .endpoint
+        .apply_kt_checkpoint(proof.checkpoint, vec![])
+        .await
+        .unwrap();
     // Whether an operator is named or not, the preflight says only that people have to decide.
     let foretold = PreflightRequest {
         action: PreflightAction::Bridge(request.clone()),
@@ -1389,6 +1396,11 @@ async fn attached_again() {
     let detached = detach(&daemon, first).await;
     assert_eq!(detached.still_member, None);
     held_by(&base.member, space, &[]).await;
+
+    // The service observes the end of the first registration before
+    // considering a second one for the same platform conversation.
+    let old = base.bridge.registration(first).await.unwrap();
+    base.bridge.sync(&old).await.unwrap();
 
     let view = approved(&base, &daemon).await;
     sdk_until(&base, || async {

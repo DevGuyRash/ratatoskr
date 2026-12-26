@@ -126,10 +126,12 @@ pub async fn send(
     space: rtk_types::SpaceId,
     dialogue: &Dialogue,
 ) -> Result<MessageRef> {
-    // These durable replies describe a single proposal or a single change
-    // of copy state. A stop after acceptance must reuse the same outbox row.
+    // Each durable reply describes one proposal, change of copy state or
+    // admission. A stop after acceptance must reuse the same outbox row.
     let once = match dialogue {
-        Dialogue::LinkChallenge { .. } | Dialogue::CopyBurned { .. } => {
+        Dialogue::LinkChallenge { .. }
+        | Dialogue::CopyBurned { .. }
+        | Dialogue::PairWelcome { .. } => {
             let bytes = rtk_codec::to_vec(&("rtk-bridges.reply", dialogue)).map_err(malformed)?;
             let mut key = [0; 16];
             key.copy_from_slice(&rtk_crypto::sha256(&bytes)[..16]);
@@ -525,20 +527,17 @@ impl<T: PlatformTransport> Bridge<T> {
             self.pair_unreachable(pair).await?;
             return Err(Outcome::TargetUnavailable.into());
         }
-        // Each pair has one admission. A lost answer or a stop before the
-        // marker below must find the original outbox entry on the next pass.
-        let outbox = queue(
+        send(
             endpoint,
+            client,
             via.config().space,
             &Dialogue::PairWelcome {
                 registration: pair,
                 space: admission.space,
                 welcome,
             },
-            Some(RequestId::from_bytes(*pair.as_bytes())),
         )
         .await?;
-        client.wait_accepted(outbox, WAIT).await.map_err(mapped)?;
         rtk_env::failpoint!("bridge.pair.welcomed")
             .map_err(|_| Error(Outcome::JournalUnavailable))?;
         self.store.put(key("pair-admitted", &pair)?, true).await?;
