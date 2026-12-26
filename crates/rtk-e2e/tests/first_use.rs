@@ -346,6 +346,17 @@ fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
         &["handling", "begin", "--args", &request.to_string()],
     );
     assert_eq!(begun, "durably-queued");
+    let repeated = machine.rtk(
+        Some("bob"),
+        &["handling", "begin", "--args", &request.to_string()],
+    );
+    assert_eq!(repeated["outcome"], "cas-conflict", "{repeated}");
+    let reason = repeated["reason"].as_str().unwrap();
+    assert!(reason.contains("already begun") && reason.contains("rtk handling get"));
+    machine.done(
+        Some("bob"),
+        &["handling", "get", "--args", &request.to_string()],
+    );
     let mut claim = request.clone();
     claim["generation"] = Value::Null;
     claim["lease"] = json!(300_000);
