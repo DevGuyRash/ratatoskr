@@ -641,7 +641,8 @@ async fn a_ceiling_between_two_role_changes_still_burns() {
     for member in 1..3 {
         away.reads(member, gone).await;
     }
-    assert_eq!(away.expires_everywhere(gone).await, in_force);
+    let latest = away.sent_under(gone).await;
+    assert_eq!(away.expires_everywhere(gone).await, latest);
     owner.close().await;
     away.f.close().await;
 }
@@ -652,6 +653,24 @@ async fn a_ceiling_from_before_a_member_joined_burns_there_too() {
     let away = Away::new().await;
     let owner = api::Api::start(away.f.dirs[0].path(), away.f.members[0].clone()).await;
     away.ceiling(&owner, 60, 0..2).await;
+    // The newcomer only learns the latest projection, not the generation
+    // under which the administrator originally published the envelope.
+    let before = away.send(away.compose("before promotion").await).await;
+    let original = away.sent_under(before).await;
+    moderate(
+        &owner,
+        &[],
+        away.f.space,
+        "moderator",
+        away.f.members[1].principal(),
+        None,
+    )
+    .await;
+    until(async || {
+        let probe = away.send(away.compose("after promotion").await).await;
+        away.sent_under(probe).await > original
+    })
+    .await;
     away.admit_third().await;
     let gone = away.send(away.compose("for the newcomer too").await).await;
     away.reads(2, gone).await;
