@@ -4243,35 +4243,30 @@ async fn destroying_a_cell_after_commit_does_not_block_reopen() {
         )
     };
 
-    // The pause after the commit holds the use before its emission while the cell is destroyed:
-    // long enough for the destruction to begin first even under load. The bounded waits below
-    // are hang guards only.
-    rtk_env::failpoints::set(
-        "custodian.release.after_commit",
-        rtk_env::failpoints::Action::Sleep(3000),
-    );
+    // Hold the committed release before emission until destruction finishes.
+    let pause = rtk_env::failpoints::set_sleep("custodian.release.after_commit", 120_000);
     let running = paused_use(&custodian, make());
     tokio::time::timeout(Duration::from_secs(120), entered.notified())
         .await
         .expect("charged use reaches the destination");
-    tokio::time::timeout(Duration::from_secs(120), async {
-        loop {
-            if custodian.explain(policy.handle).await.unwrap().spent_bits >= 1.0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+    let pause = tokio::task::spawn_blocking(move || {
+        assert!(pause.wait_until_held(Duration::from_secs(120)));
+        pause
     })
     .await
     .expect("the release commits");
-    assert!(!running.is_finished(), "destroy before emission finishes");
+    assert_eq!(
+        custodian.explain(policy.handle).await.unwrap().spent_bits,
+        1.0
+    );
     custodian.destroy_cell(cell.id).await.unwrap();
+    assert!(pause.is_held(), "destroy before emission");
     clock.advance(rtk_types::DurationMs::from_secs(1));
+    rtk_env::failpoints::remove("custodian.release.after_commit");
     let answer = tokio::time::timeout(Duration::from_secs(120), running)
         .await
         .expect("the use finishes")
         .unwrap();
-    rtk_env::failpoints::remove("custodian.release.after_commit");
     assert_eq!(
         refusal(&answer),
         Outcome::SecretUseDenied { reason: None },

@@ -1694,13 +1694,24 @@ async fn an_invitation_made_while_the_last_one_closes_is_sent() {
     let first = airlock().await[0].proposal;
     alice.withdraw_invitation(team.space, bob).await.unwrap();
     // The end reaches the broker, and its reply is held up while she invites again.
-    failpoints::set(STEP, Action::Sleep(1_500));
-    let (closed, ()) = tokio::join!(team.pass(ALICE), async {
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        team.invite(ALICE, BOB).await;
+    // submit blocks its calling thread, so run that pass independently.
+    let pause = failpoints::set_sleep(STEP, 60_000);
+    let endpoint = alice.clone();
+    let client = team.clients[ALICE].clone();
+    let runtime = tokio::runtime::Handle::current();
+    let closing = tokio::task::spawn_blocking(move || {
+        runtime.block_on(endpoint.drive_introductions(&client, None))
     });
+    let pause = tokio::task::spawn_blocking(move || {
+        assert!(pause.wait_until_held(sdk::WAIT));
+        pause
+    })
+    .await
+    .unwrap();
+    team.invite(ALICE, BOB).await;
+    assert!(pause.is_held(), "the earlier invitation is still closing");
     failpoints::remove(STEP);
-    closed.unwrap();
+    closing.await.unwrap().unwrap();
     team.until(
         "the second invitation",
         async || matches!(&airlock().await[..], [held] if held.proposal != first),

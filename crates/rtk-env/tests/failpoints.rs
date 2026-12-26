@@ -168,7 +168,10 @@ fn removing_a_sleep_failpoint_ends_its_pause() {
     let (done, finished) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || done.send(failpoint!("test.held")).unwrap());
     let limit = Duration::from_secs(5);
-    assert!(pause.wait_until_held(limit), "worker never entered the pause");
+    assert!(
+        pause.wait_until_held(limit),
+        "worker never entered the pause"
+    );
     failpoints::remove("test.held");
     finished
         .recv_timeout(limit)

@@ -33,9 +33,6 @@ impl Held {
     const UNTAKEN: &str = "broker.before_membership_commit";
     /// The broker takes late a message that a device sent to a space.
     const UNREAD: &str = "broker.before_send_commit";
-    fn at(place: &'static str) -> Self {
-        Self::until(place, 4000)
-    }
     fn until(place: &'static str, millis: u64) -> Self {
         failpoints::set(place, failpoints::Action::Sleep(millis));
         Self(place)
@@ -583,7 +580,8 @@ async fn a_removal_without_an_answer_is_finished(by: By, unanswered: Unanswered)
             drop(failing);
         }
         Unanswered::Cut => {
-            let held = Held::at(Held::UNTAKEN);
+            let pause = failpoints::set_sleep(Held::UNTAKEN, 4000);
+            let held = Held(Held::UNTAKEN);
             let cut = async {
                 // Every step before the spaces has its answer by then.
                 match by {
@@ -597,9 +595,15 @@ async fn a_removal_without_an_answer_is_finished(by: By, unanswered: Unanswered)
                         until(async || !lost.left().await.contains(&first.device)).await;
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                until(async || pause.is_held()).await;
+                assert!(
+                    road.open.receiver_count() > 1,
+                    "the road carries a connection"
+                );
                 road.open.send_replace(false);
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                // Only the listener keeps a receiver after the relays exit.
+                until(async || road.open.receiver_count() == 1).await;
+                assert!(pause.is_held(), "the connection closed before commit");
                 road.open.send_replace(true);
             };
             tokio::join!(decide, cut);
