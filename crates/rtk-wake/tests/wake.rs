@@ -412,6 +412,11 @@ fn coalescing_preserves_priority_and_budget_exhaustion_does_not_destroy_cover() 
     let mut input = grant_input(&interrupt, &role, &mut budgets, &mut coalescer);
     input.sender = principal(3);
     assert_eq!(grant_wake(input).unwrap().granted, WakeLevel::Interrupt);
+    // A second interrupt must pass its own budget even in the same window.
+    let repeated =
+        grant_wake(grant_input(&interrupt, &role, &mut budgets, &mut coalescer)).unwrap();
+    assert!(!repeated.coalesced);
+    assert_eq!(repeated.granted, WakeLevel::None);
     let mut input = grant_input(&normal, &role, &mut budgets, &mut coalescer);
     input.now = time(1_001);
     assert_eq!(

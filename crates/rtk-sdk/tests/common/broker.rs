@@ -2166,7 +2166,7 @@ where
                 wake_granted: if withheld {
                     WakeLevel::None
                 } else {
-                    header.wake_requested.min(WakeLevel::Urgent)
+                    header.wake_requested
                 },
                 header_digest: digest,
                 epoch,

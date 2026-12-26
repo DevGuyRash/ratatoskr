@@ -154,8 +154,24 @@ pub(super) async fn dispatch(
                 rtk_proto::Payload::Interrupt(input.interrupt),
             );
             compose.wake = rtk_types::WakeLevel::Interrupt;
-            endpoint.endpoint().send(compose).await.map_err(domain)?;
-            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+            compose.audience = rtk_proto::Audience::Principals([input.target].into());
+            compose.wake_targets.insert(input.target);
+            let client = endpoint.sequencer().await?;
+            let sdk = endpoint.endpoint();
+            let id = sdk.send(compose).await.map_err(domain)?;
+            client
+                .wait_accepted(id, std::time::Duration::from_secs(20))
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::SendResult {
+                    message: sdk.sent_ref(id).await.map_err(domain)?,
+                    requested: rtk_types::WakeLevel::Interrupt,
+                    granted: sdk.wake_granted(id).await.map_err(domain)?,
+                    wake_outcome: sdk.wake_outcome(id).await.map_err(domain)?,
+                },
+            )
         }
         (OperationId::Approve, Request::Approve(input)) => {
             // The machine path can only carry a proposal forward. A signed approval is

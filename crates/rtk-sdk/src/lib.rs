@@ -359,7 +359,7 @@ pub use outbound::OutboundEvent;
 pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader};
 pub use posts::{FoundPosts, Post};
 pub use posture::{ControllerLocation, MemberPosture};
-pub use push::{PushPlatform, PushStatus};
+pub use push::{PingDecision, PushPlatform, PushStatus};
 pub use qr::QrReceiver;
 pub use quiet_hours::{BrokerQuietHours, QuietHoursReach, QuietHoursView};
 pub use quorum::{QuorumProgress, QuorumRecord, QuorumWakeSpec};

@@ -8198,12 +8198,18 @@
     "operation": "interrupt",
     "reply": {
       "result": {
-        "generation": 3,
-        "seq": 7
+        "granted": "none",
+        "message": {
+          "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "seq": 7,
+          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "requested": "none",
+        "wake_outcome": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.interrupt/2"
+    "schema": "cli.json.interrupt/3"
   },
   "introduction.send": {
     "operation": "introduction.send",

@@ -9666,9 +9666,13 @@
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
+          },
+          "target": {
+            "$ref": "#/components/schemas/PrincipalId"
           }
         },
         "required": [
+          "target",
           "space",
           "interrupt"
         ],
@@ -54966,7 +54970,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response_Committed"
+                      "$ref": "#/components/schemas/Response_SendResult"
                     },
                     {
                       "properties": {
@@ -55038,7 +55042,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.interrupt/2"
+                          "const": "cli.json.interrupt/3"
                         }
                       }
                     }
@@ -55063,7 +55067,7 @@
         },
         "summary": "Request a cooperative interrupt with its deadline.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.interrupt/2",
+        "x-rtk-json-capability": "cli.json.interrupt/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",

@@ -30279,13 +30279,21 @@
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
+            },
+            "target": {
+              "$ref": "#/$defs/PrincipalId"
             }
           },
           "required": [
+            "target",
             "space",
             "interrupt"
           ],
           "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "RequestId": {
           "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
@@ -30302,7 +30310,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.interrupt/2:request",
+      "$id": "urn:ratatoskr:cli.json.interrupt/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Cooperative two-phase interrupt, with a required deadline.",
@@ -30312,9 +30320,13 @@
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
+        },
+        "target": {
+          "$ref": "#/$defs/PrincipalId"
         }
       },
       "required": [
+        "target",
         "space",
         "interrupt"
       ],

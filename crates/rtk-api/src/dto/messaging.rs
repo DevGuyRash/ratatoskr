@@ -939,6 +939,8 @@ pub struct AndonsInForce {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InterruptRequest {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub target: PrincipalId,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     #[schemars(with = "Via<rtk_proto::InterruptPayload>")]

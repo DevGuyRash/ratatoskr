@@ -583,10 +583,16 @@ async fn activate(
             }
             continue;
         }
-        // Messages that arrive within the window share the run (§11.5).
-        tokio::select! {
-            () = stop.cancelled() => return,
-            () = tokio::time::sleep(window) => {}
+        // Ordinary arrivals share one fixed window. An urgent grant closes
+        // it immediately, including one arriving while we collect (§11.5).
+        let collect = tokio::time::sleep(window);
+        tokio::pin!(collect);
+        while !endpoint.priority_waiting().await.unwrap_or(false) {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = &mut collect => break,
+                result = changes.changed() => if result.is_err() { return; },
+            }
         }
         // Wakes stay due in the durable inbox while every slot is taken: `overloaded` here
         // delays them and drops none (§15.3 W4).
