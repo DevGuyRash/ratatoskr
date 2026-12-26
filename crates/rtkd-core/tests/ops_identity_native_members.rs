@@ -95,12 +95,27 @@ async fn sibling_revocation() {
         .unwrap();
     let epoch = a.space_info(space).await.unwrap().epoch;
     a.acknowledge_membership(space, None).await.unwrap();
+    // Observe an actual session, independently of what the removing endpoint lists.
+    let port = std::fs::read_to_string(directory.join("port")).unwrap();
+    let connector =
+        rtk_sdk::local_broker::connector(&directory, port.trim().parse().unwrap(), b.clock())
+            .unwrap();
+    let other = rtk_sdk::BrokerClient::start(b.clone(), connector);
+    let wait = std::time::Duration::from_secs(20);
+    other.connected(wait).await.unwrap();
+    let mut status = other.status();
     let revoked = completed(
         alice
             .call::<ops::DeviceRevoke>(&DeviceRequest { device: b.device() })
             .await,
     );
     assert!(revoked.seq.0 > 0);
+    tokio::time::timeout(wait, status.wait_for(|state| !state.in_session()))
+        .await
+        .expect("the broker ends the revoked session")
+        .unwrap();
+    assert!(client.status().borrow().in_session());
+    other.close().await;
     assert_eq!(a.space_info(space).await.unwrap().epoch, epoch + 1);
     assert_eq!(
         a.remove_device(space, b.device())
@@ -318,7 +333,7 @@ async fn members() {
         .outcome(),
         rtk_types::Outcome::PolicyDenied
     );
-    // A surviving device revokes a certified sibling through both authority journals.
+    // A surviving device revokes a certified sibling through the broker.
     let identity = a.identity().await.unwrap();
     let sibling = rtk_types::DeviceId::from_bytes([123; 16]);
     let key = rtk_crypto::SigningKey::generate(&mut rand_core::OsRng, rtk_crypto::KeyClass::Device);

@@ -58,7 +58,7 @@ const ANSWERED: &str = "second-device-answer.rce";
 /// command that asked for it gives up.
 const CODE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(15);
 /// The longest text one step carries.
-const MAX_TEXT: usize = 512 * 1024;
+const MAX_TEXT: usize = crate::device_handover::PAGE;
 
 /// What the daemon's device signs of an [`Invitation`].
 const INVITATION: StatementClass = StatementClass::new(
@@ -643,6 +643,15 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
     answer.check(&endpoint.device_key())?;
     // The new device puts its own code in the place of this one below.
     code_before_device(runtime).await?;
+    let client = runtime.sequencer().await?;
+    endpoint.sync_identity(&client).await.map_err(domain)?;
+    crate::device_handover::check_room(
+        endpoint,
+        runtime.principal(),
+        answer.offer.statement.device,
+        false,
+    )
+    .await?;
     let proposal = endpoint
         .propose_link(
             answer.invitation.statement.link.clone(),
@@ -650,7 +659,6 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
         )
         .await
         .map_err(domain)?;
-    let client = runtime.sequencer().await?;
     // The keys held here are stated before they are replaced, so they never count as separated.
     crate::identity::state_custody(runtime, &client).await?;
     let approval = link(runtime, proposal).await?;
@@ -712,7 +720,9 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
         unconfirmed,
     };
     Ok(Admitted {
-        handover: text(&Signed::sign(handover, &device_key(runtime)?).map_err(domain)?)?,
+        handover: crate::device_handover::encode(
+            &Signed::sign(handover, &device_key(runtime)?).map_err(domain)?,
+        )?,
         note,
     })
 }
@@ -839,7 +849,7 @@ fn strangers(set: &ControllerSet, known: &[KeyMaterial]) -> Result<Vec<String>> 
 /// of its keys are controllers in force, and which others are.
 pub async fn finish(state: &Path) -> Result<()> {
     let mut input = DeviceInput::stdin();
-    let text = carried(&mut input).await?;
+    let text = carried(&mut input, crate::device_handover::MAX_REPLY).await?;
     let runtime = second_device(state).await?;
     let unconfirmed = take_on(&runtime, &text).await?;
     let endpoint = runtime.endpoint();
@@ -899,7 +909,8 @@ pub async fn take_on(
     let answered = answered(runtime.state_directory())?
         .ok_or_else(|| Error::refused(Outcome::NotFound, "this device answered no invitation"))?;
     let invited = &answered.invitation.statement;
-    let handover: Signed<Handover> = parse(handover, "device approval")?;
+    let compact: String = handover.split_whitespace().collect();
+    let handover: Signed<Handover> = crate::device_handover::decode(&compact, "device approval")?;
     let handover = handover
         .verify(&invited.link.approving_key)
         .map_err(|_| {
@@ -1020,12 +1031,12 @@ pub async fn sign_statement(state: &Path) -> Result<()> {
 }
 
 pub(crate) async fn read() -> Result<String> {
-    carried(&mut DeviceInput::stdin()).await
+    carried(&mut DeviceInput::stdin(), MAX_TEXT).await
 }
 
-async fn carried(input: &mut DeviceInput) -> Result<String> {
+async fn carried(input: &mut DeviceInput, limit: usize) -> Result<String> {
     let bytes = input
-        .text(MAX_TEXT, "text carried from the other device")
+        .text(limit, "text carried from the other device")
         .await?;
     String::from_utf8(bytes.to_vec())
         .map_err(|_| Error::malformed("text carried from the other device"))

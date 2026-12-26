@@ -762,6 +762,25 @@ impl Endpoint {
         .await
     }
 
+    /// Whether the code brought by this exact rotation still counts for recovery and backups
+    /// in the synchronized journal. A successful repeat alone only proves it once counted.
+    pub async fn recovery_rotation_current(
+        &self,
+        principal: PrincipalId,
+        rotation: Signed<RecoveryKeyRotation>,
+    ) -> Result<bool> {
+        self.run(move |ctx| {
+            let signer = rotation.statement.new_key;
+            if !rotated(ctx, principal, &rotation)?
+                || crate::recovery_handoff::in_force(ctx, principal)? != Some(signer)
+            {
+                return Ok(false);
+            }
+            crate::recovery_handoff::usable(ctx, principal, signer)
+        })
+        .await
+    }
+
     /// Hand over to the next recovery code with `rotation`, which the recovery client signed with the
     /// one it uses up; this device agrees to it. Nothing changes here before the principal's journal
     /// holds it, because a recovery with the old code may be there first. The same rotation again goes

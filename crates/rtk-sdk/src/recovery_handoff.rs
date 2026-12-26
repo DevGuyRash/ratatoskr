@@ -526,6 +526,11 @@ fn names(ctx: &Ctx<'_>, binding: &Signed<BackupKeyBinding>) -> Result<bool> {
     if binding.statement.principal != principal || binding.verify(&signer).is_err() {
         return Ok(false);
     }
+    usable(ctx, principal, signer)
+}
+
+/// Whether the signer in force can be used for backups despite any recovery objections.
+pub(crate) fn usable(ctx: &Ctx<'_>, principal: PrincipalId, signer: VerifyingKey) -> Result<bool> {
     let state = crate::identity_journal::state_of(ctx, principal)?;
     Ok(state.contested_recovery().is_none() && !state.void_codes.contains(&signer))
 }
