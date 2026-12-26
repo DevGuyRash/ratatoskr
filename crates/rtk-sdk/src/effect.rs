@@ -56,6 +56,7 @@ use crate::store::kind;
 
 mod settlement;
 pub use settlement::Shown;
+pub(crate) use settlement::{EXTENSION_TARGET, receive_extension_target};
 
 /// What the deployment declares about an external system (§10.2): only a system that keeps
 /// idempotency keys durably, offers lookup by key and retains keys longer than every retry
@@ -263,11 +264,14 @@ impl HttpSystem {
     /// responses with the same HTTP status.
     pub async fn lookup_response(&self, permit: &EffectPermit) -> Option<rtk_net::HttpResponse> {
         let prefix = self.target.lookup_url.as_deref()?;
-        let destination = Destination::parse(&format!("{prefix}{}", hex(&permit.ext_key.0))).ok()?;
+        let destination =
+            Destination::parse(&format!("{prefix}{}", hex(&permit.ext_key.0))).ok()?;
         let request = HttpRequest::new(http::Method::GET, destination, Zeroizing::new(Vec::new()));
-        self.network.send(request, self.limits, SendProgress::default()).await.ok()
+        self.network
+            .send(request, self.limits, SendProgress::default())
+            .await
+            .ok()
     }
-
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -327,10 +331,12 @@ impl ExternalSystem for HttpSystem {
 
     async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {
         match self.lookup_response(permit).await {
-            Some(response) if response.status.is_success() => LookupAnswer::Found(ExternalResponse {
-                status: Some(response.status.as_u16()),
-                body: response.body.to_vec(),
-            }),
+            Some(response) if response.status.is_success() => {
+                LookupAnswer::Found(ExternalResponse {
+                    status: Some(response.status.as_u16()),
+                    body: response.body.to_vec(),
+                })
+            }
             Some(response) if response.status == http::StatusCode::NOT_FOUND => {
                 LookupAnswer::NotFound
             }
@@ -894,6 +900,19 @@ impl EffectRunner {
             .claim_for(space, thread, request, generation, lease)
             .await?;
         client.wait_accepted(id, WAIT).await?;
+        self.remember_claim(space, request, thread, generation)
+            .await
+    }
+
+    /// Also used after a crash between the claim's acceptance and the local write.
+    /// The caller holds the execution lock.
+    async fn remember_claim(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+        thread: ThreadId,
+        generation: Generation,
+    ) -> Result<()> {
         self.endpoint
             .run(move |ctx| {
                 let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
@@ -1245,6 +1264,28 @@ impl EffectRunner {
         }
         let mut machine = self.machine(&log, classification).await?;
         let effect_key = self.effect_key(space, request).await?;
+        // A replacement knows the signed lookup service but cannot reconstruct
+        // the guest's URL. Bind it by a keyed identifier, never publish the URL.
+        let extension = system
+            .extension_lookup()
+            .map(|prefix| -> Result<_> {
+                let target = rtk_crypto::args_commitment(
+                    &effect_key,
+                    "extension.target",
+                    &(),
+                    system.target(),
+                    &log.effect,
+                )?;
+                Ok(settlement::ExtensionLookup::new(
+                    prefix,
+                    system.declaration().external_retention,
+                    target,
+                ))
+            })
+            .transpose()?;
+        let target = extension
+            .as_ref()
+            .map_or_else(|| system.target().to_owned(), |contract| contract.target());
         // Neither an older record of this device nor a resolution for an earlier attempt says
         // anything about what another device attempted since. A log with neither is recovered from
         // the known attempts below.
@@ -1254,7 +1295,7 @@ impl EffectRunner {
                 &effect_key,
                 &held.op,
                 args.as_slice(),
-                system.target(),
+                target.as_str(),
                 &log.effect,
             )?;
             let mut known = self.attempt_copies(log.effect, complete).await?;
@@ -1279,7 +1320,7 @@ impl EffectRunner {
                     &effect_key,
                     &held.op,
                     args.as_slice(),
-                    system.target(),
+                    target.as_str(),
                     &log.effect,
                 )?
             {
@@ -1315,6 +1356,8 @@ impl EffectRunner {
             held,
             system,
             effect_key,
+            extension,
+            target: &target,
             retries: 0,
             artifact: None,
         };
@@ -1329,6 +1372,14 @@ impl EffectRunner {
                     }
                     Resolution::Abandoned => {
                         return Ok(std::ops::ControlFlow::Break(EffectOutcome::Abandoned));
+                    }
+                    Resolution::ConfirmedNotDone
+                        if log
+                            .extension
+                            .as_ref()
+                            .is_some_and(|c| c.shown == Some(Resolution::ConfirmedNotDone)) =>
+                    {
+                        return run.finish(log, ResultStatus::Failed(Outcome::Failed)).await;
                     }
                     Resolution::ConfirmedNotDone => {
                         // One deliberate re-run under the next attempt epoch (§10.2): the resolved
@@ -1350,21 +1401,7 @@ impl EffectRunner {
 
             // A recorded outcome: finish its append, then act on it.
             if let Some(outcome) = log.outcome.clone() {
-                if !log.outcome_acked {
-                    match self
-                        .append(client, space, EvidenceEvent::Outcome(outcome.clone()))
-                        .await?
-                        .0
-                    {
-                        JournalResult::DurableApplied => {}
-                        JournalResult::Fenced => return Err(SdkError::Outcome(Outcome::Fenced)),
-                        JournalResult::Unavailable => {
-                            return Err(SdkError::Outcome(Outcome::JournalUnavailable));
-                        }
-                    }
-                    log.outcome_acked = true;
-                    self.save(&mut log).await?;
-                }
+                self.ensure_outcome(client, &mut log, &outcome).await?;
                 return match outcome.statement.status {
                     OutcomeStatus::Done => run.finish(log, ResultStatus::Completed).await,
                     OutcomeStatus::FailedDefinite => {
@@ -1394,7 +1431,7 @@ impl EffectRunner {
                     &signer,
                     &run.held.op,
                     args.as_slice(),
-                    system.target(),
+                    target.as_str(),
                     evidence_complete,
                     &run.effect_key,
                 )?;
@@ -1413,7 +1450,7 @@ impl EffectRunner {
                     &run.effect_key,
                     &run.held.op,
                     args.as_slice(),
-                    system.target(),
+                    target.as_str(),
                     &log.effect,
                 )?;
                 copies.retain(|record| record.statement.args_commitment.0 == expected);
@@ -1430,7 +1467,7 @@ impl EffectRunner {
                         &signer,
                         &run.held.op,
                         args.as_slice(),
-                        system.target(),
+                        target.as_str(),
                         complete,
                         &run.effect_key,
                     )?;
@@ -1478,6 +1515,29 @@ impl EffectRunner {
                 .await?;
         }
         Ok(outcome)
+    }
+
+    /// Resume the exact signed PB4 append before publishing its result.
+    async fn ensure_outcome(
+        &self,
+        client: &BrokerClient,
+        log: &mut AttemptLog,
+        outcome: &Signed<OutcomeRecord>,
+    ) -> Result<()> {
+        if log.outcome_acked {
+            return Ok(());
+        }
+        match self
+            .append(client, log.space, EvidenceEvent::Outcome(outcome.clone()))
+            .await?
+            .0
+        {
+            JournalResult::DurableApplied => {}
+            JournalResult::Fenced => return Err(Outcome::Fenced.into()),
+            JournalResult::Unavailable => return Err(Outcome::JournalUnavailable.into()),
+        }
+        log.outcome_acked = true;
+        self.save(log).await
     }
 
     /// Bring reconciliations received from the space into the log.
@@ -2489,6 +2549,8 @@ struct Run<'a, S> {
     client: &'a BrokerClient,
     held: RequestRecord,
     system: &'a S,
+    extension: Option<settlement::ExtensionLookup>,
+    target: &'a str,
     effect_key: EffectKey,
     retries: u32,
     artifact: Option<ExternalResponse>,
@@ -2634,7 +2696,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             &self.effect_key,
             &self.held.op,
             args.as_slice(),
-            self.system.target(),
+            self.target,
             &log.effect,
         )?);
         let record = AttemptRecord {
@@ -2660,7 +2722,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             &self.effect_key,
             &self.held.op,
             args.as_slice(),
-            self.system.target(),
+            self.target,
             &checks,
             now,
         )?;
@@ -2677,11 +2739,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             // increment the durable total (§10.2).
             log.duplicates = log.duplicates.saturating_add(1);
         }
-        log.extension = self.system.extension_lookup().map(|prefix| settlement::ExtensionLookup {
-            prefix: prefix.to_owned(),
-            retention: self.system.declaration().external_retention,
-            shown: None,
-        });
+        log.extension = self.extension.clone();
         log.record = Some(signed);
         log.disclosure = disclosure;
         log.approvals = approvals;
@@ -2719,7 +2777,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             &self.effect_key,
             &self.held.op,
             args.as_slice(),
-            self.system.target(),
+            self.target,
             &checks,
             self.endpoint().now(),
         )?;
@@ -2797,6 +2855,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         log: &AttemptLog,
         record: Signed<AttemptRecord>,
     ) -> Result<()> {
+        let attempt = record.statement.attempt_id;
         self.endpoint()
             .send(Compose::new(
                 log.space,
@@ -2815,6 +2874,21 @@ impl<S: ExternalSystem> Run<'_, S> {
                     }),
                 ))
                 .await?;
+        }
+        if let Some(contract) = &log.extension {
+            let mut copy = Compose::new(
+                log.space,
+                log.thread,
+                Payload::Control(ControlPayload::Domain {
+                    name: EXTENSION_TARGET.into(),
+                    body: rtk_codec::to_vec(&(attempt, contract.destination))?,
+                }),
+            );
+            copy.audience = self.held.audience();
+            let id = self.endpoint().send(copy).await?;
+            // If the executor dies after the POST, its replacement must already
+            // have a durable way to verify the commitment (§10.4).
+            self.client.wait_accepted(id, WAIT).await?;
         }
         Ok(())
     }
@@ -3007,7 +3081,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             &signer,
             &self.held.op,
             args.as_slice(),
-            self.system.target(),
+            self.target,
             evidence_complete,
             &self.effect_key,
         )?;
@@ -3174,7 +3248,10 @@ impl<S: ExternalSystem> Run<'_, S> {
             receipt.clone()
         };
         let posted = self.posted_response(&receipt);
-        let id = self.runner.queue_completion(log, status.clone(), posted.body).await?;
+        let id = self
+            .runner
+            .queue_completion(log, status.clone(), posted.body)
+            .await?;
         rtk_env::failpoint!("executor.pb5")?;
         self.client.wait_accepted(id, WAIT).await?;
         let result = self.endpoint().sent_ref(id).await?;

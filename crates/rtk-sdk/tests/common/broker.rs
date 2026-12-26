@@ -335,6 +335,22 @@ where
         *self.inner.shown_journal.lock().unwrap() = Some(entries);
     }
 
+    async fn claim_generations(&self, space: SpaceId) -> BTreeMap<RequestId, Generation> {
+        self.inner
+            .state
+            .lock()
+            .await
+            .spaces
+            .get(&space)
+            .map(|log| {
+                log.claims
+                    .iter()
+                    .map(|(request, claim)| (*request, claim.next_generation()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     async fn evidence_page(
         &self,
         query: &rtk_broker::endpoint_evidence::SyncRequest,
@@ -362,7 +378,7 @@ where
                     nonce: query.nonce,
                     head,
                     at: self.inner.clock.now(),
-                    claims: BTreeMap::new(),
+                    claims: self.claim_generations(query.space).await,
                 },
                 &self.inner.key,
             )
@@ -1039,20 +1055,7 @@ where
             position = entries.last().unwrap().position() + 1;
             endpoint.replay_evidence(space, entries).await.unwrap();
         }
-        let claims = self
-            .inner
-            .state
-            .lock()
-            .await
-            .spaces
-            .get(&space)
-            .map(|log| {
-                log.claims
-                    .iter()
-                    .map(|(request, claim)| (*request, claim.next_generation()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let claims = self.claim_generations(space).await;
         let proof = Signed::sign(
             rtk_sdk::EvidenceHead {
                 space,

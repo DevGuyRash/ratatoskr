@@ -98,26 +98,27 @@ fn http(
     )
 }
 
-/// A missing key can still be in flight. Only an explicit final negative
-/// promises that the sink also fences any delayed delivery of this key.
-async fn asked(http: &HttpSystem, permit: &EffectPermit) -> Option<Shown> {
-    let reply = http.lookup_response(permit).await?;
-    match reply.status.as_u16() {
-        200 => Some(Shown {
-            resolution: Resolution::ConfirmedDone,
-            response: Some(ExternalResponse { status: Some(200), body: reply.body.to_vec() }),
-            note: "the system the extension called shows that it acted on this call's key".into(),
-        }),
-        404 if reply.body.as_slice() == b"confirmed-not-done" => Some(absent()),
-        _ => None,
-    }
+/// A missing key can still be in flight. A final negative promises that
+/// the sink also fences any delayed delivery of this key.
+enum Answer {
+    Done(ExternalResponse),
+    Absent,
+    Missing,
+    Unknown,
 }
 
-fn absent() -> Shown {
-    Shown {
-        resolution: Resolution::ConfirmedNotDone,
-        response: None,
-        note: "the extension's call did not take effect".into(),
+async fn asked(http: &HttpSystem, permit: &EffectPermit) -> Answer {
+    let Some(reply) = http.lookup_response(permit).await else {
+        return Answer::Unknown;
+    };
+    match reply.status.as_u16() {
+        200 => Answer::Done(ExternalResponse {
+            status: Some(200),
+            body: reply.body.to_vec(),
+        }),
+        404 if reply.body.as_slice() == b"confirmed-not-done" => Answer::Absent,
+        404 => Answer::Missing,
+        _ => Answer::Unknown,
     }
 }
 
@@ -126,10 +127,24 @@ pub(crate) async fn looked_up(
     network: &rtk_net::Network,
     operation: &OperationDescriptor,
     permit: &EffectPermit,
+    never_started: bool,
 ) -> Option<Shown> {
     let prefix = operation.outcome_lookup.as_deref()?;
     let limit = rtk_types::defaults::RESPONSE_BODY_READ_MAX as usize;
-    asked(&http(network, operation, prefix, 0, limit), permit).await
+    match asked(&http(network, operation, prefix, 0, limit), permit).await {
+        Answer::Done(response) => Some(Shown {
+            resolution: Resolution::ConfirmedDone,
+            response: Some(response),
+            note: "the system the extension called shows that it acted on this call's key".into(),
+        }),
+        Answer::Missing if !never_started => None,
+        Answer::Absent | Answer::Missing => Some(Shown {
+            resolution: Resolution::ConfirmedNotDone,
+            response: None,
+            note: "the extension's call did not take effect".into(),
+        }),
+        Answer::Unknown => None,
+    }
 }
 
 struct NetworkSystem<'a> {
@@ -202,15 +217,12 @@ impl ExternalSystem for NetworkSystem<'_> {
         }
     }
     async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {
-        let Some(reply) = self.http.lookup_response(permit).await else {
-            return LookupAnswer::Unknown;
-        };
-        match reply.status.as_u16() {
-            200 => LookupAnswer::Found(ExternalResponse { status: Some(200), body: reply.body.to_vec() }),
+        match asked(&self.http, permit).await {
+            Answer::Done(response) => LookupAnswer::Found(response),
             // "Not acted on" is what permits another send. Where none is left, or the invocation
             // lost its authority to send meanwhile, the outcome stays open: for the reconciler,
             // for the request to be invoked again, or for a person.
-            404 if reply.body.as_slice() != b"confirmed-not-done" => {
+            Answer::Missing => {
                 self.earlier_open.store(true, Ordering::Relaxed);
                 if self.sends.load(Ordering::Relaxed) == 0
                     || authorized(self.endpoint, self.admitted, &self.origin)
@@ -222,7 +234,7 @@ impl ExternalSystem for NetworkSystem<'_> {
                     LookupAnswer::NotFound
                 }
             }
-            _ => LookupAnswer::Unknown,
+            Answer::Absent | Answer::Unknown => LookupAnswer::Unknown,
         }
     }
 }
