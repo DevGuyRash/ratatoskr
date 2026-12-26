@@ -1,4 +1,4 @@
-//! §15.4 broker wake inputs. One start per space actor, followed by committed grants in actor order.
+//! §15.4 broker wake inputs. A start at actor load or checkpoint refresh, followed by committed grants in actor order.
 use rtk_types::{DurationMs, PrincipalId, Seq, SpaceId, WakeLevel};
 use serde::{Deserialize, Serialize};
 

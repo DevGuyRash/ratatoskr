@@ -1426,6 +1426,9 @@ pub(crate) fn space_state_key() -> rtk_proto::DedupKey {
 pub(crate) struct SpaceState {
     /// The next sequence number (mirrors the store's own counter; checked on every append).
     pub(crate) next_seq: rtk_types::Seq,
+    /// Sequence of the last wake checkpoint, changed atomically with its contents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) wake_seq: Option<rtk_types::Seq>,
     /// The space's current MLS epoch.
     pub(crate) epoch: u64,
     /// The roster version: bumped by every membership commit.
@@ -1468,6 +1471,8 @@ impl<'de> Deserialize<'de> for SpaceState {
             changes: crate::wire::compat::Newer<Option<AuthorityChanges>>,
             #[serde(default)]
             last_at: crate::wire::compat::Newer<Option<Timestamp>>,
+            #[serde(default)]
+            wake_seq: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
         }
         let fields: Fields = crate::wire::compat::fields(deserializer)?;
         Ok(Self {
@@ -1478,6 +1483,7 @@ impl<'de> Deserialize<'de> for SpaceState {
             noticed_through: fields.noticed_through,
             changes: fields.changes.0,
             last_at: fields.last_at.0,
+            wake_seq: fields.wake_seq.0,
         })
     }
 }
@@ -1525,6 +1531,7 @@ impl Default for SpaceState {
             noticed_through: 0,
             changes: None,
             last_at: None,
+            wake_seq: None,
         }
     }
 }
