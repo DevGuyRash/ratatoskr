@@ -3685,7 +3685,10 @@ impl Endpoint {
                         // An executor's result and the time on a sealed copy cannot
                         // resolve an attempt. Only its outcome or resolution can.
                         if include_missing_results {
-                            if held.result.is_some() || held.history_only || attempt.effect_class != EffectClass::E2 {
+                            if held.result.is_some()
+                                || held.history_only
+                                || attempt.effect_class != EffectClass::E2
+                            {
                                 continue;
                             }
                         } else if outcome

@@ -345,6 +345,7 @@ pub enum DmRequest {
 pub struct AttachmentInput {
     /// Additional absolute deadline for a message attachment (§8.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<Timestamp>>")]
     pub expires_at: Option<Timestamp>,
     pub name: String,
     pub media_type: String,
@@ -613,6 +614,7 @@ pub struct SendResult {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AttachmentInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<Timestamp>>")]
     pub expires_at: Option<Timestamp>,
     /// This endpoint has erased the key. No assertion about any other copy.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
