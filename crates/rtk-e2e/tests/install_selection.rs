@@ -12,5 +12,8 @@ fn a_typo_never_selects_a_partial_run() {
 #[test]
 fn the_full_proof_requires_the_wake_and_restart_journey() {
     assert!(install_parts::select(&[]).unwrap().contains(&"waking"));
-    assert_eq!(install_parts::select(&["waking", "waking"]).unwrap(), ["waking"]);
+    assert_eq!(
+        install_parts::select(&["waking", "waking"]).unwrap(),
+        ["waking"]
+    );
 }

@@ -194,6 +194,7 @@ echo $$ >> runs
 ref=$(sed -n 's/^- wake, .* ref \({{.*}}\)$/\1/p' briefing | head -n 1)
 {rtk} --json ack --args "{{\"message\": $ref}}" > ack
 {rtk} --json config set --args '{{"toml": ""}}' > config
+[ "$?" -eq 3 ]
 "#,
             rtk = program("rtk").display()
         ),

@@ -16,12 +16,12 @@
 //! A passing run of all of it writes `system-install-proof.json` to the target directory: the exact build it
 //! proved and the steps it passed. `release-records sign` takes it to sign that build's
 //! conformance record.
-#[path = "support/install_parts.rs"]
-mod install_parts;
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
 #[path = "support/guest.rs"]
 mod guest;
+#[path = "support/install_parts.rs"]
+mod install_parts;
 #[path = "../examples/release-records.rs"]
 mod release_records;
 #[path = "support/mod.rs"]

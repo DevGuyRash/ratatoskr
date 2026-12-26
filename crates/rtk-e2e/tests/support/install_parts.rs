@@ -12,8 +12,13 @@ const PARTS: [&str; 7] = [
 pub fn select(named: &[&str]) -> Result<Vec<&'static str>, String> {
     for name in named {
         if !PARTS.contains(name) {
-            return Err(format!("unknown system_install part {name:?}, expected one of {PARTS:?}"));
+            return Err(format!(
+                "unknown system_install part {name:?}, expected one of {PARTS:?}"
+            ));
         }
     }
-    Ok(PARTS.into_iter().filter(|part| named.is_empty() || named.contains(part)).collect())
+    Ok(PARTS
+        .into_iter()
+        .filter(|part| named.is_empty() || named.contains(part))
+        .collect())
 }
