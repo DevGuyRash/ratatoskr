@@ -28,6 +28,21 @@ fn all_102_standing_scenarios_execute_and_pass() {
                 .all(|(name, ok)| !name.is_empty() && *ok)
         );
     }
+    let swap = report
+        .iter()
+        .find(|scenario| scenario.id == "H-FED-2")
+        .unwrap();
+    for required in [
+        "E2 swap forbids a second call while lookup is pending",
+        "E2 swap recovers the original sink result",
+    ] {
+        assert!(
+            swap.checks
+                .iter()
+                .any(|(name, passed)| name == required && *passed),
+            "{required}"
+        );
+    }
     let mut failed = report[0].clone();
     failed.record_check("failed surface check".into(), false);
     failed.record_check("later passing surface check".into(), true);
