@@ -227,6 +227,7 @@ impl Custodian {
                 txn.record(
                     keys,
                     UseLedgerEntry {
+                        scope: None,
                         seq: 0,
                         use_class: None,
                         handle: call.handle,

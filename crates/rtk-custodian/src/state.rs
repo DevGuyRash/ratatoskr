@@ -240,12 +240,33 @@ pub(crate) struct PendingImport {
     pub exposure: Vec<String>,
 }
 
+/// Signed provenance of a use (§7.11) or a controller grant (§25 D4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerScope {
+    pub space: SpaceId,
+    pub principal: PrincipalId,
+    pub generation: rtk_types::Generation,
+}
+
+impl HandleRecord {
+    pub(crate) fn scope(&self, principal: PrincipalId) -> LedgerScope {
+        LedgerScope {
+            space: self.space,
+            principal,
+            generation: self.bundle.policy.generation,
+        }
+    }
+}
+
 /// One entry of the sealed use ledger (§7.11 "Use ledger"): handle, use, destination, slice
 /// ordinal or register slot, time, outcome, and the `reveal-equivalent` mark. Signed by the
 /// custodian; the endpoint sends it as a sealed control message visible to the secret's
 /// creator and recipients. It never holds the value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UseLedgerEntry {
+    /// Absent on historical entries and events without a caller.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<LedgerScope>,
     /// The custodian's ledger sequence.
     pub seq: u64,
     /// The secret.
@@ -285,6 +306,8 @@ impl<'de> Deserialize<'de> for UseLedgerEntry {
         struct Fields {
             seq: u64,
             handle: SecretHandleId,
+            #[serde(default)]
+            scope: rtk_proto::compat::Newer<Option<LedgerScope>>,
             use_class: Option<rtk_types::UseClass>,
             event: LedgerEvent,
             use_name: String,
@@ -302,6 +325,7 @@ impl<'de> Deserialize<'de> for UseLedgerEntry {
         Ok(Self {
             seq: fields.seq,
             handle: fields.handle,
+            scope: fields.scope.0,
             use_class: fields.use_class,
             event: fields.event,
             use_name: fields.use_name,

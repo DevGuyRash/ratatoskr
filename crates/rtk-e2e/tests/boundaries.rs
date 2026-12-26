@@ -1927,6 +1927,27 @@ async fn rotated_key(backend: common::Backend) {
         first.verify(signed.as_bytes(), &signature).is_err(),
         "the old key never signs again"
     );
+    let mut audit = rtk_secrets::budget::SpendAudit::default();
+    let mut spends = Vec::new();
+    for entry in fixture.ledger(handle).await {
+        if let Some(stamp @ rtk_secrets::budget::SpendStamp::Partitioned { ordinal, .. }) =
+            entry.stamp
+        {
+            let scope = entry.scope.unwrap();
+            assert_eq!(scope.space, fixture.up.solo.space);
+            assert_eq!(scope.principal, fixture.up.principal);
+            audit
+                .observe(stamp)
+                .expect("fresh counts never repeat a spend");
+            spends.push((scope.generation.0, ordinal, stamp));
+        }
+    }
+    assert_eq!(
+        spends.iter().map(|&(g, n, _)| (g, n)).collect::<Vec<_>>(),
+        [(1, 1), (1, 2), (2, 1)]
+    );
+    assert!(audit.observe(spends[2].2).is_err());
+    assert!(audit.contradicted());
     fixture.stop().await;
 }
 #[cfg(target_os = "linux")]

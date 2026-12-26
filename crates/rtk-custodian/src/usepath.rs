@@ -49,6 +49,7 @@ const PARAM_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
 
 /// The adapter work a use was admitted for.
 pub(crate) struct Prepared {
+    scope: crate::LedgerScope,
     #[cfg(feature = "egress-proxy")]
     contained: Option<crate::sidecar::ContainedPlan>,
     model_reservation: Option<crate::model::ModelReservation>,
@@ -198,19 +199,20 @@ impl Custodian {
             return Ok(None);
         }
         self.transact(|txn, durable| {
-            if !durable
+            let Some(cell) = durable
                 .state
                 .cells
                 .values()
-                .any(|cell| cell.key == request.cell_key && !cell.destroyed)
-            {
+                .find(|cell| cell.key == request.cell_key && !cell.destroyed)
+            else {
                 return Ok(None);
-            }
+            };
             let Some(record) = txn.handle(&request.handle) else {
                 return Ok(None);
             };
             let clause = record.bundle.policy.clause(&request.use_name).ok();
             let entry = UseLedgerEntry {
+                scope: Some(record.scope(cell.principal)),
                 seq: 0,
                 use_class: clause.map(|clause| clause.class),
                 handle: request.handle,
@@ -269,24 +271,24 @@ impl Custodian {
         };
         let now = self.now();
         let content = call.content.as_ref().map(|c| c.as_slice());
-        let (record, cell_id) = self
+        let (record, cell_id, principal) = self
             .read(|state, _| {
                 let record = state
                     .handles
                     .get(&request.handle)
                     .cloned()
                     .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
-                let cell_id = state
+                let (cell_id, principal) = state
                     .cells
                     .iter()
                     .find(|(_, c)| c.key == request.cell_key)
-                    .map(|(id, _)| *id)
+                    .map(|(id, cell)| (*id, cell.principal))
                     .ok_or_else(|| Error::denied("passport cell is not attested here"))?;
-                Ok((record, cell_id))
+                Ok((record, cell_id, principal))
             })
             .await?;
         let prepared = self
-            .prepare_use(&record, &request, content, &call.facts, now)
+            .prepare_use(&record, principal, &request, content, &call.facts, now)
             .await?;
         // One cell has one ordered release channel. Queue its charged uses before
         // admission so a live release barrier is never reported as a policy refusal.
@@ -393,6 +395,7 @@ impl Custodian {
     async fn prepare_use(
         &self,
         record: &HandleRecord,
+        principal: rtk_types::PrincipalId,
         request: &UseRequest,
         content: Option<&[u8]>,
         facts: &crate::protocol::GateFacts,
@@ -404,6 +407,7 @@ impl Custodian {
             rtk_codec::from_slice_with_limits(&request.parameters, PARAM_LIMITS)
                 .map_err(|_| outside())?;
         let mut prepared = Prepared {
+            scope: record.scope(principal),
             #[cfg(feature = "egress-proxy")]
             contained: None,
             model_reservation: facts.model_reservation.clone(),
@@ -659,6 +663,9 @@ impl Custodian {
                 .cell(&cell_id)
                 .cloned()
                 .ok_or_else(|| Error::denied("passport cell no longer exists"))?;
+            if prepared.scope != record.scope(cell.principal) {
+                return Err(Outcome::EpochStale.into());
+            }
             let attestation = attestation(&cell, now);
             let custody = if cell.isolated
                 && !withheld
@@ -860,6 +867,7 @@ impl Custodian {
                     let signed = txn.record(
                         keys,
                         UseLedgerEntry {
+                            scope: Some(prepared.scope),
                             seq: 0,
                             use_class: Some(prepared.clause.class),
                             handle: request.handle,
@@ -1082,6 +1090,7 @@ impl Custodian {
                 }
                 Err(e) => {
                     let entry = UseLedgerEntry {
+                        scope: Some(prepared.scope),
                         seq: 0,
                         use_class: Some(prepared.clause.class),
                         handle: request.handle,
@@ -1686,6 +1695,7 @@ impl Custodian {
                 let signed = txn.record(
                     keys,
                     UseLedgerEntry {
+                        scope: Some(prepared.scope),
                         seq: 0,
                         use_class: Some(prepared.clause.class),
                         handle: request.handle,
@@ -1742,6 +1752,7 @@ impl Custodian {
                 txn.record(
                     keys,
                     UseLedgerEntry {
+                        scope: Some(prepared.scope),
                         seq: 0,
                         use_class: Some(prepared.clause.class),
                         handle: request.handle,
@@ -1865,6 +1876,7 @@ impl Custodian {
                 let signed = txn.record(
                     keys,
                     UseLedgerEntry {
+                        scope: Some(prepared.scope),
                         seq: 0,
                         use_class: Some(prepared.clause.class),
                         handle: request.handle,

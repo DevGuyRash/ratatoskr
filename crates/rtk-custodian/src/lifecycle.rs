@@ -120,6 +120,7 @@ impl Custodian {
             txn.record(
                 keys,
                 UseLedgerEntry {
+                    scope: None,
                     seq: 0,
                     use_class: None,
                     handle,
@@ -161,6 +162,7 @@ impl Custodian {
                 txn.record(
                     keys,
                     UseLedgerEntry {
+                        scope: None,
                         seq: 0,
                         use_class: None,
                         handle,
@@ -198,6 +200,7 @@ impl Custodian {
             txn.record(
                 keys,
                 UseLedgerEntry {
+                    scope: None,
                     seq: 0,
                     use_class: None,
                     handle,

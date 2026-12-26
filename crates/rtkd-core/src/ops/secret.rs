@@ -1289,9 +1289,15 @@ fn policy_from_input(
                         .ok_or_else(|| {
                             Error::refused(Outcome::NotAdmitted, "slice recipient custodian")
                         })?;
+                    // Fresh counts restart at one. Carried counts instead retain the
+                    // signed slice ID and basis (CountBudget::carry_into).
+                    let digest = rtk_proto::tagged_digest(
+                        "ratatoskr.secret.fresh-slice/1",
+                        &(handle, slot.generation, index as u64),
+                    )
+                    .map_err(domain)?;
                     let mut id = [0u8; 16];
-                    id[..8].copy_from_slice(&(index as u64).to_be_bytes());
-                    id[8..].copy_from_slice(&handle.as_bytes()[..8]);
+                    id.copy_from_slice(&digest[..16]);
                     Ok(SliceGrant {
                         id: SliceId(id),
                         custodian,
