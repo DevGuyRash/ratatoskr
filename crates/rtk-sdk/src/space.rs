@@ -3964,7 +3964,7 @@ const MAX_ASKED_THROUGH_A_BRIDGE: usize = 16;
 
 /// Whether many people may stand behind `inviter`: a service, by the credential its organization
 /// signed, or whoever is attached as a bridge to a space of this device.
-fn may_be_a_bridge(ctx: &Ctx<'_>, inviter: PrincipalId) -> Result<bool> {
+pub(crate) fn may_be_a_bridge(ctx: &Ctx<'_>, inviter: PrincipalId) -> Result<bool> {
     let kind = facts::load(ctx.tx, inviter)?.map(|facts| facts.credential.statement.kind);
     Ok(kind == Some(rtk_proto::PrincipalKind::Service)
         || crate::bridge_approval::is_attached(ctx, inviter)?)

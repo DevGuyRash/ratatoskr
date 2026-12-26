@@ -122,6 +122,15 @@ fn consent_key(space: SpaceId, device: DeviceId, secret: &[u8; 32]) -> Vec<u8> {
     [space.as_bytes().as_slice(), device.as_bytes(), secret].concat()
 }
 
+/// A service principal is a bridge in this build (§17.5). Its own
+/// platform credential is local to its custodian, never a shared gift.
+pub(crate) fn require_recipient(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
+    if crate::space::may_be_a_bridge(ctx, principal)? {
+        return Err(Outcome::UnsupportedForRecipient.into());
+    }
+    Ok(())
+}
+
 /// This principal's decision on a secret from `sender` (§12.9, §25 F3): one it only carries is S1,
 /// one sealed to it is S2, contained where a use is.
 fn consents(
@@ -133,6 +142,9 @@ fn consents(
     uses: &Uses,
 ) -> Result<()> {
     let identity = ctx.identity()?;
+    if sealed_to_me {
+        require_recipient(ctx, ctx.principal()?)?;
+    }
     let own = sender == ctx.principal()?;
     let mut world = crate::consent::world(ctx, record, sender, thread)?;
     world.secret_class = Some(if sealed_to_me { "S2" } else { "S1" }.to_owned());
@@ -397,6 +409,8 @@ impl Endpoint {
         if !info.members.contains(&principal) {
             return Err(Outcome::NotAdmitted.into());
         }
+        self.run(move |ctx| require_recipient(ctx, principal))
+            .await?;
         let entry = self.proven_kt_entry(principal, source).await?;
         let published = custodians(&entry);
         let mut found = self

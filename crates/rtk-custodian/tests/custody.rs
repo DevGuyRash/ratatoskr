@@ -1039,7 +1039,7 @@ async fn veiled_use_is_refused_where_t_cell_is_unavailable() {
     let env = Env::new();
     let custodian = env.open().await;
     let key = custodian.identity().custodian_key;
-    let creator = Creator::new(1);
+    let creator = Creator::new(AGENT);
     let mut veiled = bound("x", "y", "z", executable(), MraClass::Mra1, EffectClass::E1);
     veiled.name = "veiled:env".into();
     veiled.form = UseForm::Veiled {
@@ -1071,7 +1071,18 @@ async fn veiled_use_is_refused_where_t_cell_is_unavailable() {
     assert_eq!(refusal(&answer), Outcome::CapabilityAbsent);
     // Even credentials installed before this host became a bridge must
     // stay within bound adapters. New tool policies stop at ingest.
+    let sender = Creator::new(1);
+    let shared = policy_for_token(&sender, key, env.now());
+    let gift = import_payload(&custodian, &sender, &shared, &bearer(), env.now()).await;
     custodian.serve_bridge();
+    assert_eq!(
+        custodian
+            .accept(gift, sender.facts(IngestOrigin::Import))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::UnsupportedForRecipient
+    );
     let outside = Outcome::SecretUseDenied {
         reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
     };

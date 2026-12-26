@@ -187,7 +187,7 @@ impl Custodian {
         let now = self.now();
         let bundle = PolicyBundle::decode(&payload.policy)?;
         let policy = bundle.policy.clone();
-        self.check_bridge_uses(&policy.uses)?;
+        self.check_bridge_policy(&policy, facts.origin)?;
         policy.validate(now)?;
         crate::adapter::slack_sockets::check(&policy.uses)?;
         if payload.handle.id() != policy.handle {

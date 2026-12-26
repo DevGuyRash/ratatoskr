@@ -196,6 +196,7 @@ impl Org {
             .unwrap(),
             named: Signed::sign(
                 NamedDevice {
+                    kind: Some(rtk_proto::PrincipalKind::Human),
                     principal,
                     device: device.id,
                     key: device.key.verifying_key(),
@@ -616,6 +617,14 @@ async fn an_import_is_sealed_to_another_custodian_only_by_name() {
     assert_eq!(
         activate(&whole, &[reached, to_desktop]).await,
         IngestAnswer::Refused(Outcome::SeparationRequired)
+    );
+    let mut bridge = both.clone();
+    let mut service = bridge[1].named.statement.clone();
+    service.kind = Some(rtk_proto::PrincipalKind::Service);
+    bridge[1].named = Signed::sign(service, &org.authority).unwrap();
+    assert_eq!(
+        activate(&whole, &bridge).await,
+        IngestAnswer::Refused(Outcome::UnsupportedForRecipient)
     );
     let payload = sealed(activate(&whole, &both).await);
     assert_eq!(payload.envelopes.len(), 1);

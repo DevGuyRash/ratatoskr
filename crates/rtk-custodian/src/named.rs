@@ -241,7 +241,19 @@ impl Custodian {
                     "no evidence for a recipient custodian's key",
                 )
             })?;
-        self.named_device(recipient.principal, evidence).await?;
+        let named = self.named_device(recipient.principal, evidence).await?;
+        match named.kind {
+            None => {
+                return Err(Error::new(
+                    Outcome::PolicyInputStale,
+                    "a recipient needs its role certified",
+                ));
+            }
+            Some(rtk_proto::PrincipalKind::Service) => {
+                return Err(Outcome::UnsupportedForRecipient.into());
+            }
+            _ => {}
+        }
         Ok(())
     }
 }

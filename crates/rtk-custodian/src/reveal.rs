@@ -62,6 +62,9 @@ impl Custodian {
         &self,
         call: RevealCall,
     ) -> Result<(SecretEnvelope, Signed<UseLedgerEntry>)> {
+        if self.serves_bridge() {
+            return Err(Outcome::UnsupportedForRecipient.into());
+        }
         let now = self.now();
         let policy = PolicyBundle::decode(&call.payload.policy)?.policy;
         if !self.takes_named_keys() {

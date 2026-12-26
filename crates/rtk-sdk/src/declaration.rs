@@ -97,6 +97,7 @@ impl<'de> Deserialize<'de> for IssuedPosture {
 /// principal's journal has them: what a [`NamedDevice`] says of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceKeys {
+    pub kind: rtk_proto::PrincipalKind,
     pub key: rtk_crypto::VerifyingKey,
     pub controllers: Vec<rtk_proto::KeyMaterial>,
 }
@@ -127,10 +128,21 @@ impl DeviceKeys {
         } else {
             Vec::new()
         };
-        Ok(Some(Self { key, controllers }))
+        let kind = crate::facts::load(ctx.tx, principal)?
+            .ok_or(crate::SdkError::Outcome(Outcome::NotAdmitted))?
+            .credential
+            .statement
+            .kind;
+        Ok(Some(Self {
+            kind,
+            key,
+            controllers,
+        }))
     }
     fn said_in(&self, named: &NamedDevice) -> bool {
-        named.key == self.key && named.controllers == self.controllers
+        named.kind == Some(self.kind)
+            && named.key == self.key
+            && named.controllers == self.controllers
     }
 }
 /// `declaration` with the classes its device published, where they verify with `key`, the
@@ -254,6 +266,7 @@ impl MemberPosture {
             .ok_or(crate::SdkError::Outcome(Outcome::PolicyDenied))?;
         issued.named = Some(Signed::sign(
             NamedDevice {
+                kind: Some(keys.kind),
                 principal: self.principal,
                 device: self.device,
                 key: keys.key,

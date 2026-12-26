@@ -470,6 +470,25 @@ impl Custodian {
         self.inner.bridge.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    pub(crate) fn check_bridge_policy(
+        &self,
+        policy: &rtk_secrets::policy::UsePolicy,
+        origin: rtk_proto::IngestOrigin,
+    ) -> Result<()> {
+        if self.serves_bridge()
+            && (origin == rtk_proto::IngestOrigin::ImportFromDevice
+                || policy.depth != 0
+                || policy.recipients.len() != 1
+                || policy.recipients.iter().any(|recipient| {
+                    recipient.principal != policy.creator
+                        || recipient.custodian != self.inner.keys.named_in(policy)
+                }))
+        {
+            return Err(Outcome::UnsupportedForRecipient.into());
+        }
+        self.check_bridge_uses(&policy.uses)
+    }
+
     pub(crate) fn check_bridge_uses(&self, uses: &[rtk_secrets::policy::UseClause]) -> Result<()> {
         if self.serves_bridge()
             && uses

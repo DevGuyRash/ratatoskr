@@ -800,6 +800,13 @@ pub(crate) fn send_envelope(
 /// As [`queue`], for wake targets that were checked when they were named. The sequencer's answer
 /// names one that has left since.
 pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId> {
+    if let Payload::Secret(secret) = &compose.payload {
+        for envelope in &secret.envelopes {
+            if let Some(recipient) = crate::facts::principal_of(ctx.tx, envelope.device)? {
+                crate::secret_consent::require_recipient(ctx, recipient)?;
+            }
+        }
+    }
     crate::ops::prepare_quote(ctx, &mut compose)?;
     if let Some(id) = crate::delegate::before(ctx, &compose)? {
         return Ok(id);
