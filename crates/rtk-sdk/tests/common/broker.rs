@@ -56,6 +56,13 @@ struct SpaceLog {
     last_at: rtk_types::Timestamp,
 }
 
+#[derive(Default)]
+struct HeldAnswers {
+    page: Option<(rtk_types::PrincipalId, u64)>,
+    space: Option<SpaceId>,
+    answers: Vec<(u64, Frame)>,
+}
+
 struct SessionHandle {
     device: DeviceId,
     principal: rtk_types::PrincipalId,
@@ -170,6 +177,7 @@ struct Inner<P, J> {
     /// The principals whose identity journals were read, in order, with the org each read named
     /// and the position it read after.
     identity_reads: StdMutex<Vec<rtk_broker::wire::IdentityLogRead>>,
+    held_answers: StdMutex<HeldAnswers>,
     /// The key that signs identity-journal receipts and pages, when not this broker's.
     identity_signer: StdMutex<Option<SigningKey>>,
     /// The identity-journal pages this broker answers with.
@@ -289,6 +297,7 @@ where
                 refused_removals: AtomicU64::new(0),
                 keys: StdMutex::new(BTreeMap::new()),
                 identity_reads: StdMutex::new(Vec::new()),
+                held_answers: Default::default(),
                 identity_signer: StdMutex::new(None),
                 journal_pages: StdMutex::new(JournalPage::Genuine),
                 kept_journal: StdMutex::new(Vec::new()),
@@ -411,6 +420,33 @@ where
 
     pub fn take_log_requests(&self) -> Vec<rtk_broker::wire::IdentityLogRead> {
         std::mem::take(&mut *self.inner.identity_reads.lock().unwrap())
+    }
+
+    /// Keep only the selected member response and optional space acceptance.
+    /// The session continues processing other frames until release.
+    pub fn hold_answers(
+        &self,
+        principal: rtk_types::PrincipalId,
+        after: u64,
+        space: Option<SpaceId>,
+    ) {
+        let mut held = self.inner.held_answers.lock().unwrap();
+        held.page = Some((principal, after));
+        held.space = space;
+    }
+
+    pub fn held_answers(&self) -> usize {
+        self.inner.held_answers.lock().unwrap().answers.len()
+    }
+
+    pub async fn release_answers(&self) {
+        let held = std::mem::take(&mut *self.inner.held_answers.lock().unwrap());
+        for (number, frame) in held.answers {
+            let outbound = self.inner.state.lock().await.sessions[&number]
+                .outbound
+                .clone();
+            outbound.send(frame).await.unwrap();
+        }
     }
 
     /// Answer identity-journal reads with `pages` from now on.
@@ -1495,6 +1531,13 @@ where
             }
             let (header, mls) = (send.header.clone(), send.mls.clone());
             let reply = self.sequence(Some(session), device, frame.corr, send).await;
+            if reply.is::<SendAccepted>() {
+                let mut held = self.inner.held_answers.lock().unwrap();
+                if held.space == Some(header.statement.space) {
+                    held.answers.push((session, reply));
+                    return None;
+                }
+            }
             if reply.is::<SendAccepted>()
                 && self
                     .inner
@@ -1555,7 +1598,13 @@ where
                     _ => read.after,
                 };
                 let log = self.kept_after(read.principal, read.after, after)?;
-                return Some(vec![Frame::wrap(frame.corr, &log).ok()?]);
+                let answer = Frame::wrap(frame.corr, &log).ok()?;
+                let mut held = self.inner.held_answers.lock().unwrap();
+                if read.authority.is_none() && held.page == Some((read.principal, read.after)) {
+                    held.answers.push((session, answer));
+                    return None;
+                }
+                return Some(vec![answer]);
             }
         }
         // Every principal's identity journal holds one more controller statement than any read

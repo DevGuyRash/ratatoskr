@@ -1909,3 +1909,113 @@ async fn a_journal_that_many_spaces_wait_for_is_asked_for_once_a_round() {
     assert_eq!(stolen.is_in().await, 0);
     stolen.close().await;
 }
+
+/// The very next journal reply never arrives during the observation. Nor
+/// does the first space's acceptance. Neither can delay the second space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_committed_page_wakes_every_space_before_the_tail_or_first_acceptance() {
+    let stolen = Stolen::from_spaces(2).await;
+    let endpoint = &stolen.bob.endpoint;
+    let mut spaces = stolen.spaces.clone();
+    let order = endpoint.spaces().await.unwrap();
+    spaces.sort_by_key(|space| order.iter().position(|s| s == space));
+    let first = spaces[0];
+    let second = spaces[1];
+    let gone = stolen.alice.device;
+    stolen
+        .broker
+        .keep_journal(vec![stolen.recovery.clone(), stolen.removal.clone()]);
+    stolen
+        .broker
+        .hold_answers(stolen.alice.principal, 3, Some(first));
+    let during = async {
+        eventually(endpoint, || async {
+            stolen.broker.held_answers() == 2
+                && !endpoint
+                    .space_info(second)
+                    .await
+                    .unwrap()
+                    .devices
+                    .contains(&gone)
+        })
+        .await;
+        assert!(
+            endpoint
+                .space_info(first)
+                .await
+                .unwrap()
+                .devices
+                .contains(&gone)
+        );
+        // The shared endpoint cannot launch a competing ordered reader.
+        let error = endpoint
+            .clone()
+            .sync_member_identities(&stolen.b)
+            .await
+            .unwrap_err();
+        assert_eq!(error.outcome(), Outcome::Overloaded);
+        stolen.broker.release_answers().await;
+    };
+    let (_, reads) = tokio::join!(during, stolen.round());
+    assert_eq!(
+        reads
+            .iter()
+            .filter(|p| **p == stolen.alice.principal)
+            .count(),
+        2
+    );
+    assert_eq!(stolen.is_in().await, 0);
+    stolen.close().await;
+}
+
+/// An authority read races an older stationary member response. Reopen
+/// must resume at the position actually committed by the authority.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_member_page_cannot_move_the_authority_cursor_back() {
+    use rtk_broker::wire::{AuthorityAccess, IdentityAuthorityAccess};
+    let mut stolen = Stolen::from_spaces(1).await;
+    let principal = stolen.alice.principal;
+    stolen.broker.hold_answers(principal, 0, None);
+    let authority = async {
+        let endpoint = &stolen.bob.endpoint;
+        eventually(endpoint, || async { stolen.broker.held_answers() == 1 }).await;
+        stolen.broker.keep_journal(vec![stolen.recovery.clone()]);
+        let access = IdentityAuthorityAccess {
+            org: stolen.pki.org,
+            principal,
+            issued_at: stolen.pki.now(),
+        };
+        let access = AuthorityAccess {
+            access: Signed::sign(access, &stolen.pki.authority).unwrap(),
+            authority: stolen.pki.authority_cert.clone(),
+        };
+        assert_eq!(endpoint.authority_sync(&stolen.b, access).await.unwrap(), 1);
+        stolen.broker.release_answers().await;
+    };
+    let ((), read) = tokio::join!(
+        authority,
+        stolen.bob.endpoint.sync_member_identities(&stolen.b)
+    );
+    read.unwrap();
+    stolen.b.close().await;
+    stolen.bob.reopen(&stolen.pki).await;
+    stolen.b = BrokerClient::start(stolen.bob.endpoint.clone(), stolen.broker.connector());
+    stolen.b.connected(WAIT).await.unwrap();
+    stolen.broker.take_log_requests();
+    stolen
+        .bob
+        .endpoint
+        .sync_member_identities(&stolen.b)
+        .await
+        .unwrap();
+    let requests = stolen.broker.take_log_requests();
+    assert_eq!(
+        requests
+            .iter()
+            .find(|r| r.principal == principal)
+            .unwrap()
+            .after,
+        1
+    );
+    stolen.close().await;
+}
