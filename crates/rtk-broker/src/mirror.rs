@@ -116,10 +116,14 @@ fn database(file: &Path) -> BrokerResult<Connection> {
     .map_err(storage)?;
     Ok(db)
 }
+// SQLite integers are signed: a position beyond their range is refused, never cut off.
+fn column(position: u64) -> BrokerResult<i64> {
+    i64::try_from(position).map_err(|_| invalid())
+}
 fn lookup(db: &Connection, evidence: bool, scope: Scope, position: u64) -> BrokerResult<Vec<u8>> {
     db.query_row(
         "SELECT sealed FROM entries WHERE stream=? AND pos=?",
-        params![encode(&(evidence, scope))?, position],
+        params![encode(&(evidence, scope))?, column(position)?],
         |r| r.get(0),
     )
     .optional()
@@ -315,7 +319,7 @@ impl Replica {
         if db
             .execute(
                 "INSERT INTO entries VALUES(?,?,?) ON CONFLICT(stream,pos) DO NOTHING",
-                params![encode(&(kind, next.scope))?, next.position, bytes],
+                params![encode(&(kind, next.scope))?, column(next.position)?, bytes],
             )
             .map_err(storage)?
             == 0
@@ -540,7 +544,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             staging
                 .execute(
                     "INSERT INTO entries VALUES(?,?,?)",
-                    params![stream, position, bytes],
+                    params![stream, column(position)?, bytes],
                 )
                 .map_err(storage)?;
             counts[usize::from(kind)] += 1;
