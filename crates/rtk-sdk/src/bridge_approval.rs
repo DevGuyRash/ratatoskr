@@ -1285,7 +1285,7 @@ fn judge_in_space(
         else {
             continue;
         };
-        verify_posture(ctx, carried, signer.principal, ctx.now)?;
+        shown_posture(ctx, carried, signer.principal, ctx.now)?;
         let confirmed = match &carried.ceremony {
             Some(evidence) => approval::confirmed_by(
                 evidence,
@@ -1490,6 +1490,29 @@ pub(crate) fn is_bridge(
     Ok(false)
 }
 
+/// What the approver's org declared of the device that confirmed, as it came with the approval. Every
+/// member judges it alike.
+fn shown_posture(
+    ctx: &crate::endpoint::Ctx<'_>,
+    carried: &Carried,
+    principal: PrincipalId,
+    at: Timestamp,
+) -> Result<crate::MemberPosture> {
+    let evidence = carried.ceremony.as_ref().ok_or(Outcome::CeremonyRequired)?;
+    let device = evidence.confirmation.statement.device;
+    let signed = carried
+        .posture
+        .as_ref()
+        .ok_or(Outcome::SeparationRequired)?;
+    let posture = crate::posture::presented(ctx, signed, (principal, device), at)?;
+    if posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3 {
+        return Err(Outcome::SeparationRequired.into());
+    }
+    Ok(posture)
+}
+
+/// The same, with what this endpoint itself knows of the approver's devices. Members know different
+/// things of them, so this decides nothing that the space's state follows from.
 fn verify_posture(
     ctx: &crate::endpoint::Ctx<'_>,
     carried: &Carried,
@@ -1498,11 +1521,7 @@ fn verify_posture(
 ) -> Result<()> {
     let evidence = carried.ceremony.as_ref().ok_or(Outcome::CeremonyRequired)?;
     let device = evidence.confirmation.statement.device;
-    let signed = carried
-        .posture
-        .as_ref()
-        .ok_or(Outcome::SeparationRequired)?;
-    let posture = crate::posture::presented(ctx, signed, (principal, device), at)?;
+    let posture = shown_posture(ctx, carried, principal, at)?;
     // A chain supplied by the attacher cannot override a removal or
     // rotation already known to this member.
     if let Some(facts) = crate::facts::load(ctx.tx, principal)? {
