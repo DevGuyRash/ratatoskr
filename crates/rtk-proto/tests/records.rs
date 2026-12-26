@@ -547,7 +547,7 @@ fn a_sealed_consent_says_only_that_there_is_one() {
         .map(|(_, body)| body)
         .filter(|body| body.is_readable_consent())
         .collect();
-    assert_eq!(private.len(), 5);
+    assert_eq!(private.len(), 6);
     let mut lengths = std::collections::BTreeSet::new();
     let mut seen = std::collections::BTreeSet::new();
     for (seed, body) in (0..).zip(private.iter().chain(&private)) {

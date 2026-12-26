@@ -111,6 +111,7 @@ fn signed_version<'a>(
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
     crate::governance::require_use_threshold(ctx, statement)?;
+    crate::governance::bridge_signer(ctx, statement)?;
     bounded(ctx, next, ctx.now)?;
     Ok(next)
 }

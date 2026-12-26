@@ -194,7 +194,11 @@ impl crate::Endpoint {
             let Some(decided) = decided else {
                 return Ok(None);
             };
-            Ok((body.derivative_policy.snapshot == DerivativeValue::Allow
+            Ok((crate::derivation::relaxed(ctx, message, author, None)?
+                .as_ref()
+                .unwrap_or(&body.derivative_policy)
+                .snapshot
+                == DerivativeValue::Allow
                 && decided.value == DerivativeValue::Allow
                 && crate::space::roster(ctx, message.space)?
                     .iter()

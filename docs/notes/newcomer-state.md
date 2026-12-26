@@ -155,3 +155,9 @@ Holders are A (committer), B, D; C is the newcomer. Tests are in `crates/rtk-sdk
 - **An older posture.** A conferral may present an unexpired posture that a newer one has replaced, or that a root signed before it was rotated. It stays valid until it expires, and the operation boundary checks the current one.
 - **An editor can make members doubt themselves.** Who may confer rights can send a conferral with a posture that no root signed. It applies nowhere, and every member marks that it may be behind, because none can tell it from one signed by a root it does not know. Like any missed control, that costs nobody else anything.
 - **An inviter can make everybody wait.** One that puts a posture signed by a made-up root into its admission data stops every member at that position, and nothing names it. A member whose pin of a replaced root lags has to wait there too, until its operator pins the new one, and the two look alike. Going on after a while is no way out: whoever skipped the admission data would have to reject the commit behind it.
+
+## Derivative consent (§12.9)
+
+A newcomer inherits the last derivative projection per author, including withdrawals, its original publication time and its generation. Admission never refreshes a projection. A later widening names the exact generation it replaces and keeps the same bridge attachments. A receiver waiting for the author's controller journal keeps the narrower value and rechecks the signed decision after synchronization only while its generation still stands.
+
+One controller can propose a widening through the private consent journal. The journal records only the commitment. After an unopposed window and a complete read, the author's endpoint publishes the signed decision in the affected space. A decision about one message travels there as well. It applies to future derivatives of that message, subject to the current space projection. The original message and its commitment stay unchanged.

@@ -251,7 +251,7 @@ pub(crate) async fn widen(
     space: rtk_types::SpaceId,
     value: rtk_proto::DerivativeValue,
     code: Option<&str>,
-) -> Result<Option<(rtk_types::ProposalId, String)>> {
+) -> Result<(Option<(rtk_types::ProposalId, String)>, &'static str)> {
     let endpoint = runtime.endpoint();
     let body = match endpoint.derivative_widening(space, value).await {
         Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::NotFound => {
@@ -269,10 +269,9 @@ pub(crate) async fn widen(
         body => body.map_err(domain)?,
     };
     match sign_shown(runtime, body, &(space, value), code).await? {
-        Loosening::Shown(id, text) => return Ok(Some((id, text))),
-        Loosening::Signed(decision) => loosen(runtime, *decision).await?,
-    };
-    Ok(None)
+        Loosening::Shown(id, text) => Ok((Some((id, text)), WIDENED)),
+        Loosening::Signed(decision) => Ok((None, loosen(runtime, *decision).await?)),
+    }
 }
 
 /// `rtk consent allow-pull`: let mentions by `sender` reach this agent in threads of `space` that it
@@ -336,7 +335,9 @@ async fn sign_shown(
         crate::second_device::held(runtime)?
     };
     keys.retain(|key| set.keys().contains(&crate::second_device::material(key)));
-    let here = rtk_identity::effective_without_window(&set, &body, keys.len());
+    let immediate = rtk_identity::effective_without_window(&set, &body, keys.len());
+    let here = immediate
+        || (keys.len() == 1 && matches!(body, ControllerStatementBody::DerivativeLoosen { .. }));
     let statement = ControllerStatement {
         principal: runtime.principal(),
         body,
@@ -345,6 +346,9 @@ async fn sign_shown(
     let Some(code) = code else {
         let mut text = rtk_policy::render_statement(&statement).map_err(domain)?;
         if here {
+            if !immediate {
+                text.push_str("One controller key proposes this change. It can take effect only after the objection window (normally 72 hours) if nobody vetoes it.\n");
+            }
             text.push_str(&format!(
                 "It is signed with keys on this machine, which every program of your account can use.\nCode: {expected}"
             ));
@@ -368,16 +372,26 @@ async fn sign_shown(
             "the code does not belong to this decision, or something else was decided since",
         ));
     }
+    let statement = if immediate {
+        statement
+    } else {
+        ControllerStatement {
+            body: statement
+                .body
+                .sealed(&mut rand_core::OsRng)
+                .map_err(domain)?,
+            ..statement
+        }
+    };
     SignedControllerStatement::sign_ed25519(statement, &keys.iter().collect::<Vec<_>>())
         .map(|decision| Loosening::Signed(Box::new(decision)))
         .map_err(domain)
 }
 
-/// Whether `body` is a loosening that [`loosen`] puts in force, and no authority event of the
-/// identity journal.
+/// Whether [`loosen`] handles this decision, including a sealed window proposal.
 pub(crate) fn decided_here(body: &ControllerStatementBody) -> bool {
     matches!(
-        body,
+        body.opened(),
         ControllerStatementBody::DerivativeLoosen { .. }
             | ControllerStatementBody::MentionPull { .. }
     )
@@ -397,9 +411,26 @@ pub(crate) async fn loosen(
             .map_err(domain)?;
         return Ok(PULLED);
     }
+    let client = runtime.sequencer().await?;
+    if matches!(
+        decision.statement.body,
+        ControllerStatementBody::ConsentSealed(_)
+    ) && decision.signatures.len() < 2
+    {
+        return match endpoint
+            .submit_controller_statement(&client, decision)
+            .await
+            .map_err(domain)?
+        {
+            rtk_sdk::ControllerWrite::Pending(_) => Ok(
+                "proposed. The narrower decision stands during the objection window. A veto or another projection cancels this change",
+            ),
+            rtk_sdk::ControllerWrite::Applied => Ok("approved for publication in the space"),
+            _ => Err(Error::denied("the proposed decision did not take effect")),
+        };
+    }
     let id = endpoint.widen_derivative_consent(decision).await;
     let id = id.map_err(domain)?;
-    let client = runtime.sequencer().await?;
     client
         .wait_accepted(id, BROKER_WAIT)
         .await

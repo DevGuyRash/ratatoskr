@@ -592,6 +592,7 @@ impl ControllerStatementBody {
                 | Self::ConsentReset { .. }
                 | Self::BridgeOptIn { .. }
                 | Self::DerivativeRelax { .. }
+                | Self::DerivativeLoosen { .. }
         )
     }
 

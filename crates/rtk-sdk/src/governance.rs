@@ -1929,7 +1929,7 @@ fn in_force(ctx: &Ctx<'_>) -> Result<ConsentManifest> {
 
 /// F3 requires a separated key among those that actually signed the
 /// opt-in. The deployment declaration binds each location to a key ID.
-fn bridge_signer(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result<()> {
+pub(crate) fn bridge_signer(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result<()> {
     if ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Agent {
         return Ok(());
     }
@@ -1938,7 +1938,8 @@ fn bridge_signer(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result
             crate::consent_review::bounded_opt_in(ctx, target, *expiry)?
         }
         ControllerStatementBody::ConsentReplace(next)
-        | ControllerStatementBody::ConsentLoosen(next) | ControllerStatementBody::ConsentReset{manifest:next,..} => {
+        | ControllerStatementBody::ConsentLoosen(next)
+        | ControllerStatementBody::ConsentReset { manifest: next, .. } => {
             let old = in_force(ctx)?;
             let mut added = false;
             for rule in &next.rules {
@@ -1995,13 +1996,18 @@ pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         ControllerStatementBody::BridgeOptIn { target, expiry, .. } => {
             crate::consent_review::bounded_opt_in(ctx, target, *expiry)?;
         }
-        // The one is decided in the order of its space, the other at this endpoint alone, and neither
-        // in the identity journal ([`Endpoint::widen_derivative_consent`],
-        // [`Endpoint::accept_mention_pull`]).
-        ControllerStatementBody::DerivativeLoosen { .. }
-        | ControllerStatementBody::MentionPull { .. } => {
-            return Err(Outcome::PolicyDenied.into());
+        ControllerStatementBody::DerivativeLoosen { space, base, value } => {
+            crate::derivation::check_base(ctx, *space, *base, *value)?;
         }
+        ControllerStatementBody::DerivativeRelax { target, .. } => {
+            let held = crate::receive::message(ctx.tx, target.space, target.seq)?
+                .ok_or(Outcome::NotFound)?;
+            if held.sender != ctx.principal()? || held.reference() != *target || !held.has_content()
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+        }
+        ControllerStatementBody::MentionPull { .. } => return Err(Outcome::PolicyDenied.into()),
         _ => {}
     }
     Ok(())
@@ -2055,12 +2061,9 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
             next.rules.push(rule);
             ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)?;
         }
-        ControllerStatementBody::DerivativeRelax { target, policy } => {
-            ctx.tx.put(
-                kind::DERIVATIVE_RELAX,
-                &rtk_proto::tagged_digest("ratatoskr.derivative-relax", target)?,
-                policy,
-            )?;
+        ControllerStatementBody::DerivativeRelax { .. }
+        | ControllerStatementBody::DerivativeLoosen { .. } => {
+            crate::derivation::schedule(ctx, statement)?;
         }
         ControllerStatementBody::RoleBinding(_) => {
             crate::identity_bindings::install_authorized(ctx, statement)?;
@@ -2073,7 +2076,6 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         ControllerStatementBody::ControllerChange { .. }
         | ControllerStatementBody::Veto { .. }
         | ControllerStatementBody::AskAnswer { .. }
-        | ControllerStatementBody::DerivativeLoosen { .. }
         | ControllerStatementBody::MentionPull { .. }
         | ControllerStatementBody::Reveal { .. } => {}
     }
@@ -2108,6 +2110,7 @@ pub(crate) fn start_anew(
     position: u64,
     at: rtk_types::Timestamp,
 ) -> Result<()> {
+    bridge_signer(ctx, statement)?;
     crate::consent_review::starts_anew(ctx, manifest, at)?;
     let held = in_force(ctx)?.version;
     let next = ConsentManifest {

@@ -33,6 +33,7 @@ rtk-sdk.coordination
 rtk-sdk.copy-provenance
 rtk-sdk.derivative-consent
 rtk-sdk.derivative-narrowing
+rtk-sdk.derivative-relax
 rtk-sdk.derivative-widening
 rtk-sdk.device-rotation
 rtk-sdk.device-set

@@ -1273,10 +1273,11 @@ impl crate::ops::DispatchContext {
                     ),
                 }
             }
-            Step::Widen { space, value, code } => shell_consent(
-                crate::consent::widen(&runtime, space, value, code.as_deref()).await?,
-                crate::consent::WIDENED,
-            ),
+            Step::Widen { space, value, code } => {
+                let (shown, effect) =
+                    crate::consent::widen(&runtime, space, value, code.as_deref()).await?;
+                shell_consent(shown, effect)
+            }
             Step::AllowPull {
                 space,
                 sender,

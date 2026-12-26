@@ -949,7 +949,8 @@ pub(crate) fn suspect_actions(
                     ControllerStatementBody::ControllerChange { .. } => {
                         SuspectRemedy::RevertControllerSet
                     }
-                    ControllerStatementBody::DerivativeRelax { .. } => SuspectRemedy::Quarantine,
+                    ControllerStatementBody::DerivativeRelax { .. }
+                    | ControllerStatementBody::DerivativeLoosen { .. } => SuspectRemedy::Quarantine,
                     body if body.is_consent_change() => SuspectRemedy::NarrowAuthority,
                     _ => SuspectRemedy::Quarantine,
                 },
@@ -1002,7 +1003,11 @@ pub(crate) fn revert_suspect(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()>
         let body = record.statement.statement.body.opened();
         if record.state == StatementState::Suspect
             && body.is_consent_change()
-            && !matches!(body, ControllerStatementBody::DerivativeRelax { .. })
+            && !matches!(
+                body,
+                ControllerStatementBody::DerivativeRelax { .. }
+                    | ControllerStatementBody::DerivativeLoosen { .. }
+            )
             && ctx.tx.exists(kind::IDENTITY_EFFECT, &record.digest)?
             && !ctx.tx.exists(kind::SUSPECT_REVERTED, &record.digest)?
         {

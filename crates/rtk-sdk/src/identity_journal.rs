@@ -71,6 +71,33 @@ const MEMBER_READ_PAGES: usize = MAX_LOG_PAGES;
 const MEMBER_NEXT: &[u8] = b"member-identity-next";
 /// When this device last read its own journal to its end.
 const READ_AT: &[u8] = b"identity-read-at";
+const PEER_READ: &str = "member-journal-read-at";
+
+/// A high-risk decision that relied on silence needs a completed read
+/// through the end of its window. Broadcast proposals alone cannot prove it.
+pub(crate) fn unopposed(
+    ctx: &Ctx<'_>,
+    decision: &SignedControllerStatement,
+    by: Timestamp,
+) -> Result<bool> {
+    let principal = decision.statement.principal;
+    let read: Option<Timestamp> = if principal == ctx.principal()? {
+        ctx.tx.get(kind::SINGLETON, READ_AT)?
+    } else {
+        ctx.tx.get(PEER_READ, principal.as_bytes())?
+    };
+    let Some(read) = read else { return Ok(false) };
+    let through = read_through(ctx, principal)?;
+    let digest = decision.digest()?;
+    let Ok(state) = crate::receive::verdict(state_of(ctx, principal))? else {
+        return Ok(false);
+    };
+    Ok(state.statements.iter().any(|r| {
+        r.digest == digest
+            && r.position <= through
+            && matches!(r.state, StatementState::Applied { at } if at <= read && at <= by)
+    }))
+}
 /// The controller set each principal's journal put in force here.
 const IN_FORCE: &str = "controllers-in-force";
 /// The peer directory this endpoint's broker signed last.
@@ -593,7 +620,11 @@ fn settle_consent(ctx: &Ctx<'_>, principal: PrincipalId, state: &IdentityState) 
         let body = record.statement.statement.body.opened();
         let effect: Option<Option<Outcome>> = ctx.tx.get(kind::IDENTITY_EFFECT, &record.digest)?;
         // What may be derived from one message is no part of the manifest, and waits for nothing.
-        let apart = matches!(body, ControllerStatementBody::DerivativeRelax { .. });
+        let apart = matches!(
+            body,
+            ControllerStatementBody::DerivativeRelax { .. }
+                | ControllerStatementBody::DerivativeLoosen { .. }
+        );
         if effect == Some(None) || effect.is_some() && !apart {
             if effect == Some(None) && matches!(body, ControllerStatementBody::ConsentReset { .. })
             {
@@ -1747,6 +1778,7 @@ impl Endpoint {
                                     body.opened(),
                                     ControllerStatementBody::ConsentReset { .. }
                                         | ControllerStatementBody::DerivativeRelax { .. }
+                                        | ControllerStatementBody::DerivativeLoosen { .. }
                                 )
                         }) && unread(ctx, &settle(ctx)?)?
                         {
@@ -2200,6 +2232,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             if ended {
                 ctx.tx.put(kind::SINGLETON, READ_AT, &ctx.now)?;
+                crate::derivation::reconsider(ctx, principal)?;
             }
             settle_device_set(ctx, principal)?;
             crate::credential_renewal::settle_due(ctx, principal)?;
@@ -2469,6 +2502,10 @@ impl Endpoint {
         let more = !page.entries.is_empty();
         self.run_changed(move |ctx| {
             record_read(ctx, principal, after, page)?;
+            if !more {
+                ctx.tx.put(PEER_READ, principal.as_bytes(), &ctx.now)?;
+                crate::derivation::reconsider(ctx, principal)?;
+            }
             crate::declaration::catch_up(ctx, principal)
         })
         .await?;
