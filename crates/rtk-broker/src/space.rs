@@ -289,6 +289,7 @@ pub(crate) struct Subscribed {
 #[derive(Clone)]
 pub(crate) struct SpaceHandle {
     tx: mpsc::Sender<Command>,
+    lease_lost: Arc<tokio::sync::Notify>,
     /// At most one evaluation through acceptance per covered space.
     pub(crate) evaluation: Arc<tokio::sync::Mutex<()>>,
 }
@@ -304,7 +305,12 @@ impl SpaceHandle {
         })
     }
 
-    /// Hand a command that must not be dropped (delivery decisions, lease loss), waiting for room.
+    /// One retained permit suffices. The actor checks current ownership when it wakes.
+    pub(crate) fn signal_lease_loss(&self) {
+        self.lease_lost.notify_one();
+    }
+
+    /// Hand a command that must not be dropped, waiting for room.
     pub(crate) async fn submit_wait(&self, command: Command) {
         let _ = self.tx.send(command).await;
     }
@@ -444,8 +450,10 @@ where
         return handle.clone();
     }
     let (tx, rx) = mpsc::channel(shared.limits.space_mailbox);
+    let lease_lost = Arc::new(tokio::sync::Notify::new());
     let handle = SpaceHandle {
         tx,
+        lease_lost: lease_lost.clone(),
         evaluation: Default::default(),
     };
     spaces.insert(space, handle.clone());
@@ -453,7 +461,7 @@ where
     shared.tracker.spawn(async move {
         let cancel = shared_task.cancel.clone();
         tokio::select! {
-            () = run(shared_task.clone(), space, rx) => {}
+            () = run(shared_task.clone(), space, rx, lease_lost) => {}
             () = cancel.cancelled() => {}
         }
         let mut spaces = shared_task.spaces.lock().unwrap_or_else(|e| e.into_inner());
@@ -470,8 +478,12 @@ const IDLE: std::time::Duration = std::time::Duration::from_secs(300);
 /// alive (§13.9).
 const PHANTOM_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
 
-async fn run<P, J>(shared: Arc<Shared<P, J>>, space: SpaceId, mut rx: mpsc::Receiver<Command>)
-where
+async fn run<P, J>(
+    shared: Arc<Shared<P, J>>,
+    space: SpaceId,
+    mut rx: mpsc::Receiver<Command>,
+    lease_lost: Arc<tokio::sync::Notify>,
+) where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
@@ -516,6 +528,7 @@ where
         let command = match pending.take() {
             Some(command) => Some(command),
             None => tokio::select! {
+                () = lease_lost.notified() => Some(Command::LeaseLost),
                 command = rx.recv() => command,
                 _ = retention.tick(), if actor.exists() => Some(Command::RetentionTick),
                 () = tokio::time::sleep_until(last_request + idle), if actor.idle() => None,
@@ -994,7 +1007,7 @@ struct Actor<P, J> {
     command_session: Option<(Arc<crate::hub::Closer>, Timestamp)>,
     shared: Arc<Shared<P, J>>,
     space: SpaceId,
-    lease: Option<SequencerLease>,
+    lease: Option<SpaceLease<P, J>>,
     state: SpaceState,
     roster: Roster,
     policy: SpacePolicy,
@@ -1307,9 +1320,7 @@ where
             drop(retries);
             self.shared.retention_changed.notify_one();
         }
-        if let Some(_lease) = self.lease.take() {
-            self.shared.leases.release(Scope::Space(self.space));
-        }
+        self.lease = None;
     }
 
     fn now(&self) -> Timestamp {
@@ -1336,7 +1347,7 @@ where
 
     /// The lease, acquiring it (and advancing every store's fence) on first write.
     async fn writable(&mut self) -> BrokerResult<SequencerLease> {
-        if let Some(lease) = self.lease {
+        if let Some(lease) = self.lease.as_ref().map(|owned| owned.lease) {
             self.shared
                 .journals
                 .repair_evidence(self.space, false)
@@ -1346,7 +1357,8 @@ where
             }
             return Ok(lease);
         }
-        let lease = acquire_space_lease(&self.shared, self.space).await?;
+        let owned = acquire_space_lease(&self.shared, self.space).await?;
+        let lease = owned.lease;
         self.shared
             .journals
             .repair_evidence(self.space, true)
@@ -1354,7 +1366,7 @@ where
         if self.shared.leases.held(Scope::Space(self.space)) != Some(lease) {
             return Err(BrokerError::refused(Outcome::Fenced));
         }
-        self.lease = Some(lease);
+        self.lease = Some(owned);
         Ok(lease)
     }
 
@@ -1399,7 +1411,7 @@ where
     /// generation) leaves the sequencer in place, so the fence is probed before deposing.
     async fn fenced<T>(&mut self, result: BrokerResult<T>) -> BrokerResult<T> {
         if let Err(BrokerError::Refused(Outcome::Fenced)) = &result
-            && let Some(lease) = self.lease
+            && let Some(lease) = self.lease.as_ref().map(|owned| owned.lease)
             && let Err(rtk_store::StoreError::Fenced) = self
                 .shared
                 .journals
@@ -4280,6 +4292,37 @@ where
         Ok(crate::wire::IdentityMembershipAccepted { receipt })
     }
 
+    /// A lost commit response can leave the actor behind its own durable log.
+    /// Wait out an in-flight commit at the sequencer fence before waking readers.
+    /// If the probe fails, keep the scan due and let cursor recovery retry.
+    async fn recover_publication(&mut self, lease: SequencerLease) {
+        self.retention_next = Some(Timestamp::UNIX_EPOCH);
+        let refresh: BrokerResult<()> = async {
+            let mut tx = self
+                .shared
+                .journals
+                .primary
+                .sequenced(self.space, lease)
+                .await?;
+            self.sync(&mut tx).await?;
+            if let Some(bytes) = tx
+                .get(
+                    StateTable::Registers,
+                    crate::retention_policy::deadline_key(),
+                )
+                .await?
+            {
+                self.retention_next = decode(&bytes)?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = refresh {
+            retention::retry(&self.shared, self.space, &error);
+        }
+        let _ = self.fanout.send(Fanout::CatchUp).await;
+    }
+
     /// Sequence an MLS commit with its roster delta (one commit per epoch, §7, APX-A-MLS-DS).
     async fn commit(
         &mut self,
@@ -4654,7 +4697,17 @@ where
         }
         rtk_env::failpoint!("broker.before_membership_commit")
             .map_err(|_| BrokerError::refused(Outcome::Failed))?;
-        txn.commit().await?;
+        if let Err(error) = txn.commit().await {
+            if matches!(error, rtk_store::StoreError::CommitUnknown) {
+                self.recover_publication(lease).await;
+                for device in removed {
+                    if !self.roster.members.contains_key(&device) {
+                        let _ = self.fanout.send(Fanout::Remove(device)).await;
+                    }
+                }
+            }
+            return Err(error.into());
+        }
         if !removed.is_empty() {
             self.retention_next = Some(now);
         }
@@ -6813,7 +6866,14 @@ where
         }
         txn.put(StateTable::Registers, space_state_key(), encode(&state)?)
             .await?;
-        txn.commit().await?;
+        if let Err(error) = txn.commit().await {
+            if matches!(error, rtk_store::StoreError::CommitUnknown) {
+                // A maintenance retry can find noticed_through already advanced
+                // and no new item to fan out. Wake readers of the committed log now.
+                self.recover_publication(lease).await;
+            }
+            return Err(error.into());
+        }
         self.state = state;
         let seqs = sequenced.iter().map(|(seq, _, _)| *seq).collect();
         for (seq, generation, record) in sequenced {
@@ -6866,11 +6926,27 @@ fn ack(outcome: &rtk_store::AppendOutcome) -> AuthorityAck {
     }
 }
 
-/// Acquire `space`'s sequencer lease and advance every store's fence to it (§18.3, §19).
-pub(crate) async fn acquire_space_lease<P, J>(
-    shared: &Shared<P, J>,
+/// Renewal ownership starts at acquisition, before the first fallible store
+/// operation, and moves to the actor only after initial evidence replay.
+struct SpaceLease<P, J> {
+    shared: Arc<Shared<P, J>>,
     space: SpaceId,
-) -> BrokerResult<SequencerLease>
+    lease: SequencerLease,
+}
+
+impl<P, J> Drop for SpaceLease<P, J> {
+    fn drop(&mut self) {
+        self.shared
+            .leases
+            .release_if_held(Scope::Space(self.space), self.lease);
+    }
+}
+
+/// Acquire `space`'s sequencer lease and advance every store's fence to it (§18.3, §19).
+async fn acquire_space_lease<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    space: SpaceId,
+) -> BrokerResult<SpaceLease<P, J>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -6884,6 +6960,11 @@ where
         .generation
         .max(journals.evidence.head(scope).await?.generation);
     let lease = shared.leases.acquire(scope, fenced).await?;
+    let owned = SpaceLease {
+        shared: shared.clone(),
+        space,
+        lease,
+    };
     journals.primary.ensure_space(space).await?;
     journals
         .primary
@@ -6897,7 +6978,7 @@ where
         .evidence
         .advance_generation(scope, lease.generation, lease.holder)
         .await?;
-    Ok(lease)
+    Ok(owned)
 }
 
 /// What the actor hands the fan-out.

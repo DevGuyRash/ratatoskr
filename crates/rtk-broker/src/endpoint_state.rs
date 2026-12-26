@@ -3,7 +3,7 @@ use crate::wire::LogRecord;
 use crate::{BrokerError, BrokerResult, context::Shared};
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_proto::{Frame, Scope, Signed, Statement};
-use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, StateTable};
+use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
 use rtk_types::{DeviceId, Outcome, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -65,7 +65,7 @@ where
     let state_key = crate::wire::state_key("sdk-device-state", caller.device.as_bytes());
     let scope = Scope::Principal(caller.principal);
     let lock = shared.scope_lock(scope);
-    let _guard = lock.lock().await;
+    let guard = lock.lock().await;
     let body = if matches!(frame.op.as_str(), "endpoint.register" | "gateway.register") {
         let signed: Signed<DeviceState> = crate::wire::decode(&frame.body)?;
         let state = signed.verify(&caller.key)?;
@@ -134,6 +134,7 @@ where
             None => return Err(BrokerError::refused(Outcome::PolicyInputStale)),
         };
         drop(tx);
+        drop(guard);
         let mut epochs = Vec::new();
         for (space, epoch) in &local.epochs {
             epochs.push(observe_epoch(shared, *space, caller.device, *epoch).await?);
@@ -295,13 +296,12 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let mut tx = shared
+    // Startup compares committed snapshots. It does not mutate the roster
+    // or need the sequencer row held across a concurrent journal append.
+    let bytes = shared
         .journals
         .primary
-        .begin_apply(JournalKind::Authority, Scope::Space(space), None)
-        .await?;
-    let bytes = tx
-        .get_sequenced(StateTable::Registers, crate::space::roster_key())
+        .read_register(space, crate::space::roster_key())
         .await?
         .ok_or_else(BrokerError::not_found)?;
     crate::wire::decode(&bytes)

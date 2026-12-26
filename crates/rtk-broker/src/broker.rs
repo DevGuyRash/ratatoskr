@@ -28,7 +28,6 @@ use crate::push::{PushDispatcher, Registrations};
 use crate::router::{FrameService, Router};
 use crate::server::{Server, serve};
 use crate::session::Sessions;
-use crate::space::Command;
 use crate::wire::{TrustAnchor, decode};
 
 /// Everything a broker is built from.
@@ -361,7 +360,14 @@ where
             .unwrap_or(NonZeroUsize::MIN);
         let queue = NonZeroUsize::new(self.limits.compute_queue).unwrap_or(NonZeroUsize::MIN);
         let compute = Arc::new(ComputePool::new(threads, queue)?);
-        let journals = Journals::new(self.primary, self.authority, self.evidence, compute);
+        let tracker = TaskTracker::new();
+        let journals = Journals::new(
+            self.primary,
+            self.authority,
+            self.evidence,
+            compute,
+            tracker.clone(),
+        );
         let mut report = journals
             .restore(
                 self.restored,
@@ -518,7 +524,7 @@ where
             limiter: RateLimiter::new(100_000),
             trust: self.trust,
             renewed: Default::default(),
-            tracker: TaskTracker::new(),
+            tracker,
             cancel: CancellationToken::new(),
             revoked: Default::default(),
             consent: Default::default(),
@@ -606,10 +612,7 @@ where
                                 .get(&space)
                                 .cloned();
                             if let Some(handle) = active {
-                                tokio::select! {
-                                    _ = handle.submit_wait(Command::LeaseLost) => {}
-                                    () = renewer.cancel.cancelled() => return,
-                                }
+                                handle.signal_lease_loss();
                             }
                         }
                     }

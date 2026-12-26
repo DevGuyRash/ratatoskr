@@ -253,3 +253,111 @@ async fn one_principal_repair_does_not_fill_the_postgres_pool() {
         quiet
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_principals_card_repair_leaves_the_socket_running() {
+    let _guard = SERIAL.lock().await;
+    for backend in [Backend::Sqlite, Backend::Postgres] {
+        let Some(env) = Env::new(backend).await else {
+            continue;
+        };
+        match backend {
+            Backend::Sqlite => {
+                let (broker, _, journal) = counting::start(&env, Start::default()).await;
+                card_wait(&env, broker, journal).await;
+            }
+            Backend::Postgres => {
+                let (broker, _, journal) = counting::start_pg(&env, Start::default(), 8).await;
+                card_wait(&env, broker, journal).await;
+            }
+        }
+    }
+}
+
+async fn card_wait<J: JournalStore>(env: &Env, broker: TestBroker, journal: Counting<J>) {
+    let id = env.org.identity();
+    let mut reader = Client::connect(broker.addr, &env.ca, &id).await;
+    let quiet = create_space(&mut reader).await;
+    let other = env.org.identity();
+    let mut target = Https::new(broker.addr, &env.ca);
+    target.establish(&other).await.unwrap();
+    interrupt_choice(&target).await;
+    let (seen, release) = journal.hold_head(Scope::Principal(other.principal));
+    let card = reader.frame(&rtk_broker::wire::IntroductionCardRead {
+        principal: other.principal,
+    });
+    let lookup = reader.send_frames(vec![card]).await[0];
+    tokio::time::timeout(WAIT, seen).await.unwrap().unwrap();
+    let post = reader.frame(&message(&id, quiet, 0, &Spec::text(), b"independent"));
+    let sent = reader.send_frames(vec![post]).await[0];
+    let early = tokio::time::timeout(Duration::from_secs(3), reader.response(sent)).await;
+    release.send(()).unwrap();
+    let answer = reader.response(lookup).await.unwrap();
+    reader.close().await;
+    assert_eq!(refused(&answer), Outcome::NotFound);
+    let frame = early.expect("unrelated send stalled").unwrap();
+    let accepted: SendAccepted = open_or_refusal(&frame).unwrap();
+    assert_eq!(accepted.annotation.statement.space, quiet);
+
+    // A signed live batch should admit its second request before the first
+    // lookup finishes. Use a fresh target to force a separate repair.
+    let other = env.org.identity();
+    let mut target = Https::new(broker.addr, &env.ca);
+    target.establish(&other).await.unwrap();
+    interrupt_choice(&target).await;
+    let (seen, release) = journal.hold_head(Scope::Principal(other.principal));
+    let mut live = Https::new(broker.addr, &env.ca);
+    live.establish(&id).await.unwrap();
+    let batch = vec![
+        Frame::wrap(
+            2,
+            &rtk_broker::wire::IntroductionCardRead {
+                principal: other.principal,
+            },
+        )
+        .unwrap(),
+        Frame::wrap(3, &message(&id, quiet, 0, &Spec::text(), b"live")).unwrap(),
+    ];
+    let post = live.authed(
+        "POST",
+        "/v1/frames?live=1",
+        rtk_codec::to_vec(&batch).unwrap(),
+    );
+    let early = tokio::time::timeout(Duration::from_secs(5), async {
+        let (response, entered) = tokio::join!(post, seen);
+        entered.unwrap();
+        assert_eq!(response.status, 200);
+        assert!(
+            rtk_codec::from_slice::<Vec<Frame>>(&response.body)
+                .unwrap()
+                .is_empty()
+        );
+        loop {
+            for frame in live.poll(500).await {
+                if frame.corr == 3 {
+                    return open_or_refusal::<SendAccepted>(&frame).unwrap();
+                }
+            }
+        }
+    })
+    .await;
+    release.send(()).unwrap();
+    let second = early.expect("live batch stalled behind its first lookup");
+    assert_eq!(
+        second.annotation.statement.seq.0,
+        accepted.annotation.statement.seq.0 + 1
+    );
+    tokio::time::timeout(WAIT, async {
+        loop {
+            for frame in live.poll(500).await {
+                if frame.corr == 2 {
+                    assert_eq!(refused(&frame), Outcome::NotFound);
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    broker.stop().await;
+}

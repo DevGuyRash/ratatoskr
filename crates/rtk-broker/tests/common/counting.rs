@@ -261,6 +261,49 @@ pub async fn start(
     start_with(env, options, None).await
 }
 
+/// Use the real PostgreSQL stores with an explicitly sized primary pool.
+#[cfg(feature = "postgres")]
+pub async fn start_pg(
+    env: &Env,
+    options: Start,
+    size: usize,
+) -> (
+    TestBroker,
+    Counting<rtk_store_pg::PostgresPrimaryStore>,
+    Counting<rtk_store_pg::PostgresJournalStore>,
+) {
+    use rtk_store_pg::{PostgresJournalStore, PostgresPrimaryStore};
+    let pg = env.pg.as_ref().unwrap();
+    let primary = PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, size))
+        .await
+        .unwrap();
+    let authority = Counting::new(
+        PostgresJournalStore::from_pool(pg.pool(&pg.authority, 8), &primary)
+            .await
+            .unwrap(),
+    );
+    let evidence = Counting::new(
+        PostgresJournalStore::from_pool(pg.pool(&pg.evidence, 8), &primary)
+            .await
+            .unwrap(),
+    );
+    let primary = Counting::new(primary);
+    let broker = env
+        .run(
+            primary.clone(),
+            authority.clone(),
+            evidence,
+            options,
+            true,
+            env.seed,
+            "state",
+            None,
+        )
+        .await
+        .unwrap();
+    (broker, primary, authority)
+}
+
 /// [`start`], for a broker that has partners.
 pub async fn start_with(
     env: &Env,
