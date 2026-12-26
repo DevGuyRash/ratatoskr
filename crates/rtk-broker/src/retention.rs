@@ -370,6 +370,19 @@ where
         Ok(Fired { event: None, due })
     }
 
+    /// A stale scan must leave the new durable deadline alone. Force another
+    /// pass on this actor too, even if its cached deadline was much later.
+    pub(super) fn require_scan_version(
+        &mut self,
+        version: (Generation, Option<u64>),
+    ) -> BrokerResult<()> {
+        if self.state.retention_version() != version {
+            self.retention_next = Some(Timestamp::UNIX_EPOCH);
+            return Err(BrokerError::refused(Outcome::CasConflict));
+        }
+        Ok(())
+    }
+
     /// A handoff checks only its requested rows; maintenance visits the full retained log.
     /// Both paths use the same sequenced burn decision and journal commit (PRD §8.5).
     /// During delivery, return positions retained under a floor as headers only.
@@ -382,23 +395,27 @@ where
             return Ok(hidden);
         }
         let shared = self.shared.clone();
-        let now = self.now();
         let full_scan = targets.is_none();
-        if full_scan && self.retention_next.is_none_or(|at| at > now) {
+        if full_scan && self.retention_next.is_none_or(|at| at > self.now()) {
             return Ok(hidden);
         }
-        self.retention_policy = shared
-            .journals
-            .authority_state(Scope::Space(self.space), crate::retention_policy::key())
+        // A storage fence can be shared by two actors. Snapshot the inputs
+        // together, but never keep a writer while walking the retained log.
+        let lease = self.writable().await?;
+        let mut tx = self.begin(lease).await?;
+        let version = self.sync(&mut tx).await?.retention_version();
+        self.closure = tx
+            .get(StateTable::Registers, crate::closure::key())
             .await?
-            .map(|bytes| decode::<(Generation, rtk_types::RetentionClass)>(&bytes))
+            .map(|bytes| decode(&bytes))
             .transpose()?;
+        drop(tx);
+        let now = self.now();
         let mut next_deadline = None;
 
         let mut from = Seq(1);
         let mut requested = targets;
-        // Each page is bounded. The space actor owns the full scan so sends, delivery and
-        // burns cannot interleave between a decision and its journal-first commit.
+        // Individual burns revalidate their inputs at journal commit too.
         loop {
             let page = match requested.as_mut() {
                 Some(requested) => {
@@ -474,6 +491,8 @@ where
                 let fired = self
                     .fired(target, &record, envelope.generation, now)
                     .await?;
+                // Sequencing acknowledgment notices may have refreshed the actor.
+                self.require_scan_version(version)?;
                 let facts = fired
                     .event
                     .as_ref()
@@ -590,19 +609,20 @@ where
                 self.burns.burn(item.seq);
             }
         }
-        if full_scan && self.retention_next != next_deadline {
-            let lease = self.writable().await?;
+        if full_scan {
             let mut tx = self.begin(lease).await?;
-            tx.put(
-                StateTable::Registers,
-                crate::retention_policy::deadline_key(),
-                encode(&next_deadline)?,
-            )
-            .await?;
-            tx.commit().await?;
+            self.sync(&mut tx).await?;
+            self.require_scan_version(version)?;
+            let key = crate::retention_policy::deadline_key();
+            let value = encode(&next_deadline)?;
+            if tx.get(StateTable::Registers, key).await?.as_ref() != Some(&value) {
+                tx.put(StateTable::Registers, key, value).await?;
+                tx.commit().await?;
+            }
             self.retention_next = next_deadline;
         }
         self.publish_notices().await?;
+        self.require_scan_version(version)?;
         if full_scan {
             shared
                 .retention_retry_delay

@@ -685,6 +685,7 @@ pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> Bro
         restored.next_seq = restored.next_seq.max(current.next_seq);
         restored.epoch = restored.epoch.max(current.epoch);
         restored.roster_version = restored.roster_version.max(current.roster_version);
+        restored.retention_revision = restored.retention_revision.max(current.retention_revision);
         restored.pending_floor = match restored.policy_generation.cmp(&current.policy_generation) {
             std::cmp::Ordering::Less => current.pending_floor,
             std::cmp::Ordering::Equal => restored.pending_floor.max(current.pending_floor),
@@ -1147,21 +1148,20 @@ where
             match actor.writable().await {
                 Err(error) => tracing::warn!(%space, %error, "space loaded read-only"),
                 Ok(lease) => {
-                    if actor
-                        .shared
-                        .journals
-                        .primary
-                        .read_register(space, crate::retention_policy::deadline_key())
-                        .await?
-                        .is_none()
-                    {
-                        let mut tx = actor.begin(lease).await?;
-                        tx.put(
-                            StateTable::Registers,
-                            crate::retention_policy::deadline_key(),
-                            encode(&actor.retention_next)?,
-                        )
-                        .await?;
+                    // Legacy reconstruction read pages without a writer. A concurrent
+                    // publication or send owns any register it installed meanwhile.
+                    let mut tx = actor.begin(lease).await?;
+                    let key = crate::retention_policy::deadline_key();
+                    if let Some(bytes) = tx.get(StateTable::Registers, key).await? {
+                        actor.retention_next = decode(&bytes)?;
+                        drop(tx);
+                    } else {
+                        let version = actor.state.retention_version();
+                        if actor.sync(&mut tx).await?.retention_version() != version {
+                            actor.retention_next = Some(Timestamp::UNIX_EPOCH);
+                        }
+                        tx.put(StateTable::Registers, key, encode(&actor.retention_next)?)
+                            .await?;
                         tx.commit().await?;
                     }
                     let _ = actor.publish_notices().await;
@@ -1202,34 +1202,42 @@ where
         let shared = self.shared.clone();
         let scope = Scope::Space(self.space);
         shared.journals.repair(scope).await?;
-        self.retention_next = retention::stored_deadline(&shared, self.space).await?;
-        self.retention_policy = shared
-            .journals
-            .authority_state(scope, crate::retention_policy::key())
-            .await?
-            .map(|bytes| decode::<(Generation, rtk_types::RetentionClass)>(&bytes))
-            .transpose()?;
-        if let Some(policy) = shared
-            .journals
-            .authority_state(scope, policy_key())
-            .await?
-            .map(|bytes| decode::<SpacePolicy>(&bytes))
-            .transpose()?
-        {
-            self.policy = policy;
-        }
-        self.floor = shared
-            .journals
-            .authority_state(scope, crate::floor::state_key())
-            .await?
-            .map(|bytes| decode(&bytes))
-            .transpose()?
-            .flatten();
+        // Keep the policy and the envelope it versions in the same snapshot.
+        // Otherwise sync could see a current generation and keep an old envelope.
         let mut tx = shared
             .journals
             .primary
             .begin_apply(JournalKind::Authority, scope, None)
             .await?;
+        self.retention_next = rtk_store::ApplyTxn::get_sequenced(
+            &mut tx,
+            StateTable::Registers,
+            crate::retention_policy::deadline_key(),
+        )
+        .await?
+        .map(|bytes| decode(&bytes))
+        .transpose()?
+        .unwrap_or(Some(Timestamp::UNIX_EPOCH));
+        self.retention_policy = rtk_store::ApplyTxn::get(&mut tx, crate::retention_policy::key())
+            .await?
+            .map(|bytes| decode(&bytes))
+            .transpose()?;
+        if let Some(bytes) = rtk_store::ApplyTxn::get(&mut tx, policy_key()).await? {
+            self.policy = decode(&bytes)?;
+        }
+        self.floor = rtk_store::ApplyTxn::get(&mut tx, crate::floor::state_key())
+            .await?
+            .map(|bytes| decode(&bytes))
+            .transpose()?
+            .flatten();
+        self.closure = rtk_store::ApplyTxn::get_sequenced(
+            &mut tx,
+            StateTable::Registers,
+            crate::closure::key(),
+        )
+        .await?
+        .map(|bytes| decode(&bytes))
+        .transpose()?;
         if let Some(bytes) =
             rtk_store::ApplyTxn::get_sequenced(&mut tx, StateTable::Registers, space_state_key())
                 .await?
@@ -1242,7 +1250,6 @@ where
             self.roster = decode(&bytes)?;
         }
         drop(tx);
-        self.closure = crate::closure::load(&shared.journals.primary, self.space).await?;
         self.list();
         if self.exists() {
             self.publish_notices().await?;
@@ -2031,6 +2038,17 @@ where
                 .authority_at(Some(txn), Scope::Space(self.space), policy_key())
                 .await?
         {
+            self.retention_policy = self
+                .shared
+                .journals
+                .authority_at(
+                    Some(txn),
+                    Scope::Space(self.space),
+                    crate::retention_policy::key(),
+                )
+                .await?
+                .map(|bytes| decode(&bytes))
+                .transpose()?;
             self.policy = decode(&bytes)?;
             self.floor = self
                 .shared
@@ -2194,6 +2212,7 @@ where
             changes: None,
             last_at: None,
             wake_seq: None,
+            retention_revision: None,
             pending_floor: None,
         });
         let mut roster = match txn.get(StateTable::Registers, roster_key()).await? {
@@ -2546,6 +2565,16 @@ where
         // All checks, leases, wake decisions and the signed annotation use this cut.
         let before_send = state;
         let now = state.stamp(now);
+        // Another holder can have scheduled an earlier burn since our last send.
+        self.retention_next = txn
+            .get(
+                StateTable::Registers,
+                crate::retention_policy::deadline_key(),
+            )
+            .await?
+            .map(|bytes| decode(&bytes))
+            .transpose()?
+            .unwrap_or(Some(Timestamp::UNIX_EPOCH));
         let mut retention_next = self.retention_deadline(&header, now)?;
         if let Some(limit) = policy_decision.per_minute {
             crate::metadata::debit(&mut txn, caller.principal, now, limit).await?;
@@ -2718,6 +2747,7 @@ where
         };
         advance_sender(&mut txn, state.next_seq, &message.header).await?;
         let mut next = state;
+        next.retention_changed()?;
         if let Some(StateChange::RaiseRetentionFloor(floor)) = header.claimed_state_change {
             next.pending_floor = Some((
                 acceptance.seq,
@@ -4511,6 +4541,7 @@ where
         let rotated = commit.rotation.map(|rotated| rotated.certificate);
         let mut consents = commit.consents.into_iter();
         let mut next = state;
+        next.retention_changed()?;
         let record = LogRecord::Commit(CommitRecord {
             header: commit.header,
             mls: commit.mls,
@@ -4685,7 +4716,7 @@ where
             .ok_or(BrokerError::refused(Outcome::SignatureInvalid))?;
         let lease = self.writable().await?;
         let mut txn = self.begin(lease).await?;
-        let state = self.sync(&mut txn).await?;
+        let mut state = self.sync(&mut txn).await?;
         if receipts.iter().any(|signed| matches!(signed.statement.subject(), ReceiptSubject::Message(reference) if reference.seq >= state.next_seq)) {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
@@ -4780,6 +4811,10 @@ where
             txn.prune_acknowledged(caller.device).await?;
         }
         if acknowledged {
+            // There may be no new log position and the deadline can be identical.
+            state.retention_changed()?;
+            txn.put(StateTable::Registers, space_state_key(), encode(&state)?)
+                .await?;
             // The burn is due now (§8.4); stored with the receipts, so a crash cannot lose it.
             txn.put(
                 StateTable::Registers,
@@ -4793,6 +4828,7 @@ where
         }
         txn.commit().await?;
         if acknowledged {
+            self.state = state;
             self.retention_next = Some(now);
         }
         for (sender, reports) in reported {
@@ -5327,7 +5363,13 @@ where
         }
         self.state.policy_generation = self.policy.generation;
         self.list();
-        self.publish_notices().await?;
+        if retention.is_some() {
+            // Return with the actual next deadline. An interruption or stale
+            // result leaves the journal's immediate scan obligation in place.
+            self.expire_content(None).await?;
+        } else {
+            self.publish_notices().await?;
+        }
         Ok(ack(&outcome))
     }
 
@@ -5343,8 +5385,12 @@ where
         }
         let targets = requests.iter().map(|(_, seq)| *seq).collect();
         let hidden = self.expire_content(Some(targets)).await?;
+        let version = self.state.retention_version();
         let lease = self.writable().await?;
         let mut tx = self.begin(lease).await?;
+        // Never record a handoff based on visibility before a competing change.
+        self.sync(&mut tx).await?;
+        self.require_scan_version(version)?;
         // Every viewer still gets a separate authorization. Only the signed
         // record and burn history are common within this fenced transaction.
         let mut viewers = BTreeMap::new();
@@ -5435,8 +5481,12 @@ where
             Some(_) => return Err(BrokerError::refused(Outcome::TargetBurned)),
             None => return Err(BrokerError::refused(Outcome::NotVisible)),
         }
-        let tx = self.begin(lease).await?;
-        crate::read_claim::record(&self.shared, lease, tx, caller, message, request).await
+        let version = self.state.retention_version();
+        let mut tx = self.begin(lease).await?;
+        self.sync(&mut tx).await?;
+        self.require_scan_version(version)?;
+        self.member(caller)?;
+        crate::read_claim::record(&self.shared, lease, tx, caller, message, request, version).await
     }
 
     async fn delivery_state(

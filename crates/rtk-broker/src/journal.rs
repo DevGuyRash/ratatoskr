@@ -1532,12 +1532,30 @@ pub(crate) struct SpaceState {
     /// ([`Self::stamp`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) last_at: Option<Timestamp>,
+    /// Messages, roster commits and completed acknowledgments change the
+    /// inputs of a retention scan. Notices emitted by the scan itself do not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) retention_revision: Option<u64>,
     /// Latest signed raise position and the highest unpublished floor (§8.3).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) pending_floor: Option<(rtk_types::Seq, rtk_types::DurationMs)>,
 }
 
 impl SpaceState {
+    pub(crate) fn retention_version(&self) -> (rtk_types::Generation, Option<u64>) {
+        (self.policy_generation, self.retention_revision)
+    }
+
+    pub(crate) fn retention_changed(&mut self) -> BrokerResult<()> {
+        self.retention_revision = Some(
+            self.retention_revision
+                .unwrap_or_default()
+                .checked_add(1)
+                .ok_or(BrokerError::refused(Outcome::Overloaded))?,
+        );
+        Ok(())
+    }
+
     pub(crate) fn time(&self, now: Timestamp) -> Timestamp {
         self.last_at.map_or(now, |last| last.max(now))
     }
@@ -1568,6 +1586,8 @@ impl<'de> Deserialize<'de> for SpaceState {
             #[serde(default)]
             wake_seq: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
             #[serde(default)]
+            retention_revision: crate::wire::compat::Newer<Option<u64>>,
+            #[serde(default)]
             pending_floor:
                 crate::wire::compat::Newer<Option<(rtk_types::Seq, rtk_types::DurationMs)>>,
         }
@@ -1581,6 +1601,7 @@ impl<'de> Deserialize<'de> for SpaceState {
             changes: fields.changes.0,
             last_at: fields.last_at.0,
             wake_seq: fields.wake_seq.0,
+            retention_revision: fields.retention_revision.0,
             pending_floor: fields.pending_floor.0,
         })
     }
@@ -1630,6 +1651,7 @@ impl Default for SpaceState {
             changes: None,
             last_at: None,
             wake_seq: None,
+            retention_revision: None,
             pending_floor: None,
         }
     }
