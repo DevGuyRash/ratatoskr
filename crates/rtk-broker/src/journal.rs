@@ -1654,10 +1654,12 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 store_encode(&(*generation, retention))?,
             )
             .await?;
-            // A changed envelope invalidates the derived schedule, including on replay.
-            tx.delete_sequenced(
+            // A changed envelope must re-evaluate already fired events too. Persist
+            // the scan obligation with the publication so a restart cannot lose it.
+            tx.put_sequenced(
                 StateTable::Registers,
                 crate::retention_policy::deadline_key(),
+                store_encode(&Some(Timestamp::UNIX_EPOCH))?,
             )
             .await?;
         }

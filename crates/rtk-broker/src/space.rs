@@ -5090,18 +5090,8 @@ where
         }
         if let Some(retention) = retention {
             self.retention_policy = Some((self.policy.generation, retention));
-            // The authority commit already changed the envelope. Even if deriving or
-            // persisting its schedule fails, the live actor must service the new policy.
-            self.retention_next = Some(now);
-            self.retention_next = retention::stored_deadline(&shared, self.space).await?;
-            let mut tx = self.begin(lease).await?;
-            tx.put(
-                StateTable::Registers,
-                crate::retention_policy::deadline_key(),
-                encode(&self.retention_next)?,
-            )
-            .await?;
-            tx.commit().await?;
+            // apply_authority durably schedules the same event-aware scan.
+            self.retention_next = Some(Timestamp::UNIX_EPOCH);
         }
         self.state.policy_generation = self.policy.generation;
         self.list();

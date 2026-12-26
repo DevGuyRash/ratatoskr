@@ -15,6 +15,7 @@ use rtk_types::{
 use std::sync::Arc;
 
 on_both! {
+    publication_rechecks_an_already_closed_request => resume_request;
     deletions_wait_for_the_sealed_hold_across_role_publication => hold;
     a_raise_without_publication_still_expires_and_withholds => abandoned;
     expired_authority_cannot_burn_or_close => ends;
@@ -649,4 +650,63 @@ async fn abandoned(env: Env) {
     ));
     member.close().await;
     broker.stop().await;
+}
+
+async fn resume_request(env: Env) {
+    use rtk_broker::wire::{AuthorityAck, PolicyChange};
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let spec = Spec::request(EffectClass::E1);
+    let sent = post(&mut owner, space, 0, &spec, |header| {
+        burns_on(header, BurnTrigger::OnOperationalClose);
+        header.retention_class =
+            rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(1)))
+                .unwrap();
+    })
+    .await
+    .unwrap();
+    let target = sequenced(&sent).0;
+    let mut marker = close_statement();
+    marker.claim = Some((
+        StateChange::RaiseRetentionFloor(DurationMs::from_secs(60)),
+        Generation(0),
+    ));
+    post(&mut owner, space, 0, &marker, |_| {}).await.unwrap();
+    let cancel = Spec::claim(spec.request, StateChange::Cancel, Generation(0));
+    let end = post(&mut owner, space, 0, &cancel, |_| {}).await.unwrap();
+    settle().await;
+    assert_eq!(burned(&mut owner, &broker.key, target).await, None);
+    let mut policy = rtk_broker::SpacePolicy::new_private(id.principal);
+    policy.generation = Generation(2);
+    let change = rtk_broker::retention_policy::Change {
+        policy: PolicyChange { space, policy },
+        retention: rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(2)))
+            .unwrap(),
+    };
+    let frame = owner.corr_frame(Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "retention.policy".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&Signed::sign(change, &id.key).unwrap()).unwrap(),
+    });
+    open_or_refusal::<AuthorityAck>(&owner.call_frame(frame).await).unwrap();
+    let result = burns(&mut owner, &broker.key, target).await;
+    owner.close().await;
+    broker.stop().await;
+    assert_eq!(
+        result,
+        BurnAuthorization::RequestClose {
+            transitions: vec![sequenced(&end).0.header_digest],
+            acceptance_or_lapse: None,
+            window_end: None,
+        }
+    );
 }
