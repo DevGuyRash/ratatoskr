@@ -2583,7 +2583,8 @@ fn foreign_delivery(
                 ctx,
                 &annotation,
                 &header,
-                &mls,
+                // An invalid clear frame can itself contain a key. Keep only the denial.
+                if clear { &[] } else { &mls },
                 sender,
                 None,
                 step,
@@ -2674,6 +2675,8 @@ fn foreign_delivery(
     let waiting_control = matches!(&opened.body().payload,
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
             if name == space::ADMISSION_CONTROL);
+    // A mismatched header cannot tell us whether the opening contains a timed key.
+    let timed = opened.body().has_timed_attachments();
     let at = annotation.statement.delivered_at;
     let judged = at_time(ctx, at, |ctx| {
         let retention = header.statement.retention_class;
@@ -2712,6 +2715,7 @@ fn foreign_delivery(
             // Step 1 already verified the opening. Keep evidence away from all normal
             // body readers, including those that read the raw message column.
             if step == 3
+                && !timed
                 && matches!(
                     outcome,
                     Outcome::HeaderMismatch

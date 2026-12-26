@@ -766,6 +766,17 @@ fn check_retention(
     }
     match held.status {
         MessageStatus::Burned => return Ok(Err(burned(ctx, &held)?)),
+        _ if reporting
+            && held.has_content()
+            && held
+                .header
+                .statement
+                .retention_class
+                .attachment_deadline()
+                .is_some() =>
+        {
+            return Ok(Err(Outcome::PolicyDenied));
+        }
         MessageStatus::Denied(_)
             if reporting
                 && held.refused_at == Some(3)
