@@ -35,6 +35,8 @@ pub mod delegates;
 #[cfg(target_os = "linux")]
 pub(crate) mod descriptor;
 #[cfg(any(unix, windows))]
+mod device_handover;
+#[cfg(any(unix, windows))]
 pub mod endpoint;
 mod error;
 #[cfg(any(unix, windows))]

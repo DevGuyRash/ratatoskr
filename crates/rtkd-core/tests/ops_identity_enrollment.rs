@@ -1010,6 +1010,19 @@ async fn a_re_issuance_waits_out_its_window_and_a_surviving_device_vetoes_it() {
         Outcome::PolicyDenied,
     );
 
+    // Refusal alone cannot show whether the authority discarded the sealed grant.
+    let retained = || {
+        rusqlite::Connection::open_with_flags(
+            f.dirs[0].path().join("endpoint.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ).unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM sdk_records WHERE key=?1 AND (instr(value, ?2)>0 OR instr(secret, ?2)>0))",
+            rusqlite::params![principal.as_bytes(), rtk_codec::to_vec(&ticket.sealed_token).unwrap()],
+            |row| row.get::<_, bool>(0),
+        ).unwrap()
+    };
+    assert!(retained());
+
     // The surviving device vetoes the re-issuance: it never takes effect.
     reported(
         d.call::<ops::IdentityVeto>(&IdentityVetoRequest {
@@ -1021,6 +1034,19 @@ async fn a_re_issuance_waits_out_its_window_and_a_surviving_device_vetoes_it() {
     );
     reported(
         a.call::<ops::Enroll>(&redeem()).await,
+        Outcome::PolicyDenied,
+    );
+    assert!(
+        !retained(),
+        "the verified veto ends delivery of the sealed grant"
+    );
+    reported(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::Reissue {
+            principal,
+            recipient: operator.public_key().to_bytes(),
+            kind: TicketPrincipal::Agent,
+        }))
+        .await,
         Outcome::PolicyDenied,
     );
     assert!(!kt_devices(&f, principal).await.is_empty());
@@ -1063,6 +1089,75 @@ async fn linked(f: &Fixture, a: &api::Api, d: &api::Api) -> Rce<rtk_identity::Li
         .unwrap()
 }
 
+/// Close the native client after the daemon released the code, without delivering
+/// the answer. Repeat both commands from scratch on the same devices.
+async fn interrupted_save(state: &std::path::Path, daemon: &api::Api) -> RecoveryCode {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    let binary = rtk_testkit::bin_path("rtkd", "rtkd");
+    let mut original = None;
+    loop {
+        let mut client = Command::new(&binary)
+            .args(["recovery", "save", "--state-dir"])
+            .arg(state)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = client.stdin.take().unwrap();
+        let mut lines = BufReader::new(client.stdout.take().unwrap()).lines();
+        let mut read =
+            || serde_json::from_str::<serde_json::Value>(&lines.next().unwrap().unwrap()).unwrap();
+        let recipient = data_encoding::HEXLOWER
+            .decode(read()["recipient"].as_str().unwrap().as_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let id = proposed(
+            daemon
+                .call::<ops::Enroll>(&enroll(EnrollLink::RecoverySetup { recipient }))
+                .await,
+            Outcome::CeremonyRequired,
+        );
+        let view = api::completed(
+            daemon
+                .call::<ops::ProposalGet>(&ProposalRequest { proposal: id })
+                .await,
+        );
+        writeln!(input, "{}", serde_json::json!({"proposal": view.proposal})).unwrap();
+        writeln!(input, "CONFIRM {}", read()["code"].as_str().unwrap()).unwrap();
+        let confirmation = serde_json::from_value(read()["confirmation"].take()).unwrap();
+        let sealed = api::completed(
+            daemon
+                .call::<ops::Enroll>(&enroll(EnrollLink::RecoveryCode { confirmation }))
+                .await,
+        )
+        .recovery_code
+        .unwrap();
+        let Some((first_id, first)) = &original else {
+            original = Some((id, sealed.decode().unwrap()));
+            client.kill().unwrap();
+            client.wait().unwrap();
+            reported(
+                daemon
+                    .call::<ops::Enroll>(&enroll(EnrollLink::RecoverySetup {
+                        recipient: native_key().public_key().to_bytes(),
+                    }))
+                    .await,
+                Outcome::NotFound,
+            );
+            continue;
+        };
+        assert_eq!(id, *first_id);
+        assert!(sealed.decode().unwrap() == *first);
+        writeln!(input, "{}", serde_json::json!({"recovery_code": sealed})).unwrap();
+        let bytes = rtkd_core::recovery::typed(read()["code"].as_str().unwrap()).unwrap();
+        writeln!(input, "CONFIRM {}", read()["code"].as_str().unwrap()).unwrap();
+        assert!(client.wait().unwrap().success());
+        return RecoveryCode::from_bytes(bytes.as_slice()).unwrap();
+    }
+}
+
 /// A person whose own daemon is their identity authority recovers with their code (PRD §4.6): that
 /// daemon announces it with the authority's access, and another device of theirs, which has none,
 /// reads that the 72 hours have begun.
@@ -1077,11 +1172,30 @@ async fn a_person_who_is_their_own_authority_recovers_with_their_code() {
     let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
     let approval = linked(&f, &a, &d).await;
     rtkd_core::identity::maintain(first).await.unwrap();
-    let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
-
-    let identity = first.endpoint().identity().await.unwrap();
-    let controllers = identity.credential.statement.controller_set.unwrap();
-    let code = written_code(&f, &a, first, &f.devices[0], &controllers).await;
+    api::completed(
+        d.call::<ops::Enroll>(&enroll(EnrollLink::Install { approval }))
+            .await,
+    );
+    let controllers = first.endpoint().controller_set().await.unwrap();
+    first
+        .endpoint()
+        .record_posture(posture(
+            &f,
+            first.principal(),
+            d_runtime.device(),
+            &controllers,
+            first.endpoint().now(),
+        ))
+        .await
+        .unwrap();
+    d.close().await;
+    drop(d_runtime);
+    drop(support::keys(d_dir.path()).await);
+    let code = interrupted_save(d_dir.path(), &a).await;
+    let d_runtime = rtkd_core::endpoint::EndpointRuntime::open(d_dir.path())
+        .await
+        .unwrap();
+    support::connect(&d_runtime, &f.address).await;
     let key = SigningKey::generate(&mut rand_core::OsRng, KeyClass::Device);
     let now = first.endpoint().now();
     let recovered = DeviceCertificate {
@@ -1114,7 +1228,6 @@ async fn a_person_who_is_their_own_authority_recovers_with_their_code() {
         Some(recovered.device)
     );
     assert!(matches!(announced.state, RecoveryState::WindowOpen { .. }));
-    d.close().await;
     a.close().await;
     drop(d_runtime);
     f.close().await;

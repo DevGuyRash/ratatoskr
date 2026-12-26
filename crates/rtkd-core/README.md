@@ -122,6 +122,8 @@ A principal whose controller keys are where its agents run (CC-3) is refused the
 
 The texts of these steps pass through a clipboard, a file or a terminal that an agent may control. The code covers every byte of the answer, which carries the invitation as the daemon signed it, and the daemon signs what goes back. If something changed or lost the result on its way back, repeat step 3 with the same answer and code: it finishes what is missing and prints the result again. `rtkd device join` prints that answer and code again, whatever it is given, and never replaces them; `rtkd device finish` can be repeated too. Only while nothing was admitted can you start over from step 1, with a new `--state-dir`.
 
+Carry the whole `handover` on one line, including the dots between pages for a long identity journal. The same applies to `rtkd recovery finish`. Each page carries at most 512 KiB of text. The daemon reserves room in the 8 MiB local API reply for the admission itself. If the history already takes too much room, the daemon reports `capability-absent` before moving controllers or spending the recovery code.
+
 For a service of a system install, root does step 3, because the operator's credential is their agents' too and whoever links a device decides from then on: `sudo /opt/ratatoskr/rtkd device admit --service endpoint --code CODE`, with the answer on its input. That file is root's; do not run an `rtk` as root that your own account can write to. A daemon you run yourself shares its account with your agents, so one of them could link a device of its own before you do. The class still says where the keys are, and its basis says that this is the installation's own word.
 
 `rtkd device confirm` then shows any proposal `rtk proposal get` printed and signs the person's decision for `rtk confirm`. Each is shown in the words of the library that checks the confirmation, and a decision nobody could be shown is refused when it is proposed. The person answers with a code the device makes after it shows the decision; whatever was pasted with the proposal is dropped. A reveal is made for a key the device generates, so it has its own step: `rtkd device reveal` prints the key for `rtk secret reveal`, confirms the proposal that prints, and shows the value there alone. `rtkd device sign` shows a controller statement given as JSON in words and signs it. It refuses the three that name their subject by an ID alone and says where each is decided: an answer to a request on its proposal (`rtkd device confirm`), a veto with `rtk controller object`, and a reveal with `rtkd device reveal`. An agent that enrolls by device code is approved with `rtk enroll --approve-device-code` instead. That state directory serves no agent: `rtkd run` refuses it.
@@ -134,7 +136,7 @@ A bridge without a configured broker is an organization of its own. To enroll on
 
 ## Recovering after losing every device
 
-A person who loses every device comes back with their recovery code (PRD §4.6). Your [second device](#second-device) makes it and shows it once, when it is linked. The code is typed only in `rtkd recovery`, on a device of your own that hosts no agent. A device whose class the organization declared without `rtkd device join` receives the code the daemon made with `rtkd recovery save --state-dir <dir>`, `rtk enroll --recovery-setup <recipient>` and `rtk enroll --recovery-code <confirmation>`.
+A person who loses every device comes back with their recovery code (PRD §4.6). Your [second device](#second-device) makes it and shows it once, when it is linked. The code is typed only in `rtkd recovery`, on a device of your own that hosts no agent. A device whose class the organization declared without `rtkd device join` receives the code the daemon made with `rtkd recovery save --state-dir <dir>`, `rtk enroll --recovery-setup <recipient>` and `rtk enroll --recovery-code <confirmation>`. Write down the principal and recovery code, then type `CONFIRM` and the short code under the sheet. Until you confirm, repeat all three steps on the same devices after an interruption. The same recipient gets the same sealed code after a fresh confirmation.
 
 After the loss:
 
@@ -151,7 +153,7 @@ Do this when somebody may have seen the code, while you still have it and your d
 
 1. On the daemon's machine, run `rtk enroll --change-code`. It prints a `handover`.
 2. On a device of your own that hosts no agent, run `rtkd recovery change` with that text on its input, and type the code you have. It shows the new one; write that down, confirm, and keep both.
-3. On the daemon's machine, run `rtk enroll --changed-code <handover>` with what it printed. If it was cut off, the same command goes on.
+3. On the daemon's machine, run `rtk enroll --changed-code <handover>` with what it printed. If it was cut off, the same command goes on. If another change has since replaced that code, the reply warns you to keep your codes and backups.
 4. Once that says that the new code counts, make a new backup with it, and only then destroy the old code and the old backups. The old code still opens the backups made with it, and the new one does not.
 
 It takes effect at once and nobody has to wait, because it needs the old code and a device of yours together. If a recovery with the old code was announced before, that one counts and this is refused: object to it.

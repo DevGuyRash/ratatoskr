@@ -438,6 +438,39 @@ async fn a_code_hands_over_to_the_next_one() {
     assert_eq!(refused.unwrap_err().outcome(), Outcome::NotAdmitted);
 
     assert_eq!(in_force().await.signer, next.verifying_key());
+    let current = async |rotation| {
+        alice
+            .endpoint
+            .recovery_rotation_current(principal, rotation)
+            .await
+            .unwrap()
+    };
+    assert!(current(change.clone()).await);
+    let second = rotation(&last, &next, asked.not_before);
+    alice
+        .endpoint
+        .change_recovery_code(&client, second.clone())
+        .await
+        .unwrap();
+    alice.endpoint.sync_identity(&client).await.unwrap();
+    alice
+        .endpoint
+        .change_recovery_code(&client, change.clone())
+        .await
+        .unwrap();
+    assert!(!current(change).await);
+    assert!(current(second).await);
+    assert_eq!(in_force().await.signer, last.verifying_key());
+    assert_eq!(
+        alice
+            .endpoint
+            .identity_facts(principal)
+            .await
+            .unwrap()
+            .recovery_changes
+            .len(),
+        2
+    );
     client.close().await;
 }
 

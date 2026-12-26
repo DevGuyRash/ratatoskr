@@ -127,25 +127,34 @@ pub(crate) fn complete_link(
     crate::identity_journal::journal_device_set(ctx, change)?;
     let body = rtk_codec::to_vec(&DeviceSetNotice { entry })?;
     crate::identity_journal::broadcast(ctx, DEVICE_SET_CONTROL, &body)?;
-    // The new device is not told of a code that nobody confirmed. It meets that in the journal, and
-    // says so there as this one does.
-    if crate::first_code::foreign(ctx)?.is_some() && facts.recovery_changes.is_empty() {
-        facts.recovery_key = None;
-        facts.recovery_binding = None;
-    }
-    let approval = LinkApproval {
-        certificate,
-        certificate_signer: own_key,
-        credential: identity.credential,
-        authority: identity.authority,
-        facts: rtk_codec::to_vec(&facts)?,
-    };
+    let approval = link_approval(ctx, facts, certificate, own_key)?;
     ctx.tx
         .put(kind::LINK_APPROVAL, &offer_key(offer)?, &approval)?;
     ctx.tx
         .delete(kind::LINK_INVITATION, &invitation.digest()?)?;
     tracing::info!(target: "rtk_sdk", device = %offer.statement.device, "device linked");
     Ok(approval)
+}
+
+/// Carry the current credential and the facts it belongs to, even on a delayed repeat.
+fn link_approval(
+    ctx: &Ctx<'_>,
+    mut facts: crate::PrincipalFacts,
+    certificate: Signed<DeviceCertificate>,
+    certificate_signer: rtk_crypto::VerifyingKey,
+) -> Result<LinkApproval> {
+    // An unconfirmed first code comes from the journal alone.
+    if crate::first_code::foreign(ctx)?.is_some() && facts.recovery_changes.is_empty() {
+        facts.recovery_key = None;
+        facts.recovery_binding = None;
+    }
+    Ok(LinkApproval {
+        facts: rtk_codec::to_vec(&facts)?,
+        credential: facts.credential,
+        authority: facts.authority,
+        certificate,
+        certificate_signer,
+    })
 }
 
 /// A device-set notice delivered in a space by a device of `sender`: the principal's chain
@@ -230,7 +239,28 @@ impl Endpoint {
                 .tx
                 .get::<LinkApproval>(kind::LINK_APPROVAL, &offer_key(&offer)?)?
             {
-                return Ok(LinkProposal::Approved(Box::new(approval)));
+                let principal = ctx.principal()?;
+                crate::identity_journal::require_not_ended(ctx, principal)?;
+                let facts = crate::facts::load(ctx.tx, principal)?
+                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+                let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+                let certificate = &approval.certificate.statement;
+                if invitation.digest()? != offer.statement.invitation
+                    || !set.device(certificate.device).is_some_and(|device| {
+                        device.is_active()
+                            && device.certificate() == certificate
+                            && device.current_key() == certificate.device_key
+                    })
+                {
+                    return Err(Outcome::NotAdmitted.into());
+                }
+                let refreshed = link_approval(
+                    ctx,
+                    facts,
+                    approval.certificate,
+                    approval.certificate_signer,
+                )?;
+                return Ok(LinkProposal::Approved(Box::new(refreshed)));
             }
             let issued: LinkInvitation = ctx
                 .tx

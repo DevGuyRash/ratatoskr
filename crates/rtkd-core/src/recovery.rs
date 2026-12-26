@@ -35,7 +35,7 @@ use crate::{
     second_device,
     secret_confirmation::DeviceInput,
 };
-use rtk_crypto::{HpkeEnvelope, OsRng, VerifyingKey, X25519Public, X25519Secret};
+use rtk_crypto::{HpkeEnvelope, KeyStore, OsRng, VerifyingKey, X25519Public, X25519Secret};
 use rtk_identity::{
     BackupKeyBinding, CodeChangeRequest, ControllerRecovery, DeviceSetRecoveryRemoval,
     LinkApproval, RecoveredControllers, RecoveryAdmission, RecoveryCode, RecoveryKeyRotation,
@@ -48,7 +48,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{path::Path, time::Duration};
 use zeroize::Zeroizing;
 
-const MAX_TEXT: usize = 512 * 1024;
+const MAX_TEXT: usize = crate::device_handover::PAGE;
 const CODE_BYTES: usize = 16;
 /// A backup as `rtk backup create` or `rtk secret backup` hands it out.
 const MAX_BACKUP: u64 = 24 * 1024 * 1024;
@@ -197,6 +197,20 @@ fn printed<T: DeserializeOwned + Serialize>(
     field: &str,
     what: &'static str,
 ) -> Result<T> {
+    read_field(line, field, what, |encoded| {
+        let bytes = data_encoding::BASE64
+            .decode(encoded.as_bytes())
+            .map_err(|_| Error::malformed(what))?;
+        rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed(what))
+    })
+}
+
+fn read_field<T>(
+    line: &[u8],
+    field: &str,
+    what: &'static str,
+    decode: impl FnOnce(&str) -> Result<T>,
+) -> Result<T> {
     let line = std::str::from_utf8(line)
         .map_err(|_| Error::malformed(what))?
         .trim();
@@ -209,10 +223,7 @@ fn printed<T: DeserializeOwned + Serialize>(
             .ok_or_else(|| Error::malformed(what))?,
         None => line,
     };
-    let bytes = data_encoding::BASE64
-        .decode(encoded.as_bytes())
-        .map_err(|_| Error::malformed(what))?;
-    rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed(what))
+    decode(encoded)
 }
 
 fn text<T: Serialize>(value: &T) -> Result<String> {
@@ -237,12 +248,88 @@ pub(crate) fn sheet_of(principal: PrincipalId, code: &[u8]) -> Result<serde_json
     Ok(sheet(principal, &code))
 }
 
+/// The code stays sealed to this one recipient until the person acknowledges the sheet.
+/// A restart needs only the same device keystore and the sealed release.
+pub(crate) struct CodeRecipient {
+    slot: &'static str,
+    key: X25519Secret,
+}
+
+impl CodeRecipient {
+    pub(crate) fn load(runtime: &EndpointRuntime, slot: &'static str) -> Result<Option<Self>> {
+        Ok(runtime
+            .identity_keys()?
+            .agreement_key(slot)
+            .map_err(domain)?
+            .map(|key| Self { slot, key }))
+    }
+
+    pub(crate) fn create(runtime: &EndpointRuntime, slot: &'static str) -> Result<Self> {
+        let recipient = Self::fresh(slot);
+        recipient.keep(runtime)?;
+        Ok(recipient)
+    }
+
+    fn fresh(slot: &'static str) -> Self {
+        Self {
+            slot,
+            key: X25519Secret::generate(&mut OsRng),
+        }
+    }
+
+    fn keep(&self, runtime: &EndpointRuntime) -> Result<()> {
+        runtime
+            .identity_keys()?
+            .put_agreement_key(self.slot, &self.key)
+            .map_err(domain)
+    }
+
+    pub(crate) fn public_key(&self) -> X25519Public {
+        self.key.public_key()
+    }
+
+    pub(crate) fn open(
+        &self,
+        proposal: rtk_types::ProposalId,
+        sealed: &HpkeEnvelope,
+    ) -> Result<Zeroizing<[u8; CODE_BYTES]>> {
+        let bytes = rtk_crypto::hpke_open(
+            &self.key,
+            rtk_sdk::RECOVERY_CODE_CONTEXT,
+            proposal.as_bytes(),
+            sealed,
+        )
+        .map_err(|_| Error::refused(Outcome::DecryptFailed, "sealed recovery code"))?;
+        Ok(Zeroizing::new(
+            bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::malformed("recovery code"))?,
+        ))
+    }
+
+    pub(crate) async fn finish(
+        &self,
+        runtime: &EndpointRuntime,
+        input: &mut DeviceInput,
+        prompt: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<()> {
+        input
+            .confirmed_by_human(tokio::time::Instant::now() + PERSON, prompt)
+            .await?;
+        runtime.identity_keys()?.remove(self.slot).map_err(domain)?;
+        Ok(())
+    }
+}
+
 /// On the person's second device: receive the recovery code of its principal, once.
 pub async fn save(state: &Path) -> Result<()> {
     let device = crate::secret_confirmation::ConfirmingDevice::open(state).await?;
     let mut input = DeviceInput::stdin();
-    // No proposal can name this key before now, and it is gone when this process ends.
-    let recipient = X25519Secret::generate(&mut OsRng);
+    const SLOT: &str = "recovery-save";
+    let pending = CodeRecipient::load(&device.endpoint, SLOT)?;
+    let fresh = pending.is_none();
+    let recipient = pending.unwrap_or_else(|| CodeRecipient::fresh(SLOT));
     print(&serde_json::json!({
         "recipient": data_encoding::HEXLOWER.encode(&recipient.public_key().to_bytes()),
         "device": device.endpoint.device(),
@@ -265,28 +352,39 @@ pub async fn save(state: &Path) -> Result<()> {
             "the proposal releases the code to another client",
         ));
     }
+    if device
+        .endpoint
+        .endpoint()
+        .recovery_signer()
+        .await
+        .map_err(domain)?
+        != Some(key)
+    {
+        return Err(Error::denied(
+            "the proposed recovery signer is not in force on this device",
+        ));
+    }
     let confirmation = device.confirm(&mut input, &proposal).await?;
+    // Once the confirmation leaves, the only copy may be sealed to this key.
+    if fresh {
+        recipient.keep(&device.endpoint)?;
+    }
     print(&serde_json::json!({ "confirmation": text(&confirmation)? }))?;
     let sealed: HpkeEnvelope = carried(&mut input, "recovery_code", "sealed recovery code").await?;
-    let code = rtk_crypto::hpke_open(
-        &recipient,
-        rtk_sdk::RECOVERY_CODE_CONTEXT,
-        proposal.id.as_bytes(),
-        &sealed,
-    )
-    .map_err(|_| Error::refused(Outcome::DecryptFailed, "sealed recovery code"))?;
-    let code: Zeroizing<[u8; CODE_BYTES]> = Zeroizing::new(
-        code.as_slice()
-            .try_into()
-            .map_err(|_| Error::malformed("recovery code"))?,
-    );
+    let code = recipient.open(proposal.id, &sealed)?;
     if signer(&code)?.verifying_key() != key {
         return Err(Error::refused(
             Outcome::PolicyDenied,
             "this is not the code the principal's devices know",
         ));
     }
-    print(&sheet(proposal.principal, &code))
+    print(&sheet(proposal.principal, &code))?;
+    recipient.finish(&device.endpoint, &mut input, |confirm| {
+        print(&serde_json::json!({
+            "rendered": "Confirm once you have written down the principal and recovery code. Until then you can repeat the same steps on these devices.",
+            "code": confirm,
+        }))
+    }).await
 }
 
 fn signer(code: &[u8; CODE_BYTES]) -> Result<RecoveryCode> {
@@ -744,7 +842,7 @@ pub(crate) async fn admitted(
         approval: approval.clone(),
         journal,
     };
-    Ok((text(&recovered)?, note))
+    Ok((crate::device_handover::encode(&recovered)?, note))
 }
 
 /// On the device that takes the place of the person's lost one: make its keys, take the code that
@@ -805,7 +903,11 @@ pub async fn replace(state: &Path, sealed: Option<&Sealed>) -> Result<()> {
 /// journal.
 pub async fn finish(state: &Path) -> Result<()> {
     let mut input = DeviceInput::stdin();
-    let recovered: Recovered = carried(&mut input, "handover", "recovery approval").await?;
+    let what = "recovery approval";
+    let line = input.text(crate::device_handover::MAX_REPLY, what).await?;
+    let recovered: Recovered = read_field(&line, "handover", what, |encoded| {
+        crate::device_handover::decode(encoded, what)
+    })?;
     let runtime = second_device::second_device(state).await?;
     let endpoint = runtime.endpoint();
     let principal = recovered.approval.certificate.statement.principal;

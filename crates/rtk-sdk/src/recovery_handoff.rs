@@ -138,8 +138,12 @@ impl Endpoint {
 
     /// Whether a recovery code can bring this principal back.
     pub async fn is_recoverable(&self) -> Result<bool> {
-        self.run(|ctx| Ok(in_force(ctx, ctx.principal()?)?.is_some()))
-            .await
+        Ok(self.recovery_signer().await?.is_some())
+    }
+
+    /// The recovery signer in force on this device, for checking a proposed handoff.
+    pub async fn recovery_signer(&self) -> Result<Option<VerifyingKey>> {
+        self.run(|ctx| in_force(ctx, ctx.principal()?)).await
     }
 
     /// The binding of the recovery signer this device made, while its org's authority has not
@@ -307,10 +311,16 @@ impl Endpoint {
                 .tx
                 .get::<VerifyingKey>(kind::SINGLETON, &marker(principal))?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if !ctx.tx.exists("recovery-code", principal.as_bytes())? {
+            // The proposal ID binds both the signer and the exact recipient. Even
+            // after expiry, a fresh confirmation can retrieve that same envelope.
+            let id = setup(ctx, principal, key, Some(recipient))?.id;
+            if !unreleased(ctx, principal)?
+                && (!ctx.tx.exists(kind::RECOVERY_HANDOFF, id.as_bytes())?
+                    || in_force(ctx, principal)? != Some(key))
+            {
                 return Err(Outcome::NotFound.into());
             }
-            Ok(setup(ctx, principal, key, Some(recipient))?.id)
+            Ok(id)
         })
         .await
     }
@@ -516,6 +526,11 @@ fn names(ctx: &Ctx<'_>, binding: &Signed<BackupKeyBinding>) -> Result<bool> {
     if binding.statement.principal != principal || binding.verify(&signer).is_err() {
         return Ok(false);
     }
+    usable(ctx, principal, signer)
+}
+
+/// Whether the signer in force can be used for backups despite any recovery objections.
+pub(crate) fn usable(ctx: &Ctx<'_>, principal: PrincipalId, signer: VerifyingKey) -> Result<bool> {
     let state = crate::identity_journal::state_of(ctx, principal)?;
     Ok(state.contested_recovery().is_none() && !state.void_codes.contains(&signer))
 }

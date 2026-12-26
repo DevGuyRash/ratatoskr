@@ -404,6 +404,7 @@ impl Endpoint {
             for principal in touched {
                 crate::identity_journal::keep_in_force(ctx, principal, true)?;
             }
+            ctx.tx.delete_prefix(kind::PENDING_REISSUE, &[])?;
             ctx.tx.delete_prefix(kind::ENROLLMENT_TICKET, &[])
         })
         .await

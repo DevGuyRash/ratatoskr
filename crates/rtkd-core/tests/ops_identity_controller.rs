@@ -542,11 +542,20 @@ impl Clocked {
 
     /// Another endpoint of this deployment on the same clock, with no identity yet.
     async fn device(&self, seed: u64) -> (tempfile::TempDir, rtk_sdk::Endpoint) {
+        self.device_with_store(seed, Arc::new(rtk_crypto::MemoryKeyStore::new()))
+            .await
+    }
+
+    async fn device_with_store(
+        &self,
+        seed: u64,
+        keystore: Arc<rtk_crypto::MemoryKeyStore>,
+    ) -> (tempfile::TempDir, rtk_sdk::Endpoint) {
         let dir = tempfile::tempdir().unwrap();
         let endpoint = rtk_sdk::Endpoint::create(
             rtk_store::EndpointStore::open(dir.path().join("endpoint.db")).unwrap(),
             rtk_sdk::EndpointConfig {
-                keystore: Arc::new(rtk_crypto::MemoryKeyStore::new()),
+                keystore,
                 clock: self.clock.clone(),
                 rng: Box::new(SeededRng::from_u64(seed)),
                 pool: Arc::new(
@@ -569,6 +578,120 @@ impl Clocked {
         .unwrap();
         (dir, endpoint)
     }
+}
+
+/// §4.2: expiry stops a new admission, but a lost reply to the exact confirmed
+/// presentation must still install the original principal and release its working code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_redeemed_first_device_can_finish_after_ticket_expiry() {
+    use identity::{ORIGIN, PRESENT, Passkey, RP_ID, VERIFIED};
+    use rtk_sdk::TicketPresented;
+    let daemon = Clocked::start().await;
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let configure = |endpoint: &rtk_sdk::Endpoint| {
+        rtkd_core::identity::install_webauthn(
+            endpoint,
+            rtk_crypto::WebAuthnRelyingParty::new(RP_ID, ORIGIN).unwrap(),
+        )
+        .unwrap();
+    };
+    configure(daemon.runtime.endpoint());
+    for (seed, admitted) in [(85, true), (86, false)] {
+        let keys = Arc::new(rtk_crypto::MemoryKeyStore::new());
+        let (_dir, device) = daemon.device_with_store(seed, keys.clone()).await;
+        configure(&device);
+        let native = rtk_crypto::X25519Secret::generate(&mut rand_core::OsRng);
+        let grant = api::completed(
+            a.call::<ops::Enroll>(&enroll(EnrollLink::IssueTicket {
+                recipient: native.public_key().to_bytes(),
+                principal: TicketPrincipal::Human,
+                lifetime: Some(DurationMs::from_mins(1)),
+            }))
+            .await,
+        )
+        .ticket
+        .unwrap()
+        .decode()
+        .unwrap();
+        let handoff = rtk_sdk::TicketHandoff::open(grant, &native).unwrap();
+        let principal = handoff.ticket.principal.unwrap();
+        let controllers =
+            rtk_proto::ControllerSet::new(1, vec![new_controller(80), new_controller(81)], 1, 2)
+                .unwrap();
+        let present = async |confirmation, authentication| {
+            device
+                .present_enrollment_ticket(
+                    rtk_codec::from_slice(&rtk_codec::to_vec(&handoff.ticket).unwrap()).unwrap(),
+                    controllers.clone(),
+                    Some(native.public_key()),
+                    confirmation,
+                    authentication,
+                )
+                .await
+                .unwrap()
+        };
+        let TicketPresented::Ceremony(id) = present(None, None).await else {
+            panic!("expected ceremony")
+        };
+        let view = device.proposal(id).await.unwrap();
+        let confirmation = Signed::sign(
+            rtk_proto::CeremonyConfirmation {
+                proposal: id,
+                class: view.proposal.class,
+                decision: rtk_proto::CeremonyDecision::Confirm,
+                rendered: view.digest,
+                channel: rtk_proto::CeremonyChannel::SeparateDevice,
+                device: device.device(),
+                confirmed_at: device.now(),
+            },
+            &keys.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap(),
+        )
+        .unwrap();
+        let auth = Passkey::new().authenticate(&view.proposal, ORIGIN, PRESENT | VERIFIED);
+        let TicketPresented::Presentation(original) = present(Some(confirmation), Some(auth)).await
+        else {
+            panic!("expected presentation")
+        };
+        let redeem = |presentation| {
+            enroll(EnrollLink::RedeemTicket {
+                claim: Rce::new(&handoff.bearer.claim(presentation).unwrap()).unwrap(),
+            })
+        };
+        if admitted {
+            drop(api::completed(
+                a.call::<ops::Enroll>(&redeem((*original).clone())).await,
+            ));
+        }
+        daemon.clock.advance(DurationMs::from_mins(2));
+        let TicketPresented::Presentation(retry) = present(None, None).await else {
+            panic!("second ceremony")
+        };
+        assert_eq!(retry.digest().unwrap(), original.digest().unwrap());
+        let reply = a.call::<ops::Enroll>(&redeem(*retry)).await;
+        if !admitted {
+            reported(reply, Outcome::NotAdmitted);
+            continue;
+        }
+        let approval = api::completed(reply).approval.unwrap().decode().unwrap();
+        let installed = device.install_link(approval).await.unwrap();
+        assert_eq!(installed.certificate.statement.principal, principal);
+        let released = device.first_device_recovery_code().await.unwrap().unwrap();
+        let bytes = rtk_crypto::hpke_open(
+            &native,
+            rtk_sdk::RECOVERY_CODE_CONTEXT,
+            id.as_bytes(),
+            &released.code,
+        )
+        .unwrap();
+        let signer = rtk_identity::RecoveryCode::from_bytes(&bytes).unwrap();
+        assert_eq!(
+            device.identity_facts(principal).await.unwrap().recovery_key,
+            Some(signer.verifying_key())
+        );
+    }
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3477,6 +3600,15 @@ async fn a_re_established_controller_set_takes_effect_after_its_window_and_reach
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_re_issued_principal_enrolls_after_an_unvetoed_window_without_continuity() {
+    reissue(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reissue_survives_a_cut_after_submission_and_expiry_of_the_unclaimed_ticket() {
+    reissue(true).await;
+}
+
+async fn reissue(interrupted: bool) {
     use rtk_crypto::X25519Secret;
     let daemon = Clocked::start().await;
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
@@ -3559,21 +3691,83 @@ async fn a_re_issued_principal_enrolls_after_an_unvetoed_window_without_continui
     // The authority's re-identification procedure re-issues it: the new principal's ticket
     // redeems only once the re-issuance stood unvetoed through its window.
     let operator = X25519Secret::generate(&mut rand_core::OsRng);
-    let reissued = api::completed(
+    let request = enroll(EnrollLink::Reissue {
+        principal: previous,
+        recipient: operator.public_key().to_bytes(),
+        kind: TicketPrincipal::Agent,
+    });
+    let (daemon, a) = if interrupted {
+        let cut = format!("reissue.submitted.{previous}");
+        rtk_env::failpoints::set(&cut, rtk_env::failpoints::Action::Error);
+        let response = a.call::<ops::Enroll>(&request).await;
+        rtk_env::failpoints::remove(&cut);
+        reported(response, Outcome::Failed);
+        let state = daemon
+            .runtime
+            .endpoint()
+            .identity_events(previous)
+            .await
+            .unwrap();
+        assert_eq!(state.recoveries.len(), 1);
+        assert!(matches!(
+            state.recoveries[0].state,
+            rtk_identity::RecoveryState::WindowOpen { .. }
+        ));
+        a.close().await;
+        let daemon = daemon.restart().await;
+        let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+        daemon.clock.advance(DurationMs::from_hours(73));
+        daemon.read_feeds().await;
+        (daemon, a)
+    } else {
+        (daemon, a)
+    };
+    let reissued = api::completed(a.call::<ops::Enroll>(&request).await);
+    let proposal = reissued.proposal.unwrap();
+    let grant = reissued.ticket.unwrap().decode().unwrap();
+    let principal = grant.ticket.principal.unwrap();
+    daemon.clock.advance(DurationMs::from_mins(1));
+    let repeated = api::completed(a.call::<ops::Enroll>(&request).await);
+    assert_eq!(repeated.proposal, Some(proposal));
+    assert!(repeated.ticket.unwrap().decode().unwrap() == grant);
+    reported(
         a.call::<ops::Enroll>(&enroll(EnrollLink::Reissue {
             principal: previous,
-            recipient: operator.public_key().to_bytes(),
+            recipient: X25519Secret::generate(&mut rand_core::OsRng)
+                .public_key()
+                .to_bytes(),
             kind: TicketPrincipal::Agent,
         }))
         .await,
+        Outcome::PolicyDenied,
     );
-    let grant = reissued.ticket.unwrap().decode().unwrap();
-    let principal = grant.ticket.principal.unwrap();
     let (_new_dir, new) = daemon.device(94).await;
     let redeem = enroll_with(&new, &grant, &operator, 103).await;
-    reported(a.call::<ops::Enroll>(&redeem).await, Outcome::PolicyDenied);
-    daemon.clock.advance(DurationMs::from_hours(72));
-    daemon.clock.advance(DurationMs::from_mins(1));
+    let redeem = if interrupted {
+        daemon.clock.advance(DurationMs::from_hours(24));
+        let replacement = completes::<ops::Enroll>(&a, &request).await;
+        assert_eq!(replacement.proposal, Some(proposal));
+        let renewed = replacement.ticket.unwrap().decode().unwrap();
+        assert_ne!(renewed.ticket.id, grant.ticket.id);
+        assert_eq!(renewed.ticket.principal, Some(principal));
+        reported(a.call::<ops::Enroll>(&redeem).await, Outcome::NotAdmitted);
+        enroll_with(&new, &renewed, &operator, 103).await
+    } else {
+        reported(a.call::<ops::Enroll>(&redeem).await, Outcome::PolicyDenied);
+        daemon.clock.advance(DurationMs::from_hours(72));
+        redeem
+    };
+    let original = daemon
+        .runtime
+        .endpoint()
+        .identity_events(previous)
+        .await
+        .unwrap();
+    assert_eq!(original.recoveries.len(), 1);
+    assert!(matches!(
+        original.recoveries[0].state,
+        rtk_identity::RecoveryState::Applied { .. }
+    ));
     let approval = completes::<ops::Enroll>(&a, &redeem)
         .await
         .approval
@@ -3581,7 +3775,13 @@ async fn a_re_issued_principal_enrolls_after_an_unvetoed_window_without_continui
         .decode()
         .unwrap();
     assert_eq!(approval.credential.statement.principal_id, principal);
+    approval.credential.statement.require_home().unwrap();
     assert_ne!(principal, previous);
+
+    // A lost redemption reply must not restart the marked principal's own window.
+    daemon.clock.advance(DurationMs::from_mins(1));
+    let repeated = completes::<ops::Enroll>(&a, &redeem).await;
+    assert!(repeated.approval.unwrap().decode().unwrap() == approval);
 
     // The replaced identity has ended: no device authenticates as it any more.
     let kt: KtCurrent = daemon
@@ -3603,6 +3803,7 @@ async fn a_re_issued_principal_enrolls_after_an_unvetoed_window_without_continui
         .identity_events(principal)
         .await
         .unwrap();
+    assert_eq!(state.recoveries.len(), 1);
     let record = state.recoveries.last().unwrap();
     assert!(matches!(
         record.state,
