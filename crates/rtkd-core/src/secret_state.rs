@@ -551,8 +551,7 @@ pub(crate) fn credential(
 /// confirmation of another use changes that. The form decides and not the class, since a bound use
 /// through an adapter no one reviewed is MRA-4 as well.
 ///
-/// This daemon alone enforces it. Its custodian does not know whom it serves, and would serve such
-/// a use to a bridge that was taken over, so `secret.put` refuses the policy as well.
+/// The local or installed custodian also checks the form before admission.
 pub(crate) fn require_bound(who: &crate::endpoint::EnrollAs, bound: bool) -> Result<()> {
     if bound || !matches!(who, crate::endpoint::EnrollAs::Bridge(_)) {
         return Ok(());

@@ -2021,7 +2021,7 @@ async fn run(
     let supervisor = if plan.children.is_empty() {
         None
     } else {
-        Some(Supervisor::start_in(
+        Some(Supervisor::start_for(
             plan,
             RestartPolicy {
                 start_timeout: rtkd_core::supervisor::START_PATIENCE,
@@ -2029,6 +2029,7 @@ async fn run(
             },
             Arc::new(rtk_env::SystemClock),
             state_dir.clone(),
+            bridge.is_some(),
         )?)
     };
     let supervised = |role: ProcessRole| match &supervisor {

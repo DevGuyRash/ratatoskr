@@ -2250,6 +2250,9 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         context.cancellation.clone(),
     )
     .await?;
+    if context.bridge {
+        custodian.serve_bridge();
+    }
     let (failed, mut failures) = mpsc::unbounded_channel();
     let calls = Calls {
         custodian: custodian.clone(),

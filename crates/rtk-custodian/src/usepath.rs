@@ -400,6 +400,7 @@ impl Custodian {
     ) -> Result<Prepared> {
         let policy = &record.bundle.policy;
         let clause = policy.clause(&request.use_name)?.clone();
+        self.check_bridge_uses(std::slice::from_ref(&clause))?;
         let params: crate::adapter::ParamMap =
             rtk_codec::from_slice_with_limits(&request.parameters, PARAM_LIMITS)
                 .map_err(|_| outside())?;

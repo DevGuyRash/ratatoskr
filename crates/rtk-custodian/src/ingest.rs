@@ -207,7 +207,9 @@ impl Custodian {
                 });
             }
         };
-        let handle = PolicyBundle::decode(&request.policy)?.policy.handle;
+        let policy = PolicyBundle::decode(&request.policy)?.policy;
+        self.check_bridge_uses(&policy.uses)?;
+        let handle = policy.handle;
         let digest = rtk_crypto::sha256(&request.policy);
         // E3 at-most-once: bind the creation to the endpoint's journaled effect key first. A
         // retry under the same key answers the stored result, calls again only after a failure
@@ -544,6 +546,7 @@ impl Custodian {
                     .ok_or_else(|| Error::new(Outcome::NotFound, "no pending import"))
             })
             .await?;
+        self.check_bridge_uses(&pending.bundle.policy.uses)?;
         let statement = confirmation
             .verify(device_key)
             .map_err(|_| Error::new(Outcome::CeremonyRequired, "confirmation signature"))?;
@@ -820,6 +823,7 @@ impl Custodian {
         value: &SecretValue,
     ) -> Result<()> {
         let policy = &bundle.policy;
+        self.check_bridge_uses(&policy.uses)?;
         policy.validate(self.now())?;
         crate::adapter::slack_sockets::check(&policy.uses)?;
         if policy.creator != creator.principal || policy.evidence.kind != request.kind {

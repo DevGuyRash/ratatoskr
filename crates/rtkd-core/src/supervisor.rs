@@ -112,6 +112,8 @@ mod local {
     struct BootstrapMetadata {
         socket: PathBuf,
         role: ProcessRole,
+        #[serde(default)]
+        bridge: bool,
         supervisor_uid: u32,
         supervisor_pid: u32,
         #[serde(default)]
@@ -221,6 +223,7 @@ mod local {
     pub struct RoleContext {
         /// Only the local custodian has independent platform-use streams (§17.6).
         pub platforms: Vec<AuthenticatedStream>,
+        pub(crate) bridge: bool,
         pub role: ProcessRole,
         /// Application traffic has its own authenticated stream so the lifetime monitor can keep
         /// recv pending while a role body waits for work or performs an operation.
@@ -291,6 +294,7 @@ mod local {
         let (ready, wait_ready) = oneshot::channel();
         let work = body(RoleContext {
             role: bootstrap.metadata.role,
+            bridge: bootstrap.metadata.bridge,
             channel,
             platforms,
             tokens: tokens.clone(),
@@ -470,7 +474,7 @@ mod local {
             restart: RestartPolicy,
             clock: Arc<dyn Clock>,
         ) -> Result<Self> {
-            Self::start_configured(plan, restart, clock, None)
+            Self::start_configured(plan, restart, clock, None, false)
         }
         /// Configure a state directory before readiness. Each role appends its closed role
         /// name and opens only its own state; no secret value or key crosses this boundary.
@@ -480,16 +484,27 @@ mod local {
             clock: Arc<dyn Clock>,
             state_directory: PathBuf,
         ) -> Result<Self> {
+            Self::start_for(plan, restart, clock, state_directory, false)
+        }
+        /// A bridge's custodian has a narrower role on every restart (§17.5).
+        pub fn start_for(
+            plan: SupervisorPlan,
+            restart: RestartPolicy,
+            clock: Arc<dyn Clock>,
+            state_directory: PathBuf,
+            bridge: bool,
+        ) -> Result<Self> {
             if !state_directory.is_absolute() {
                 return Err(Error::malformed("role state directory must be absolute"));
             }
-            Self::start_configured(plan, restart, clock, Some(state_directory))
+            Self::start_configured(plan, restart, clock, Some(state_directory), bridge)
         }
         fn start_configured(
             plan: SupervisorPlan,
             restart: RestartPolicy,
             clock: Arc<dyn Clock>,
             state_directory: Option<PathBuf>,
+            bridge: bool,
         ) -> Result<Self> {
             if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
                 return Err(Error::absent("authenticated role IPC construction"));
@@ -559,6 +574,7 @@ mod local {
                     guard,
                     receiver,
                     platform_rx,
+                    bridge,
                     state_directory.clone(),
                     desired,
                     authority,
@@ -660,6 +676,7 @@ mod local {
             self.tokens.revoke(self.token.id());
         }
     }
+    #[allow(clippy::too_many_arguments)]
     async fn start_child(
         executable: &std::path::Path,
         role: ProcessRole,
@@ -668,6 +685,7 @@ mod local {
         cancel: &CancellationToken,
         state_directory: Option<&std::path::Path>,
         enrollment: bool,
+        bridge: bool,
     ) -> Result<Incarnation> {
         let directory = tempfile::Builder::new().prefix("rtkd-role-").tempdir()?;
         #[cfg(windows)]
@@ -710,6 +728,7 @@ mod local {
         let metadata = BootstrapMetadata {
             socket,
             role,
+            bridge,
             supervisor_uid: rtk_ipc::current_user_id(),
             supervisor_pid: std::process::id(),
             state_directory: state_directory.map(std::path::Path::to_path_buf),
@@ -857,6 +876,7 @@ mod local {
         guard: PeerRequired,
         mut calls: mpsc::Receiver<Call>,
         mut platform_rx: mpsc::Receiver<([u8; 32], Call)>,
+        bridge: bool,
         state_directory: Option<PathBuf>,
         mut enabled: watch::Receiver<bool>,
         authority: Option<RoleHandle>,
@@ -882,6 +902,7 @@ mod local {
                 &cancel,
                 state_directory.as_deref(),
                 authority.is_some(),
+                bridge,
             )
             .await
             {

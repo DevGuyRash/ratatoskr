@@ -147,6 +147,9 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
     .await?;
     restores.replaceable = false;
     custodian.stand_apart();
+    if matches!(service, Service::Bridge(_)) {
+        custodian.serve_bridge();
+    }
     match crate::service::key_pins(service) {
         Ok(Some(pins)) => custodian.pin_keys(pins),
         Ok(None) => {}

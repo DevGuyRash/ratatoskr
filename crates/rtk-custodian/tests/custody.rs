@@ -1069,6 +1069,34 @@ async fn veiled_use_is_refused_where_t_cell_is_unavailable() {
         ))
         .await;
     assert_eq!(refusal(&answer), Outcome::CapabilityAbsent);
+    // Even credentials installed before this host became a bridge must
+    // stay within bound adapters. New tool policies stop at ingest.
+    custodian.serve_bridge();
+    let outside = Outcome::SecretUseDenied {
+        reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
+    };
+    let answer = custodian
+        .use_secret(cell.call(
+            &creator,
+            &policy,
+            "veiled:env",
+            &params(&[]),
+            UseEffect::Internal,
+            None,
+            env.now(),
+        ))
+        .await;
+    assert_eq!(refusal(&answer), outside);
+    let value = bearer();
+    let request = creator.request(&policy, IngestOrigin::Import, key, value.len(), env.now());
+    assert_eq!(
+        custodian
+            .put(&creator.context(), request, Zeroizing::new(value))
+            .await,
+        IngestAnswer::Refused(outside)
+    );
+    let bound = policy_for_token(&creator, key, env.now());
+    import(&custodian, &creator, &bound, &bearer(), env.now()).await;
     let explanation = custodian.explain(policy.handle).await.unwrap();
     assert!(matches!(
         explanation.t_cell,
