@@ -10,7 +10,7 @@
 //! says that this run leaves SC-2 unproven.
 //!
 //! The proof is a base, the installation up to SC-2, and parts that each start from what the base
-//! left, in a guest of their own ([`install_parts::select`]). Named on the command line, only those
+//! left, in a guest of their own ([`system_install::select`]). Named on the command line, only those
 //! parts run, on the base an earlier run left for the same builds; that proves nothing by itself.
 //!
 //! A passing run of all of it writes `system-install-proof.json` to the target directory: the exact build it
@@ -20,8 +20,6 @@
 mod common;
 #[path = "support/guest.rs"]
 mod guest;
-#[path = "support/install_parts.rs"]
-mod install_parts;
 #[path = "../examples/release-records.rs"]
 mod release_records;
 #[path = "support/mod.rs"]
@@ -52,7 +50,7 @@ fn host(arguments: &[&str]) {
         .copied()
         .filter(|argument| !argument.starts_with('-'))
         .collect();
-    let parts = install_parts::select(&named).unwrap_or_else(|error| panic!("{error}"));
+    let parts = system_install::select(&named).unwrap_or_else(|error| panic!("{error}"));
     if let Some(reason) = guest::unavailable() {
         assert!(
             std::env::var_os("RTK_ALLOW_SKIP_GUEST").is_some_and(|value| value == "1"),

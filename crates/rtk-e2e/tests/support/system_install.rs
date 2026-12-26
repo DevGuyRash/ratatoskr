@@ -6,6 +6,9 @@ use crate::{common, support::Process};
 mod authority;
 #[path = "first_device.rs"]
 mod first_device;
+#[path = "install_parts.rs"]
+mod install_parts;
+pub use install_parts::select;
 #[path = "installed_journey.rs"]
 mod installed_journey;
 #[path = "installed_waking.rs"]

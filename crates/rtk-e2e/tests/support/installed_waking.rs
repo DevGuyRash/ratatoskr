@@ -39,8 +39,9 @@ impl Minted {
             "wake_targets": [woken.principal()], "retention": null, "burn": null,
             "derivative_policy": null,
         });
-        let sent = self.ask(&["send", "--args", &message.to_string()]);
-        refused(&sent, "durably-queued");
+        let sent = result(self.ask(&["send", "--args", &message.to_string()]));
+        assert_eq!(sent["granted"], "normal", "{sent}");
+        assert_eq!(sent["wake_outcome"], Value::Null, "{sent}");
     }
 }
 
