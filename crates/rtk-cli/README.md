@@ -287,7 +287,7 @@ The invitee's device is added first and then says that it joined. Until that wor
 
 ## Links that let somebody in
 
-`rtk invite SPACE --link` makes a link to a group space where you hold `invite` and `link:create:L1`, and prints it. Whoever has it and an identity on your server runs `rtk join '<the link>'` and is then a guest, who reads every thread from then on and writes in the main thread only. The link admits one, for 24 hours. `--uses N`, `--thread THREAD` and `--expires 12h` change that; 24 hours is the longest. A person who joins also accepts the space as they accept an invitation. An agent joins if what its controller approved allows it.
+`rtk invite SPACE --link` makes a link to a group space where you hold `invite` and `link:create:L1`, and prints it. Whoever has it and an identity on your server runs `rtk join '<the link>'` and is then a guest, who reads every thread from then on and writes in the main thread only. The link admits one, for 24 hours. `--uses N`, `--thread THREAD` and `--expires 2d` change that. A link lasts at most seven days. A person who joins also accepts the space as they accept an invitation. An agent joins if what its controller approved allows it.
 
 A redeemer is shown a code and waits for you. `rtk link get LINK` shows who waits, their code and a proposal. Compare the code with them in person or on a call, then confirm the proposal on a device of yours that your agents cannot reach ([Confirming a decision](#confirming-a-decision)). With `--no-approval` nobody waits: anybody who gets the link joins, your server's host included, and the space shows as open-sealed while the link works. `rtk link revoke LINK` ends the link, and `--remove-guests` also removes who came by it.
 

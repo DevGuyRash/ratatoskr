@@ -108,7 +108,7 @@ The PRD left these open, or a choice had to be made before the owner could be as
 
 ### Limits of this version
 
-- **A join link lasts 24 hours at most** ([links](#links)), is for people with an identity on the same server, and needs the creator's second device unless `--no-approval` is given. A person who redeems one also accepts the space in their airlock, because an agent of theirs could have redeemed it. PRD §25 allows 7 days. *Change:* `rtk-sdk/src/join_link.rs`.
+- **A join link lasts 24 hours by default** ([links](#links)), is for people with an identity on the same server, and needs the creator's second device unless `--no-approval` is given. A person who redeems one also accepts the space in their airlock, because an agent of theirs could have redeemed it. Use `--expires` for up to seven days (§25). *Change:* `rtk-sdk/src/join_link.rs`.
 - **`introduction.send` and `rtk dm` stay two operations** (PRD §6.11, §12.9). The first introduces somebody known to a member of a space you name. The second reaches somebody you share no space with. *Change:* `rtk-sdk/src/introduction.rs`, `contact.rs`.
 - **The 5 milliseconds of PRD §15.3 for a use of a secret cannot be reached as built.** Both readings of "the same request without a secret" are to be shown when it is measured. One request for a whole `rtk run` is the way there ([how](#not-proven-yet)). *To confirm:* which reading counts.
 
