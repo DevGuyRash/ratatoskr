@@ -525,8 +525,61 @@ async fn w7_postgres_cluster() {
     );
 }
 
-/// §19. One live session must lose both write paths on a reload, even though
-/// the primary is still writable and the broker still owns the same lease.
+async fn check_durability(env: &Env, address: SocketAddr, label: &str, e1: bool) {
+    let reply = Https::new(address, &env.ca)
+        .request("GET", "/v1/status", Vec::new(), &[])
+        .await;
+    assert_eq!(reply.status, 200);
+    let status: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(status["primary_durability"], label);
+    assert_eq!(status["e1"], e1);
+    let client = Client::connect_offering(
+        address,
+        &env.ca,
+        &env.org.identity(),
+        &[
+            "store.e1".parse().unwrap(),
+            "store.postgres.fenced".parse().unwrap(),
+        ],
+    )
+    .await;
+    let offers = |name: &str| client.offered.ids.iter().any(|id| id.as_str() == name);
+    assert_eq!(offers("store.e1"), e1);
+    assert_eq!(
+        offers("store.postgres.fenced"),
+        env.backend == Backend::Postgres
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn standalone_postgres_needs_no_replication_setting() {
+    for (backend, label) in [
+        (Backend::Sqlite, "local storage"),
+        (
+            Backend::Postgres,
+            "no replication observed; local durability only",
+        ),
+    ] {
+        let Some(env) = Env::new(backend).await else {
+            continue;
+        };
+        let path = write_config(&env, &env.path("standalone"), "");
+        let (_server, address, mode) =
+            Server::broker(&path, &env.path("captures"), None, false).await;
+        assert_eq!(mode, "Serving");
+        check_durability(&env, address, label, true).await;
+        let id = env.org.identity();
+        let mut client = Client::connect(address, &env.ca, &id).await;
+        let space = create_space(&mut client).await;
+        let request = message(&id, space, 0, &Spec::request(EffectClass::E1), b"local");
+        open_or_refusal::<SendAccepted>(&client.call(&request).await).unwrap();
+        client.close().await;
+    }
+}
+
+/// §19. A live session can send ordinary messages through a downgrade, but
+/// cannot demand E1 until synchronous quorum settings return.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e1_requires_a_live_quorum_configuration() {
     use rtk_broker::budget::{BudgetSlice, Settlement};
@@ -534,6 +587,7 @@ async fn e1_requires_a_live_quorum_configuration() {
     let env = environment().await;
     let pg = env.pg.as_ref().unwrap();
     let (server, address) = node(&env, "quorum", false).await;
+    check_durability(&env, address, "synchronous quorum", true).await;
     let id = env.org.identity();
     let mut client = Client::connect(address, &env.ca, &id).await;
     let space = create_space(&mut client).await;
@@ -607,37 +661,57 @@ async fn e1_requires_a_live_quorum_configuration() {
         .await
         .unwrap();
     };
+    let required = message(
+        &id,
+        space,
+        0,
+        &Spec {
+            policy_generation: Generation(2),
+            ..Spec::request(EffectClass::E1)
+        },
+        b"needs E1",
+    );
+    let warning = "acknowledged writes may be lost on failover";
     change(false).await;
+    check_durability(&env, address, warning, false).await;
+    // Read the monitor's announcement before an E1 refusal could log the warning.
+    tokio::time::timeout(WAIT, async {
+        while !String::from_utf8_lossy(&server.stderr()).contains(warning) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    open_or_refusal::<SendAccepted>(&client.call(&next).await).unwrap();
     assert_eq!(
-        refused(&client.call(&next).await),
+        refused(&client.call(&required).await),
         Outcome::CapabilityAbsent
     );
     assert_eq!(
         refused(&client.call(&settle).await),
         Outcome::CapabilityAbsent
     );
-    assert!(
-        String::from_utf8_lossy(&server.stderr())
-            .contains("acknowledged writes may be lost on failover")
-    );
-    let config = write_config(&env, &env.path("async"), "");
-    let mut command = rtk_testkit::crash_command(support::binary("rtk-broker", "rtk-broker").await);
-    command.arg(config).env_clear();
-    let mut refused_start = Server::spawn(command, &env.path("captures"), "async");
-    assert!(
-        !tokio::time::timeout(WAIT, refused_start.wait())
-            .await
-            .unwrap()
-            .success()
-    );
-    assert!(
-        String::from_utf8_lossy(&refused_start.stderr())
-            .contains("acknowledged writes may be lost on failover")
-    );
+
+    let (second, second_address) = node(&env, "asynchronous", false).await;
+    assert!(String::from_utf8_lossy(&second.stderr()).contains(warning));
+    check_durability(&env, second_address, warning, false).await;
+    let mut other = Client::connect(second_address, &env.ca, &env.org.identity()).await;
+    let other_space = create_space(&mut other).await;
+    send_text(&mut other, other_space, 0, b"still serving").await;
+    other.close().await;
     change(true).await;
+    check_durability(&env, address, "synchronous quorum", true).await;
+    check_durability(&env, second_address, "synchronous quorum", true).await;
+    tokio::time::timeout(WAIT, async {
+        while !String::from_utf8_lossy(&second.stderr()).contains("synchronous quorum") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
     let result = open_or_refusal::<BudgetSettled>(&client.call(&settle).await).unwrap();
     assert!(!result.deduplicated);
     assert_eq!((result.reserved, result.settled), (0, 2));
-    open_or_refusal::<SendAccepted>(&client.call(&next).await).unwrap();
+    open_or_refusal::<SendAccepted>(&client.call(&required).await).unwrap();
     client.close().await;
 }

@@ -815,6 +815,7 @@ where
             (scope, key, body),
             move |tx| {
                 Box::pin(async move {
+                    tx.require_e1().await?;
                     if tx.get_sequenced(StateTable::Registers, state_key).await?
                         != Some(before_state)
                         || tx

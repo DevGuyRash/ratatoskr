@@ -418,7 +418,7 @@ pub async fn pg_with_tls(ca: &TestCa) -> Option<PgEnv> {
         .append(true)
         .open(dir.join("postgresql.conf"))
         .unwrap()
-        .write_all(b"\nssl=on\nssl_min_protocol_version='TLSv1.3'\nmax_connections=400\nmax_wal_senders=0\n")
+        .write_all(b"\nssl=on\nssl_min_protocol_version='TLSv1.3'\nmax_connections=400\n")
         .unwrap();
     cluster.restart("primary").await;
     let primary = cluster.create_database().await;
@@ -1492,6 +1492,7 @@ pub struct Client {
     incoming: tokio::sync::mpsc::Receiver<Frame>,
     reader: tokio::task::JoinHandle<()>,
     pub id: Identity,
+    pub offered: rtk_proto::CapabilityOffer,
     pub session: SessionId,
     /// When the session has to be established again.
     pub expires: Timestamp,
@@ -1648,6 +1649,7 @@ impl Client {
             incoming,
             reader,
             id: id.clone(),
+            offered: challenge.statement.offer,
             session: ready.session,
             expires: ready.expires,
             session_key,

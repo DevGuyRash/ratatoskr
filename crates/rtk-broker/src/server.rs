@@ -580,10 +580,12 @@ where
         Ok(body) => body,
         Err(refused) => return refused.response(),
     };
-    let result = decode_frame(&body, limit)
-        .and_then(|frame| Ok(frame.open::<ClientHello>()?))
-        .and_then(|hello| server.sessions.hello(&server.shared, hello))
-        .and_then(|challenge| Ok(Frame::wrap(0, &challenge)?));
+    let result: BrokerResult<Frame> = async {
+        let hello = decode_frame(&body, limit)?.open::<ClientHello>()?;
+        let challenge = server.sessions.hello(&server.shared, hello).await?;
+        Ok(Frame::wrap(0, &challenge)?)
+    }
+    .await;
     match result {
         Ok(frame) => frame_response(&frame),
         Err(error) => frame_response(&refusal(&error)),
@@ -1042,6 +1044,19 @@ where
         ));
     }
     match (method, path.as_str()) {
+        (Method::GET, "/v1/status") => {
+            let (status, label, e1) =
+                match server.shared.journals.primary.primary_durability().await {
+                    Ok(d) => (StatusCode::OK, d.label(), d.supports_e1()),
+                    Err(_) => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "primary durability unknown",
+                        false,
+                    ),
+                };
+            let body = serde_json::json!({"primary_durability": label, "e1": e1});
+            respond(status, "application/json", Bytes::from(body.to_string()))
+        }
         (Method::GET, "/v1/operator-statement") => respond(
             StatusCode::OK,
             "application/vnd.ratatoskr.operator-statement",
@@ -1941,11 +1956,12 @@ where
             }
             match frame.op.as_str() {
                 core_ops::SESSION_HELLO => {
-                    let reply = frame
-                        .open::<ClientHello>()
-                        .map_err(BrokerError::from)
-                        .and_then(|hello| server.sessions.hello(&shared, hello))
-                        .and_then(|challenge| Ok(Frame::wrap(frame.corr, &challenge)?));
+                    let reply: BrokerResult<Frame> = async {
+                        let hello = frame.open::<ClientHello>()?;
+                        let challenge = server.sessions.hello(&shared, hello).await?;
+                        Ok(Frame::wrap(frame.corr, &challenge)?)
+                    }
+                    .await;
                     let reply = reply.unwrap_or_else(|error| refusal(&error));
                     ws_send(&mut ws, &reply, write_timeout).await?;
                 }

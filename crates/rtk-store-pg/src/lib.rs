@@ -7,13 +7,13 @@
 
 use deadpool_postgres::Pool;
 use rtk_proto::{BrokerId, DedupKey, EntryHash, JournalEntry, JournalHead, Scope};
+pub use rtk_store::Durability;
 use rtk_store::{
     AppendOutcome, ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore,
     Qualification, SeqClaim, SequencedItem, SequencedTxn, SequencerLease, StateTable, StoreError,
     StoreResult,
 };
 use rtk_types::{DeviceId, Generation, RequestId, Seq, SpaceId};
-use serde::{Deserialize, Serialize};
 use tokio_postgres::Row;
 
 // Guard owns the client before BEGIN is polled. Cancellation or any error discards the
@@ -37,13 +37,32 @@ impl TransactionClient {
         result
     }
 
+    async fn check_e1(&self) -> StoreResult<()> {
+        let (durability, newly_replicated) = read_primary(self).await?;
+        if newly_replicated {
+            if !durability.supports_e1() {
+                // Refusing this transaction must not discard the only observation
+                // of a standby. End the write first, then persist the observation.
+                self.batch_execute("ROLLBACK").await.map_err(pg_error)?;
+            }
+            remember_replication(self).await?;
+        }
+        durability.require_e1()
+    }
+
+    async fn require_e1(slot: &mut Option<Self>) -> StoreResult<()> {
+        let client = slot.take().ok_or(StoreError::Fenced)?;
+        let result = client.check_e1().await;
+        client.finish(slot, result)
+    }
+
     async fn commit(self) -> StoreResult<()> {
         self.commit_sequenced(false).await
     }
 
-    async fn commit_sequenced(mut self, require_quorum: bool) -> StoreResult<()> {
-        if require_quorum {
-            check_quorum(&self).await?;
+    async fn commit_sequenced(mut self, require_e1: bool) -> StoreResult<()> {
+        if require_e1 {
+            self.check_e1().await?;
         } else {
             self.simple_query("SELECT 1").await.map_err(pg_error)?;
         }
@@ -63,9 +82,10 @@ impl TransactionClient {
         })?;
         // Removing the quorum can release a COMMIT already waiting on replication.
         // Once sent, its local effects may exist even if we cannot acknowledge them.
-        if require_quorum {
-            check_quorum(&self)
+        if require_e1 {
+            observe_primary(&self)
                 .await
+                .and_then(Durability::require_e1)
                 .map_err(|_| StoreError::CommitUnknown)?;
         }
         self.0.take(); // Only a successfully committed session returns to the pool.
@@ -86,25 +106,6 @@ impl Drop for TransactionClient {
     fn drop(&mut self) {
         if let Some(client) = self.0.take() {
             drop(deadpool_postgres::Client::take(client));
-        }
-    }
-}
-
-/// Durability label for a PostgreSQL deployment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Durability {
-    /// `synchronous_commit=on` with a non-empty synchronous standby quorum.
-    SynchronousQuorum,
-    /// Acknowledged writes may be lost on failover; E1 is unavailable.
-    AsyncOnly,
-}
-
-impl Durability {
-    /// The exact operator-facing label required by §19.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::SynchronousQuorum => "synchronous quorum",
-            Self::AsyncOnly => "acknowledged writes may be lost on failover",
         }
     }
 }
@@ -140,7 +141,6 @@ impl Topology {
 pub struct PostgresPrimaryStore {
     pool: Pool,
     durability: Durability,
-    broker: bool,
     cluster_id: String,
 }
 
@@ -157,27 +157,24 @@ impl PostgresPrimaryStore {
     /// Startup observes server version, synchronous settings and cluster identity.
     pub async fn from_pool(pool: Pool) -> StoreResult<Self> {
         let client = checked_client(&pool).await?;
-        let topology = topology(&client).await?;
+        topology(&client).await?; // Reject unsupported versions before migration.
         let cluster_id = cluster_id(&client).await?;
-        let store = Self {
+        let durability = Self::migrate(client).await?;
+        Ok(Self {
             pool,
-            durability: topology.durability(),
-            broker: false,
+            durability,
             cluster_id,
-        };
-        drop(client);
-        store.migrate().await?;
-        Ok(store)
+        })
     }
 
-    /// Returns the configured durability label.
+    /// Returns the startup observation. Use PrimaryStore::primary_durability for live decisions.
     pub const fn durability(&self) -> Durability {
         self.durability
     }
 
-    /// E1 is available only for a synchronous quorum deployment.
+    /// A replicated primary needs synchronous quorum durability for E1.
     pub async fn ensure_e1_available(&self) -> StoreResult<()> {
-        check_quorum(&self.client().await?).await
+        self.primary_durability().await?.require_e1()
     }
 
     /// Observes the current connection's actual settings, including changes after startup.
@@ -256,8 +253,8 @@ impl PostgresPrimaryStore {
             .collect()
     }
 
-    async fn migrate(&self) -> StoreResult<()> {
-        let client = TransactionClient::begin(checked_client(&self.pool).await?).await?;
+    async fn migrate(client: deadpool_postgres::Client) -> StoreResult<Durability> {
+        let client = TransactionClient::begin(client).await?;
         client
             .batch_execute("SELECT pg_advisory_xact_lock(hashtext('rtk-store-pg-schema'))")
             .await
@@ -265,6 +262,7 @@ impl PostgresPrimaryStore {
         client.batch_execute("SET default_transaction_isolation = 'read committed';
             CREATE TABLE IF NOT EXISTS restore_gate(id INTEGER PRIMARY KEY CHECK(id=1),refusal TEXT CHECK(refusal IN ('journal-unavailable','outcome-unknown: evidence-gap')));
             ALTER TABLE restore_gate ADD COLUMN IF NOT EXISTS local_only BOOLEAN NOT NULL DEFAULT false;
+            ALTER TABLE restore_gate ADD COLUMN IF NOT EXISTS replication_seen BOOLEAN NOT NULL DEFAULT false;
             UPDATE restore_gate SET refusal='outcome-unknown: evidence-gap' WHERE local_only AND refusal='journal-unavailable';
             INSERT INTO restore_gate(id,refusal) VALUES(1,NULL) ON CONFLICT DO NOTHING;
             CREATE TABLE IF NOT EXISTS sequencer(space_id BYTEA PRIMARY KEY, generation BIGINT NOT NULL, holder_id BYTEA NOT NULL, next_seq BIGINT NOT NULL);
@@ -289,7 +287,9 @@ impl PostgresPrimaryStore {
                 CREATE OR REPLACE TRIGGER {name}_immutable BEFORE UPDATE OR DELETE OR TRUNCATE ON {name} FOR EACH STATEMENT EXECUTE FUNCTION reject_label_mutation();
             ")).await.map_err(pg_error)?;
         }
-        client.commit().await
+        let durability = observe_primary(&client).await?;
+        client.commit().await?;
+        Ok(durability)
     }
 
     async fn client(&self) -> StoreResult<deadpool_postgres::Client> {
@@ -297,34 +297,54 @@ impl PostgresPrimaryStore {
     }
 }
 
-// A disconnected standby looks exactly like no standby. Streaming replication
-// must be disabled until restart. Check again on every writer connection.
-async fn standalone(client: &deadpool_postgres::Client) -> StoreResult<bool> {
-    Ok(client
+// A disconnected standby without a physical slot disappears from pg_stat_replication.
+// Remember positive observations across pool changes and broker restarts. A fresh
+// PostgreSQL installation enables WAL senders even when it has never replicated.
+async fn read_primary(client: &deadpool_postgres::Client) -> StoreResult<(Durability, bool)> {
+    let row = client
         .query_one(
-            "SELECT current_setting('max_wal_senders') = '0' AND NOT pg_is_in_recovery()",
+            "SELECT current_setting('server_version_num'), current_setting('synchronous_commit'),
+                current_setting('synchronous_standby_names'), replication_seen,
+                EXISTS (SELECT FROM pg_stat_replication) OR
+                EXISTS (SELECT FROM pg_replication_slots WHERE slot_type = 'physical')
+         FROM restore_gate WHERE id = 1",
             &[],
         )
         .await
-        .map_err(pg_error)?
-        .get(0))
+        .map_err(pg_error)?;
+    let topology = parse_topology(&row)?;
+    let seen: bool = row.get(3);
+    let replicated = row.get::<_, bool>(4) || !topology.synchronous_standby_names.trim().is_empty();
+    let durability = if seen || replicated {
+        topology.durability()
+    } else {
+        Durability::Standalone
+    };
+    Ok((durability, replicated && !seen))
 }
 
-async fn check_quorum(client: &deadpool_postgres::Client) -> StoreResult<()> {
-    if topology(client).await?.durability() != Durability::SynchronousQuorum {
-        return Err(StoreError::E1Unavailable);
-    }
+async fn remember_replication(client: &deadpool_postgres::Client) -> StoreResult<()> {
+    client
+        .execute(
+            "UPDATE restore_gate SET replication_seen=true WHERE id=1 AND NOT replication_seen",
+            &[],
+        )
+        .await
+        .map_err(pg_error)?;
     Ok(())
 }
 
+async fn observe_primary(client: &deadpool_postgres::Client) -> StoreResult<Durability> {
+    let (durability, newly_replicated) = read_primary(client).await?;
+    if newly_replicated {
+        remember_replication(client).await?;
+    }
+    Ok(durability)
+}
+
 impl PrimaryStore for PostgresPrimaryStore {
-    async fn require_e1(&mut self) -> StoreResult<()> {
-        let local = standalone(&self.client().await?).await?;
-        if !local {
-            self.ensure_e1_available().await?;
-        }
-        self.broker = true;
-        Ok(())
+    async fn primary_durability(&self) -> StoreResult<Durability> {
+        observe_primary(&self.client().await?).await
     }
 
     type Txn = PgSequencedTxn;
@@ -418,12 +438,8 @@ impl PrimaryStore for PostgresPrimaryStore {
             return Err(StoreError::Fenced);
         }
         check_restore(&client, false).await?;
-        let require_quorum = self.broker && !standalone(&client).await?;
-        if require_quorum {
-            check_quorum(&client).await?;
-        }
         Ok(PgSequencedTxn {
-            require_quorum,
+            require_e1: false,
             client: Some(client),
             space,
             lease,
@@ -434,13 +450,19 @@ impl PrimaryStore for PostgresPrimaryStore {
 
 /// A live transaction; reads and writes occur after the fence lock and before COMMIT.
 pub struct PgSequencedTxn {
-    require_quorum: bool,
+    require_e1: bool,
     client: Option<TransactionClient>,
     space: SpaceId,
     lease: SequencerLease,
     items: Vec<SequencedItem>,
 }
 impl SequencedTxn for PgSequencedTxn {
+    async fn require_e1(&mut self) -> StoreResult<()> {
+        TransactionClient::require_e1(&mut self.client).await?;
+        self.require_e1 = true;
+        Ok(())
+    }
+
     async fn delete(&mut self, table: StateTable, key: DedupKey) -> StoreResult<()> {
         self.client
             .as_ref()
@@ -727,7 +749,7 @@ impl SequencedTxn for PgSequencedTxn {
         if generation != self.lease.generation || holder != *self.lease.holder.as_bytes() {
             return Err(StoreError::Fenced);
         }
-        client.commit_sequenced(self.require_quorum).await?;
+        client.commit_sequenced(self.require_e1).await?;
         rtk_env::failpoint!("sequenced.after_commit").map_err(|_| StoreError::CommitUnknown)?;
         Ok(self.items)
     }
@@ -1127,6 +1149,10 @@ impl JournalApplier for PostgresPrimaryStore {
     }
 }
 impl ApplyTxn for PgApplyTxn {
+    async fn require_e1(&mut self) -> StoreResult<()> {
+        TransactionClient::require_e1(&mut self.client).await
+    }
+
     async fn apply_sequenced(
         &mut self,
         item: SequencedItem,
@@ -1577,6 +1603,10 @@ async fn checked_client(pool: &Pool) -> StoreResult<deadpool_postgres::Client> {
 }
 async fn topology(client: &deadpool_postgres::Client) -> StoreResult<Topology> {
     let row=client.query_one("SELECT current_setting('server_version_num'),current_setting('synchronous_commit'),current_setting('synchronous_standby_names')", &[]).await.map_err(pg_error)?;
+    parse_topology(&row)
+}
+
+fn parse_topology(row: &Row) -> StoreResult<Topology> {
     let version: String = row.get(0);
     let server_major = version
         .parse::<u32>()

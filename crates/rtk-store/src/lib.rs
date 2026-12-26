@@ -256,13 +256,52 @@ pub trait JournalStore: Send + Sync {
     fn qualification(&self) -> Qualification;
 }
 
+/// Durability label for primary storage (§19).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Durability {
+    /// Local, single-writer storage.
+    Local,
+    /// A PostgreSQL primary without observed replication. No failover promise.
+    Standalone,
+    /// `synchronous_commit=on` with a non-empty synchronous standby quorum.
+    SynchronousQuorum,
+    /// Acknowledged writes may be lost on failover; E1 is unavailable.
+    AsyncOnly,
+}
+
+impl Durability {
+    /// Whether this deployment can commit transactional internal effects.
+    pub const fn supports_e1(self) -> bool {
+        !matches!(self, Self::AsyncOnly)
+    }
+
+    /// Reject operations that depend on E1 when the deployment cannot provide it.
+    pub fn require_e1(self) -> StoreResult<()> {
+        if self.supports_e1() {
+            Ok(())
+        } else {
+            Err(StoreError::E1Unavailable)
+        }
+    }
+
+    /// The exact operator-facing label required by §19.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Local => "local storage",
+            Self::Standalone => "no replication observed; local durability only",
+            Self::SynchronousQuorum => "synchronous quorum",
+            Self::AsyncOnly => "acknowledged writes may be lost on failover",
+        }
+    }
+}
+
 /// The single write path for state sequenced in a space. All state that affects sequencing goes
 /// through these methods; direct table writes are private to each backend.
 pub trait PrimaryStore: Send + Sync {
-    /// Require E1 for broker sequencing, at startup and through commit. Single-writer
-    /// local stores have no replication mode to negotiate.
-    fn require_e1(&mut self) -> impl Future<Output = StoreResult<()>> + Send {
-        async { Ok(()) }
+    /// Observe the primary independently of either journal. Replicated stores
+    /// must recheck this on the connection committing E1 work.
+    fn primary_durability(&self) -> impl Future<Output = StoreResult<Durability>> + Send {
+        async { Ok(Durability::Local) }
     }
 
     /// Reads recorded claim candidates for restore reporting; never inferred from surviving journal entries.
@@ -318,6 +357,11 @@ pub trait PrimaryStore: Send + Sync {
 /// Methods available on a backend's sequenced transaction.
 /// Cancelling an in-flight operation invalidates this transaction.
 pub trait SequencedTxn: Sized + Send {
+    /// Require E1 through commit. Local transactions already have this property.
+    fn require_e1(&mut self) -> impl Future<Output = StoreResult<()>> + Send {
+        async { Ok(()) }
+    }
+
     /// Remove expired auxiliary state under the same sequencing fence as its updates.
     fn delete(
         &mut self,

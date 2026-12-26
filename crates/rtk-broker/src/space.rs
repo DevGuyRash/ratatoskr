@@ -1945,6 +1945,11 @@ where
         let mut txn = self.begin(lease).await?;
         let state = self.sync(&mut txn).await?;
         self.member(&caller)?;
+        // Ordinary messages can be acknowledged under the deployment's
+        // weaker label. An explicit E1 demand or ledger reservation cannot.
+        if header.effect_class == Some(EffectClass::E1) || header.budget_claim.is_some() {
+            txn.require_e1().await?;
+        }
         let key = SendKey {
             sender_device: caller.device,
             space: self.space,
@@ -2213,6 +2218,7 @@ where
         let shared = self.shared.clone();
         let now = self.now();
         let mut tx = self.begin(lease).await?;
+        tx.require_e1().await?;
         let mut state = self.sync(&mut tx).await?;
         let before_state = encode(&state)?;
         let before_ledger = tx
@@ -2649,6 +2655,9 @@ where
         else {
             return Err(BrokerError::not_found());
         };
+        if request_record.effect_class == Some(EffectClass::E1) {
+            txn.require_e1().await?;
+        }
         let mut record: ClaimRecord =
             match txn.get(StateTable::Registers, claim_key(request)).await? {
                 Some(bytes) => decode(&bytes)?,

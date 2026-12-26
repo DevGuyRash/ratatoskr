@@ -353,7 +353,7 @@ impl Sessions {
     }
 
     /// Step 2: answer a hello with a signed challenge.
-    pub(crate) fn hello<P, J>(
+    pub(crate) async fn hello<P, J>(
         &self,
         shared: &Shared<P, J>,
         hello: ClientHello,
@@ -362,8 +362,17 @@ impl Sessions {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
+        let durability = shared.journals.primary.primary_durability().await?;
+        let mut offer = shared.offer.clone();
+        offer
+            .ids
+            .retain(|id| id.as_str() != rtk_types::capabilities::STORE_E1);
+        if durability.supports_e1()
+            && let Some(def) = rtk_types::capabilities::lookup(rtk_types::capabilities::STORE_E1)
+        {
+            offer.ids.insert(def.capability_id());
+        }
         let now = shared.now();
-        let offer = shared.offer.clone();
         let selection = rtk_proto::negotiate(&offer, &hello.offer)?;
         let session = SessionId::from_bytes(random());
         let challenge = BrokerChallenge {
@@ -3156,9 +3165,28 @@ where
             let service = router.route(&frame.cap, &op);
             match service {
                 Some(service) if selected => {
+                    let mut selection = session.selection.clone();
+                    if selection
+                        .ids
+                        .iter()
+                        .any(|id| id.as_str() == rtk_types::capabilities::STORE_E1)
+                        && !shared
+                            .journals
+                            .primary
+                            .primary_durability()
+                            .await?
+                            .supports_e1()
+                    {
+                        selection
+                            .ids
+                            .retain(|id| id.as_str() != rtk_types::capabilities::STORE_E1);
+                        if frame.cap.as_str() == rtk_types::capabilities::STORE_E1 {
+                            return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+                        }
+                    }
                     let handled = service.handle(ServiceRequest {
                         caller,
-                        selection: session.selection.clone(),
+                        selection,
                         frame,
                         authority: crate::context::authority(shared),
                     });
